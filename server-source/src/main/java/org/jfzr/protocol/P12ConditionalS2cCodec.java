@@ -308,6 +308,18 @@ public final class P12ConditionalS2cCodec {
   /** Helper building a valid minimal {@code CreateOtherPlayer} map for codec testing/broadcast. */
   public static Map<String, Object> minimalOtherPlayerPayload(
       int serial, String actorId, long oidPlayer, String classType, String itemId) {
+    return minimalOtherPlayerPayload(serial, actorId, oidPlayer, classType, itemId, "");
+  }
+
+  /** Helper building a valid minimal {@code CreateOtherPlayer} map with optional equipment GivenName. */
+  public static Map<String, Object> minimalOtherPlayerPayload(
+      int serial,
+      String actorId,
+      long oidPlayer,
+      String classType,
+      String itemId,
+      String givenName) {
+    String resolvedGivenName = givenName == null ? "" : givenName;
     LinkedHashMap<String, Object> player = new LinkedHashMap<>();
     player.put("Serial", (long) serial);
     player.put("ActorId", actorId);
@@ -341,7 +353,7 @@ public final class P12ConditionalS2cCodec {
                             Map.entry("IsVisible", 1L),
                             Map.entry("IsBroken", 0L),
                             Map.entry("GradeId", "RARE"),
-                            Map.entry("GivenName", ""),
+                            Map.entry("GivenName", resolvedGivenName),
                             Map.entry("ChannelColors", List.of()),
                             Map.entry("PetInfoId", ""),
                             Map.entry("PetExp", 0L))));

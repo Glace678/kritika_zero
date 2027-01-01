@@ -150,6 +150,10 @@ final class RoleWardrobeView {
         org.jfzr.feature.AvatarDyes.palettes(
             ctx.database(),
             localWardrobe.items().stream().map(org.jfzr.feature.Phase3Gear.Worn::instance).toList());
+    var givenNames =
+        localWardrobe.items().isEmpty()
+            ? java.util.Map.<Long, String>of()
+            : loadWardrobeGivenNames(ctx, localWardrobe.character());
     for (var localWorn : localWardrobe.items()) {
       var lookup = new java.util.HashMap<String, Object>();
       lookup.put("ItemId", localWorn.id());
@@ -159,7 +163,7 @@ final class RoleWardrobeView {
       lookup.put("IsVisible", localWorn.visible() ? 1 : 0);
       lookup.put("IsBroken", localWorn.durability() <= 0 ? 1 : 0);
       lookup.put("GradeId", localWorn.grade());
-      lookup.put("GivenName", "");
+      lookup.put("GivenName", givenNames.getOrDefault(localWorn.serial(), ""));
       lookup.put("PetInfoId", localWorn.pet());
       lookup.put("PetExp", 0);
       var channels = palettes.getOrDefault(localWorn.instance(), java.util.Map.of());
@@ -176,6 +180,19 @@ final class RoleWardrobeView {
     return op == 7641
         ? RoleScenePlayerNativeCodec.encode(vals)
         : RoleOtherPlayerNativeCodec.encode(vals);
+  }
+
+  private static java.util.Map<Long, String> loadWardrobeGivenNames(
+      org.jfzr.game.GameContext ctx, long characterId) {
+    if (ctx == null || ctx.database() == null || characterId <= 0L) {
+      return java.util.Map.of();
+    }
+    try (var connection = ctx.database().open()) {
+      return org.jfzr.feature.P12TownConvenienceService.loadEquipGivenNames(
+          connection, characterId);
+    } catch (java.sql.SQLException sqlFailure) {
+      throw new IllegalStateException("Read wardrobe given names failed", sqlFailure);
+    }
   }
 
   private static java.util.List<java.util.Map<String, Float>> wardrobeColors(

@@ -196,6 +196,7 @@ final class P12TownRenameGivenNameService {
               try (Statement st = conn.createStatement()) {
                 st.execute(CREATE_EQUIP_GIVEN_NAME_SQL);
               }
+              P12EquipGivenNamePolicy.ensureCostConfigSchema(conn);
               return ensureInventoryDeleteTrigger(conn);
             });
     if (triggerReady) {

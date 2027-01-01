@@ -19,6 +19,7 @@ import org.jfzr.data.dao.ClassSkillDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.QuickSlotDao;
 import org.jfzr.data.dao.SkillInstanceDao;
+import org.jfzr.feature.P12TownConvenienceService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.RoleBusinessFrames.Snapshot;
 
@@ -241,8 +242,11 @@ final class RolePanelValues {
 
   List<Map<String, Object>> render(RoleBusinessFrames.Snapshot inputSnapshot) {
     ArrayList entries = new ArrayList();
+    List<EquipmentSnapshot.Item> items = inputSnapshot.equipment().items();
+    Map<Long, String> givenNames =
+        items.isEmpty() ? Map.of() : loadEquipGivenNames(inputSnapshot.character().id());
 
-    for (EquipmentSnapshot.Item item : inputSnapshot.equipment().items()) {
+    for (EquipmentSnapshot.Item item : items) {
       entries.add(
           RoleAppearanceValues.m(
               "Key",
@@ -264,7 +268,7 @@ final class RolePanelValues {
                   "GradeId",
                   item.grade(),
                   "GivenName",
-                  "",
+                  givenNames.getOrDefault(item.serial(), ""),
                   "ChannelColors",
                   List.of(),
                   "PetInfoId",
@@ -274,6 +278,17 @@ final class RolePanelValues {
     }
 
     return entries;
+  }
+
+  private Map<Long, String> loadEquipGivenNames(long characterId) {
+    if (this.ctx == null || this.ctx.database() == null || characterId <= 0L) {
+      return Map.of();
+    }
+    try (Connection connection = this.ctx.database().open()) {
+      return P12TownConvenienceService.loadEquipGivenNames(connection, characterId);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read equipment given names failed", sqlFailure);
+    }
   }
 
   List<Map<String, Object>> groups(

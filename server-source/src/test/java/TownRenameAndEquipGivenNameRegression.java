@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整改名校验、扣卡顺序或刻名协议偏移后必须运行本回归测试与 P12AllWavesRegression。
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,19 +15,33 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.feature.CharacterAppearanceService;
+import org.jfzr.feature.P12EquipGivenNamePolicy;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12TownConvenienceService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.Phase3Gear;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.RoleOtherPlayerNativeCodec;
+import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.protocol.RoleScenePlayerNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -48,6 +64,9 @@ public final class TownRenameAndEquipGivenNameRegression {
         testEquipGivenNameOrphanCleanup(db);
         P12WaveRouter.shutdownBatchEngine(db);
       }
+      testSceneWardrobeAndConditionalGivenNameRendering(tmpDir);
+      testAuctionEscrowPreservesGivenName(tmpDir);
+      testCostConfigTableSchemaAndVerifiedFlow(tmpDir);
       Path fullSyncDbPath = tmpDir.resolve("town-full-sync.db");
       try (Database fullDb = new Database(fullSyncDbPath.toString())) {
         seedFullSyncSchemaAndFixtures(fullDb);
@@ -932,6 +951,344 @@ public final class TownRenameAndEquipGivenNameRegression {
       for (Path p : walk.sorted((a, b) -> b.compareTo(a)).toList()) {
         Files.deleteIfExists(p);
       }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testSceneWardrobeAndConditionalGivenNameRendering(Path tmpDir)
+      throws Exception {
+    Path renderDbPath = tmpDir.resolve("scene-render.db");
+    try (Database setupDb = new Database(renderDbPath.toString())) {
+      setupDb.applySchema();
+      try (Connection conn = setupDb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS role_protocol_actor_status_default ("
+                + "status_key TEXT PRIMARY KEY, status_type TEXT NOT NULL, value TEXT NOT NULL)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS class_actor_status_default ("
+                + "class_id TEXT NOT NULL, status_key TEXT NOT NULL, status_type TEXT NOT NULL, "
+                + "value TEXT NOT NULL, PRIMARY KEY(class_id, status_key))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS role_protocol_status_type ("
+                + "status_key TEXT PRIMARY KEY, status_type TEXT NOT NULL)");
+        st.execute(
+            "INSERT OR REPLACE INTO role_protocol_status_type(status_key, status_type) "
+                + "VALUES('MaxHp','Int64'),('MaxMp','Int')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS vip_scene_step_enum ("
+                + "tier TEXT PRIMARY KEY, wire_value INTEGER)");
+        st.execute("INSERT OR IGNORE INTO vip_scene_step_enum VALUES('NONE', 0)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS p3_dye ("
+                + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, "
+                + "PRIMARY KEY(instance, channel))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS p12_equipment_given_name ("
+                + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+                + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+                + "PRIMARY KEY(character_id, item_serial))");
+        st.execute(
+            "INSERT INTO p12_equipment_given_name(character_id, item_serial, given_name, updated_at) "
+                + "VALUES(1, 7701, '破晓之刃', 1000),(1, 7702, '星耀皇冠', 1000)");
+      }
+    }
+
+    ServerConfig config = ServerConfig.load();
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    try (Database renderDb = new Database(renderDbPath.toString());
+        GameContext ctx = ctor.newInstance(config, renderDb)) {
+      RoleBusinessFrames frames = new RoleBusinessFrames(ctx);
+      CharacterDao.Character ch =
+          new CharacterDao.Character(
+              1L, 1L, 0, "剑魔02", 1, 60, 0L, 0L, 0L, new int[0], new int[0]);
+      EquipmentSnapshot.Item engravedWeapon =
+          new EquipmentSnapshot.Item(
+              "MAIN_WEAPON", 1L, 201L, "Test_Weapon_01", 100.0, 1001, 7701L, 60, "RARE",
+              100.0F, 1, Map.of(), Map.of(), 100.0F, 10, Map.of());
+      EquipmentSnapshot.Item plainArmor =
+          new EquipmentSnapshot.Item(
+              "UPPER", 2L, 299L, "Test_Armor_01", 50.0, 1002, 7799L, 60, "RARE",
+              100.0F, 1, Map.of(), Map.of(), 100.0F, 0, Map.of());
+      EquipmentSnapshot equipSnap =
+          new EquipmentSnapshot(
+              1L,
+              List.of(engravedWeapon, plainArmor),
+              "rev1",
+              Map.of("MAIN_WEAPON", 0, "UPPER", 1));
+      RoleBusinessFrames.Snapshot snap =
+          new RoleBusinessFrames.Snapshot(
+              "accA",
+              ch,
+              equipSnap,
+              "WARRIOR",
+              "WARRIOR",
+              "Idle",
+              1001L,
+              Map.of(),
+              Map.of(
+                  "SelectedSkillTabIndex", 0L,
+                  "GameSps", List.of(),
+                  "GameOverClockSps", List.of(),
+                  "DisableWeaponInVillage", 0L,
+                  "HiddenEquipments", List.of()),
+              Map.of("CustomizingPartDatas", List.of(), "SelectedSkinColorIndex", 0L),
+              Map.of("MaxHp", 1000.0, "MaxMp", 500.0),
+              RoleProtocolDefaults.skillSetKeys().stream()
+                  .map(k -> Map.<String, Object>of("Key", (long) k, "Value", List.of()))
+                  .toList(),
+              List.of(),
+              RoleProtocolDefaults.etc(),
+              new VipEffectsDao.Active(0, "NONE", false, Map.of()));
+      RoleBusinessFrames.Scene scene =
+          new RoleBusinessFrames.Scene(
+              1001, 1, 1, "player", 0f, 0f, 0f, 0f, 0f, 1f, 1f, 1f, 1f, 42, true, true);
+
+      // 1. 7641 self scene frame renders real GivenName for engraved weapon and "" for plain armor
+      Packet pkt7641 = frames.scenePlayer(snap, scene);
+      check(pkt7641.opcode() == 7641, "scenePlayer opcode == 7641");
+      NativeWireCodec.Decoded dec7641 = RoleScenePlayerNativeCodec.decode(pkt7641.body());
+      List<Map<String, Object>> renders7641 =
+          (List<Map<String, Object>>) dec7641.values().get("MinimumEquipRenderInfos");
+      check("破晓之刃".equals(findRenderGivenName(renders7641, 0, 0)),
+          "7641 MinimumEquipRenderInfos[0,0].GivenName == 破晓之刃");
+      check("".equals(findRenderGivenName(renders7641, 0, 1)),
+          "7641 MinimumEquipRenderInfos[0,1].GivenName == empty for unengraved item");
+
+      // 2. 24299 other player scene frame renders real GivenName for engraved weapon and "" for plain armor
+      Packet pkt24299 = frames.otherPlayer(snap, scene);
+      check(pkt24299.opcode() == 24299, "otherPlayer opcode == 24299");
+      NativeWireCodec.Decoded dec24299 = RoleOtherPlayerNativeCodec.decode(pkt24299.body());
+      List<Map<String, Object>> renders24299 =
+          (List<Map<String, Object>>) dec24299.values().get("MinimumEquipRenderInfos");
+      check("破晓之刃".equals(findRenderGivenName(renders24299, 0, 0)),
+          "24299 MinimumEquipRenderInfos[0,0].GivenName == 破晓之刃");
+      check("".equals(findRenderGivenName(renders24299, 0, 1)),
+          "24299 MinimumEquipRenderInfos[0,1].GivenName == empty for unengraved item");
+
+      // 3. RoleWardrobeView.withWardrobe patches both 7641 and 24299 with real wardrobe GivenName
+      Class<?> wardrobeClass = Class.forName("org.jfzr.protocol.RoleListBuilder$Wardrobe");
+      Constructor<?> wardrobeCtor = wardrobeClass.getDeclaredConstructor(long.class, List.class);
+      wardrobeCtor.setAccessible(true);
+      Phase3Gear.Worn engravedCrown =
+          new Phase3Gear.Worn(
+              1, 1, 202L, 102L, "Test_Avatar_Head_01", "RARE", 100.0F, 7702L, 0, true, "", "", "", "");
+      Phase3Gear.Worn plainCloak =
+          new Phase3Gear.Worn(
+              1, 5, 298L, 102L, "Test_Avatar_Back_01", "RARE", 100.0F, 7798L, 0, true, "", "", "", "");
+      Object wardrobeObj = wardrobeCtor.newInstance(1L, List.of(engravedCrown, plainCloak));
+      Method withWardrobe =
+          RoleListBuilder.class.getDeclaredMethod(
+              "withWardrobe", GameContext.class, Map.class, int.class, byte[].class);
+      withWardrobe.setAccessible(true);
+      Map<String, Object> known = Map.of("剑魔02", wardrobeObj);
+
+      byte[] patched7641 =
+          (byte[]) withWardrobe.invoke(null, ctx, known, 7641, pkt7641.body());
+      List<Map<String, Object>> wardRenders7641 =
+          (List<Map<String, Object>>)
+              RoleScenePlayerNativeCodec.decode(patched7641).values().get("MinimumEquipRenderInfos");
+      check("星耀皇冠".equals(findRenderGivenName(wardRenders7641, 1, 1)),
+          "RoleWardrobeView 7641 wardrobe [1,1].GivenName == 星耀皇冠");
+      check("".equals(findRenderGivenName(wardRenders7641, 1, 5)),
+          "RoleWardrobeView 7641 wardrobe [1,5].GivenName == empty");
+
+      byte[] patched24299 =
+          (byte[]) withWardrobe.invoke(null, ctx, known, 24299, pkt24299.body());
+      List<Map<String, Object>> wardRenders24299 =
+          (List<Map<String, Object>>)
+              RoleOtherPlayerNativeCodec.decode(patched24299).values().get("MinimumEquipRenderInfos");
+      check("星耀皇冠".equals(findRenderGivenName(wardRenders24299, 1, 1)),
+          "RoleWardrobeView 24299 wardrobe [1,1].GivenName == 星耀皇冠");
+      check("".equals(findRenderGivenName(wardRenders24299, 1, 5)),
+          "RoleWardrobeView 24299 wardrobe [1,5].GivenName == empty");
+    }
+
+    // 4. P12ConditionalS2cCodec.minimalOtherPlayerPayload supports real GivenName and defaults to ""
+    Map<String, Object> condEngraved =
+        P12ConditionalS2cCodec.minimalOtherPlayerPayload(
+            501, "Warrior", 8001L, "WARRIOR", "Sword_01", "霜之哀伤");
+    NativeWireCodec.Decoded condDec =
+        P12ConditionalS2cCodec.decodeCreateOtherPlayer(
+            P12ConditionalS2cCodec.encodeCreateOtherPlayer(condEngraved).body());
+    List<Map<String, Object>> condRenders =
+        (List<Map<String, Object>>) condDec.values().get("MinimumEquipRenderInfos");
+    check("霜之哀伤".equals(findRenderGivenName(condRenders, 0, 0)),
+        "P12ConditionalS2cCodec minimalOtherPlayerPayload encodes real GivenName");
+
+    Map<String, Object> condDefault =
+        P12ConditionalS2cCodec.minimalOtherPlayerPayload(
+            502, "Warrior2", 8002L, "WARRIOR", "Sword_01");
+    NativeWireCodec.Decoded condDefDec =
+        P12ConditionalS2cCodec.decodeCreateOtherPlayer(
+            P12ConditionalS2cCodec.encodeCreateOtherPlayer(condDefault).body());
+    List<Map<String, Object>> condDefRenders =
+        (List<Map<String, Object>>) condDefDec.values().get("MinimumEquipRenderInfos");
+    check("".equals(findRenderGivenName(condDefRenders, 0, 0)),
+        "P12ConditionalS2cCodec 5-arg overload defaults GivenName to empty string");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static String findRenderGivenName(
+      List<Map<String, Object>> renders, int tab, int slot) {
+    for (Map<String, Object> entry : renders) {
+      Map<String, Object> key = (Map<String, Object>) entry.get("Key");
+      if (((Number) key.get("Tab")).intValue() == tab
+          && ((Number) key.get("Slot")).intValue() == slot) {
+        Map<String, Object> val = (Map<String, Object>) entry.get("Value");
+        return (String) val.get("GivenName");
+      }
+    }
+    throw new AssertionError("Missing MinimumEquipRenderInfos entry for tab=" + tab + " slot=" + slot);
+  }
+
+  private static void testAuctionEscrowPreservesGivenName(Path tmpDir) throws Exception {
+    Path escrowDbPath = tmpDir.resolve("auction-escrow-given-name.db");
+    try (Database db = new Database(escrowDbPath.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+                + "gold INTEGER NOT NULL DEFAULT 100000, dia INTEGER NOT NULL DEFAULT 0, "
+                + "delete_at TEXT)");
+        st.execute(
+            "CREATE TABLE ItemInfo ("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, MaxStackCount TEXT NOT NULL, "
+                + "InventoryTab TEXT NOT NULL, BindType TEXT NOT NULL, MarketCategory TEXT NOT NULL, "
+                + "MaxPossessionLimit TEXT NOT NULL DEFAULT '0')");
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+                + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, "
+                + "grade TEXT NOT NULL DEFAULT 'RARE', durability REAL NOT NULL DEFAULT 100.0, "
+                + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0, "
+                + "tab INTEGER NOT NULL DEFAULT 3, enhance_level INTEGER NOT NULL DEFAULT 0, "
+                + "expire_time TEXT, option_choice TEXT)");
+        st.execute(
+            "CREATE TABLE p9_trades ("
+                + "oid INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, "
+                + "item TEXT NOT NULL, qty INTEGER NOT NULL, price INTEGER NOT NULL, "
+                + "expires INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character(id, account_id, name, gold, dia) VALUES(1, 10, 'SellerA', 50000, 0)");
+        st.execute("INSERT INTO game_character(id, account_id, name, gold, dia) VALUES(2, 20, 'BuyerB', 50000, 0)");
+        st.execute(
+            "INSERT INTO ItemInfo(row_id, Id, MaxStackCount, InventoryTab, BindType, MarketCategory, MaxPossessionLimit) "
+                + "VALUES(501, 'Material_Test_01', '99', 'MATERIAL_TAB', 'NONE', 'MATERIAL', '0')");
+        st.execute(
+            "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, "
+                + "item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
+                + "VALUES(301, 1, 0, 0, 91001, 0, 'Material_Test_01', 501, 'RARE', 100.0, 1, 0, 3)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12TownConvenienceService.ensureEquipGivenNameSchema(dao);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO p12_equipment_given_name(character_id, item_serial, given_name, updated_at) "
+                + "VALUES(1, 91001, '传说印记', 1000)");
+      }
+
+      // 1. List item into AuctionEscrow -> trigger fires on DELETE, but snapshot preserves given name
+      TradeModels.runImmediate(
+          db, conn -> AuctionEscrow.register(conn, 1L, 301L, 1, 500L, 9_999_999_999L));
+      long oidCancel = queryLong(db, "SELECT oid FROM p9_trades");
+      check(queryInt(db, "SELECT COUNT(*) FROM economy_escrow_given_name WHERE item_uid=91001") == 1,
+          "AuctionEscrow.register snapshots given name into economy_escrow_given_name");
+
+      // 2. Cancel listing -> seller recovers item and original given name
+      TradeModels.runImmediate(
+          db, conn -> AuctionEscrow.settle(conn, 1L, oidCancel, 1, 1_000L, true));
+      check("传说印记".equals(queryString(db,
+          "SELECT given_name FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=91001")),
+          "AuctionEscrow cancel restores p12_equipment_given_name for seller");
+      check(queryInt(db, "SELECT COUNT(*) FROM economy_escrow_given_name WHERE item_uid=91001") == 0,
+          "economy_escrow_given_name cleaned after cancel restore");
+
+      // 3. Re-list and settle purchase -> buyer receives item with preserved given name
+      long restoredRowId =
+          queryLong(db, "SELECT id FROM character_inventory WHERE character_id=1 AND item_serial=91001");
+      TradeModels.runImmediate(
+          db, conn -> AuctionEscrow.register(conn, 1L, restoredRowId, 1, 500L, 9_999_999_999L));
+      long oidBuy = queryLong(db, "SELECT oid FROM p9_trades");
+      TradeModels.runImmediate(
+          db, conn -> AuctionEscrow.settle(conn, 2L, oidBuy, 1, 1_000L, false));
+      check("传说印记".equals(queryString(db,
+          "SELECT given_name FROM p12_equipment_given_name WHERE character_id=2 AND item_serial=91001")),
+          "AuctionEscrow purchase restores p12_equipment_given_name for buyer");
+      check(queryInt(db, "SELECT COUNT(*) FROM economy_escrow_given_name WHERE item_uid=91001") == 0,
+          "economy_escrow_given_name cleaned after purchase restore");
+    }
+  }
+
+  private static void testCostConfigTableSchemaAndVerifiedFlow(Path tmpDir) throws Exception {
+    clearEquipGivenNameCostProps();
+    Path costDbPath = tmpDir.resolve("equip-given-name-cost-table.db");
+    EmbeddedChannel townCh = new EmbeddedChannel();
+    try (Database db = new Database(costDbPath.toString())) {
+      seedSchemaAndFixtures(db);
+      try (Connection conn = db.open()) {
+        P12EquipGivenNamePolicy.ensureCostConfigSchema(conn);
+        P12EquipGivenNamePolicy.ensureCostConfigSchema(conn);
+      }
+      check(queryInt(db,
+          "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_equip_given_name_cost'") == 1,
+          "ensureCostConfigSchema creates p12_equip_given_name_cost idempotently");
+      check(queryInt(db, "SELECT COUNT(*) FROM p12_equip_given_name_cost") == 0,
+          "ensureCostConfigSchema inserts zero fabricated cost rows");
+
+      Session sessionA = newOnlineSession("accA", 1, townCh, true, 100.0);
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      int scrollsBefore = ticketCount(db, 1, "Test_Equip_GivenName_Scroll");
+
+      // 1. Empty table -> still fail-closed ERR_COST_UNVERIFIED (7)
+      Map<String, Object> emptyTblRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "未验证拒绝"));
+      check(((Number) emptyTblRes.get("Result")).intValue() == 7,
+          "empty p12_equip_given_name_cost returns ERR_COST_UNVERIFIED (7)");
+
+      // 2. Unverified row (verified=0) -> still fail-closed ERR_COST_UNVERIFIED (7)
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO p12_equip_given_name_cost(cost_item_id, cost_item_count, cost_gold, verified, source_note) "
+                + "VALUES('Test_Equip_GivenName_Scroll', 1, 250, 0, 'unverified_draft')");
+      }
+      Map<String, Object> unverifiedRowRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "未核验拒绝"));
+      check(((Number) unverifiedRowRes.get("Result")).intValue() == 7,
+          "verified=0 row still returns ERR_COST_UNVERIFIED (7)");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+          "verified=0 rejection deducts zero gold");
+      check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore,
+          "verified=0 rejection deducts zero items");
+
+      // 3. Mark row verified=1 -> 0xF0A6 succeeds without JVM props, deducts cost, and persists given name
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE p12_equip_given_name_cost SET verified=1 WHERE source_note='unverified_draft'");
+      }
+      Map<String, Object> verifiedRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "原版刻名"));
+      check(((Number) verifiedRes.get("Result")).intValue() == 0,
+          "verified=1 cost config allows 0xF0A6 (Result == 0)");
+      check(((Number) verifiedRes.get("Serial")).intValue() == 7701,
+          "verified=1 0xF0A6 Serial == 7701");
+      check("原版刻名".equals(verifiedRes.get("GivenName")),
+          "verified=1 0xF0A6 GivenName == 原版刻名");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 250L,
+          "verified=1 0xF0A6 deducts 250 gold");
+      check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore - 1,
+          "verified=1 0xF0A6 deducts 1 scroll");
+      check("原版刻名".equals(queryString(db,
+          "SELECT given_name FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701")),
+          "verified=1 0xF0A6 persists given name in p12_equipment_given_name");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      clearEquipGivenNameCostProps();
+      townCh.finishAndReleaseAll();
     }
   }
 }

@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -21,11 +22,23 @@ import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-final class P12EquipGivenNamePolicy {
+public final class P12EquipGivenNamePolicy {
   public static final String COST_ITEM_ID_PROP = "jfzr.equipGivenName.costItemId";
   public static final String COST_ITEM_COUNT_PROP = "jfzr.equipGivenName.costItemCount";
   public static final String COST_GOLD_PROP = "jfzr.equipGivenName.costGold";
   public static final String COST_CONFIG_TABLE = "p12_equip_given_name_cost";
+
+  private static final String CREATE_COST_CONFIG_SQL =
+      "CREATE TABLE IF NOT EXISTS "
+          + COST_CONFIG_TABLE
+          + " ("
+          + "id INTEGER PRIMARY KEY, "
+          + "cost_item_id TEXT NOT NULL DEFAULT '', "
+          + "cost_item_count INTEGER NOT NULL DEFAULT 0 CHECK (cost_item_count >= 0), "
+          + "cost_gold INTEGER NOT NULL DEFAULT 0 CHECK (cost_gold >= 0), "
+          + "verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)), "
+          + "source_note TEXT NOT NULL DEFAULT '', "
+          + "updated_at INTEGER NOT NULL DEFAULT 0)";
 
   private static final Logger log = LoggerFactory.getLogger(P12EquipGivenNamePolicy.class);
   private static final Set<String> EQUIPPABLE_TABS = Set.of("EQUIPMENT_TAB", "AVATAR_TAB");
@@ -47,6 +60,16 @@ final class P12EquipGivenNamePolicy {
   private record StackRow(long rowId, int stackCount, int tab, int slotIndex) {}
 
   private P12EquipGivenNamePolicy() {}
+
+  /** Idempotently creates the cost config table without inserting any unverified default cost. */
+  public static void ensureCostConfigSchema(Connection conn) throws SQLException {
+    if (conn == null) {
+      return;
+    }
+    try (Statement st = conn.createStatement()) {
+      st.execute(CREATE_COST_CONFIG_SQL);
+    }
+  }
 
   static CostRule resolveVerifiedCost(P12WaveStateDao stateDao, int characterId, int serial) {
     CostRule fromProps = parseSystemPropertyCost();

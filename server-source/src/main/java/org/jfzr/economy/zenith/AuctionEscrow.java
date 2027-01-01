@@ -19,6 +19,7 @@ import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.economy.EscrowMetadataSnapshot;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
@@ -108,6 +109,7 @@ public final class AuctionEscrow {
     int remainder = stock.qty() - units;
     long escrowUid = remainder == 0 ? stock.uid() : ledger.split(stock.uid(), units);
     if (remainder == 0) {
+      EscrowMetadataSnapshot.capture(connection, owner, rowId, escrowUid);
       require(update(connection, """
           DELETE FROM character_inventory WHERE character_id=? AND id=? AND stack_count=? AND equipped=0
           """, owner, rowId, units) == 1);
@@ -342,6 +344,7 @@ public final class AuctionEscrow {
   }
 
   private static void forfeitOrphanMaterial(Connection conn, Lot lot, Stock stock) throws SQLException {
+    EscrowMetadataSnapshot.discard(conn, stock.uid());
     var ledger = new UnifiedGameLedgerRepository(
         conn, 0x9E6C, "auction:orphan-expire:" + lot.oid() + ":" + stock.qty());
     ledger.forfeitToOrphanEscrow(lot.account(), item(stock.definition()), stock.uid(), stock.qty());
@@ -447,12 +450,14 @@ public final class AuctionEscrow {
   private static void insertIntoSlot(
       Connection connection, long owner, Stock stock, long uid, int units, int slot)
       throws SQLException {
-    require(update(connection, """
+    long newRowId = scalar(connection, """
         INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
           item_id,item_row_id,grade,durability,stack_count,equipped,tab)
-        VALUES(?,?,?,?,?,?,?,?,?,?,0,?)
+        VALUES(?,?,?,?,?,?,?,?,?,?,0,?) RETURNING id
         """, owner, SlotKey.of(slot), slot, uid & 0xFFFFFFFFL, uid >>> 32, stock.definition(),
-        stock.catalog(), stock.grade(), stock.durability(), units, stock.tab()) == 1);
+        stock.catalog(), stock.grade(), stock.durability(), units, stock.tab());
+    require(newRowId > 0L);
+    EscrowMetadataSnapshot.restore(connection, owner, newRowId, uid);
   }
 
   private static int findFreeSlot(Connection connection, long owner, Stock stock) throws Exception {
