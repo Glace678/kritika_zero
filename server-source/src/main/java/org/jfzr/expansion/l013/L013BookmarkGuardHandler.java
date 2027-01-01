@@ -16,9 +16,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.CollectionPassiveService;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -31,6 +33,7 @@ public final class L013BookmarkGuardHandler {
   public static final int DEFAULT_MAX_BOOKMARKS = 50;
   public static final int DEFAULT_RATE_LIMIT_MAX_REQUESTS = 30;
   public static final long DEFAULT_RATE_LIMIT_WINDOW_MS = 1000L;
+  public static final int RATE_WINDOW_PRUNE_THRESHOLD = 4096;
 
   public enum RejectReason {
     NONE,
@@ -58,6 +61,7 @@ public final class L013BookmarkGuardHandler {
   private final long rateLimitWindowMs;
   private final Clock clock;
   private final ConcurrentHashMap<Long, ArrayDeque<Long>> rateWindows = new ConcurrentHashMap<>();
+  private final AtomicLong lastPruneMs = new AtomicLong(Long.MIN_VALUE);
 
   public L013BookmarkGuardHandler() {
     this(
@@ -98,6 +102,10 @@ public final class L013BookmarkGuardHandler {
 
   public void clearRateLimit(long accountId) {
     rateWindows.remove(accountId);
+  }
+
+  public int trackedRateWindowCount() {
+    return rateWindows.size();
   }
 
   public static String storageKey(CollectionPassiveService.Category category, String id) {
@@ -143,8 +151,14 @@ public final class L013BookmarkGuardHandler {
   public Packet handlePacket(
       Database db, long accountId, String resourceRoot, byte[] c2sPayload) throws SQLException {
     PacketReader reader = new PacketReader(c2sPayload);
-    String rawId = QuestCodec.readString(reader);
-    int flag = reader.u8();
+    String rawId;
+    int flag;
+    try {
+      rawId = QuestCodec.readString(reader);
+      flag = reader.u8();
+    } catch (IllegalArgumentException | IndexOutOfBoundsException malformed) {
+      return encodeReply(1, false, "");
+    }
     if (reader.remaining() != 0 || flag > 1) {
       return encodeReply(1, flag != 0, rawId);
     }
@@ -214,16 +228,48 @@ public final class L013BookmarkGuardHandler {
   private boolean allowRate(long accountId) {
     long now = clock.millis();
     long cutoff = now - rateLimitWindowMs;
-    ArrayDeque<Long> window = rateWindows.computeIfAbsent(accountId, ignored -> new ArrayDeque<>());
-    synchronized (window) {
-      while (!window.isEmpty() && window.peekFirst() <= cutoff) {
-        window.pollFirst();
-      }
-      if (window.size() >= rateLimitMaxRequests) {
-        return false;
-      }
-      window.addLast(now);
-      return true;
+    pruneExpiredWindowsIfNeeded(now, cutoff);
+    boolean[] allowed = new boolean[1];
+    rateWindows.compute(
+        accountId,
+        (ignored, existing) -> {
+          ArrayDeque<Long> window = existing == null ? new ArrayDeque<>() : existing;
+          pruneExpired(window, cutoff);
+          if (window.size() >= rateLimitMaxRequests) {
+            return window.isEmpty() ? null : window;
+          }
+          window.addLast(now);
+          allowed[0] = true;
+          return window;
+        });
+    return allowed[0];
+  }
+
+  private void pruneExpiredWindowsIfNeeded(long now, long cutoff) {
+    if (rateWindows.size() < RATE_WINDOW_PRUNE_THRESHOLD) {
+      return;
+    }
+    long prev = lastPruneMs.get();
+    long cooldown = Math.max(1L, rateLimitWindowMs / 2L);
+    if (prev != Long.MIN_VALUE && now >= prev && now - prev < cooldown) {
+      return;
+    }
+    if (!lastPruneMs.compareAndSet(prev, now)) {
+      return;
+    }
+    for (Long key : rateWindows.keySet()) {
+      rateWindows.computeIfPresent(
+          key,
+          (ignored, window) -> {
+            pruneExpired(window, cutoff);
+            return window.isEmpty() ? null : window;
+          });
+    }
+  }
+
+  private static void pruneExpired(ArrayDeque<Long> window, long cutoff) {
+    while (!window.isEmpty() && window.peekFirst() <= cutoff) {
+      window.pollFirst();
     }
   }
 
@@ -287,22 +333,15 @@ public final class L013BookmarkGuardHandler {
       String collectionId,
       boolean bookmarked)
       throws SQLException {
-    try (Connection conn = db.open()) {
-      conn.setAutoCommit(false);
-      try {
-        ensureBookmarkTable(conn);
-        Outcome outcome =
-            bookmarked
-                ? insertIfWithinCap(conn, accountId, key, legacyKey, collectionId)
-                : deleteIdempotent(conn, accountId, key, legacyKey, collectionId);
-        conn.commit();
-        return outcome;
-      } catch (SQLException failure) {
-        rollbackQuietly(conn, failure);
-        throw failure;
-      } finally {
-        conn.setAutoCommit(true);
-      }
+    try (Connection conn = db.open();
+        WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+      ensureBookmarkTable(conn);
+      Outcome outcome =
+          bookmarked
+              ? insertIfWithinCap(conn, accountId, key, legacyKey, collectionId)
+              : deleteIdempotent(conn, accountId, key, legacyKey, collectionId);
+      txn.commit();
+      return outcome;
     }
   }
 
@@ -390,14 +429,6 @@ public final class L013BookmarkGuardHandler {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
-    }
-  }
-
-  private static void rollbackQuietly(Connection conn, SQLException primary) {
-    try {
-      conn.rollback();
-    } catch (SQLException rollbackError) {
-      primary.addSuppressed(rollbackError);
     }
   }
 
