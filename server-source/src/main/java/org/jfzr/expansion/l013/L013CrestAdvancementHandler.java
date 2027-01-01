@@ -7,6 +7,7 @@ package org.jfzr.expansion.l013;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,6 +45,7 @@ public final class L013CrestAdvancementHandler {
       Set.of(OP_ENHANCE_CREST, OP_GROWTH_CREST, OP_GROWTH_RESET_CREST);
 
   private static final Logger LOG = LoggerFactory.getLogger(L013CrestAdvancementHandler.class);
+  private static final int[] EMPTY_DELTAS = new int[0];
   private static final ConcurrentHashMap<Long, ReentrantLock> ACCOUNT_LOCKS =
       new ConcurrentHashMap<>();
 
@@ -69,11 +71,17 @@ public final class L013CrestAdvancementHandler {
     }
   }
 
+  private record StepResult(
+      CrestState after, int deltaEnhance, int deltaGrowthSum, int[] stepDeltas) {}
+
   private record TxOutcome(
       long accountId,
       String crestId,
       int enhanceLevel,
       int[] slotGrowths,
+      int deltaEnhance,
+      int deltaGrowthSum,
+      int[] stepDeltas,
       long statusRevision) {}
 
   private L013CrestAdvancementHandler() {}
@@ -157,7 +165,14 @@ public final class L013CrestAdvancementHandler {
               outcome.statusRevision(),
               gameContext,
               session);
-      Packet reply = encodeReply(request, STATUS_OK, outcome.crestId(), outcome.enhanceLevel(), outcome.slotGrowths());
+      Packet reply =
+          encodeReply(
+              request,
+              STATUS_OK,
+              outcome.crestId(),
+              outcome.deltaEnhance(),
+              outcome.deltaGrowthSum(),
+              outcome.stepDeltas());
       return new DispatchResult(
           STATUS_OK,
           "OK",
@@ -167,7 +182,7 @@ public final class L013CrestAdvancementHandler {
           outcome.statusRevision(),
           signal);
     } catch (RejectionException rejected) {
-      Packet reply = encodeReply(request, rejected.status, crestId, 0, new int[L013CrestCurveTable.SLOT_COUNT]);
+      Packet reply = encodeReply(request, rejected.status, crestId, 0, 0, EMPTY_DELTAS);
       return new DispatchResult(
           rejected.status,
           rejected.getMessage(),
@@ -178,7 +193,7 @@ public final class L013CrestAdvancementHandler {
           null);
     } catch (IllegalArgumentException badArg) {
       int code = classifyIllegalArgument(badArg.getMessage());
-      Packet reply = encodeReply(request, code, crestId, 0, new int[L013CrestCurveTable.SLOT_COUNT]);
+      Packet reply = encodeReply(request, code, crestId, 0, 0, EMPTY_DELTAS);
       return new DispatchResult(
           code, badArg.getMessage(), reply, 0, new int[L013CrestCurveTable.SLOT_COUNT], 0L, null);
     } catch (SQLException sqlEx) {
@@ -213,7 +228,7 @@ public final class L013CrestAdvancementHandler {
       CrestState before = L013CrestStore.loadState(conn, accountId, meta.crestId(), meta.starTier());
       long revBefore = L013StatusRevisionHook.readRevision(conn, characterId);
       long nowSec = clock.instant().getEpochSecond();
-      CrestState after =
+      StepResult step =
           switch (op) {
             case OP_ENHANCE_CREST -> handleEnhance(conn, characterId, request, meta, before, requestKey, nowSec);
             case OP_GROWTH_CREST -> handleGrowth(conn, characterId, request, meta, before, requestKey, nowSec);
@@ -224,11 +239,19 @@ public final class L013CrestAdvancementHandler {
           L013StatusRevisionHook.ensureRevisionIncrementedInTxn(
               conn, accountId, characterId, revBefore);
       tx.commit();
-      return new TxOutcome(accountId, meta.crestId(), after.enhanceLevel(), after.slotGrowths(), rev);
+      return new TxOutcome(
+          accountId,
+          meta.crestId(),
+          step.after().enhanceLevel(),
+          step.after().slotGrowths(),
+          step.deltaEnhance(),
+          step.deltaGrowthSum(),
+          step.stepDeltas(),
+          rev);
     }
   }
 
-  private static CrestState handleEnhance(
+  private static StepResult handleEnhance(
       Connection conn,
       long characterId,
       Phase9Wire.Request request,
@@ -260,10 +283,11 @@ public final class L013CrestAdvancementHandler {
     L013CrestStore.recordAudit(
         conn, characterId, OP_ENHANCE_CREST, requestKey, before, after,
         cost.goldCost(), goldAfter, matSummary, materials, 0, 0L, nowSec);
-    return after;
+    int deltaEnhance = after.enhanceLevel() - before.enhanceLevel();
+    return new StepResult(after, deltaEnhance, 0, EMPTY_DELTAS);
   }
 
-  private static CrestState handleGrowth(
+  private static StepResult handleGrowth(
       Connection conn,
       long characterId,
       Phase9Wire.Request request,
@@ -296,10 +320,13 @@ public final class L013CrestAdvancementHandler {
     L013CrestStore.recordAudit(
         conn, characterId, OP_GROWTH_CREST, requestKey, before, after,
         cost.goldCost(), goldAfter, matSummary, List.of(), cost.essenceCount(), essenceAfter, nowSec);
-    return after;
+    int[] stepDeltas = new int[steps];
+    Arrays.fill(stepDeltas, 1);
+    int deltaGrowthSum = cost.toGrowth() - currentSlotVal;
+    return new StepResult(after, 0, deltaGrowthSum, stepDeltas);
   }
 
-  private static CrestState handleReset(
+  private static StepResult handleReset(
       Connection conn,
       long characterId,
       CrestMeta meta,
@@ -320,33 +347,31 @@ public final class L013CrestAdvancementHandler {
     L013CrestStore.recordAudit(
         conn, characterId, OP_GROWTH_RESET_CREST, requestKey, before, after,
         resetGold, goldAfter, "reset_growth", List.of(), 0, 0L, nowSec);
-    return after;
+    return new StepResult(after, 0, 0, EMPTY_DELTAS);
   }
 
   private static Packet encodeReply(
       Phase9Wire.Request request,
       int status,
       String crestId,
-      int enhanceLevel,
-      int[] slotGrowths) {
+      int deltaEnhance,
+      int deltaGrowthSum,
+      int[] stepDeltas) {
     int op = request.shape().opcode();
     String safeCrest = crestId == null ? "" : crestId;
     PacketWriter out = new PacketWriter();
     out.u32(status);
     Phase9Wire.wide(out, safeCrest);
     if (op == OP_ENHANCE_CREST) {
-      out.u32(status == STATUS_OK ? enhanceLevel : 0);
+      out.u32(status == STATUS_OK ? deltaEnhance : 0);
     } else if (op == OP_GROWTH_CREST) {
-      int total = 0;
-      for (int v : slotGrowths) {
-        total += v;
-      }
-      int slotCount = slotGrowths.length;
-      out.u32(status == STATUS_OK ? total : 0);
-      out.u32(slotCount);
-      out.fieldTag("DetailGrowthRate").u16(Phase8EconomyCodec.ARRAY_TAG).u32(slotCount);
-      for (int v : slotGrowths) {
-        out.u32(status == STATUS_OK ? v : 0);
+      int[] deltas = (status == STATUS_OK && stepDeltas != null) ? stepDeltas : EMPTY_DELTAS;
+      int total = status == STATUS_OK ? deltaGrowthSum : 0;
+      out.u32(total);
+      out.u32(deltas.length);
+      out.fieldTag("DetailGrowthRate").u16(Phase8EconomyCodec.ARRAY_TAG).u32(deltas.length);
+      for (int delta : deltas) {
+        out.u32(delta);
       }
     }
     return new Packet(request.shape().response(), out.toByteArray());
