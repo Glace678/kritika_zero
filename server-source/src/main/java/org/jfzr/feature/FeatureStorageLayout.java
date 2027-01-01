@@ -7,6 +7,8 @@ package org.jfzr.feature;
 import static org.jfzr.feature.FeatureSchema.log;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.util.Set;
+import org.jfzr.data.EquipmentMigration;
 
 final class FeatureStorageLayout {
   private FeatureStorageLayout() {}
@@ -102,10 +104,11 @@ final class FeatureStorageLayout {
       addMissing(ddl, "account",
           "bound_cash_point INTEGER NOT NULL DEFAULT 0",
           "daily_time TEXT");
-      addMissing(ddl, "character_inventory",
+      var inventoryColumns = addMissing(ddl, "character_inventory",
           "option_choice TEXT",
           "expire_time TEXT",
           "tab INTEGER NOT NULL DEFAULT 0");
+      EquipmentMigration.ensureBagSlotsIndex(ddl, inventoryColumns);
       addMissing(ddl, "account_vip",
           "noble_ticket_expire TEXT");
       addMissing(ddl, "game_character",
@@ -159,7 +162,8 @@ final class FeatureStorageLayout {
           "is_new INTEGER NOT NULL DEFAULT 0");
   }
 
-  private static void addMissing(Statement ddl, String table, String... definitions) throws Exception {
+  private static Set<String> addMissing(Statement ddl, String table, String... definitions)
+      throws Exception {
     var existing = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
     try (var rows = ddl.executeQuery("PRAGMA table_info(" + table + ")")) {
       while (rows.next()) {
@@ -173,5 +177,6 @@ final class FeatureStorageLayout {
         log.info("[feature] {}.{} 已新增", table, column);
       }
     }
+    return existing;
   }
 }

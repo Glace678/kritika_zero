@@ -73,3 +73,6 @@ RankingPersistenceService 保留现有公开记录和入口。先按业务分发
 
 ### 宠物状态何时复制
 PetInstance 的出生、成长、外形、天赋、状态百分比和召唤标记各有一个具名复制方法；业务只写改变的字段，保留同一实例的主人、序列和其余状态。两种孵化路径共用同一条 INSERT 和影响行数校验。服务内配置和商店桥接的扣费边界不同，不能把两处合并成重复收费；历史静态表可选、正常新库必需的差异也应保留。
+
+### 旧背包首次启动即能按槽位查询
+EquipmentMigration 在槽位字段齐全时安装四列索引；旧存档的 tab 要到 FeatureStorageLayout 才补上，因此后者从同一次列检查得到完整字段后也调用同一索引定义。不要提前虚构页签，也不应让玩家重启两遍才出现索引。LegacySaveMigrationMatrixTest 统一覆盖十代存档与两个独立背包夹具；L124LegacySchemaCompatMatrixTest 保留装备耐久缺列的独立契约。

@@ -299,11 +299,7 @@ public final class EquipmentMigration {
     }
 
     try (Statement statement2 = connection.createStatement()) {
-      // A complete bag can use its covering index. Never invent a tab for populated legacy rows.
-      if (inventoryColumns.containsAll(java.util.Set.of("character_id", "tab", "equipped", "slot_index"))) {
-        statement2.execute("CREATE INDEX IF NOT EXISTS idx_inventory_bag_slots"
-            + " ON character_inventory(character_id,tab,equipped,slot_index)");
-      }
+      ensureBagSlotsIndex(statement2, inventoryColumns);
       statement2.execute(
           ("CREATE INDEX IF NOT EXISTS idx_inventory_equipment_definition ON "
               + "character_inventory(character_id,item_id)"));
@@ -314,6 +310,15 @@ public final class EquipmentMigration {
     }
 
     InventorySerialAllocator.ensureSchema(connection);
+  }
+
+  // Character inventory gains tab in the feature migration on legacy saves.
+  public static void ensureBagSlotsIndex(Statement ddl, java.util.Set<String> columns)
+      throws java.sql.SQLException {
+    if (columns.containsAll(java.util.Set.of("character_id", "tab", "equipped", "slot_index"))) {
+      ddl.execute("CREATE INDEX IF NOT EXISTS idx_inventory_bag_slots"
+          + " ON character_inventory(character_id,tab,equipped,slot_index)");
+    }
   }
 
   private static void rewriteLegacyEquipmentAliases(Connection connection) throws Exception {

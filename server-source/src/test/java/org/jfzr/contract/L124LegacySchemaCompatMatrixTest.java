@@ -1,8 +1,4 @@
-/* 【模块职责】在 L124 契约矩阵中固化精简 ItemInfo 缺 EquipInfo_MaxDurability 导致的升级诊断断言。
- * 【上游入口与下游输出】独立 main 入口；加载 l124_v02_legacy_inventory_no_tab.sql 到临时 SQLite 库并调用 Database.applySchema() 与 EquipmentMigration.apply()。
- * 【线程模型与不变量】仅操作临时目录中的合成旧库；验证 Pass 1 与 Pass 2 稳定抛出精确缺列诊断，且角色与背包资产 0 丢失。
- * 【安全修改指南（供人类与轻量 AI 阅读）】不修改生产代码；若未来生产侧修复 EquipmentInstances.java，按失败提示切换为全绿 PASS 断言。
- */
+// Historical bags and equipment durability: two starts per fixture, never live player data.
 package org.jfzr.contract;
 
 import java.io.IOException;
@@ -21,12 +17,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import org.jfzr.balance.SoloQuality;
+import org.jfzr.feature.FeatureSchema;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
 
 public final class L124LegacySchemaCompatMatrixTest {
-  private static final String FIXTURE_RESOURCE =
-      "/contract/legacy_schemas/l124_v02_legacy_inventory_no_tab.sql";
   private static final String EXPECTED_SQL_ERROR = "no such column: i.EquipInfo_MaxDurability";
   private static final long LEGACY_CHARACTER_ID = 101L;
   private static final long LEGACY_EQUIP_ID = 9001L;
@@ -55,9 +52,9 @@ public final class L124LegacySchemaCompatMatrixTest {
   }
 
   private static void verifyV02MissingDurabilityDiagnostic(Path fixtureDb) throws Exception {
-    String fixtureSql = loadFixtureSql();
+    String fixtureSql = loadFixtureSql("l124_v02_legacy_inventory_no_tab.sql");
     try (Database db = new Database(fixtureDb.toString())) {
-      executeSqlScript(db, fixtureSql);
+      seedFixture(db, fixtureSql);
       assertPreMigrationLegacyShape(db);
       assertAssetsIntact(db, "pre-migration");
 
@@ -95,44 +92,17 @@ public final class L124LegacySchemaCompatMatrixTest {
         "l124_v02 character_equipment must omit instance_id column");
   }
 
-  private static void assertMissingDurabilityFailure(Database db, String passLabel) {
-    IllegalStateException caught = null;
+  private static void assertMissingDurabilityFailure(Database db, String pass) {
     try {
       EquipmentMigration.apply(db);
-    } catch (IllegalStateException expected) {
-      caught = expected;
+    } catch (IllegalStateException failure) {
+      require(failure.getMessage().contains("Read equipment snapshot failed: " + LEGACY_CHARACTER_ID),
+          pass + ": " + failure);
+      SQLException sql = findSqlCause(failure);
+      require(sql != null && sql.getMessage().contains(EXPECTED_SQL_ERROR), pass + ": " + sql);
+      return;
     }
-
-    if (caught == null) {
-      throw new AssertionError(
-          passLabel
-              + ": EquipmentMigration.apply() unexpectedly succeeded on minimal ItemInfo without"
-              + " EquipInfo_MaxDurability. If EquipmentInstances.java has been fixed in production"
-              + " to probe EquipInfo_MaxDurability with a fallback, switch"
-              + " L124LegacySchemaCompatMatrixTest to full green PASS assertions.");
-    }
-
-    String outerMessage = caught.getMessage() == null ? "" : caught.getMessage();
-    require(
-        outerMessage.contains("Read equipment snapshot failed: " + LEGACY_CHARACTER_ID),
-        passLabel
-            + ": expected EquipmentDao.snapshot failure for character "
-            + LEGACY_CHARACTER_ID
-            + ", got: "
-            + outerMessage);
-
-    SQLException sqlCause = findSqlCause(caught);
-    require(
-        sqlCause != null,
-        passLabel + ": expected SQLException in cause chain, got: " + caught.getCause());
-    String sqlMessage = sqlCause.getMessage() == null ? "" : sqlCause.getMessage();
-    require(
-        sqlMessage.contains(EXPECTED_SQL_ERROR),
-        passLabel
-            + ": expected diagnostic '"
-            + EXPECTED_SQL_ERROR
-            + "', got: "
-            + sqlMessage);
+    throw new AssertionError(pass + ": accepted ItemInfo without EquipInfo_MaxDurability");
   }
 
   private static void assertPhase1CommittedBeforeSnapshotFailure(Database db) throws SQLException {
@@ -234,53 +204,6 @@ public final class L124LegacySchemaCompatMatrixTest {
     }
   }
 
-  private static String loadFixtureSql() throws IOException {
-    try (InputStream stream =
-        L124LegacySchemaCompatMatrixTest.class.getResourceAsStream(FIXTURE_RESOURCE)) {
-      if (stream != null) {
-        return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-      }
-    }
-    List<Path> candidates =
-        List.of(
-            Path.of("src/test/resources" + FIXTURE_RESOURCE),
-            Path.of("server-source/src/test/resources" + FIXTURE_RESOURCE));
-    for (Path candidate : candidates) {
-      if (Files.isRegularFile(candidate)) {
-        return Files.readString(candidate, StandardCharsets.UTF_8);
-      }
-    }
-    throw new IllegalStateException("Cannot locate fixture resource: " + FIXTURE_RESOURCE);
-  }
-
-  private static void executeSqlScript(Database db, String script) throws SQLException {
-    List<String> statements = splitSimpleSql(script);
-    try (Connection conn = db.open();
-        Statement stmt = conn.createStatement()) {
-      for (String sql : statements) {
-        stmt.execute(sql);
-      }
-    }
-  }
-
-  private static List<String> splitSimpleSql(String script) {
-    StringBuilder cleaned = new StringBuilder();
-    for (String line : script.split("\\R")) {
-      String trimmed = line.trim();
-      if (!trimmed.startsWith("--")) {
-        cleaned.append(line).append('\n');
-      }
-    }
-    List<String> statements = new ArrayList<>();
-    for (String raw : cleaned.toString().split(";")) {
-      String sql = raw.trim();
-      if (!sql.isEmpty()) {
-        statements.add(sql);
-      }
-    }
-    return statements;
-  }
-
   private static Set<String> tableColumns(Database db, String tableName) throws SQLException {
     Set<String> cols = new HashSet<>();
     try (Connection conn = db.open();
@@ -304,13 +227,205 @@ public final class L124LegacySchemaCompatMatrixTest {
     return null;
   }
 
-  private static void deleteDbFiles(Path dbFile) throws IOException {
+  static void verifyBagUpgrade(Path dir, String fixture, int rows, int nonzeroTabs)
+      throws Exception {
+    var path = dir.resolve(fixture + ".db");
+    boolean modern = nonzeroTabs != 0;
+    try {
+      List<List<Object>> items;
+      try (var db = new Database(path.toString())) {
+        seedFixture(db, loadFixtureSql(fixture));
+        seedBagStaticInputs(db);
+        for (String col : List.of("tab", "enhance_level", "option_choice", "expire_time")) {
+          require(hasColumn(db, "character_inventory", col) == modern, fixture + " original " + col);
+        }
+        require(!captureIndexes(db).contains("idx_inventory_bag_slots"), fixture + " preexisting index");
+        items = bagRows(db, modern);
+        require(items.size() == rows, fixture + " original item count");
+      }
+      Set<String> firstIndexes = Set.of();
+      for (int start = 1; start <= 2; start++) {
+        try (var db = new Database(path.toString())) {
+          db.applySchema();
+          SoloQuality.activate(db);
+          EquipmentMigration.apply(db, null);
+          seedBagPrerequisites(db);
+          FeatureSchema.apply(db, null);
+          for (String col : List.of("tab", "enhance_level", "option_choice", "expire_time")) {
+            require(hasColumn(db, "character_inventory", col), fixture + " missing " + col);
+          }
+          var indexes = captureIndexes(db);
+          require(indexes.containsAll(Set.of("idx_inventory_bag_slots", "idx_inventory_item_serial",
+              "idx_inventory_equipment_definition")), fixture + " first-start bag indexes: " + indexes);
+          if (start == 2) checkStableIndexes(firstIndexes, indexes, fixture);
+          firstIndexes = indexes;
+          String columns = queryString(db, "SELECT group_concat(name,',') FROM "
+              + "(SELECT name FROM pragma_index_info('idx_inventory_bag_slots') ORDER BY seqno)");
+          require("character_id,tab,equipped,slot_index".equals(columns), fixture + " index: " + columns);
+          String plan = queryPlan(db);
+          require(plan.contains("SEARCH") && plan.contains("idx_inventory_bag_slots"), fixture + ": " + plan);
+          require(items.equals(bagRows(db, modern)), fixture + " item data changed");
+          require(queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE tab<>0") == nonzeroTabs,
+              fixture + " changed bag pages");
+          System.out.printf("[BAG] %s pass=%d rows=%d nonzero_tabs=%d plan=%s%n",
+              fixture, start, rows, nonzeroTabs, plan);
+        }
+      }
+    } finally {
+      deleteDbFiles(path);
+    }
+  }
+
+  private static List<List<Object>> bagRows(Database db, boolean modern) throws SQLException {
+    var sql = "SELECT character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped";
+    if (modern) sql += ",enhance_level,option_choice,expire_time,tab";
+    var rows = new ArrayList<List<Object>>();
+    try (var conn = db.open(); var stmt = conn.createStatement();
+        var rs = stmt.executeQuery(sql + " FROM character_inventory ORDER BY item_serial,slot_index")) {
+      int fields = rs.getMetaData().getColumnCount();
+      while (rs.next()) {
+        var row = new ArrayList<>();
+        for (int col = 1; col <= fields; col++) row.add(rs.getObject(col));
+        rows.add(row);
+      }
+    }
+    return rows;
+  }
+
+  private static String queryPlan(Database db) throws SQLException {
+    String sql = "EXPLAIN QUERY PLAN SELECT slot_index FROM character_inventory "
+        + "WHERE character_id=? AND tab=? AND equipped=? AND slot_index=?";
+    try (var conn = db.open(); var stmt = conn.prepareStatement(sql)) {
+      for (int i = 1; i <= 4; i++) stmt.setInt(i, 0);
+      try (var rows = stmt.executeQuery()) {
+        require(rows.next(), "SQLite returned no plan for bag-slot lookup");
+        return rows.getString("detail");
+      }
+    }
+  }
+
+  private static void seedBagPrerequisites(Database db) throws SQLException {
+    // 独立契约测试无完整客户端 XML，仅补齐 FeatureSchema 触发器依赖的 GameplayMigration 前置表。
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY,"
+              + "business_day TEXT NOT NULL,base_spent INTEGER NOT NULL DEFAULT 0"
+              + " CHECK(base_spent>=0),membership_spent INTEGER NOT NULL DEFAULT 0"
+              + " CHECK(membership_spent>=0))");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER NOT NULL,"
+              + "quest_id TEXT NOT NULL,status_key TEXT NOT NULL,value REAL NOT NULL DEFAULT 0,"
+              + "PRIMARY KEY(character_id,quest_id,status_key))");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "name TEXT NOT NULL UNIQUE,level INTEGER NOT NULL DEFAULT 1,"
+              + "novice INTEGER NOT NULL DEFAULT 0)");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS guild_member(guild_id INTEGER NOT NULL,"
+              + "character_id INTEGER NOT NULL,PRIMARY KEY(guild_id,character_id))");
+
+    }
+  }
+
+  // The reference catalog precedes startup. Installing these inputs during pass one
+  // would shift their unrelated ItemInfo indexes to pass two and create an artificial drift.
+  private static void seedBagStaticInputs(Database db) throws SQLException {
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS CashOptionTable(row_id INTEGER PRIMARY KEY,"
+              + "Id TEXT,CashOptionId TEXT,Item_row_id INTEGER)");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY,"
+              + "Id TEXT,Name_cn TEXT,Grade TEXT,EquipInfo_EquipPart TEXT,src_file TEXT)");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS ItemPackageInfo(row_id INTEGER PRIMARY KEY,Id TEXT)");
+    }
+  }
+
+  static void seedFixture(Database db, String sql) throws SQLException {
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement()) {
+      conn.setAutoCommit(false);
+      // These fixture files contain flat DDL/DML and whole-line SQL comments.
+      var statements = sql.lines().filter(line -> !line.stripLeading().startsWith("--"))
+          .collect(java.util.stream.Collectors.joining("\n"));
+      for (String statement : statements.split(";")) {
+        if (!statement.isBlank()) stmt.execute(statement);
+      }
+      conn.commit();
+    }
+  }
+
+  static String loadFixtureSql(String name) throws Exception {
+    try (var in = L124LegacySchemaCompatMatrixTest.class.getResourceAsStream("/contract/legacy_schemas/" + name)) {
+      if (in != null) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    }
+    for (var dir : List.of(Path.of("server-source/src/test/resources"), Path.of("src/test/resources"))) {
+      var file = dir.resolve("contract/legacy_schemas").resolve(name);
+      if (Files.isRegularFile(file)) return Files.readString(file);
+    }
+    throw new IllegalStateException("Missing legacy fixture: " + name);
+  }
+
+  static boolean hasColumn(Database db, String table, String col) throws SQLException {
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        if (col.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static Set<String> captureIndexes(Database db) throws SQLException {
+    Set<String> out = new TreeSet<>();
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name")) {
+      while (rs.next()) {
+        out.add(rs.getString(1));
+      }
+    }
+    return out;
+  }
+
+  static long queryLong(Database db, String sql) throws SQLException {
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  static String queryString(Database db, String sql) throws SQLException {
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery(sql)) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  static void checkStableIndexes(Set<String> first, Set<String> second, String tag) {
+    if (first.equals(second)) return;
+    var added = new TreeSet<>(second);
+    added.removeAll(first);
+    var dropped = new TreeSet<>(first);
+    dropped.removeAll(second);
+    throw new AssertionError(tag + " restart index changes: added=" + added + ", removed=" + dropped);
+  }
+
+  static void deleteDbFiles(Path dbFile) throws IOException {
     Files.deleteIfExists(dbFile);
     Files.deleteIfExists(Path.of(dbFile + "-wal"));
     Files.deleteIfExists(Path.of(dbFile + "-shm"));
   }
 
-  private static void require(boolean condition, String message) {
+  static void require(boolean condition, String message) {
     if (!condition) {
       throw new AssertionError(message);
     }
