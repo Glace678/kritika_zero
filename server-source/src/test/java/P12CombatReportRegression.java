@@ -1174,6 +1174,7 @@ public final class P12CombatReportRegression {
       FairPlayReportBridge.clear(normal);
       FairPlayReportBridge.clear(cheater1);
       FairPlayReportBridge.clear(cheater2);
+      FairPlayReportBridge.clearArchivedTelemetry();
       if (prevSampling == null) {
         System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
       } else {
@@ -2390,6 +2391,7 @@ public final class P12CombatReportRegression {
 
     Session playerA = new Session("p12-lifecycle-a", null, Stage.GAME);
     playerA.playerSerial(801);
+    playerA.dungeonRunId("p12-lifecycle-run");
     Session playerB = new Session("p12-lifecycle-b", null, Stage.GAME);
     playerB.playerSerial(802);
     Session unselected = new Session("p12-lifecycle-zero", null, Stage.GAME);
@@ -2763,7 +2765,7 @@ public final class P12CombatReportRegression {
       check(
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP,
           "SEC-01 3C second 50% heal within 2s triggers HP");
-      check(session.combatPlayerHp() == 6_000.0, "SEC-01 3C second 50% heal blocked");
+      check(session.combatPlayerHp() == 1_000.0, "SEC-01 3C heal reports preserve authoritative HP");
 
       int[] serials = new int[20];
       int[] deltas = new int[20];
@@ -3216,11 +3218,11 @@ public final class P12CombatReportRegression {
         P12CombatReports.handle(
             db,
             session,
-            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 1200f, 0f, 800f)),
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 350f, 0f, 300f)),
             buffs,
             null);
-        check(session.scenePosition()[0] == 1200.0F, "合法复活后的 0x0968 应应用重生 X 坐标");
-        check(session.scenePosition()[2] == 800.0F, "合法复活后的 0x0968 应应用重生 Z 坐标");
+        check(session.scenePosition()[0] == 350.0F, "合法复活后的 0x0968 应应用重生 X 坐标");
+        check(session.scenePosition()[2] == 300.0F, "合法复活后的 0x0968 应应用重生 Z 坐标");
         check(!P12CombatReports.stateOf(session).dead, "合法复活后的 0x0968 应清零 state.dead");
         check(
             !P12CombatReports.stateOf(session).rebirthAuthorized,
@@ -3236,10 +3238,10 @@ public final class P12CombatReportRegression {
         P12CombatReports.handle(
             db,
             session,
-            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 2400f, 0f, 900f)),
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 450f, 0f, 350f)),
             buffs,
             null);
-        check(session.scenePosition()[0] == 1200.0F, "二次重放 0x0968 不应覆盖坐标");
+        check(session.scenePosition()[0] == 350.0F, "二次重放 0x0968 不应覆盖坐标");
         check(
             FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
             "二次重放 0x0968 应记录 DISCONTINUITY 风控");
@@ -3263,10 +3265,10 @@ public final class P12CombatReportRegression {
         P12CombatReports.handle(
             db,
             session,
-            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 1800f, 0f, 600f)),
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 600f, 0f, 450f)),
             buffs,
             null);
-        check(session.scenePosition()[0] == 1800.0F, "严格令牌模式下合法 0x0968 应生效");
+        check(session.scenePosition()[0] == 600.0F, "严格令牌模式下合法 0x0968 应生效");
         check(!P12CombatReports.stateOf(session).dead, "严格令牌模式下合法 0x0968 应清零 state.dead");
         check(
             !P12CombatReports.stateOf(session).rebirthAuthorized,
@@ -3291,7 +3293,7 @@ public final class P12CombatReportRegression {
             buffs,
             null);
         check(P12CombatReports.stateOf(session).dead, "ReviveDao.claim 拒绝后的 0x0968 不应清零 dead");
-        check(session.scenePosition()[0] == 1800.0F, "ReviveDao.claim 拒绝后的 0x0968 不应更新坐标");
+        check(session.scenePosition()[0] == 600.0F, "ReviveDao.claim 拒绝后的 0x0968 不应更新坐标");
         check(
             FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
             "ReviveDao.claim 拒绝后的 0x0968 应触发 DISCONTINUITY 风控");
@@ -4743,8 +4745,19 @@ public final class P12CombatReportRegression {
       check(state.activeProjectiles.contains(777), "dead OP_RENEW_SECTOR preserves activeProjectiles");
       check(watchableRoomState(db, roomNumber) == null, "dead OP_RENEW_SECTOR does not write DB");
 
-      // Active dungeon with uninitialized HP (-1.0): OP_RENEW_SECTOR accepted
+      // Active dungeon with uninitialized HP (-1.0): OP_LOCAL_DEAD rejected, OP_RENEW_SECTOR accepted
       session.combatPlayerHp(-1.0);
+      try (BuffTickScheduler uninitBuffs = new BuffTickScheduler(null, null)) {
+        long uninitNow = System.currentTimeMillis();
+        uninitBuffs.addFloor(testFloor(8080, 91, uninitNow + 60_000L));
+        P12CombatReports.handle(
+            db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), uninitBuffs, null);
+        check(!state.dead, "uninitialized HP (-1.0) OP_LOCAL_DEAD keeps dead=false");
+        check(state.deathPosition == null, "uninitialized HP (-1.0) OP_LOCAL_DEAD leaves deathPosition null");
+        check(
+            uninitBuffs.activeFloors(uninitNow).size() == 1,
+            "uninitialized HP (-1.0) OP_LOCAL_DEAD does not clear floors");
+      }
       P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
       check(state.sectorRenewals == 1, "uninitialized HP (-1.0) OP_RENEW_SECTOR accepted");
       check(state.activeProjectiles.isEmpty(), "accepted OP_RENEW_SECTOR clears activeProjectiles");
@@ -4786,6 +4799,44 @@ public final class P12CombatReportRegression {
       P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
       check(state.stageFailed && "CLOSED".equals(watchableRoomState(db, roomNumber)),
           "new dungeonRunId accepts OP_STAGE_FAIL and closes watchable room");
+
+      // Unbound session (playerSerial <= 0) must not update lastPosition / scenePosition via OP_POSITION_SYNC
+      Session unbound = new Session("p12-unbound-pos-session", null, Stage.GAME);
+      unbound.playerSerial(0);
+      unbound.scenePosition(new float[] {10f, 0f, 20f});
+      try {
+        P12CombatReports.handle(
+            db,
+            unbound,
+            new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(0, 123f, 0f, 456f, 2000)),
+            null,
+            null);
+        check(
+            P12CombatReports.stateOf(unbound).lastPosition[0] == 0f
+                && unbound.scenePosition()[0] == 10f,
+            "playerSerial <= 0 OP_POSITION_SYNC does not update lastPosition or scenePosition");
+      } finally {
+        P12CombatReports.clearState(unbound);
+      }
+
+      // OP_PROJ_BOUND enforces hard capacity cap on activeProjectiles
+      state.activeProjectiles.clear();
+      int batchSize = 256;
+      for (int batch = 0; batch < 5; batch++) {
+        int[] serials = new int[batchSize];
+        for (int i = 0; i < batchSize; i++) {
+          serials[i] = 100_000 + batch * batchSize + i;
+        }
+        P12CombatReports.handle(
+            db,
+            session,
+            new Packet(P12CombatReports.OP_PROJ_BOUND, projectileSerialListBody(serials)),
+            null,
+            null);
+      }
+      check(
+          state.activeProjectiles.size() == P12CombatReports.MAX_ACTIVE_PROJECTILES,
+          "OP_PROJ_BOUND caps activeProjectiles at MAX_ACTIVE_PROJECTILES");
     } finally {
       P12CombatReports.clearState(session);
       org.jfzr.feature.P12WaveRouter.shutdownBatchEngine(db);
@@ -4916,6 +4967,7 @@ public final class P12CombatReportRegression {
           "OP_REBIRTH_POS does not overwrite NPC geometry");
 
       // 3. 0% critical hit from in front of turned NPC -> critical=false, backAttack=false.
+      Thread.sleep(110L);
       session.actorStatusValues(Map.of("AttackPower", 100.0, "CriticalBonusRate", 0.0));
       List<Packet> nonCritFrontPackets = new ArrayList<>();
       int appliedNonCrit =
@@ -4945,6 +4997,7 @@ public final class P12CombatReportRegression {
           "flanking behind moved NPC facing -X restores behind=true");
 
       // Lethal guaranteed critical back-attack -> critical=true, backAttack=true, hitFlags=1.
+      Thread.sleep(110L);
       session.actorStatusValues(Map.of("AttackPower", 5000.0, "CriticalBonusRate", 1.0));
       List<Packet> lethalPackets = new ArrayList<>();
       int appliedLethal =
@@ -5046,6 +5099,11 @@ public final class P12CombatReportRegression {
 
   private static org.jfzr.protocol.P12ConditionalS2cCodec.HitInfoEntry dispatchAndDecodeHit(
       StageCombatState room, Session session, int targetSerial, int attackerSerial) {
+    try {
+      Thread.sleep(110L);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
     List<Packet> sent = new ArrayList<>();
     int applied =
         room.onHitReport(
@@ -5506,6 +5564,7 @@ public final class P12CombatReportRegression {
     playerA.characterId(8101);
     playerA.account("c15_tester_a");
     playerA.playerSerial(8101);
+    playerA.dungeonRunId("p12-c15-run");
     playerA.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
     playerA.combatPlayerHp(300.0);
     playerA.combatPlayerMp(100.0);
