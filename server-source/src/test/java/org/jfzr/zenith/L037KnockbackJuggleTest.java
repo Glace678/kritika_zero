@@ -166,12 +166,80 @@ public final class L037KnockbackJuggleTest {
     check(rejectedNegativeJuggle, "负数 juggleCount 必须被拒绝");
   }
 
+  private static void testJuggleSaturationAndBoundaryProtection() {
+    // (a) 构造器对超大 juggleCount 饱和钳制为 MAX_JUGGLE_COUNT 且不抛异常
+    Motion saturated =
+        new Motion(new Vec(0.0, 1.0, 0.0), new Vec(0.0, 2.0, 0.0), 0.0, false, Integer.MAX_VALUE, false);
+    check(
+        saturated.juggleCount() == KnockbackLaunchSolver.MAX_JUGGLE_COUNT,
+        "Integer.MAX_VALUE juggleCount 必须饱和钳制为 MAX_JUGGLE_COUNT");
+
+    // (b) applyAirHit 在 Integer.MAX_VALUE 与 MAX_JUGGLE_COUNT - 1 边界下不溢出且触发受身保底
+    Vec upMomentum = new Vec(0.0, 160.0, 0.0);
+    Motion hitFromMax = KnockbackLaunchSolver.applyAirHit(saturated, upMomentum, 40.0, false, true);
+    check(hitFromMax.recoveryProtected(), "juggleCount=MAX_VALUE 受击必须触发受身保底");
+    check(
+        hitFromMax.juggleCount() == KnockbackLaunchSolver.MAX_JUGGLE_COUNT,
+        "juggleCount=MAX_VALUE 受击后连击数必须保持 MAX_JUGGLE_COUNT");
+    check(hitFromMax.velocity().y() <= 0.0, "juggleCount=MAX_VALUE 受击后纵向速度必须 <= 0");
+
+    Motion atBoundary =
+        new Motion(
+            new Vec(0.0, 1.0, 0.0),
+            new Vec(0.0, 2.0, 0.0),
+            0.0,
+            false,
+            KnockbackLaunchSolver.MAX_JUGGLE_COUNT - 1,
+            false);
+    Motion hitFromBoundary =
+        KnockbackLaunchSolver.applyAirHit(atBoundary, upMomentum, 40.0, false, true);
+    check(hitFromBoundary.recoveryProtected(), "juggleCount=MAX_JUGGLE_COUNT-1 受击必须触发受身保底");
+    check(
+        hitFromBoundary.juggleCount() == KnockbackLaunchSolver.MAX_JUGGLE_COUNT,
+        "juggleCount=MAX_JUGGLE_COUNT-1 受击后连击数必须等于 MAX_JUGGLE_COUNT");
+    check(hitFromBoundary.velocity().y() <= 0.0, "juggleCount=MAX_JUGGLE_COUNT-1 受击后纵向速度必须 <= 0");
+  }
+
+  private static void testExtremeRiseAndFallGravityCap() {
+    // (c) tick 在极速上抛 vy=1e160 与 Double.MAX_VALUE 下不抛出非有限向量异常且受顶高约束
+    for (double extremeVy : new double[] {1e160, Double.MAX_VALUE}) {
+      Motion fastRise = new Motion(Vec.ZERO, new Vec(0.0, extremeVy, 0.0), 0.0, false);
+      Motion afterTick = KnockbackLaunchSolver.tick(fastRise, 0.01);
+      check(afterTick.recoveryProtected(), "极速上抛触顶必须触发受身保底, vy=" + extremeVy);
+      check(
+          Double.isFinite(afterTick.position().y()) && Double.isFinite(afterTick.velocity().y()),
+          "极速上抛 tick 后位置与速度必须有限, vy=" + extremeVy);
+      check(
+          afterTick.position().y() <= KnockbackLaunchSolver.MAX_AIR_HEIGHT + 1e-9,
+          "极速上抛 tick 后高度不得超过 MAX_AIR_HEIGHT, vy=" + extremeVy);
+    }
+
+    // (d) tick 在 juggleCount=Integer.MAX_VALUE、dt=0.1 下下落重力严格封顶为 54.0 m/s^2
+    Motion maxJuggleFall =
+        new Motion(new Vec(0.0, 3.0, 0.0), Vec.ZERO, 0.0, true, Integer.MAX_VALUE, false);
+    Motion cappedJuggleFall =
+        new Motion(
+            new Vec(0.0, 3.0, 0.0), Vec.ZERO, 0.0, true, KnockbackLaunchSolver.MAX_JUGGLE_COUNT, false);
+    Motion tickedMax = KnockbackLaunchSolver.tick(maxJuggleFall, 0.1);
+    Motion tickedCap = KnockbackLaunchSolver.tick(cappedJuggleFall, 0.1);
+    close(tickedMax.velocity().y(), -5.4, 1e-9, "超大 juggleCount 单帧 dt=0.1 下落速度应按 54.0 m/s^2 封顶");
+    close(
+        tickedMax.position().y(),
+        3.0 - 0.5 * 54.0 * 0.1 * 0.1,
+        1e-9,
+        "超大 juggleCount 单帧下落位移应受 54.0 m/s^2 封顶");
+    close(tickedMax.velocity().y(), tickedCap.velocity().y(), 1e-12, "超大 juggleCount 与 MAX_JUGGLE_COUNT 速度一致");
+    close(tickedMax.position().y(), tickedCap.position().y(), 1e-12, "超大 juggleCount 与 MAX_JUGGLE_COUNT 位移一致");
+  }
+
   public static void main(String[] args) {
     testKb04HundredMicroKnockbacksLand();
     testKb05ExtremeMomentumSpeedCap();
     testHeightCapTriggersRecoveryProtection();
     testFirstLaunchAndThreeHitComboFeel();
     testFallGravityScalingAndBounds();
+    testJuggleSaturationAndBoundaryProtection();
+    testExtremeRiseAndFallGravityCap();
     System.out.println("L037KnockbackJuggleTest PASS assertions=" + assertions);
   }
 }
