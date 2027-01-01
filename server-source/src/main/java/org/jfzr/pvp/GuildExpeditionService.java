@@ -42,6 +42,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L072_GuildLifecycleGuard;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -344,6 +345,8 @@ public final class GuildExpeditionService {
     }
     ensureTableColumn(
         conn, "guild_siege_member_progress", "weekly_cycle_key", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
   }
 
   private static void ensureTableColumn(
@@ -359,8 +362,6 @@ public final class GuildExpeditionService {
     try (Statement stmt = conn.createStatement()) {
       stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
     }
-    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
-    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
   }
 
   private static void ensureColumn(
@@ -1877,14 +1878,7 @@ public final class GuildExpeditionService {
 
   private static boolean isGuildMember(Connection conn, int guildId, int targetCharacterId)
       throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?")) {
-      ps.setInt(1, targetCharacterId);
-      ps.setInt(2, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    return L072_GuildLifecycleGuard.isAliveGuildMember(conn, guildId, targetCharacterId);
   }
 
   private static boolean hasDistributionKey(Connection conn, String requestKey) throws SQLException {

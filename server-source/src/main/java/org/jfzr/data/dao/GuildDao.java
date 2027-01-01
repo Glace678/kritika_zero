@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.redteam.guards.L072_GuildLifecycleGuard;
 
 public final class GuildDao {
   public static final long DEFAULT_SKILL_DURATION_MS = 30L * 24L * 60L * 60L * 1000L;
@@ -109,18 +110,7 @@ public final class GuildDao {
 
   static boolean hasValidMaster(Connection connection, long guildId, long masterId)
       throws SQLException {
-    if (masterId <= 0L) {
-      return false;
-    }
-    String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
-        + " WHERE m.guild_id=? AND m.character_id=?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, guildId);
-      query.setLong(2, masterId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return L072_GuildLifecycleGuard.hasAliveMaster(connection, guildId, masterId);
   }
 
   static long findSuccessor(Connection connection, long guildId) throws SQLException {
@@ -137,6 +127,14 @@ public final class GuildDao {
 
   static void promoteSuccessor(
       Connection connection, long guildId, long successorId, long oldMasterId) throws SQLException {
+    if (oldMasterId > 0L && oldMasterId != successorId) {
+      try (PreparedStatement demoteOldMaster = connection.prepareStatement(
+          "UPDATE guild_member SET grade='NORMAL' WHERE guild_id=? AND character_id=? AND grade='MASTER'")) {
+        demoteOldMaster.setLong(1, guildId);
+        demoteOldMaster.setLong(2, oldMasterId);
+        demoteOldMaster.executeUpdate();
+      }
+    }
     try (PreparedStatement memberUpdate = connection.prepareStatement(
         "UPDATE guild_member SET grade='MASTER' WHERE guild_id=? AND character_id=?")) {
       memberUpdate.setLong(1, guildId);
@@ -159,13 +157,7 @@ public final class GuildDao {
   }
 
   static boolean hasAnyMember(Connection connection, long guildId) throws SQLException {
-    try (PreparedStatement query = connection.prepareStatement(
-        "SELECT 1 FROM guild_member WHERE guild_id=? LIMIT 1")) {
-      query.setLong(1, guildId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return L072_GuildLifecycleGuard.hasAnyAliveMember(connection, guildId);
   }
 
   <T> T transaction(GuildDao.Work<T> work) {

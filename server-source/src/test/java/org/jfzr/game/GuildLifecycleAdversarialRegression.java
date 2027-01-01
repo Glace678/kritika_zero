@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SoloBalance;
@@ -18,6 +19,8 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.pvp.GuildCompetitionStore;
 import org.jfzr.pvp.GuildExpeditionService;
@@ -340,6 +343,7 @@ public final class GuildLifecycleAdversarialRegression {
         "guild_management_authority",
         "guild_siege_bid", "guild_siege_stats", "guild_siege_member_progress",
         "guild_siege_ban_skill", "guild_siege_reward_claim",
+        "guild_settlement_idempotency",
         "guild_comp_entry", "guild_comp_round",
         "guild_stage_clear_record", "guild_member_weekly_war",
         "pvp_guild_siege_entry", "pvp_guild_siege_result");
@@ -432,10 +436,17 @@ public final class GuildLifecycleAdversarialRegression {
         "INSERT INTO guild_management_authority VALUES(" + gid + ",'RECRUIT',2,100)",
         "INSERT INTO guild_siege_zone VALUES(" + zoneId + "," + gid + ",100,'OCCUPIED')",
         "INSERT INTO guild_siege_bid VALUES('2026-W52'," + zoneId + "," + gid + ",100,100)",
-        "INSERT INTO guild_siege_stats VALUES(" + gid + ",100,1,1,50,100)",
-        "INSERT INTO guild_siege_member_progress VALUES(" + gid + "," + masterId + ",10,20,5,5,'')",
+        "INSERT INTO guild_siege_stats(guild_id,point,attack_win_count,defence_win_count,"
+            + "weekly_donate_war_point,weekly_donate_war_point_time) VALUES("
+            + gid + ",100,1,1,50,100)",
+        "INSERT INTO guild_siege_member_progress(guild_id,character_id,siege_coin,"
+            + "total_siege_point,weekly_siege_point,weekly_donate_coin,attended_zones) VALUES("
+            + gid + "," + masterId + ",10,20,5,5,'')",
         "INSERT INTO guild_siege_ban_skill VALUES(" + gid + ",'2026-W52','[]',100)",
         "INSERT INTO guild_siege_reward_claim VALUES(" + masterId + ",'2026-W52'," + zoneId + "," + gid + ",100)",
+        "INSERT INTO guild_settlement_idempotency(settlement_id,settlement_type,guild_id,"
+            + "character_id,result_json,created_at) VALUES('settle-" + gid + "','SIEGE',"
+            + gid + "," + masterId + ",'{}',100)",
         "INSERT INTO guild_comp_entry VALUES('2026-S1'," + gid + ",1,1050,20,'[]',"
             + opponentGid + ",0,1,100)",
         "INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,stage_id,updated_at)"
@@ -446,6 +457,116 @@ public final class GuildLifecycleAdversarialRegression {
             + ",'M','READY',0,0,100)",
         "INSERT INTO pvp_guild_siege_result VALUES(" + zoneId + "," + gid + ",10,0,'ACTIVE',1,100,100)")) {
       exec(db, sql);
+    }
+  }
+
+  // Case G: L072 soft-deleted master heal/dissolve, expired orphan prune, 0xDABA soft-delete reject & legacy column migration
+  private static void verifyCaseGSoftDeleteLifecycleAndMigration(
+      Database db, GuildDao dao, Path dir) throws Exception {
+    String future = LocalDateTime.now().plusHours(72).toString();
+    String expired = LocalDateTime.now().minusHours(2).toString();
+
+    // G1: Soft-deleted master triggers automatic succession and demotes old master
+    addChar(db, 701, 60, "G1SoftMaster");
+    addChar(db, 702, 61, "G1AliveManager");
+    addChar(db, 703, 62, "G1ExpiredMember");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7001,'G1Guild',701,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(701,7001,'MASTER',1),(702,7001,'MANAGER',2),(703,7001,'NORMAL',3)");
+    exec(db, "UPDATE game_character SET delete_at='" + future + "' WHERE id=701");
+    exec(db, "UPDATE game_character SET delete_at='" + expired + "' WHERE id=703");
+
+    GuildDao.Transition g1Tr = dao.reconcile(702);
+    require(g1Tr.changed() && g1Tr.after() != null && g1Tr.after().master() == 702L,
+        "Case G1: soft-deleted master must trigger succession to living MANAGER 702");
+    require(rawCountByColumn(db, "guild_member", "character_id", 703L) == 0,
+        "Case G1: expired soft-deleted member 703 must be pruned");
+    try (Connection conn = db.open();
+        PreparedStatement q = conn.prepareStatement(
+            "SELECT grade FROM guild_member WHERE guild_id=7001 AND character_id=701")) {
+      try (ResultSet rs = q.executeQuery()) {
+        require(rs.next() && "NORMAL".equals(rs.getString(1)),
+            "Case G1: grace-period former master must be demoted to NORMAL");
+      }
+    }
+
+    // G2: Soft-deleted solo master dissolves empty-shell guild and allows name reuse
+    addChar(db, 711, 63, "G2SoloSoftMaster");
+    addChar(db, 712, 64, "G2NewFounder");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7002,'G2GhostHall',711,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES(711,7002,'MASTER',1)");
+    exec(db, "UPDATE game_character SET delete_at='" + future + "' WHERE id=711");
+    GuildDao.Change g2Reborn = dao.create(712, "G2GhostHall", "RebornAfterSoftDelete");
+    require(g2Reborn.result() == 0 && g2Reborn.changed() && g2Reborn.guild().master() == 712L,
+        "Case G2: guild with only soft-deleted master must dissolve and allow name reuse");
+
+    // G3: 0xDABA rejects soft-deleted target without deducting treasury, succeeds for alive target
+    addChar(db, 721, 65, "G3Master");
+    addChar(db, 722, 66, "G3SoftTarget");
+    addChar(db, 723, 67, "G3AliveTarget");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7010,'G3Treasury',721,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(721,7010,'MASTER',1),(722,7010,'NORMAL',2),(723,7010,'NORMAL',3)");
+    exec(db, "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(7010,500,100)");
+    exec(db, "UPDATE game_character SET delete_at='" + future + "' WHERE id=722");
+
+    P12WaveStateDao waveDao = new P12WaveStateDao(db);
+    Map<String, Object> rejectOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(
+        waveDao, 721, null,
+        new Packet(GuildExpeditionService.OP_GUILD_DISTRIBUTE_DIA,
+            GuildExpeditionService.encodeDistributeDiaRequest(722, 100L, "g3-soft-reject")),
+        rejectOv);
+    require("TARGET_NOT_IN_GUILD".equals(rejectOv.get("Result")),
+        "Case G3: 0xDABA to soft-deleted member must reject with TARGET_NOT_IN_GUILD, got "
+            + rejectOv.get("Result"));
+    require(GuildExpeditionService.readGuildTreasuryDia(db, 7010) == 500L,
+        "Case G3: treasury balance must remain 500 after rejected 0xDABA");
+
+    Map<String, Object> okOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(
+        waveDao, 721, null,
+        new Packet(GuildExpeditionService.OP_GUILD_DISTRIBUTE_DIA,
+            GuildExpeditionService.encodeDistributeDiaRequest(723, 100L, "g3-alive-ok")),
+        okOv);
+    require("OK".equals(okOv.get("Result")),
+        "Case G3: 0xDABA to alive member must succeed, got " + okOv.get("Result"));
+    require(GuildExpeditionService.readGuildTreasuryDia(db, 7010) == 400L,
+        "Case G3: treasury balance must deduct to 400 after valid 0xDABA");
+
+    // G4: Legacy ensureSchema adds weekly_donate_week_key and weekly_week_key even when weekly_cycle_key exists
+    try (Database legacyDb = new Database(dir.resolve("legacy-migration.db").toString())) {
+      try (Connection conn = legacyDb.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE guild_siege_stats("
+            + "guild_id INTEGER PRIMARY KEY, point INTEGER NOT NULL DEFAULT 0, "
+            + "attack_win_count INTEGER NOT NULL DEFAULT 0, defence_win_count INTEGER NOT NULL DEFAULT 0, "
+            + "weekly_donate_war_point INTEGER NOT NULL DEFAULT 0, "
+            + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE guild_siege_member_progress("
+            + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+            + "siege_coin INTEGER NOT NULL DEFAULT 0, total_siege_point INTEGER NOT NULL DEFAULT 0, "
+            + "weekly_siege_point INTEGER NOT NULL DEFAULT 0, weekly_donate_coin INTEGER NOT NULL DEFAULT 0, "
+            + "weekly_cycle_key TEXT NOT NULL DEFAULT '', attended_zones TEXT NOT NULL DEFAULT '', "
+            + "PRIMARY KEY (guild_id, character_id))");
+        GuildExpeditionService.ensureSchema(conn);
+        require(hasColumn(conn, "guild_siege_stats", "weekly_donate_week_key"),
+            "Case G4: ensureSchema must add guild_siege_stats.weekly_donate_week_key");
+        require(hasColumn(conn, "guild_siege_member_progress", "weekly_week_key"),
+            "Case G4: ensureSchema must add guild_siege_member_progress.weekly_week_key");
+      }
+    }
+    System.out.println("PASS Case G: L072 soft-delete lifecycle, 0xDABA rejection & legacy column migration");
+  }
+
+  private static boolean hasColumn(Connection conn, String table, String column) throws Exception {
+    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
@@ -466,8 +587,9 @@ public final class GuildLifecycleAdversarialRegression {
         verifyCaseDSoftDeletedTwinName(db, dao);
         verifyCaseEGracePeriodRestore(db, dao);
         verifyCaseFDissolveAll26Tables(db, dao);
+        verifyCaseGSoftDeleteLifecycleAndMigration(db, dao, dir);
       }
     }
-    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-F verified");
+    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-G verified");
   }
 }
