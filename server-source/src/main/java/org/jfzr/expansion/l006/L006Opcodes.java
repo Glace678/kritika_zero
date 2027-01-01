@@ -13,17 +13,20 @@ import org.jfzr.protocol.RoleDynamicNativeCodec;
  * Opcode and wire-tag constants for the isolated L006 tournament and auto-battle channel cluster.
  */
 public final class L006Opcodes {
-  // 5 target C2S opcodes (verified against server-source/src/main/resources/opcodes.csv)
+  // 6 target C2S opcodes (verified against server-source/src/main/resources/opcodes.csv)
   public static final int C2S_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS = 0x2F1A; // 12058
   public static final int C2S_GET_PVP_TOURNAMENT_WINNER = 0x658E; // 25998
   public static final int C2S_UPDATE_PVP_TOURNAMENT_CANCEL = 0x65F4; // 26100
+  public static final int C2S_CANCEL_APPLY_PVP_TOURNAMENT = 0x6F63; // 28515
+  public static final int OP_CANCEL_APPLY_TOURN = C2S_CANCEL_APPLY_PVP_TOURNAMENT;
   public static final int C2S_REQUEST_SET_PVP_AWAITING = 0x6DB9; // 28089
   public static final int C2S_GET_AUTO_BATTLE_CHANNEL_LIST = 0xF9C3; // 63939
 
-  // 5 corresponding S2C opcodes (verified against opcodes.csv & p12_s2c_catalog.tsv)
+  // 6 corresponding S2C opcodes (verified against opcodes.csv & p12_s2c_catalog.tsv)
   public static final int S2C_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS = 0x8515; // 34069
   public static final int S2C_GET_PVP_TOURNAMENT_WINNER = 0x9758; // 38744
   public static final int S2C_UPDATE_PVP_TOURNAMENT_CANCEL = 0x2BB2; // 11186
+  public static final int S2C_CANCEL_APPLY_PVP_TOURNAMENT = 0x371D; // 14109
   public static final int S2C_PARTIAL_LIST_PLAYERS_DYNAMIC_INFO =
       RoleDynamicNativeCodec.OPCODE; // 0x3D6C / 15724
   public static final int S2C_GET_AUTO_BATTLE_CHANNELS = 0xDB71; // 56177
@@ -39,6 +42,7 @@ public final class L006Opcodes {
           C2S_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS,
           C2S_GET_PVP_TOURNAMENT_WINNER,
           C2S_UPDATE_PVP_TOURNAMENT_CANCEL,
+          OP_CANCEL_APPLY_TOURN,
           C2S_REQUEST_SET_PVP_AWAITING,
           C2S_GET_AUTO_BATTLE_CHANNEL_LIST);
 
@@ -47,6 +51,7 @@ public final class L006Opcodes {
           C2S_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS, S2C_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS,
           C2S_GET_PVP_TOURNAMENT_WINNER, S2C_GET_PVP_TOURNAMENT_WINNER,
           C2S_UPDATE_PVP_TOURNAMENT_CANCEL, S2C_UPDATE_PVP_TOURNAMENT_CANCEL,
+          OP_CANCEL_APPLY_TOURN, S2C_CANCEL_APPLY_PVP_TOURNAMENT,
           C2S_REQUEST_SET_PVP_AWAITING, S2C_PARTIAL_LIST_PLAYERS_DYNAMIC_INFO,
           C2S_GET_AUTO_BATTLE_CHANNEL_LIST, S2C_GET_AUTO_BATTLE_CHANNELS);
 
@@ -62,6 +67,9 @@ public final class L006Opcodes {
               C2S_UPDATE_PVP_TOURNAMENT_CANCEL,
               "Apple::Protocol::ToServer::PvpSystem::UpdatePvpTournamentCancel"),
           Map.entry(
+              OP_CANCEL_APPLY_TOURN,
+              "Apple::Protocol::ToServer::PvpSystem::CancelApplyPvpTournament"),
+          Map.entry(
               C2S_REQUEST_SET_PVP_AWAITING,
               "Apple::Protocol::ToServer::PvpSystem::RequestSetPvpAwaiting"),
           Map.entry(
@@ -76,6 +84,9 @@ public final class L006Opcodes {
           Map.entry(
               S2C_UPDATE_PVP_TOURNAMENT_CANCEL,
               "Apple::Protocol::FromServer::PvpSystem::UpdatePvpTournamentCancel"),
+          Map.entry(
+              S2C_CANCEL_APPLY_PVP_TOURNAMENT,
+              "Apple::Protocol::FromServer::PvpSystem::CancelApplyPvpTournament"),
           Map.entry(
               S2C_PARTIAL_LIST_PLAYERS_DYNAMIC_INFO,
               "Apple::Protocol::FromServer::PartialListPlayersDynamicInfo"),

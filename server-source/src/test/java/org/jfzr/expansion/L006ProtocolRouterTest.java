@@ -55,9 +55,9 @@ public final class L006ProtocolRouterTest {
 
   private static void testOpcodeSupportAndUnknownRejection() {
     int[] expected = {
-      0x2F1A, 0x658E, 0x65F4, 0x6DB9, 0xF9C3
+      0x2F1A, 0x658E, 0x65F4, 0x6F63, 0x6DB9, 0xF9C3
     };
-    check(L006Opcodes.SUPPORTED_C2S.size() == 5, "exact 5 C2S opcodes");
+    check(L006Opcodes.SUPPORTED_C2S.size() == 6, "exact 6 C2S opcodes");
     for (int opcode : expected) {
       check(L006PacketDispatcher.supports(opcode), "supports 0x" + Integer.toHexString(opcode));
       check(L006Opcodes.s2cForC2s(opcode) > 0, "has S2C mapping");
@@ -184,7 +184,7 @@ public final class L006ProtocolRouterTest {
       // Non-empty & oversized payloads on empty-body C2S opcodes
       byte[] trailing = new byte[] {0x01};
       byte[] oversized = new byte[L006WireCodec.MAX_C2S_BODY_BYTES + 128];
-      for (int op : new int[] {0x2F1A, 0x658E, 0xF9C3}) {
+      for (int op : new int[] {0x2F1A, 0x658E, 0x6F63, 0xF9C3}) {
         check(!L006PacketDispatcher.dispatch(dao, session, new Packet(op, trailing), replies::add),
             "reject trailing bytes on 0x" + Integer.toHexString(op));
         check(!L006PacketDispatcher.dispatch(dao, session, new Packet(op, oversized), replies::add),
