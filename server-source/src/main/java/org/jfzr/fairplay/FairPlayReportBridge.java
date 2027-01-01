@@ -11,6 +11,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -29,6 +30,7 @@ import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.fairplay.telemetry.MotionFilter;
 import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
@@ -565,7 +567,8 @@ public final class FairPlayReportBridge {
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         Vec prevAccepted = validator.lastAccepted();
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
-        MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
+        MovementConsistencyValidator.Authority authority =
+            applyVehicleSpeedMultiplier(db, session, resolveAuthority(state, nowMs), Map.of());
         MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
         signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
         if (signal.allowedEvent()
@@ -1679,6 +1682,32 @@ public final class FairPlayReportBridge {
         }
       }
     }
+  }
+
+  public static MovementConsistencyValidator.Authority applyVehicleSpeedMultiplier(
+      Database db,
+      Session session,
+      MovementConsistencyValidator.Authority authority,
+      Map<String, Float> staticSpeedMultipliers) {
+    if (db == null || session == null || authority == null) {
+      return authority;
+    }
+    float vehicleMultiplier =
+        VehicleValidationService.queryMoveSpeedMultiplier(
+            db, session, staticSpeedMultipliers, Clock.systemUTC());
+    if (!Float.isFinite(vehicleMultiplier)
+        || vehicleMultiplier <= 0.0f
+        || vehicleMultiplier == VehicleValidationService.DEFAULT_MOVE_SPEED_MULTIPLIER) {
+      return authority;
+    }
+    return new MovementConsistencyValidator.Authority(
+        authority.base(),
+        authority.buff() * vehicleMultiplier,
+        authority.sprint(),
+        authority.skill(),
+        authority.jump(),
+        authority.floatMs(),
+        authority.gravity());
   }
 
   private static MovementConsistencyValidator.Authority resolveAuthority(

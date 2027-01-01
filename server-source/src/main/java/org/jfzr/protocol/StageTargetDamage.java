@@ -83,6 +83,7 @@ final class StageTargetDamage {
       session.stageRoom().metrics().hitTaken(remaining == 0.0);
     }
     session.combatPlayerHp(remaining);
+    org.jfzr.feature.VehicleValidationService.dismountIfMountedInCombat(session);
     if (remaining == 0.0) {
       StageCombatCoordinator.clearBlessings(room);
     }

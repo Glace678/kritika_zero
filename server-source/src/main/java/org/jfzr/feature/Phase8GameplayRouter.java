@@ -78,6 +78,7 @@ public final class Phase8GameplayRouter {
         || clientSession.isRevoked()
         || !ctx.sessions().isActiveAccountOwner(clientSession)
         || (clientSession.gate() != null && clientSession.gate().isOpen())
+        || org.jfzr.handler.StageLifecycleRouter.isEntryInProgress(clientSession)
         || clientSession.characterId() <= 0) {
       return false;
     }
