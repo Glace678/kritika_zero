@@ -36,6 +36,7 @@ public final class FriendLedger {
   static final int MAX_FRIEND_RECV_TOTAL_DAILY = 50;
   static final int MAX_BEST_SEND_DAILY = 5;
   static final int MAX_BEST_RECV_DAILY = 5;
+  private static final int ACCOUNT_PROGRESS_SCOPE_ID = 0;
 
   private final Connection connection;
   private final CommunityIdentity actor;
@@ -549,10 +550,20 @@ public final class FriendLedger {
     int actorAnchor = ownBestAnchor(target);
     if (receive) {
       consumeBestPending(actorAnchor, account, peer);
-      incrementCapped(actorAnchor, "best_recv_day:" + day, MAX_BEST_RECV_DAILY, "daily_present_recv_limit");
+      incrementCapped(
+          ACCOUNT_PROGRESS_SCOPE_ID,
+          "best_recv_day_acct:" + actor.accountId() + ":" + day,
+          MAX_BEST_RECV_DAILY,
+          "daily_present_recv_limit");
     } else {
-      incrementCapped(actorAnchor, "best_sent_day:" + day + ":" + account,
-          MAX_BEST_SEND_DAILY, "daily_present_send_limit");
+      incrementCapped(
+          ACCOUNT_PROGRESS_SCOPE_ID,
+          "best_sent_day_acct:" + actor.accountId() + ":" + day + ":" + account,
+          MAX_BEST_SEND_DAILY,
+          "daily_present_send_limit");
+      increment(
+          ACCOUNT_PROGRESS_SCOPE_ID,
+          "best_friend_pending_acct:" + account + ":" + actor.accountId());
       increment(peer, "best_friend_pending_acct:" + actor.accountId());
     }
     increment(actorAnchor, "best_friend_gifts");
@@ -577,7 +588,16 @@ public final class FriendLedger {
 
   private void consumeBestPending(int actorAnchor, long peerAccountId, int peerAnchor)
       throws SQLException {
-    if (decrementPending(actorAnchor, "best_friend_pending_acct:" + peerAccountId)) {
+    String accountKey = "best_friend_pending_acct:" + actor.accountId() + ":" + peerAccountId;
+    String legacyAccountKey = "best_friend_pending_acct:" + peerAccountId;
+    if (decrementPending(ACCOUNT_PROGRESS_SCOPE_ID, accountKey)) {
+      decrementAccountPendingMirror(legacyAccountKey);
+      return;
+    }
+    if (decrementPending(actorAnchor, legacyAccountKey)) {
+      return;
+    }
+    if (decrementAccountPendingMirror(legacyAccountKey)) {
       return;
     }
     if (decrementPending(actorAnchor, "best_friend_pending:" + peerAnchor)) {
@@ -588,6 +608,21 @@ public final class FriendLedger {
       return;
     }
     require(false, "unmatched social operation");
+  }
+
+  private boolean decrementAccountPendingMirror(String eventKey) throws SQLException {
+    String update = """
+        UPDATE p12_event_progress
+        SET progress_value=progress_value-1,updated_at=?
+        WHERE rowid = (
+          SELECT p.rowid FROM p12_event_progress p
+          JOIN game_character ch ON ch.id=p.character_id
+          WHERE ch.account_id=? AND p.event_key=? AND p.progress_value>0
+          ORDER BY p.character_id ASC
+          LIMIT 1
+        )
+        """;
+    return executeUpdate(update, System.currentTimeMillis(), actor.accountId(), eventKey) == 1;
   }
 
   private boolean decrementPending(int characterId, String eventKey) throws SQLException {
