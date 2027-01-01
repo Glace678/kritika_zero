@@ -107,7 +107,8 @@ public final class ConservativeAdvancement {
             if (nextTime > duration || time == duration) {
                 return new Result(State.CLEAR, duration, distance, iteration);
             }
-            if (!Double.isFinite(step) || !Double.isFinite(nextTime) || nextTime <= time || isStalled(time, nextTime, duration, distance, clearance, distanceTolerance)) {
+            if (nextTime <= time
+                    || isStalled(time, nextTime, duration, distance, clearance, distanceTolerance)) {
                 return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
             }
             time = nextTime;
