@@ -26,6 +26,12 @@ final class MonsterDropGeneration {
   private static final Logger log = LoggerFactory.getLogger(MonsterDropGeneration.class);
   static List<MonsterLootDao.Ground> death(MonsterLootDao owner, long character, String run,
       String stage, String difficulty, String sector, int serial, String npc, float x, float y, float z) {
+    return death(owner, character, run, stage, difficulty, sector, serial, npc, x, y, z, null);
+  }
+
+  static List<MonsterLootDao.Ground> death(MonsterLootDao owner, long character, String run,
+      String stage, String difficulty, String sector, int serial, String npc, float x, float y, float z,
+      String intrusionDropId) {
     if (character <= 0 || run == null || run.isBlank() || sector == null
         || NpcClassifier.kindOf(npc) != NpcClassifier.Kind.HOSTILE) {
       return List.of();
@@ -34,7 +40,8 @@ final class MonsterDropGeneration {
         var txn = org.jfzr.feature.WriteTxn.withFiveSecondWait(connection)) {
       List<MonsterLootDao.Ground> drops = List.of();
       if (!GroundLootPersistence.alreadyDropped(connection, character, run, sector, serial)) {
-        var loot = prepareMonsterLoot(owner, connection, character, run, stage, difficulty, sector, serial, npc);
+        var loot = prepareMonsterLoot(
+            owner, connection, character, run, stage, difficulty, sector, serial, npc, intrusionDropId);
         drops = List.copyOf(GroundLootPersistence.persistGroundDrops(
             connection, character, run, sector, serial, x, y, z, loot.nativeRank(), loot.items()));
       }
@@ -175,6 +182,13 @@ final class MonsterDropGeneration {
   static MonsterLootDao.PreparedMonsterLoot prepareMonsterLoot(MonsterLootDao owner, Connection db,
       long character, String run, String stage, String difficulty, String sector, int serial, String npc)
       throws Exception {
+    return prepareMonsterLoot(owner, db, character, run, stage, difficulty, sector, serial, npc, null);
+  }
+
+  static MonsterLootDao.PreparedMonsterLoot prepareMonsterLoot(MonsterLootDao owner, Connection db,
+      long character, String run, String stage, String difficulty, String sector, int serial, String npc,
+      String intrusionDropId)
+      throws Exception {
     var definition = GroundLootCatalog.npcDefinition(db, npc, new LinkedHashSet<>());
     if (definition.empty()) {
       throw new IllegalArgumentException("Missing NPC drop definition: " + npc);
@@ -193,10 +207,45 @@ final class MonsterDropGeneration {
         tuneGround(owner, db, character, source.level(), rank, difficulty, items);
       }
     }
+    appendIntrusionLoot(owner, db, items, definition, stage, difficulty,
+        source.level(), source.levelRange(), rank, intrusionDropId);
     QuestRuntimeDao.appendCollectibles(
         db, character, run, sector, stage, difficulty, npc, rank, items, owner.random);
     GroundLootPersistence.recordDeath(db, character, run, sector, serial, npc);
     return new MonsterLootDao.PreparedMonsterLoot(nativeRank, items);
+  }
+
+  private static void appendIntrusionLoot(
+      MonsterLootDao owner,
+      Connection connection,
+      List<MonsterLootDao.Item> items,
+      QuestRulesDao.Value npcDef,
+      String stageId,
+      String difficulty,
+      int stageLevel,
+      String levelRange,
+      String rank,
+      String intrusionDropId)
+      throws Exception {
+    if (intrusionDropId == null || intrusionDropId.isBlank()) {
+      return;
+    }
+    LinkedHashSet<String> categories = new LinkedHashSet<>();
+    if (rollRuleDropsIfPresent(
+        owner, connection, intrusionDropId, difficulty, rank, items,
+        stageId, stageLevel, levelRange, npcDef, categories)) {
+      MonsterCategoryDrops.rollCategoryDrops(
+          owner, connection, categories, items, stageId, stageLevel, npcDef);
+      return;
+    }
+    if (MonsterCategoryDrops.tableExists(connection, "ItemInfo")
+        && MonsterCategoryDrops.itemExists(connection, intrusionDropId)) {
+      items.add(MonsterLootEquipment.specific(connection, intrusionDropId, 1));
+      log.info("[monster-loot] generated direct intrusion item drop: {}", intrusionDropId);
+      return;
+    }
+    log.warn("[monster-loot] intrusion drop id {} not found in monster_loot_rule or ItemInfo",
+        intrusionDropId);
   }
 
   private static boolean isNoDropPolicy(String policy) {
@@ -278,7 +327,7 @@ final class MonsterDropGeneration {
     items.add(MonsterCategoryDrops.enhanceIfAvailable(owner, connection, item, row.value("RandomEnhanceInfoId")));
   }
 
-  private static void rollRuleDropsIfPresent(
+  private static boolean rollRuleDropsIfPresent(
       MonsterLootDao owner,
       Connection connection,
       String ruleId,
@@ -292,18 +341,19 @@ final class MonsterDropGeneration {
       LinkedHashSet<String> categories)
       throws Exception {
     if (!MonsterCategoryDrops.tableExists(connection, "monster_loot_rule") || ruleId == null || ruleId.isBlank()) {
-      return;
+      return false;
     }
     QuestRulesDao.Value rule = findDropRule(connection, ruleId, difficulty, rank);
     if (rule == null) {
       log.warn("[monster-loot] missing loot rule {}/{}/{}, skipping rule roll", ruleId, difficulty, rank);
-      return;
+      return false;
     }
     MonsterDropRules.randomDrops(
         owner, connection, rule.child("RandomDropInfo"), items, stageId, stageLevel, levelRange, npcDef);
     MonsterDropRules.sureDrops(
         owner, connection, rule.child("SurelyDropInfo"), items, stageId, stageLevel, levelRange, npcDef);
     categories.addAll(MonsterCategoryDrops.extractCategoryIds(rule));
+    return true;
   }
 
   private static QuestRulesDao.Value resolveNpcLootDefinition(Connection connection, String npcId)
