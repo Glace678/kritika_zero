@@ -68,7 +68,24 @@ final class P12CashExchange {
 
   private record FailureState(int failures, long retryAfterMillis) {}
 
+  private record ActiveOrderSummary(
+      int orderCount,
+      long totalGold,
+      float minRate,
+      float maxRate,
+      float avgRate,
+      long totalRemainingDia) {
+    static final ActiveOrderSummary EMPTY = new ActiveOrderSummary(0, 0L, 0.0F, 0.0F, 0.0F, 0L);
+  }
+
+  private record OrderListSnapshot(
+      List<CashExchangeOrderView> activeOrders,
+      ActiveOrderSummary summary,
+      Map<Integer, String> sellerNames) {}
+
   private static final int MAX_BUY_INFO_BODY_BYTES = 8;
+  private static final String ACTIVE_EXPIRY_PREDICATE =
+      " AND (m.expires_at IS NULL OR m.expires_at <= 0 OR m.expires_at > ?)";
 
   private P12CashExchange() {}
 
@@ -146,25 +163,46 @@ final class P12CashExchange {
       Packet packet,
       boolean all,
       Map<String, Object> overrides) {
-    List<CashExchangeOrderView> activeOrders = listActiveOrders(stateDao, characterId, all);
-    double[] stats = stateDao.loadCashExchangeSummary(characterId, all);
-    int orderCount = Math.max(0, (int) stats[0]);
-    float minRate = orderCount == 0 ? 0.0F : (float) stats[2];
-    float maxRate = orderCount == 0 ? 0.0F : (float) stats[3];
-    float avgRate = orderCount == 0 ? 0.0F : (float) stats[4];
+    int requestedPage = readRequestedPage(clientSession, packet);
+    expireStaleOrders(stateDao, System.currentTimeMillis());
+    long nowMillis = System.currentTimeMillis();
+    OrderListSnapshot snapshot =
+        runReadSnapshot(
+            stateDao,
+            connection ->
+                loadOrderListSnapshotInTx(connection, characterId, all, requestedPage, nowMillis));
+    ActiveOrderSummary summary = snapshot.summary();
+    int orderCount = summary.orderCount();
     int totalPage = Math.max(1, (orderCount + PAGE_SIZE - 1) / PAGE_SIZE);
-    int page = Math.min(readRequestedPage(clientSession, packet), totalPage - 1);
+    int page = Math.min(requestedPage, totalPage - 1);
+    int fromIndex = page * PAGE_SIZE;
+    List<CashExchangeOrderView> activeOrders = snapshot.activeOrders();
+    int toIndex = Math.min(activeOrders.size(), fromIndex + PAGE_SIZE);
+    List<CashExchangeOrderView> pageOrders =
+        fromIndex < toIndex ? activeOrders.subList(fromIndex, toIndex) : List.of();
+    overrides.put("MinExchangeRate", summary.minRate());
+    overrides.put("MaxExchangeRate", summary.maxRate());
+    overrides.put("AvgExchangeRate", summary.avgRate());
+    overrides.put("TotalGoldCount", clampI32(summary.totalGold()));
+    overrides.put("TotalPage", totalPage);
+    overrides.put("GoldList", encodeGoldListPayload(snapshot.sellerNames(), pageOrders));
+    return true;
+  }
+
+  private static OrderListSnapshot loadOrderListSnapshotInTx(
+      Connection connection, int characterId, boolean all, int requestedPage, long nowMillis)
+      throws SQLException {
+    List<CashExchangeOrderView> activeOrders =
+        queryActiveOrdersInTx(connection, characterId, all, nowMillis);
+    ActiveOrderSummary summary = queryActiveSummaryInTx(connection, characterId, all, nowMillis);
+    int totalPage = Math.max(1, (summary.orderCount() + PAGE_SIZE - 1) / PAGE_SIZE);
+    int page = Math.min(requestedPage, totalPage - 1);
     int fromIndex = page * PAGE_SIZE;
     int toIndex = Math.min(activeOrders.size(), fromIndex + PAGE_SIZE);
     List<CashExchangeOrderView> pageOrders =
         fromIndex < toIndex ? activeOrders.subList(fromIndex, toIndex) : List.of();
-    overrides.put("MinExchangeRate", minRate);
-    overrides.put("MaxExchangeRate", maxRate);
-    overrides.put("AvgExchangeRate", avgRate);
-    overrides.put("TotalGoldCount", clampI32((long) stats[1]));
-    overrides.put("TotalPage", totalPage);
-    overrides.put("GoldList", encodeGoldListPayload(stateDao, pageOrders));
-    return true;
+    Map<Integer, String> sellerNames = loadSellerNamesInTx(connection, pageOrders);
+    return new OrderListSnapshot(activeOrders, summary, sellerNames);
   }
 
   private static boolean handleBuyInfoQuery(
@@ -178,15 +216,14 @@ final class P12CashExchange {
       return true;
     }
     expireStaleOrders(stateDao, System.currentTimeMillis());
-    double[] stats = stateDao.loadCashExchangeSummary(characterId, true);
-    int orderCount = Math.max(0, (int) stats[0]);
-    long totalDia = queryActiveRemainingDia(stateDao);
-    float bestRate = orderCount == 0 ? 0.0F : (float) stats[2];
-    float avgRate = orderCount == 0 ? 0.0F : (float) stats[4];
-    overrides.put("SalePrice", clampU32(totalDia));
-    overrides.put("Gold", clampU32((long) stats[1]));
-    overrides.put("Rate", bestRate);
-    overrides.put("AverageRate", avgRate);
+    long nowMillis = System.currentTimeMillis();
+    ActiveOrderSummary summary =
+        runReadSnapshot(
+            stateDao, connection -> queryActiveSummaryInTx(connection, characterId, true, nowMillis));
+    overrides.put("SalePrice", clampU32(summary.totalRemainingDia()));
+    overrides.put("Gold", clampU32(summary.totalGold()));
+    overrides.put("Rate", summary.maxRate());
+    overrides.put("AverageRate", summary.avgRate());
     return true;
   }
 
@@ -213,11 +250,10 @@ final class P12CashExchange {
   }
 
   private static ContainerPayload encodeGoldListPayload(
-      P12WaveStateDao stateDao, List<CashExchangeOrderView> pageOrders) {
+      Map<Integer, String> sellerNames, List<CashExchangeOrderView> pageOrders) {
     if (pageOrders.isEmpty()) {
       return ContainerPayload.arrayOf(List.of(), 0);
     }
-    Map<Integer, String> sellerNames = loadSellerNames(stateDao, pageOrders);
     List<byte[]> items = new ArrayList<>(pageOrders.size());
     for (CashExchangeOrderView order : pageOrders) {
       String sellerName = sellerNames.getOrDefault(order.sellerId(), "");
@@ -239,30 +275,22 @@ final class P12CashExchange {
     return ContainerPayload.arrayOf(items, GOLD_INFO_TYPE16);
   }
 
-  private static Map<Integer, String> loadSellerNames(
-      P12WaveStateDao stateDao, List<CashExchangeOrderView> orders) {
-    if (stateDao == null || orders.isEmpty()) {
+  private static Map<Integer, String> loadSellerNamesInTx(
+      Connection connection, List<CashExchangeOrderView> orders) throws SQLException {
+    if (orders.isEmpty() || !TradeModels.tableExists(connection, "game_character")) {
       return Map.of();
     }
-    return stateDao.runAtomic(
-        false,
-        connection -> {
-          if (!TradeModels.tableExists(connection, "game_character")) {
-            return Map.of();
-          }
-          Map<Integer, String> names = new HashMap<>();
-          String sql = "SELECT name FROM game_character WHERE id = ?";
-          try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-            for (CashExchangeOrderView order : orders) {
-              int sellerId = order.sellerId();
-              if (names.containsKey(sellerId)) {
-                continue;
-              }
-              names.put(sellerId, readSellerName(stmt, sellerId));
-            }
-          }
-          return names;
-        });
+    Map<Integer, String> names = new HashMap<>();
+    String sql = "SELECT name FROM game_character WHERE id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      for (CashExchangeOrderView order : orders) {
+        int sellerId = order.sellerId();
+        if (!names.containsKey(sellerId)) {
+          names.put(sellerId, readSellerName(stmt, sellerId));
+        }
+      }
+    }
+    return names;
   }
 
   private static String readSellerName(PreparedStatement stmt, int sellerId) throws SQLException {
@@ -1197,48 +1225,129 @@ final class P12CashExchange {
         buyDia);
   }
 
+  private static <T> T runReadSnapshot(
+      P12WaveStateDao stateDao, P12WaveStateDao.SqlWriteWork<T> work) {
+    ensureMetaSchema(stateDao);
+    return stateDao.runRead(
+        connection -> {
+          try (Statement tx = connection.createStatement()) {
+            tx.execute("BEGIN DEFERRED");
+            try {
+              T result = work.execute(connection);
+              tx.execute("COMMIT");
+              return result;
+            } catch (SQLException | RuntimeException | Error failure) {
+              rollbackQuietly(tx, failure);
+              throw failure;
+            }
+          }
+        });
+  }
+
+  private static void rollbackQuietly(Statement tx, Throwable primary) {
+    try {
+      tx.execute("ROLLBACK");
+    } catch (SQLException rollbackFailure) {
+      primary.addSuppressed(rollbackFailure);
+    }
+  }
+
   static List<CashExchangeOrderView> listActiveOrders(
       P12WaveStateDao stateDao, int characterId, boolean all) {
     if (stateDao == null) {
       return List.of();
     }
     expireStaleOrders(stateDao, System.currentTimeMillis());
-    return stateDao.runAtomic(
-        false,
-        connection -> {
-          String sql =
-              all
-                  ? "SELECT o.order_id, o.character_id, o.gold_amount, COALESCE(m.remaining_dia, 0),"
-                      + " o.exchange_rate, COALESCE(m.expires_at, 0), COALESCE(m.status, o.status)"
-                      + " FROM p12_cash_exchange_order o"
-                      + " LEFT JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
-                      + " WHERE o.status = 'LISTED' ORDER BY o.exchange_rate DESC, o.order_id ASC"
-                  : "SELECT o.order_id, o.character_id, o.gold_amount, COALESCE(m.remaining_dia, 0),"
-                      + " o.exchange_rate, COALESCE(m.expires_at, 0), COALESCE(m.status, o.status)"
-                      + " FROM p12_cash_exchange_order o"
-                      + " LEFT JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
-                      + " WHERE o.character_id = ? AND o.status = 'LISTED' ORDER BY o.order_id ASC";
-          List<CashExchangeOrderView> out = new ArrayList<>();
-          try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-            if (!all) {
-              stmt.setInt(1, characterId);
-            }
-            try (ResultSet rows = stmt.executeQuery()) {
-              while (rows.next()) {
-                out.add(
-                    new CashExchangeOrderView(
-                        rows.getLong(1),
-                        rows.getInt(2),
-                        rows.getLong(3),
-                        rows.getLong(4),
-                        rows.getFloat(5),
-                        rows.getLong(6),
-                        rows.getString(7)));
-              }
-            }
-          }
-          return List.copyOf(out);
-        });
+    long nowMillis = System.currentTimeMillis();
+    return runReadSnapshot(
+        stateDao, connection -> queryActiveOrdersInTx(connection, characterId, all, nowMillis));
+  }
+
+  private static List<CashExchangeOrderView> queryActiveOrdersInTx(
+      Connection connection, int characterId, boolean all, long nowMillis) throws SQLException {
+    String sql =
+        all
+            ? "SELECT o.order_id, o.character_id, o.gold_amount, COALESCE(m.remaining_dia, 0),"
+                + " o.exchange_rate, COALESCE(m.expires_at, 0), COALESCE(m.status, o.status)"
+                + " FROM p12_cash_exchange_order o"
+                + " LEFT JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
+                + " WHERE o.status = 'LISTED'"
+                + ACTIVE_EXPIRY_PREDICATE
+                + " ORDER BY o.exchange_rate DESC, o.order_id ASC"
+            : "SELECT o.order_id, o.character_id, o.gold_amount, COALESCE(m.remaining_dia, 0),"
+                + " o.exchange_rate, COALESCE(m.expires_at, 0), COALESCE(m.status, o.status)"
+                + " FROM p12_cash_exchange_order o"
+                + " LEFT JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
+                + " WHERE o.character_id = ? AND o.status = 'LISTED'"
+                + ACTIVE_EXPIRY_PREDICATE
+                + " ORDER BY o.order_id ASC";
+    List<CashExchangeOrderView> out = new ArrayList<>();
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      if (all) {
+        stmt.setLong(1, nowMillis);
+      } else {
+        stmt.setInt(1, characterId);
+        stmt.setLong(2, nowMillis);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          out.add(
+              new CashExchangeOrderView(
+                  rows.getLong(1),
+                  rows.getInt(2),
+                  rows.getLong(3),
+                  rows.getLong(4),
+                  rows.getFloat(5),
+                  rows.getLong(6),
+                  rows.getString(7)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private static ActiveOrderSummary queryActiveSummaryInTx(
+      Connection connection, int characterId, boolean all, long nowMillis) throws SQLException {
+    String sql =
+        all
+            ? "SELECT COUNT(*), COALESCE(SUM(o.gold_amount), 0), COALESCE(MIN(o.exchange_rate), 0.0),"
+                + " COALESCE(MAX(o.exchange_rate), 0.0), COALESCE(AVG(o.exchange_rate), 0.0),"
+                + " COALESCE(SUM(COALESCE(m.remaining_dia, 0)), 0)"
+                + " FROM p12_cash_exchange_order o"
+                + " LEFT JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
+                + " WHERE o.status = 'LISTED'"
+                + ACTIVE_EXPIRY_PREDICATE
+            : "SELECT COUNT(*), COALESCE(SUM(o.gold_amount), 0), COALESCE(MIN(o.exchange_rate), 0.0),"
+                + " COALESCE(MAX(o.exchange_rate), 0.0), COALESCE(AVG(o.exchange_rate), 0.0),"
+                + " COALESCE(SUM(COALESCE(m.remaining_dia, 0)), 0)"
+                + " FROM p12_cash_exchange_order o"
+                + " LEFT JOIN p12_cash_exchange_meta m ON m.order_id = o.order_id"
+                + " WHERE o.character_id = ? AND o.status = 'LISTED'"
+                + ACTIVE_EXPIRY_PREDICATE;
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      if (all) {
+        stmt.setLong(1, nowMillis);
+      } else {
+        stmt.setInt(1, characterId);
+        stmt.setLong(2, nowMillis);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return ActiveOrderSummary.EMPTY;
+        }
+        int orderCount = Math.max(0, rows.getInt(1));
+        if (orderCount == 0) {
+          return ActiveOrderSummary.EMPTY;
+        }
+        return new ActiveOrderSummary(
+            orderCount,
+            rows.getLong(2),
+            (float) rows.getDouble(3),
+            (float) rows.getDouble(4),
+            (float) rows.getDouble(5),
+            rows.getLong(6));
+      }
+    }
   }
 
   static void recordOrderMetaInTx(
@@ -1295,21 +1404,5 @@ final class P12CashExchange {
       stmt.setLong(3, orderId);
       stmt.executeUpdate();
     }
-  }
-
-  private static long queryActiveRemainingDia(P12WaveStateDao stateDao) {
-    ensureMetaSchema(stateDao);
-    return stateDao.runAtomic(
-        false,
-        connection -> {
-          String sql =
-              "SELECT COALESCE(SUM(m.remaining_dia), 0) FROM p12_cash_exchange_meta m"
-                  + " JOIN p12_cash_exchange_order o ON o.order_id = m.order_id"
-                  + " WHERE o.status = 'LISTED'";
-          try (PreparedStatement stmt = connection.prepareStatement(sql);
-              ResultSet rows = stmt.executeQuery()) {
-            return rows.next() ? rows.getLong(1) : 0L;
-          }
-        });
   }
 }
