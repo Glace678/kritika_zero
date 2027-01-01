@@ -710,6 +710,8 @@ public final class BaseStatusProgressionRegression {
       var role = context.characters().create(acctId, 0, "SyncHero", 1);
       int syncCharId = Math.toIntExact(role.id());
       seedSyncSchema(db, syncCharId);
+      exec(db, "CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+      exec(db, "CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
       Session session = new Session("sync-test", channel, Stage.GAME);
       session.account("sync_tester");
       session.accountId(acctId);
@@ -733,8 +735,9 @@ public final class BaseStatusProgressionRegression {
       check(syncObj instanceof List<?> list
           && list.equals(List.of(
               new P12StockSaveBridge.InventorySlotSync(1, 4, 0),
-              new P12StockSaveBridge.InventorySlotSync(1, 5, 0))),
-          "Multi-stack deduction must populate both mutated slots in STOCK_INVENTORY_SYNC_KEY, got " + syncObj);
+              new P12StockSaveBridge.InventorySlotSync(1, 5, 0),
+              new P12StockSaveBridge.InventorySlotSync(0, 0, 0))),
+          "Multi-stack deduction must populate mutated material slots and target equip slot in STOCK_INVENTORY_SYNC_KEY, got " + syncObj);
 
       // 2) End-to-end P12WaveRouter.tryHandle -> 60812 push for 0x3028, 0x3161, 0xEF6B
       boolean handledInc = P12WaveRouter.tryHandle(
@@ -745,7 +748,7 @@ public final class BaseStatusProgressionRegression {
               signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))));
       check(handledInc, "P12WaveRouter.tryHandle must handle 0x3028");
       List<Packet> incPackets = drainChannel(channel);
-      check(countOpcode(incPackets, 60812) >= 1, "0x3028 via P12WaveRouter must push 60812 inventory sync");
+      check(countOpcode(incPackets, 60812) >= 2, "0x3028 via P12WaveRouter must push 60812 for material and target equip");
 
       boolean handledOvr = P12WaveRouter.tryHandle(
           context,
@@ -757,7 +760,7 @@ public final class BaseStatusProgressionRegression {
                   overrideSlotBody(0, 0, 1, 2))));
       check(handledOvr, "P12WaveRouter.tryHandle must handle 0x3161");
       List<Packet> ovrPackets = drainChannel(channel);
-      check(countOpcode(ovrPackets, 60812) == 1, "0x3161 via P12WaveRouter must push 60812 for stone slot");
+      check(countOpcode(ovrPackets, 60812) == 2, "0x3161 via P12WaveRouter must push 60812 for stone and target equip");
 
       boolean handledChg = P12WaveRouter.tryHandle(
           context,
@@ -767,7 +770,7 @@ public final class BaseStatusProgressionRegression {
               signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI"))));
       check(handledChg, "P12WaveRouter.tryHandle must handle 0xEF6B");
       List<Packet> chgPackets = drainChannel(channel);
-      check(countOpcode(chgPackets, 60812) == 1, "0xEF6B via P12WaveRouter must push 60812 for change material");
+      check(countOpcode(chgPackets, 60812) == 2, "0xEF6B via P12WaveRouter must push 60812 for change material and target equip");
 
       P12WaveRouter.shutdownBatchEngine(db);
     } finally {
@@ -814,9 +817,11 @@ public final class BaseStatusProgressionRegression {
       BaseStatusProgressionService.handleIncrease(
           dao, CHAR_ID, session, new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)), overrides);
       check(asInt(overrides.get("Result")) == 0, "Legacy schema without expire_time/tab must remain compatible");
-      check(List.of(new P12StockSaveBridge.InventorySlotSync(0, 3, 0))
+      check(List.of(
+              new P12StockSaveBridge.InventorySlotSync(0, 3, 0),
+              new P12StockSaveBridge.InventorySlotSync(0, 0, 0))
               .equals(overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
-          "Legacy schema without tab column must default tab=0 in STOCK_INVENTORY_SYNC_KEY");
+          "Legacy schema without tab column must default tab=0 in STOCK_INVENTORY_SYNC_KEY for material and target equip");
     }
   }
 
@@ -1530,63 +1535,80 @@ public final class BaseStatusProgressionRegression {
         exec(db, "UPDATE character_inventory SET stack_count = 1 WHERE id = 5003");
         exec(db, "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
             + "VALUES (5006, 1001, 6, 10006, 'MAT_BASE_CHG', 2, 0, 1)");
+        exec(db, "CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+        exec(db, "CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
         Session online = new Session("base-online-1001", channel, Stage.GAME);
         online.characterId(CHAR_ID);
         online.playerSerial(CHAR_ID);
         online.account("tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        ctx.sessions().claimAccountOwnership(online);
 
-        // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4)
+        // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4) + target equip (0, 0)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))),
+            new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)))),
             "online 0x3028 tryHandle succeeds");
         List<Packet> incInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-        check(incInv.size() == 1, "0x3028 emits 1 60812 frame");
+        check(incInv.size() == 2, "0x3028 emits 2 60812 frames (material + target equip)");
         assertSlotSync60812(incInv.get(0), 1, 0, 4);
+        assertSlotSync60812(incInv.get(1), 0, 0, 1);
 
-        // 2. 0x3161 override by slot: partial deduction at (tab=1, slot=2: 2 -> 1)
+        // 2. 0x3161 override by slot: partial deduction at (tab=1, slot=2: 2 -> 1) + target equip (0, 0)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2))),
+            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2)))),
             "online 0x3161 slot override tryHandle succeeds");
         List<Packet> ovSlotInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-        check(ovSlotInv.size() == 1, "0x3161 slot override emits 1 60812 frame");
+        check(ovSlotInv.size() == 2, "0x3161 slot override emits 2 60812 frames (stone + target equip)");
         assertSlotSync60812(ovSlotInv.get(0), 1, 2, 1);
+        assertSlotSync60812(ovSlotInv.get(1), 0, 0, 1);
 
-        // 3. 0x3161 override by itemId: full depletion at (tab=1, slot=3: 1 -> deleted)
+        // 3. 0x3161 override by itemId: full depletion at (tab=1, slot=3: 1 -> deleted) + target equip (0, 0)
         byte[] overrideById = new PacketWriter()
             .u32(0).u16(1).u32(0).u16(0).bytes(RoleListBuilder.wstr("STONE_VIT_35")).toByteArray();
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideById)),
+            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideById))),
             "online 0x3161 itemId override tryHandle succeeds");
         List<Packet> ovIdInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-        check(ovIdInv.size() == 1, "0x3161 itemId override emits 1 60812 empty frame");
+        check(ovIdInv.size() == 2, "0x3161 itemId override emits 2 60812 frames (empty stone + target equip)");
         assertSlotSync60812(ovIdInv.get(0), 1, 3, 0);
+        assertSlotSync60812(ovIdInv.get(1), 0, 0, 1);
 
-        // 4. 0xEF6B change: cross-slot deduction (tab=1, slot=1: 1->deleted, tab=1, slot=6: 2->1)
+        // 4. 0xEF6B change: cross-slot deduction (tab=1, slot=1: 1->deleted, tab=1, slot=6: 2->1) + target equip (0, 0)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR"))),
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR")))),
             "online 0xEF6B cross-slot tryHandle succeeds");
         List<Packet> chgInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-        check(chgInv.size() == 2, "0xEF6B cross-slot emits 2 60812 frames");
+        check(chgInv.size() == 3, "0xEF6B cross-slot emits 3 60812 frames (materials + target equip)");
         assertSlotSync60812(chgInv.get(0), 1, 1, 0);
         assertSlotSync60812(chgInv.get(1), 1, 6, 1);
+        assertSlotSync60812(chgInv.get(2), 0, 0, 1);
 
-        // 5. Cooldown rejection emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+        // 5. Cooldown rejection emits no STOCK_INVENTORY_SYNC_KEY / STOCK_EQUIP_STATUS_REFRESH_KEY and zero 60812 frames
         P12WaveStateDao dao = new P12WaveStateDao(db);
         Map<String, Object> failOverrides = new LinkedHashMap<>();
         BaseStatusProgressionService.handleChange(
             dao, CHAR_ID, online,
-            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")),
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT"))),
             failOverrides);
         check(Integer.valueOf(1).equals(failOverrides.get("Result")), "cooldown 0xEF6B fails");
         check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
             "failed 0xEF6B omits STOCK_INVENTORY_SYNC_KEY");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY),
+            "failed 0xEF6B omits STOCK_EQUIP_STATUS_REFRESH_KEY");
         drainPackets(channel);
         P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")));
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT"))));
         check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
             "failed 0xEF6B emits zero 60812 frames");
       } finally {

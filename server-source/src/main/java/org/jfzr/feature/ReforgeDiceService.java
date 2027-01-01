@@ -41,7 +41,8 @@ public final class ReforgeDiceService {
 
   private record ReforgeRequest(int tabIndex, int slotIndex, long instanceId, Set<Integer> lockedSlots) {}
 
-  private record TargetDice(long instanceId, String itemId) {}
+  private record TargetDice(
+      long instanceId, String itemId, int tab, int slotIndex, boolean equipped) {}
 
   private record ExistingState(Map<Integer, String> optionsBySlot, int maxReforgeCount) {}
 
@@ -50,7 +51,8 @@ public final class ReforgeDiceService {
   private record ReforgeOutcome(
       Map<Integer, String> optionsBySlot,
       boolean goldDeducted,
-      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
+      long equipStatusRefreshTargetId) {}
 
   public static void handleReforgeDice(
       P12WaveStateDao stateDao,
@@ -83,6 +85,11 @@ public final class ReforgeDiceService {
       }
       if (!outcome.syncedSlots().isEmpty()) {
         overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      }
+      if (outcome.equipStatusRefreshTargetId() > 0L) {
+        overrides.put(
+            P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY,
+            outcome.equipStatusRefreshTargetId());
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -200,7 +207,7 @@ public final class ReforgeDiceService {
           if (rule.goldCost() > 0L) {
             StockLedgerRows.adjustCharacterWallet(connection, characterId, -rule.goldCost(), 0L);
           }
-          List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+          List<P12StockSaveBridge.InventorySlotSync> materialSlots =
               rule.materialCount() > 0
                   ? deductMaterialsInTx(
                       connection, characterId, target.instanceId(), rule.materialItemId(), rule.materialCount())
@@ -208,8 +215,22 @@ public final class ReforgeDiceService {
           Map<Integer, String> rolled = rollOptions(rule, request.lockedSlots(), existing.optionsBySlot());
           persistOptionsInTx(
               connection, characterId, target.instanceId(), rolled, existing.maxReforgeCount() + 1, nowMillis);
-          return new ReforgeOutcome(rolled, rule.goldCost() > 0L, syncedSlots);
+          return new ReforgeOutcome(
+              rolled,
+              rule.goldCost() > 0L,
+              mergeTargetSlot(materialSlots, target),
+              target.equipped() ? target.instanceId() : 0L);
         });
+  }
+
+  private static List<P12StockSaveBridge.InventorySlotSync> mergeTargetSlot(
+      List<P12StockSaveBridge.InventorySlotSync> materialSlots, TargetDice target) {
+    if (target.equipped() || target.slotIndex() < 0) {
+      return materialSlots;
+    }
+    Set<P12StockSaveBridge.InventorySlotSync> merged = new LinkedHashSet<>(materialSlots);
+    merged.add(new P12StockSaveBridge.InventorySlotSync(target.tab(), target.slotIndex(), 0));
+    return List.copyOf(merged);
   }
 
   private static void verifyStockTablesAndOwner(Connection connection, int characterId)
@@ -226,9 +247,11 @@ public final class ReforgeDiceService {
   private static TargetDice resolveTargetDice(
       Connection connection, int characterId, ReforgeRequest request) throws SQLException {
     String expireClause = unexpiredClause(connection);
+    boolean hasTabCol = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    String tabExpr = hasTabCol ? "tab" : "0";
     if (request.instanceId() > 0L) {
       String sql =
-          "SELECT id, item_id FROM character_inventory "
+          "SELECT id, item_id, " + tabExpr + ", slot_index, equipped FROM character_inventory "
               + "WHERE id = ? AND character_id = ? AND stack_count > 0"
               + expireClause
               + " LIMIT 1";
@@ -238,15 +261,14 @@ public final class ReforgeDiceService {
         return readSingleTargetDice(query);
       }
     }
-    boolean hasTab =
-        request.tabIndex() >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    boolean hasTab = request.tabIndex() >= 0 && hasTabCol;
     String sql =
         hasTab
-            ? "SELECT id, item_id FROM character_inventory "
+            ? "SELECT id, item_id, tab, slot_index, equipped FROM character_inventory "
                 + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND stack_count > 0"
                 + expireClause
                 + " LIMIT 2"
-            : "SELECT id, item_id FROM character_inventory "
+            : "SELECT id, item_id, " + tabExpr + ", slot_index, equipped FROM character_inventory "
                 + "WHERE character_id = ? AND slot_index = ? AND stack_count > 0"
                 + expireClause
                 + " LIMIT 2";
@@ -276,10 +298,13 @@ public final class ReforgeDiceService {
       }
       long instanceId = rows.getLong(1);
       String itemId = rows.getString(2);
+      int tab = rows.getInt(3);
+      int slotIndex = rows.getInt(4);
+      boolean equipped = rows.getInt(5) != 0;
       if (rows.next() || itemId == null || itemId.isBlank()) {
         throw new BusinessRejectionException("Ambiguous or invalid dice target");
       }
-      return new TargetDice(instanceId, itemId);
+      return new TargetDice(instanceId, itemId, tab, slotIndex, equipped);
     }
   }
 

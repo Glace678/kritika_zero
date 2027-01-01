@@ -52,16 +52,20 @@ public final class StarEngraveService {
 
   private record MaterialRow(long rowId, int tab, int slotIndex, int stackCount) {}
 
+  private record TargetEquipment(long itemRowId, int tab, int slotIndex, boolean equipped) {}
+
   private record MakePieceOutcome(
       int result,
       boolean makeSuccess,
       boolean goldDeducted,
-      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
+      long equipStatusRefreshTargetId) {}
 
   private record LevelUpOutcome(
       int result,
       boolean goldDeducted,
-      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
+      long equipStatusRefreshTargetId) {}
 
   static void setRandomRollSupplierForTest(DoubleSupplier supplier) {
     randomRollSupplier = supplier != null ? supplier : SECURE_RANDOM::nextDouble;
@@ -101,6 +105,11 @@ public final class StarEngraveService {
     if (!outcome.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
     }
+    if (outcome.equipStatusRefreshTargetId() > 0L) {
+      overrides.put(
+          P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY,
+          outcome.equipStatusRefreshTargetId());
+    }
   }
 
   public static void levelUp(
@@ -123,6 +132,11 @@ public final class StarEngraveService {
     }
     if (!outcome.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+    }
+    if (outcome.equipStatusRefreshTargetId() > 0L) {
+      overrides.put(
+          P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY,
+          outcome.equipStatusRefreshTargetId());
     }
   }
 
@@ -190,20 +204,20 @@ public final class StarEngraveService {
       return stateDao.runAtomic(
           true, conn -> applyMakePieceInTx(conn, characterId, request, nowMillis));
     } catch (BusinessRejectionException rejected) {
-      return new MakePieceOutcome(1, false, false, List.of());
+      return new MakePieceOutcome(1, false, false, List.of(), 0L);
     }
   }
 
   private static MakePieceOutcome applyMakePieceInTx(
       Connection conn, int characterId, MakePieceRequest request, long nowMillis) throws SQLException {
     if (!hasStockTables(conn)) {
-      return new MakePieceOutcome(1, false, false, List.of());
+      return new MakePieceOutcome(1, false, false, List.of(), 0L);
     }
     if (!StockLedgerRows.hasStockCharacter(conn, characterId)) {
       throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
-    assertOwnsItemInTx(conn, characterId, request.itemRowId());
+    TargetEquipment target = assertOwnsItemInTx(conn, characterId, request.itemRowId());
     int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
     StarEngraveRuleCatalog.PieceRule pieceRule = requireLevelRule(ruleSet, currentLevel).pieceRule();
     if (request.pieceSlot() < 0 || request.pieceSlot() >= pieceRule.requiredPieces()) {
@@ -213,7 +227,7 @@ public final class StarEngraveService {
     if (existing.active()) {
       throw new BusinessRejectionException("StarEngrave piece already active");
     }
-    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+    List<P12StockSaveBridge.InventorySlotSync> materialSlots =
         consumeMaterialsInTx(conn, characterId, request.itemRowId(), pieceRule.materials());
     boolean goldDeducted = deductGoldIfNeededInTx(conn, characterId, pieceRule.goldCost());
     double rate = pieceRule.successRateForAttempt(existing.attemptCount());
@@ -221,7 +235,12 @@ public final class StarEngraveService {
     upsertStarLevelInTx(conn, characterId, request.itemRowId(), currentLevel, nowMillis);
     upsertPieceStateInTx(
         conn, characterId, request.itemRowId(), request.pieceSlot(), success, existing.attemptCount() + 1, nowMillis);
-    return new MakePieceOutcome(0, success, goldDeducted, syncedSlots);
+    return new MakePieceOutcome(
+        0,
+        success,
+        goldDeducted,
+        mergeTargetSlot(materialSlots, target),
+        target.equipped() ? target.itemRowId() : 0L);
   }
 
   private static LevelUpOutcome executeLevelUpTx(
@@ -231,31 +250,45 @@ public final class StarEngraveService {
       return stateDao.runAtomic(
           true, conn -> applyLevelUpInTx(conn, characterId, request, nowMillis));
     } catch (BusinessRejectionException rejected) {
-      return new LevelUpOutcome(1, false, List.of());
+      return new LevelUpOutcome(1, false, List.of(), 0L);
     }
   }
 
   private static LevelUpOutcome applyLevelUpInTx(
       Connection conn, int characterId, LevelUpRequest request, long nowMillis) throws SQLException {
     if (!hasStockTables(conn)) {
-      return new LevelUpOutcome(1, false, List.of());
+      return new LevelUpOutcome(1, false, List.of(), 0L);
     }
     if (!StockLedgerRows.hasStockCharacter(conn, characterId)) {
       throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
-    assertOwnsItemInTx(conn, characterId, request.itemRowId());
+    TargetEquipment target = assertOwnsItemInTx(conn, characterId, request.itemRowId());
     int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
     StarEngraveRuleCatalog.LevelRule levelRule = requireLevelRule(ruleSet, currentLevel);
     assertAllPiecesActiveInTx(
         conn, characterId, request.itemRowId(), levelRule.pieceRule().requiredPieces());
     StarEngraveRuleCatalog.LevelUpRule levelUpRule = levelRule.levelUpRule();
-    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+    List<P12StockSaveBridge.InventorySlotSync> materialSlots =
         consumeMaterialsInTx(conn, characterId, request.itemRowId(), levelUpRule.materials());
     boolean goldDeducted = deductGoldIfNeededInTx(conn, characterId, levelUpRule.goldCost());
     upsertStarLevelInTx(conn, characterId, request.itemRowId(), currentLevel + 1, nowMillis);
     resetPiecesInTx(conn, characterId, request.itemRowId());
-    return new LevelUpOutcome(0, goldDeducted, syncedSlots);
+    return new LevelUpOutcome(
+        0,
+        goldDeducted,
+        mergeTargetSlot(materialSlots, target),
+        target.equipped() ? target.itemRowId() : 0L);
+  }
+
+  private static List<P12StockSaveBridge.InventorySlotSync> mergeTargetSlot(
+      List<P12StockSaveBridge.InventorySlotSync> materialSlots, TargetEquipment target) {
+    if (target.equipped() || target.slotIndex() < 0) {
+      return materialSlots;
+    }
+    Set<P12StockSaveBridge.InventorySlotSync> merged = new LinkedHashSet<>(materialSlots);
+    merged.add(new P12StockSaveBridge.InventorySlotSync(target.tab(), target.slotIndex(), 0));
+    return List.copyOf(merged);
   }
 
   private static void resetPiecesInTx(Connection conn, int characterId, long itemRowId)
@@ -311,19 +344,21 @@ public final class StarEngraveService {
         && TradeModels.tableExists(conn, "character_inventory");
   }
 
-  private static void assertOwnsItemInTx(Connection conn, int characterId, long itemRowId)
+  private static TargetEquipment assertOwnsItemInTx(Connection conn, int characterId, long itemRowId)
       throws SQLException {
-    String tabClause =
-        StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
-            ? " AND (tab = 0 OR equipped = 1)"
-            : "";
+    boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    String tabExpr = hasTab ? "tab" : "0";
+    String tabClause = hasTab ? " AND (tab = 0 OR equipped = 1)" : "";
     String sql =
-        "SELECT item_id FROM character_inventory "
+        "SELECT item_id, " + tabExpr + ", slot_index, equipped FROM character_inventory "
             + "WHERE id = ? AND character_id = ? AND stack_count = 1"
             + tabClause
             + unexpiredClause(conn)
             + " LIMIT 1";
     String itemId;
+    int tab;
+    int slotIndex;
+    boolean equipped;
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setLong(1, itemRowId);
       query.setInt(2, characterId);
@@ -332,12 +367,16 @@ public final class StarEngraveService {
           throw new BusinessRejectionException("Target item not eligible for StarEngrave");
         }
         itemId = rows.getString(1);
+        tab = rows.getInt(2);
+        slotIndex = rows.getInt(3);
+        equipped = rows.getInt(4) != 0;
       }
     }
     if (itemId == null || itemId.isBlank()) {
       throw new BusinessRejectionException("Target item id is blank");
     }
     assertEquipmentInItemInfo(conn, itemId);
+    return new TargetEquipment(itemRowId, tab, slotIndex, equipped);
   }
 
   private static void assertEquipmentInItemInfo(Connection conn, String itemId) throws SQLException {

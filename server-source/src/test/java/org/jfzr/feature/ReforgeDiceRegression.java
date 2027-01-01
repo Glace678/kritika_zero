@@ -158,6 +158,8 @@ public final class ReforgeDiceRegression {
       online.characterId(101);
       online.playerSerial(10001);
       online.account("DiceTester1");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
 
       List<Packet> buyReplies = new ArrayList<>();
       byte[] emptyEnvelope = wrapNativeEnvelope(OP_BUY_GOLD_INFO, new byte[0], 1);
@@ -729,6 +731,18 @@ public final class ReforgeDiceRegression {
   private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceDir)
       throws Exception {
     writeXmlFixtures(resourceDir);
+    Path formulaDir = Path.of("../resource-minimal/Common/Script/Formula");
+    if (Files.isDirectory(formulaDir)) {
+      Path dstDir = resourceDir.resolve("Common/Script/Formula");
+      Files.createDirectories(dstDir);
+      try (var stream = Files.list(formulaDir)) {
+        for (Path src : stream.toList()) {
+          if (Files.isRegularFile(src)) {
+            Files.copy(src, dstDir.resolve(src.getFileName()), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+          }
+        }
+      }
+    }
     System.setProperty("jfzr.resourceRoot", resourceDir.toString());
     EmbeddedChannel channel = new EmbeddedChannel();
     try (Database db = new Database(dbPath.toString());
@@ -748,6 +762,8 @@ public final class ReforgeDiceRegression {
               + "updated_at TEXT)");
           st.execute("INSERT INTO game_character(id, account_id, name, gold, dia, updated_at) "
               + "VALUES (101, 1, 'DiceTester1', 50000, 0, datetime('now'))");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN item_serial INTEGER NOT NULL DEFAULT 0");
+          st.execute("ALTER TABLE character_inventory ADD COLUMN item_serial_hi INTEGER NOT NULL DEFAULT 0");
           st.execute("ALTER TABLE character_inventory ADD COLUMN item_row_id INTEGER DEFAULT 0");
           st.execute("ALTER TABLE character_inventory ADD COLUMN grade TEXT DEFAULT 'RARE'");
           st.execute("ALTER TABLE character_inventory ADD COLUMN durability REAL DEFAULT 100.0");
@@ -756,11 +772,57 @@ public final class ReforgeDiceRegression {
           st.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
           st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
               + "row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, "
-              + "src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_MaxDurability TEXT)");
-          st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+              + "EquipInfo_BaseStatusId TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+              + "EquipInfo_MaxDurability TEXT)");
+          st.execute("INSERT INTO ItemInfo(row_id, Id, ItemLevel, EquipInfo_EquipPart) "
+              + "VALUES (30, 'Item_Dice_Single_01', 60, 'WEAPON')");
+          st.execute("UPDATE character_inventory SET item_row_id = 30 WHERE id = 1004");
+          st.execute("CREATE TABLE IF NOT EXISTS item_detail("
+              + "equip_id INTEGER PRIMARY KEY, item_def_id TEXT, item_level INTEGER, grade TEXT, "
+              + "attack_power REAL, src_file TEXT)");
+          st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade, attack_power, src_file) "
+              + "VALUES (30, 'Item_Dice_Single_01', 60, 'MIDDLE', 10.0, 'Item.xml')");
+          st.execute("CREATE TABLE IF NOT EXISTS character_equipment("
+              + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL, "
+              + "instance_id INTEGER, source TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+              + "PRIMARY KEY(character_id, slot))");
+          st.execute("INSERT INTO character_equipment(character_id, slot, equip_id, instance_id, source) "
+              + "VALUES (101, 'MAIN_WEAPON', 30, 1004, 'TEST')");
+          st.execute("CREATE TABLE IF NOT EXISTS weapon_display_config("
+              + "equip_id INTEGER PRIMARY KEY, panel_attack_power REAL)");
+          st.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData("
+              + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+          st.execute("INSERT INTO DefaultStatusData(row_id, Key, StatusType, Range) "
+              + "VALUES (1, 'AttackPower', 'Float', ''), (2, 'MaxHp', 'Float', ''), (3, 'AttackSpeed', 'Float', '')");
+          st.execute("CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, BaseStatusId TEXT DEFAULT 'STR')");
+          st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) "
+              + "VALUES (1, '1', 'WARRIOR', 'STR')");
+          st.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default("
+              + "class_id TEXT, status_key TEXT, status_type TEXT, value TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status("
+              + "status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+          st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule("
+              + "level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+          st.execute("CREATE TABLE IF NOT EXISTS vip_scene_step_enum(tier TEXT PRIMARY KEY, wire_value INTEGER)");
+          st.execute("CREATE TABLE IF NOT EXISTS account_vip("
+              + "account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+          st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+              + "character_id INTEGER, status_key TEXT, value INTEGER)");
+          st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value TEXT)");
+          st.execute("INSERT INTO stage_combat_power_setting(key, value) VALUES "
+              + "('attack_factor', '1.0'), ('critical_BaseProbability', '0.05'), "
+              + "('critical_DeltaPerValueDiff', '0.01'), ('critical_Max', '1.0'), ('critical_Min', '0.0'), "
+              + "('percent', '100.0'), ('primary_linear', '1.0'), ('primary_step', '10.0'), ('primary_step_bonus', '0.0')");
+          st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+              + "level INTEGER, required_rating REAL)");
+          st.execute("INSERT INTO stage_combat_power_critical_requirement(level, required_rating) VALUES (60, 100.0)");
+          st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+          st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
           st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
               + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
               + "value REAL NOT NULL, source TEXT NOT NULL)");
+          st.execute("UPDATE character_inventory SET equipped = 0 WHERE id = 1001");
           st.execute("INSERT INTO character_inventory(id, character_id, tab, slot_index, item_id, stack_count, equipped) "
               + "VALUES (2002, 101, 1, 1, 'Mat_Dice_Stone', 3, 0)");
         }
@@ -768,39 +830,74 @@ public final class ReforgeDiceRegression {
         online.characterId(101);
         online.playerSerial(10001);
         online.account("DiceTester1");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        ctx.sessions().claimAccountOwnership(online);
         byte[] body = new PacketWriter().u32(0).u32(19).u64(1001L).toByteArray();
 
-        // 1. Cross-slot deduction: slot 0 (1->deleted) + slot 1 (3->1) emits 2 60812 frames + 9317
+        // 1. Cross-slot deduction on unequipped dice 1001L: slot 0 (1->deleted) + slot 1 (3->1) + target dice (0, 19)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online, signed(OP_REFORGE_DICE, body)),
             "online 0xC844 cross-slot tryHandle succeeds");
         List<Packet> frames1 = drainPackets(channel);
         check(frames1.stream().anyMatch(p -> p.opcode() == 9317), "online 0xC844 emits gold sync 9317");
+        check(frames1.stream().noneMatch(p -> p.opcode() == 19427), "unequipped 0xC844 emits no 19427");
         List<Packet> inv1 = frames1.stream().filter(p -> p.opcode() == 60812).toList();
-        check(inv1.size() == 2, "online 0xC844 cross-slot emits 2 60812 frames");
+        check(inv1.size() == 3, "online 0xC844 cross-slot emits 3 60812 frames (materials + target dice)");
         assertSlotSync60812(inv1.get(0), 1, 0, 0);
         assertSlotSync60812(inv1.get(1), 1, 1, 1);
+        assertSlotSync60812(inv1.get(2), 0, 19, 1);
 
-        // 2. Insufficient material (only 1 stone left < 3) omits STOCK_INVENTORY_SYNC_KEY and emits 0 60812
+        // 2. Insufficient material (only 1 stone left < 3) omits sync keys and emits 0 60812
         P12WaveStateDao dao = new P12WaveStateDao(db);
         Map<String, Object> failOverrides = new LinkedHashMap<>();
         ReforgeDiceService.handleReforgeDice(dao, 101, online, signed(OP_REFORGE_DICE, body), failOverrides);
         check(Integer.valueOf(1).equals(failOverrides.get("Result")), "insufficient 0xC844 fails");
         check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
             "failed 0xC844 omits STOCK_INVENTORY_SYNC_KEY");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY),
+            "failed 0xC844 omits STOCK_EQUIP_STATUS_REFRESH_KEY");
         drainPackets(channel);
         P12WaveRouter.tryHandle(ctx, online, signed(OP_REFORGE_DICE, body));
         check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
             "failed 0xC844 emits zero 60812 frames");
 
-        // 3. Exact depletion (3 -> deleted) at (tab=1, slot=1) emits 1 empty 60812 frame
+        // 3. Exact depletion (3 -> deleted) at (tab=1, slot=1) + unequipped target dice (0, 19) emits 2 60812 frames
         updateMaterialCount(db, 2002L, 3);
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online, signed(OP_REFORGE_DICE, body)),
             "online 0xC844 depletion tryHandle succeeds");
         List<Packet> inv2 = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-        check(inv2.size() == 1, "online 0xC844 depletion emits 1 60812 empty frame");
+        check(inv2.size() == 2, "online 0xC844 depletion emits 2 60812 frames (empty material + target dice)");
         assertSlotSync60812(inv2.get(0), 1, 1, 0);
+        assertSlotSync60812(inv2.get(1), 0, 19, 1);
+
+        // 4. Equipped target dice 1004L sets STOCK_EQUIP_STATUS_REFRESH_KEY, omits target from 60812, flushes 19427+8730
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO character_inventory(id, character_id, tab, slot_index, item_id, stack_count, equipped) "
+              + "VALUES (2003, 101, 1, 2, 'Mat_Dice_Stone', 2, 0)");
+        }
+        byte[] equippedBody = new PacketWriter().u32(0).u32(20).u64(1004L).toByteArray();
+        Map<String, Object> equipOverrides = new LinkedHashMap<>();
+        ReforgeDiceService.handleReforgeDice(
+            dao, 101, online, signed(OP_REFORGE_DICE, equippedBody), equipOverrides);
+        check(Integer.valueOf(0).equals(equipOverrides.get("Result")), "equipped 0xC844 succeeds");
+        check(Long.valueOf(1004L).equals(equipOverrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY)),
+            "equipped 0xC844 sets STOCK_EQUIP_STATUS_REFRESH_KEY=1004");
+        check(List.of(new InventorySlotSync(1, 2, 0))
+            .equals(equipOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+            "equipped 0xC844 only puts material slot in STOCK_INVENTORY_SYNC_KEY");
+        drainPackets(channel);
+        P12StockSyncSender.PostCommitSync equipPostSync = new P12StockSyncSender.PostCommitSync();
+        equipPostSync.collect(equipOverrides);
+        equipPostSync.flush(ctx, online);
+        List<Packet> equipFrames = drainPackets(channel);
+        check(equipFrames.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+            "equipped 0xC844 flush emits 19427 EquipmentSync.delta");
+        check(equipFrames.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+            "equipped 0xC844 flush emits 8730 ActorEquipmentStatusSync");
+        check(equipFrames.stream().filter(p -> p.opcode() == 60812).count() == 1L,
+            "equipped 0xC844 flush emits only 1 60812 frame (material slot)");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -831,7 +928,11 @@ public final class ReforgeDiceRegression {
           + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
     }
     String prevDb = System.getProperty("jfzr.db.path");
+    String prevResource = System.getProperty("jfzr.resource.root");
     System.setProperty("jfzr.db.path", dbPath.toString());
+    if (prevResource == null && Files.isDirectory(Path.of("../resource-minimal"))) {
+      System.setProperty("jfzr.resource.root", Path.of("../resource-minimal").toAbsolutePath().normalize().toString());
+    }
     try {
       var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
       ctor.setAccessible(true);
@@ -841,6 +942,11 @@ public final class ReforgeDiceRegression {
         System.clearProperty("jfzr.db.path");
       } else {
         System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevResource == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevResource);
       }
     }
   }

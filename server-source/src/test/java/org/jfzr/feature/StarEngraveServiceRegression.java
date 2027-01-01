@@ -588,30 +588,77 @@ public final class StarEngraveServiceRegression {
             + "updated_at TEXT)");
         st.execute("CREATE TABLE character_inventory("
             + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
-            + "tab INTEGER NOT NULL DEFAULT 0, item_row_id INTEGER DEFAULT 0, item_id TEXT NOT NULL, "
+            + "tab INTEGER NOT NULL DEFAULT 0, item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, item_row_id INTEGER DEFAULT 0, item_id TEXT NOT NULL, "
             + "grade TEXT DEFAULT 'RARE', durability REAL DEFAULT 100.0, enhance_level INTEGER NOT NULL DEFAULT 0, "
             + "expire_time TEXT, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
         st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
             + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, "
-            + "src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_MaxDurability TEXT)");
+            + "EquipInfo_BaseStatusId TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+            + "EquipInfo_MaxDurability TEXT)");
         st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, ItemLevel, EquipInfo_EquipPart) "
             + "VALUES (1, 'TEST_WEAPON_A', 'EQUIPMENT_TAB', 60, 'WEAPON')");
-        st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS item_detail("
+            + "equip_id INTEGER PRIMARY KEY, item_def_id TEXT, item_level INTEGER, grade TEXT, "
+            + "attack_power REAL, src_file TEXT)");
+        st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade, attack_power, src_file) "
+            + "VALUES (1, 'TEST_WEAPON_A', 60, 'MIDDLE', 120.0, 'Item.xml')");
+        st.execute("CREATE TABLE IF NOT EXISTS character_equipment("
+            + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL, "
+            + "instance_id INTEGER, source TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+            + "PRIMARY KEY(character_id, slot))");
+        st.execute("CREATE TABLE IF NOT EXISTS weapon_display_config("
+            + "equip_id INTEGER PRIMARY KEY, panel_attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData("
+            + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+        st.execute("INSERT INTO DefaultStatusData(row_id, Key, StatusType, Range) "
+            + "VALUES (1, 'AttackPower', 'Float', ''), (2, 'MaxHp', 'Float', ''), (3, 'AttackSpeed', 'Float', '')");
+        st.execute("CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, BaseStatusId TEXT DEFAULT 'STR')");
+        st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) "
+            + "VALUES (1, '1', 'WARRIOR', 'STR')");
+        st.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default("
+            + "class_id TEXT, status_key TEXT, status_type TEXT, value TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status("
+            + "status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule("
+            + "level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_scene_step_enum(tier TEXT PRIMARY KEY, wire_value INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS account_vip("
+            + "account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+            + "character_id INTEGER, status_key TEXT, value INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value TEXT)");
+        st.execute("INSERT INTO stage_combat_power_setting(key, value) VALUES "
+            + "('attack_factor', '1.0'), ('critical_BaseProbability', '0.05'), "
+            + "('critical_DeltaPerValueDiff', '0.01'), ('critical_Max', '1.0'), ('critical_Min', '0.0'), "
+            + "('percent', '100.0'), ('primary_linear', '1.0'), ('primary_step', '10.0'), ('primary_step_bonus', '0.0')");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+            + "level INTEGER, required_rating REAL)");
+        st.execute("INSERT INTO stage_combat_power_critical_requirement(level, required_rating) VALUES (60, 100.0)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
         st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
             + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
             + "value REAL NOT NULL, source TEXT NOT NULL)");
-        st.execute("INSERT INTO game_character(id, gold, dia, updated_at) VALUES (1001, 20000, 0, datetime('now'))");
+        st.execute("INSERT INTO game_character(id, gold, dia, updated_at) VALUES (1001, 50000, 0, datetime('now'))");
         st.execute("INSERT INTO character_inventory(id, character_id, slot_index, tab, item_row_id, item_id, stack_count, equipped) VALUES "
             + "(50001, 1001, -1, 0, 1, 'TEST_WEAPON_A', 1, 1),"
+            + "(50010, 1001, 4, 0, 1, 'TEST_WEAPON_A', 1, 0),"
             + "(60001, 1001, 0, 1, 2, 'TEST_STAR_PIECE_MAT', 1, 0),"
             + "(60002, 1001, 1, 1, 2, 'TEST_STAR_PIECE_MAT', 3, 0),"
             + "(60003, 1001, 2, 1, 3, 'TEST_STAR_UP_MAT', 3, 0)");
+        st.execute("INSERT INTO character_equipment(character_id, slot, equip_id, instance_id, source) "
+            + "VALUES (1001, 'MAIN_WEAPON', 1, 50001, 'TEST')");
       }
       Session online = new Session("star-online-1001", channel, Stage.GAME);
       online.characterId(CHAR_A);
+      online.playerSerial(CHAR_A);
       online.account("StarSyncHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
 
-      // 1. 0x1BF1 piece 0 spans 2 stacks: slot 0 (1->deleted) and slot 1 (3->2)
+      // 1. 0x1BF1 on equipped weapon (50001): 2 material 60812 frames only + 9317 + 19427 + 8730
       drainPackets(channel);
       check(P12WaveRouter.tryHandle(ctx, online, signed(
           P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
@@ -619,12 +666,16 @@ public final class StarEngraveServiceRegression {
           "online 0x1BF1 cross-slot tryHandle succeeds");
       List<Packet> piece0Frames = drainPackets(channel);
       check(piece0Frames.stream().anyMatch(p -> p.opcode() == 9317), "online 0x1BF1 emits gold sync 9317");
+      check(piece0Frames.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+          "equipped 0x1BF1 emits 19427 EquipmentSync.delta");
+      check(piece0Frames.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+          "equipped 0x1BF1 emits 8730 ActorEquipmentStatusSync");
       List<Packet> piece0Inv = piece0Frames.stream().filter(p -> p.opcode() == 60812).toList();
-      check(piece0Inv.size() == 2, "online 0x1BF1 cross-slot emits 2 60812 frames");
+      check(piece0Inv.size() == 2, "online 0x1BF1 cross-slot emits 2 60812 frames (materials only)");
       assertSlotSync60812(piece0Inv.get(0), 1, 0, 0);
       assertSlotSync60812(piece0Inv.get(1), 1, 1, 2);
 
-      // 2. 0x1BF1 piece 1 depletes slot 1 (2->deleted)
+      // 2. 0x1BF1 piece 1 on equipped weapon: overrides sets STOCK_EQUIP_STATUS_REFRESH_KEY, excludes target from 60812
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Map<String, Object> piece1Overrides = new LinkedHashMap<>();
       StarEngraveService.makePiece(dao, CHAR_A, online, signed(
@@ -633,19 +684,81 @@ public final class StarEngraveServiceRegression {
       check(Integer.valueOf(0).equals(piece1Overrides.get("Result")), "piece 1 succeeds");
       check(List.of(new InventorySlotSync(1, 1, 0))
           .equals(piece1Overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
-          "piece 1 writes exact STOCK_INVENTORY_SYNC_KEY");
+          "piece 1 writes exact STOCK_INVENTORY_SYNC_KEY without equipped target");
+      check(Long.valueOf(GEAR_A_ID).equals(piece1Overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY)),
+          "piece 1 writes STOCK_EQUIP_STATUS_REFRESH_KEY for equipped target");
+      online.actorStatusPublishedRevision(null);
+      drainPackets(channel);
+      P12StockSyncSender.PostCommitSync postSyncPiece1 = new P12StockSyncSender.PostCommitSync();
+      postSyncPiece1.collect(piece1Overrides);
+      postSyncPiece1.flush(ctx, online);
+      List<Packet> piece1Flushed = drainPackets(channel);
+      check(piece1Flushed.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+          "equipped piece 1 flush emits 19427");
+      check(piece1Flushed.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+          "equipped piece 1 flush emits 8730");
 
-      // 3. 0xD7DA levelUp depletes slot 2 (3->deleted) via P12WaveRouter.tryHandle
+      // 3. 0xD7DA levelUp on equipped weapon: 1 material 60812 frame + 19427 + 8730
+      online.actorStatusPublishedRevision(null);
       drainPackets(channel);
       check(P12WaveRouter.tryHandle(ctx, online, signed(
           P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
           StarEngraveService.encodeLevelUpRequest(GEAR_A_ID))),
           "online 0xD7DA tryHandle succeeds");
-      List<Packet> lvlInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-      check(lvlInv.size() == 1, "online 0xD7DA emits 1 60812 empty frame");
+      List<Packet> lvlFrames = drainPackets(channel);
+      check(lvlFrames.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+          "equipped 0xD7DA emits 19427 EquipmentSync.delta");
+      check(lvlFrames.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+          "equipped 0xD7DA emits 8730 ActorEquipmentStatusSync");
+      List<Packet> lvlInv = lvlFrames.stream().filter(p -> p.opcode() == 60812).toList();
+      check(lvlInv.size() == 1, "online 0xD7DA emits 1 60812 empty frame (material only)");
       assertSlotSync60812(lvlInv.get(0), 1, 2, 0);
 
-      // 4. Failure rollback emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+      // 4. Unequipped target weapon (50010 at tab=0, slot=4): probability miss + success + levelUp emit target 60812
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO character_inventory(id, character_id, slot_index, tab, item_row_id, item_id, stack_count, equipped) VALUES "
+            + "(60011, 1001, 5, 1, 2, 'TEST_STAR_PIECE_MAT', 6, 0),"
+            + "(60012, 1001, 6, 1, 3, 'TEST_STAR_UP_MAT', 3, 0)");
+      }
+      StarEngraveService.setRandomRollSupplierForTest(() -> 0.99);
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(50010L, 0))),
+          "unequipped 0x1BF1 probability miss tryHandle succeeds");
+      List<Packet> missFrames = drainPackets(channel);
+      check(missFrames.stream().noneMatch(p -> p.opcode() == 19427),
+          "unequipped 0x1BF1 miss emits no 19427");
+      List<Packet> missInv = missFrames.stream().filter(p -> p.opcode() == 60812).toList();
+      check(missInv.size() == 2, "unequipped 0x1BF1 miss emits 2 60812 frames (material + target weapon)");
+      assertSlotSync60812(missInv.get(0), 1, 5, 4);
+      assertSlotSync60812(missInv.get(1), 0, 4, 1);
+
+      StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(50010L, 0))),
+          "unequipped 0x1BF1 slot 0 success");
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(50010L, 1))),
+          "unequipped 0x1BF1 slot 1 success");
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+          StarEngraveService.encodeLevelUpRequest(50010L))),
+          "unequipped 0xD7DA levelUp tryHandle succeeds");
+      List<Packet> unequipUpFrames = drainPackets(channel);
+      check(unequipUpFrames.stream().noneMatch(p -> p.opcode() == 19427),
+          "unequipped 0xD7DA emits no 19427");
+      List<Packet> unequipUpInv = unequipUpFrames.stream().filter(p -> p.opcode() == 60812).toList();
+      check(unequipUpInv.size() == 2, "unequipped 0xD7DA emits 2 60812 frames (material + target weapon)");
+      assertSlotSync60812(unequipUpInv.get(0), 1, 6, 0);
+      assertSlotSync60812(unequipUpInv.get(1), 0, 4, 1);
+
+      // 5. Failure rollback emits no STOCK_INVENTORY_SYNC_KEY / STOCK_EQUIP_STATUS_REFRESH_KEY and zero sync frames
       Map<String, Object> failOverrides = new LinkedHashMap<>();
       StarEngraveService.makePiece(dao, CHAR_A, online, signed(
           P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
@@ -653,12 +766,17 @@ public final class StarEngraveServiceRegression {
       check(Integer.valueOf(1).equals(failOverrides.get("Result")), "failed 0x1BF1 returns Result=1");
       check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
           "failed 0x1BF1 omits STOCK_INVENTORY_SYNC_KEY");
+      check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY),
+          "failed 0x1BF1 omits STOCK_EQUIP_STATUS_REFRESH_KEY");
       drainPackets(channel);
       P12WaveRouter.tryHandle(ctx, online, signed(
           P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
           StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)));
-      check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+      List<Packet> failFrames = drainPackets(channel);
+      check(failFrames.stream().noneMatch(p -> p.opcode() == 60812),
           "failed 0xD7DA emits zero 60812 frames");
+      check(failFrames.stream().noneMatch(p -> p.opcode() == 19427),
+          "failed 0xD7DA emits zero 19427 frames");
       P12WaveRouter.shutdownBatchEngine(db);
     } finally {
       channel.finishAndReleaseAll();
@@ -812,7 +930,11 @@ public final class StarEngraveServiceRegression {
           + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
     }
     String prevDb = System.getProperty("jfzr.db.path");
+    String prevResource = System.getProperty("jfzr.resource.root");
     System.setProperty("jfzr.db.path", dbPath.toString());
+    if (prevResource == null && Files.isDirectory(Path.of("../resource-minimal"))) {
+      System.setProperty("jfzr.resource.root", Path.of("../resource-minimal").toAbsolutePath().normalize().toString());
+    }
     try {
       var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
       ctor.setAccessible(true);
@@ -822,6 +944,11 @@ public final class StarEngraveServiceRegression {
         System.clearProperty("jfzr.db.path");
       } else {
         System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevResource == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevResource);
       }
     }
   }
