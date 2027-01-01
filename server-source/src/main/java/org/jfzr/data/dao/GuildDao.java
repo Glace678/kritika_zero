@@ -671,6 +671,7 @@ public final class GuildDao {
     if (renameCost > 0L && !debitCharacterGold(conn, characterId, renameCost)) {
       return new RenameResult(6, actor.id(), existingBlock);
     }
+    long postDebitGold = renameCost > 0L ? readCharacterGold(conn, characterId) : 0L;
     try (PreparedStatement up = conn.prepareStatement("UPDATE game_guild SET guild_id=? WHERE id=?")) {
       up.setString(1, newGuildId);
       up.setLong(2, actor.oid());
@@ -685,6 +686,12 @@ public final class GuildDao {
       cd.setLong(2, nowMs);
       cd.setLong(3, nextBlock);
       cd.executeUpdate();
+    }
+    if (renameCost > 0L) {
+      long oldGold = postDebitGold > Long.MAX_VALUE - renameCost
+          ? Long.MAX_VALUE : postDebitGold + renameCost;
+      org.jfzr.game.GuildSync.recordPendingGoldSync(
+          conn, actor.oid(), characterId, oldGold, postDebitGold);
     }
     return new RenameResult(0, newGuildId, nextBlock);
   }
@@ -777,16 +784,36 @@ public final class GuildDao {
   }
 
   public static long skillExtendGoldCost(Connection conn) throws SQLException {
-    return readRuleLong(conn, 0L, RULE_SKILL_EXTEND_GOLD_COST, "CostToExtendGuildSkill");
+    return readRuleLong(
+        conn, 0L, RULE_SKILL_EXTEND_GOLD_COST, "guild_skill_extend_gold", "CostToExtendGuildSkill");
   }
 
   public static long skillResetGoldCost(Connection conn) throws SQLException {
-    return readRuleLong(conn, 0L, RULE_SKILL_RESET_GOLD_COST, "CostToResetGuildSkill");
+    return readRuleLong(
+        conn, 0L, RULE_SKILL_RESET_GOLD_COST, "guild_skill_reset_gold", "CostToResetGuildSkill");
   }
 
   public static long renameGoldCost(Connection conn) throws SQLException {
     return readRuleLong(
-        conn, 0L, RULE_RENAME_GOLD_COST, "CostToChangeGuildId", "CostToRenameGuild");
+        conn,
+        0L,
+        RULE_RENAME_GOLD_COST,
+        "guild_rename_gold",
+        "CostToChangeGuildId",
+        "CostToRenameGuild");
+  }
+
+  public static long readCharacterGold(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0L || !hasTable(conn, "game_character")
+        || !hasColumn(conn, "game_character", "gold")) {
+      return 0L;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+      }
+    }
   }
 
   public static boolean debitCharacterGold(Connection conn, long characterId, long cost)
