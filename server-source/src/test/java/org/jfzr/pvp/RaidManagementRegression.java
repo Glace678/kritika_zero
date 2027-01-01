@@ -715,6 +715,13 @@ public final class RaidManagementRegression {
         overflowPhaseRejected = "solo_raid_phases_mismatch".equals(ex.getMessage());
       }
       check(overflowPhaseRejected, "5-arg startRun rejects maxPhases exceeding XML");
+      boolean underflowPhaseRejected = false;
+      try {
+        SoloRaidDirector.startRun(dao, 7601L, "RgRd02", 1, wk);
+      } catch (P12WaveStateDao.BusinessRejectionException ex) {
+        underflowPhaseRejected = "solo_raid_phases_mismatch".equals(ex.getMessage());
+      }
+      check(underflowPhaseRejected, "5-arg startRun rejects maxPhases below XML");
       var clear = RaidInstanceService.settleCombatClear(dao, raid, wk, 1000L, 100L, "RgRd02Core");
       check(clear.grants().size() == 2, "settleCombatClear distributed loot to both contributors");
       check(events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.STARTED)

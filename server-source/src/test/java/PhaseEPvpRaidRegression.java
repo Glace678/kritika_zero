@@ -257,39 +257,57 @@ public final class PhaseEPvpRaidRegression {
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + qtyRaid) == 2,
         "loot log matches granted members");
 
-    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> whole clear rolls back atomically
+    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> clear succeeds, 684 boss item escrowed
     fillConsumeTab(dao, 684);
     int partialRaid = prepareTwoMemberRaid(dao, 683, 684, "PARTIAL_FULL_RAID", wk);
-    expectRejectCode(
-        () -> RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2),
-        "raid_inventory_full", "single full member triggers atomic rollback");
-    verifyRaidPhaseAndProgress(dao, partialRaid, "IN_PROGRESS", 2, 100);
-    check(countInventoryItem(dao, 683, "BossCore") == 0L
+    var partialClear = RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
+    verifyRaidPhaseAndProgress(dao, partialRaid, "CLEARED", 2, 100);
+    check(partialClear.grants().size() == 2
+        && List.of(684).equals(partialClear.inventoryFullMembers()),
+        "partial full clear grants both members and marks 684 as escrowed");
+    check(countInventoryItem(dao, 683, "BossCore") == 2L
         && countInventoryItem(dao, 684, "BossCore") == 0L
-        && !RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
-        && !RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk)
-        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid) == 0
-        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=683") == 0L
-        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=684") == 0L,
-        "partial full rollback leaves both 683 and 684 without lockout, loot log, wallet credit, or item");
+        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
+        && RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid) == 2
+        && queryLong(dao, "SELECT gold FROM game_character WHERE id=683") == 501L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=683") == 51L
+        && queryLong(dao, "SELECT gold FROM game_character WHERE id=684") == 500L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=684") == 50L,
+        "partial full clear credits both wallets, locks both members, and grants 683 item directly");
+    var pending684 = RaidInstanceService.listPendingLoot(dao, 684);
+    check(pending684.size() == 1
+        && pending684.get(0).raidSerial() == partialRaid
+        && "BossCore".equals(pending684.get(0).bossItemId())
+        && pending684.get(0).bossItemQty() == 2
+        && "PENDING".equals(pending684.get(0).status()),
+        "684 has 1 PENDING escrow row for BossCore x2");
+    boolean claimStillFullThrew = false;
+    try {
+      RaidInstanceService.claimPendingLoot(dao, 684, partialRaid);
+    } catch (RewardInventory.Full expected) {
+      claimStillFullThrew = true;
+    }
+    check(claimStillFullThrew && RaidInstanceService.listPendingLoot(dao, 684).size() == 1,
+        "claim while bag still full throws RewardInventory.Full and preserves PENDING");
     try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
       st.execute("DELETE FROM character_inventory WHERE character_id=684");
     }
-    var partialRetried = RaidInstanceService.completeRaidClear(
-        dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
-    check(partialRetried.grants().size() == 2 && partialRetried.inventoryFullMembers().isEmpty()
-        && countInventoryItem(dao, 683, "BossCore") == 2L
+    var claim684 = RaidInstanceService.claimPendingLoot(dao, 684, partialRaid);
+    check(claim684.claimedCount() == 1 && claim684.totalItemQty() == 2
         && countInventoryItem(dao, 684, "BossCore") == 2L
-        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
-        && RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk),
-        "after clearing 684 bag, retry grants full pool and weekly lock to both members");
-    verifyRaidPhaseAndProgress(dao, partialRaid, "CLEARED", 2, 100);
+        && RaidInstanceService.listPendingLoot(dao, 684).isEmpty(),
+        "after clearing 684 bag, claimPendingLoot delivers BossCore x2 and marks CLAIMED");
+    var repeatClaim684 = RaidInstanceService.claimPendingLoot(dao, 684, partialRaid);
+    check(repeatClaim684.claimedCount() == 0 && repeatClaim684.totalItemQty() == 0
+        && countInventoryItem(dao, 684, "BossCore") == 2L,
+        "repeat claimPendingLoot is idempotent with 0 items");
     try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
       st.execute("DELETE FROM character_inventory WHERE character_id=684");
     }
     fillConsumeTab(dao, 684);
 
-    // 3. All members full: 684 still full slots, 685 at MaxPossessionLimit -> whole tx rolls back
+    // 3. All members full: 684 still full slots, 685 at MaxPossessionLimit -> clear succeeds, both escrowed
     dao.runAtomic(true, conn -> {
       try {
         RewardInventory.give(conn, 685, "RaidCapItem", 1);
@@ -299,22 +317,26 @@ public final class PhaseEPvpRaidRegression {
       return null;
     });
     int allFullRaid = prepareTwoMemberRaid(dao, 684, 685, "ALL_FULL_RAID", wk);
-    expectRejectCode(
-        () -> RaidInstanceService.completeRaidClear(dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1),
-        "raid_inventory_full", "all members full throws raid_inventory_full");
-    verifyRaidPhaseAndProgress(dao, allFullRaid, "IN_PROGRESS", 2, 100);
-    check(!RaidInstanceService.isLockedOut(dao, 684, "ALL_FULL_RAID", wk)
-        && !RaidInstanceService.isLockedOut(dao, 685, "ALL_FULL_RAID", wk)
-        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + allFullRaid) == 0,
-        "all-full rollback leaves no lockout or loot log");
+    var allFullClear = RaidInstanceService.completeRaidClear(
+        dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1);
+    verifyRaidPhaseAndProgress(dao, allFullRaid, "CLEARED", 2, 100);
+    check(allFullClear.grants().size() == 2
+        && List.of(684, 685).equals(allFullClear.inventoryFullMembers())
+        && RaidInstanceService.isLockedOut(dao, 684, "ALL_FULL_RAID", wk)
+        && RaidInstanceService.isLockedOut(dao, 685, "ALL_FULL_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + allFullRaid) == 2
+        && RaidInstanceService.listPendingLoot(dao, 684).size() == 1
+        && RaidInstanceService.listPendingLoot(dao, 685).size() == 1,
+        "all-full clear locks both members and escrows RaidCapItem for both");
     try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
       st.execute("DELETE FROM character_inventory WHERE character_id IN (684, 685)");
     }
-    var retried = RaidInstanceService.completeRaidClear(dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1);
-    check(retried.grants().size() == 2 && retried.inventoryFullMembers().isEmpty()
+    var claimAll684 = RaidInstanceService.claimPendingLoot(dao, 684, allFullRaid);
+    var claimAll685 = RaidInstanceService.claimPendingLoot(dao, 685, allFullRaid);
+    check(claimAll684.claimedCount() == 1 && claimAll685.claimedCount() == 1
         && countInventoryItem(dao, 684, "RaidCapItem") == 1L
         && countInventoryItem(dao, 685, "RaidCapItem") == 1L,
-        "retry succeeds after clearing inventory");
+        "both escrowed members claim RaidCapItem after clearing inventory");
 
     // 4. Unknown bossItemId throws and rolls back entire transaction
     int unknownRaid = prepareSingleMemberRaid(dao, 686, "UNKNOWN_ITEM_RAID", wk);
