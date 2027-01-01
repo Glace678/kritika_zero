@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.zenith.AltSquadCompanionService;
 import org.jfzr.feature.zenith.AltSquadCompanionService.ActionDecision;
 import org.jfzr.feature.zenith.AltSquadCompanionService.CompanionMember;
@@ -59,6 +60,7 @@ public final class L028RosterSecurityTest {
       var svc = new AltSquadCompanionService();
       verifyAccountBannedFlag(tempDir, svc);
       verifyFairPlayAccountBans(tempDir, svc);
+      verifyFairPlayAccountLoginBans(tempDir, svc);
       verifyFairPlayCharacterBans(tempDir, svc);
       verifyNonPositiveLevelRejected(tempDir, svc);
       verifyTableUniqueConstraintAndAtomicRollback(tempDir, svc);
@@ -214,6 +216,206 @@ public final class L028RosterSecurityTest {
           "Inactive FairPlay ACCOUNT ban must allow saveSquad");
     }
     System.out.println("[PASS] p9_fairplay_bans ACCOUNT permanent/temp/expired/inactive");
+  }
+
+  private static void verifyFairPlayAccountLoginBans(Path dir, AltSquadCompanionService svc)
+      throws Exception {
+    Path dbFile = dir.resolve("fp_acct_login_bans.db");
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    long tempBanId;
+    long permBanId;
+    try (Connection conn = DriverManager.getConnection(url);
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE account ("
+              + "id INTEGER PRIMARY KEY, "
+              + "login TEXT NOT NULL UNIQUE, "
+              + "banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, "
+              + "account_id INTEGER NOT NULL, "
+              + "name TEXT NOT NULL, "
+              + "level INTEGER NOT NULL, "
+              + "class_id INTEGER NOT NULL, "
+              + "delete_at TEXT)");
+      FairPlayBanStore.ensureSchema(conn);
+      st.execute(
+          "INSERT INTO account VALUES "
+              + "(10, 'HeroTen', 0), (11, 'PermMixCase', 0), (12, 'ExpiredHero', 0), (13, 'CleanHero', 0)");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 10, 'M10', 70, 1, NULL), (102, 10, 'A10', 65, 2, NULL),"
+              + "(111, 11, 'M11', 70, 1, NULL), (112, 11, 'A11', 65, 2, NULL),"
+              + "(121, 12, 'M12', 70, 1, NULL), (122, 12, 'A12', 65, 2, NULL),"
+              + "(131, 13, 'M13', 70, 1, NULL), (132, 13, 'A13', 65, 2, NULL)");
+
+      // Save squads before FairPlay login bans are applied
+      svc.saveSquad(conn, 10L, 101L, List.of(102L), List.of(TacticalRole.ROLE_ATTACKER_NEAR));
+      svc.saveSquad(conn, 11L, 111L, List.of(112L), List.of(TacticalRole.ROLE_DEFENDER_NEAR));
+      svc.saveSquad(conn, 12L, 121L, List.of(122L), List.of(TacticalRole.ROLE_SUPPORTER));
+      svc.saveSquad(conn, 13L, 131L, List.of(132L), List.of(TacticalRole.ROLE_ATTACKER_FAR));
+
+      // Apply real FairPlayBanStore ACCOUNT bans with mixed-case logins (stored lowercase)
+      tempBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "HeroTen", 3600L, "cheat_temp", "gm");
+      permBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "PermMixCase", 0L, "cheat_perm", "gm");
+      long expBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "ExpiredHero", 60L, "cheat_exp", "gm");
+      st.execute(
+          "UPDATE p9_fairplay_bans SET expires_at = " + (NOW_SEC - 30) + " WHERE id = " + expBanId);
+
+      // 1) Temporary & permanent login-based ACCOUNT bans must block all 8 DB entry points
+      assertAllEntriesBlockedByAccountBan(conn, svc, 10L, 101L, 102L, "temp login ban HeroTen");
+      assertAllEntriesBlockedByAccountBan(conn, svc, 11L, 111L, 112L, "perm login ban PermMixCase");
+
+      // 2) Expired login ban must immediately allow normal operation
+      assertAllEntriesAllowed(conn, svc, 12L, 121L, 122L, 10_000L, "expired login ban ExpiredHero");
+
+      // 3) Read-only (?mode=ro) check while tempBanId is active: zero DDL / zero PRAGMA
+      List<String> executedSql = new ArrayList<>();
+      try (Connection rawRo =
+          DriverManager.getConnection("jdbc:sqlite:file:" + dbFile.toAbsolutePath() + "?mode=ro")) {
+        Connection roConn = spyReadOnlyConnection(rawRo, executedSql);
+        check(
+            svc.listEligibleCompanions(roConn, 13L, 131L).size() == 1,
+            "Read-only listEligibleCompanions must succeed for clean account");
+        check(
+            svc.loadSquad(roConn, 13L, 131L).size() == 1,
+            "Read-only loadSquad must succeed for clean account");
+        check(
+            svc.remainingCooldownMs(roConn, 13L, 131L, 132L, 1_000L) == 0L,
+            "Read-only 5-arg remainingCooldownMs must succeed for clean account");
+        check(
+            svc.remainingCooldownMs(roConn, 131L, 132L, 1_000L) == 0L,
+            "Read-only 4-arg remainingCooldownMs must succeed for clean account");
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.loadSquad(roConn, 10L, 101L),
+            "Read-only loadSquad must still block login-banned HeroTen");
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.remainingCooldownMs(roConn, 101L, 102L, 1_000L),
+            "Read-only 4-arg remainingCooldownMs must still block login-banned HeroTen");
+      }
+      check(!executedSql.isEmpty(), "Expected read-only SELECT queries for login ban checks");
+      for (String sql : executedSql) {
+        String trimmed = sql.stripLeading().toUpperCase(Locale.ROOT);
+        check(trimmed.startsWith("SELECT "), "Read-only login-ban path executed non-SELECT: " + sql);
+        check(!trimmed.startsWith("PRAGMA "), "Read-only login-ban path executed PRAGMA: " + sql);
+      }
+
+      // 4) Unbanning via FairPlayBanStore.unban must immediately restore all entry points
+      check(FairPlayBanStore.unban(conn, tempBanId, "gm"), "unban(tempBanId) must return true");
+      check(FairPlayBanStore.unban(conn, permBanId, "gm"), "unban(permBanId) must return true");
+      assertAllEntriesAllowed(conn, svc, 10L, 101L, 102L, 20_000L, "unbanned HeroTen");
+      assertAllEntriesAllowed(conn, svc, 11L, 111L, 112L, 20_000L, "unbanned PermMixCase");
+    }
+
+    // 5) Account table without login column must gracefully fall back to numeric accountId
+    String noLoginUrl = "jdbc:sqlite:" + dir.resolve("fp_acct_no_login_col.db").toAbsolutePath();
+    try (Connection conn = DriverManager.getConnection(noLoginUrl);
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account (id INTEGER PRIMARY KEY, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+              + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      FairPlayBanStore.ensureSchema(conn);
+      st.execute("INSERT INTO account VALUES (10, 0), (11, 0)");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 10, 'M10', 70, 1, NULL), (102, 10, 'A10', 65, 2, NULL),"
+              + "(111, 11, 'M11', 70, 1, NULL), (112, 11, 'A11', 65, 2, NULL)");
+      svc.saveSquad(conn, 10L, 101L, List.of(102L), List.of(TacticalRole.ROLE_ATTACKER_NEAR));
+      FairPlayBanStore.ban(conn, "ACCOUNT", "10", 3600L, "numeric_id_ban", "gm");
+
+      assertAllEntriesBlockedByAccountBan(conn, svc, 10L, 101L, 102L, "no-login-col numeric ban");
+      check(
+          svc.listEligibleCompanions(conn, 11L, 111L).size() == 1,
+          "No-login-col unbanned account must work normally");
+    }
+    System.out.println("[PASS] p9_fairplay_bans ACCOUNT login-based bans");
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void assertAllEntriesBlockedByAccountBan(
+      Connection conn,
+      AltSquadCompanionService svc,
+      long accountId,
+      long leaderId,
+      long companionId,
+      String label)
+      throws SQLException {
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.listEligibleCompanions(conn, accountId, leaderId),
+        label + " must block listEligibleCompanions");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.saveSquad(conn, accountId, leaderId, List.of(companionId), List.of(TacticalRole.ROLE_ATTACKER_NEAR)),
+        label + " must block saveSquad");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.loadSquad(conn, accountId, leaderId),
+        label + " must block loadSquad");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.clearSquad(conn, accountId, leaderId),
+        label + " must block clearSquad");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.triggerAssist(conn, accountId, leaderId, companionId, ActionDecision.SYNERGY_BURST, 1_000L, 5_000L),
+        label + " must block triggerAssist");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.remainingCooldownMs(conn, accountId, leaderId, companionId, 1_000L),
+        label + " must block 5-arg remainingCooldownMs");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.remainingCooldownMs(conn, leaderId, companionId, 1_000L),
+        label + " must block 4-arg remainingCooldownMs");
+    try {
+      var bonus = svc.computeSquadBonus(conn, accountId, leaderId);
+      check(
+          bonus.activeCompanions() == 0 && bonus.attackBonusRate() == 0.0,
+          label + " must zero computeSquadBonus when not throwing, got " + bonus);
+    } catch (IllegalArgumentException expectedBeforePr2251) {
+      // Expected on main prior to PR #2251 where computeSquadBonus delegates to loadSquad
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void assertAllEntriesAllowed(
+      Connection conn,
+      AltSquadCompanionService svc,
+      long accountId,
+      long leaderId,
+      long companionId,
+      long nowMs,
+      String label)
+      throws SQLException {
+    check(
+        svc.listEligibleCompanions(conn, accountId, leaderId).size() == 1,
+        label + " must allow listEligibleCompanions");
+    check(
+        svc.saveSquad(conn, accountId, leaderId, List.of(companionId), List.of(TacticalRole.ROLE_ATTACKER_NEAR))
+                .size()
+            == 1,
+        label + " must allow saveSquad");
+    check(svc.loadSquad(conn, accountId, leaderId).size() == 1, label + " must allow loadSquad");
+    var triggered =
+        svc.triggerAssist(conn, accountId, leaderId, companionId, ActionDecision.BASIC_COMBO, nowMs, 5_000L);
+    check(triggered.nextReadyAtMs() == nowMs + 5_000L, label + " must allow triggerAssist");
+    check(
+        svc.remainingCooldownMs(conn, accountId, leaderId, companionId, nowMs + 1_000L) == 4_000L,
+        label + " must allow 5-arg remainingCooldownMs");
+    check(
+        svc.remainingCooldownMs(conn, leaderId, companionId, nowMs + 1_000L) == 4_000L,
+        label + " must allow 4-arg remainingCooldownMs");
+    check(
+        svc.computeSquadBonus(conn, accountId, leaderId).activeCompanions() == 1,
+        label + " must restore computeSquadBonus");
+    svc.clearSquad(conn, accountId, leaderId);
+    check(svc.loadSquad(conn, accountId, leaderId).isEmpty(), label + " must allow clearSquad");
   }
 
   private static void verifyFairPlayCharacterBans(Path dir, AltSquadCompanionService svc)
