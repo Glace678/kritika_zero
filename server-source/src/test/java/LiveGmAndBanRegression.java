@@ -175,6 +175,7 @@ public final class LiveGmAndBanRegression {
       verifyBackupAuditFailClosedZeroDiskSideEffects(dir, sessions);
       verifyUnauthFloodDoesNotStarveAuthRbacAudit(dir, sessions);
       verifyLauncherFairPlayBanSingleActiveAndLogout(dir);
+      verifyProtectedBanIssuerOverwriteGuard(dir, sessions);
 
     } finally {
       cleanFixture(dir);
@@ -8021,6 +8022,471 @@ public final class LiveGmAndBanRegression {
       restoreProperty("jfzr.launcher.key", prevKey);
       restoreProperty("jfzr.launcher.port", prevPort);
       restoreProperty("jfzr.launcher.enabled", prevEnabled);
+    }
+  }
+
+  private static void verifyProtectedBanIssuerOverwriteGuard(Path dir, SessionManager sessions)
+      throws Exception {
+    Path guardDbPath = dir.resolve("protected-ban-issuer-guard.db");
+    try (Database db = new Database(guardDbPath.toString())) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      seedFixture(db);
+      LiveGmOperator.grantGmRole(db, "peer_gm", "GM_OPERATOR", "admin");
+
+      var secrets =
+          Map.of(
+              "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+              "operator", "Oper-Strong#2026!LiveGM".toCharArray());
+      try (var plane = new AdminControlPlane(db, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var adminClient = HttpClient.newHttpClient();
+        var opClient = HttpClient.newHttpClient();
+
+        var adminLogin =
+            post(
+                adminClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(adminLogin.statusCode() == 200, "受保护签发者回归：admin 登录 200");
+        String aCookie = extractCookie(adminLogin);
+        String aCsrf = extractJsonString(adminLogin.body(), "csrf");
+
+        var opLogin =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(opLogin.statusCode() == 200, "受保护签发者回归：operator 登录 200");
+        String opCookie = extractCookie(opLogin);
+        String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+        // 1. SUPER_ADMIN 限时封禁账号 -> GM_OPERATOR 用大小写变体延长/永封必须 403，且不踢线、不覆写 actor
+        var adminAccBan =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "player1",
+                    "duration", "600",
+                    "reason", "sa_timed_account"));
+        ok(adminAccBan.statusCode() == 200, "SUPER_ADMIN 限时封禁 player1 200");
+        long saAccBanId = extractJsonLong(adminAccBan.body(), "banId");
+        long saAccExpires;
+        try (var conn = db.open()) {
+          var row =
+              AdminSupport.rows(
+                      conn, "SELECT actor, reason, expires_at FROM p9_fairplay_bans WHERE id=?", saAccBanId)
+                  .getFirst();
+          saAccExpires = ((Number) row.get("expires_at")).longValue();
+          var createAudit =
+              AdminSupport.rows(
+                      conn,
+                      "SELECT before_json FROM p9_admin_audit_log WHERE action='ban' AND target='ACCOUNT:player1' ORDER BY id DESC LIMIT 1")
+                  .getFirst();
+          ok(
+              String.valueOf(createAudit.get("before_json")).contains("\"active\":0"),
+              "首次新建封禁审计 before 摘要应为 active=0");
+        }
+
+        // 挂一个模拟在线会话，确认被 403 拒绝时不会触发多余踢线
+        var victimChannel = new EmbeddedChannel();
+        var victimSession = new Session(sessions.nextId(), victimChannel, Stage.GAME);
+        victimSession.account("player1");
+        sessions.add(victimSession);
+        try {
+          long deniedBefore = countAuditByAction(db, "ban_denied");
+          var opExtendAcc =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form(
+                      "action", "ban",
+                      "target_type", "ACCOUNT",
+                      "target_value", "Player1",
+                      "duration", "7200",
+                      "reason", "op_overwrite_attempt"));
+          ok(opExtendAcc.statusCode() == 403, "GM_OPERATOR 延长 SUPER_ADMIN 账号封禁（大小写变体）必须 403");
+          var opPermAcc =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form(
+                      "action", "ban",
+                      "target_type", "ACCOUNT",
+                      "target_value", "PLAYER1",
+                      "duration", "0",
+                      "reason", "op_perm_overwrite_attempt"));
+          ok(opPermAcc.statusCode() == 403, "GM_OPERATOR 永封覆盖 SUPER_ADMIN 账号封禁必须 403");
+          ok(!victimSession.isRevoked() && victimChannel.isOpen(), "被拒绝覆写封禁不应触发多余踢线");
+
+          // 验证重复拒绝受到节流保护，不产生无节流写库放大
+          for (int i = 0; i < 15; i++) {
+            var repeat =
+                post(
+                    opClient,
+                    base + "/api/gm",
+                    opCookie,
+                    opCsrf,
+                    form(
+                        "action", "ban",
+                        "target_type", "ACCOUNT",
+                        "target_value", "Player1",
+                        "duration", "9000",
+                        "reason", "throttle_probe_" + i));
+            ok(repeat.statusCode() == 403, "重复覆盖尝试必须 403 i=" + i);
+          }
+          long deniedDelta = countAuditByAction(db, "ban_denied") - deniedBefore;
+          ok(
+              deniedDelta >= 1 && deniedDelta <= 6,
+              "重复受保护签发者拒绝审计应受节流保护，delta=" + deniedDelta);
+
+          try (var conn = db.open()) {
+            var row =
+                AdminSupport.rows(
+                        conn,
+                        "SELECT actor, reason, expires_at, active FROM p9_fairplay_bans WHERE id=?",
+                        saAccBanId)
+                    .getFirst();
+            ok(
+                "admin".equals(row.get("actor"))
+                    && "sa_timed_account".equals(row.get("reason"))
+                    && ((Number) row.get("expires_at")).longValue() == saAccExpires
+                    && ((Number) row.get("active")).intValue() == 1,
+                "SUPER_ADMIN 账号封禁记录 actor/reason/expires_at 保持不变");
+            var deniedAudit =
+                AdminSupport.rows(
+                        conn,
+                        "SELECT before_json, after_json FROM p9_admin_audit_log "
+                            + "WHERE action='ban_denied' AND actor='operator' ORDER BY id DESC LIMIT 1")
+                    .getFirst();
+            String afterJson = String.valueOf(deniedAudit.get("after_json"));
+            String beforeJson = String.valueOf(deniedAudit.get("before_json"));
+            ok(
+                afterJson.contains("protected_ban_issuer") && afterJson.contains("\"issuer\":\"admin\""),
+                "ban_denied 审计必须记录 protected_ban_issuer 与原 issuer=admin");
+            ok(
+                beforeJson.contains("\"active\":1") && beforeJson.contains("\"banId\":" + saAccBanId),
+                "ban_denied 审计 before 摘要应记录原活动封禁");
+          }
+        } finally {
+          sessions.remove(victimSession);
+          victimChannel.finishAndReleaseAll();
+        }
+        var opUnbanAcc =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "unban", "ban_id", Long.toString(saAccBanId)));
+        ok(opUnbanAcc.statusCode() == 403, "GM_OPERATOR 随后解封 SUPER_ADMIN 账号封禁仍必须 403");
+
+        // 2. fairplay-engine 1800 秒自动封禁 -> GM_OPERATOR 延长与永封均返回 403，随后 unban 仍返回 403
+        long fpBanId;
+        long fpExpires;
+        try (var conn = db.open()) {
+          fpBanId =
+              FairPlayBanStore.ban(
+                  conn, "ACCOUNT", "fp_auto_target", 1800, "fairplay:SPEED score=88.0", "fairplay-engine");
+          fpExpires =
+              ((Number)
+                      AdminSupport.rows(
+                              conn, "SELECT expires_at FROM p9_fairplay_bans WHERE id=?", fpBanId)
+                          .getFirst()
+                          .get("expires_at"))
+                  .longValue();
+        }
+        var opExtendFp =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "FP_AUTO_TARGET",
+                    "duration", "3600",
+                    "reason", "op_hijack_fp"));
+        ok(opExtendFp.statusCode() == 403, "GM_OPERATOR 延长 fairplay-engine 1800s 封禁必须 403");
+        var opPermFp =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "fp_auto_target",
+                    "duration", "0",
+                    "reason", "op_hijack_fp_perm"));
+        ok(opPermFp.statusCode() == 403, "GM_OPERATOR 永封覆盖 fairplay-engine 封禁必须 403");
+        try (var conn = db.open()) {
+          var row =
+              AdminSupport.rows(
+                      conn, "SELECT actor, reason, expires_at FROM p9_fairplay_bans WHERE id=?", fpBanId)
+                  .getFirst();
+          ok(
+              "fairplay-engine".equals(row.get("actor"))
+                  && "fairplay:SPEED score=88.0".equals(row.get("reason"))
+                  && ((Number) row.get("expires_at")).longValue() == fpExpires,
+              "fairplay-engine 封禁记录 actor/reason/expires_at 保持不变");
+        }
+        var opUnbanFp =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "unban", "ban_id", Long.toString(fpBanId)));
+        ok(opUnbanFp.statusCode() == 403, "GM_OPERATOR 随后解封 fairplay-engine 封禁仍必须 403");
+
+        // 3. IP 等价形式（IPv4 <-> ::ffff:IPv4 及 IPv6 压缩 <-> 展开）与 CHARACTER 目标保护
+        var adminIpv4Ban =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "IP",
+                    "target_value", "198.51.100.77",
+                    "duration", "600",
+                    "reason", "sa_ipv4_ban"));
+        ok(adminIpv4Ban.statusCode() == 200, "SUPER_ADMIN 封禁 IPv4 200");
+        long saIpv4BanId = extractJsonLong(adminIpv4Ban.body(), "banId");
+        var opMappedIpv4 =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "IP",
+                    "target_value", "::ffff:198.51.100.77",
+                    "duration", "0",
+                    "reason", "op_mapped_ipv4"));
+        ok(opMappedIpv4.statusCode() == 403, "GM_OPERATOR 使用 ::ffff:IPv4 覆盖 SUPER_ADMIN IPv4 封禁必须 403");
+        ok(
+            post(
+                        opClient,
+                        base + "/api/gm",
+                        opCookie,
+                        opCsrf,
+                        form("action", "unban", "ban_id", Long.toString(saIpv4BanId)))
+                    .statusCode()
+                == 403,
+            "GM_OPERATOR 随后解封 IPv4 封禁仍必须 403");
+
+        var adminIpv6Ban =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "IP",
+                    "target_value", "2001:db8::77",
+                    "duration", "600",
+                    "reason", "sa_ipv6_ban"));
+        ok(adminIpv6Ban.statusCode() == 200, "SUPER_ADMIN 封禁 IPv6 200");
+        long saIpv6BanId = extractJsonLong(adminIpv6Ban.body(), "banId");
+        var opExpandedIpv6 =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "IP",
+                    "target_value", "2001:0db8:0000:0000:0000:0000:0000:0077",
+                    "duration", "3600",
+                    "reason", "op_expanded_ipv6"));
+        ok(opExpandedIpv6.statusCode() == 403, "GM_OPERATOR 使用展开 IPv6 覆盖 SUPER_ADMIN IPv6 封禁必须 403");
+        ok(
+            post(
+                        opClient,
+                        base + "/api/gm",
+                        opCookie,
+                        opCsrf,
+                        form("action", "unban", "ban_id", Long.toString(saIpv6BanId)))
+                    .statusCode()
+                == 403,
+            "GM_OPERATOR 随后解封 IPv6 封禁仍必须 403");
+
+        var adminCharBan =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "CHARACTER",
+                    "target_value", "20",
+                    "duration", "600",
+                    "reason", "sa_char_ban"));
+        ok(adminCharBan.statusCode() == 200, "SUPER_ADMIN 封禁角色 20 200");
+        var opExtendChar =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "CHARACTER",
+                    "target_value", "20",
+                    "duration", "0",
+                    "reason", "op_char_override"));
+        ok(opExtendChar.statusCode() == 403, "GM_OPERATOR 覆盖 SUPER_ADMIN 角色封禁必须 403");
+
+        // 4. GM_OPERATOR 延长自身签发的限时封禁正常放行，且 ban 审计 before 摘要准确
+        var opOwnBan =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "player2",
+                    "duration", "600",
+                    "reason", "op_initial_ban"));
+        ok(opOwnBan.statusCode() == 200, "GM_OPERATOR 首次封禁 player2 200");
+        long opOwnBanId = extractJsonLong(opOwnBan.body(), "banId");
+        long opOwnInitialExpires;
+        try (var conn = db.open()) {
+          opOwnInitialExpires =
+              ((Number)
+                      AdminSupport.rows(
+                              conn, "SELECT expires_at FROM p9_fairplay_bans WHERE id=?", opOwnBanId)
+                          .getFirst()
+                          .get("expires_at"))
+                  .longValue();
+        }
+        var opExtendOwn =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "player2",
+                    "duration", "3600",
+                    "reason", "op_extended_ban"));
+        ok(opExtendOwn.statusCode() == 200, "GM_OPERATOR 延长自身签发封禁 200");
+        ok(extractJsonLong(opExtendOwn.body(), "banId") == opOwnBanId, "延长自身封禁复用原 banId");
+        try (var conn = db.open()) {
+          var auditRow =
+              AdminSupport.rows(
+                      conn,
+                      "SELECT before_json FROM p9_admin_audit_log "
+                          + "WHERE action='ban' AND actor='operator' AND target='ACCOUNT:player2' ORDER BY id DESC LIMIT 1")
+                  .getFirst();
+          String beforeJson = String.valueOf(auditRow.get("before_json"));
+          ok(
+              beforeJson.contains("\"active\":1")
+                  && beforeJson.contains("\"banId\":" + opOwnBanId)
+                  && beforeJson.contains("\"actor\":\"operator\"")
+                  && beforeJson.contains("\"expiresAt\":" + opOwnInitialExpires),
+              "GM_OPERATOR 延长自身封禁审计 before 摘要准确: " + beforeJson);
+        }
+
+        // 5. SUPER_ADMIN 覆盖 GM_OPERATOR 与 fairplay-engine 封禁均正常放行，且 before 摘要准确
+        var saOverrideOp =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "player2",
+                    "duration", "0",
+                    "reason", "sa_escalate_op"));
+        ok(saOverrideOp.statusCode() == 200, "SUPER_ADMIN 升级 GM_OPERATOR 封禁 200");
+        try (var conn = db.open()) {
+          var row =
+              AdminSupport.rows(
+                      conn, "SELECT actor, expires_at FROM p9_fairplay_bans WHERE id=?", opOwnBanId)
+                  .getFirst();
+          ok(
+              "admin".equals(row.get("actor")) && ((Number) row.get("expires_at")).longValue() == 0L,
+              "SUPER_ADMIN 升级后 actor=admin 且 expires_at=0");
+          var auditRow =
+              AdminSupport.rows(
+                      conn,
+                      "SELECT before_json FROM p9_admin_audit_log "
+                          + "WHERE action='ban' AND actor='admin' AND target='ACCOUNT:player2' ORDER BY id DESC LIMIT 1")
+                  .getFirst();
+          String beforeJson = String.valueOf(auditRow.get("before_json"));
+          ok(
+              beforeJson.contains("\"active\":1")
+                  && beforeJson.contains("\"banId\":" + opOwnBanId)
+                  && beforeJson.contains("\"actor\":\"operator\""),
+              "SUPER_ADMIN 覆盖 GM_OPERATOR 封禁审计 before 摘要准确: " + beforeJson);
+        }
+
+        var saOverrideFp =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "fp_auto_target",
+                    "duration", "0",
+                    "reason", "sa_escalate_fp"));
+        ok(saOverrideFp.statusCode() == 200, "SUPER_ADMIN 升级 fairplay-engine 封禁 200");
+        try (var conn = db.open()) {
+          var row =
+              AdminSupport.rows(
+                      conn, "SELECT actor, expires_at FROM p9_fairplay_bans WHERE id=?", fpBanId)
+                  .getFirst();
+          ok(
+              "admin".equals(row.get("actor")) && ((Number) row.get("expires_at")).longValue() == 0L,
+              "SUPER_ADMIN 升级 fairplay-engine 后 actor=admin 且 expires_at=0");
+          var auditRow =
+              AdminSupport.rows(
+                      conn,
+                      "SELECT before_json FROM p9_admin_audit_log "
+                          + "WHERE action='ban' AND actor='admin' AND target='ACCOUNT:fp_auto_target' ORDER BY id DESC LIMIT 1")
+                  .getFirst();
+          String beforeJson = String.valueOf(auditRow.get("before_json"));
+          ok(
+              beforeJson.contains("\"active\":1")
+                  && beforeJson.contains("\"banId\":" + fpBanId)
+                  && beforeJson.contains("\"actor\":\"fairplay-engine\"")
+                  && beforeJson.contains("\"expiresAt\":" + fpExpires),
+              "SUPER_ADMIN 覆盖 fairplay-engine 封禁审计 before 摘要准确: " + beforeJson);
+          ok(LiveGmOperator.verifyAuditChain(conn), "受保护签发者回归测试后审计链完整有效");
+        }
+      }
     }
   }
 
