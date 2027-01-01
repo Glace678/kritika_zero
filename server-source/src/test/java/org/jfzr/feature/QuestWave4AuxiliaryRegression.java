@@ -22,6 +22,8 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.QuestEligibilityRules;
+import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -70,6 +72,10 @@ public final class QuestWave4AuxiliaryRegression {
     testRequestAcceptingItemPositiveAndNegative();
     testRequestAcceptingItemEligibilityAndFallbackGuards();
     testNonDailyOnceCycleAndDailyCycleIdempotency();
+    testArchivedCycleRenewalAndLegacyWeeklyCompat();
+    testRepeatQuestCycleLockAndLimitGuard();
+    testAcceptConditionLicensesAndAcceptingItemsNode();
+    testRegetAcceptRewardAuthoritativeCycles();
     testDailyPvpRewardPositiveAndNegative();
     testDailyPvpFallbackWithoutHistoryTable();
     testTeleportToVillagePositiveAndNegative();
@@ -315,6 +321,240 @@ public final class QuestWave4AuxiliaryRegression {
     Map<String, Object> dailyNextDay =
         invokeQuestAux(s203, OP_ACCEPTING_ITEM, encodeWString("Q_DAILY_ACCEPT_ITEM"));
     check(intVal(dailyNextDay, "Result") == 0, "DAILY 0x64AD succeeds on next business day");
+    // 清理本用例为角色 203 发放的测试道具，避免污染后续在线路由断言
+    executeSql("DELETE FROM character_inventory WHERE character_id=203 AND item_id='Quest_Trigger_Scroll'");
+  }
+
+  private void testArchivedCycleRenewalAndLegacyWeeklyCompat() throws Exception {
+    Session s205 = offlineSession(205);
+    LocalDate today = DailyGrants.businessDay();
+    String todayKey = today.toString();
+    String yesterdayKey = today.minusDays(1).toString();
+    String thisWeekKey = DailyGrants.businessWeek(today).toString();
+    String lastWeekKey = DailyGrants.businessWeek(today).minusWeeks(1).toString();
+
+    // 无 RepeatCount 的 DAILY / LIMIT_DAILY 任务首次完成归档至 character_quest_history 后：
+    // 同营业日被拒，跨营业日后可正常续领接取道具
+    for (String questId : List.of("Q_DAILY_ARCHIVE_RENEW", "Q_LIMIT_DAILY_ARCHIVE_RENEW")) {
+      executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+      executeSql(
+          "INSERT OR IGNORE INTO character_quest_history(character_id,quest_id,state) "
+              + "VALUES(205,'" + questId + "','COMPLETED')");
+      executeSql(
+          "INSERT OR REPLACE INTO character_quest_reward_event"
+              + "(character_id,quest_id,event,cycle,selected_item) "
+              + "VALUES(205,'" + questId + "','COMPLETE','" + todayKey + "','')");
+      Map<String, Object> sameDay = invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString(questId));
+      check(intVal(sameDay, "Result") == 1, questId + " same-day completed 0x64AD rejected");
+      assertFailurePush0ce1(
+          sameDay,
+          QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+          questId + " same-day completed returns FAIL_INVALID_REQUEST");
+      check(itemCount(205, "Quest_Trigger_Scroll") == 0, questId + " same-day grants 0 items");
+
+      executeSql(
+          "UPDATE character_quest_reward_event SET cycle='" + yesterdayKey + "' "
+              + "WHERE character_id=205 AND quest_id='" + questId + "' AND event='COMPLETE'");
+      Map<String, Object> nextDay = invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString(questId));
+      check(intVal(nextDay, "Result") == 0, questId + " cross-day archived 0x64AD succeeds");
+      check(itemCount(205, "Quest_Trigger_Scroll") == 1, questId + " cross-day granted 1 scroll");
+      check(
+          countRows(
+                  "SELECT count(*) FROM character_quest_reward_event "
+                      + "WHERE character_id=205 AND quest_id='" + questId + "' "
+                      + "AND event='ACCEPTING_ITEM' AND cycle='" + todayKey + "'")
+              == 1,
+          questId + " recorded today businessDay cycle");
+    }
+
+    // 无 RepeatCount 的 WEEKLY 任务首次完成归档后：同营业周被拒，跨周四营业周后可续领
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+    executeSql(
+        "INSERT OR IGNORE INTO character_quest_history(character_id,quest_id,state) "
+            + "VALUES(205,'Q_WEEKLY_ARCHIVE_RENEW','COMPLETED')");
+    executeSql(
+        "INSERT OR REPLACE INTO character_quest_reward_event"
+            + "(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(205,'Q_WEEKLY_ARCHIVE_RENEW','COMPLETE','" + thisWeekKey + "','')");
+    Map<String, Object> sameWeek =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_WEEKLY_ARCHIVE_RENEW"));
+    check(intVal(sameWeek, "Result") == 1, "WEEKLY same-week completed 0x64AD rejected");
+    assertFailurePush0ce1(
+        sameWeek,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "WEEKLY same-week completed returns FAIL_INVALID_REQUEST");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 0, "WEEKLY same-week grants 0 items");
+
+    executeSql(
+        "UPDATE character_quest_reward_event SET cycle='" + lastWeekKey + "' "
+            + "WHERE character_id=205 AND quest_id='Q_WEEKLY_ARCHIVE_RENEW' AND event='COMPLETE'");
+    Map<String, Object> nextWeek =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_WEEKLY_ARCHIVE_RENEW"));
+    check(intVal(nextWeek, "Result") == 0, "WEEKLY cross-week archived 0x64AD succeeds");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 1, "WEEKLY cross-week granted 1 scroll");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_WEEKLY_ARCHIVE_RENEW' "
+                    + "AND event='ACCEPTING_ITEM' AND cycle='" + thisWeekKey + "'")
+            == 1,
+        "WEEKLY recorded Thursday businessWeek cycle");
+
+    // WEEKLY 兼容旧周一周期锚点完成态拦截（2026-12-29 周二对应周四锚点 2026-12-24 与旧周一 2026-12-28）
+    LocalDate tuesday = LocalDate.of(2026, 12, 29);
+    LocalDate nextThursday = LocalDate.of(2026, 12, 31);
+    executeSql(
+        "INSERT OR REPLACE INTO character_quest_reward_event"
+            + "(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(205,'Q_WEEKLY_LEGACY_COMPAT','COMPLETE','2026-12-28','')");
+    try (Connection conn = db.open()) {
+      QuestRulesDao.Rule weeklyRule = QuestRulesDao.find(conn, "Q_WEEKLY_LEGACY_COMPAT");
+      String tueCycle = QuestEligibilityRules.cycle(conn, 205, weeklyRule, tuesday);
+      check("2026-12-24".equals(tueCycle), "WEEKLY Tuesday derives Thursday anchor 2026-12-24");
+      String legacyBlocked =
+          QuestEligibilityRules.acceptingItemEligibilityFailure(conn, 205, weeklyRule, tueCycle, tuesday);
+      check("QUEST_CYCLE_COMPLETED".equals(legacyBlocked), "WEEKLY blocks legacy Monday completion");
+      String nextThuCycle = QuestEligibilityRules.cycle(conn, 205, weeklyRule, nextThursday);
+      check("2026-12-31".equals(nextThuCycle), "WEEKLY next Thursday derives 2026-12-31");
+      String nextThuAllowed =
+          QuestEligibilityRules.acceptingItemEligibilityFailure(
+              conn, 205, weeklyRule, nextThuCycle, nextThursday);
+      check(nextThuAllowed.isEmpty(), "WEEKLY releases legacy Monday completion on next Thursday");
+    }
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+  }
+
+  private void testRepeatQuestCycleLockAndLimitGuard() throws Exception {
+    Session s205 = offlineSession(205);
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+
+    // 轮次 0（累计 COMPLETE=0）：首次领取成功并落库 cycle='0'
+    Map<String, Object> round0Ok =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_REPEAT_LIMIT_2"));
+    check(intVal(round0Ok, "Result") == 0, "REPEAT round 0 0x64AD succeeds");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 1, "REPEAT round 0 granted 1 scroll");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REPEAT_LIMIT_2' "
+                    + "AND event='ACCEPTING_ITEM' AND cycle='0'")
+            == 1,
+        "REPEAT round 0 recorded cycle='0'");
+
+    // 轮次 0 未完成时跨日不能因日期变化重刷（cycle 仍为 '0'）
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+    executeSql(
+        "INSERT OR IGNORE INTO character_quest_reward_event"
+            + "(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(205,'Q_REPEAT_LIMIT_2','ACCEPTING_ITEM','2020-01-01','')");
+    Map<String, Object> round0Dup =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_REPEAT_LIMIT_2"));
+    check(intVal(round0Dup, "Result") == 1, "REPEAT unfinished round 0 stays locked across days");
+    assertFailurePush0ce1(
+        round0Dup,
+        QuestWave4AuxiliaryService.FAIL_ALREADY_CLAIMED,
+        "REPEAT unfinished round 0 returns FAIL_ALREADY_CLAIMED");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 0, "REPEAT unfinished round 0 grants 0 items");
+
+    // 完成第 1 轮并归档后进入轮次 1，允许领取第 2 轮道具并落库 cycle='1'
+    executeSql(
+        "INSERT OR IGNORE INTO character_quest_history(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REPEAT_LIMIT_2','COMPLETED')");
+    executeSql(
+        "INSERT INTO character_quest_reward_event(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(205,'Q_REPEAT_LIMIT_2','COMPLETE','0','')");
+    Map<String, Object> round1Ok =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_REPEAT_LIMIT_2"));
+    check(intVal(round1Ok, "Result") == 0, "REPEAT round 1 0x64AD succeeds");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 1, "REPEAT round 1 granted 1 scroll");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REPEAT_LIMIT_2' "
+                    + "AND event='ACCEPTING_ITEM' AND cycle='1'")
+            == 1,
+        "REPEAT round 1 recorded cycle='1'");
+
+    // 完成第 2 轮达到 RepeatCount=2 上限后，后续调用恒被拒且零发奖
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+    executeSql(
+        "INSERT INTO character_quest_reward_event(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(205,'Q_REPEAT_LIMIT_2','COMPLETE','1','')");
+    Map<String, Object> limitReached =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_REPEAT_LIMIT_2"));
+    check(intVal(limitReached, "Result") == 1, "REPEAT at limit 0x64AD rejected");
+    assertFailurePush0ce1(
+        limitReached,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "REPEAT at limit returns FAIL_INVALID_REQUEST");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 0, "REPEAT at limit grants 0 items");
+  }
+
+  private void testAcceptConditionLicensesAndAcceptingItemsNode() throws Exception {
+    Session s205 = offlineSession(205);
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+
+    // 缺少 AcceptCondition/Licenses 对应关卡许可证时必须拒领并推送 0x0CE1(FAIL_INVALID_REQUEST)
+    Map<String, Object> missingLicense =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_LICENSE_REQUIRED"));
+    check(intVal(missingLicense, "Result") == 1, "0x64AD without required license rejected");
+    assertFailurePush0ce1(
+        missingLicense,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "0x64AD without required license returns FAIL_INVALID_REQUEST");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 0, "missing license 0x64AD grants 0 items");
+
+    // 补发许可证后成功领取
+    executeSql(
+        "INSERT INTO character_stage_license"
+            + "(character_id,stage_id,difficulty,oid,license_type,source) "
+            + "VALUES(205,'Stage_License_Test','HARD',90001,0,'test')");
+    Map<String, Object> withLicense =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_LICENSE_REQUIRED"));
+    check(intVal(withLicense, "Result") == 0, "0x64AD with required license succeeds");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 1, "0x64AD with required license granted 1 scroll");
+
+    // 允许 AcceptCondition/AcceptingItems 节点而不触发 ACCEPT_CONDITION_UNSUPPORTED
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+    Map<String, Object> acceptingItemsNode =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_ACCEPTING_ITEMS_NODE"));
+    check(intVal(acceptingItemsNode, "Result") == 0, "0x64AD allows AcceptingItems node");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 1, "AcceptingItems node granted 1 scroll");
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+  }
+
+  private void testRegetAcceptRewardAuthoritativeCycles() throws Exception {
+    Session s205 = offlineSession(205);
+    String thisWeekKey = DailyGrants.businessWeek(DailyGrants.businessDay()).toString();
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Accept_Potion'");
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_WEEKLY','ACCEPTED')");
+    Map<String, Object> weeklyOk =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_WEEKLY"));
+    check(intVal(weeklyOk, "Result") == 0, "WEEKLY 0x32B1 succeeds");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_WEEKLY' "
+                    + "AND event='REGET_ACCEPT' AND cycle='" + thisWeekKey + "'")
+            == 1,
+        "WEEKLY 0x32B1 recorded Thursday businessWeek cycle");
+
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Accept_Potion'");
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_REPEAT','ACCEPTED')");
+    Map<String, Object> repeatOk =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_REPEAT"));
+    check(intVal(repeatOk, "Result") == 0, "REPEAT 0x32B1 succeeds");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_REPEAT' "
+                    + "AND event='REGET_ACCEPT' AND cycle='0'")
+            == 1,
+        "REPEAT 0x32B1 recorded round cycle='0'");
   }
 
   private void testRequestAcceptingItemPositiveAndNegative() throws Exception {
@@ -733,9 +973,15 @@ public final class QuestWave4AuxiliaryRegression {
               + "PRIMARY KEY(character_id, quest_id, event, cycle))");
       st.execute(
           "CREATE TABLE IF NOT EXISTS ClassInfo("
-              + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
-      st.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1')");
-      st.execute("INSERT OR IGNORE INTO ClassInfo VALUES(2,'MAGE','2')");
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, EquipCategories TEXT DEFAULT '')");
+      st.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1','SWORD')");
+      st.execute("INSERT OR IGNORE INTO ClassInfo VALUES(2,'MAGE','2','STAFF')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_stage_license("
+              + "character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, "
+              + "oid INTEGER NOT NULL, license_type INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL, "
+              + "granted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+              + "PRIMARY KEY(character_id, stage_id, difficulty), UNIQUE(oid))");
       st.execute(
           "CREATE TABLE IF NOT EXISTS pvp_match_history("
               + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
@@ -826,6 +1072,54 @@ public final class QuestWave4AuxiliaryRegression {
               + "'<Quest><AcceptCondition><Items>"
               + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
               + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_DAILY_ARCHIVE_RENEW','DAILY',10,"
+              + "'<Quest><AcceptCondition><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_LIMIT_DAILY_ARCHIVE_RENEW','LIMIT_DAILY',10,"
+              + "'<Quest><AcceptCondition><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_WEEKLY_ARCHIVE_RENEW','WEEKLY',10,"
+              + "'<Quest><AcceptCondition><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_WEEKLY_LEGACY_COMPAT','WEEKLY',10,"
+              + "'<Quest><AcceptCondition><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REPEAT_LIMIT_2','REPEAT',10,"
+              + "'<Quest><AcceptCondition><RepeatCount value=\"2\"/><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_LICENSE_REQUIRED','SUB',10,"
+              + "'<Quest><AcceptCondition><Licenses>"
+              + "<Element type=\"pair\"><key value=\"Stage_License_Test\"/><value value=\"HARD\"/></Element>"
+              + "</Licenses><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_ACCEPTING_ITEMS_NODE','SUB',10,"
+              + "'<Quest><AcceptCondition><AcceptingItems>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</AcceptingItems></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_WEEKLY','WEEKLY',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Accept_Potion\"/><value value=\"1\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_REPEAT','REPEAT',10,"
+              + "'<Quest><AcceptCondition><RepeatCount value=\"2\"/></AcceptCondition>"
+              + "<AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Accept_Potion\"/><value value=\"1\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
       st.execute(
           "INSERT INTO character_quest(character_id,quest_id,state) VALUES(201,'Q_REGET_OK','ACCEPTED')");
       st.execute(
