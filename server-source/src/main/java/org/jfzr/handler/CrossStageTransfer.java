@@ -111,6 +111,11 @@ final class CrossStageTransfer {
           session == null ? 0 : session.characterId(), destination.stageId());
       return;
     }
+    if (StageSectorRouter.isDeadInCombat(session)) {
+      log.warn("[Game] Cross-stage warp denied (player dead): char={} stage={} target={}",
+          session.characterId(), session.currentStage(), destination.stageId());
+      return;
+    }
     if (!StageLifecycleRouter.tryAcquireEntry(session)) {
       log.warn("[Game] Cross-stage warp denied (stage entry already in progress): char={} target={}",
           session.characterId(), destination.stageId());
