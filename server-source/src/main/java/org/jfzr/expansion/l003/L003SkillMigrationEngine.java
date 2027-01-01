@@ -76,7 +76,7 @@ public final class L003SkillMigrationEngine {
       L003SkillLedgerSupport.debitVoucherIfPresent(
           conn, request.characterId(), request.voucherInventoryId());
       RefundSummary refund =
-          L003SkillLedgerSupport.refundLedgerSpAndAp(conn, request.characterId());
+          L003SkillLedgerSupport.refundLedgerSpAndAp(conn, request.characterId(), transition);
       StripSummary stripped =
           L003SkillStateSupport.stripOldSkillsAndInvalidQuickSlots(
               conn, request.characterId(), transition.newClassCode());
@@ -104,7 +104,9 @@ public final class L003SkillMigrationEngine {
           stripped.removedSkills(),
           initialized.grantedSkills(),
           initialized.protocolSkillOids(),
-          stripped.clearedItemQuickSlots());
+          stripped.clearedSkillSlots(),
+          stripped.clearedItemSlots(),
+          initialized.defaultQuickSlots());
     } catch (Rejected rejected) {
       throw rejected;
     } catch (Exception failure) {
@@ -144,7 +146,13 @@ public final class L003SkillMigrationEngine {
       List<String> removedSkills,
       List<String> grantedSkills,
       Map<String, Long> protocolSkillOids,
-      int clearedItemQuickSlots) {}
+      List<Integer> clearedSkillSlots,
+      List<Integer> clearedItemSlots,
+      Map<Integer, String> defaultQuickSlots) {
+    public int clearedItemQuickSlots() {
+      return clearedItemSlots.size();
+    }
+  }
 
   public enum Reason {
     LOCK_BUSY,

@@ -62,6 +62,7 @@ public final class L003SkillRefundAndConcurrencyTest {
       verify32ThreadConcurrentReplay(db, 400L, 5400L, 5, 2000L, "replay-timeout-400");
     }
     verifyReconnectPersistenceConsistency(dbFile, 100L, primaryResult);
+    verifySpCurveAlignmentAndGrowthEventCleanup(dir.resolve("l003-curve-test.db"));
     System.out.println("L003SkillRefundAndConcurrencyTest PASS (" + checks + " checks)");
   }
 
@@ -100,18 +101,28 @@ public final class L003SkillRefundAndConcurrencyTest {
     check(countRows(db, "SELECT COUNT(*) FROM character_inventory WHERE id=5100", 0L) == 0,
         "Single-stack voucher deleted from inventory");
 
-    // Zero old Berserker skills across character_skill, character_protocol_skill, character_skill_event
+    // Zero old Berserker skills across character_skill, character_protocol_skill, character_skill_event, character_skill_growth_event
     check(countRows(db, "SELECT COUNT(*) FROM character_skill WHERE character_id=? AND skill_id LIKE 'BK_%'", cid) == 0,
         "Zero Berserker rows in character_skill");
     check(countRows(db, "SELECT COUNT(*) FROM character_protocol_skill WHERE character_id=? AND skill_id LIKE 'BK_%'", cid) == 0,
         "Zero Berserker rows in character_protocol_skill");
     check(countRows(db, "SELECT COUNT(*) FROM character_skill_event WHERE character_id=? AND skill_id LIKE 'BK_%'", cid) == 0,
         "Zero Berserker rows in character_skill_event");
+    check(countRows(db, "SELECT COUNT(*) FROM character_skill_growth_event WHERE character_id=? AND skill_id LIKE 'BK_%'", cid) == 0,
+        "Zero Berserker rows in character_skill_growth_event");
+    check(countRows(db, "SELECT COUNT(*) FROM character_skill_growth_event WHERE character_id=? AND skill_id='SD_AUTO_PASSIVE'", cid) == 1,
+        "Sword Demon auto-growth event recorded");
     check(countRows(db, "SELECT COUNT(*) FROM character_skill WHERE character_id=? AND skill_id='RoleSkill_Dash'", cid) == 1,
         "RoleSkill_Dash system skill preserved");
 
-    // Quick slots: slot 1 (conflicts with Sword Demon default) and slot 5 (consumed voucher) removed; slot 9 (potion) kept
+    // Quick slots: skill slot 1 cleared; item slots 1 (conflict) & 5 (consumed voucher) cleared; slot 9 (potion) kept
+    check(result.clearedSkillSlots().equals(List.of(1)),
+        "Cleared old skill quick slots propagated: " + result.clearedSkillSlots());
+    check(result.clearedItemSlots().equals(List.of(1, 5)),
+        "Cleared invalid/conflicting item quick slots propagated: " + result.clearedItemSlots());
     check(result.clearedItemQuickSlots() == 2, "Cleared 2 invalid/conflicting item quick slots");
+    check(result.defaultQuickSlots().equals(Map.of(1, "SD_DEFAULT_SLASH")),
+        "New class default quick slots propagated: " + result.defaultQuickSlots());
     check(countRows(db, "SELECT COUNT(*) FROM character_item_quick_slot WHERE character_id=? AND slot IN (1,5)", cid) == 0,
         "Conflicting and consumed voucher quick slots deleted");
     check(countRows(db, "SELECT COUNT(*) FROM character_item_quick_slot WHERE character_id=? AND slot=9 AND item_id='ITEM_POTION'", cid) == 1,
@@ -139,6 +150,7 @@ public final class L003SkillRefundAndConcurrencyTest {
     try (Connection conn = db.open()) {
       Session session = new Session("l003-reset-check", channel, Stage.GAME);
       session.characterId((int) cid);
+      session.villageEntry(true);
       session.combatPlayerHp(100);
       var resetReq = new ConsumableUseCodec.Request(1, 2);
 
@@ -301,6 +313,62 @@ public final class L003SkillRefundAndConcurrencyTest {
           "Reconnect: zero old class skills");
       check(countRows(reopened, "SELECT COUNT(*) FROM character_item_quick_slot WHERE character_id=? AND slot=9 AND item_id='ITEM_POTION'", cid) == 1,
           "Reconnect: valid quick slot persisted");
+    }
+  }
+
+  private static void verifySpCurveAlignmentAndGrowthEventCleanup(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      installSchemaAndSeed(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE SkillPointInfo(row_id INT, Id TEXT)");
+        st.execute(
+            "CREATE TABLE SkillPointPerLevelInfo(row_id INT, _parent_table TEXT,"
+                + " _parent_row_id TEXT, LevelRange TEXT, GainSkillPoint INT)");
+        st.execute("INSERT INTO SkillPointInfo VALUES(10,'BERSERKER'),(20,'SWORD_DEMON')");
+        // Level 10: BERSERKER (2..10)*2 = 18 SP; SWORD_DEMON (2..5)*2 + (6..10)*4 = 8 + 20 = 28 SP
+        st.execute(
+            "INSERT INTO SkillPointPerLevelInfo VALUES"
+                + "(1,'SkillPointInfo','10','(2,10)',2),"
+                + "(2,'SkillPointInfo','20','(2,5)',2),"
+                + "(3,'SkillPointInfo','20','(6,10)',4)");
+        st.execute("INSERT INTO promotion_default_quick_slot VALUES('SWORD_DEMON',2,'SD_PROMO_CORE')");
+        st.execute("UPDATE game_character SET level=10 WHERE id=100");
+        // totalBefore = 17 unspent + 6 spent = 23 -> oldCovered=18, bonusSp=5, targetCurve=28 -> spAfter=33
+        st.execute("UPDATE character_progression SET skill_points=23 WHERE character_id=100");
+        st.execute(
+            "INSERT INTO character_skill_growth_event(character_id,skill_id,old_level,new_level)"
+                + " VALUES(100,'RoleSkill_Dash',0,1)");
+        st.execute(
+            "INSERT INTO character_skill VALUES"
+                + "(100,'BK_ACTIVE_SLASH',3,'learned',3,'2026-01-01','2026-01-01')");
+        st.execute(
+            "INSERT INTO character_skill_spending(character_id,skill_id,old_level,new_level,sp_cost)"
+                + " VALUES(100,'BK_ACTIVE_SLASH',0,3,6)");
+        st.execute("UPDATE character_progression SET skill_points=17 WHERE character_id=100");
+      }
+
+      var engine = new L003SkillMigrationEngine(db);
+      Result up =
+          engine.migrate(new Request(100L, CLASS_BERSERKER, CLASS_SWORD_DEMON, 5100L, "curve-up"));
+      check(up.spBefore() == 17 && up.spRefunded() == 6 && up.spAfter() == 33,
+          "SP curve upgrade aligned with 0 error (target 28 + bonus 5 = 33, got " + up.spAfter() + ")");
+      check(readSp(db, 100L) == 33, "Persisted SP equals 33 after curve alignment");
+      check(up.clearedSkillSlots().equals(List.of(1, 3)),
+          "Cleared skill slots [1, 3] propagated: " + up.clearedSkillSlots());
+      check(up.clearedItemSlots().equals(List.of(1, 5)),
+          "Cleared item slots [1, 5] propagated: " + up.clearedItemSlots());
+      check(up.defaultQuickSlots().equals(Map.of(1, "SD_DEFAULT_SLASH", 2, "SD_PROMO_CORE")),
+          "Default quick slots map propagated in order: " + up.defaultQuickSlots());
+      check(countRows(db, "SELECT COUNT(*) FROM character_skill_growth_event WHERE character_id=? AND skill_id LIKE 'BK_%'", 100L) == 0,
+          "Old class growth events cleared to 0");
+      check(countRows(db, "SELECT COUNT(*) FROM character_skill_growth_event WHERE character_id=? AND skill_id='RoleSkill_Dash'", 100L) == 1,
+          "System RoleSkill growth event preserved");
+
+      // Switch back to lower curve BERSERKER (18 SP): Math.max(18 + 5, 33) = 33 (never deducts SP)
+      Result down =
+          engine.migrate(new Request(100L, CLASS_SWORD_DEMON, CLASS_BERSERKER, null, "curve-down"));
+      check(down.spAfter() == 33 && readSp(db, 100L) == 33,
+          "Lower target curve preserves totalBefore=33 without deducting SP");
     }
   }
 
