@@ -70,6 +70,7 @@ public final class AdminControlPlane implements AutoCloseable {
   private final AdminAuth auth;
   private final ConsoleData data;
   private final Cidr allowed;
+  private final Cidr clientAllow;
   private final Cidr trustedProxy;
   private final String bindHost;
   private final String adminHost;
@@ -204,6 +205,14 @@ public final class AdminControlPlane implements AutoCloseable {
     return Cidr.parse(raw.strip());
   }
 
+  private static Cidr resolveClientAllowCidr(Cidr fallbackAllowed) {
+    String raw = System.getProperty("jfzr.p9.adminClientAllow");
+    if (raw == null || raw.isBlank()) {
+      return fallbackAllowed;
+    }
+    return Cidr.parse(raw.strip());
+  }
+
   private static String resolveAllowCidr(String bind) {
     String rawAllow = System.getProperty("jfzr.p9.adminAllow");
     if ("127.0.0.1".equals(bind)) {
@@ -298,6 +307,7 @@ public final class AdminControlPlane implements AutoCloseable {
     this.publicOrigin = publicOrigin;
     this.trustedProxy = trustedProxy;
     allowed = Cidr.parse(allowCidr);
+    clientAllow = resolveClientAllowCidr(allowed);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
     gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth, sharedGuardian) : null;
@@ -485,10 +495,37 @@ public final class AdminControlPlane implements AutoCloseable {
     }
   }
 
-  private String resolveClientAddress(HttpExchange httpExchange) {
-    String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+  private String resolvePeerAddress(HttpExchange httpExchange) {
+    String rawPeer = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+    String canonical = canonicalIpLiteral(rawPeer);
+    return canonical != null ? canonical : rawPeer;
+  }
+
+  private String resolveClientAddress(HttpExchange httpExchange, String peerAddr) {
     return extractForwardedClientIp(
         httpExchange.getRequestHeaders().get("X-Forwarded-For"), trustedProxy, peerAddr);
+  }
+
+  private void rejectCidrDenied(HttpExchange httpExchange, String deniedAddr) throws IOException {
+    httpExchange.getResponseHeaders().set("Connection", "close");
+    recordDenial(
+        GmDataOperations.DenialTier.UNAUTH,
+        deniedAddr,
+        "anonymous",
+        AdminAuth.Role.VIEWER,
+        "cidr_denied",
+        403);
+    reply(httpExchange, 403, Map.of("error", "access_denied"));
+  }
+
+  private boolean shouldRecordSuperAdminIp(String resolvedAddr, String peerAddr) {
+    if (resolvedAddr == null || resolvedAddr.isBlank()) {
+      return false;
+    }
+    if (trustedProxy == null) {
+      return true;
+    }
+    return !resolvedAddr.equals(peerAddr) && !trustedProxy.contains(resolvedAddr);
   }
 
   private void handle(HttpExchange httpExchange) throws IOException {
@@ -502,20 +539,17 @@ public final class AdminControlPlane implements AutoCloseable {
           "Content-Security-Policy",
           "default-src 'self'; frame-ancestors 'none'; "
               + "base-uri 'none'; object-src 'none'; form-action 'self'");
-      String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
-      if (!allowed.contains(peerAddr)) {
-        currentHeaders.set("Connection", "close");
-        recordDenial(
-            GmDataOperations.DenialTier.UNAUTH,
-            peerAddr,
-            "anonymous",
-            AdminAuth.Role.VIEWER,
-            "cidr_denied",
-            403);
-        reply(httpExchange, 403, Map.of("error", "access_denied"));
+      String peerAddr = resolvePeerAddress(httpExchange);
+      boolean fromTrustedProxy = trustedProxy != null && trustedProxy.contains(peerAddr);
+      if (!fromTrustedProxy && !allowed.contains(peerAddr)) {
+        rejectCidrDenied(httpExchange, peerAddr);
         return;
       }
-      String addr = resolveClientAddress(httpExchange);
+      String addr = fromTrustedProxy ? resolveClientAddress(httpExchange, peerAddr) : peerAddr;
+      if (fromTrustedProxy && !clientAllow.contains(addr)) {
+        rejectCidrDenied(httpExchange, addr);
+        return;
+      }
       QuotaBucket bucket;
       try {
         bucket = classifyQuota(httpExchange, addr);
@@ -533,7 +567,7 @@ public final class AdminControlPlane implements AutoCloseable {
         return;
       }
       try {
-        dispatch(httpExchange);
+        dispatch(httpExchange, peerAddr, addr);
       } catch (ReadTimeoutException ex) {
         httpExchange.close();
       } catch (AdminAuth.Denied ex) {
@@ -637,8 +671,7 @@ public final class AdminControlPlane implements AutoCloseable {
     return base;
   }
 
-  private void dispatch(HttpExchange httpExchange) throws Exception {
-    String addr = resolveClientAddress(httpExchange);
+  private void dispatch(HttpExchange httpExchange, String peerAddr, String addr) throws Exception {
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
@@ -665,7 +698,7 @@ public final class AdminControlPlane implements AutoCloseable {
       return;
     }
     if (post && path.equals("/api/login")) {
-      loginFromForm(httpExchange, addr);
+      loginFromForm(httpExchange, peerAddr, addr);
       return;
     }
     var token = cookie(httpExchange);
@@ -729,7 +762,8 @@ public final class AdminControlPlane implements AutoCloseable {
     }
   }
 
-  private void loginFromForm(HttpExchange httpExchange, String addr) throws Exception {
+  private void loginFromForm(HttpExchange httpExchange, String peerAddr, String addr)
+      throws Exception {
     var input = body(httpExchange);
     String rawUser = text(input, "user", 40);
     AdminAuth.Issued id;
@@ -747,7 +781,9 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     try {
       data.record(id.profile().user(), id.profile().role(), "login");
-      if (gm != null && id.profile().role() == AdminAuth.Role.SUPER_ADMIN) {
+      if (gm != null
+          && id.profile().role() == AdminAuth.Role.SUPER_ADMIN
+          && shouldRecordSuperAdminIp(id.profile().address(), peerAddr)) {
         gm.recordSuperAdminIp(id.profile().address(), id.profile().user());
       }
     } catch (Exception ex) {
