@@ -26,10 +26,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.redteam.guards.L099_AtomicInventorySlotGuard;
 import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 public final class L099_AtomicInventorySlotGuardTest {
   private static final long CHARACTER_ID = 1001L;
@@ -47,6 +49,9 @@ public final class L099_AtomicInventorySlotGuardTest {
       verifyLegacyInventoryDaoReproducesTear(root.resolve("legacy-d3.db"));
       verifyGuardZeroTearUnderD3Load(root.resolve("guard-d3.db"));
       verifyInsertBusyRetriesAndPreventsLoss(root.resolve("busy-retry.db"));
+      verifyWrappedSqliteBusyRetriesAndSucceeds(root.resolve("wrapped-busy-retry.db"));
+      verifyNextExceptionWrappedLockedRetries(root.resolve("next-ex-retry.db"));
+      verifyCyclicNextExceptionFailsFast(root.resolve("cyclic-next-ex.db"));
       verifyInsertBusyExhaustionPreservesOriginalItem(root.resolve("busy-exhaust.db"));
       verifyInvalidStackCountFailsFastWithoutRetry(root.resolve("invalid-stack.db"));
       verifyForeignKeyConstraintFailsFastWithoutRetry(root.resolve("fk-constraint.db"));
@@ -246,6 +251,102 @@ public final class L099_AtomicInventorySlotGuardTest {
     }
   }
 
+  private static void verifyWrappedSqliteBusyRetriesAndSucceeds(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      initInventoryTable(db, false);
+      L099_AtomicInventorySlotGuard.putAtomic(
+          db, CHARACTER_ID, TARGET_SLOT, 15L, 0L, "WrappedOriginal", 15L, "LEGEND", 100.0, 1);
+      AtomicInteger attempts = new AtomicInteger();
+      AtomicInteger remainingFaults = new AtomicInteger(1);
+      Supplier<SQLException> wrappedBusy =
+          () ->
+              new SQLException(
+                  "wrapped driver error",
+                  new SQLiteException("locked", SQLiteErrorCode.SQLITE_BUSY));
+      Callable<Connection> opener =
+          () -> {
+            attempts.incrementAndGet();
+            return wrapInsertFailure(db.open(), remainingFaults, wrappedBusy);
+          };
+      L099_AtomicInventorySlotGuard.putAtomicWithOpener(
+          opener, 4, 1L, CHARACTER_ID, TARGET_SLOT, 25L, 0L, "WrappedUpgraded", 25L, "MYTHIC", 95.0, 1);
+      check(
+          attempts.get() == 2,
+          "expected 2 attempts after 1 wrapped SQLITE_BUSY fault, got " + attempts.get());
+      InventoryDao dao = new InventoryDao(db);
+      List<InventoryDao.Item> items = dao.listByCharacter(CHARACTER_ID);
+      check(items.size() == 1, "expected 1 item after wrapped retry, got " + items.size());
+      check("WrappedUpgraded".equals(items.get(0).itemId()), "expected WrappedUpgraded after retry");
+    }
+  }
+
+  private static void verifyNextExceptionWrappedLockedRetries(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      initInventoryTable(db, false);
+      L099_AtomicInventorySlotGuard.putAtomic(
+          db, CHARACTER_ID, TARGET_SLOT, 16L, 0L, "NextExOriginal", 16L, "RARE", 100.0, 1);
+      AtomicInteger attempts = new AtomicInteger();
+      AtomicInteger remainingFaults = new AtomicInteger(1);
+      Supplier<SQLException> nextExWrappedLocked =
+          () -> {
+            SQLException outer = new SQLException("outer batch error");
+            outer.setNextException(
+                new SQLException(
+                    "wrapped next error",
+                    new SQLiteException("table locked", SQLiteErrorCode.SQLITE_LOCKED)));
+            return outer;
+          };
+      Callable<Connection> opener =
+          () -> {
+            attempts.incrementAndGet();
+            return wrapInsertFailure(db.open(), remainingFaults, nextExWrappedLocked);
+          };
+      L099_AtomicInventorySlotGuard.putAtomicWithOpener(
+          opener, 4, 1L, CHARACTER_ID, TARGET_SLOT, 26L, 0L, "NextExUpgraded", 26L, "EPIC", 90.0, 1);
+      check(
+          attempts.get() == 2,
+          "expected 2 attempts for nextException wrapped SQLITE_LOCKED, got " + attempts.get());
+      InventoryDao.Item updated = new InventoryDao(db).at(CHARACTER_ID, TARGET_SLOT);
+      check(updated != null && "NextExUpgraded".equals(updated.itemId()), "expected NextExUpgraded");
+    }
+  }
+
+  private static void verifyCyclicNextExceptionFailsFast(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      initInventoryTable(db, false);
+      L099_AtomicInventorySlotGuard.putAtomic(
+          db, CHARACTER_ID, TARGET_SLOT, 17L, 0L, "CyclicOriginal", 17L, "RARE", 100.0, 1);
+      AtomicInteger attempts = new AtomicInteger();
+      AtomicInteger remainingFaults = new AtomicInteger(1);
+      Supplier<SQLException> cyclicFailure =
+          () ->
+              new SQLException("cyclic non-busy error") {
+                @Override
+                public SQLException getNextException() {
+                  return this;
+                }
+              };
+      Callable<Connection> opener =
+          () -> {
+            attempts.incrementAndGet();
+            return wrapInsertFailure(db.open(), remainingFaults, cyclicFailure);
+          };
+      IllegalStateException caught = null;
+      try {
+        L099_AtomicInventorySlotGuard.putAtomicWithOpener(
+            opener, 4, 1L, CHARACTER_ID, TARGET_SLOT, 27L, 0L, "CyclicItem", 27L, "LOW", 50.0, 1);
+      } catch (IllegalStateException ex) {
+        caught = ex;
+      }
+      check(caught != null, "cyclic non-busy SQLException must fail fast with IllegalStateException");
+      check(
+          attempts.get() == 1,
+          "cyclic non-busy SQLException must not retry, attempts=" + attempts.get());
+      InventoryDao.Item existing = new InventoryDao(db).at(CHARACTER_ID, TARGET_SLOT);
+      check(existing != null && "CyclicOriginal".equals(existing.itemId()), "original item intact");
+    }
+  }
+
   private static void verifyInsertBusyExhaustionPreservesOriginalItem(Path dbFile) throws Exception {
     try (Database db = new Database(dbFile.toString())) {
       initInventoryTable(db, false);
@@ -353,6 +454,18 @@ public final class L099_AtomicInventorySlotGuardTest {
   }
 
   private static Connection wrapInsertBusy(Connection delegate, AtomicInteger remainingBusy) {
+    return wrapInsertFailure(
+        delegate,
+        remainingBusy,
+        () ->
+            new SQLException(
+                "[SQLITE_BUSY] The database file is locked (injected on INSERT)",
+                "SQLITE_BUSY",
+                SQLiteErrorCode.SQLITE_BUSY.code));
+  }
+
+  private static Connection wrapInsertFailure(
+      Connection delegate, AtomicInteger remainingFaults, Supplier<SQLException> failureFactory) {
     return (Connection)
         Proxy.newProxyInstance(
             Connection.class.getClassLoader(),
@@ -362,7 +475,7 @@ public final class L099_AtomicInventorySlotGuardTest {
                 String sql = String.valueOf(args[0]);
                 PreparedStatement realStmt = (PreparedStatement) invokeUnwrapped(method, delegate, args);
                 if (sql.trim().toUpperCase().startsWith("INSERT")) {
-                  return wrapStatementBusy(realStmt, remainingBusy);
+                  return wrapStatementFailure(realStmt, remainingFaults, failureFactory);
                 }
                 return realStmt;
               }
@@ -370,19 +483,18 @@ public final class L099_AtomicInventorySlotGuardTest {
             });
   }
 
-  private static PreparedStatement wrapStatementBusy(
-      PreparedStatement delegate, AtomicInteger remainingBusy) {
+  private static PreparedStatement wrapStatementFailure(
+      PreparedStatement delegate,
+      AtomicInteger remainingFaults,
+      Supplier<SQLException> failureFactory) {
     return (PreparedStatement)
         Proxy.newProxyInstance(
             PreparedStatement.class.getClassLoader(),
             new Class<?>[] {PreparedStatement.class},
             (proxy, method, args) -> {
               if ("executeUpdate".equals(method.getName())
-                  && remainingBusy.getAndDecrement() > 0) {
-                throw new SQLException(
-                    "[SQLITE_BUSY] The database file is locked (injected on INSERT)",
-                    "SQLITE_BUSY",
-                    SQLiteErrorCode.SQLITE_BUSY.code);
+                  && remainingFaults.getAndDecrement() > 0) {
+                throw failureFactory.get();
               }
               return invokeUnwrapped(method, delegate, args);
             });
