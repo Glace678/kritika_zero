@@ -27,6 +27,8 @@ final class P12StockSyncSender {
     private boolean walletDirty;
     private boolean cashDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
+    private final List<P12StockSaveBridge.TargetInventorySlotSync> targetSyncedSlots =
+        new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
@@ -49,6 +51,7 @@ final class P12StockSyncSender {
           }
         }
       }
+      collectTargetSyncedSlots(overrides.get(P12StockSaveBridge.STOCK_TARGET_INVENTORY_SYNC_KEY));
       if (overrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items) {
         for (Object entry : items) {
           if (entry instanceof FeatureDb.InventoryChange change) {
@@ -76,8 +79,23 @@ final class P12StockSyncSender {
       }
     }
 
+    private void collectTargetSyncedSlots(Object rawTargets) {
+      if (rawTargets instanceof P12StockSaveBridge.TargetInventorySlotSync single) {
+        targetSyncedSlots.add(single);
+        return;
+      }
+      if (rawTargets instanceof List<?> list) {
+        for (Object entry : list) {
+          if (entry instanceof P12StockSaveBridge.TargetInventorySlotSync targetSync) {
+            targetSyncedSlots.add(targetSync);
+          }
+        }
+      }
+    }
+
     void flush(GameContext context, Session clientSession) {
       syncAfterCommit(context, clientSession, walletDirty, cashDirty, syncedSlots);
+      flushTargetSyncedSlots(context, clientSession, targetSyncedSlots);
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
@@ -93,6 +111,39 @@ final class P12StockSyncSender {
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
       }
     }
+  }
+
+  private static void flushTargetSyncedSlots(
+      GameContext context,
+      Session senderSession,
+      List<P12StockSaveBridge.TargetInventorySlotSync> targetSlots) {
+    if (targetSlots.isEmpty() || context == null || context.sessions() == null) {
+      return;
+    }
+    for (P12StockSaveBridge.TargetInventorySlotSync targetSync : targetSlots) {
+      if (targetSync == null || targetSync.slot() == null || targetSync.characterId() <= 0) {
+        continue;
+      }
+      Session recipient =
+          findOnlineCharacterSession(context, senderSession, targetSync.characterId());
+      if (recipient != null) {
+        syncAfterCommit(context, recipient, false, false, List.of(targetSync.slot()));
+      }
+    }
+  }
+
+  private static Session findOnlineCharacterSession(
+      GameContext context, Session senderSession, int targetCharacterId) {
+    for (Session candidate : context.sessions().all()) {
+      if (candidate == null || candidate == senderSession || candidate.isRevoked()) {
+        continue;
+      }
+      var channel = candidate.channel();
+      if (candidate.characterId() == targetCharacterId && channel != null && channel.isActive()) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   private static void refreshEquippedStatus(

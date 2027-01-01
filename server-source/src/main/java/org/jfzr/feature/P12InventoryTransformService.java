@@ -493,27 +493,45 @@ public final class P12InventoryTransformService {
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
+    return handleTownParcelAndSupport(
+        stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static boolean handleTownParcelAndSupport(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (opcode != OP_SEND_PARCEL_BOX
+        && opcode != OP_EXP_SUPPORT_ITEM
+        && opcode != OP_SUMMON_NPC_PREPARE
+        && opcode != OP_SUMMON_NPC_BY_ITEM) {
+      return false;
+    }
+    if (!isOnlineTownAlive(clientSession)) {
+      overrides.put("Result", 1);
+      if (opcode == OP_EXP_SUPPORT_ITEM) {
+        overrides.put("RewardReceivedCount", 0L);
+        overrides.put("RewardReceivableCount", 0L);
+      }
+      return true;
+    }
     if (opcode == OP_SEND_PARCEL_BOX) {
       P12TownConvenienceService.handleSendParcelBox(
           stateDao, characterId, clientSession, packet, overrides);
-      return true;
-    }
-    if (opcode == OP_EXP_SUPPORT_ITEM) {
+    } else if (opcode == OP_EXP_SUPPORT_ITEM) {
       P12TownConvenienceService.handleRequestExpSupportItem(
           stateDao, characterId, clientSession, packet, overrides);
-      return true;
-    }
-    if (opcode == OP_SUMMON_NPC_PREPARE) {
+    } else if (opcode == OP_SUMMON_NPC_PREPARE) {
       P12TownConvenienceService.handleSummonNpcPrepare(
           stateDao, characterId, clientSession, packet, overrides);
-      return true;
-    }
-    if (opcode == OP_SUMMON_NPC_BY_ITEM) {
+    } else {
       P12TownConvenienceService.handleSummonNpcByItem(
           stateDao, characterId, clientSession, packet, overrides);
-      return true;
     }
-    return false;
+    return true;
   }
 
   private record DecodedSellItems(
