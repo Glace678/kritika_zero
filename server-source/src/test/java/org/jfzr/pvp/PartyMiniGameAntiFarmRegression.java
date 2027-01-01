@@ -49,6 +49,8 @@ public final class PartyMiniGameAntiFarmRegression {
       testFullAfkTimeoutAndBroadcastCleanup(dao);
       testFullAfkMaxRoundsZeroReward(dao);
       testMixedManualAndAfkMatch(dao);
+      testLateActionFullAfkBoundaryAndAfterTimeout(dao);
+      testMixedMatchLateActionAfkPlayerRemainsInactive(dao);
       testLobbyReadyTimeoutBroadcastAndCleanup(dao);
       testLegacyRoundLogSchemaUpgrade(tempDir);
       System.out.println(
@@ -74,7 +76,9 @@ public final class PartyMiniGameAntiFarmRegression {
           + "(601, 6001, 0, 0), (602, 6002, 0, 0), (603, 6003, 0, 0), (604, 6004, 0, 0), "
           + "(605, 6005, 0, 0), (606, 6005, 0, 0), (607, 6007, 0, 0), (608, 6008, 0, 0), "
           + "(609, 6009, 0, 0), (610, 6010, 0, 0), "
-          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0)");
+          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0), "
+          + "(801, 8001, 0, 0), (802, 8002, 0, 0), (803, 8003, 0, 0), (804, 8004, 0, 0), "
+          + "(805, 8005, 0, 0), (806, 8006, 0, 0)");
       st.execute("CREATE TABLE ItemInfo("
           + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
           + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
@@ -668,6 +672,89 @@ public final class PartyMiniGameAntiFarmRegression {
     } finally {
       PartyMiniGameService.resetClock();
     }
+  }
+
+  private static void testLateActionFullAfkBoundaryAndAfterTimeout(P12WaveStateDao dao)
+      throws Exception {
+    long baseMs = UTC_DAY_BASE + 15_000_000L;
+    long limitMs = PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC * 1000L;
+    verifyFullAfkLateActionZeroReward(dao, 801, 802, 21, baseMs, baseMs + limitMs, "exact >=");
+    verifyFullAfkLateActionZeroReward(dao, 803, 804, 22, baseMs, baseMs + limitMs + 5_000L, "after >");
+  }
+
+  private static void verifyFullAfkLateActionZeroReward(
+      P12WaveStateDao dao, int charA, int charB, int modeType,
+      long startMs, long lateActionMs, String label) throws Exception {
+    long matchId = PartyMiniGameService.autoMatch(dao, charA, "LA" + charA, modeType);
+    check(PartyMiniGameService.autoMatch(dao, charB, "LA" + charB, modeType) == matchId,
+        label + " late-action pair matched");
+    check(PartyMiniGameService.setReady(dao, matchId, charA, true), label + " charA ready");
+    check(PartyMiniGameService.setReady(dao, matchId, charB, true), label + " charB ready");
+    check(PartyMiniGameService.startMatch(dao, matchId, charA, startMs), label + " match started");
+    setBoardPosition(dao, matchId, charA, 23);
+
+    var late = PartyMiniGameService.performAction(dao, matchId, charA, 6, lateActionMs);
+    check(late.deltaScore() == 0 && late.timeOverCount() == 1,
+        label + " late action records deltaScore=0 and timeOverCount=1");
+    check(late.prevPos() == 23 && late.newPos() == 23,
+        label + " late action freezes board_position");
+    check(queryLong(dao, "SELECT board_position FROM minigame_player WHERE match_id=" + matchId
+        + " AND character_id=" + charA) == 23L, label + " DB board_position unchanged");
+    check(queryLong(dao, "SELECT laps_completed FROM minigame_player WHERE match_id=" + matchId
+        + " AND character_id=" + charA) == 0L, label + " late action does not increment laps_completed");
+    check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+        + " AND character_id=" + charA + " AND is_auto_timeout=1") == 1L,
+        label + " late action logged with is_auto_timeout=1");
+    check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+        + " AND is_auto_timeout=0") == 0L, label + " no manual action logged");
+
+    var end = PartyMiniGameService.endEventStage(dao, matchId, charA, lateActionMs);
+    check(end.newlySettled() && "ENDED".equals(matchState(dao, matchId)),
+        label + " endEventStage settles match");
+    check(end.rankings().stream().allMatch(r -> r.rewardGold() == 0L && r.tileStones() == 0),
+        label + " full-AFK zero-reward branch grants 0 gold and 0 stones");
+    check(goldOf(dao, charA) == 0L && goldOf(dao, charB) == 0L,
+        label + " game_character.gold stays 0 for both players");
+    check(stoneCountOf(dao, charA) == 0L && stoneCountOf(dao, charB) == 0L,
+        label + " enhance stones stay 0 for both players");
+  }
+
+  private static void testMixedMatchLateActionAfkPlayerRemainsInactive(P12WaveStateDao dao)
+      throws Exception {
+    long startMs = UTC_DAY_BASE + 15_500_000L;
+    long limitMs = PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC * 1000L;
+    long matchId = PartyMiniGameService.autoMatch(dao, 805, "MX805", 23);
+    check(PartyMiniGameService.autoMatch(dao, 806, "MX806", 23) == matchId, "805/806 matched");
+    check(PartyMiniGameService.setReady(dao, matchId, 805, true), "805 ready");
+    check(PartyMiniGameService.setReady(dao, matchId, 806, true), "806 ready");
+    check(PartyMiniGameService.startMatch(dao, matchId, 805, startMs), "mixed late match started");
+
+    var manual = PartyMiniGameService.performAction(dao, matchId, 805, 6, startMs + 1_000L);
+    check(manual.newPos() == 6 && manual.deltaScore() > 0 && manual.nextActorId() == 806,
+        "active player 805 scores normally and passes turn to 806");
+    setBoardPosition(dao, matchId, 806, 23);
+
+    long lateMs = startMs + limitMs;
+    var lateB = PartyMiniGameService.performAction(dao, matchId, 806, 6, lateMs);
+    check(lateB.deltaScore() == 0 && lateB.timeOverCount() == 1 && lateB.newPos() == 23,
+        "mixed AFK 806 late action at exact timeout freezes board and scores 0");
+    check(queryLong(dao, "SELECT laps_completed FROM minigame_player WHERE match_id=" + matchId
+        + " AND character_id=806") == 0L, "mixed AFK 806 laps_completed stays 0");
+    check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+        + " AND character_id=806 AND is_auto_timeout=1") == 1L,
+        "mixed AFK 806 late action logged as is_auto_timeout=1");
+    check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+        + " AND character_id=806 AND is_auto_timeout=0") == 0L,
+        "mixed AFK 806 has 0 manual actions");
+
+    var end = PartyMiniGameService.endEventStage(dao, matchId, 805, lateMs + 1_000L);
+    check(end.newlySettled() && "ENDED".equals(matchState(dao, matchId)), "mixed late match settled");
+    check(goldOf(dao, 805) > 0L && stoneCountOf(dao, 805) == 1L,
+        "active player 805 receives gold and staged tile stone");
+    check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
+        + " AND character_id=806") == 0L && goldOf(dao, 806) == 0L,
+        "mixed AFK 806 remains inactive and receives 0 gold");
+    check(stoneCountOf(dao, 806) == 0L, "mixed AFK 806 receives 0 enhance stones");
   }
 
   private static void testLobbyReadyTimeoutBroadcastAndCleanup(P12WaveStateDao dao)
