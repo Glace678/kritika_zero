@@ -19,8 +19,10 @@ import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -148,8 +150,24 @@ public final class DailyGrants {
       } catch (Exception ex) {
         log.warn("[daily] login achievement push failed role={}", role, ex);
       }
+      pushBattlePassOnLogin(ctx, session, role);
     }
     return revived;
+  }
+
+  private static void pushBattlePassOnLogin(GameContext ctx, Session session, long role) {
+    if (ctx.database() == null || !ctx.database().solo().enabled()) {
+      return;
+    }
+    try {
+      P12WaveStateDao stateDao = new P12WaveStateDao(ctx.database());
+      Packet push = BattlePassRewardService.buildSyncBattlePassPush(stateDao, role);
+      if (push != null) {
+        ctx.sendPacket(session, push);
+      }
+    } catch (Exception ex) {
+      log.warn("[daily] login battle pass push failed role={}", role, ex);
+    }
   }
 
   private static void ensurePeriodicMissionsOnLogin(GameContext ctx, long role) {

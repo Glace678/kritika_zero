@@ -1058,6 +1058,9 @@ final class P12CashShop {
       return true;
     }
     String entitlementKey = BattlePassRewardService.entitlementKey(target.seasonId(), productId);
+    BattlePassRewardService.DailySyncResult[] syncedRef =
+        new BattlePassRewardService.DailySyncResult[1];
+    Packet[] syncPushRef = new Packet[1];
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
             stateDao,
@@ -1071,9 +1074,10 @@ final class P12CashShop {
             P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
             null,
             connection -> {
+              long nowMillis = System.currentTimeMillis();
               BattlePassRewardService.SeasonConfig activeSeason =
                   L069_BattlePassGuard.requireActiveUnexpiredSeason(
-                      connection, System.currentTimeMillis() / 1000L);
+                      connection, nowMillis / 1000L);
               if (!target.seasonId().equals(activeSeason.seasonId())) {
                 throw new P12WaveStateDao.BusinessRejectionException(
                     "Active battle pass season unavailable or changed");
@@ -1084,6 +1088,13 @@ final class P12CashShop {
                   activeSeason.seasonId(),
                   BattlePassRewardService.PAID_GRADE,
                   true);
+              BattlePassRewardService.DailySyncResult synced =
+                  BattlePassRewardService.syncProgressFromDailyTodo(
+                      connection, characterId, activeSeason);
+              syncedRef[0] = synced;
+              syncPushRef[0] =
+                  BattlePassRewardService.buildSyncBattlePassPush(
+                      connection, characterId, activeSeason, synced.bpPoints(), nowMillis);
               return null;
             },
             expectedAccount);
@@ -1094,6 +1105,10 @@ final class P12CashShop {
     }
     overrides.put("OidProduct", (int) productId);
     markWalletSync(overrides, purchased);
+    if (syncedRef[0] != null && syncPushRef[0] != null) {
+      BattlePassRewardService.putSyncBattlePassOverrides(
+          overrides, syncedRef[0].bpPoints(), syncedRef[0].unlockedStep(), syncPushRef[0]);
+    }
     return true;
   }
 

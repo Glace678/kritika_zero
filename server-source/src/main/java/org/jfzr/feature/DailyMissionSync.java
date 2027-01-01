@@ -12,6 +12,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.DailyMissionWire;
@@ -112,6 +113,38 @@ public final class DailyMissionSync {
     }
     gameContext.sendPacket(clientSession, DailyMissionWire.complete(complete, missions.now()));
     gameContext.sendPacket(clientSession, achievementPacket(missions.achievement(owner)));
+    if (!complete.isEmpty()) {
+      syncAndPushBattlePass(gameContext, clientSession, owner);
+    }
+  }
+
+  private static void syncAndPushBattlePass(
+      GameContext gameContext, Session clientSession, long owner) {
+    if (gameContext == null
+        || clientSession == null
+        || gameContext.database() == null
+        || !gameContext.database().solo().enabled()) {
+      return;
+    }
+    try {
+      P12WaveStateDao stateDao = new P12WaveStateDao(gameContext.database());
+      Packet push =
+          stateDao.runAtomic(
+              true,
+              conn -> {
+                BattlePassRewardService.SeasonConfig active =
+                    BattlePassRewardService.resolveActiveSeason(conn);
+                BattlePassRewardService.DailySyncResult synced =
+                    BattlePassRewardService.syncProgressFromDailyTodo(conn, owner, active);
+                return BattlePassRewardService.buildSyncBattlePassPush(
+                    conn, owner, active, synced.bpPoints());
+              });
+      if (push != null) {
+        gameContext.sendPacket(clientSession, push);
+      }
+    } catch (Exception ex) {
+      LOG.warn("Battle pass sync push after daily claim failed owner={}", owner, ex);
+    }
   }
 
   static Packet achievementPacket(DailyMissionService.Achievement achievement) {

@@ -30,6 +30,7 @@ import org.jfzr.expansion.l010.L010DailyTodoResetHandler;
 import org.jfzr.expansion.l010.L010ExpansionRouter;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
+import org.jfzr.feature.P4FeatureRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -66,6 +67,7 @@ public final class L010DailyTodoResetTest {
         verifyValidResetAndBusinessDayBoundary(context, resourceDir);
         verifyMalformedPayloadRejection(context);
         verifySameOpcodeS2cAndC2sIsolation(context);
+        verifyP4FeatureRouterDispatches0x4719(context);
       } finally {
         closeContext(context, database);
       }
@@ -194,7 +196,7 @@ public final class L010DailyTodoResetTest {
       var compat = new RequestGroup.Compatibility();
       compat.bind("progression.daily", Scope.SOLO, (ctx, ses, pkt) -> true, 0xFF4C, 0xD3DA, 0x1537);
       compat.bind(
-          "progression.daily.l010",
+          "progression.daily",
           Scope.SOLO,
           L010ExpansionRouter::tryHandle,
           L010ExpansionRouter.p4Opcodes());
@@ -212,6 +214,27 @@ public final class L010DailyTodoResetTest {
       assertFailureOnly(drainPackets(channel));
       String today = L010DailyTodoResetHandler.businessDay(Instant.now()).toString();
       expect(countResetReceipts(context.database(), owner, today) == 1, "S2C payload did not mutate DB");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyP4FeatureRouterDispatches0x4719(GameContext context) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = registerSession(context, channel, "l010-p4-router", "路由直通角色");
+      context.sessions().claimAccountOwnership(session);
+      long owner = session.characterId();
+      drainPackets(channel);
+
+      Packet c2sReset = nativePacket(0x4719, new byte[0], 11);
+      expect(P4FeatureRouter.handle(context, session, c2sReset), "P4FeatureRouter must handle C2S 0x4719");
+      assertResetResponse(drainPackets(channel), 0, 1);
+
+      String today = L010DailyTodoResetHandler.businessDay(Instant.now()).toString();
+      expect(
+          countResetReceipts(context.database(), owner, today) == 1,
+          "P4FeatureRouter 0x4719 must persist reset receipt");
     } finally {
       channel.finishAndReleaseAll();
     }

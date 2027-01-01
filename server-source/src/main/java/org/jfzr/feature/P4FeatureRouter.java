@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】更改编号先校验原始线格式，运行 ZenithDispatchRegression 与 Phase8PlayabilityRegression。
 package org.jfzr.feature;
 
+import org.jfzr.expansion.l010.L010ExpansionRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -41,6 +42,8 @@ public final class P4FeatureRouter {
     target.bind("character.visibility", Scope.ALL, guarded(P4FeatureRouter::visibility), 0x78a0);
     target.bind("progression.daily", Scope.SOLO, guarded(DailyMissionSync::tryHandle),
         0xff4c, 0xd3da, 0x1537, 0x27e2);
+    target.bind("progression.daily", Scope.SOLO, guarded(L010ExpansionRouter::tryHandle),
+        L010ExpansionRouter.p4Opcodes());
     target.bind("progression.title", Scope.SOLO, guarded(TitleSelectionSync::handle), 0x746b, 0x0641);
     target.bind("progression.pvpMissionHistory", Scope.SOLO, guarded(P4FeatureRouter::pvpHistory), 0xff24);
     target.bind("progression.gameplay", Scope.SOLO, guarded(Phase8GameplayRouter::handle),
