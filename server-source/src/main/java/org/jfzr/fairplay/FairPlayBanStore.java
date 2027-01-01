@@ -506,13 +506,10 @@ public final class FairPlayBanStore {
       return false;
     }
     deactivateDuplicateActiveBans(connection, targetType, targetValue, unbannedAt, who);
-    db = databaseFor(connection);
-    if (db != null) {
-      FairPlayRiskRegistry.resetByTarget(db, targetType, targetValue);
-      FairPlayRiskRegistry.resetTarget(db, targetType, targetValue);
-    } else {
-      FairPlayRiskRegistry.resetTargetForConnection(connection, targetType, targetValue);
+    if (db == null) {
+      db = databaseFor(connection);
     }
+    FairPlayRiskRegistry.resetTargetInConnection(db, connection, targetType, targetValue);
     bumpBanEpoch(db);
     return true;
   }
