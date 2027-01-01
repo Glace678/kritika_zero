@@ -72,10 +72,12 @@ def audit_repository(
     opcode: Optional[int] = None,
     dump_bytes: Optional[bytes] = None,
     framed: bool = False,
+    protocol_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute full S2C catalog load, static cross-audit, and optional binary diff."""
     t0 = time.perf_counter()
-    resources_dir, protocol_java_dir = resolve_source_roots(repo_root)
+    resources_dir, default_java_dir = resolve_source_roots(repo_root)
+    scan_java_dir = protocol_dir if protocol_dir is not None else default_java_dir
     catalog = parse_s2c_catalog(resources_dir / "p12_s2c_catalog.tsv")
     xml_protocols = parse_structured_xml(resources_dir / "native_structured_schema.xml")
     opcodes_csv = parse_opcodes_csv(resources_dir / "opcodes.csv")
@@ -83,13 +85,13 @@ def audit_repository(
     findings, heatmap = run_static_cross_audit(
         repo_root=repo_root,
         resources_dir=resources_dir,
-        protocol_java_dir=protocol_java_dir,
+        protocol_java_dir=scan_java_dir,
         catalog=catalog,
         xml_protocols=xml_protocols,
     )
     binary_diff = _run_optional_binary_diff(catalog.schemas, opcode, dump_bytes, framed)
     elapsed = round(time.perf_counter() - t0, 4)
-    java_count = len(list(protocol_java_dir.glob("*.java"))) if protocol_java_dir.is_dir() else 0
+    java_count = len(list(scan_java_dir.rglob("*.java"))) if scan_java_dir.is_dir() else 0
     return {
         "summary": _build_summary(catalog, len(findings), heatmap, elapsed),
         "cross_check_stats": {
@@ -134,7 +136,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--repo-root", default=".", help="Path to kritika_zero repository root.")
     parser.add_argument(
+        "--protocol-dir",
+        type=Path,
+        default=None,
+        help="Optional Java source directory to scan (defaults to org/jfzr).",
+    )
+    parser.add_argument(
         "--report-out",
+        "--output",
+        dest="report_out",
         default="s2c_wire_diff_report.json",
         help="Destination path for JSON audit report.",
     )
@@ -165,6 +175,10 @@ def format_heatmap_summary(report: Dict[str, Any]) -> str:
     ]
     for entry in report["heatmap"]["by_category"]:
         lines.append(f"  - [{entry['max_severity']}] {entry['category']}: {entry['count']}")
+    by_pkg = report["heatmap"].get("by_package", [])
+    if by_pkg:
+        pkg_summary = ", ".join(f"{e['package']}={e['count']}" for e in by_pkg)
+        lines.append(f"By package: {pkg_summary}")
     binary_diff = report.get("binary_diff")
     if binary_diff is not None:
         status = "OK" if binary_diff["ok"] else f"MISMATCH({binary_diff['first_mismatch']['reason']})"
@@ -185,6 +199,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         opcode=opcode,
         dump_bytes=dump_bytes,
         framed=args.framed,
+        protocol_dir=args.protocol_dir,
     )
     out_path = Path(args.report_out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

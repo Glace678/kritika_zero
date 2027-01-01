@@ -41,6 +41,13 @@ OBJECT_HDR_CALL_RE = re.compile(
 WIRE_CALL_RE = re.compile(
     r'\bwire\.(u8|i8|u16|i16|u32|i32|u64|i64|f32|f64|bool8|string|date|strings|list|object|objects)\(\s*"([^"]+)"'
 )
+INT_CONST_DECL_RE = re.compile(
+    r"\bstatic\s+final\s+int\s+([A-Za-z_]\w*)\s*=\s*(0[xX][0-9A-Fa-f_]+|\d[\d_]*)\s*;"
+)
+WIRE_TIME_CONTEXT_RE = re.compile(
+    r"\b(?:micros|appleMicroseconds|toMicros)\s*\(|ChronoUnit\.MICROS\.between\s*\("
+)
+CASE_CLAUSE_RE = re.compile(r"\bcase\b(.*?)(?:->|:)", re.S)
 
 
 @dataclass(frozen=True)
@@ -91,7 +98,7 @@ def run_static_cross_audit(
     xml_path = resources_dir / "native_structured_schema.xml"
     findings.extend(audit_xml_against_catalog(catalog.schemas, xml_protocols, rel(xml_path)))
     if protocol_java_dir.is_dir():
-        for java_file in sorted(protocol_java_dir.glob("*.java")):
+        for java_file in sorted(protocol_java_dir.rglob("*.java")):
             findings.extend(_audit_java_file(java_file, rel(java_file), catalog.schemas))
     findings.sort(key=lambda item: (SEVERITY_ORDER.get(item.severity, 9), item.category, item.file, item.line))
     numbered = [
@@ -219,7 +226,7 @@ def _audit_java_file(
     findings.extend(_scan_u16_and_frame_bounds(lines, rel_path, java_path.name))
     findings.extend(_scan_timezone_drift(lines, rel_path))
     if java_path.name == "P12ConditionalS2cCodec.java":
-        findings.extend(_scan_conditional_codec(text, lines, rel_path, catalog))
+        findings.extend(_scan_conditional_codec(text, lines, rel_path, catalog, java_path))
     if java_path.name == "RoleDynamicNativeCodec.java" and 15724 in catalog:
         findings.extend(_scan_codec_struct_hdrs(lines, rel_path, catalog[15724]))
     if java_path.name == "RoleStaticCodec.java" and 15240 in catalog:
@@ -247,21 +254,47 @@ def _scan_float_guards(lines: List[str], rel_path: str) -> List[AuditFinding]:
     return findings
 
 
+def _extract_u16_bounded_constants(lines: List[str]) -> Dict[str, int]:
+    """Parse same-file static final int constants whose values are within [0, 65535]."""
+    bounded: Dict[str, int] = {}
+    for line in lines:
+        match = INT_CONST_DECL_RE.search(line)
+        if not match:
+            continue
+        raw_val = match.group(2).replace("_", "")
+        value = int(raw_val, 16) if raw_val.lower().startswith("0x") else int(raw_val, 10)
+        if 0 <= value <= 65535:
+            bounded[match.group(1)] = value
+    return bounded
+
+
+def _has_u16_bound_in_window(window: str, bounded_consts: Dict[str, int]) -> bool:
+    if "65535" in window or "65534" in window:
+        return True
+    for name in bounded_consts:
+        if re.search(rf"(?:[<>]=?\s*\b{re.escape(name)}\b|\b{re.escape(name)}\b\s*[<>]=?)", window):
+            return True
+    return False
+
+
 def _scan_u16_and_frame_bounds(lines: List[str], rel_path: str, filename: str) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
+    bounded_consts: Optional[Dict[str, int]] = None
     for line_no, line in enumerate(lines, 1):
-        window = "\n".join(lines[max(0, line_no - 6) : min(len(lines), line_no + 3)])
-        has_bound = "65535" in window or "65534" in window
-        if (U16_LEN_RE.search(line) or WSTR_MANUAL_RE.search(line)) and not has_bound:
-            findings.append(
-                AuditFinding(
-                    "", "HIGH", "U16_LENGTH_TRUNCATION", rel_path, line_no, None,
-                    Path(rel_path).stem, "$length_u16", None, None,
-                    "explicit <= 65535 / 65534 length check before u16 write",
-                    line.strip(),
-                    "String or payload length cast to u16 without overflow guard (silent truncation > 65535)",
+        if U16_LEN_RE.search(line) or WSTR_MANUAL_RE.search(line):
+            if bounded_consts is None:
+                bounded_consts = _extract_u16_bounded_constants(lines)
+            window = "\n".join(lines[max(0, line_no - 12) : min(len(lines), line_no + 3)])
+            if not _has_u16_bound_in_window(window, bounded_consts):
+                findings.append(
+                    AuditFinding(
+                        "", "HIGH", "U16_LENGTH_TRUNCATION", rel_path, line_no, None,
+                        Path(rel_path).stem, "$length_u16", None, None,
+                        "explicit <= 65535 / 65534 length check before u16 write",
+                        line.strip(),
+                        "String or payload length cast to u16 without overflow guard (silent truncation > 65535)",
+                    )
                 )
-            )
         if filename == "FrameCodec.java" and ("MAX_FRAME_BYTES = 1048576" in line or "totalLength > 1048576" in line):
             findings.append(
                 AuditFinding(
@@ -275,20 +308,33 @@ def _scan_u16_and_frame_bounds(lines: List[str], rel_path: str, filename: str) -
     return findings
 
 
+def _is_wire_datetime_context(lines: List[str], line_no: int) -> bool:
+    code_line = lines[line_no - 1].split("//", 1)[0]
+    if WIRE_TIME_CONTEXT_RE.search(code_line):
+        return True
+    if "DateTimeFormatter" in code_line or ".format(" in code_line:
+        return False
+    if ".isAfter(" in code_line or ".isBefore(" in code_line:
+        return False
+    lookahead = "\n".join(l.split("//", 1)[0] for l in lines[line_no : min(len(lines), line_no + 2)])
+    return bool(WIRE_TIME_CONTEXT_RE.search(lookahead))
+
+
 def _scan_timezone_drift(lines: List[str], rel_path: str) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     for line_no, line in enumerate(lines, 1):
-        if "LocalDateTime.now()" in line:
+        code_line = line.split("//", 1)[0]
+        if "LocalDateTime.now()" in code_line and _is_wire_datetime_context(lines, line_no):
             findings.append(
                 AuditFinding(
                     "", "MEDIUM", "DATETIME_TIMEZONE_DRIFT", rel_path, line_no, None,
                     Path(rel_path).stem, "$date_time", None, None,
                     "LocalDateTime.now(ZoneOffset.UTC)",
                     line.strip(),
-                    "Uses JVM default timezone via LocalDateTime.now() while ServerFrameCatalog uses ZoneOffset.UTC",
+                    "Uses JVM default timezone via LocalDateTime.now() in wire microsecond encoding",
                 )
             )
-        elif 'ZoneId.of("Asia/Shanghai")' in line:
+        elif 'ZoneId.of("Asia/Shanghai")' in code_line:
             findings.append(
                 AuditFinding(
                     "", "MEDIUM", "DATETIME_TIMEZONE_DRIFT", rel_path, line_no, None,
@@ -301,28 +347,46 @@ def _scan_timezone_drift(lines: List[str], rel_path: str) -> List[AuditFinding]:
     return findings
 
 
+def _extract_binary_codec_routed_opcodes(java_path: Optional[Path]) -> set[str]:
+    if java_path is None:
+        return set()
+    binary_codec = java_path.parent / "P12BinaryWireCodec.java"
+    if not binary_codec.is_file():
+        return set()
+    codec_text = binary_codec.read_text(encoding="utf-8")
+    routed: set[str] = set()
+    for match in CASE_CLAUSE_RE.finditer(codec_text):
+        routed.update(re.findall(r"P12ConditionalS2cCodec\.(OP_\w+)", match.group(1)))
+    return routed
+
+
 def _scan_conditional_codec(
-    text: str, lines: List[str], rel_path: str, catalog: Dict[int, S2cSchema]
+    text: str,
+    lines: List[str],
+    rel_path: str,
+    catalog: Dict[int, S2cSchema],
+    java_path: Optional[Path] = None,
 ) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     sup_match = re.search(r"SUPPORTED_OPCODES\s*=\s*Set\.of\((.*?)\);", text, re.S)
     supported = set(re.findall(r"OP_\w+", sup_match.group(1))) if sup_match else set()
+    routed = _extract_binary_codec_routed_opcodes(java_path)
     for line_no, line in enumerate(lines, 1):
         match = COND_OP_CONST_RE.search(line)
         if not match:
             continue
         const_name, hex_op = match.group(1), match.group(2)
         opcode = int(hex_op, 16)
-        if const_name not in supported:
+        if const_name not in supported and const_name not in routed:
             schema = catalog.get(opcode)
             msg_name = schema.message_name if schema else const_name
             findings.append(
                 AuditFinding(
                     "", "HIGH", "STRUCT_HDR_CONFLICT", rel_path, line_no, opcode,
                     msg_name, const_name, None, None,
-                    f"{const_name} registered in SUPPORTED_OPCODES",
-                    f"{const_name} omitted from SUPPORTED_OPCODES",
-                    f"Conditional S2C opcode {const_name} (0x{opcode:04X}) is encoded in switch but absent from SUPPORTED_OPCODES",
+                    f"{const_name} registered in SUPPORTED_OPCODES or routed in P12BinaryWireCodec",
+                    f"{const_name} omitted from SUPPORTED_OPCODES and P12BinaryWireCodec",
+                    f"Conditional S2C opcode {const_name} (0x{opcode:04X}) is absent from SUPPORTED_OPCODES and P12BinaryWireCodec switch",
                 )
             )
     return findings
@@ -382,10 +446,24 @@ def _scan_role_static_codec(
     return findings
 
 
+def _top_level_package(rel_path: str) -> str:
+    norm = rel_path.replace("\\", "/")
+    marker = "org/jfzr/"
+    idx = norm.find(marker)
+    if idx >= 0:
+        rest = norm[idx + len(marker) :]
+        parts = rest.split("/")
+        return parts[0] if len(parts) > 1 else "root"
+    if "/resources/" in norm or norm.endswith(".xml"):
+        return "resources"
+    return "other"
+
+
 def build_heatmap(findings: List[AuditFinding]) -> Dict[str, Any]:
-    """Aggregate findings by defect category and by opcode."""
+    """Aggregate findings by defect category, opcode, and top-level org/jfzr package."""
     by_category: Dict[str, Dict[str, Any]] = {}
     by_opcode: Dict[str, Dict[str, Any]] = {}
+    by_package: Dict[str, Dict[str, Any]] = {}
     severity_counts: Counter[str] = Counter()
     for item in findings:
         severity_counts[item.severity] += 1
@@ -398,10 +476,16 @@ def build_heatmap(findings: List[AuditFinding]) -> Dict[str, Any]:
         op_entry["count"] += 1
         if item.category not in op_entry["categories"]:
             op_entry["categories"].append(item.category)
+        pkg = _top_level_package(item.file)
+        pkg_entry = by_package.setdefault(pkg, {"package": pkg, "count": 0, "max_severity": item.severity})
+        pkg_entry["count"] += 1
+        if SEVERITY_ORDER[item.severity] < SEVERITY_ORDER[pkg_entry["max_severity"]]:
+            pkg_entry["max_severity"] = item.severity
     return {
         "severity_counts": dict(severity_counts),
         "by_category": sorted(by_category.values(), key=lambda x: (-x["count"], SEVERITY_ORDER[x["max_severity"]])),
         "by_opcode": sorted(by_opcode.values(), key=lambda x: (-x["count"], x["opcode_hex"])),
+        "by_package": sorted(by_package.values(), key=lambda x: (-x["count"], x["package"])),
     }
 
 

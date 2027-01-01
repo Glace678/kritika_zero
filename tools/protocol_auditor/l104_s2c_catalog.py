@@ -115,16 +115,16 @@ class XmlProtocolSpec:
 
 
 def resolve_source_roots(repo_root: Path) -> Tuple[Path, Path]:
-    """Resolve (resources_dir, protocol_java_dir) from repo root or server-source."""
+    """Resolve (resources_dir, java_root_dir) from repo root or server-source."""
     root = repo_root.resolve()
     candidates = [
         (
             root / "server-source" / "src" / "main" / "resources",
-            root / "server-source" / "src" / "main" / "java" / "org" / "jfzr" / "protocol",
+            root / "server-source" / "src" / "main" / "java" / "org" / "jfzr",
         ),
         (
             root / "src" / "main" / "resources",
-            root / "src" / "main" / "java" / "org" / "jfzr" / "protocol",
+            root / "src" / "main" / "java" / "org" / "jfzr",
         ),
     ]
     for res_dir, java_dir in candidates:
