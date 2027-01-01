@@ -153,17 +153,21 @@ public final class TownTravelSync {
         .anyMatch(license -> license.stageId().equals(stage.id()));
   }
 
-  private static boolean isInTransit(Session session) {
+  public static boolean isInTransit(Session session) {
     return !session.identityFrameSent() || (session.gate() != null && session.gate().isOpen());
   }
 
-  private static boolean isOnTravelCooldown(Session session, long nowNanos, long cooldownMillis) {
+  public static boolean isOnTravelCooldown(Session session, long nowNanos, long cooldownMillis) {
     if (cooldownMillis <= 0L || !session.hasTownTravelStamp()) {
       return false;
     }
     long elapsedNanos = nowNanos - session.lastTownTravelNanos();
     long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(cooldownMillis);
     return elapsedNanos >= 0L && elapsedNanos < cooldownNanos;
+  }
+
+  public static long configuredCooldownMillis() {
+    return CONFIGURED_COOLDOWN_MS;
   }
 
   private static String rejectReason(

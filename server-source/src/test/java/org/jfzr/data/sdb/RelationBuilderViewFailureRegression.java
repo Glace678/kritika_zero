@@ -140,8 +140,8 @@ public final class RelationBuilderViewFailureRegression {
   }
 
   private static void verifyViewSpecMetadataIntegrity() {
-    require(SdbRelationLayout.VIEWS.size() == 15,
-        "SdbRelationLayout.VIEWS 应包含 15 个业务视图，实际为 " + SdbRelationLayout.VIEWS.size());
+    require(SdbRelationLayout.VIEWS.size() == 16,
+        "SdbRelationLayout.VIEWS 应包含 16 个业务视图，实际为 " + SdbRelationLayout.VIEWS.size());
     var seenNames = new LinkedHashSet<String>();
     for (ViewSpec spec : SdbRelationLayout.VIEWS) {
       require(spec.name() != null && !spec.name().isBlank(), "视图名不能为空");

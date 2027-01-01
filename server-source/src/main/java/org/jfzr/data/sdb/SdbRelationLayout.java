@@ -278,6 +278,10 @@ final class SdbRelationLayout {
               List.of("CashOptionTable", "ItemInfo", "CashOption"),
               "CREATE VIEW v_cash_option_item AS\n  SELECT c.Id AS item_id, i.Name_cn AS item_name_cn, i.Grade, i.ItemLevel,\n         c.CashOptionId, c.CashOption_row_id, o.Id AS cash_option_id\n    FROM CashOptionTable c\n    LEFT JOIN ItemInfo i ON i.row_id = c.Item_row_id\n    LEFT JOIN CashOption o ON o.row_id = c.CashOption_row_id"),
           new ViewSpec(
+              "v_cash_option_status",
+              List.of("CashOption", "CashOptionElement", "IncreaseStatus"),
+              "CREATE VIEW v_cash_option_status AS\n  SELECT o.row_id AS cash_option_row_id, o.Id AS cash_option_id,\n         e.row_id AS element_row_id, e.\"Index\" AS element_index,\n         e.Name AS element_name, e.EventOptionIds AS event_option_ids,\n         s.Id AS status_key, s.IncreaseType AS increase_type, s.Value AS status_value\n    FROM CashOption o\n    JOIN CashOptionElement e ON e._parent_table = 'CashOption' AND CAST(e._parent_row_id AS INTEGER) = o.row_id\n    LEFT JOIN IncreaseStatus s ON s._parent_table = 'CashOptionElement' AND CAST(s._parent_row_id AS INTEGER) = e.row_id"),
+          new ViewSpec(
               "v_item_exchange",
               List.of("ItemExchangeInfo", "ExchangeItem", "ItemInfo"),
               "CREATE VIEW v_item_exchange AS\n  SELECT x.Id AS exchange_id, e.ItemId, i.Name_cn AS item_name_cn, e.Count, e.TakeOldItemProperty\n    FROM ItemExchangeInfo x\n    JOIN ExchangeItem e ON e._parent_table = 'ItemExchangeInfo' AND CAST(e._parent_row_id AS INTEGER) = x.row_id\n    LEFT JOIN ItemInfo i ON i.row_id = e.Item_row_id"),

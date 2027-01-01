@@ -385,6 +385,18 @@ public final class InventoryActionDao {
     execUpdate(connection, "DELETE FROM p12_bank_item_lock WHERE bank_item_id = ?", bankItemId);
   }
 
+  public static void syncBankItemLockOwnerInTx(
+      Connection connection, long bankItemId, long newOwnerId, int newCategory)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      return;
+    }
+    execUpdate(
+        connection,
+        "UPDATE p12_bank_item_lock SET owner_id = ?, category = ? WHERE bank_item_id = ?",
+        newOwnerId, newCategory, bankItemId);
+  }
+
   public static long unlockExpiredBankItemInTx(
       Connection connection, int characterId, int category, int page, int slot, long nowMillis)
       throws SQLException {

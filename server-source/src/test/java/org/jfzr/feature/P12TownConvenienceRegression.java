@@ -19,10 +19,13 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.sdb.RelationBuilder;
 import org.jfzr.economy.BankService;
 import org.jfzr.economy.BankSync;
 import org.jfzr.game.GameContext;
@@ -45,6 +48,7 @@ public final class P12TownConvenienceRegression {
   public static void main(String[] args) throws Exception {
     verifyPhaseAOfflineProbeAndOnlineFailClosed();
     verifyPhaseBApplyCashOptionClosedLoop();
+    verifyPhaseBCanonicalSdbCashOptionClosedLoop();
     verifyPhaseBUnlockBankExpiredClosedLoop();
     verifyPhaseBShopTeleportVillageClosedLoop();
     System.out.println("PASS P12TownConvenienceRegression checks=" + checks);
@@ -375,6 +379,85 @@ public final class P12TownConvenienceRegression {
     }
   }
 
+  /** Verifies real SDB schema: CashOption(row_id,Id) -> CashOptionElement -> IncreaseStatus + CashOptionTable. */
+  private static void verifyPhaseBCanonicalSdbCashOptionClosedLoop() throws Exception {
+    Path dir = Files.createTempDirectory("p12-town-conv-b-sdb-cash-");
+    Path dbPath = dir.resolve("cash-sdb.db");
+    var ch = new EmbeddedChannel();
+    try (var db = new Database(dbPath.toString())) {
+      seedBaseStockSchema(db);
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN Name_cn TEXT DEFAULT ''");
+      exec(db, "INSERT OR IGNORE INTO ItemInfo(row_id,Id,EquipInfo_EquipPart,Name_cn) VALUES(30,'CN_Avatar_HEAD_A','HEAD','测试头部时装')");
+      exec(db,
+          "INSERT OR IGNORE INTO character_inventory(id,character_id,tab,slot_index,slot_key,item_serial,item_row_id,item_id,stack_count,equipped,option_choice) "
+              + "VALUES(1010,1,0,3,3,1010,30,'CN_Avatar_HEAD_A',1,0,'')");
+      exec(db, "CREATE TABLE CashOption(row_id INTEGER PRIMARY KEY, Id TEXT)");
+      exec(db,
+          "CREATE TABLE CashOptionElement(row_id INTEGER PRIMARY KEY, _parent_table TEXT, "
+              + "_parent_row_id TEXT, \"Index\" TEXT, Name TEXT, EventOptionIds TEXT)");
+      exec(db,
+          "CREATE TABLE IncreaseStatus(row_id INTEGER PRIMARY KEY, _parent_table TEXT, "
+              + "_parent_row_id TEXT, _ordinal TEXT, Id TEXT, IncreaseType TEXT, Value TEXT)");
+      exec(db,
+          "CREATE TABLE CashOptionTable(row_id INTEGER PRIMARY KEY, Id TEXT, "
+              + "Item_row_id INTEGER, CashOptionId TEXT, CashOption_row_id INTEGER)");
+      exec(db, "INSERT INTO CashOption VALUES(5, 'AvatarHEAD_HIGH')");
+      exec(db,
+          "INSERT INTO CashOptionElement VALUES"
+              + "(11,'CashOption','5','0','CashOption.Avatar.HighAvatarHead.name',NULL),"
+              + "(12,'CashOption','5','1','CashOption.Avatar.HighAvatarHead.name',NULL)");
+      exec(db,
+          "INSERT INTO IncreaseStatus VALUES"
+              + "(41,'CashOptionElement','11','0','CriticalRating','ADD','60'),"
+              + "(42,'CashOptionElement','12','0','EvadeCriticalRating','ADD','60')");
+      exec(db, "INSERT INTO CashOptionTable VALUES(1, 'CN_Avatar_HEAD_A', 30, 'AvatarHEAD_HIGH', 5)");
+
+      // RelationBuilder builds v_cash_option_status on real SDB columns
+      var report = new RelationBuilder(db).build();
+      check(!report.hasFailures(), "RelationBuilder builds v_cash_option_status without failures");
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM v_cash_option_status "
+                      + "WHERE cash_option_id='AvatarHEAD_HIGH' AND status_key='CriticalRating' AND status_value='60'")
+              == 1L,
+          "v_cash_option_status projects canonical IncreaseStatus rows");
+
+      var dao = new P12WaveStateDao(db);
+      Session online = makeOnlineSession(ch, 1, "Alice");
+      Map<String, Object> res0 = new HashMap<>();
+      check(
+          P12TownConvenienceService.applyCashOption(
+              dao, 1, online, 2, 0, 1010L, "AvatarHEAD_HIGH", res0),
+          "canonical SDB CashOption default index 0 succeeds");
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM equipment_instance_status "
+                      + "WHERE instance_id=1010 AND status_key='CriticalRating' AND value=60.0 "
+                      + "AND source='p12:cash_option'")
+              == 1L,
+          "canonical SDB CashOption persists CriticalRating=60.0");
+
+      Map<String, Object> res1 = new HashMap<>();
+      check(
+          P12TownConvenienceService.applyCashOption(
+              dao, 1, online, 2, 0, 1010L, "AvatarHEAD_HIGH:1", res1),
+          "canonical SDB CashOption explicit element index :1 succeeds");
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM equipment_instance_status "
+                      + "WHERE instance_id=1010 AND status_key='EvadeCriticalRating' AND value=60.0 "
+                      + "AND source='p12:cash_option'")
+              == 1L,
+          "canonical SDB CashOption reroll persists EvadeCriticalRating=60.0");
+    } finally {
+      ch.finishAndReleaseAll();
+      deleteTree(dir);
+    }
+  }
+
   private static void verifyPhaseBUnlockBankExpiredClosedLoop() throws Exception {
     Path dir = Files.createTempDirectory("p12-town-conv-b-bank-");
     Path dbPath = dir.resolve("bank.db");
@@ -473,6 +556,46 @@ public final class P12TownConvenienceRegression {
           "already-unlocked slot rejected");
       check(queryLong(db, "SELECT COUNT(*) FROM p12_bank_item_lock WHERE bank_item_id=503") == 1L,
           "other character lock row untouched");
+
+      // 4. BankService.rearrangePage rejects moving an unexpired locked item (slot 0 is empty, 502 is at slot 1)
+      boolean rearrangeBlocked = false;
+      try {
+        bank.rearrangePage(1, 0, 0);
+      } catch (IllegalArgumentException expected) {
+        rearrangeBlocked = true;
+      }
+      check(rearrangeBlocked, "unexpired lock blocks BankService.rearrangePage");
+      check(queryLong(db, "SELECT slot FROM p8_bank_item WHERE id=502") == 1L,
+          "locked bank item remains at original slot after rejected rearrange");
+
+      // 5. Cross-category moveToEmptySlot syncs expired p12_bank_item_lock owner_id/category without orphan rows
+      bank.initialize(1, 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(id,owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) "
+              + "VALUES(504,1,0,0,2,20,'Weapon_01',1,0,'MIDDLE',100.0,'')");
+      exec(db, "INSERT INTO p12_bank_item_lock VALUES(504,1,0,1000)");
+      bank.moveItem(1, 0, 0, 2, 1, 1, 0, 0);
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM p12_bank_item_lock "
+                      + "WHERE bank_item_id=504 AND owner_id=101 AND category=1")
+              == 1L,
+          "cross-category move syncs p12_bank_item_lock owner_id and category");
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM p12_bank_item_lock "
+                      + "WHERE bank_item_id=504 AND (owner_id=1 OR category=0)")
+              == 0L,
+          "no orphan lock row left under old owner/category");
+      Map<String, Object> sharedUnlockRes = new HashMap<>();
+      check(
+          P12TownConvenienceService.unlockBankExpired(dao, 1, online, 1, 0, 0, 5000L, sharedUnlockRes),
+          "synced expired lock in shared bank unlocks cleanly via 0x2D13");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_bank_item_lock WHERE bank_item_id=504") == 0L,
+          "synced expired lock row deleted after unlock");
     } finally {
       ch.finishAndReleaseAll();
     }
@@ -506,14 +629,30 @@ public final class P12TownConvenienceRegression {
       online.questNpc(10, "WarpVendor");
       online.questNpc(11, "LockedVendor");
       online.questNpc(12, "NoTargetVendor");
+      online.questNpc(13, "ReturnVendor");
+
+      AtomicLong clockNanos = new AtomicLong(TimeUnit.SECONDS.toNanos(100L));
+      long cooldownMs = 1500L;
 
       try (var ctx = openGameContext(dbPath, db)) {
+        // 0. In-transit guard (identityFrameSent=false) rejects without incrementing enter_count
+        online.identityFrameSent(false);
+        Map<String, Object> transitRes = new HashMap<>();
+        check(
+            !P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("WarpVendor"), clockNanos::get, cooldownMs, transitRes),
+            "shop teleport rejected while in transit");
+        check(Integer.valueOf(1).equals(transitRes.get("Result")), "in-transit Result=1");
+        check(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == 1L,
+            "enter_count unchanged on in-transit rejection");
+        online.identityFrameSent(true);
+
         // 1. Unlocked village via visible canonical shop NPC succeeds + PostCommitSync triggers TownTravelSync
         var roomBefore = online.stageRoom();
         Map<String, Object> okRes = new HashMap<>();
         check(
             P12TownConvenienceService.shopTeleportVillage(
-                dao, 1, online, ItemHash.of("WarpVendor"), okRes),
+                dao, 1, online, ItemHash.of("WarpVendor"), clockNanos::get, cooldownMs, okRes),
             "shop teleport to unlocked village succeeds");
         check(Integer.valueOf(0).equals(okRes.get("Result")), "shop teleport Result=0");
         check(
@@ -534,13 +673,38 @@ public final class P12TownConvenienceRegression {
         check(
             "Ep02Village01".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
             "character_progress.current_village persisted");
+        check(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == 2L,
+            "enter_count incremented 1 -> 2");
+
+        // 1b. Cooldown guard rejects even after identityFrameSent is restored
+        online.identityFrameSent(true);
+        clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(500L));
+        Map<String, Object> cdRes = new HashMap<>();
+        check(
+            !P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("ReturnVendor"), clockNanos::get, cooldownMs, cdRes),
+            "shop teleport rejected during cooldown");
+        check(Integer.valueOf(1).equals(cdRes.get("Result")), "cooldown rejection Result=1");
+        check(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == 2L,
+            "enter_count unchanged during cooldown");
+
+        // 1c. Same-village guard rejects after cooldown elapses
+        clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(2000L));
+        Map<String, Object> sameRes = new HashMap<>();
+        check(
+            !P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("WarpVendor"), clockNanos::get, cooldownMs, sameRes),
+            "shop teleport to current village rejected");
+        check(Integer.valueOf(1).equals(sameRes.get("Result")), "same-village rejection Result=1");
+        check(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == 2L,
+            "enter_count unchanged on same-village rejection");
 
         // 2. Locked village fails closed -> stays in original room, no 0x487D emitted
         var roomAfterSuccess = online.stageRoom();
         Map<String, Object> lockedRes = new HashMap<>();
         check(
             !P12TownConvenienceService.shopTeleportVillage(
-                dao, 1, online, ItemHash.of("LockedVendor"), lockedRes),
+                dao, 1, online, ItemHash.of("LockedVendor"), clockNanos::get, cooldownMs, lockedRes),
             "shop teleport to locked village rejected");
         check(Integer.valueOf(1).equals(lockedRes.get("Result")), "locked village Result=1");
         P12StockSyncSender.PostCommitSync lockedSync = new P12StockSyncSender.PostCommitSync();
@@ -554,7 +718,7 @@ public final class P12TownConvenienceRegression {
         Map<String, Object> invRes = new HashMap<>();
         check(
             !P12TownConvenienceService.shopTeleportVillage(
-                dao, 1, online, ItemHash.of("InvisibleNpc"), invRes),
+                dao, 1, online, ItemHash.of("InvisibleNpc"), clockNanos::get, cooldownMs, invRes),
             "invisible NPC rejected");
         P12StockSyncSender.PostCommitSync invSync = new P12StockSyncSender.PostCommitSync();
         invSync.collect(invRes);
@@ -565,11 +729,13 @@ public final class P12TownConvenienceRegression {
         // 4. Shop missing TargetVillage fails closed
         check(
             !P12TownConvenienceService.shopTeleportVillage(
-                dao, 1, online, ItemHash.of("NoTargetVendor"), new HashMap<>()),
+                dao, 1, online, ItemHash.of("NoTargetVendor"), clockNanos::get, cooldownMs, new HashMap<>()),
             "shop without TargetVillage rejected");
         check(
             "Ep02Village01".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
             "current_village unchanged after rejections");
+        check(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == 2L,
+            "enter_count unchanged after all rejections");
       }
     } finally {
       ch.finishAndReleaseAll();
@@ -667,13 +833,15 @@ public final class P12TownConvenienceRegression {
     exec(db, "INSERT INTO ShopInfo VALUES(1,'Shop_Ep02',1,'NORMAL','R1','Ep02Village01','','',NULL)");
     exec(db, "INSERT INTO ShopInfo VALUES(2,'Shop_Ep03',1,'NORMAL','R1','Ep03Village01','','',NULL)");
     exec(db, "INSERT INTO ShopInfo VALUES(3,'Shop_None',1,'NORMAL','R1','','','',NULL)");
+    exec(db, "INSERT INTO ShopInfo VALUES(4,'Shop_Ep01',1,'NORMAL','R1','Ep01Village01','','',NULL)");
     exec(db, "INSERT INTO FixedNpcInfo VALUES(1,'WarpVendor','Shop_Ep02',1)");
     exec(db, "INSERT INTO FixedNpcInfo VALUES(2,'LockedVendor','Shop_Ep03',2)");
     exec(db, "INSERT INTO FixedNpcInfo VALUES(3,'NoTargetVendor','Shop_None',3)");
+    exec(db, "INSERT INTO FixedNpcInfo VALUES(4,'ReturnVendor','Shop_Ep01',4)");
     exec(db, "INSERT INTO StageInfo VALUES(1,'Ep01Village01','VILLAGE','S00')");
     exec(db, "INSERT INTO StageInfo VALUES(2,'Ep02Village01','VILLAGE','S01')");
     exec(db, "INSERT INTO StageInfo VALUES(3,'Ep03Village01','VILLAGE','S02')");
-    exec(db, "INSERT INTO character_stage_license(character_id,stage_id,difficulty,oid,license_type,source) VALUES(1,'Ep02Village01','NORMAL',1,0,'TEST')");
+    exec(db, "INSERT INTO character_stage_license(character_id,stage_id,difficulty,oid,license_type,source) VALUES(1,'Ep01Village01','NORMAL',1,0,'TEST'),(1,'Ep02Village01','NORMAL',1,0,'TEST')");
     exec(db, "INSERT INTO character_progress(character_id,enter_count,current_village,tutorial_done) VALUES(1,1,'Ep01Village01',1)");
   }
 
@@ -681,8 +849,14 @@ public final class P12TownConvenienceRegression {
     String prevDb = System.getProperty("jfzr.db.path");
     String prevResource = System.getProperty("jfzr.resource.root");
     System.setProperty("jfzr.db.path", dbPath.toString());
-    if (prevResource == null && Files.isDirectory(Path.of("../resource-minimal"))) {
-      System.setProperty("jfzr.resource.root", Path.of("../resource-minimal").toAbsolutePath().normalize().toString());
+    if (prevResource == null) {
+      Path localRes = Path.of("resource-minimal");
+      Path parentRes = Path.of("../resource-minimal");
+      if (Files.isRegularFile(localRes.resolve("Common/Script/Formula/PlayerStatus.lua"))) {
+        System.setProperty("jfzr.resource.root", localRes.toAbsolutePath().normalize().toString());
+      } else if (Files.isRegularFile(parentRes.resolve("Common/Script/Formula/PlayerStatus.lua"))) {
+        System.setProperty("jfzr.resource.root", parentRes.toAbsolutePath().normalize().toString());
+      }
     }
     try {
       ServerConfig config = ServerConfig.load();
