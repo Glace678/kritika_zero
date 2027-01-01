@@ -7,7 +7,6 @@
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;
-import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -15,6 +14,7 @@ import java.nio.charset.StandardCharsets;
  * and native wire order intact; callers choose the message layout and string encoding explicitly.
  */
 public final class PacketWriter {
+  public static final int MAX_FIXED_BYTES = FrameCodec.MAX_FRAME_U16;
   private final ByteArrayOutputStream out = new ByteArrayOutputStream(64);
 
   public PacketWriter() {}
@@ -51,6 +51,9 @@ public final class PacketWriter {
   }
 
   public PacketWriter f32(float amount) {
+    if (!Float.isFinite(amount)) {
+      throw new IllegalArgumentException("f32 requires finite float: " + amount);
+    }
     int rawBits = Float.floatToRawIntBits(amount);
 
     for (int index = 0; index < 4; index++) {
@@ -61,6 +64,9 @@ public final class PacketWriter {
   }
 
   public PacketWriter f64(double amount) {
+    if (!Double.isFinite(amount)) {
+      throw new IllegalArgumentException("f64 requires finite double: " + amount);
+    }
     long rawBits = Double.doubleToRawLongBits(amount);
 
     for (int byteOffset = 0; byteOffset < 8; byteOffset++) {
@@ -79,8 +85,9 @@ public final class PacketWriter {
   }
 
   public PacketWriter fixedBytes(byte[] payload, int byteCount) {
-    if (byteCount < 0) {
-      throw new IllegalArgumentException("fixedBytes byteCount must be >= 0: " + byteCount);
+    if (byteCount < 0 || byteCount > MAX_FIXED_BYTES) {
+      throw new IllegalArgumentException(
+          "fixedBytes byteCount out of bounds (0.." + MAX_FIXED_BYTES + "): " + byteCount);
     }
     for (int byteOffset = 0; byteOffset < byteCount; byteOffset++) {
       this.out.write(
@@ -107,12 +114,33 @@ public final class PacketWriter {
   }
 
   public PacketWriter fixedUtf16(String text, int codeUnits) {
-    if (codeUnits < 0 || codeUnits > Integer.MAX_VALUE / 2) {
-      throw new IllegalArgumentException("fixedUtf16 codeUnits out of bounds: " + codeUnits);
+    int maxCodeUnits = MAX_FIXED_BYTES / 2;
+    if (codeUnits < 0 || codeUnits > maxCodeUnits) {
+      throw new IllegalArgumentException(
+          "fixedUtf16 codeUnits out of bounds (0.." + maxCodeUnits + "): " + codeUnits);
     }
-    Charset charset = StandardCharsets.UTF_16LE;
-    byte[] payload = text == null ? new byte[0] : text.getBytes(charset);
+    if (text != null && text.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("fixedUtf16 text must not contain NUL");
+    }
+    byte[] payload;
+    if (text == null || codeUnits == 0) {
+      payload = new byte[0];
+    } else {
+      String bounded = truncateUtf16Safely(text, codeUnits);
+      payload = bounded.getBytes(StandardCharsets.UTF_16LE);
+    }
     return this.fixedBytes(payload, codeUnits * 2);
+  }
+
+  private static String truncateUtf16Safely(String text, int codeUnits) {
+    if (text.length() <= codeUnits) {
+      return text;
+    }
+    int limit = codeUnits;
+    if (Character.isHighSurrogate(text.charAt(limit - 1))) {
+      limit--;
+    }
+    return text.substring(0, limit);
   }
 
   public int size() {

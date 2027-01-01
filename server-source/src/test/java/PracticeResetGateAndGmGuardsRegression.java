@@ -663,7 +663,7 @@ public final class PracticeResetGateAndGmGuardsRegression {
     PacketWriter w = new PacketWriter();
     w.u16(31937).u16(P12BinaryWireCodec.MAP_TYPE_TAG).u32(values.size());
     for (Map.Entry<Integer, Double> entry : values.entrySet()) {
-      w.u32(entry.getKey()).f64(entry.getValue());
+      w.u32(entry.getKey()).u64(Double.doubleToRawLongBits(entry.getValue()));
     }
     return w.toByteArray();
   }

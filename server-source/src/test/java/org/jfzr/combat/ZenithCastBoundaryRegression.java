@@ -168,7 +168,7 @@ public final class ZenithCastBoundaryRegression {
         .bytes(RoleListBuilder.wstr("TargetPos"))
         .bytes(RoleListBuilder.wstr("100,200,0"))
         .u16(tab)
-        .f32(dt)
+        .u32(Float.floatToRawIntBits(dt) & 0xFFFFFFFFL)
         .toByteArray();
   }
 
