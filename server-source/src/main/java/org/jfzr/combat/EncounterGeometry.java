@@ -49,6 +49,10 @@ public final class EncounterGeometry {
     }
   }
 
+  public Pose enemyPose(int serial) {
+    return enemies.get(serial);
+  }
+
   public void base(Database db, Session clientSession, int serial, int ordinal) {
     if (db == null || ordinal < 0) {
       return;
