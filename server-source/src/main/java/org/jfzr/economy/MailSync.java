@@ -10,8 +10,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L074_SocialEnforcementGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -91,6 +93,12 @@ public final class MailSync {
         ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
         return;
       }
+      long receiverCharId = resolveActiveCharacterIdByName(ctx.database(), req.receiverId().trim());
+      if (!L074_SocialEnforcementGuard.checkCanInteract(ctx.database(), senderId, receiverCharId)
+          .isAllowed()) {
+        ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
+        return;
+      }
       var items = new ArrayList<MailService.AttachmentSpecByName>(req.items().size());
       for (var entry : req.items()) {
         items.add(new MailService.AttachmentSpecByName(
@@ -110,6 +118,24 @@ public final class MailSync {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
     } catch (Exception failure) {
       throw new IllegalStateException("Mail send failed", failure);
+    }
+  }
+
+  private static long resolveActiveCharacterIdByName(Database db, String name) {
+    if (db == null || name == null || name.isBlank()) {
+      return 0L;
+    }
+    String sql =
+        "SELECT id FROM game_character WHERE name=? "
+            + "AND (delete_at IS NULL OR trim(delete_at)='') ORDER BY id DESC LIMIT 1";
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, name);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    } catch (Exception ex) {
+      return 0L;
     }
   }
 

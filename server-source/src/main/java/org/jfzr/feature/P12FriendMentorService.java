@@ -23,12 +23,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.MentorReadModel.CharacterMentorProfile;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L074_SocialEnforcementGuard;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.FriendLedger;
@@ -626,6 +628,9 @@ public final class P12FriendMentorService {
     String content =
         validateText(body.text(), MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
     body.done();
+    SocialBody.require(
+        L074_SocialEnforcementGuard.checkCanSendSocialText(stateDao.database(), oid).isAllowed(),
+        "social_enforcement_denied");
     postBoard(stateDao, oid, 0L, title, content);
     overrides.put("BlockReason", "");
     overrides.put("BlockExpiration", 0L);
@@ -638,7 +643,29 @@ public final class P12FriendMentorService {
     String content =
         validateText(body.text(), MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
     body.done();
+    long parentAuthorId = findMentorBoardParentAuthor(stateDao.database(), parentId);
+    SocialBody.require(
+        L074_SocialEnforcementGuard.checkCanInteract(stateDao.database(), oid, parentAuthorId)
+            .isAllowed(),
+        "social_enforcement_denied");
     postBoard(stateDao, oid, parentId, "", content);
+  }
+
+  private static long findMentorBoardParentAuthor(Database db, long parentId) {
+    if (db == null || parentId <= 0L) {
+      return 0L;
+    }
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT author_id FROM p12_mentor_board WHERE id=? AND parent_id=0 LIMIT 1")) {
+      ps.setLong(1, parentId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    } catch (SQLException ex) {
+      return 0L;
+    }
   }
 
   private static boolean handleMentorList(
