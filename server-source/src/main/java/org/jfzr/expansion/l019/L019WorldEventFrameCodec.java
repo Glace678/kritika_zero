@@ -22,7 +22,7 @@ import org.jfzr.protocol.RawLzmaCodec;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.world.zenithboss.WorldBossService;
 
-public final class L019S2cFrameCodec_PR897 {
+public final class L019WorldEventFrameCodec {
   /** Apple::Protocol::FromServer::RankSystem::GetWorldBossInfo (native_structured_schema.xml:L105). */
   public static final int OP_GET_WORLD_BOSS_INFO = 0xD479; // 54393
 
@@ -56,7 +56,7 @@ public final class L019S2cFrameCodec_PR897 {
   private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
   private static final long DOTNET_TICKS_PER_SECOND = 10_000_000L;
 
-  private L019S2cFrameCodec_PR897() {}
+  private L019WorldEventFrameCodec() {}
 
   public static long toDotNetTicks(long epochSeconds) {
     if (epochSeconds <= 0L) {

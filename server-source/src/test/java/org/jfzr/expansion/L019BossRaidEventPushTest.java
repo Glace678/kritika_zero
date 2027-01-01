@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
-import org.jfzr.expansion.l019.L019S2cFrameCodec_PR897;
+import org.jfzr.expansion.l019.L019WorldEventFrameCodec;
 import org.jfzr.expansion.l019.WorldBossAndEventPushDispatcher;
 import org.jfzr.protocol.EventConfigurationCodec;
 import org.jfzr.protocol.LoginProtocolCodec;
@@ -75,7 +75,7 @@ public final class L019BossRaidEventPushTest {
   }
 
   private static void test01WorldBoss0xD479ByteTable() {
-    Packet emptyActual = L019S2cFrameCodec_PR897.encodeWorldBossInfoEmpty();
+    Packet emptyActual = L019WorldEventFrameCodec.encodeWorldBossInfoEmpty();
     Packet emptyExpected = Phase8EconomyCodec.worldBossInfoEmpty();
     checkEquals(0xD479, emptyActual.opcode(), "0xD479 empty opcode");
     check(
@@ -102,7 +102,7 @@ public final class L019BossRaidEventPushTest {
             3,
             startEpoch + 1200L);
 
-    Packet pkt = L019S2cFrameCodec_PR897.encodeWorldBossInfo(killed, 123_456L, 11, 22);
+    Packet pkt = L019WorldEventFrameCodec.encodeWorldBossInfo(killed, 123_456L, 11, 22);
     checkEquals(0xD479, pkt.opcode(), "0xD479 instance opcode");
 
     ByteBuffer buf = ByteBuffer.wrap(pkt.body()).order(ByteOrder.LITTLE_ENDIAN);
@@ -131,16 +131,16 @@ public final class L019BossRaidEventPushTest {
 
     checkEquals(OpcodeHash.hash16("StartTime"), buf.getShort() & 0xFFFF, "StartTime tag");
     checkEquals(30425, buf.getShort() & 0xFFFF, "StartTime DATETIME_TAG");
-    checkEquals(L019S2cFrameCodec_PR897.toDotNetTicks(startEpoch), buf.getLong(), "StartTime ticks");
+    checkEquals(L019WorldEventFrameCodec.toDotNetTicks(startEpoch), buf.getLong(), "StartTime ticks");
 
     checkEquals(OpcodeHash.hash16("EndTime"), buf.getShort() & 0xFFFF, "EndTime tag");
     checkEquals(30425, buf.getShort() & 0xFFFF, "EndTime DATETIME_TAG");
-    checkEquals(L019S2cFrameCodec_PR897.toDotNetTicks(endEpoch), buf.getLong(), "EndTime ticks");
+    checkEquals(L019WorldEventFrameCodec.toDotNetTicks(endEpoch), buf.getLong(), "EndTime ticks");
     checkEquals(0, buf.remaining(), "0xD479 no trailing bytes");
   }
 
   private static void test02GuildBossSummoned0xF6CCByteTable() {
-    Packet pkt = L019S2cFrameCodec_PR897.encodeNoticeGuildBossSummoned();
+    Packet pkt = L019WorldEventFrameCodec.encodeNoticeGuildBossSummoned();
     Packet catalogPkt = P12BinaryWireCodec.encodeS2c(0xF6CC, Map.of());
     checkEquals(0xF6CC, pkt.opcode(), "0xF6CC opcode");
     checkEquals(63180, pkt.opcode(), "0xF6CC decimal opcode");
@@ -152,7 +152,7 @@ public final class L019BossRaidEventPushTest {
 
   private static void test03RaidSystemMessage0xCD99ByteTable() {
     String msg = "团本第2阶段开启 Raid Phase 2";
-    Packet pkt = L019S2cFrameCodec_PR897.encodeRaidSystemMessage(7, msg);
+    Packet pkt = L019WorldEventFrameCodec.encodeRaidSystemMessage(7, msg);
     checkEquals(0xCD99, pkt.opcode(), "0xCD99 opcode");
     checkEquals(52633, pkt.opcode(), "0xCD99 decimal opcode");
 
@@ -160,7 +160,7 @@ public final class L019BossRaidEventPushTest {
     checkEquals(7, ((Number) decoded.get("Result")).intValue(), "0xCD99 Result roundtrip");
     checkEquals(msg, decoded.get("Message"), "0xCD99 Chinese+ASCII Message roundtrip");
 
-    Packet nullPkt = L019S2cFrameCodec_PR897.encodeRaidSystemMessage(0, null);
+    Packet nullPkt = L019WorldEventFrameCodec.encodeRaidSystemMessage(0, null);
     Map<String, Object> decodedNull = P12BinaryWireCodec.decodeS2c(0xCD99, nullPkt.body());
     checkEquals(0, ((Number) decodedNull.get("Result")).intValue(), "0xCD99 null Result");
     checkEquals("", decodedNull.get("Message"), "0xCD99 null Message normalized to empty string");
@@ -168,12 +168,12 @@ public final class L019BossRaidEventPushTest {
 
   private static void test04EventNotice0xD085And0xF6BCOpcodesAndLzmaRoundtrip() {
     check(
-        L019S2cFrameCodec_PR897.OP_SET_EVENT_NOTICE_INFOS == 0xD085
-            && L019S2cFrameCodec_PR897.OP_SET_EVENT_NOTICE_INFOS != 0x4FAC,
+        L019WorldEventFrameCodec.OP_SET_EVENT_NOTICE_INFOS == 0xD085
+            && L019WorldEventFrameCodec.OP_SET_EVENT_NOTICE_INFOS != 0x4FAC,
         "0xD085 must use empirical opcode 53381, not formula hash 0x4FAC");
     check(
-        L019S2cFrameCodec_PR897.OP_SET_EVENT_NOTICE_INFO_END == 0xF6BC
-            && L019S2cFrameCodec_PR897.OP_SET_EVENT_NOTICE_INFO_END != 0x7750,
+        L019WorldEventFrameCodec.OP_SET_EVENT_NOTICE_INFO_END == 0xF6BC
+            && L019WorldEventFrameCodec.OP_SET_EVENT_NOTICE_INFO_END != 0x7750,
         "0xF6BC must use empirical opcode 63164, not formula hash 0x7750");
 
     List<Map<String, Object>> notices =
@@ -182,7 +182,7 @@ public final class L019BossRaidEventPushTest {
             sampleNotice("NOTICE_02", 2, "Weekend Double Drop Event"));
     LocalDateTime serverTime = LocalDateTime.of(2026, 12, 30, 12, 34, 56);
 
-    List<Packet> batch = L019S2cFrameCodec_PR897.encodeEventNoticeBatch(notices, serverTime);
+    List<Packet> batch = L019WorldEventFrameCodec.encodeEventNoticeBatch(notices, serverTime);
     checkEquals(2, batch.size(), "Event notice batch must contain 2 packets");
     Packet infosPkt = batch.get(0);
     Packet endPkt = batch.get(1);
@@ -191,7 +191,7 @@ public final class L019BossRaidEventPushTest {
 
     verifyCompressedEventNoticePacket(infosPkt, EventConfigurationCodec.eventNoticeInfos(notices));
     verifyCompressedEventNoticePacket(
-        L019S2cFrameCodec_PR897.encodeEventNoticeInfos(List.of()),
+        L019WorldEventFrameCodec.encodeEventNoticeInfos(List.of()),
         EventConfigurationCodec.eventNoticeInfos(List.of()));
 
     ByteBuffer endBuf = ByteBuffer.wrap(endPkt.body()).order(ByteOrder.LITTLE_ENDIAN);
@@ -227,12 +227,12 @@ public final class L019BossRaidEventPushTest {
     checkEquals(bufferLen, compressSize, "CompressSize matches buffer length");
     checkEquals(expectedRaw.length, uncompressSize, "UncompressSize matches raw payload length");
     check(
-        Arrays.equals(L019S2cFrameCodec_PR897.EVENT_NOTICE_LZMA_PROPERTIES.encode(), propsBytes),
+        Arrays.equals(L019WorldEventFrameCodec.EVENT_NOTICE_LZMA_PROPERTIES.encode(), propsBytes),
         "Propertices0..4 must match LZMA(3,0,2,16384)");
 
     byte[] restored =
         RawLzmaCodec.decompressSized(
-            compressedBytes, L019S2cFrameCodec_PR897.EVENT_NOTICE_LZMA_PROPERTIES, uncompressSize);
+            compressedBytes, L019WorldEventFrameCodec.EVENT_NOTICE_LZMA_PROPERTIES, uncompressSize);
     check(
         Arrays.equals(expectedRaw, restored),
         "LZMA decompressed 0xD085 payload must equal original uncompressed bytes");

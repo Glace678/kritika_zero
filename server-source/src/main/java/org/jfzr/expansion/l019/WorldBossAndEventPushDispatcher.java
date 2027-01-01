@@ -196,7 +196,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   }
 
   public int broadcastWorldBossSnapshot(WorldBossService.BossInstance instance) {
-    return broadcastToAllGameSessions(L019S2cFrameCodec_PR897.encodeWorldBossInfo(instance, 0L));
+    return broadcastToAllGameSessions(L019WorldEventFrameCodec.encodeWorldBossInfo(instance, 0L));
   }
 
   public int pushGuildBossSummoned(long guildId) {
@@ -207,7 +207,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if (members == null || members.isEmpty()) {
       return 0;
     }
-    return sendToCharacters(members, 0, L019S2cFrameCodec_PR897.encodeNoticeGuildBossSummoned());
+    return sendToCharacters(members, 0, L019WorldEventFrameCodec.encodeNoticeGuildBossSummoned());
   }
 
   public int pushRaidSystemMessage(int raidSerial, int result, String message, int excludeCharacterId) {
@@ -218,12 +218,12 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if (members == null || members.isEmpty()) {
       return 0;
     }
-    return sendToCharacters(members, excludeCharacterId, L019S2cFrameCodec_PR897.encodeRaidSystemMessage(result, message));
+    return sendToCharacters(members, excludeCharacterId, L019WorldEventFrameCodec.encodeRaidSystemMessage(result, message));
   }
 
   public int broadcastEventNoticeRefresh(List<? extends Map<String, ?>> rows, LocalDateTime serverTime) {
     LocalDateTime ts = serverTime != null ? serverTime : LocalDateTime.ofInstant(clock.instant(), serverZone);
-    List<Packet> batch = L019S2cFrameCodec_PR897.encodeEventNoticeBatch(rows, ts);
+    List<Packet> batch = L019WorldEventFrameCodec.encodeEventNoticeBatch(rows, ts);
     return broadcastToAllGameSessions(batch.toArray(Packet[]::new));
   }
 
@@ -236,7 +236,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
       return false;
     }
     LocalDateTime ts = serverTime != null ? serverTime : LocalDateTime.ofInstant(clock.instant(), serverZone);
-    return deliverPacketsToSession(session, L019S2cFrameCodec_PR897.encodeEventNoticeBatch(rows, ts));
+    return deliverPacketsToSession(session, L019WorldEventFrameCodec.encodeEventNoticeBatch(rows, ts));
   }
 
   private void safeScheduledPoll() {
@@ -270,7 +270,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if ("KILLED".equals(effective) || "EXPIRED".equals(effective)) {
       return effective;
     }
-    if (!"ACTIVE".equals(effective)) {
+    if (!"ACTIVE".equals(effective) && !"SCHEDULED".equals(effective)) {
       return null;
     }
     long nowSec = now.getEpochSecond();
@@ -288,7 +288,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
 
   private void pollEventNotices(Instant now) {
     List<Map<String, Object>> rows = safeLoadEventNotices();
-    byte[] raw = L019S2cFrameCodec_PR897.encodeEventNoticeRawPayload(rows);
+    byte[] raw = L019WorldEventFrameCodec.encodeEventNoticeRawPayload(rows);
     String digest = sha256Hex(raw);
     if (digest.equals(lastEventNoticeDigest)) {
       return;
@@ -298,8 +298,8 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if (initialEmpty) {
       return;
     }
-    Packet infos = L019S2cFrameCodec_PR897.encodeEventNoticeInfosRaw(raw);
-    Packet end = L019S2cFrameCodec_PR897.encodeEventNoticeInfoEnd(LocalDateTime.ofInstant(now, serverZone));
+    Packet infos = L019WorldEventFrameCodec.encodeEventNoticeInfosRaw(raw);
+    Packet end = L019WorldEventFrameCodec.encodeEventNoticeInfoEnd(LocalDateTime.ofInstant(now, serverZone));
     broadcastToAllGameSessions(infos, end);
   }
 
@@ -344,7 +344,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   private boolean deliverPacketsToSession(Session session, List<Packet> packets) {
     try {
       for (Packet packet : packets) {
-        packetSender.accept(session, L019S2cFrameCodec_PR897.detachedCopy(packet));
+        packetSender.accept(session, L019WorldEventFrameCodec.detachedCopy(packet));
       }
       return true;
     } catch (RuntimeException ex) {
