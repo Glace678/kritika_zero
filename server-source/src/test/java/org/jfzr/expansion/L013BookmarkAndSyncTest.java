@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -19,6 +20,12 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l013.L013BookmarkGuardHandler;
@@ -400,6 +407,129 @@ public final class L013BookmarkAndSyncTest {
     return null;
   }
 
+  private static void testConcurrentMarkWithWriteTxn(Database db, String root) throws Exception {
+    L013BookmarkGuardHandler handler =
+        new L013BookmarkGuardHandler(50, 1000, 1000L, Clock.systemUTC());
+    int threads = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      // 1) 8 线程跨账号并发 mark()，验证 WriteTxn BEGIN IMMEDIATE 无 SQLITE_BUSY
+      CyclicBarrier crossBarrier = new CyclicBarrier(threads);
+      AtomicInteger crossAccepted = new AtomicInteger();
+      AtomicInteger crossBusyErrors = new AtomicInteger();
+      List<Future<?>> crossFutures = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        final long accId = 1001L + i;
+        final String itemId = "Pet_" + (i + 1);
+        crossFutures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    crossBarrier.await(5, TimeUnit.SECONDS);
+                    Outcome out = handler.mark(db, accId, root, itemId, true);
+                    if (out.accepted()) {
+                      crossAccepted.incrementAndGet();
+                    }
+                  } catch (SQLException ex) {
+                    if (ex.getMessage() != null && ex.getMessage().contains("SQLITE_BUSY")) {
+                      crossBusyErrors.incrementAndGet();
+                    }
+                    throw new RuntimeException(ex);
+                  } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                  }
+                }));
+      }
+      for (Future<?> f : crossFutures) {
+        f.get(15, TimeUnit.SECONDS);
+      }
+      check(
+          crossAccepted.get() == threads && crossBusyErrors.get() == 0,
+          "8-thread cross-account mark accepted=8 busyErrors=0");
+
+      // 2) 单账号 8 线程并发写入 80 个收藏，验证严格 <= 50 且 busyErrors=0
+      CyclicBarrier capBarrier = new CyclicBarrier(threads);
+      AtomicInteger capAccepted = new AtomicInteger();
+      AtomicInteger capRejected = new AtomicInteger();
+      AtomicInteger capBusyErrors = new AtomicInteger();
+      List<Future<?>> capFutures = new ArrayList<>();
+      for (int t = 0; t < threads; t++) {
+        final int start = t * 10 + 1;
+        capFutures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    capBarrier.await(5, TimeUnit.SECONDS);
+                    for (int k = 0; k < 10; k++) {
+                      Outcome out = handler.mark(db, 2001L, root, "Pet_" + (start + k), true);
+                      if (out.accepted()) {
+                        capAccepted.incrementAndGet();
+                      } else if (out.reason() == RejectReason.BOOKMARK_LIMIT_EXCEEDED) {
+                        capRejected.incrementAndGet();
+                      }
+                    }
+                  } catch (SQLException ex) {
+                    if (ex.getMessage() != null && ex.getMessage().contains("SQLITE_BUSY")) {
+                      capBusyErrors.incrementAndGet();
+                    }
+                    throw new RuntimeException(ex);
+                  } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                  }
+                }));
+      }
+      for (Future<?> f : capFutures) {
+        f.get(15, TimeUnit.SECONDS);
+      }
+      int persisted = L013BookmarkGuardHandler.listBookmarks(db, 2001L).size();
+      check(capBusyErrors.get() == 0, "single-account concurrent cap busyErrors=0");
+      check(capAccepted.get() == 50 && capRejected.get() == 30, "concurrent cap 50/30 split");
+      check(persisted == 50, "single-account concurrent persisted <= 50 (exact 50)");
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void testRateWindowExpiredBucketCleanup(Database db, String root)
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    L013BookmarkGuardHandler handler = new L013BookmarkGuardHandler(50, 10, 1000L, clock);
+    int totalAccounts = L013BookmarkGuardHandler.RATE_WINDOW_PRUNE_THRESHOLD + 100;
+    for (int i = 0; i < totalAccounts; i++) {
+      handler.mark(db, 10_000L + i, root, "NoSuchCollection_Prune", true);
+    }
+    check(
+        handler.trackedRateWindowCount() == totalAccounts,
+        "rateWindows tracks active accounts before expiry");
+
+    // 推进时钟使全部历史窗口过期，再次请求触发惰性清理并移除空桶
+    clock.advanceMillis(1001L);
+    handler.mark(db, 99_999L, root, "NoSuchCollection_Prune", true);
+    check(
+        handler.trackedRateWindowCount() == 1,
+        "expired empty buckets pruned from rateWindows leaving only active account");
+  }
+
+  private static void testMalformedPacketReturnsErrorReply(Database db, String root)
+      throws Exception {
+    L013BookmarkGuardHandler handler = new L013BookmarkGuardHandler();
+    byte[][] malformedPayloads =
+        new byte[][] {
+          new byte[] {0x05, 0x00, 0x41},
+          new byte[0],
+          RoleListBuilder.wstr("Pet_1")
+        };
+    for (int i = 0; i < malformedPayloads.length; i++) {
+      Packet reply = handler.handlePacket(db, 1L, root, malformedPayloads[i]);
+      check(reply.opcode() == 0x16D2, "malformed[" + i + "] opcode 0x16D2");
+      PacketReader rr = new PacketReader(reply.body());
+      check(rr.u32() == 1L, "malformed[" + i + "] status=1");
+      check(rr.u8() == 0, "malformed[" + i + "] isBookMark=0");
+      check(rr.u32() == OpcodeHash.hash(""), "malformed[" + i + "] empty hash");
+      check(rr.remaining() == 0, "malformed[" + i + "] exact length");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("l013-test-");
     Path dbPath = tempDir.resolve("l013.db");
@@ -410,6 +540,9 @@ public final class L013BookmarkAndSyncTest {
     testFictionalIdAndCategoryIsolation(db, root);
     testCap50AndUnmarkRelease(db, root);
     testRateLimitSlidingWindow(db, root);
+    testConcurrentMarkWithWriteTxn(db, root);
+    testRateWindowExpiredBucketCleanup(db, root);
+    testMalformedPacketReturnsErrorReply(db, root);
     seedCollectionAndCrestState(db);
     testSync0x9FB5AndChunking(db);
     testPartialCrest0xA78D(db);
