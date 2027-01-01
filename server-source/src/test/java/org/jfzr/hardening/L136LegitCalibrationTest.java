@@ -37,6 +37,7 @@ public final class L136LegitCalibrationTest {
   public static void main(String[] args) throws Exception {
     verifyLegit10kHighAttackSpeedJitter();
     verifyCooldownCheatsDetected();
+    verifyCooldownJitterPropertyTightening();
     verifyMobilityExemptionWindows();
     verifyMotionOnlyTelemetryZeroFalseReview();
     System.out.println("L136LegitCalibrationTest PASS assertions=" + assertions);
@@ -124,10 +125,67 @@ public final class L136LegitCalibrationTest {
         shortCd.cast(4, 1_050L, 100L, 10L).kind() == COOLDOWN,
         "50ms early on 100ms CD exceeds 40% cap");
 
-    // 5. Strict single-arg constructor preserves 0ms grace backward compatibility
+    // 5. Strict single-arg constructor preserves 0ms grace backward compatibility and monotonicity
     CombatConsistencyValidator strict = new CombatConsistencyValidator(100L);
     check(strict.cast(5, 40L, 600L, 10L).allowedEvent(), "strict baseline ok");
-    check(strict.cast(5, 600L, 600L, 10L).kind() == COOLDOWN, "strict 0ms grace preserved");
+    Signal strictEarly = strict.cast(5, 600L, 600L, 10L);
+    check(strictEarly.kind() == COOLDOWN, "strict 0ms grace preserved");
+    check(strictEarly.allowed() == 0.0, "strict 0ms grace allowed must be 0.0, got=" + strictEarly.allowed());
+
+    CombatConsistencyValidator explicitZero = new CombatConsistencyValidator(100L, 0L, 0L, 0L);
+    check(explicitZero.cast(6, 40L, 600L, 10L).allowedEvent(), "explicit 0ms baseline ok");
+    Signal zeroEarly = explicitZero.cast(6, 600L, 600L, 10L);
+    check(
+        zeroEarly.kind() == COOLDOWN && zeroEarly.allowed() == 0.0,
+        "maxJitterGraceMs=0 must yield COOLDOWN with allowed=0.0, got=" + zeroEarly);
+
+    CombatConsistencyValidator graceOne = new CombatConsistencyValidator(100L, 1L, 0L, 0L);
+    check(graceOne.cast(7, 40L, 600L, 10L).allowedEvent(), "grace 1ms baseline ok");
+    Signal oneEarly = graceOne.cast(7, 600L, 600L, 10L);
+    check(
+        oneEarly.kind() == COOLDOWN && oneEarly.allowed() == 1.0,
+        "maxJitterGraceMs=1 must yield COOLDOWN with allowed=1.0, got=" + oneEarly);
+    check(
+        zeroEarly.allowed() <= oneEarly.allowed(),
+        "effective grace must be monotonic between 0ms and 1ms");
+  }
+
+  private static void verifyCooldownJitterPropertyTightening() throws InterruptedException {
+    String prevJitterProp = System.getProperty(FairPlayReportBridge.COOLDOWN_JITTER_PROP);
+    Session strictSession = new Session("l136-jitter-strict", null, Stage.GAME);
+    Session defaultSession = new Session("l136-jitter-default", null, Stage.GAME);
+    strictSession.characterId(1364);
+    strictSession.account("l136_jitter_strict");
+    defaultSession.characterId(1365);
+    defaultSession.account("l136_jitter_default");
+    try {
+      System.setProperty(FairPlayReportBridge.COOLDOWN_JITTER_PROP, "0");
+      check(
+          FairPlayReportBridge.checkSkillCast(null, strictSession, 901, 300L, 10L).allowedEvent(),
+          "strict property baseline cast ok");
+      Thread.sleep(200L);
+      Signal tightened =
+          FairPlayReportBridge.checkSkillCast(null, strictSession, 901, 300L, 10L);
+      check(
+          tightened.kind() == COOLDOWN && tightened.allowed() == 0.0,
+          "-Djfzr.p9.cooldownJitterMs=0 must enforce 0ms grace via checkSkillCast, got=" + tightened);
+
+      System.clearProperty(FairPlayReportBridge.COOLDOWN_JITTER_PROP);
+      check(
+          FairPlayReportBridge.checkSkillCast(null, defaultSession, 902, 300L, 10L).allowedEvent(),
+          "default jitter baseline cast ok");
+      Thread.sleep(200L);
+      Signal defaultAllowed =
+          FairPlayReportBridge.checkSkillCast(null, defaultSession, 902, 300L, 10L);
+      check(
+          defaultAllowed.allowedEvent(),
+          "clearing jfzr.p9.cooldownJitterMs must restore withJitterBudget acceptance, got="
+              + defaultAllowed);
+    } finally {
+      FairPlayReportBridge.clear(strictSession);
+      FairPlayReportBridge.clear(defaultSession);
+      restoreProperty(FairPlayReportBridge.COOLDOWN_JITTER_PROP, prevJitterProp);
+    }
   }
 
   private static void verifyMobilityExemptionWindows() throws Exception {
@@ -170,7 +228,7 @@ public final class L136LegitCalibrationTest {
       // Clearing mobility window restores strict teleport detection immediately
       FairPlayReportBridge.clearMobilityWindow(session);
       Signal afterClear =
-          FairPlayReportBridge.checkPosition(null, session, new float[] {18000f, 0f, 0f}, 1140L);
+          FairPlayReportBridge.checkPosition(null, session, new float[] {18000f, 0f, 0f}, 1390L);
       check(
           afterClear.kind() == DISCONTINUITY,
           "teleport after clearMobilityWindow must trigger DISCONTINUITY");
@@ -180,7 +238,7 @@ public final class L136LegitCalibrationTest {
           session, FairPlayReportBridge.MobilityKind.BLINK, 30L);
       Thread.sleep(60L);
       Signal afterExpiry =
-          FairPlayReportBridge.checkPosition(null, session, new float[] {25000f, 0f, 0f}, 1200L);
+          FairPlayReportBridge.checkPosition(null, session, new float[] {25000f, 0f, 0f}, 1450L);
       check(
           afterExpiry.kind() == DISCONTINUITY,
           "teleport after expired mobility window must trigger DISCONTINUITY");
