@@ -298,6 +298,11 @@ org.jfzr.expansion.l005.L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
     context, session, stageHash, bossMaxHp, damageDealt, diamondPool);
 ```
 
+该入口已收口为单原子 SQLite 写事务（`WriteTxn` / `BEGIN IMMEDIATE`）：
+- **前置边界校验**：拦截 `characterId <= 0 || characterId > Integer.MAX_VALUE`（无裸 `Math.toIntExact` 溢出）、`stageHash <= 0`、`bossMaxHp <= 0 || bossMaxHp > MAX_BOSS_HP`、`damageDealt <= 0 || damageDealt < bossMaxHp || damageDealt > MAX_DAMAGE_DEALT`、`diamondPool < 0 || diamondPool > MAX_DIAMOND_POOL`。
+- **零信任准入校验**：`evaluateSoloGuildEligibility` 前置探测 `game_character.delete_at` 软删状态，并在 2 级非新手公会基础上校验 `GuildExpeditionService.AUTH_KEY_SIEGE` 官员权限，普通成员、被撤权副会长或软删角色在任何写库前即被拒绝（零 DDL、零脏行）。
+- **单事务防刷结算与提交后推送**：`enter -> damage -> settle` 复用 `L005ExpeditionAntiFarmGuard.upsertDamageOnly` 与 `finalizeSettledClearPoints`（去保底记伤 + 周锁计分）并在同一 `WriteTxn` 内完成钻石发放与 `CLEARED` 收口；任一步骤失败自动回滚，绝不遗留 `settled=0, state='BOSS_DEFEATED'` 卡死 `ux_guild_expedition_active_stage`；仅在事务提交成功后构建并下发 `0xAA6D`。
+
 或对已通过 `GuildHandler.settleExpedition(...)` 结算完成的 `runId`，仅以只读方式构造并下发推送：
 
 ```java

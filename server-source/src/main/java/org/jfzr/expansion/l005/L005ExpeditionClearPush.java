@@ -1,22 +1,26 @@
-// 【模块职责】编码 S2C 0xAA6D 通关点数推送并提供单人/小公会远征结算桥接。
-// 【上游入口与下游输出】只读校验 game_guild/guild_member/guild_expedition_run，复用 GuildExpeditionService 完成结算并下发 0xAA6D。
-// 【线程模型与不变量】无共享可变状态；严格衔接 2 级非新手公会准入与每周幂等锁，绝不修改 SoloGuildProgress 或 GuildHandler。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整点数公式或 0xAA6D 字段后运行 L005ExpeditionQueryAndPushTest。
+// 【模块职责】编码 S2C 0xAA6D 通关点数推送并提供单人/小公会远征单事务原子结算桥接。
+// 【上游入口与下游输出】前置校验参数/软删/AUTH_KEY_SIEGE 官员权限，单事务复用 L005ExpeditionAntiFarmGuard 记分与周锁并提交后下发 0xAA6D。
+// 【线程模型与不变量】无共享可变状态；enter/damage/settle 全程收口单 WriteTxn，任一步骤失败回滚零残留，绝不修改存量核心类。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整准入、事务边界或 0xAA6D 字段后运行 L005ExpeditionQueryAndPushTest。
 package org.jfzr.expansion.l005;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.function.Consumer;
 import org.jfzr.data.Database;
-import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
 
 public final class L005ExpeditionClearPush {
@@ -24,6 +28,10 @@ public final class L005ExpeditionClearPush {
   public static final int OP_CLEAR_POINT_PUSH = 0xAA6D;
   /** opcodes.csv:L1320 中 hash16(md5(fullname)) 静态推导别名；实机推送以 0xAA6D 为准。 */
   public static final int OP_CLEAR_POINT_PUSH_CATALOG_ALIAS = 0xD24F;
+
+  public static final long MAX_BOSS_HP = 1_000_000_000_000L;
+  public static final long MAX_DAMAGE_DEALT = 1_000_000_000_000L;
+  public static final long MAX_DIAMOND_POOL = 1_000_000_000L;
 
   private static final long MAX_UINT32 = 0xFFFF_FFFFL;
   private static final long BASE_TIME_POINT = 3600L;
@@ -47,6 +55,16 @@ public final class L005ExpeditionClearPush {
       return resultCode == GuildExpeditionService.RESULT_OK;
     }
   }
+
+  private record TxSettlementResult(int resultCode, long runId, long clearTimeSec, String reason) {
+    boolean ok() {
+      return resultCode == GuildExpeditionService.RESULT_OK;
+    }
+  }
+
+  private record ClearRequest(
+      int charId, String playerName, int stageHash, long bossMaxHp, long damageDealt,
+      long diamondPool) {}
 
   /**
    * 编码 S2C 0xAA6D (GuildExpedtionClearPointResult): {@code Result|i32} + {@code ClearTimePoint|u32}。
@@ -76,19 +94,15 @@ public final class L005ExpeditionClearPush {
   }
 
   /**
-   * 只读检查角色所在公会是否满足 SoloGuildProgress 升级后的 2 级非新手远征准入条件。
+   * 只读检查角色是否存活、具备 AUTH_KEY_SIEGE 官员权限且所在公会满足 2 级非新手远征准入条件。
    */
   public static SoloGuildEligibility evaluateSoloGuildEligibility(
       Database database, long characterId) {
     Objects.requireNonNull(database, "database");
-    if (characterId <= 0L) {
+    if (!isValidCharacterId(characterId)) {
       return new SoloGuildEligibility(GuildExpeditionService.RESULT_INVALID_STATE, 0, "", 0, "");
     }
     try (Connection conn = database.open()) {
-      if (!L005ExpeditionQueryHandler.hasTable(conn, "game_guild")
-          || !L005ExpeditionQueryHandler.hasTable(conn, "guild_member")) {
-        return new SoloGuildEligibility(GuildExpeditionService.RESULT_NO_GUILD, 0, "", 0, "");
-      }
       return readGuildEligibility(conn, characterId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to verify solo guild expedition eligibility", failure);
@@ -130,7 +144,7 @@ public final class L005ExpeditionClearPush {
     Objects.requireNonNull(context, "context");
     Objects.requireNonNull(session, "session");
     long characterId = session.characterId();
-    var actor = characterId > 0L ? context.characters().findById(characterId) : null;
+    var actor = isValidCharacterId(characterId) ? context.characters().findById(characterId) : null;
     String playerName = actor == null ? "" : actor.name();
     return settleSoloOrSmallGuildAndPush(
         context.database(),
@@ -144,7 +158,7 @@ public final class L005ExpeditionClearPush {
   }
 
   /**
-   * 单人/小公会远征结算桥接：校验 2 级非新手准入 -> 复用 GuildExpeditionService 生命周期与周幂等锁 -> 下发 0xAA6D。
+   * 单人/小公会远征单事务结算桥接：前置参数与身份/权限校验 -> 单 WriteTxn 执行入场/去保底记伤/防刷结算 -> 提交后下发 0xAA6D。
    */
   public static ClearPushOutcome settleSoloOrSmallGuildAndPush(
       Database database,
@@ -157,53 +171,224 @@ public final class L005ExpeditionClearPush {
       Consumer<Packet> sender) {
     Objects.requireNonNull(database, "database");
     Objects.requireNonNull(sender, "sender");
-    SoloGuildEligibility eligibility = evaluateSoloGuildEligibility(database, characterId);
-    if (!eligibility.eligible()) {
-      return emitOutcome(rejected(eligibility.resultCode(), 0L, "Guild not eligible"), sender);
-    }
-    if (stageHash == 0 || bossMaxHp <= 0L || damageDealt < bossMaxHp || diamondPool < 0L) {
+    String paramError = validateSettlementParams(
+        characterId, stageHash, bossMaxHp, damageDealt, diamondPool);
+    if (paramError != null) {
       return emitOutcome(
-          rejected(GuildExpeditionService.RESULT_INVALID_STATE, 0L, "Invalid clear parameters"),
-          sender);
+          rejected(GuildExpeditionService.RESULT_INVALID_STATE, 0L, paramError), sender);
     }
-    return executeSettlementAndPush(
-        database, Math.toIntExact(characterId), playerName, stageHash, bossMaxHp, damageDealt, diamondPool, sender);
+    SoloGuildEligibility preCheck = evaluateSoloGuildEligibility(database, characterId);
+    if (!preCheck.eligible()) {
+      return emitOutcome(rejected(preCheck.resultCode(), 0L, "Guild not eligible"), sender);
+    }
+    ensureExpeditionSchema(database);
+    ClearRequest request = new ClearRequest(
+        (int) characterId, playerName, stageHash, bossMaxHp, damageDealt, diamondPool);
+    TxSettlementResult txResult = executeSettlementAtomic(database, request);
+    if (!txResult.ok()) {
+      return emitOutcome(
+          rejected(txResult.resultCode(), txResult.runId(), txResult.reason()), sender);
+    }
+    long point = computeClearTimePoint(txResult.clearTimeSec());
+    ClearPushOutcome outcome = new ClearPushOutcome(
+        GuildExpeditionService.RESULT_OK,
+        txResult.runId(),
+        point,
+        encodeClearPointResult(GuildExpeditionService.RESULT_OK, point),
+        "CLEARED");
+    return emitOutcome(outcome, sender);
   }
 
-  private static ClearPushOutcome executeSettlementAndPush(
-      Database database,
-      int charId,
-      String playerName,
-      int stageHash,
-      long bossMaxHp,
-      long damageDealt,
-      long diamondPool,
-      Consumer<Packet> sender) {
-    P12WaveStateDao p12Dao = new P12WaveStateDao(database);
-    var entered = GuildExpeditionService.enterExpeditionStage(p12Dao, charId, stageHash, bossMaxHp);
-    if (!entered.ok()) {
-      return emitOutcome(rejected(entered.resultCode(), entered.runId(), entered.reason()), sender);
+  private static boolean isValidCharacterId(long characterId) {
+    return characterId > 0L && characterId <= Integer.MAX_VALUE;
+  }
+
+  private static String validateSettlementParams(
+      long characterId, int stageHash, long bossMaxHp, long damageDealt, long diamondPool) {
+    if (!isValidCharacterId(characterId)) {
+      return "Invalid characterId out of i32 positive range";
     }
-    long runId = entered.runId();
-    var damaged =
-        GuildExpeditionService.reportExpeditionDamage(p12Dao, runId, charId, playerName, damageDealt);
-    if (!damaged.ok() || damaged.remainingHp() != 0L) {
-      return emitOutcome(rejected(damaged.resultCode(), runId, damaged.reason()), sender);
+    if (stageHash <= 0) {
+      return "Invalid stageHash";
     }
-    var settled =
-        GuildExpeditionService.settleExpeditionByOfficer(p12Dao, runId, diamondPool, charId);
-    if (!settled.ok()) {
-      return emitOutcome(rejected(settled.resultCode(), runId, settled.reason()), sender);
+    if (bossMaxHp <= 0L || bossMaxHp > MAX_BOSS_HP) {
+      return "Invalid bossMaxHp";
     }
-    ClearPushOutcome outcome = buildPushForSettledRun(database, charId, runId);
-    return emitOutcome(outcome, sender);
+    if (damageDealt <= 0L || damageDealt < bossMaxHp || damageDealt > MAX_DAMAGE_DEALT) {
+      return "Invalid damageDealt";
+    }
+    if (diamondPool < 0L || diamondPool > MAX_DIAMOND_POOL) {
+      return "Invalid diamondPool";
+    }
+    return null;
+  }
+
+  private static void ensureExpeditionSchema(Database database) {
+    try (Connection conn = database.open()) {
+      L005ExpeditionAntiFarmGuard.ensureSchema(conn);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to initialize expedition schema", failure);
+    }
+  }
+
+  private static TxSettlementResult executeSettlementAtomic(
+      Database database, ClearRequest request) {
+    try (Connection conn = database.open();
+        WriteTxn tx = new WriteTxn(conn)) {
+      TxSettlementResult result = runSettlementInTx(conn, request);
+      if (result.ok()) {
+        tx.commit();
+      }
+      return result;
+    } catch (BusinessRejectionException rejection) {
+      String msg = rejection.getMessage() == null ? "Rejected" : rejection.getMessage();
+      return new TxSettlementResult(GuildExpeditionService.RESULT_INVALID_STATE, 0L, 0L, msg);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to settle guild expedition atomically", failure);
+    }
+  }
+
+  private static TxSettlementResult runSettlementInTx(Connection conn, ClearRequest req)
+      throws SQLException {
+    SoloGuildEligibility eligibility = readGuildEligibility(conn, req.charId());
+    if (!eligibility.eligible()) {
+      return new TxSettlementResult(eligibility.resultCode(), 0L, 0L, "Guild not eligible");
+    }
+    long nowMs = System.currentTimeMillis();
+    String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMs));
+    if (L005ExpeditionAntiFarmGuard.hasWeeklyStageLock(
+        conn, req.charId(), req.stageHash(), weekKey, 0L)) {
+      return new TxSettlementResult(
+          GuildExpeditionService.RESULT_INVALID_STATE, 0L, 0L, "Weekly expedition lock active");
+    }
+    if (hasActiveStageRun(conn, eligibility.guildId(), req.stageHash())) {
+      return new TxSettlementResult(
+          GuildExpeditionService.RESULT_ALREADY_ACTIVE, 0L, 0L, "Active expedition already exists");
+    }
+    long runId = insertActiveRun(conn, eligibility, req, weekKey, nowMs);
+    long effectiveDamage = Math.min(req.damageDealt(), req.bossMaxHp());
+    L005ExpeditionAntiFarmGuard.upsertDamageOnly(
+        conn, runId, req.charId(), req.playerName(), effectiveDamage, nowMs);
+    long clearTimeSec = 1L;
+    markBossDefeated(conn, runId, clearTimeSec);
+    var score = L005ExpeditionAntiFarmGuard.finalizeSettledClearPoints(
+        conn, runId, eligibility.guildId(), req.stageHash(), weekKey, nowMs);
+    if (score.blockedByWeeklyLock() > 0) {
+      return new TxSettlementResult(
+          GuildExpeditionService.RESULT_INVALID_STATE, 0L, 0L, "Weekly expedition lock active");
+    }
+    awardSoloDiamonds(conn, runId, eligibility.guildId(), req, weekKey, nowMs);
+    markRunCleared(conn, runId, req.diamondPool(), weekKey, nowMs);
+    return new TxSettlementResult(GuildExpeditionService.RESULT_OK, runId, clearTimeSec, "CLEARED");
+  }
+
+  private static boolean hasActiveStageRun(Connection conn, int guildId, int stageHash)
+      throws SQLException {
+    String sql = "SELECT 1 FROM guild_expedition_run "
+        + "WHERE guild_id = ? AND stage_hash = ? AND settled = 0 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setInt(2, stageHash);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static long insertActiveRun(
+      Connection conn, SoloGuildEligibility eligibility, ClearRequest req, String weekKey,
+      long nowMs) throws SQLException {
+    String sql = "INSERT INTO guild_expedition_run("
+        + "guild_id, guild_name, stage_hash, week_key, boss_max_hp, boss_remaining_hp, state, started_at) "
+        + "VALUES(?, ?, ?, ?, ?, ?, 'ACTIVE', ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+      ps.setInt(1, eligibility.guildId());
+      ps.setString(2, eligibility.guildName());
+      ps.setInt(3, req.stageHash());
+      ps.setString(4, weekKey);
+      ps.setLong(5, req.bossMaxHp());
+      ps.setLong(6, req.bossMaxHp());
+      ps.setLong(7, nowMs);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        if (!keys.next() || keys.getLong(1) <= 0L) {
+          throw new SQLException("Failed to allocate expedition run_id");
+        }
+        return keys.getLong(1);
+      }
+    }
+  }
+
+  private static void markBossDefeated(Connection conn, long runId, long clearTimeSec)
+      throws SQLException {
+    String sql = "UPDATE guild_expedition_run "
+        + "SET boss_remaining_hp = 0, state = 'BOSS_DEFEATED', clear_time_sec = ? WHERE run_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, clearTimeSec);
+      ps.setLong(2, runId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void awardSoloDiamonds(
+      Connection conn, long runId, int guildId, ClearRequest req, String weekKey, long nowMs)
+      throws SQLException {
+    if (req.diamondPool() <= 0L) {
+      return;
+    }
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE guild_expedition_contrib SET diamonds_awarded = ?, updated_at = ? "
+            + "WHERE run_id = ? AND character_id = ?")) {
+      up.setLong(1, req.diamondPool());
+      up.setLong(2, nowMs);
+      up.setLong(3, runId);
+      up.setInt(4, req.charId());
+      up.executeUpdate();
+    }
+    String lockSql = "INSERT INTO guild_expedition_claim_lock("
+        + "character_id, stage_hash, week_key, run_id, guild_id, claimed_at) VALUES(?,?,?,?,?,?)";
+    try (PreparedStatement lock = conn.prepareStatement(lockSql)) {
+      lock.setInt(1, req.charId());
+      lock.setInt(2, req.stageHash());
+      lock.setString(3, weekKey);
+      lock.setLong(4, runId);
+      lock.setInt(5, guildId);
+      lock.setLong(6, nowMs);
+      lock.executeUpdate();
+    }
+    String walletSql = "INSERT INTO guild_expedition_wallet(character_id, diamonds, updated_at) "
+        + "VALUES(?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+        + "diamonds = diamonds + excluded.diamonds, updated_at = excluded.updated_at";
+    try (PreparedStatement wallet = conn.prepareStatement(walletSql)) {
+      wallet.setInt(1, req.charId());
+      wallet.setLong(2, req.diamondPool());
+      wallet.setLong(3, nowMs);
+      wallet.executeUpdate();
+    }
+  }
+
+  private static void markRunCleared(
+      Connection conn, long runId, long diamondPool, String weekKey, long nowMs)
+      throws SQLException {
+    String sql = "UPDATE guild_expedition_run "
+        + "SET state = 'CLEARED', diamond_pool = ?, settled = 1, completed_at = ?, week_key = ? "
+        + "WHERE run_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, diamondPool);
+      ps.setLong(2, nowMs);
+      ps.setString(3, weekKey);
+      ps.setLong(4, runId);
+      ps.executeUpdate();
+    }
   }
 
   private static SoloGuildEligibility readGuildEligibility(Connection conn, long characterId)
       throws SQLException {
-    String sql = "SELECT g.id, g.guild_id, g.level, g.novice, m.grade "
-        + "FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
-        + "WHERE m.character_id = ? LIMIT 1";
+    if (!L005ExpeditionQueryHandler.hasTable(conn, "game_guild")
+        || !L005ExpeditionQueryHandler.hasTable(conn, "guild_member")) {
+      return new SoloGuildEligibility(GuildExpeditionService.RESULT_NO_GUILD, 0, "", 0, "");
+    }
+    String sql = buildEligibilityQuery(conn);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -211,23 +396,42 @@ public final class L005ExpeditionClearPush {
           return new SoloGuildEligibility(GuildExpeditionService.RESULT_NO_GUILD, 0, "", 0, "");
         }
         int guildId = rs.getInt(1);
-        String guildName = rs.getString(2);
+        String guildName = rs.getString(2) == null ? "" : rs.getString(2);
         int level = rs.getInt(3);
         boolean novice = rs.getInt(4) != 0;
-        String grade = rs.getString(5);
-        int code = resolveEligibilityCode(novice, level);
-        return new SoloGuildEligibility(
-            code, guildId, guildName == null ? "" : guildName, level, grade == null ? "" : grade);
+        String grade = rs.getString(5) == null ? "" : rs.getString(5);
+        int code = resolveEligibilityCode(conn, guildId, novice, level, grade);
+        return new SoloGuildEligibility(code, guildId, guildName, level, grade);
       }
     }
   }
 
-  private static int resolveEligibilityCode(boolean novice, int level) {
+  private static String buildEligibilityQuery(Connection conn) throws SQLException {
+    boolean hasAliveGuard = L005ExpeditionQueryHandler.hasTable(conn, "game_character")
+        && L005ExpeditionQueryHandler.hasColumn(conn, "game_character", "delete_at");
+    if (!hasAliveGuard) {
+      return "SELECT g.id, g.guild_id, g.level, g.novice, m.grade "
+          + "FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
+          + "WHERE m.character_id = ? LIMIT 1";
+    }
+    return "SELECT g.id, g.guild_id, g.level, g.novice, m.grade "
+        + "FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
+        + "LEFT JOIN game_character ch ON ch.id = m.character_id "
+        + "WHERE m.character_id = ? "
+        + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1";
+  }
+
+  private static int resolveEligibilityCode(
+      Connection conn, int guildId, boolean novice, int level, String grade) throws SQLException {
     if (novice) {
       return GuildExpeditionService.RESULT_NOVICE_GUILD_FORBIDDEN;
     }
     if (level < GuildExpeditionService.MIN_EXPEDITION_GUILD_LEVEL) {
       return GuildExpeditionService.RESULT_GUILD_LEVEL_TOO_LOW;
+    }
+    if (!GuildExpeditionService.hasAuthority(
+        conn, guildId, grade, GuildExpeditionService.AUTH_KEY_SIEGE)) {
+      return GuildExpeditionService.RESULT_PERMISSION_DENIED;
     }
     return GuildExpeditionService.RESULT_OK;
   }
