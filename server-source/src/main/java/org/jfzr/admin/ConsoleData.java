@@ -433,14 +433,32 @@ final class ConsoleData {
                         + "ORDER BY id DESC LIMIT 100"));
   }
 
+  private static Path verifyNoSymlinkPath(Path file) {
+    try {
+      Path normalized =
+          org.jfzr.redteam.guards.L075_PathSymlinkGuard.assertNoAncestorSymlink(file);
+      if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)
+          || !normalized.equals(normalized.toRealPath())) {
+        throw new IllegalArgumentException("manifest_unavailable");
+      }
+      return normalized;
+    } catch (IllegalArgumentException | java.io.IOException ex) {
+      throw new IllegalArgumentException("manifest_unavailable", ex);
+    }
+  }
+
   private static HashedFile hashBoundedRegularFile(Path file, long maxBytes) throws Exception {
-    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+    Path normalized = verifyNoSymlinkPath(file);
+    if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
       throw new IllegalArgumentException("file_unavailable");
     }
     MessageDigest digest = MessageDigest.getInstance("SHA-256");
     byte[] buffer = new byte[8192];
     long totalBytes = 0L;
-    try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+    try (var in = Files.newInputStream(normalized, LinkOption.NOFOLLOW_LINKS)) {
+      if (!normalized.equals(normalized.toRealPath())) {
+        throw new IllegalArgumentException("manifest_unavailable");
+      }
       int read;
       while ((read = in.read(buffer)) != -1) {
         totalBytes += read;
