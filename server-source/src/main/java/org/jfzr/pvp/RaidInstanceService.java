@@ -38,6 +38,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L085_RaidLootEscrowGuard;
 import org.jfzr.session.Session;
 import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
@@ -853,6 +854,7 @@ public final class RaidInstanceService {
   private static RaidClearOutcome distributeLootAndLock(
       Connection conn, int raidSerial, String region, String weekKey,
       long goldPool, long diaPool, String bossItemId, int bossItemQty) throws SQLException {
+    L085_RaidLootEscrowGuard.ensureSchema(conn);
     long now = System.currentTimeMillis();
     List<Integer> contributors = RaidInstanceStore.loadContributingMemberIds(conn, raidSerial);
     List<Integer> eligible = new ArrayList<>();
@@ -874,17 +876,16 @@ public final class RaidInstanceService {
       int id = eligible.get(i);
       long gold = (goldPool / count) + (i < (goldPool % count) ? 1L : 0L);
       long dia = (diaPool / count) + (i < (diaPool % count) ? 1L : 0L);
-      if (grantMemberLootWithSavepoint(
-          conn, raidSerial, region, weekKey, id, gold, dia, bossItemId, bossItemQty, now)) {
-        grants.add(new RaidLootGrant(id, gold, dia, bossItemId));
-      } else {
+      boolean grantedDirectly = grantMemberLootWithSavepoint(
+          conn, raidSerial, region, weekKey, id, gold, dia, bossItemId, bossItemQty, now);
+      grants.add(new RaidLootGrant(id, gold, dia, bossItemId));
+      if (!grantedDirectly) {
         inventoryFullMembers.add(id);
       }
     }
     if (!inventoryFullMembers.isEmpty()) {
-      log.warn("[raid] clear rolled back due to full inventory: raidSerial={} region={} fullMembers={}",
+      log.warn("[raid] clear escrowed boss item for full-inventory members: raidSerial={} region={} escrowedMembers={}",
           raidSerial, region, inventoryFullMembers);
-      throw new BusinessRejectionException("raid_inventory_full");
     }
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE raid_instance SET state='CLEARED', current_phase=max_phases, updated_at=? "
@@ -900,18 +901,21 @@ public final class RaidInstanceService {
       Connection conn, int raidSerial, String region, String weekKey,
       int characterId, long gold, long dia, String bossItemId, int bossItemQty, long now)
       throws SQLException {
+    RaidInstanceStore.upsertLockout(conn, characterId, region, weekKey, raidSerial, now);
+    RaidInstanceStore.insertLoot(conn, raidSerial, region, weekKey, characterId, gold, dia, bossItemId, now);
+    PvpMatchStore.creditWalletIfPresent(conn, characterId, gold, dia);
+    if (bossItemId.isEmpty()) {
+      return true;
+    }
     execSavepointSql(conn, "SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
     try {
-      RaidInstanceStore.upsertLockout(conn, characterId, region, weekKey, raidSerial, now);
-      RaidInstanceStore.insertLoot(conn, raidSerial, region, weekKey, characterId, gold, dia, bossItemId, now);
-      PvpMatchStore.creditWalletIfPresent(conn, characterId, gold, dia);
-      if (!bossItemId.isEmpty()) {
-        RewardInventory.give(conn, characterId, bossItemId, bossItemQty);
-      }
+      RewardInventory.give(conn, characterId, bossItemId, bossItemQty);
       execSavepointSql(conn, "RELEASE SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
       return true;
     } catch (RewardInventory.Full full) {
       rollbackAndReleaseSavepoint(conn);
+      insertPendingLootEscrow(
+          conn, raidSerial, region, weekKey, characterId, bossItemId, bossItemQty, now);
       return false;
     } catch (SQLException | RuntimeException failure) {
       cleanupSavepointOnError(conn, failure);
@@ -920,6 +924,35 @@ public final class RaidInstanceService {
       cleanupSavepointOnError(conn, failure);
       throw new SQLException("Raid reward inventory grant failed", failure);
     }
+  }
+
+  private static void insertPendingLootEscrow(
+      Connection conn, int raidSerial, String region, String weekKey,
+      int characterId, String bossItemId, int bossItemQty, long now) throws SQLException {
+    String sql = "INSERT OR IGNORE INTO " + L085_RaidLootEscrowGuard.PENDING_TABLE
+        + "(raid_serial, region_id, week_key, character_id, boss_item_id, boss_item_qty, "
+        + "status, created_at, claimed_at) VALUES(?,?,?,?,?,?,?,?,0)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setString(2, region);
+      ps.setString(3, weekKey);
+      ps.setInt(4, characterId);
+      ps.setString(5, bossItemId);
+      ps.setInt(6, bossItemQty);
+      ps.setString(7, L085_RaidLootEscrowGuard.STATUS_PENDING);
+      ps.setLong(8, now);
+      ps.executeUpdate();
+    }
+  }
+
+  public static L085_RaidLootEscrowGuard.ClaimOutcome claimPendingLoot(
+      P12WaveStateDao dao, int characterId, int raidSerial) throws RewardInventory.Full {
+    return L085_RaidLootEscrowGuard.claimPendingLoot(dao, characterId, raidSerial);
+  }
+
+  public static List<L085_RaidLootEscrowGuard.PendingLootEntry> listPendingLoot(
+      P12WaveStateDao dao, int characterId) {
+    return L085_RaidLootEscrowGuard.listPendingLoot(dao, characterId);
   }
 
   private static void execSavepointSql(Connection conn, String sql) throws SQLException {

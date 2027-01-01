@@ -485,7 +485,7 @@ public final class SoloRaidDirector {
         if (meta == null) {
           throw new BusinessRejectionException("unknown_solo_raid_region");
         }
-        if (maxPhases > meta.maxPhases()) {
+        if (maxPhases != meta.maxPhases()) {
           throw new BusinessRejectionException("solo_raid_phases_mismatch");
         }
       }
