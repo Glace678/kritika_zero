@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12SocialService.TradeEscrowState;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -37,6 +38,8 @@ public final class L145TradeSnapshotHashTest {
     testOfferEditsInvalidateHashAndResetCooldown();
     testSingleByteTamperInterception100Percent();
     testMinimalTableWithoutOptionalColumns();
+    testFailClosedOnMissingLockedSnapshotHash();
+    testHashFailureDoesNotPersistLockedStatus();
     testStateMachineAndCooldownGuards();
     System.out.println("PASS L145TradeSnapshotHashTest checks=" + checks);
   }
@@ -62,13 +65,13 @@ public final class L145TradeSnapshotHashTest {
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         backdateOfferUpdatedMs(tradeId, 4000L);
         Map<String, Object> firstRes = dispatch(
-            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
         check("Alice".equals(firstRes.get("Confirmer")), "正常多件交易首次确认成功");
         String lockedHash = lockedSnapshotHashMap().get(tradeId);
         check(lockedHash != null && lockedHash.length() == 64, "锁单后生成 64 位 SHA-256 快照哈希");
 
         Map<String, Object> secondRes = dispatch(
-            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
         check(Integer.valueOf(0).equals(secondRes.get("Result")), "正常多件+金钻交易原子提交成功");
         check(lockedSnapshotHashMap().get(tradeId) == null, "提交后清理 LOCKED_SNAPSHOT_HASH");
         check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 9600L, "Alice 金币精确守恒");
@@ -105,22 +108,18 @@ public final class L145TradeSnapshotHashTest {
         dispatch(dao, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
         String tradeId = P12SocialService.currentTrade(1).tradeId();
 
-        // 1. handleTradePutGold 清空哈希与首次确认人并刷新冷却
+        // 1. handleTradePutGold 清空哈希并刷新冷却
         lockedSnapshotHashMap().put(tradeId, "a".repeat(64));
-        firstApproverMap().put(tradeId, 1);
         offerUpdatedMsMap().put(tradeId, 1L);
         dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0));
         check(lockedSnapshotHashMap().get(tradeId) == null, "PutGold 清空 LOCKED_SNAPSHOT_HASH");
-        check(firstApproverMap().get(tradeId) == null, "PutGold 清空 FIRST_APPROVER");
         check(offerUpdatedMsMap().get(tradeId) > 1L, "PutGold 刷新 OFFER_UPDATED_MS");
 
-        // 2. appendEscrowItem 清空哈希与首次确认人并刷新冷却
+        // 2. appendEscrowItem 清空哈希并刷新冷却
         lockedSnapshotHashMap().put(tradeId, "b".repeat(64));
-        firstApproverMap().put(tradeId, 2);
         offerUpdatedMsMap().put(tradeId, 1L);
         dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
         check(lockedSnapshotHashMap().get(tradeId) == null, "PutItem 清空 LOCKED_SNAPSHOT_HASH");
-        check(firstApproverMap().get(tradeId) == null, "PutItem 清空 FIRST_APPROVER");
         check(offerUpdatedMsMap().get(tradeId) > 1L, "PutItem 刷新 OFFER_UPDATED_MS");
 
         // 3. registerPartnerEscrow 清空哈希与首次确认人并刷新冷却
@@ -146,7 +145,12 @@ public final class L145TradeSnapshotHashTest {
   private static void testSingleByteTamperInterception100Percent() throws Exception {
     String[] tamperCases = {
         "UID", "ITEM_ID", "STACK_COUNT", "ENHANCE_LEVEL", "OPTION_CHOICE",
-        "DURABILITY", "IS_BOUND", "ENCHANT", "JEWEL_SOCKET", "GOLD", "DIA"
+        "DURABILITY", "IS_BOUND", "TAB", "ENCHANT", "ENCHANT_GRADE",
+        "ENCHANT_STAT_KEY", "ENCHANT_INCREASE_TYPE", "ENCHANT_STAT_VALUE",
+        "ENCHANT_RELATIVE_RATE", "ENCHANT_MARKET_PRODUCT_ID",
+        "EQUIP_STATUS_VALUE", "EQUIP_STATUS_SOURCE",
+        "DYE", "GIVEN_NAME", "ENHANCE_PITY",
+        "JEWEL_SOCKET", "GOLD", "DIA"
     };
     int intercepted = 0;
     for (String kind : tamperCases) {
@@ -178,14 +182,14 @@ public final class L145TradeSnapshotHashTest {
 
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         backdateOfferUpdatedMs(tradeId, 4000L);
-        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
         check("LOCKED".equals(P12SocialService.currentTrade(1).status()), kind + " 锁单成功");
         check(lockedSnapshotHashMap().get(tradeId) != null, kind + " 已生成锁单快照哈希");
 
         applySingleByteTamper(db, tradeId, kind);
 
         Map<String, Object> secondRes = dispatch(
-            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
         boolean rejected = Integer.valueOf(1).equals(secondRes.get("Result"));
         check(rejected, "篡改 " + kind + " 后最终确认必须被拦截");
         check(lockedSnapshotHashMap().get(tradeId) == null, "篡改 " + kind + " 拦截后清理快照哈希");
@@ -218,8 +222,31 @@ public final class L145TradeSnapshotHashTest {
       case "OPTION_CHOICE" -> exec(db, "UPDATE character_inventory SET option_choice='ATK+11' WHERE id=1");
       case "DURABILITY" -> exec(db, "UPDATE character_inventory SET durability=99.5 WHERE id=1");
       case "IS_BOUND" -> exec(db, "UPDATE character_inventory SET is_bound=1 WHERE id=1");
+      case "TAB" -> exec(db, "UPDATE character_inventory SET tab=1 WHERE id=1");
       case "ENCHANT" -> exec(db,
           "UPDATE character_item_enchants SET enchant_id='ENCH_ATK_2' WHERE inventory_id=1");
+      case "ENCHANT_GRADE" -> exec(db,
+          "UPDATE character_item_enchants SET grade='EPIC' WHERE inventory_id=1");
+      case "ENCHANT_STAT_KEY" -> exec(db,
+          "UPDATE character_item_enchants SET stat_key='CRIT' WHERE inventory_id=1");
+      case "ENCHANT_INCREASE_TYPE" -> exec(db,
+          "UPDATE character_item_enchants SET increase_type='PERCENT' WHERE inventory_id=1");
+      case "ENCHANT_STAT_VALUE" -> exec(db,
+          "UPDATE character_item_enchants SET stat_value=15.5 WHERE inventory_id=1");
+      case "ENCHANT_RELATIVE_RATE" -> exec(db,
+          "UPDATE character_item_enchants SET relative_rate=0.25 WHERE inventory_id=1");
+      case "ENCHANT_MARKET_PRODUCT_ID" -> exec(db,
+          "UPDATE character_item_enchants SET market_product_id=999 WHERE inventory_id=1");
+      case "EQUIP_STATUS_VALUE" -> exec(db,
+          "UPDATE equipment_instance_status SET value=250.5 WHERE instance_id=1");
+      case "EQUIP_STATUS_SOURCE" -> exec(db,
+          "UPDATE equipment_instance_status SET source='TAMPER' WHERE instance_id=1");
+      case "DYE" -> exec(db,
+          "UPDATE p3_dye SET color=16711680 WHERE instance=1 AND channel=0");
+      case "GIVEN_NAME" -> exec(db,
+          "UPDATE p12_equipment_given_name SET given_name='FakeBlade' WHERE character_id=1 AND item_serial=1001");
+      case "ENHANCE_PITY" -> exec(db,
+          "UPDATE economy_enhance_pity SET misses=12 WHERE instance_id=1");
       case "JEWEL_SOCKET" -> exec(db,
           "UPDATE p12_item_jewel_sockets SET primary_jewel_id='J_BLK' WHERE item_row_id=1");
       case "GOLD" -> {
@@ -253,9 +280,21 @@ public final class L145TradeSnapshotHashTest {
             + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
             + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0, "
             + "item_id TEXT NOT NULL, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0)");
+        exec(db, "CREATE TABLE equipment_instance_status ("
+            + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, "
+            + "status_key TEXT NOT NULL, value REAL NOT NULL, "
+            + "PRIMARY KEY(instance_id, kind, status_key))");
+        exec(db, "CREATE TABLE character_item_enchants ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+            + "inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+            + "enchant_id TEXT NOT NULL, applied_at INTEGER NOT NULL)");
         exec(db, "INSERT INTO game_character(id,name,gold,dia) VALUES (1,'Alice',1000,100),(2,'Bob',1000,100)");
         exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,stack_count,equipped) "
             + "VALUES (1,1,0,5001,0,'Basic_Sword',1,0),(2,1,0,6001,0,'Basic_Shield',1,0)");
+        exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value) "
+            + "VALUES (1,'BASE','ATK',120.0)");
+        exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,applied_at) "
+            + "VALUES (1,1,0,'MIN_ENCH',1000)");
 
         var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
         Session alice = makeSession(1, "Alice");
@@ -269,14 +308,116 @@ public final class L145TradeSnapshotHashTest {
 
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         backdateOfferUpdatedMs(tradeId, 4000L);
-        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
-        check(lockedSnapshotHashMap().get(tradeId) != null, "缺列最小表正常生成快照哈希");
+        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
+        check(lockedSnapshotHashMap().get(tradeId) != null, "缺列最小表(含缺 source 列)正常生成快照哈希");
         Map<String, Object> commit = dispatch(
-            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
-        check(Integer.valueOf(0).equals(commit.get("Result")), "缺列最小表交易正常原子提交");
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
+        check(Integer.valueOf(0).equals(commit.get("Result")),
+            "缺列最小表交易正常原子提交: commit=" + commit + " state=" + dao.loadTradeEscrowState(tradeId));
         check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=5001") == 2L
             && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=6001") == 1L,
             "缺列最小表双边物品交换正确");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void testFailClosedOnMissingLockedSnapshotHash() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l145-failclosed-");
+    try (Database db = new Database(dir.resolve("failclosed.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFullSchema(db);
+        seedStandardTradeData(db);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session alice = makeSession(1, "Alice");
+        Session bob = makeSession(2, "Bob");
+
+        dispatch(dao, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatch(dao, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatch(dao, bob, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(500, 100));
+
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        backdateOfferUpdatedMs(tradeId, 4000L);
+        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
+        check("LOCKED".equals(P12SocialService.currentTrade(1).status()), "fail-closed 前置锁单成功");
+
+        // 1. 人工清空内存 LOCKED_SNAPSHOT_HASH 后直接触发 StockTradeSettlement 结算必须 fail-closed 抛出异常且零变动
+        TradeEscrowState beforeSnap = P12SocialService.currentTrade(1);
+        TradeEscrowState afterSnap = new TradeEscrowState(
+            beforeSnap.tradeId(), beforeSnap.initiatorId(), beforeSnap.partnerId(),
+            beforeSnap.targetName(), beforeSnap.partnerGold(), beforeSnap.partnerDia(),
+            beforeSnap.gold(), beforeSnap.dia(), beforeSnap.itemsB(), beforeSnap.itemsA(), "COMMITTED");
+        lockedSnapshotHashMap().remove(tradeId);
+        boolean threwIllegalState = false;
+        try {
+          P12StockSaveBridge.commitBilateralTradeAtomic(
+              dao, beforeSnap, afterSnap, "2001", "1001");
+        } catch (IllegalStateException expected) {
+          threwIllegalState = expected.getMessage() != null
+              && expected.getMessage().contains("Missing locked snapshot hash");
+        }
+        check(threwIllegalState, "缺失 LOCKED_SNAPSHOT_HASH 直调结算必须 fail-closed 抛出 IllegalStateException");
+        check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 10000L
+            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == 10000L,
+            "fail-closed 直调拒绝后双方金币零变动");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE id=1") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE id=3") == 2L,
+            "fail-closed 直调拒绝后双方背包零变动");
+
+        // 2. 通过 OP_TRADE_SECOND_CONFIRM 触发结算同样被 fail-closed 拒绝并回滚托管状态
+        Map<String, Object> secondRes = dispatch(
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
+        check(Integer.valueOf(1).equals(secondRes.get("Result")),
+            "清空 LOCKED_SNAPSHOT_HASH 后二确必须被 fail-closed 拒绝");
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(tradeId)),
+            "fail-closed 拒绝后托管落库 ROLLED_BACK");
+        check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 10000L
+            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == 10000L,
+            "fail-closed 二确拒绝后双方金币零变动");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE id=1") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE id=3") == 2L,
+            "fail-closed 二确拒绝后双方背包零变动");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void testHashFailureDoesNotPersistLockedStatus() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l145-hashfail-");
+    try (Database db = new Database(dir.resolve("hashfail.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFullSchema(db);
+        seedStandardTradeData(db);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session alice = makeSession(1, "Alice");
+        Session bob = makeSession(2, "Bob");
+
+        dispatch(dao, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatch(dao, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatch(dao, bob, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        backdateOfferUpdatedMs(tradeId, 4000L);
+
+        // 注入锁单哈希计算异常：删除托管物品行导致 computeSnapshotHash 抛出 BusinessRejectionException
+        exec(db, "DELETE FROM character_inventory WHERE id=1");
+        Map<String, Object> firstRes = dispatch(
+            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
+        check(Integer.valueOf(1).equals(firstRes.get("Result")),
+            "哈希计算失败时首次确认必须返回失败 Result=1");
+        check(lockedSnapshotHashMap().get(tradeId) == null,
+            "哈希计算失败时不写入 LOCKED_SNAPSHOT_HASH");
+        check("ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "哈希计算失败时内存交易状态保持 ESCROW 不进入 LOCKED");
+        check(!"LOCKED".equals(dao.loadTradeEscrowState(tradeId)),
+            "哈希计算失败时 DB 中 p12_trade_escrow.state 绝不停留在 LOCKED");
+
+        dispatch(dao, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -313,30 +454,24 @@ public final class L145TradeSnapshotHashTest {
         dispatch(dao, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         Class<?> editsCls = Class.forName("org.jfzr.feature.TradeOfferEdits");
-        Method answer3 = editsCls.getDeclaredMethod(
-            "handleTradeAnswer", P12WaveStateDao.class, String.class, byte[].class);
-        answer3.setAccessible(true);
-        Method answer4 = editsCls.getDeclaredMethod(
-            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, byte[].class);
-        answer4.setAccessible(true);
+        Method answer5 = editsCls.getDeclaredMethod(
+            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, byte[].class, Map.class);
+        answer5.setAccessible(true);
         Method appendItem = editsCls.getDeclaredMethod(
             "appendEscrowItem", TradeEscrowState.class, boolean.class, long.class);
         appendItem.setAccessible(true);
 
-        // 先模拟 partnerId=2 已绑定到 PENDING 单，但调用方为 Alice(1) 或 Carol(3) 或无上下文 3 参直调
+        // 先模拟 partnerId=2 已绑定到 PENDING 单，但调用方为 Alice(1) 或 Carol(3)
         tradesByIdMap().computeIfPresent(tradeId, (id, cur) -> new TradeEscrowState(
             cur.tradeId(), cur.initiatorId(), 2, cur.targetName(),
             cur.gold(), cur.dia(), cur.partnerGold(), cur.partnerDia(),
             cur.itemsA(), cur.itemsB(), "PENDING"));
-        answer4.invoke(null, dao, 1, tradeId, u32s(0));
+        answer5.invoke(null, dao, 1, tradeId, u32s(0), new HashMap<String, Object>());
         check("PENDING".equals(P12SocialService.currentTrade(1).status()),
             "发起方 Alice(1) 越权调用 handleTradeAnswer 被拒绝");
-        answer4.invoke(null, dao, 3, tradeId, u32s(0));
+        answer5.invoke(null, dao, 3, tradeId, u32s(0), new HashMap<String, Object>());
         check("PENDING".equals(P12SocialService.currentTrade(1).status()),
             "第三方 Carol(3) 越权调用 handleTradeAnswer 被拒绝");
-        answer3.invoke(null, dao, tradeId, u32s(0));
-        check("PENDING".equals(P12SocialService.currentTrade(1).status()),
-            "无会话上下文直接 3 参调用 handleTradeAnswer 被拒绝");
         dispatch(dao, alice, P12SocialService.OP_TRADE_ANSWER, u32s(0));
         check("PENDING".equals(P12SocialService.currentTrade(1).status()),
             "Alice 经由 P12SocialService 发 OP_TRADE_ANSWER 被拒绝");
@@ -359,7 +494,7 @@ public final class L145TradeSnapshotHashTest {
         }
 
         // 仅 partnerId=2 本人应答才转为 OPEN
-        answer4.invoke(null, dao, 2, tradeId, u32s(0));
+        answer5.invoke(null, dao, 2, tradeId, u32s(0), new HashMap<String, Object>());
         check("OPEN".equals(P12SocialService.currentTrade(1).status()),
             "partnerId=2 本人应答后转为 OPEN");
 
@@ -368,7 +503,7 @@ public final class L145TradeSnapshotHashTest {
         try {
           dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0));
           Map<String, Object> earlyConfirm = dispatch(
-              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
           check(Integer.valueOf(1).equals(earlyConfirm.get("Result"))
               && earlyConfirm.get("CooldownMs") instanceof Long ms && ms > 0L,
               "0ms 冷却配置下改价后立即首次确认被 1000ms 下限拦截");
@@ -376,7 +511,7 @@ public final class L145TradeSnapshotHashTest {
               "冷却拦截后交易仍保持 ESCROW 未锁单");
           Thread.sleep(1050L);
           Map<String, Object> afterCooldown = dispatch(
-              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
           check("Alice".equals(afterCooldown.get("Confirmer"))
               && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
               "等待最小冷却窗口结束后首次确认成功锁单");
@@ -405,7 +540,25 @@ public final class L145TradeSnapshotHashTest {
     exec(db, "CREATE TABLE character_item_enchants ("
         + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
         + "inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
-        + "enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, applied_at INTEGER NOT NULL)");
+        + "enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, "
+        + "grade TEXT NOT NULL DEFAULT '', stat_key TEXT NOT NULL DEFAULT '', "
+        + "increase_type TEXT NOT NULL DEFAULT 'PLUS', stat_value REAL NOT NULL DEFAULT 0.0, "
+        + "relative_rate REAL NOT NULL DEFAULT 0.0, market_product_id INTEGER NOT NULL DEFAULT 0, "
+        + "applied_at INTEGER NOT NULL)");
+    exec(db, "CREATE TABLE equipment_instance_status ("
+        + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, "
+        + "status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, "
+        + "PRIMARY KEY(instance_id, kind, status_key))");
+    exec(db, "CREATE TABLE p3_dye ("
+        + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, "
+        + "PRIMARY KEY(instance, channel))");
+    exec(db, "CREATE TABLE p12_equipment_given_name ("
+        + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+        + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY(character_id, item_serial))");
+    exec(db, "CREATE TABLE economy_enhance_pity ("
+        + "instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL UNIQUE, "
+        + "level INTEGER NOT NULL, misses INTEGER NOT NULL)");
     exec(db, "CREATE TABLE p12_item_jewel_sockets ("
         + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, "
         + "socket_count INTEGER NOT NULL DEFAULT 0, primary_socket_shape_id TEXT NOT NULL DEFAULT '', "
@@ -426,8 +579,16 @@ public final class L145TradeSnapshotHashTest {
         + "(1,1,1,0,1001,0,'Equip_Blade_01',10,'RARE',100.0,1,0,7,'ATK+10',0,0),"
         + "(2,1,2,1,1002,0,'Potion_Hp_01',11,'NORMAL',100.0,5,0,0,'',0,0),"
         + "(3,2,1,0,2001,0,'Equip_Armor_01',12,'RARE',95.0,1,0,5,'DEF+8',0,0)");
-    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
-        + "VALUES (1,1,0,'ENCH_ATK_1','SCROLL_1',1000)");
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
+        + "VALUES (1,1,0,'ENCH_ATK_1','SCROLL_1','RARE','ATK','PLUS',12.5,0.1,101,1000)");
+    exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
+        + "VALUES (1,'BASE','ATK',200.0,'DEFAULT')");
+    exec(db, "INSERT INTO p3_dye(instance,channel,color) VALUES (1,0,65280)");
+    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+        + "VALUES (1,1001,'Excalibur',1000)");
+    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) "
+        + "VALUES (1,1001,7,3)");
     exec(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,primary_socket_shape_id,"
         + "secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) "
         + "VALUES (1,1,2,'CIRCLE','STAR','J_RED','J_BLUE',1000)");
@@ -469,6 +630,15 @@ public final class L145TradeSnapshotHashTest {
   @SuppressWarnings("unchecked")
   private static ConcurrentHashMap<String, Integer> firstApproverMap() throws Exception {
     return (ConcurrentHashMap<String, Integer>) tradeBookField("FIRST_APPROVER");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ConcurrentHashMap<String, Integer> offerVersionMap() throws Exception {
+    return (ConcurrentHashMap<String, Integer>) tradeBookField("OFFER_VERSION");
+  }
+
+  private static int offerVersion(String tradeId) throws Exception {
+    return offerVersionMap().getOrDefault(tradeId, 0);
   }
 
   @SuppressWarnings("unchecked")

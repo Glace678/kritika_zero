@@ -23,8 +23,12 @@ import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class StockTradeSettlement {
+  private static final Logger log = LoggerFactory.getLogger(StockTradeSettlement.class);
+
   private StockTradeSettlement() {}
 
   private record OwnedRow(long rowId, int tab, int slotIndex, long canonicalUid) {}
@@ -151,8 +155,12 @@ final class StockTradeSettlement {
       Map<Long, Integer> quantities)
       throws SQLException {
     String expectedHash = TradeEscrowBook.LOCKED_SNAPSHOT_HASH.get(beforeCommit.tradeId());
-    if (expectedHash == null) {
-      return;
+    if (expectedHash == null || expectedHash.isBlank()) {
+      log.warn(
+          "[trade] missing locked snapshot hash for trade={}, rejecting settlement fail-closed",
+          beforeCommit.tradeId());
+      throw new IllegalStateException(
+          "Missing locked snapshot hash for trade=" + beforeCommit.tradeId());
     }
     String actualHash = TradeEscrowBook.computeSnapshotHash(connection, beforeCommit, quantities);
     if (!TradeEscrowBook.constantTimeEquals(expectedHash, actualHash)) {

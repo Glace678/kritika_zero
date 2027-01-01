@@ -21,18 +21,12 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
-import org.jfzr.data.dao.P12WaveStateDao;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
@@ -72,8 +66,6 @@ public final class TradeEscrowBook {
   private static final ThreadLocal<ResolvedSessionActor> RESOLVED_ACTOR = new ThreadLocal<>();
 
   private static final String[][] EXT_META_QUERIES = {
-      {"character_item_enchants",
-          "SELECT slot_index,enchant_id,scroll_item_id FROM character_item_enchants WHERE inventory_id=? AND character_id=? ORDER BY slot_index,enchant_id,scroll_item_id"},
       {"p12_item_jewel_sockets",
           "SELECT socket_count,primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id=?"},
       {"p12_item_star_engrave",
@@ -91,9 +83,9 @@ public final class TradeEscrowBook {
   private record ResolvedSessionActor(String tradeId, int partyId) {}
 
   private record ItemDigestRow(
-      long rowId, long canonicalUid, String itemId, long itemRowId, String grade, int stackCount,
-      int enhanceLevel, String optionChoice, String durabilityToken, int isBound,
-      String expireTime, int equipped) {}
+      long rowId, long itemSerial, long canonicalUid, String itemId, long itemRowId, String grade,
+      int stackCount, int enhanceLevel, String optionChoice, String durabilityToken, int isBound,
+      String expireTime, int equipped, String tabToken) {}
   private static final ConcurrentHashMap<String, Long> TRADE_TOUCHED_MS = new ConcurrentHashMap<>();
   private static final WeakHashMap<P12WaveStateDao, Boolean> RECOVERED_DAOS = new WeakHashMap<>();
 
@@ -611,39 +603,41 @@ public final class TradeEscrowBook {
   }
 
   private static String buildInventorySnapshotQuery(Connection conn) throws SQLException {
-    String hiCol = colOr(conn, "item_serial_hi", "COALESCE(item_serial_hi, 0)", "0");
-    String itemIdCol = colOr(conn, "item_id", "COALESCE(item_id, '')", "''");
-    String itemRowCol = colOr(conn, "item_row_id", "COALESCE(item_row_id, 0)", "0");
-    String gradeCol = colOr(conn, "grade", "COALESCE(grade, '')", "''");
-    String stackCol = colOr(conn, "stack_count", "COALESCE(stack_count, 1)", "1");
-    String enhanceCol = colOr(conn, "enhance_level", "COALESCE(enhance_level, 0)", "0");
-    String optCol = colOr(conn, "option_choice", "COALESCE(option_choice, '')", "''");
-    String durCol = colOr(conn, "durability", "durability", "NULL");
-    String boundCol = colOr(conn, "is_bound", "COALESCE(is_bound, 0)", "0");
-    String expireCol = colOr(conn, "expire_time", "COALESCE(expire_time, '')", "''");
-    String eqCol = colOr(conn, "equipped", "COALESCE(equipped, 0)", "0");
+    String hiCol = colOr(conn, "character_inventory", "item_serial_hi", "COALESCE(item_serial_hi, 0)", "0");
+    String itemIdCol = colOr(conn, "character_inventory", "item_id", "COALESCE(item_id, '')", "'-'");
+    String itemRowCol = colOr(conn, "character_inventory", "item_row_id", "COALESCE(item_row_id, 0)", "0");
+    String gradeCol = colOr(conn, "character_inventory", "grade", "COALESCE(grade, '')", "'-'");
+    String stackCol = colOr(conn, "character_inventory", "stack_count", "COALESCE(stack_count, 1)", "1");
+    String enhanceCol = colOr(conn, "character_inventory", "enhance_level", "COALESCE(enhance_level, 0)", "0");
+    String optCol = colOr(conn, "character_inventory", "option_choice", "COALESCE(option_choice, '')", "'-'");
+    String durCol = colOr(conn, "character_inventory", "durability", "durability", "NULL");
+    String boundCol = colOr(conn, "character_inventory", "is_bound", "COALESCE(is_bound, 0)", "0");
+    String expireCol = colOr(conn, "character_inventory", "expire_time", "COALESCE(expire_time, '')", "'-'");
+    String eqCol = colOr(conn, "character_inventory", "equipped", "COALESCE(equipped, 0)", "0");
+    String tabCol = colOr(conn, "character_inventory", "tab", "COALESCE(CAST(tab AS TEXT), '-')", "'-'");
     return "SELECT id, item_serial, " + hiCol + ", " + itemIdCol + ", " + itemRowCol + ", "
         + gradeCol + ", " + stackCol + ", " + enhanceCol + ", " + optCol + ", " + durCol + ", "
-        + boundCol + ", " + expireCol + ", " + eqCol
+        + boundCol + ", " + expireCol + ", " + eqCol + ", " + tabCol
         + " FROM character_inventory WHERE character_id = ?";
   }
 
-  private static String colOr(Connection conn, String col, String expr, String fallback)
-      throws SQLException {
-    return TradeModels.columnExists(conn, "character_inventory", col) ? expr : fallback;
+  private static String colOr(
+      Connection conn, String table, String col, String expr, String fallback) throws SQLException {
+    return TradeModels.columnExists(conn, table, col) ? expr : fallback;
   }
 
   private static ItemDigestRow readItemDigestRow(ResultSet rs, Set<Long> seen) throws SQLException {
     long rowId = rs.getLong(1);
-    long serial = (rs.getLong(3) << 32) | (rs.getLong(2) & 0xffffffffL);
+    long itemSerial = rs.getLong(2);
+    long serial = (rs.getLong(3) << 32) | (itemSerial & 0xffffffffL);
     long uid = serial == 0L ? rowId : serial;
     if (!seen.add(uid)) {
       throw new BusinessRejectionException("Duplicate stock item identity");
     }
-    return new ItemDigestRow(rowId, uid, rs.getString(4), rs.getLong(5), rs.getString(6),
-        rs.getInt(7), rs.getInt(8), rs.getString(9),
-        rs.getObject(10) == null ? null : canonicalValue(rs.getDouble(10)),
-        rs.getInt(11), rs.getString(12), rs.getInt(13));
+    return new ItemDigestRow(rowId, itemSerial, uid, rs.getString(4), rs.getLong(5),
+        rs.getString(6), rs.getInt(7), rs.getInt(8), rs.getString(9),
+        rs.getObject(10) == null ? "-" : canonicalValue(rs.getDouble(10)),
+        rs.getInt(11), rs.getString(12), rs.getInt(13), rs.getString(14));
   }
 
   private static void hashItemRow(
@@ -659,30 +653,115 @@ public final class TradeEscrowBook {
     updateInt(md, row.isBound());
     updateString(md, row.expireTime());
     updateInt(md, row.equipped());
-    hashExtensionMetadata(md, conn, ownerId, row.rowId());
+    updateString(md, row.tabToken());
+    hashExtensionMetadata(md, conn, ownerId, row);
   }
 
   private static void hashExtensionMetadata(
-      MessageDigest md, Connection conn, int ownerId, long rowId) throws SQLException {
+      MessageDigest md, Connection conn, int ownerId, ItemDigestRow row) throws SQLException {
+    long rowId = row.rowId();
+    hashEnchants(md, conn, ownerId, rowId);
     for (String[] entry : EXT_META_QUERIES) {
+      updateString(md, entry[0]);
       if (!TradeModels.tableExists(conn, entry[0])) {
         continue;
       }
-      updateString(md, entry[0]);
       try (PreparedStatement stmt = conn.prepareStatement(entry[1])) {
         stmt.setLong(1, rowId);
         stmt.setInt(2, ownerId);
         hashResultRows(md, stmt);
       }
     }
-    if (TradeModels.tableExists(conn, "equipment_instance_status")) {
-      updateString(md, "equipment_instance_status");
-      String sql = "SELECT kind,status_key,value,source FROM equipment_instance_status "
-          + "WHERE instance_id=? ORDER BY kind,status_key";
-      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-        stmt.setLong(1, rowId);
-        hashResultRows(md, stmt);
-      }
+    hashEquipmentInstanceStatus(md, conn, rowId);
+    hashDye(md, conn, rowId);
+    hashEquipmentGivenName(md, conn, ownerId, row);
+    hashEnhancePity(md, conn, rowId);
+  }
+
+  private static void hashEnchants(
+      MessageDigest md, Connection conn, int ownerId, long rowId) throws SQLException {
+    updateString(md, "character_item_enchants");
+    if (!TradeModels.tableExists(conn, "character_item_enchants")) {
+      return;
+    }
+    String t = "character_item_enchants";
+    String scrollCol = colOr(conn, t, "scroll_item_id", "COALESCE(scroll_item_id, '')", "'-'");
+    String gradeCol = colOr(conn, t, "grade", "COALESCE(grade, '')", "'-'");
+    String statKeyCol = colOr(conn, t, "stat_key", "COALESCE(stat_key, '')", "'-'");
+    String incTypeCol = colOr(conn, t, "increase_type", "COALESCE(increase_type, '')", "'-'");
+    String statValCol = colOr(conn, t, "stat_value", "stat_value", "'-'");
+    String relRateCol = colOr(conn, t, "relative_rate", "relative_rate", "'-'");
+    String marketCol = colOr(conn, t, "market_product_id", "COALESCE(market_product_id, 0)", "'-'");
+    String sql = "SELECT slot_index, enchant_id, " + scrollCol + ", " + gradeCol + ", "
+        + statKeyCol + ", " + incTypeCol + ", " + statValCol + ", " + relRateCol + ", "
+        + marketCol + " FROM character_item_enchants "
+        + "WHERE inventory_id=? AND character_id=? ORDER BY slot_index, enchant_id";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      stmt.setInt(2, ownerId);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashEquipmentInstanceStatus(
+      MessageDigest md, Connection conn, long rowId) throws SQLException {
+    updateString(md, "equipment_instance_status");
+    if (!TradeModels.tableExists(conn, "equipment_instance_status")) {
+      return;
+    }
+    String sourceCol =
+        colOr(conn, "equipment_instance_status", "source", "COALESCE(source, '')", "'-'");
+    String sql = "SELECT kind, status_key, value, " + sourceCol
+        + " FROM equipment_instance_status WHERE instance_id=? ORDER BY kind, status_key";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashDye(MessageDigest md, Connection conn, long rowId) throws SQLException {
+    updateString(md, "p3_dye");
+    if (!TradeModels.tableExists(conn, "p3_dye")) {
+      return;
+    }
+    String sql = "SELECT channel, color FROM p3_dye WHERE instance=? ORDER BY channel, color";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashEquipmentGivenName(
+      MessageDigest md, Connection conn, int ownerId, ItemDigestRow row) throws SQLException {
+    updateString(md, "p12_equipment_given_name");
+    if (!TradeModels.tableExists(conn, "p12_equipment_given_name")) {
+      return;
+    }
+    String sql = "SELECT item_serial, COALESCE(given_name, '') FROM p12_equipment_given_name "
+        + "WHERE character_id=? AND (item_serial=? OR item_serial=?) ORDER BY item_serial";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, ownerId);
+      stmt.setLong(2, row.itemSerial());
+      stmt.setLong(3, row.canonicalUid());
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashEnhancePity(
+      MessageDigest md, Connection conn, long rowId) throws SQLException {
+    updateString(md, "economy_enhance_pity");
+    if (!TradeModels.tableExists(conn, "economy_enhance_pity")) {
+      return;
+    }
+    String t = "economy_enhance_pity";
+    String uidCol = colOr(conn, t, "item_uid", "item_uid", "'-'");
+    String levelCol = colOr(conn, t, "level", "level", "'-'");
+    String missesCol = colOr(conn, t, "misses", "misses", "'-'");
+    String sql = "SELECT " + uidCol + ", " + levelCol + ", " + missesCol
+        + " FROM economy_enhance_pity WHERE instance_id=? ORDER BY instance_id";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      hashResultRows(md, stmt);
     }
   }
 
