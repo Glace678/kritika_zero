@@ -637,13 +637,72 @@ public final class AdminControlPlane implements AutoCloseable {
     return base;
   }
 
+  private static boolean isAllowedSecFetchSite(String secFetchSite, boolean post) {
+    if (secFetchSite == null) {
+      return true;
+    }
+    String normalized = secFetchSite.strip().toLowerCase(Locale.ROOT);
+    if (post) {
+      return "same-origin".equals(normalized) || "none".equals(normalized);
+    }
+    return !"cross-site".equals(normalized);
+  }
+
+  private static String extractRefererOrigin(String referer) {
+    String trimmed = referer.strip();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    URI uri;
+    try {
+      uri = URI.create(trimmed);
+    } catch (IllegalArgumentException ex) {
+      return null;
+    }
+    String scheme = uri.getScheme();
+    String rawAuthority = uri.getRawAuthority();
+    if (scheme == null || rawAuthority == null || uri.getRawUserInfo() != null) {
+      return null;
+    }
+    return scheme + "://" + rawAuthority;
+  }
+
+  private boolean isAllowedRequestSource(
+      String origin,
+      String referer,
+      String secFetchSite,
+      String host,
+      boolean post,
+      boolean staticGet) {
+    if (origin != null && !isAllowedOrigin(origin, host)) {
+      return false;
+    }
+    if (staticGet) {
+      return true;
+    }
+    if (!isAllowedSecFetchSite(secFetchSite, post)) {
+      return false;
+    }
+    if (origin == null && referer != null) {
+      String refererOrigin = extractRefererOrigin(referer);
+      return refererOrigin != null && isAllowedOrigin(refererOrigin, host);
+    }
+    return true;
+  }
+
   private void dispatch(HttpExchange httpExchange) throws Exception {
     String addr = resolveClientAddress(httpExchange);
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
+    String referer = headers.getFirst("Referer");
+    String secFetchSite = headers.getFirst("Sec-Fetch-Site");
+    String path = httpExchange.getRequestURI().getRawPath();
+    String method = httpExchange.getRequestMethod();
+    boolean post = "POST".equals(method);
+    boolean staticGet = "GET".equals(method) && path != null && CONTENT.containsKey(path);
     boolean hostOk = isAllowedHost(host);
-    if (!hostOk || !isAllowedOrigin(origin, host)) {
+    if (!hostOk || !isAllowedRequestSource(origin, referer, secFetchSite, host, post, staticGet)) {
       recordDenial(
           GmDataOperations.DenialTier.UNAUTH,
           addr,
@@ -654,9 +713,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throw new AdminAuth.Denied(403);
     }
 
-    String path = httpExchange.getRequestURI().getRawPath();
-    boolean post = httpExchange.getRequestMethod().equals("POST");
-    if (!post && !httpExchange.getRequestMethod().equals("GET")) {
+    if (!post && !"GET".equals(method)) {
       throw new AdminAuth.Denied(405);
     }
 
