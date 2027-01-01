@@ -557,11 +557,20 @@ public final class FairPlayValidatorRegression {
         var decision = fresh().assess(43L, 1_500_000L, damage(50_000, 1_000));
         journal(conn, decision);
         check(verifyJournal(conn), "mixed v1+v2 chain verifies after migration");
+        var v1Row =
+            AdminSupport.rows(conn, "SELECT digest_ver FROM p9_fairplay_evidence WHERE id=1")
+                .getFirst();
+        check(((Number) v1Row.get("digest_ver")).intValue() == 1, "migrated legacy row defaults digest_ver=1");
         var v2Row =
-            AdminSupport.rows(conn, "SELECT at, digest_ver FROM p9_fairplay_evidence WHERE id=2")
+            AdminSupport.rows(
+                    conn, "SELECT at, detail, digest_ver FROM p9_fairplay_evidence WHERE id=2")
                 .getFirst();
         check(((Number) v2Row.get("at")).longValue() == 2_000_000L, "v2 write clamps monotonic at");
         check(((Number) v2Row.get("digest_ver")).intValue() == 2, "v2 row records digest_ver=2");
+        String v2Detail = String.valueOf(v2Row.get("detail"));
+        check(
+            v2Detail.contains("\"raw_at\":1500000") && v2Detail.contains("\"clock_clamped\":true"),
+            "clock-clamped row preserves raw_at and clock_clamped in detail");
       }
 
       // 2. Backdated timestamp row (even with valid digest) must fail verifyJournal
@@ -569,6 +578,8 @@ public final class FairPlayValidatorRegression {
       try (var db = new Database(backdatePath.toString());
           var conn = db.open()) {
         createJournal(conn);
+        var tableCols = AdminSupport.rows(conn, "PRAGMA table_info(p9_fairplay_evidence)");
+        check(tableCols.size() == 13, "new p9_fairplay_evidence table has 13 columns");
         journal(conn, fresh().assess(1L, 2_000_000L, damage(50_000, 1_000)));
         String prev =
             String.valueOf(
@@ -600,13 +611,15 @@ public final class FairPlayValidatorRegression {
         check(!verifyJournal(conn), "backdated timestamp row rejected");
       }
 
-      // 3. Dropped-trigger tampering on verdict/account/ip/ban_id/digest_ver must fail verifyJournal
+      // 3. Dropped-trigger tampering on verdict/account/ip/ban_id/digest_ver/id must fail verifyJournal
       String[] tamperSqls = {
         "UPDATE p9_fairplay_evidence SET verdict='PASS' WHERE id=1",
         "UPDATE p9_fairplay_evidence SET account='tampered' WHERE id=1",
         "UPDATE p9_fairplay_evidence SET ip='1.2.3.4' WHERE id=1",
         "UPDATE p9_fairplay_evidence SET ban_id=999 WHERE id=1",
-        "UPDATE p9_fairplay_evidence SET digest_ver=1 WHERE id=1"
+        "UPDATE p9_fairplay_evidence SET digest_ver=1 WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET digest_ver=3 WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET id=5 WHERE id=1"
       };
       for (int i = 0; i < tamperSqls.length; i++) {
         Path tamperPath = dir.resolve("tamper-" + i + ".sqlite");
