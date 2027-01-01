@@ -63,14 +63,6 @@ final class ClassSkillSlots {
         }
         Integer currentNumber = targetSkill.slotOrder();
         String text = findSlotOccupant(connection, setSlotOrderId, setSlotOrderKey, number);
-        try (PreparedStatement updateCharacterSkill =
-            connection.prepareStatement(
-                "UPDATE character_skill SET slot_order = NULL WHERE character_id = ? AND"
-                    + " skill_id = ?")) {
-          updateCharacterSkill.setLong(1, setSlotOrderId);
-          updateCharacterSkill.setString(2, setSlotOrderKey);
-          updateCharacterSkill.executeUpdate();
-        }
         clearTargetSlot(connection, setSlotOrderId, setSlotOrderKey);
 
         if (text != null) {
