@@ -64,6 +64,13 @@ public final class MotionFilter {
     }
   }
 
+  public enum ObserveOutcome {
+    NONE,
+    ACCEPTED,
+    STALE_OR_DUPLICATE,
+    REANCHORED
+  }
+
   public record Innovation(
       double squaredDistance, double minimumPivot, long missing, Vec position, Vec velocity) {}
 
@@ -117,6 +124,7 @@ public final class MotionFilter {
   private long previousNanos;
   private long receiptNanos = -1;
   private long sequence = -1L;
+  private ObserveOutcome lastOutcome = ObserveOutcome.NONE;
 
   public MotionFilter(Dynamics model, Vec origin, Vec initialVelocity, long epochNanos) {
     if (model == null || origin == null || initialVelocity == null || epochNanos < 0) {
@@ -153,12 +161,14 @@ public final class MotionFilter {
    * continuous step limit re-anchor filter kinematics without discarding monitor evidence.
    */
   public Optional<Innovation> observe(Frame frame) {
+    lastOutcome = ObserveOutcome.NONE;
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
     if (frame.sequence() <= sequence
         || frame.eventNanos() <= previousNanos
         || frame.receiptNanos() < receiptNanos) {
+      lastOutcome = ObserveOutcome.STALE_OR_DUPLICATE;
       return Optional.empty();
     }
     if (frame.acceleration().length() > dynamics.accelerationBound()) {
@@ -176,6 +186,7 @@ public final class MotionFilter {
         throw new ArithmeticException("Non-finite measured position on pause re-anchor");
       }
       reanchor(frame.measured(), frame.eventNanos(), frame.receiptNanos(), frame.sequence());
+      lastOutcome = ObserveOutcome.REANCHORED;
       return Optional.empty();
     }
     double variance = frame.variance(skipped);
@@ -200,8 +211,25 @@ public final class MotionFilter {
     previousNanos = frame.eventNanos();
     receiptNanos = frame.receiptNanos();
     sequence = frame.sequence();
+    lastOutcome = ObserveOutcome.ACCEPTED;
     Vec position = new Vec(axes[0].position(), axes[1].position(), axes[2].position());
     Vec velocity = new Vec(axes[0].speed(), axes[1].speed(), axes[2].speed());
     return Optional.of(new Innovation(distance, smallest, skipped, position, velocity));
+  }
+
+  public ObserveOutcome lastOutcome() {
+    return lastOutcome;
+  }
+
+  public boolean lastObserveReanchored() {
+    return lastOutcome == ObserveOutcome.REANCHORED;
+  }
+
+  public long lastEventNanos() {
+    return previousNanos;
+  }
+
+  public long lastReceiptNanos() {
+    return receiptNanos;
   }
 }

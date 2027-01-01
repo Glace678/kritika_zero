@@ -65,10 +65,20 @@ public final class ObservationStream {
       double distance = update.get().squaredDistance();
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
+    } else if (filter.lastObserveReanchored()) {
+      lastEventNanos = frame.eventNanos();
+      monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
     } else {
       droppedFrames++;
     }
     return update;
+  }
+
+  public void addWindowOnly(Window sample) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON || sample == null) {
+      throw new IllegalStateException("Missing window or exhausted error budget");
+    }
+    monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
   }
 
   public Optional<Innovation> addMotion(Frame frame, double interval) {
@@ -134,6 +144,18 @@ public final class ObservationStream {
 
   public void recordExtremeMotionTail() {
     monitor.recordExtremeMotionTail(profession);
+  }
+
+  public boolean lastObserveReanchored() {
+    return filter.lastObserveReanchored();
+  }
+
+  public long lastEventNanos() {
+    return filter.lastEventNanos();
+  }
+
+  public long lastReceiptNanos() {
+    return filter.lastReceiptNanos();
   }
 
   public long droppedFrames() {
