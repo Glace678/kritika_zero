@@ -18,6 +18,9 @@ import org.jfzr.protocol.Phase9Wire;
  */
 public final class L092_PennyFloodAndWindowGuard {
   public static final long FULL_LISTING_OFFSET = 1_000_000_000L;
+  private static final int DEFAULT_MAX_ACCOUNT_WINDOWS = 8192;
+  private static final long CLEANUP_INTERVAL_SEC = 60L;
+  private static final long CLEANUP_WRITE_STRIDE = 256L;
   private static final List<String> GRADES =
       List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH");
 
@@ -25,19 +28,33 @@ public final class L092_PennyFloodAndWindowGuard {
       int maxActiveListingsPerAccount, long pennyThreshold, long pennyListCooldownSec,
       long pennyCancelCooldownSec, long windowSec, int pennyMaxOpsPerWindow,
       int normalListMaxOpsPerWindow, int normalCancelMaxOpsPerWindow,
-      long cancelledRetentionSec, long cancelledWarnThreshold) {
+      long cancelledRetentionSec, long cancelledWarnThreshold,
+      int maxAccountWindows) {
     public Policy {
       if (maxActiveListingsPerAccount <= 0 || pennyThreshold < 1L || windowSec <= 0L
           || pennyListCooldownSec < 0L || pennyCancelCooldownSec < 0L
           || pennyMaxOpsPerWindow <= 0 || normalListMaxOpsPerWindow <= 0
           || normalCancelMaxOpsPerWindow <= 0 || cancelledRetentionSec <= 0L
-          || cancelledWarnThreshold <= 0L) {
+          || cancelledWarnThreshold <= 0L || maxAccountWindows <= 0) {
         throw new IllegalArgumentException("Invalid L092 guard policy");
       }
     }
 
+    public Policy(
+        int maxActiveListingsPerAccount, long pennyThreshold, long pennyListCooldownSec,
+        long pennyCancelCooldownSec, long windowSec, int pennyMaxOpsPerWindow,
+        int normalListMaxOpsPerWindow, int normalCancelMaxOpsPerWindow,
+        long cancelledRetentionSec, long cancelledWarnThreshold) {
+      this(maxActiveListingsPerAccount, pennyThreshold, pennyListCooldownSec,
+          pennyCancelCooldownSec, windowSec, pennyMaxOpsPerWindow,
+          normalListMaxOpsPerWindow, normalCancelMaxOpsPerWindow,
+          cancelledRetentionSec, cancelledWarnThreshold, DEFAULT_MAX_ACCOUNT_WINDOWS);
+    }
+
     public static Policy defaults() {
-      return new Policy(32, 100L, 10L, 10L, 60L, 4, 24, 12, 7L * 86_400L, 5_000L);
+      return new Policy(
+          32, 100L, 10L, 10L, 60L, 4, 24, 12, 7L * 86_400L, 5_000L,
+          DEFAULT_MAX_ACCOUNT_WINDOWS);
     }
   }
 
@@ -102,10 +119,20 @@ public final class L092_PennyFloodAndWindowGuard {
     final Deque<Long> normalCancelOps = new ArrayDeque<>();
     long lastPennyListSec = Long.MIN_VALUE;
     long lastPennyCancelSec = Long.MIN_VALUE;
+    volatile long lastActiveSec;
+
+    AccountWindow(long nowSec) {
+      this.lastActiveSec = nowSec;
+    }
   }
+
+  private record WindowSnapshot(long accountId, AccountWindow window, long lastActiveSec) {}
 
   private final Policy policy;
   private final ConcurrentHashMap<Long, AccountWindow> windows = new ConcurrentHashMap<>();
+  private final Object cleanupLock = new Object();
+  private final AtomicLong writeCounter = new AtomicLong();
+  private final AtomicLong lastCleanupSec = new AtomicLong(Long.MIN_VALUE);
   private final AtomicLong listAllowed = new AtomicLong();
   private final AtomicLong listQuotaDenied = new AtomicLong();
   private final AtomicLong listCooldownDenied = new AtomicLong();
@@ -174,8 +201,13 @@ public final class L092_PennyFloodAndWindowGuard {
       listQuotaDenied.incrementAndGet();
       return Decision.deny("ACCOUNT_QUOTA_EXCEEDED", 0L, activeListings, accountId);
     }
-    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow());
+    maybeCleanupWindows(nowSec, false);
+    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow(nowSec));
+    if (windows.size() > policy.maxAccountWindows()) {
+      maybeCleanupWindows(nowSec, true);
+    }
     synchronized (win) {
+      win.lastActiveSec = Math.max(win.lastActiveSec, nowSec);
       return evaluateListWindow(win, accountId, activeListings, price, nowSec);
     }
   }
@@ -196,8 +228,13 @@ public final class L092_PennyFloodAndWindowGuard {
   }
 
   public Decision checkAndRecordCancel(long accountId, long listingPrice, long nowSec) {
-    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow());
+    maybeCleanupWindows(nowSec, false);
+    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow(nowSec));
+    if (windows.size() > policy.maxAccountWindows()) {
+      maybeCleanupWindows(nowSec, true);
+    }
     synchronized (win) {
+      win.lastActiveSec = Math.max(win.lastActiveSec, nowSec);
       if (listingPrice <= policy.pennyThreshold()) {
         return evaluatePennyOp(win, accountId, 0L, nowSec, false);
       }
@@ -455,8 +492,88 @@ public final class L092_PennyFloodAndWindowGuard {
         searchesExecuted.get(), unoccludedMatches.get());
   }
 
+  public int trackedAccountWindowCount() {
+    return windows.size();
+  }
+
   public void resetState() {
     windows.clear();
+    writeCounter.set(0L);
+    lastCleanupSec.set(Long.MIN_VALUE);
+  }
+
+  private void maybeCleanupWindows(long nowSec, boolean forceCapacityCheck) {
+    long writes = writeCounter.incrementAndGet();
+    long prevCleanup = lastCleanupSec.get();
+    boolean intervalElapsed = prevCleanup == Long.MIN_VALUE
+        || nowSec < prevCleanup
+        || (nowSec - prevCleanup) >= CLEANUP_INTERVAL_SEC;
+    if (!forceCapacityCheck && !intervalElapsed && (writes % CLEANUP_WRITE_STRIDE) != 0L) {
+      return;
+    }
+    synchronized (cleanupLock) {
+      pruneExpiredWindows(nowSec);
+      if (windows.size() > policy.maxAccountWindows()) {
+        evictOldestWindows(windows.size() - policy.maxAccountWindows());
+      }
+      lastCleanupSec.set(nowSec);
+    }
+  }
+
+  private void pruneExpiredWindows(long nowSec) {
+    long ttlSec = Math.max(
+        policy.windowSec(),
+        Math.max(policy.pennyListCooldownSec(), policy.pennyCancelCooldownSec()));
+    for (Map.Entry<Long, AccountWindow> entry : windows.entrySet()) {
+      AccountWindow win = entry.getValue();
+      if ((nowSec - win.lastActiveSec) < ttlSec) {
+        continue;
+      }
+      synchronized (win) {
+        if ((nowSec - win.lastActiveSec) >= ttlSec) {
+          windows.remove(entry.getKey(), win);
+        }
+      }
+    }
+  }
+
+  private void evictOldestWindows(int toRemove) {
+    if (toRemove <= 1) {
+      evictSingleOldestWindow();
+      return;
+    }
+    List<WindowSnapshot> snapshots = new ArrayList<>(windows.size());
+    for (Map.Entry<Long, AccountWindow> entry : windows.entrySet()) {
+      AccountWindow win = entry.getValue();
+      snapshots.add(new WindowSnapshot(entry.getKey(), win, win.lastActiveSec));
+    }
+    snapshots.sort(Comparator.comparingLong(WindowSnapshot::lastActiveSec));
+    int removed = 0;
+    for (WindowSnapshot snap : snapshots) {
+      if (removed >= toRemove) {
+        break;
+      }
+      if (windows.remove(snap.accountId(), snap.window())) {
+        removed++;
+      }
+    }
+  }
+
+  private void evictSingleOldestWindow() {
+    Long oldestKey = null;
+    AccountWindow oldestWin = null;
+    long oldestSec = Long.MAX_VALUE;
+    for (Map.Entry<Long, AccountWindow> entry : windows.entrySet()) {
+      long activeSec = entry.getValue().lastActiveSec;
+      if (activeSec < oldestSec) {
+        oldestSec = activeSec;
+        oldestKey = entry.getKey();
+        oldestWin = entry.getValue();
+      }
+    }
+    if (oldestKey != null) {
+      windows.remove(oldestKey, oldestWin);
+    }
   }
 
   private void pruneExpired(Deque<Long> timestamps, long nowSec) {

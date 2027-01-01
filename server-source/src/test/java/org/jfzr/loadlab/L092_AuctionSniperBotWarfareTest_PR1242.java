@@ -219,16 +219,26 @@ public final class L092_AuctionSniperBotWarfareTest_PR1242 {
         && launchNormal.recordedToCleanBaseline(),
         "cold-start deal within normal range of configured base price allowed & recorded");
 
-    // 3. Cold-start extreme spike (50x over base price): safe-degrade warn, NOT recorded to clean baseline
-    DealEvaluation launchSpike = guard.validateAndRecordDeal(deal(
+    // 3. Cold-start moderate spike (6x over clean seed 1500 -> 9000): warn only, NOT recorded to clean baseline
+    DealEvaluation launchWarn = guard.validateAndRecordDeal(deal(
         903L, "New_Configured_Gem", "RARE", 0, 7005L, 7006L, 70050L, 70060L,
-        50_000L, 1, 1000L, "10.4.0.5", "10.4.0.6", "fp-n5", "fp-n6", 72_000L));
-    check(launchSpike.allowed() && launchSpike.decisionCode() == DecisionCode.COLD_START_WARN,
-        "cold-start extreme spike safely degrades to COLD_START_WARN");
-    check(!launchSpike.recordedToCleanBaseline(),
+        9_000L, 1, 1000L, "10.4.0.5", "10.4.0.6", "fp-n5", "fp-n6", 72_000L));
+    check(launchWarn.allowed() && launchWarn.decisionCode() == DecisionCode.COLD_START_WARN,
+        "cold-start 6x spike between warn and hard-block triggers COLD_START_WARN");
+    check(!launchWarn.recordedToCleanBaseline(),
+        "cold-start warn spike must not pollute clean baseline");
+
+    // 4. Cold-start extreme spike (50x over base / 33x over seed): hard-blocked, NOT recorded
+    DealEvaluation launchExtreme = guard.validateAndRecordDeal(deal(
+        904L, "New_Configured_Gem", "RARE", 0, 7007L, 7008L, 70070L, 70080L,
+        50_000L, 1, 1000L, "10.4.0.7", "10.4.0.8", "fp-n7", "fp-n8", 73_000L));
+    check(!launchExtreme.allowed()
+        && launchExtreme.decisionCode() == DecisionCode.BLOCK_COLD_START_EXTREME_PRICE,
+        "cold-start extreme spike >= hardBlockPriceRatio must be hard-blocked");
+    check(!launchExtreme.recordedToCleanBaseline(),
         "cold-start extreme spike must not pollute clean baseline");
     check(guard.cleanSampleCount("New_Configured_Gem", "RARE", 0) == 1,
-        "clean sample count stays 1 after cold-start spike");
+        "clean sample count stays 1 after cold-start spikes");
   }
 
   private static void testNormalTradesBucketingAndVanillaTaxConservation() {

@@ -9,7 +9,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -21,6 +21,12 @@ public final class L092_WashTradeAntiPoisonGuard {
   public static final String HARD_BLOCK_RATIO_PROP = "jfzr.redteam.l092.hardBlockPriceRatio";
   public static final String PAIR_WINDOW_MS_PROP = "jfzr.redteam.l092.pairWindowMs";
   public static final String PAIR_BLOCK_THRESHOLD_PROP = "jfzr.redteam.l092.pairBlockThreshold";
+  public static final String PAIR_ANOMALY_RATIO_PROP = "jfzr.redteam.l092.pairAnomalyRatio";
+  public static final String COLD_START_MAX_UNIT_PRICE_PROP =
+      "jfzr.redteam.l092.coldStartMaxUnitPrice";
+  public static final String BUCKET_TTL_MS_PROP = "jfzr.redteam.l092.bucketTtlMs";
+  public static final String MAX_BUCKETS_PROP = "jfzr.redteam.l092.maxBuckets";
+  public static final String MAX_PAIR_WINDOWS_PROP = "jfzr.redteam.l092.maxPairWindows";
 
   private static final int DEFAULT_WINDOW_SIZE = 20;
   private static final double DEFAULT_TRIM_FRACTION = 0.10;
@@ -31,6 +37,13 @@ public final class L092_WashTradeAntiPoisonGuard {
   private static final long DEFAULT_PAIR_WINDOW_MS = 600_000L;
   private static final int DEFAULT_PAIR_BLOCK_THRESHOLD = 3;
   private static final int DEFAULT_SAME_ORIGIN_PAIR_THRESHOLD = 2;
+  private static final double DEFAULT_PAIR_ANOMALY_RATIO = 3.0;
+  private static final long DEFAULT_COLD_START_MAX_UNIT_PRICE = 10_000_000L;
+  private static final long DEFAULT_BUCKET_TTL_MS = 12L * 3_600_000L;
+  private static final int DEFAULT_MAX_BUCKETS = 4096;
+  private static final int DEFAULT_MAX_PAIR_WINDOWS = 8192;
+  private static final long CLEANUP_INTERVAL_MS = 60_000L;
+  private static final int CLEANUP_WRITE_STRIDE = 256;
   private static final int MAX_PAIR_EVENTS_RETAINED = 64;
 
   private static final L092_WashTradeAntiPoisonGuard DEFAULT_INSTANCE =
@@ -43,6 +56,7 @@ public final class L092_WashTradeAntiPoisonGuard {
     WARN_PRICE_DEVIATION,
     BLOCK_SAME_ACCOUNT,
     BLOCK_EXTREME_PRICE,
+    BLOCK_COLD_START_EXTREME_PRICE,
     BLOCK_PAIR_WASH_TRADE,
     BLOCK_SAME_ORIGIN_WASH_TRADE
   }
@@ -50,7 +64,9 @@ public final class L092_WashTradeAntiPoisonGuard {
   public record Config(
       int windowSize, double trimFraction, int minCleanSamples, double cleanBaselineMaxRatio,
       double warnPriceRatio, double hardBlockPriceRatio, long pairWindowMs,
-      int pairBlockThreshold, int sameOriginPairBlockThreshold) {
+      int pairBlockThreshold, int sameOriginPairBlockThreshold,
+      double pairAnomalyRatio, long coldStartMaxUnitPrice,
+      long bucketTtlMs, int maxBuckets, int maxPairWindows) {
 
     public Config {
       if (windowSize < 1 || minCleanSamples < 1) {
@@ -59,12 +75,26 @@ public final class L092_WashTradeAntiPoisonGuard {
       if (!Double.isFinite(trimFraction) || trimFraction < 0.0 || trimFraction >= 0.45) {
         throw new IllegalArgumentException("trimFraction must be in [0.0, 0.45)");
       }
-      if (cleanBaselineMaxRatio < 1.0 || warnPriceRatio < 1.0 || hardBlockPriceRatio < 1.0) {
+      if (cleanBaselineMaxRatio < 1.0 || warnPriceRatio < 1.0
+          || hardBlockPriceRatio < 1.0 || pairAnomalyRatio < 1.0) {
         throw new IllegalArgumentException("price ratios must be >= 1.0");
       }
       if (pairWindowMs < 1L || pairBlockThreshold < 2 || sameOriginPairBlockThreshold < 1) {
         throw new IllegalArgumentException("invalid pair window or threshold configuration");
       }
+      if (coldStartMaxUnitPrice < 1L || bucketTtlMs < 1L || maxBuckets < 1 || maxPairWindows < 1) {
+        throw new IllegalArgumentException("invalid cold-start ceiling, TTL, or capacity limits");
+      }
+    }
+
+    public Config(
+        int windowSize, double trimFraction, int minCleanSamples, double cleanBaselineMaxRatio,
+        double warnPriceRatio, double hardBlockPriceRatio, long pairWindowMs,
+        int pairBlockThreshold, int sameOriginPairBlockThreshold) {
+      this(windowSize, trimFraction, minCleanSamples, cleanBaselineMaxRatio, warnPriceRatio,
+          hardBlockPriceRatio, pairWindowMs, pairBlockThreshold, sameOriginPairBlockThreshold,
+          DEFAULT_PAIR_ANOMALY_RATIO, DEFAULT_COLD_START_MAX_UNIT_PRICE,
+          DEFAULT_BUCKET_TTL_MS, DEFAULT_MAX_BUCKETS, DEFAULT_MAX_PAIR_WINDOWS);
     }
 
     public static Config defaults() {
@@ -72,7 +102,9 @@ public final class L092_WashTradeAntiPoisonGuard {
           DEFAULT_WINDOW_SIZE, DEFAULT_TRIM_FRACTION, DEFAULT_MIN_CLEAN_SAMPLES,
           DEFAULT_CLEAN_BASELINE_MAX_RATIO, DEFAULT_WARN_PRICE_RATIO,
           DEFAULT_HARD_BLOCK_PRICE_RATIO, DEFAULT_PAIR_WINDOW_MS,
-          DEFAULT_PAIR_BLOCK_THRESHOLD, DEFAULT_SAME_ORIGIN_PAIR_THRESHOLD);
+          DEFAULT_PAIR_BLOCK_THRESHOLD, DEFAULT_SAME_ORIGIN_PAIR_THRESHOLD,
+          DEFAULT_PAIR_ANOMALY_RATIO, DEFAULT_COLD_START_MAX_UNIT_PRICE,
+          DEFAULT_BUCKET_TTL_MS, DEFAULT_MAX_BUCKETS, DEFAULT_MAX_PAIR_WINDOWS);
     }
 
     public static Config fromSystemProperties() {
@@ -80,10 +112,17 @@ public final class L092_WashTradeAntiPoisonGuard {
       double block = parseDoubleProp(HARD_BLOCK_RATIO_PROP, DEFAULT_HARD_BLOCK_PRICE_RATIO);
       long windowMs = parseLongProp(PAIR_WINDOW_MS_PROP, DEFAULT_PAIR_WINDOW_MS);
       int pairLimit = (int) parseLongProp(PAIR_BLOCK_THRESHOLD_PROP, DEFAULT_PAIR_BLOCK_THRESHOLD);
+      double pairRatio = parseDoubleProp(PAIR_ANOMALY_RATIO_PROP, DEFAULT_PAIR_ANOMALY_RATIO);
+      long coldCeiling = parseLongProp(
+          COLD_START_MAX_UNIT_PRICE_PROP, DEFAULT_COLD_START_MAX_UNIT_PRICE);
+      long bucketTtl = parseLongProp(BUCKET_TTL_MS_PROP, DEFAULT_BUCKET_TTL_MS);
+      int maxBuckets = (int) parseLongProp(MAX_BUCKETS_PROP, DEFAULT_MAX_BUCKETS);
+      int maxPairs = (int) parseLongProp(MAX_PAIR_WINDOWS_PROP, DEFAULT_MAX_PAIR_WINDOWS);
       return new Config(
           DEFAULT_WINDOW_SIZE, DEFAULT_TRIM_FRACTION, DEFAULT_MIN_CLEAN_SAMPLES,
           DEFAULT_CLEAN_BASELINE_MAX_RATIO, warn, block, windowMs,
-          Math.max(2, pairLimit), DEFAULT_SAME_ORIGIN_PAIR_THRESHOLD);
+          Math.max(2, pairLimit), DEFAULT_SAME_ORIGIN_PAIR_THRESHOLD,
+          pairRatio, coldCeiling, bucketTtl, Math.max(1, maxBuckets), Math.max(1, maxPairs));
     }
   }
 
@@ -125,10 +164,23 @@ public final class L092_WashTradeAntiPoisonGuard {
 
   private record PairStats(int dealCount, boolean bidirectional) {}
 
+  private static final class PriceBucket {
+    final Deque<Long> samples = new ArrayDeque<>();
+    long lastUpdatedMs;
+
+    PriceBucket(long nowMs) {
+      this.lastUpdatedMs = nowMs;
+    }
+  }
+
   private final Config config;
   private final Object lock = new Object();
-  private final Map<String, Deque<Long>> cleanPriceBuckets = new HashMap<>();
-  private final Map<String, Deque<PairEvent>> pairWindows = new HashMap<>();
+  private final LinkedHashMap<String, PriceBucket> cleanPriceBuckets =
+      new LinkedHashMap<>(16, 0.75f, true);
+  private final LinkedHashMap<String, Deque<PairEvent>> pairWindows =
+      new LinkedHashMap<>(16, 0.75f, true);
+  private long lastCleanupMs = Long.MIN_VALUE;
+  private int writesSinceCleanup;
 
   public L092_WashTradeAntiPoisonGuard() {
     this(Config.defaults());
@@ -154,26 +206,35 @@ public final class L092_WashTradeAntiPoisonGuard {
     boolean sameOrigin = isSameOrigin(request);
 
     synchronized (lock) {
+      maybeEvictExpired(now);
       if (isSameAccount(request)) {
         return buildResult(request, bucketKey, unitPrice, false, DecisionCode.BLOCK_SAME_ACCOUNT,
             0L, 1.0, 0, false, sameOrigin, false, now);
       }
 
       PairStats pairStats = recordAndInspectPair(request, now);
-      Deque<Long> cleanHistory = cleanPriceBuckets.get(bucketKey);
+      PriceBucket bucket = getActiveBucket(bucketKey, now);
+      Deque<Long> cleanHistory = bucket == null ? null : bucket.samples;
       int cleanCount = cleanHistory == null ? 0 : cleanHistory.size();
       boolean coldStart = cleanCount < config.minCleanSamples();
-      long referencePrice = resolveReferencePrice(cleanHistory, coldStart, request.configuredBasePrice());
+      long referencePrice = resolveReferencePrice(cleanHistory, request.configuredBasePrice());
       double ratio = computePriceRatio(unitPrice, referencePrice);
 
-      DecisionCode decision = decide(coldStart, referencePrice, ratio, pairStats, sameOrigin);
+      DecisionCode decision = decide(
+          coldStart, unitPrice, referencePrice, ratio, pairStats, sameOrigin);
+      long reportedRef = referencePrice;
+      double reportedRatio = ratio;
+      if (decision == DecisionCode.BLOCK_COLD_START_EXTREME_PRICE && referencePrice <= 0L) {
+        reportedRef = config.coldStartMaxUnitPrice();
+        reportedRatio = (double) unitPrice / (double) reportedRef;
+      }
       boolean allowed = isAllowedDecision(decision);
-      boolean shouldRecordClean = shouldAppendCleanSample(decision, coldStart, referencePrice, ratio);
+      boolean shouldRecordClean = shouldAppendCleanSample(decision, referencePrice, ratio);
       if (shouldRecordClean) {
-        appendCleanPrice(bucketKey, unitPrice);
+        appendCleanPrice(bucketKey, unitPrice, now);
       }
       return buildResult(request, bucketKey, unitPrice, allowed, decision,
-          referencePrice, ratio, pairStats.dealCount(), pairStats.bidirectional(),
+          reportedRef, reportedRatio, pairStats.dealCount(), pairStats.bidirectional(),
           sameOrigin, shouldRecordClean, now);
     }
   }
@@ -201,34 +262,46 @@ public final class L092_WashTradeAntiPoisonGuard {
   public long currentReferenceMedian(String itemId, String grade, int enhanceLevel) {
     String key = itemId.trim() + "|" + normalizeToken(grade, "COMMON") + "|+" + Math.max(0, enhanceLevel);
     synchronized (lock) {
-      Deque<Long> samples = cleanPriceBuckets.get(key);
-      if (samples == null || samples.isEmpty()) {
+      PriceBucket bucket = cleanPriceBuckets.get(key);
+      if (bucket == null || bucket.samples.isEmpty()) {
         return 0L;
       }
-      return computeTrimmedMedian(samples, config.trimFraction());
+      return computeTrimmedMedian(bucket.samples, config.trimFraction());
     }
   }
 
   public int cleanSampleCount(String itemId, String grade, int enhanceLevel) {
     String key = itemId.trim() + "|" + normalizeToken(grade, "COMMON") + "|+" + Math.max(0, enhanceLevel);
     synchronized (lock) {
-      Deque<Long> samples = cleanPriceBuckets.get(key);
-      return samples == null ? 0 : samples.size();
+      PriceBucket bucket = cleanPriceBuckets.get(key);
+      return bucket == null ? 0 : bucket.samples.size();
+    }
+  }
+
+  public int cleanBucketCount() {
+    synchronized (lock) {
+      return cleanPriceBuckets.size();
+    }
+  }
+
+  public int pairWindowCount() {
+    synchronized (lock) {
+      return pairWindows.size();
     }
   }
 
   private DecisionCode decide(
-      boolean coldStart, long referencePrice, double ratio, PairStats pairStats, boolean sameOrigin) {
-    int effectivePairLimit = sameOrigin
-        ? config.sameOriginPairBlockThreshold()
-        : config.pairBlockThreshold();
-    if (pairStats.dealCount() >= effectivePairLimit) {
-      return sameOrigin
-          ? DecisionCode.BLOCK_SAME_ORIGIN_WASH_TRADE
-          : DecisionCode.BLOCK_PAIR_WASH_TRADE;
+      boolean coldStart, long unitPrice, long referencePrice, double ratio,
+      PairStats pairStats, boolean sameOrigin) {
+    if (sameOrigin && pairStats.dealCount() >= config.sameOriginPairBlockThreshold()) {
+      return DecisionCode.BLOCK_SAME_ORIGIN_WASH_TRADE;
+    }
+    if (!sameOrigin && pairStats.dealCount() >= config.pairBlockThreshold()
+        && isHighRiskPair(pairStats, referencePrice, ratio)) {
+      return DecisionCode.BLOCK_PAIR_WASH_TRADE;
     }
     if (coldStart) {
-      return decideColdStart(referencePrice, ratio);
+      return decideColdStart(unitPrice, referencePrice, ratio, sameOrigin);
     }
     if (ratio >= config.hardBlockPriceRatio()) {
       return DecisionCode.BLOCK_EXTREME_PRICE;
@@ -242,9 +315,26 @@ public final class L092_WashTradeAntiPoisonGuard {
     return DecisionCode.ALLOWED;
   }
 
-  private DecisionCode decideColdStart(long referencePrice, double ratio) {
+  private boolean isHighRiskPair(PairStats pairStats, long referencePrice, double ratio) {
+    if (pairStats.bidirectional()) {
+      return true;
+    }
+    return referencePrice > 0L && ratio >= config.pairAnomalyRatio();
+  }
+
+  private DecisionCode decideColdStart(
+      long unitPrice, long referencePrice, double ratio, boolean sameOrigin) {
     if (referencePrice <= 0L) {
+      if (unitPrice >= config.coldStartMaxUnitPrice()) {
+        return DecisionCode.BLOCK_COLD_START_EXTREME_PRICE;
+      }
       return DecisionCode.COLD_START_SEED;
+    }
+    if (ratio >= config.hardBlockPriceRatio()) {
+      return DecisionCode.BLOCK_COLD_START_EXTREME_PRICE;
+    }
+    if (sameOrigin && ratio >= config.warnPriceRatio()) {
+      return DecisionCode.BLOCK_SAME_ORIGIN_WASH_TRADE;
     }
     if (ratio >= config.warnPriceRatio()) {
       return DecisionCode.COLD_START_WARN;
@@ -253,7 +343,7 @@ public final class L092_WashTradeAntiPoisonGuard {
   }
 
   private boolean shouldAppendCleanSample(
-      DecisionCode decision, boolean coldStart, long referencePrice, double ratio) {
+      DecisionCode decision, long referencePrice, double ratio) {
     if (decision == DecisionCode.ALLOWED) {
       return ratio <= config.cleanBaselineMaxRatio();
     }
@@ -263,25 +353,39 @@ public final class L092_WashTradeAntiPoisonGuard {
     return false;
   }
 
-  private long resolveReferencePrice(
-      Deque<Long> cleanHistory, boolean coldStart, long configuredBasePrice) {
-    if (!coldStart && cleanHistory != null && !cleanHistory.isEmpty()) {
+  private long resolveReferencePrice(Deque<Long> cleanHistory, long configuredBasePrice) {
+    if (cleanHistory != null && !cleanHistory.isEmpty()) {
       return computeTrimmedMedian(cleanHistory, config.trimFraction());
     }
     if (configuredBasePrice > 0L) {
       return configuredBasePrice;
     }
-    if (cleanHistory != null && !cleanHistory.isEmpty()) {
-      return computeTrimmedMedian(cleanHistory, config.trimFraction());
-    }
     return 0L;
+  }
+
+  private PriceBucket getActiveBucket(String bucketKey, long now) {
+    PriceBucket bucket = cleanPriceBuckets.get(bucketKey);
+    if (bucket != null && isBucketExpired(bucket, now)) {
+      cleanPriceBuckets.remove(bucketKey);
+      return null;
+    }
+    return bucket;
+  }
+
+  private boolean isBucketExpired(PriceBucket bucket, long now) {
+    return bucket.samples.isEmpty() || (now - bucket.lastUpdatedMs) >= config.bucketTtlMs();
   }
 
   private PairStats recordAndInspectPair(DealRequest request, long now) {
     String pairKey = canonicalPairKey(request.sellerAccountId(), request.buyerAccountId());
-    Deque<PairEvent> events = pairWindows.computeIfAbsent(pairKey, ignored -> new ArrayDeque<>());
+    Deque<PairEvent> events = pairWindows.get(pairKey);
+    if (events == null) {
+      ensurePairCapacity(now);
+      events = new ArrayDeque<>();
+      pairWindows.put(pairKey, events);
+    }
     long cutoff = now - config.pairWindowMs();
-    while (!events.isEmpty() && events.peekFirst().timestampMs() < cutoff) {
+    while (!events.isEmpty() && events.peekFirst().timestampMs() <= cutoff) {
       events.pollFirst();
     }
     events.addLast(new PairEvent(now, request.sellerAccountId(), request.buyerAccountId()));
@@ -301,11 +405,75 @@ public final class L092_WashTradeAntiPoisonGuard {
     return new PairStats(events.size(), hasForward && hasReverse);
   }
 
-  private void appendCleanPrice(String bucketKey, long unitPrice) {
-    Deque<Long> window = cleanPriceBuckets.computeIfAbsent(bucketKey, ignored -> new ArrayDeque<>());
-    window.addLast(unitPrice);
-    while (window.size() > config.windowSize()) {
-      window.pollFirst();
+  private void appendCleanPrice(String bucketKey, long unitPrice, long now) {
+    PriceBucket bucket = cleanPriceBuckets.get(bucketKey);
+    if (bucket == null) {
+      ensureBucketCapacity(now);
+      bucket = new PriceBucket(now);
+      cleanPriceBuckets.put(bucketKey, bucket);
+    }
+    bucket.samples.addLast(unitPrice);
+    bucket.lastUpdatedMs = now;
+    while (bucket.samples.size() > config.windowSize()) {
+      bucket.samples.pollFirst();
+    }
+  }
+
+  private void maybeEvictExpired(long now) {
+    writesSinceCleanup++;
+    boolean intervalElapsed = lastCleanupMs == Long.MIN_VALUE
+        || now < lastCleanupMs
+        || (now - lastCleanupMs) >= CLEANUP_INTERVAL_MS;
+    if (!intervalElapsed && writesSinceCleanup < CLEANUP_WRITE_STRIDE) {
+      return;
+    }
+    pruneExpiredBuckets(now);
+    pruneExpiredPairs(now);
+    lastCleanupMs = now;
+    writesSinceCleanup = 0;
+  }
+
+  private void pruneExpiredBuckets(long now) {
+    Iterator<Map.Entry<String, PriceBucket>> it = cleanPriceBuckets.entrySet().iterator();
+    while (it.hasNext()) {
+      if (isBucketExpired(it.next().getValue(), now)) {
+        it.remove();
+      }
+    }
+  }
+
+  private void pruneExpiredPairs(long now) {
+    long cutoff = now - config.pairWindowMs();
+    Iterator<Map.Entry<String, Deque<PairEvent>>> it = pairWindows.entrySet().iterator();
+    while (it.hasNext()) {
+      Deque<PairEvent> events = it.next().getValue();
+      if (events.isEmpty() || events.peekLast().timestampMs() <= cutoff) {
+        it.remove();
+      }
+    }
+  }
+
+  private void ensureBucketCapacity(long now) {
+    if (cleanPriceBuckets.size() < config.maxBuckets()) {
+      return;
+    }
+    pruneExpiredBuckets(now);
+    evictEldest(cleanPriceBuckets, config.maxBuckets() - 1);
+  }
+
+  private void ensurePairCapacity(long now) {
+    if (pairWindows.size() < config.maxPairWindows()) {
+      return;
+    }
+    pruneExpiredPairs(now);
+    evictEldest(pairWindows, config.maxPairWindows() - 1);
+  }
+
+  private static <K, V> void evictEldest(LinkedHashMap<K, V> map, int targetSize) {
+    Iterator<Map.Entry<K, V>> it = map.entrySet().iterator();
+    while (map.size() > targetSize && it.hasNext()) {
+      it.next();
+      it.remove();
     }
   }
 
