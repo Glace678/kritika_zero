@@ -235,7 +235,9 @@ public final class SpecialAttackStateService {
   }
 
   public static SessionSnapshot loadSnapshot(P12WaveStateDao stateDao, int characterId) {
-    return loadSnapshot(stateDao, characterId, System.currentTimeMillis());
+    SocialBody.require(stateDao != null && characterId > 0, "invalid snapshot target");
+    ensureSchemaPreCommitted(stateDao);
+    return stateDao.runRead(conn -> readRow(conn, characterId));
   }
 
   public static SessionSnapshot loadSnapshot(
