@@ -221,6 +221,30 @@ final class HomesteadInventoryBridge {
     execSavepoint(connection, "RELEASE SAVEPOINT " + name);
   }
 
+  static void grantHomesteadReward(
+      Connection connection,
+      Phase9Endgame ctx,
+      String itemId,
+      String tabCode,
+      String grade,
+      int count)
+      throws Exception {
+    Phase9Endgame.require(ctx != null && itemId != null && !itemId.isBlank() && count > 0);
+    if (!itemId.startsWith("P9_") && hasRedeemableLegacySchema(connection)) {
+      grantItem(connection, ctx.who, itemId, tabCode, grade, count);
+      return;
+    }
+    ctx.credit(connection, itemId, count);
+    grantItem(connection, ctx.who, itemId, tabCode, grade, count);
+  }
+
+  private static boolean hasRedeemableLegacySchema(Connection connection) throws SQLException {
+    return hasTable(connection, "ItemInfo")
+        && hasTable(connection, "inventory_tab_map")
+        && hasTable(connection, "character_inventory")
+        && hasTable(connection, "character_inventory_expansion");
+  }
+
   static void grantItem(
       Connection connection, long owner, String itemId, String tabCode, String grade, int count)
       throws Exception {
