@@ -1310,7 +1310,6 @@ public final class FairPlayReportBridge {
       }
       var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
       FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
-      FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
       boolean enforceBan =
           Boolean.getBoolean("jfzr.p9.fairplayEnforce")
               && ServerTuning.factor(db, "enforce") >= 0.5;
@@ -1413,7 +1412,6 @@ public final class FairPlayReportBridge {
         var engine =
             FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
         decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
-        FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
         try {
           FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
         } catch (Exception failure) {
@@ -2044,11 +2042,27 @@ public final class FairPlayReportBridge {
   }
 
   public static FairPlayEnforcementEngine.Policy policyFromSnapshot(Map<String, Double> snapshot) {
-    return new FairPlayEnforcementEngine.Policy(
-        snapshot.getOrDefault("observe", 30.0),
-        snapshot.getOrDefault("correct", 60.0),
-        snapshot.getOrDefault("quarantine", 85.0),
-        snapshot.getOrDefault("suspend", 100.0),
-        30000);
+    if (snapshot == null) {
+      log.warn("[fairplay] null policy snapshot, falling back to Policy.standard()");
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    Double observeObj = snapshot.get("observe");
+    Double correctObj = snapshot.get("correct");
+    Double quarantineObj = snapshot.get("quarantine");
+    Double suspendObj = snapshot.get("suspend");
+    double observe = observeObj != null ? observeObj : 30.0;
+    double correct = correctObj != null ? correctObj : 60.0;
+    double quarantine = quarantineObj != null ? quarantineObj : 85.0;
+    double suspend = suspendObj != null ? suspendObj : 100.0;
+    if (!isValidPolicyThresholds(observe, correct, quarantine, suspend)) {
+      log.warn(
+          "[fairplay] invalid policy snapshot thresholds observe={} correct={} quarantine={} suspend={}, falling back to Policy.standard()",
+          observe,
+          correct,
+          quarantine,
+          suspend);
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    return new FairPlayEnforcementEngine.Policy(observe, correct, quarantine, suspend, 30000);
   }
 }
