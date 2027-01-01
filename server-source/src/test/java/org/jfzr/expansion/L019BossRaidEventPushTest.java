@@ -71,7 +71,8 @@ public final class L019BossRaidEventPushTest {
     test05ThreeAudienceIsolationAndPayloadCopy();
     test06PeriodicWarningAndDeduplicationWithClock();
     test07RaidEventListenerBridgeAndFaultIsolation();
-    System.out.println("PASS: L019BossRaidEventPushTest (all 7 deterministic test groups)");
+    test08ScheduledBoundariesAndTerminalStatusFiltering();
+    System.out.println("PASS: L019BossRaidEventPushTest (all 8 deterministic test groups)");
   }
 
   private static void test01WorldBoss0xD479ByteTable() {
@@ -514,6 +515,86 @@ public final class L019BossRaidEventPushTest {
       dispatcher.close();
       RaidInstanceService.setEventListener(savedOriginal);
     }
+  }
+
+  private static void test08ScheduledBoundariesAndTerminalStatusFiltering() throws Exception {
+    SessionManager sessions = new SessionManager();
+    sessions.add(newSession("s1", Stage.GAME, 101, true, false));
+
+    long windowStart = 1_750_010_000L;
+    long windowEnd = 1_750_013_600L;
+    AtomicReference<Optional<WorldBossService.BossInstance>> bossRef =
+        new AtomicReference<>(Optional.empty());
+    List<Packet> sent = new ArrayList<>();
+
+    WorldBossAndEventPushDispatcher dispatcher =
+        new WorldBossAndEventPushDispatcher(
+            null,
+            sessions,
+            (s, p) -> sent.add(p),
+            Clock.fixed(Instant.ofEpochSecond(windowStart - 300L), ZoneOffset.UTC),
+            SERVER_ZONE,
+            5_000L,
+            new long[] {300L, 60L},
+            gid -> Set.of(),
+            rs -> Set.of(),
+            now -> bossRef.get(),
+            List::of);
+
+    java.lang.reflect.Method classify =
+        WorldBossAndEventPushDispatcher.class.getDeclaredMethod(
+            "classifyWorldBossStage", WorldBossService.BossInstance.class, Instant.class);
+    classify.setAccessible(true);
+
+    // ENDED / CANCELLED / DEFEATED must never emit warnings or open broadcasts
+    for (String nonActiveStatus : List.of("ENDED", "CANCELLED", "DEFEATED")) {
+      WorldBossService.BossInstance inst =
+          bossInstance(90L, nonActiveStatus, 5_000_000L, windowStart, windowEnd);
+      bossRef.set(Optional.of(inst));
+      for (long ts : new long[] {windowStart - 300L, windowStart - 60L, windowStart}) {
+        Instant sample = Instant.ofEpochSecond(ts);
+        checkEquals(
+            null,
+            classify.invoke(dispatcher, inst, sample),
+            nonActiveStatus + " at epoch=" + ts + " must classify as null");
+        dispatcher.pollAndDispatch(sample);
+        checkEquals(
+            0,
+            sent.size(),
+            nonActiveStatus + " at epoch=" + ts + " must not push world boss frame");
+      }
+    }
+
+    // Raw SCHEDULED status at windowStart must not mis-fire pre-spawn warning
+    WorldBossService.BossInstance rawScheduled =
+        bossInstance(91L, "SCHEDULED", 5_000_000L, windowStart, windowEnd);
+    checkEquals(
+        null,
+        classify.invoke(dispatcher, rawScheduled, Instant.ofEpochSecond(windowStart)),
+        "Raw SCHEDULED at windowStart must classify as null");
+
+    // Exact T-5m / T-1m / windowStart boundaries on ACTIVE instance (effectiveStatus=SCHEDULED -> ACTIVE)
+    WorldBossService.BossInstance scheduled =
+        bossInstance(92L, "ACTIVE", 5_000_000L, windowStart, windowEnd);
+    bossRef.set(Optional.of(scheduled));
+
+    dispatcher.pollAndDispatch(Instant.ofEpochSecond(windowStart - 300L));
+    checkEquals(1, sent.size(), "Boundary T-5m (remaining=300) emits once");
+    sent.clear();
+
+    dispatcher.pollAndDispatch(Instant.ofEpochSecond(windowStart - 61L));
+    checkEquals(0, sent.size(), "Boundary remaining=61 stays in WARN_300 and deduplicates");
+
+    dispatcher.pollAndDispatch(Instant.ofEpochSecond(windowStart - 60L));
+    checkEquals(1, sent.size(), "Boundary T-1m (remaining=60) emits once");
+    sent.clear();
+
+    dispatcher.pollAndDispatch(Instant.ofEpochSecond(windowStart - 1L));
+    checkEquals(0, sent.size(), "Boundary remaining=1 stays in WARN_60 and deduplicates");
+
+    dispatcher.pollAndDispatch(Instant.ofEpochSecond(windowStart));
+    checkEquals(1, sent.size(), "Boundary nowSec==windowStart transitions to ACTIVE and emits once");
+    checkEquals(0xD479, sent.get(0).opcode(), "Boundary ACTIVE transition emits 0xD479");
   }
 
   private static Session newSession(
