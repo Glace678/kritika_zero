@@ -88,6 +88,8 @@ def run_static_cross_audit(
     """Run all static cross-checks and return (sorted_findings, heatmap)."""
     findings: List[AuditFinding] = []
     rel = lambda path: _rel_path(path, repo_root)
+    catalog_path = resources_dir / "p12_s2c_catalog.tsv"
+    findings.extend(audit_catalog_duplicates(catalog, rel(catalog_path)))
     xml_path = resources_dir / "native_structured_schema.xml"
     findings.extend(audit_xml_against_catalog(catalog.schemas, xml_protocols, rel(xml_path)))
     if protocol_java_dir.is_dir():
@@ -113,6 +115,23 @@ def run_static_cross_audit(
         for idx, item in enumerate(findings, 1)
     ]
     return numbered, build_heatmap(numbered)
+
+
+def audit_catalog_duplicates(catalog: CatalogLoadResult, catalog_rel_path: str) -> List[AuditFinding]:
+    """Emit structured findings for duplicate opcodes detected in p12_s2c_catalog.tsv."""
+    findings: List[AuditFinding] = []
+    for dup in catalog.duplicate_opcodes:
+        spec_note = "identical field_spec" if dup.field_spec_match else "conflicting field_spec"
+        findings.append(
+            AuditFinding(
+                "", dup.severity, dup.category, catalog_rel_path, dup.duplicate_line,
+                dup.opcode, dup.message_name, "$opcode", None, None,
+                f"unique opcode {dup.opcode} (first L{dup.first_line}, onpacket_va={dup.first_onpacket_va})",
+                f"duplicate L{dup.duplicate_line} (onpacket_va={dup.duplicate_onpacket_va}, retained L{dup.retained_line}={dup.retained_onpacket_va})",
+                f"Duplicate opcode {dup.opcode} ({dup.message_name}) at L{dup.first_line} and L{dup.duplicate_line} with {spec_note}",
+            )
+        )
+    return findings
 
 
 def audit_xml_against_catalog(
