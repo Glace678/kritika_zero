@@ -89,6 +89,7 @@ class ExtractedEconomyRules:
     light_enhance_rate_bonus: float
     sources: list[SourceExtractionRecord]
     auxiliary_sources: list[SourceExtractionRecord]
+    artifact_disassemble_jackpot_rates: dict[str, float] = field(default_factory=dict)
 
     def get_sell_price(self, item_level: int, item_grade: str, price_category: str) -> int:
         if price_category == "EQUIPMENT":
@@ -299,6 +300,29 @@ def _parse_disassemble_fee_lua(text: str) -> dict[str, float]:
     return {k: float(v) for k, v in re.findall(pattern, text, re.S)}
 
 
+def _parse_disassemble_jackpot_rates(text: str) -> tuple[float, dict[str, float]]:
+    """Extract standard disassemble jackpot rate (ignoring TreasureBox/Cash branches) and artifact rates."""
+    std_match = re.search(
+        r'if\s+rand\s*<\s*([0-9.]+)\s+then\s+result\s*=\s*result\s*\.\.\s*"_Jackpot"',
+        text,
+    )
+    standard_rate = float(std_match.group(1)) if std_match else 0.05
+    artifact_rates: dict[str, float] = {}
+    art_block = re.search(
+        r'string\.find\(inputItemId,\s*"ARTIFACT"\).*?(?=elseif\s+string\.find\(inputItemId,|\Z)',
+        text,
+        re.S,
+    )
+    if art_block:
+        art_pattern = (
+            r'result\s*=\s*"Break_([A-Z]+)(?:_[A-Z]+)?_(?:Artifact|SUB)_01";\s*'
+            r'if\s+rand\s*>\s*1\s*-\s*([0-9.]+)\s+then\s+result\s*=\s*result\s*\.\.\s*"_Jackpot"'
+        )
+        for grade_key, rate_str in re.findall(art_pattern, art_block.group(0)):
+            artifact_rates.setdefault(grade_key, float(rate_str))
+    return standard_rate, artifact_rates
+
+
 def _extract_source_record(repo_root: Path, name: str, rel_path: str) -> tuple[SourceExtractionRecord, str]:
     full_path = repo_root / rel_path
     if not full_path.is_file():
@@ -320,8 +344,12 @@ def _summarize_source(name: str, text: str) -> dict[str, object]:
     if name == "GetDisassembleFee.lua":
         return {"has_min_fee_1": "math.max( 1, disassembleFee )" in text, "factor": 0.3}
     if name == "GetDisassembleOutputId.lua":
-        m = re.search(r"rand\s*<\s*([0-9.]+)", text)
-        return {"jackpot_threshold": float(m.group(1)) if m else 0.05, "lines": len(text.splitlines())}
+        jackpot_rate, artifact_rates = _parse_disassemble_jackpot_rates(text)
+        return {
+            "jackpot_threshold": jackpot_rate,
+            "artifact_jackpot_grades": len(artifact_rates),
+            "lines": len(text.splitlines()),
+        }
     if name == "Enhance.lua":
         factors, light_fee, light_rate = _parse_enhance_lua(text)
         return {"artifact_levels": len(factors), "light_enhance_fee": light_fee, "light_rate": light_rate}
@@ -368,8 +396,9 @@ def extract_economy_rules(repo_root: str | Path) -> ExtractedEconomyRules:
     rates, equip_prices, common_prices = _parse_price_table(texts.get("PriceTable.lua", ""))
     artifact_factors, light_fee, light_rate = _parse_enhance_lua(texts.get("Enhance.lua", ""))
     halloween_mults = _parse_disassemble_fee_lua(texts.get("GetDisassembleFee.lua", ""))
-    jackpot_m = re.search(r"rand\s*<\s*([0-9.]+)", texts.get("GetDisassembleOutputId.lua", ""))
-    jackpot_rate = float(jackpot_m.group(1)) if jackpot_m else 0.05
+    jackpot_rate, artifact_jackpot_rates = _parse_disassemble_jackpot_rates(
+        texts.get("GetDisassembleOutputId.lua", "")
+    )
     buyback_limit = _int_const(texts.get("BuyBackService.java", ""), "LIMIT", 16)
 
     return ExtractedEconomyRules(
@@ -389,6 +418,7 @@ def extract_economy_rules(repo_root: str | Path) -> ExtractedEconomyRules:
         light_enhance_rate_bonus=light_rate,
         sources=records,
         auxiliary_sources=aux_records,
+        artifact_disassemble_jackpot_rates=artifact_jackpot_rates,
     )
 
 

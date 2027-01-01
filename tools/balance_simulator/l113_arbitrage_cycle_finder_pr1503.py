@@ -11,7 +11,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import argparse
 import json
+import logging
 import math
+import re
 import sys
 import time
 
@@ -26,6 +28,8 @@ from l113_formula_extractor_pr1503 import (
     load_optional_xml_dir,
 )
 from l113_lp_simplex import solve_hypergraph_arbitrage
+
+_LOGGER = logging.getLogger(__name__)
 
 
 ALL_CHANNELS = (
@@ -411,7 +415,7 @@ def build_repo_economy_spec(
             outputs[rules.solo_guaranteed_stone_id] = float(rules.solo_guaranteed_stone_qty)
             hyper_actions.append(HyperAction(f"disassemble_{item_id}", {item_id: 1.0}, outputs, float(dis_fee), "disassembly", f"GetDisassembleOutputId:{item_id}"))
     _append_channel_baselines(edges, hyper_actions, rules)
-    _append_optional_data(edges, hyper_actions, sqlite_data, xml_recipes)
+    _append_optional_data(edges, hyper_actions, sqlite_data, xml_recipes, rules=rules)
     return EconomySpec("repo_baseline_economy", edges, hyper_actions, list(ALL_CHANNELS))
 
 
@@ -425,25 +429,161 @@ def _append_channel_baselines(
     edges.append(EconomyEdge("DIA", "GOLD", 100.0, 1.0, "cash_exchange", "P12CashExchange:DiaToGold", "Sell DIA to GOLD", 10.0))
 
 
+def _safe_float(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _is_truthy_flag(raw: object) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return str(raw or "").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_qty_range(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0.0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    tuple_m = re.fullmatch(r"\(\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)", text)
+    if tuple_m:
+        lo, hi = float(tuple_m.group(1)), float(tuple_m.group(2))
+        return (lo + hi) / 2.0 if hi >= lo and (lo + hi) > 0.0 else None
+    range_m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*[~-]\s*([0-9]+(?:\.[0-9]+)?)", text)
+    if range_m:
+        lo, hi = float(range_m.group(1)), float(range_m.group(2))
+        return (lo + hi) / 2.0 if hi >= lo and (lo + hi) > 0.0 else None
+    single_m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)", text)
+    if single_m:
+        val = float(single_m.group(1))
+        return val if math.isfinite(val) and val > 0.0 else None
+    return None
+
+
+def _append_sqlite_items(
+    edges: list[EconomyEdge],
+    hyper_actions: list[HyperAction],
+    item_rows: list[dict[str, object]],
+) -> dict[str, tuple[int, str]]:
+    item_meta: dict[str, tuple[int, str]] = {}
+    for row in item_rows:
+        item_id = str(row.get("Id") or "").strip()
+        if not item_id:
+            continue
+        lv_val = _safe_float(row.get("ItemLevel"))
+        item_lv = max(1, int(lv_val)) if lv_val is not None else 1
+        grade = str(row.get("Grade") or "LOW").strip() or "LOW"
+        item_meta[item_id] = (item_lv, grade)
+        buy = _safe_float(row.get("BuyPrice"))
+        sell = _safe_float(row.get("SellPrice"))
+        if buy is not None and buy > 0.0:
+            edges.append(EconomyEdge("GOLD", item_id, 1.0 / buy, 0.0, "npc_shop_buy_sell", f"ItemInfo:{item_id}", base_gold=buy))
+            hyper_actions.append(HyperAction(f"buy_{item_id}", {"GOLD": buy}, {item_id: 1.0}, 0.0, "npc_shop_buy_sell", f"ItemInfo:{item_id}"))
+        if sell is not None and sell > 0.0:
+            edges.append(EconomyEdge(item_id, "GOLD", sell, 0.0, "npc_shop_buy_sell", f"ItemInfo:{item_id}"))
+            hyper_actions.append(HyperAction(f"sell_{item_id}", {item_id: 1.0}, {"GOLD": sell}, 0.0, "npc_shop_buy_sell", f"ItemInfo:{item_id}"))
+    return item_meta
+
+
+def _append_sqlite_disassembly(
+    hyper_actions: list[HyperAction],
+    disassembly_rows: list[dict[str, object]],
+    item_meta: dict[str, tuple[int, str]],
+    rules: ExtractedEconomyRules | None,
+) -> None:
+    grouped: dict[str, dict[str, float]] = {}
+    for row in disassembly_rows:
+        recipe_key = str(row.get("recipe_key") or "").strip()
+        out_item = str(row.get("output_item") or "").strip()
+        qty = _parse_qty_range(row.get("qty_range"))
+        if not recipe_key or not out_item or qty is None:
+            _LOGGER.warning("Skipping invalid SQLite disassembly row: %r", row)
+            continue
+        outputs = grouped.setdefault(recipe_key, {})
+        outputs[out_item] = outputs.get(out_item, 0.0) + qty
+    for recipe_key, outputs in grouped.items():
+        item_lv, grade = item_meta.get(recipe_key, (1, "LOW"))
+        fee = float(rules.get_disassemble_fee(recipe_key, item_lv, grade)) if rules is not None else 1.0
+        hyper_actions.append(
+            HyperAction(
+                f"disassemble_sdb_{recipe_key}",
+                {recipe_key: 1.0},
+                outputs,
+                max(1.0, fee),
+                "disassembly",
+                f"ItemDisassemblyInfo:{recipe_key}",
+            )
+        )
+
+
+def _append_sqlite_direct_purchase(
+    edges: list[EconomyEdge],
+    hyper_actions: list[HyperAction],
+    dp_rows: list[dict[str, object]],
+) -> None:
+    for row in dp_rows:
+        oid = row.get("oid_product")
+        product_id = str(row.get("product_id") or "").strip()
+        item_count = _safe_float(row.get("item_count"))
+        discount = _safe_float(row.get("discount_price"))
+        base_price = _safe_float(row.get("price"))
+        effective_price = discount if (discount is not None and discount > 0.0) else base_price
+        if not product_id or item_count is None or item_count <= 0.0 or effective_price is None or effective_price <= 0.0:
+            _LOGGER.warning("Skipping invalid SQLite direct_purchase row: %r", row)
+            continue
+        unit_price = effective_price / item_count
+        rate = item_count / effective_price
+        table_key = f"direct_purchase_product:{oid}"
+        if _is_truthy_flag(row.get("is_gold_usable")):
+            desc = f"Direct purchase {item_count:g}x {product_id} for {effective_price:g} GOLD"
+            edges.append(EconomyEdge("GOLD", product_id, rate, 0.0, "direct_purchase", table_key, desc, base_gold=unit_price))
+            hyper_actions.append(HyperAction(f"direct_purchase_gold_{oid}", {"GOLD": effective_price}, {product_id: item_count}, 0.0, "direct_purchase", table_key, desc))
+        if _is_truthy_flag(row.get("is_cash_usable")):
+            desc = f"Direct purchase {item_count:g}x {product_id} for {effective_price:g} DIA"
+            edges.append(EconomyEdge("DIA", product_id, rate, 0.0, "direct_purchase", table_key, desc))
+            hyper_actions.append(HyperAction(f"direct_purchase_dia_{oid}", {"DIA": effective_price}, {product_id: item_count}, 0.0, "direct_purchase", table_key, desc))
+
+
 def _append_optional_data(
     edges: list[EconomyEdge],
     hyper_actions: list[HyperAction],
     sqlite_data: dict[str, list[dict[str, object]]] | None,
     xml_recipes: list[dict[str, object]] | None,
+    rules: ExtractedEconomyRules | None = None,
 ) -> None:
     if sqlite_data:
-        for row in sqlite_data.get("items", []):
-            item_id, buy, sell = str(row.get("Id", "")), float(row.get("BuyPrice") or 0), float(row.get("SellPrice") or 0)
-            if item_id and buy > 0:
-                edges.append(EconomyEdge("GOLD", item_id, 1.0 / buy, 0.0, "npc_shop_buy_sell", f"ItemInfo:{item_id}", base_gold=buy))
-            if item_id and sell > 0:
-                edges.append(EconomyEdge(item_id, "GOLD", sell, 0.0, "npc_shop_buy_sell", f"ItemInfo:{item_id}"))
+        item_meta = _append_sqlite_items(edges, hyper_actions, sqlite_data.get("items", []))
+        _append_sqlite_disassembly(hyper_actions, sqlite_data.get("disassembly", []), item_meta, rules)
+        _append_sqlite_direct_purchase(edges, hyper_actions, sqlite_data.get("direct_purchase", []))
     if xml_recipes:
         for rec in xml_recipes:
             mats = {str(k): float(v) for k, v in rec.get("materials", {}).items()}
             out_item = str(rec.get("output_item", ""))
             if mats and out_item:
                 hyper_actions.append(HyperAction(f"craft_{rec.get('shop')}_{rec.get('recipe_id')}", mats, {out_item: float(rec.get("output_count", 1))}, float(rec.get("required_gold", 0)), "crafting", f"ShopInfo:{rec.get('shop')}:Recipe_{rec.get('recipe_id')}"))
+
+
+def audit_server_economy(
+    repo_root: str | Path = ".",
+    sqlite_db: str | Path | None = None,
+    xml_dir: str | Path | None = None,
+) -> dict[str, object]:
+    """Run an end-to-end economy arbitrage audit against repo rules + optional SQLite/XML data."""
+    rules = extract_economy_rules(repo_root)
+    sqlite_data = load_optional_sqlite(sqlite_db) if sqlite_db else None
+    xml_recipes = load_optional_xml_dir(xml_dir) if xml_dir else None
+    return scan_economy(build_repo_economy_spec(rules, sqlite_data, xml_recipes))
 
 
 def run_cli(argv: list[str] | None = None) -> int:
