@@ -146,14 +146,14 @@ public final class EconomyPlan {
         Program program = new Program();
         List<Anchor> anchors = new ArrayList<>();
         int seconds = 0;
-        int stoneLiquidity = 0;
+        long stoneLiquidity = 0L;
         for (int band = 0; band < CareerInputs.BRACKETS; band++) {
             Anchor anchor = buildAnchor(inputs, band);
             anchors.add(anchor);
             seconds = Math.addExact(seconds, anchor.seconds());
-            int guaranteedStones = anchor.stones() + anchor.gear().salvageStones();
+            long guaranteedStones = Math.addExact((long) anchor.stones(), (long) anchor.gear().salvageStones());
             stoneLiquidity = Math.addExact(stoneLiquidity, guaranteedStones);
-            stoneLiquidity -= anchor.worstAttempts();
+            stoneLiquidity = Math.subtractExact(stoneLiquidity, anchor.worstAttempts());
             if (stoneLiquidity < 0) {
                 throw new IllegalArgumentException("Guaranteed stone reserve runs out before a milestone");
             }
