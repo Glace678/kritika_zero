@@ -47,7 +47,7 @@ public final class RequestGroup {
       return switch (this) {
         case ANY -> true;
         case TOWN_ONLY -> isTownScene(session);
-        case DUNGEON_ONLY -> !isTownScene(session);
+        case DUNGEON_ONLY -> isDungeonScene(session);
         case DENY_ALL -> false;
       };
     }
@@ -56,6 +56,19 @@ public final class RequestGroup {
       String runId = session.dungeonRunId();
       return session.villageEntry() && (runId == null || runId.isBlank());
     }
+
+    private static boolean isDungeonScene(Session session) {
+      String account = session.account();
+      if (account == null || account.isBlank() || session.characterId() <= 0) {
+        return false;
+      }
+      String runId = session.dungeonRunId();
+      if (runId != null && !runId.isBlank()) {
+        return true;
+      }
+      String stage = session.currentStage();
+      return !session.villageEntry() && stage != null && !stage.isBlank();
+    }
   }
 
   public static ScenePolicy policyFor(String domain) {
@@ -63,6 +76,28 @@ public final class RequestGroup {
       return ScenePolicy.DENY_ALL;
     }
     return DOMAIN_POLICIES.getOrDefault(domain.trim(), ScenePolicy.DENY_ALL);
+  }
+
+  public static ScenePolicy policyFor(String domain, int opcode) {
+    if (domain == null || domain.isBlank()) {
+      return ScenePolicy.DENY_ALL;
+    }
+    String normalized = domain.trim();
+    if ("character.mail".equals(normalized)) {
+      return switch (opcode) {
+        case 0x3096, 0x28F6, 0x59D4 -> ScenePolicy.TOWN_ONLY;
+        case 0xF150, 0x9CCC -> ScenePolicy.ANY;
+        default -> policyFor(normalized);
+      };
+    }
+    if ("progression.gameplay".equals(normalized)) {
+      return switch (opcode) {
+        case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+        case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+        default -> policyFor(normalized);
+      };
+    }
+    return policyFor(normalized);
   }
 
   @FunctionalInterface
@@ -101,8 +136,8 @@ public final class RequestGroup {
       }
       validateCodes(codes);
       String normalizedDomain = domain.trim();
-      Binding binding = new Binding(normalizedDomain, action, policyFor(normalizedDomain));
       for (int code : codes) {
+        Binding binding = new Binding(normalizedDomain, action, policyFor(normalizedDomain, code));
         solo[code] = binding;
         if (scope == UnifiedOpcodeDispatcher.Scope.ALL) {
           standard[code] = binding;
@@ -136,7 +171,7 @@ public final class RequestGroup {
       if (binding == null) {
         return false;
       }
-      if (!passesSecurityGates(binding, session, packet, op)) {
+      if (!passesSecurityGates(context, binding, session, packet, op)) {
         return false;
       }
       return executeIsolated(binding, context, session, packet);
@@ -225,9 +260,23 @@ public final class RequestGroup {
       return soloBinding;
     }
 
-    private boolean passesSecurityGates(Binding binding, Session session, Packet packet, int op) {
+    private boolean passesSecurityGates(
+        GameContext context, Binding binding, Session session, Packet packet, int op) {
       if (session.isRevoked()) {
         auditDenied("session_revoked", binding, session, packet);
+        return false;
+      }
+      if (session.shutdownRequested()) {
+        auditDenied("session_shutdown", binding, session, packet);
+        return false;
+      }
+      String account = session.account();
+      if (account == null || account.isBlank()) {
+        auditDenied("account_required", binding, session, packet);
+        return false;
+      }
+      if (context.sessions() == null || !context.sessions().isActiveAccountOwner(session)) {
+        auditDenied("not_active_account_owner", binding, session, packet);
         return false;
       }
       if (!isPreCharacterAllowed(binding.domain(), op) && session.characterId() <= 0) {
@@ -235,9 +284,15 @@ public final class RequestGroup {
         return false;
       }
       var gate = session.gate();
-      if (gate != null && gate.isOpen() && !isAllowedDuringLoading(op)) {
-        auditDenied("loading_gate_open", binding, session, packet);
-        return false;
+      if (gate != null) {
+        if (gate.expired() || gate.overflowed()) {
+          auditDenied("loading_gate_abnormal", binding, session, packet);
+          return false;
+        }
+        if (gate.isOpen() && !isAllowedDuringLoading(op)) {
+          auditDenied("loading_gate_open", binding, session, packet);
+          return false;
+        }
       }
       if (!binding.policy().allows(session)) {
         auditDenied("scene_policy_denied", binding, session, packet);
@@ -290,23 +345,7 @@ public final class RequestGroup {
     }
 
     private static boolean isAllowedDuringLoading(int opcode) {
-      return switch (opcode) {
-        case 65175,
-            36188,
-            36915,
-            2828,
-            53775,
-            37951,
-            43611,
-            4761,
-            0xD102,
-            0xF707,
-            46725,
-            58300,
-            0x97DB,
-            0x7B9C -> true;
-        default -> false;
-      };
+      return SceneTransitionGate.isLoadingAllowedOpcode(opcode);
     }
   }
 }
