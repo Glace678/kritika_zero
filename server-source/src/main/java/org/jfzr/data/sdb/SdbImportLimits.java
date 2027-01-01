@@ -6,18 +6,17 @@
 
 package org.jfzr.data.sdb;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Stream;
+import org.jfzr.util.SecureXml;
 
 record SdbImportLimits(
     int maxDirectoryDepth,
@@ -29,11 +28,10 @@ record SdbImportLimits(
 
   static final int DEFAULT_MAX_DIRECTORY_DEPTH = 16;
   static final int DEFAULT_MAX_XML_FILES = 4_096;
-  static final long DEFAULT_MAX_FILE_BYTES = 64L * 1024L * 1024L;
-  static final int DEFAULT_MAX_ELEMENT_DEPTH = 64;
+  static final long DEFAULT_MAX_FILE_BYTES = SecureXml.DEFAULT_MAX_FILE_BYTES;
+  static final int DEFAULT_MAX_ELEMENT_DEPTH = SecureXml.DEFAULT_MAX_ELEMENT_DEPTH;
   static final int DEFAULT_MAX_RECORDS_PER_FILE = 500_000;
   static final int DEFAULT_MAX_FIELDS_PER_ROW = 1_000;
-  private static final int READ_BUFFER_SIZE = 64 * 1024;
 
   static final SdbImportLimits DEFAULT =
       new SdbImportLimits(
@@ -56,31 +54,7 @@ record SdbImportLimits(
   }
 
   static byte[] readRegularFileBytes(Path safeFile, long maxBytes) throws IOException {
-    if (maxBytes <= 0L) {
-      throw new IllegalArgumentException("单文件字节上限必须为正数: " + maxBytes);
-    }
-    try (var input = Files.newInputStream(safeFile, LinkOption.NOFOLLOW_LINKS)) {
-      BasicFileAttributes attrs =
-          Files.readAttributes(safeFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-      if (attrs.size() > maxBytes) {
-        throw new IllegalArgumentException(
-            "SDB 文件体积超出上限: " + safeFile.getFileName() + " (" + attrs.size() + " > " + maxBytes + " bytes)");
-      }
-      int initialCapacity = (int) Math.min(Math.max(attrs.size(), 256L), READ_BUFFER_SIZE);
-      var output = new ByteArrayOutputStream(initialCapacity);
-      byte[] buffer = new byte[READ_BUFFER_SIZE];
-      long total = 0L;
-      int read;
-      while ((read = input.read(buffer)) != -1) {
-        total += read;
-        if (total > maxBytes) {
-          throw new IllegalArgumentException(
-              "SDB 文件流式读取超出上限: " + safeFile.getFileName() + " (>" + maxBytes + " bytes)");
-        }
-        output.write(buffer, 0, read);
-      }
-      return output.toByteArray();
-    }
+    return SecureXml.readRegularFileBytes(safeFile, maxBytes);
   }
 
   static Path resolveRealRoot(Path directory) {

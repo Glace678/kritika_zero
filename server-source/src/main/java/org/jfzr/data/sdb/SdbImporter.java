@@ -23,7 +23,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import javax.xml.XMLConstants;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
@@ -31,6 +30,7 @@ import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
 import org.jfzr.data.sdb.SdbImportRows.Row;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.util.SecureXml;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -91,29 +91,9 @@ public final class SdbImporter {
   }
 
   private static XMLInputFactory sourceFactory(SdbImportLimits limits) {
-    XMLInputFactory factory = XMLInputFactory.newDefaultFactory();
-    if (factory.isPropertySupported(XMLConstants.FEATURE_SECURE_PROCESSING)) {
-      factory.setProperty(XMLConstants.FEATURE_SECURE_PROCESSING, Boolean.TRUE);
-    }
+    XMLInputFactory factory = SecureXml.newXmlInputFactory(limits.maxElementDepth());
     factory.setProperty(XMLInputFactory.IS_COALESCING, Boolean.TRUE);
-    factory.setProperty(XMLInputFactory.SUPPORT_DTD, Boolean.FALSE);
-    factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, Boolean.FALSE);
-    factory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-    factory.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    setIfSupported(factory, "jdk.xml.maxElementDepth", limits.maxElementDepth());
-    setIfSupported(factory, "jdk.xml.entityExpansionLimit", 1);
-    setIfSupported(factory, "jdk.xml.totalEntitySizeLimit", 1024);
-    factory.setXMLResolver(
-        (publicId, systemId, baseUri, namespace) -> {
-          throw new XMLStreamException("External XML references are forbidden");
-        });
     return factory;
-  }
-
-  private static void setIfSupported(XMLInputFactory factory, String property, Object value) {
-    if (factory.isPropertySupported(property)) {
-      factory.setProperty(property, value);
-    }
   }
 
   static byte[] readRegularFileBytes(Path safeFile) throws IOException {

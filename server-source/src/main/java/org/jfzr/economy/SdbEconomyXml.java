@@ -5,13 +5,11 @@
 
 package org.jfzr.economy;
 
-import java.nio.file.*;
-import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.*;
 import java.util.*;
 import java.util.regex.*;
-import javax.xml.XMLConstants;
-import javax.xml.parsers.*;
+import org.jfzr.util.SecureXml;
 import org.w3c.dom.*;
 
 /** Read only direct children: a flattened associative array loses recipe boundaries. */
@@ -20,24 +18,29 @@ final class SdbEconomyXml {
       Pattern.compile("\\(\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\)");
 
   static Element read(Path db, String file) throws Exception {
-    Path root = db.toRealPath(), currentPath = root.resolve(file).normalize().toRealPath();
-    if (!currentPath.startsWith(root)) {
-      throw new IOException("SDB path escapes Database");
-    }
+    return read(db, file, SecureXml.DEFAULT_MAX_FILE_BYTES);
+  }
 
-    try (var in = Files.newInputStream(currentPath)) {
-      return read(in);
+  static Element read(Path db, String file, long maxBytes) throws Exception {
+    Path safeFile = SecureXml.resolveRegularFileUnderRoot(db, file);
+    try (var in = SecureXml.openBoundedRegularFileStream(safeFile, maxBytes)) {
+      return parseStream(in);
     }
   }
 
   static Element read(InputStream in) throws Exception {
-    var documentBuilderFactory = DocumentBuilderFactory.newInstance();
-    documentBuilderFactory.setXIncludeAware(false);
-    documentBuilderFactory.setExpandEntityReferences(false);
-    documentBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-    documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    return documentBuilderFactory.newDocumentBuilder().parse(in).getDocumentElement();
+    return read(in, SecureXml.DEFAULT_MAX_FILE_BYTES);
+  }
+
+  static Element read(InputStream in, long maxBytes) throws Exception {
+    return parseStream(SecureXml.boundedInputStream(in, maxBytes));
+  }
+
+  private static Element parseStream(InputStream bounded) throws Exception {
+    return SecureXml.newDocumentBuilderFactory()
+        .newDocumentBuilder()
+        .parse(bounded)
+        .getDocumentElement();
   }
 
   static List<Element> kids(Element parent, String name) {

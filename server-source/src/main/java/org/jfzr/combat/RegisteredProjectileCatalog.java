@@ -6,6 +6,7 @@ package org.jfzr.combat;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -19,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.util.SecureXml;
 import org.w3c.dom.Element;
 
 public final class RegisteredProjectileCatalog {
@@ -73,9 +75,10 @@ public final class RegisteredProjectileCatalog {
   private static List<Path> projectileFiles(Path root) throws Exception {
     Path database = root.resolve("Common/Database");
     Path manifest = database.resolve("ProjectileList.xml");
-    if (Files.notExists(manifest)) {
+    if (Files.notExists(manifest, LinkOption.NOFOLLOW_LINKS)) {
       return legacyFiles(database.resolve("Projectile"));
     }
+    Path realDatabase = database.toRealPath();
     var lists = CombatXml.children(CombatXml.load(manifest), "ProjectileList");
     if (lists.size() != 1 || !"array".equals(lists.getFirst().getAttribute("type"))) {
       throw new IOException("Expected one registered ProjectileList array");
@@ -85,8 +88,8 @@ public final class RegisteredProjectileCatalog {
       if (!"resource".equals(entry.getAttribute("type"))) {
         continue;
       }
-      Path file = registeredFile(database, entry.getAttribute("value"));
-      if (!Files.isRegularFile(file)) {
+      Path file = registeredFile(realDatabase, entry.getAttribute("value"));
+      if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
         throw new IOException("Missing registered projectile table: " + file.getFileName());
       }
       ordered.add(file);
@@ -102,19 +105,19 @@ public final class RegisteredProjectileCatalog {
     } else if (value.startsWith("/")) {
       value = value.substring(1);
     }
-    Path file = database.resolve(value).normalize();
-    if (value.isEmpty() || !file.startsWith(database) || !value.endsWith(".xml")) {
+    if (value.isEmpty() || !value.endsWith(".xml")) {
       throw new IOException("Invalid registered projectile table name");
     }
-    return file;
+    return SecureXml.resolveRegularFileUnderRoot(database, value);
   }
 
   private static List<Path> legacyFiles(Path folder) throws IOException {
-    if (!Files.isDirectory(folder)) {
+    if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) {
       return List.of();
     }
     try (var files = Files.walk(folder)) {
-      return files.filter(Files::isRegularFile)
+      return files
+          .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
           .filter(path -> path.toString().endsWith(".xml"))
           .sorted()
           .toList();

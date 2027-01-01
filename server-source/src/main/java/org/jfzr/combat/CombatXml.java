@@ -10,11 +10,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
-import javax.xml.XMLConstants;
-import javax.xml.parsers.DocumentBuilderFactory;
+import org.jfzr.util.SecureXml;
 import org.w3c.dom.*;
 import org.xml.sax.ErrorHandler;
 import org.xml.sax.InputSource;
@@ -65,16 +63,23 @@ final class CombatXml {
   }
 
   static Element load(Path path) throws Exception {
-    return parseBytes(Files.readAllBytes(path));
+    return load(path, SecureXml.DEFAULT_MAX_FILE_BYTES);
+  }
+
+  static Element load(Path path, long maxBytes) throws Exception {
+    return parseBytes(SecureXml.readRegularFileBytes(path, maxBytes));
   }
 
   static Element parseBytes(byte[] document) throws Exception {
-    var documentBuilderFactory = DocumentBuilderFactory.newInstance();
-    documentBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-    documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    documentBuilderFactory.setXIncludeAware(false);
-    var documentBuilder = documentBuilderFactory.newDocumentBuilder();
+    if (document == null) {
+      throw new IllegalArgumentException("Combat XML bytes must not be null");
+    }
+    if (document.length > SecureXml.DEFAULT_MAX_FILE_BYTES) {
+      throw new IllegalArgumentException(
+          "Combat XML exceeds size limit (" + document.length + " > "
+              + SecureXml.DEFAULT_MAX_FILE_BYTES + " bytes)");
+    }
+    var documentBuilder = SecureXml.newDocumentBuilderFactory().newDocumentBuilder();
     documentBuilder.setErrorHandler(PARSE_ERRORS);
     return documentBuilder
         .parse(new InputSource(new StringReader(decodeBom(document))))
