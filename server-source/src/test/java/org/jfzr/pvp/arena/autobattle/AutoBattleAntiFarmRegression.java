@@ -11,6 +11,7 @@ import static org.jfzr.feature.P12ProgressionMiscService.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Comparator;
@@ -18,6 +19,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
@@ -44,7 +46,10 @@ public final class AutoBattleAntiFarmRegression {
       verifyDailyNormalMatchLimitAfterCooldown(work.resolve("daily-limit.db"));
       verifyAccountPairSharingAndDistinctOpponent(work.resolve("account-pair.db"));
       verifyLegacySchemaMigrationAndCharFallback(work.resolve("legacy-migration.db"));
-      System.out.println("PASS: AutoBattleAntiFarmRegression (5/5 passed)");
+      verifyAltSwapZeroSecondUnratedNoGold(work.resolve("alt-swap-zero-sec.db"));
+      verifyAccountLevelGoldCooldownAndDailyCapAcrossAlts(work.resolve("account-gold-cap.db"));
+      verifyLegacyNoAccountIdColumnGoldFallback(work.resolve("legacy-no-account-col.db"));
+      System.out.println("PASS: AutoBattleAntiFarmRegression (8/8 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -188,14 +193,29 @@ public final class AutoBattleAntiFarmRegression {
           "SELECT level_value FROM p12_progression_state WHERE character_id=201 AND state_key='autobattle_clears'") == 3,
           "3 rated matches must record 3 autobattle_clears");
 
+      long ownerGoldAfter3 = scalarLong(db, "SELECT gold FROM game_character WHERE id=201");
+      long guestGoldAfter3 = scalarLong(db, "SELECT gold FROM game_character WHERE id=202");
+      check(ownerGoldAfter3 > 0 && guestGoldAfter3 > 0, "first 3 rated matches must grant gold");
+
       shiftAllLogsBack(db, COOLDOWN_STEP_MS);
-      playNormalMatchAndClaimReceipt(dao, owner, guest);
+      Map<String, Object> ownerEnd4 = playNormalMatchAndClaimReceipt(dao, owner, guest);
 
       check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE rated=1") == 3,
           "only first 3 matches today may be rated=1");
       check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE rated=0"
-          + " AND owner_rating_delta=0 AND guest_rating_delta=0") == 1,
-          "4th match today must degrade to rated=0");
+          + " AND owner_rating_delta=0 AND guest_rating_delta=0"
+          + " AND winner_reward_gold=0 AND loser_reward_gold=0") == 1,
+          "4th match today must degrade to rated=0 with 0 gold rewards");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=201") == ownerGoldAfter3,
+          "4th match today must not grant gold to owner");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=202") == guestGoldAfter3,
+          "4th match today must not grant gold to guest");
+      check(!ownerEnd4.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "4th unrated match must not set STOCK_GOLD_SYNC_KEY");
+      AutoBattleRooms.OpponentEndPush push4 =
+          (AutoBattleRooms.OpponentEndPush) ownerEnd4.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push4 != null && !push4.goldSync(),
+          "4th unrated match must not set OpponentEndPush.goldSync");
       check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201") == rating3,
           "4th match today must not change owner ELO");
       check(scalarInt(db, "SELECT wins FROM p14_auto_rating WHERE character_id=201") == 3,
@@ -292,10 +312,174 @@ public final class AutoBattleAntiFarmRegression {
           "character-pair fallback must enforce unordered 60s cooldown");
       check(RoomSql.canScorePair(conn, 902, 901, false, fixedNow + COOLDOWN_STEP_MS),
           "character-pair fallback must allow scoring after 60s cooldown");
+      RoomSql sql = new RoomSql(conn);
+      check(sql.cappedGold(901, 160, fixedNow + 10_000L) == 0,
+          "orphan character fallback must enforce 60s gold cooldown");
+      check(sql.cappedGold(901, 160, fixedNow + COOLDOWN_STEP_MS) == 160,
+          "orphan character fallback must grant gold after 60s cooldown");
     }
   }
 
-  private static void playNormalMatchAndClaimReceipt(P12WaveStateDao dao, Session owner, Session guest) {
+  private static void verifyAltSwapZeroSecondUnratedNoGold(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session ownerMain = actor(201, 2001L, "OwnerA");
+      Session ownerAlt = actor(204, 2001L, "OwnerA");
+      Session guestMain = actor(202, 2002L, "GuestA");
+      Session guestAlt = actor(203, 2002L, "GuestA");
+
+      createAndJoin(dao, ownerMain, guestMain);
+      Map<String, Object> end1 = playNormalMatchAndClaimReceipt(dao, ownerMain, guestMain);
+      check(Boolean.TRUE.equals(end1.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "1st rated match must trigger gold sync for owner");
+      AutoBattleRooms.OpponentEndPush push1 =
+          (AutoBattleRooms.OpponentEndPush) end1.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push1 != null && push1.goldSync(), "1st rated match must trigger gold sync for rival");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=201") > 0,
+          "1st rated match must grant gold to ownerMain");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=202") > 0,
+          "1st rated match must grant gold to guestMain");
+
+      // 0s later: both accounts switch to alts and settle match 2.
+      createAndJoin(dao, ownerAlt, guestAlt);
+      Map<String, Object> end2 = playNormalMatchAndClaimReceipt(dao, ownerAlt, guestAlt);
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE owner_id=204 AND guest_id=203"
+          + " AND rated=0 AND owner_rating_delta=0 AND guest_rating_delta=0"
+          + " AND winner_reward_gold=0 AND loser_reward_gold=0") == 1,
+          "0s alt-swap match must record rated=0 and 0 gold for both sides");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=204") == 0L,
+          "ownerAlt must receive 0 gold on 0s alt-swap match");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=203") == 0L,
+          "guestAlt must receive 0 gold on 0s alt-swap match");
+      check(!end2.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "0s alt-swap match must not set STOCK_GOLD_SYNC_KEY");
+      AutoBattleRooms.OpponentEndPush push2 =
+          (AutoBattleRooms.OpponentEndPush) end2.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push2 != null && !push2.goldSync(),
+          "0s alt-swap match must not set OpponentEndPush.goldSync");
+    }
+  }
+
+  private static void verifyAccountLevelGoldCooldownAndDailyCapAcrossAlts(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session ownerMain = actor(201, 2001L, "OwnerA");
+      Session ownerAlt = actor(204, 2001L, "OwnerA");
+      Session oppB = actor(202, 2002L, "GuestA");
+      Session oppC = actor(301, 2003L, "ThirdC");
+      Session oppD = actor(401, 2004L, "FourthD");
+      Session oppE = actor(501, 2005L, "FifthE");
+      Session oppF = actor(601, 2006L, "SixthF");
+
+      // Match 1: A1 (2001) vs B1 (2002) -> account 2001 gets gold (#1).
+      int roomMain = createAndJoin(dao, ownerMain, oppB);
+      playNormalMatchAndClaimReceipt(dao, ownerMain, oppB);
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=201") > 0,
+          "ownerMain must receive gold on match 1");
+
+      // 0s later: A2 (2001) vs C1 (2003) -> rated=1 and ELO updates, but A2 gets 0 gold (account 2001 60s cooldown),
+      // while C1 (2003) still receives normal gold.
+      int roomAlt = createAndJoin(dao, ownerAlt, oppC);
+      Map<String, Object> endAltC = playNormalMatchAndClaimReceipt(dao, ownerAlt, oppC);
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE owner_id=204 AND guest_id=301"
+          + " AND rated=1 AND winner_reward_gold=0 AND loser_reward_gold>0") == 1,
+          "alt vs 3rd account within 60s must be rated=1 with 0 gold for alt and >0 gold for 3rd account");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=204") > 1000,
+          "alt vs 3rd account within 60s must still update alt ELO");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=301") < 1000,
+          "alt vs 3rd account within 60s must still update 3rd account ELO");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=204") == 0L,
+          "alt must receive 0 gold during account-level 60s cooldown");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=301") > 0L,
+          "3rd account must not be blocked from receiving gold");
+      check(!endAltC.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "alt receiving 0 gold must not trigger actor gold sync");
+      AutoBattleRooms.OpponentEndPush pushAltC =
+          (AutoBattleRooms.OpponentEndPush) endAltC.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(pushAltC != null && pushAltC.goldSync(),
+          "3rd account receiving gold must trigger rival gold sync");
+
+      // Leave both rooms so we can cleanly run 9 more gold-granting matches for account 2001 across A1/A2
+      // (reaching 10 total gold-granting matches today across distinct opponents).
+      applyOk(dao, oppB, OP_AUTOBATTLE_LEAVE, EMPTY);
+      applyOk(dao, oppC, OP_AUTOBATTLE_LEAVE, EMPTY);
+
+      Session[] owners = {ownerMain, ownerAlt, ownerMain, ownerAlt, ownerMain, ownerAlt, ownerMain, ownerAlt, ownerMain};
+      int[] rooms = {roomMain, roomAlt, roomMain, roomAlt, roomMain, roomAlt, roomMain, roomAlt, roomMain};
+      Session[] rivals = {oppB, oppB, oppC, oppC, oppD, oppD, oppD, oppE, oppE};
+      for (int i = 0; i < owners.length; i++) {
+        shiftAllLogsBack(db, COOLDOWN_STEP_MS);
+        long ownerGoldBefore = scalarLong(db, "SELECT gold FROM game_character WHERE id=" + owners[i].characterId());
+        joinRoom(dao, rivals[i], rooms[i]);
+        playNormalMatchAndClaimReceipt(dao, owners[i], rivals[i]);
+        long ownerGoldAfter = scalarLong(db, "SELECT gold FROM game_character WHERE id=" + owners[i].characterId());
+        check(ownerGoldAfter > ownerGoldBefore,
+            "account 2001 gold match #" + (i + 2) + " must grant gold before daily cap");
+        applyOk(dao, rivals[i], OP_AUTOBATTLE_LEAVE, EMPTY);
+      }
+
+      // 11th match: even after 60s cooldown, switching to alt A2 against brand-new account F1 (2006),
+      // account 2001 must receive 0 gold while F1 receives gold.
+      shiftAllLogsBack(db, COOLDOWN_STEP_MS);
+      long altGoldBefore11 = scalarLong(db, "SELECT gold FROM game_character WHERE id=204");
+      joinRoom(dao, oppF, roomAlt);
+      Map<String, Object> end11 = playNormalMatchAndClaimReceipt(dao, ownerAlt, oppF);
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE owner_id=204 AND guest_id=601"
+          + " AND rated=1 AND winner_reward_gold=0 AND loser_reward_gold>0") == 1,
+          "11th match today must be rated=1 with 0 gold for account 2001 and >0 gold for new opponent");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=204") == altGoldBefore11,
+          "account 2001 must receive 0 gold on 11th match across alts");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=601") > 0L,
+          "brand-new opponent must still receive gold on account 2001's 11th match");
+      check(!end11.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "11th capped match must not trigger actor gold sync");
+      AutoBattleRooms.OpponentEndPush push11 =
+          (AutoBattleRooms.OpponentEndPush) end11.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push11 != null && push11.goldSync(),
+          "new opponent must still trigger rival gold sync on account 2001's 11th match");
+    }
+  }
+
+  private static void verifyLegacyNoAccountIdColumnGoldFallback(Path dbPath) throws Exception {
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+      st.execute("INSERT INTO game_character(id,name) VALUES(701,'LegacyHero'),(702,'LegacyRival')");
+      RoomSql.ensureBattleSchema(conn);
+      RoomSql sql = new RoomSql(conn);
+
+      long dayStart = 1_700_006_400_000L; // 2023-11-15 00:00:00 UTC
+      long firstSettled = dayStart + 3_600_000L;
+      st.execute("INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
+          + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
+          + "winner_reward_gold,loser_reward_gold,settled_at,rated) VALUES"
+          + "(1,'Stage_Alpha',701,702,701,702,'legacy-1',1,100,90,16,-16,160,50," + firstSettled + ",1)");
+
+      check(sql.cappedGold(701, 160, firstSettled + 10_000L) == 0,
+          "legacy DB without account_id must enforce 60s character-level gold cooldown");
+      check(sql.cappedGold(701, 160, firstSettled + COOLDOWN_STEP_MS) == 160,
+          "legacy DB without account_id must grant gold after 60s cooldown");
+
+      long lastSettled = firstSettled;
+      for (int i = 2; i <= RoomSql.DAILY_GOLD_MATCH_LIMIT; i++) {
+        lastSettled = firstSettled + i * COOLDOWN_STEP_MS;
+        int winnerId = (i % 2 == 0) ? 702 : 701;
+        int loserId = (i % 2 == 0) ? 701 : 702;
+        st.execute("INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
+            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
+            + "winner_reward_gold,loser_reward_gold,settled_at,rated) VALUES"
+            + "(1,'Stage_Alpha',701,702," + winnerId + "," + loserId + ",'legacy-" + i
+            + "',1,100,90,16,-16,160,50," + lastSettled + ",1)");
+      }
+      check(sql.cappedGold(701, 160, lastSettled + COOLDOWN_STEP_MS) == 0,
+          "legacy DB without account_id must enforce daily 10-match character-level gold cap");
+      check(sql.cappedGold(701, 160, dayStart + 86_400_000L + 1_000L) == 160,
+          "legacy DB without account_id must reset character-level daily gold cap next UTC day");
+    }
+  }
+
+  private static Map<String, Object> playNormalMatchAndClaimReceipt(
+      P12WaveStateDao dao, Session owner, Session guest) {
     applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
     applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
     applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
@@ -310,6 +494,7 @@ public final class AutoBattleAntiFarmRegression {
     Map<String, Object> guestEnd = applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
     check(((Number) ownerEnd.get("CurrentRound")).intValue() > 0, "owner end reply missing CurrentRound");
     check(((Number) guestEnd.get("CurrentRound")).intValue() > 0, "guest receipt missing CurrentRound");
+    return ownerEnd;
   }
 
   private static void triggerAsymmetricLockForfeit(
@@ -375,12 +560,18 @@ public final class AutoBattleAntiFarmRegression {
     Database db = new Database(dbPath.toString());
     db.applySchema();
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("INSERT INTO account(id,login) VALUES(2001,'OwnerA'),(2002,'GuestA'),(2003,'ThirdC')");
+      st.execute("INSERT INTO account(id,login) VALUES"
+          + "(2001,'OwnerA'),(2002,'GuestA'),(2003,'ThirdC'),"
+          + "(2004,'FourthD'),(2005,'FifthE'),(2006,'SixthF')");
       st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
           + "(201,2001,0,'HeroOwner',50),"
+          + "(204,2001,1,'HeroOwnerAlt',50),"
           + "(202,2002,0,'HeroGuest',50),"
           + "(203,2002,1,'HeroGuestAlt',50),"
-          + "(301,2003,0,'HeroThird',50)");
+          + "(301,2003,0,'HeroThird',50),"
+          + "(401,2004,0,'HeroFourth',50),"
+          + "(501,2005,0,'HeroFifth',50),"
+          + "(601,2006,0,'HeroSixth',50)");
     }
     return db;
   }
