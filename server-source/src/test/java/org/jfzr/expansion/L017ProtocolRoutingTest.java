@@ -6,11 +6,14 @@
 
 package org.jfzr.expansion;
 
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -21,6 +24,8 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l017.L017CatalogGuard;
 import org.jfzr.expansion.l017.L017WorldBossProtocolRouter;
@@ -30,11 +35,15 @@ import org.jfzr.expansion.l017.L017WorldBossRankCodec.GuildRankEntry;
 import org.jfzr.expansion.l017.L017WorldBossRankCodec.GuildRankPage;
 import org.jfzr.expansion.l017.L017WorldBossRankCodec.IndividualRankEntry;
 import org.jfzr.expansion.l017.L017WorldBossRankCodec.IndividualRankPage;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.world.zenithboss.WorldBossCatalog;
 import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.jfzr.world.zenithboss.WorldBossService;
@@ -52,6 +61,9 @@ public final class L017ProtocolRoutingTest {
       verifyRankCodecAndRoutingRoundTrip(tmpDir);
       verifyCatalogGuardAndZeroFalseSuccess(tmpDir);
       verifyFeatureFlagRollback(tmpDir.resolve("empty.db"));
+      verifyCatalogGuardFallbackAndInvalidPaths(tmpDir);
+      verifyCatalogGuardCacheLifecycle(tmpDir);
+      verifyTryHandleP12OnDemandCatalogLoading(tmpDir);
       System.out.println("PASS L017ProtocolRoutingTest: assertions=" + assertions);
     } finally {
       deleteTree(tmpDir);
@@ -339,6 +351,200 @@ public final class L017ProtocolRoutingTest {
       }
     }
     System.out.println("Case 5 (feature-flag rollback -Djfzr.l017.router=false): PASS");
+  }
+
+  private static void verifyCatalogGuardFallbackAndInvalidPaths(Path tmpDir) throws Exception {
+    Path fallbackRes = tmpDir.resolve("res_server_config_fallback");
+    Path legacyPropRes = tmpDir.resolve("res_legacy_prop");
+    writeCatalogXml(fallbackRes, true, 1);
+    writeCatalogXml(legacyPropRes, false, 1);
+
+    Path propsPath = tmpDir.resolve("server_fallback.properties");
+    writeServerProperties(propsPath, tmpDir.resolve("fallback_unused.db"), fallbackRes);
+
+    String prevConfig = System.getProperty("jfzr.config");
+    String prevRoot = System.getProperty("jfzr.resource.root");
+    String prevLegacy = System.getProperty("jfzr.resourceRoot");
+    try {
+      L017CatalogGuard.clearCache();
+      System.clearProperty("jfzr.resource.root");
+      System.clearProperty("jfzr.resourceRoot");
+      System.setProperty("jfzr.config", propsPath.toString());
+
+      // 1) 未设置 JVM 属性时回退 ServerConfig.load().effectiveResourceRoot()
+      Optional<WorldBossCatalog> fromConfig = L017CatalogGuard.loadConfiguredCatalog();
+      check(fromConfig.isPresent() && fromConfig.get().enabled(),
+          "loadConfiguredCatalog falls back to ServerConfig resource.root");
+
+      // 2) jfzr.resourceRoot 优先于 ServerConfig，且 jfzr.resource.root 优先于 jfzr.resourceRoot
+      System.setProperty("jfzr.resourceRoot", legacyPropRes.toString());
+      Optional<WorldBossCatalog> fromLegacyProp = L017CatalogGuard.loadConfiguredCatalog();
+      check(fromLegacyProp.isPresent() && !fromLegacyProp.get().enabled(),
+          "jfzr.resourceRoot overrides ServerConfig");
+
+      System.setProperty("jfzr.resource.root", fallbackRes.toString());
+      Optional<WorldBossCatalog> fromPrimaryProp = L017CatalogGuard.loadConfiguredCatalog();
+      check(fromPrimaryProp.isPresent() && fromPrimaryProp.get().enabled(),
+          "jfzr.resource.root overrides jfzr.resourceRoot");
+
+      // 3) 非法路径字符（如 NUL 字节）安全降级为 Optional.empty() 不抛异常
+      System.setProperty("jfzr.resource.root", "bad\u0000path");
+      check(L017CatalogGuard.loadConfiguredCatalog().isEmpty(),
+          "invalid path with NUL degrades to Optional.empty()");
+
+      // 4) ServerConfig.load() 抛出 RuntimeException 时安全降级为 Optional.empty()
+      System.clearProperty("jfzr.resource.root");
+      System.clearProperty("jfzr.resourceRoot");
+      System.setProperty("jfzr.config", tmpDir.resolve("missing_server.properties").toString());
+      check(L017CatalogGuard.loadConfiguredCatalog().isEmpty(),
+          "broken ServerConfig degrades to Optional.empty()");
+    } finally {
+      restoreProperty("jfzr.config", prevConfig);
+      restoreProperty("jfzr.resource.root", prevRoot);
+      restoreProperty("jfzr.resourceRoot", prevLegacy);
+      L017CatalogGuard.clearCache();
+    }
+    System.out.println("Case 6 (ServerConfig fallback & InvalidPathException/RuntimeException guard): PASS");
+  }
+
+  private static void verifyCatalogGuardCacheLifecycle(Path tmpDir) throws Exception {
+    Path cacheRes = tmpDir.resolve("res_cache_lifecycle");
+    writeCatalogXml(cacheRes, true, 1);
+    Path xmlPath = cacheRes.resolve("Common/Database/WorldBossInfo_CN.xml");
+    try {
+      L017CatalogGuard.clearCache();
+      check(!L017CatalogGuard.hasCachedCatalog(), "cache empty after clearCache()");
+
+      // 1) 同路径未变更：缓存命中返回同一实例，避免重复读盘/解析/SHA-256
+      WorldBossCatalog first = L017CatalogGuard.loadCatalog(cacheRes).orElseThrow();
+      WorldBossCatalog second = L017CatalogGuard.loadCatalog(cacheRes).orElseThrow();
+      check(L017CatalogGuard.hasCachedCatalog(), "cache populated after loadCatalog");
+      check(first == second, "unchanged XML hits cache and returns same instance");
+
+      // 2) 热更新内容并推进 mtime：自动失效并重新加载
+      long prevMtime = Files.getLastModifiedTime(xmlPath).toMillis();
+      writeCatalogXml(cacheRes, false, 1);
+      Files.setLastModifiedTime(xmlPath, FileTime.fromMillis(prevMtime + 2_000L));
+      WorldBossCatalog updated = L017CatalogGuard.loadCatalog(cacheRes).orElseThrow();
+      check(updated != first && !updated.enabled(), "updated mtime reloads catalog");
+
+      // 3) 文件被删除：自动降级为 Optional.empty()
+      Files.delete(xmlPath);
+      check(L017CatalogGuard.loadCatalog(cacheRes).isEmpty(), "deleted XML degrades to empty");
+
+      // 4) 文件恢复后可重新加载，clearCache() 强制重读
+      writeCatalogXml(cacheRes, true, 1);
+      WorldBossCatalog restored = L017CatalogGuard.loadCatalog(cacheRes).orElseThrow();
+      check(restored.enabled(), "restored XML reloads enabled catalog");
+      L017CatalogGuard.clearCache();
+      WorldBossCatalog forcedReload = L017CatalogGuard.loadCatalog(cacheRes).orElseThrow();
+      check(forcedReload != restored, "clearCache() forces reload from disk");
+    } finally {
+      L017CatalogGuard.clearCache();
+    }
+    System.out.println("Case 7 (mtime cache hit, hot-reload, delete degradation & clearCache): PASS");
+  }
+
+  private static void verifyTryHandleP12OnDemandCatalogLoading(Path tmpDir) throws Exception {
+    check(!L017WorldBossProtocolRouter.requiresCatalog(0x0547), "0x0547 requiresCatalog=false");
+    check(!L017WorldBossProtocolRouter.requiresCatalog(0x0806), "0x0806 requiresCatalog=false");
+    check(!L017WorldBossProtocolRouter.requiresCatalog(0x1032), "0x1032 requiresCatalog=false");
+    check(!L017WorldBossProtocolRouter.requiresCatalog(0x1ABF), "0x1ABF requiresCatalog=false");
+    check(!L017WorldBossProtocolRouter.requiresCatalog(0xB804), "0xB804 requiresCatalog=false");
+    check(!L017WorldBossProtocolRouter.requiresCatalog(0xE45A), "0xE45A requiresCatalog=false");
+    check(L017WorldBossProtocolRouter.requiresCatalog(0xB3CB), "0xB3CB requiresCatalog=true");
+    check(L017WorldBossProtocolRouter.requiresCatalog(0x7C2B), "0x7C2B requiresCatalog=true");
+
+    Path p12Res = tmpDir.resolve("res_p12_ondemand");
+    writeCatalogXml(p12Res, true, 1);
+    Path dbPath = tmpDir.resolve("p12_ondemand.db");
+    Path propsPath = tmpDir.resolve("p12_ondemand.properties");
+    writeServerProperties(propsPath, dbPath, p12Res);
+
+    String prevConfig = System.getProperty("jfzr.config");
+    String prevRoot = System.getProperty("jfzr.resource.root");
+    String prevLegacy = System.getProperty("jfzr.resourceRoot");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      System.clearProperty("jfzr.resource.root");
+      System.clearProperty("jfzr.resourceRoot");
+      System.setProperty("jfzr.config", propsPath.toString());
+
+      Database db = new Database(dbPath.toString());
+      db.applySchema();
+      ServerConfig config = ServerConfig.load();
+      try (GameContext ctx = newOfflineGameContext(config, db)) {
+        Session session = new Session("l017-p12-test", channel, Stage.GAME);
+        session.characterId(1001);
+
+        // 只读查榜（0x0547/0x0806/0x1032）与刷新（0x1ABF）均不触发目录加载
+        L017CatalogGuard.clearCache();
+        for (int op : new int[] {0x0547, 0x0806, 0x1032, 0x1ABF}) {
+          boolean handled =
+              L017WorldBossProtocolRouter.tryHandleP12(ctx, session, new Packet(op, new byte[0]));
+          check(handled, "tryHandleP12 handles read-only/refresh op=0x" + Integer.toHexString(op));
+          check(!L017CatalogGuard.hasCachedCatalog(),
+              "read-only/refresh op=0x" + Integer.toHexString(op) + " must not load catalog");
+        }
+
+        // 领奖协议 0xB3CB 与历史兼容码 0x7C2B 按需通过 ServerConfig 回退加载目录
+        boolean claimAuth = L017WorldBossProtocolRouter.tryHandleP12(
+            ctx, session, new Packet(0xB3CB, new byte[0]));
+        check(claimAuth && L017CatalogGuard.hasCachedCatalog(),
+            "0xB3CB triggers on-demand catalog load via ServerConfig fallback");
+
+        L017CatalogGuard.clearCache();
+        boolean claimLegacy = L017WorldBossProtocolRouter.tryHandleP12(
+            ctx, session, new Packet(0x7C2B, new byte[0]));
+        check(claimLegacy && L017CatalogGuard.hasCachedCatalog(),
+            "0x7C2B triggers on-demand catalog load via ServerConfig fallback");
+
+        // 非法路径下：只读查榜仍不受影响，领奖安全降级不抛异常
+        L017CatalogGuard.clearCache();
+        System.setProperty("jfzr.resource.root", "invalid\u0000root");
+        check(L017WorldBossProtocolRouter.tryHandleP12(
+            ctx, session, new Packet(0x0547, new byte[0])), "0x0547 unaffected by invalid root");
+        check(!L017CatalogGuard.hasCachedCatalog(), "0x0547 still skips catalog load");
+        check(L017WorldBossProtocolRouter.tryHandleP12(
+            ctx, session, new Packet(0xB3CB, new byte[0])), "0xB3CB safely degrades on invalid root");
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      NpcClassifier.bindDatabase(null);
+      restoreProperty("jfzr.config", prevConfig);
+      restoreProperty("jfzr.resource.root", prevRoot);
+      restoreProperty("jfzr.resourceRoot", prevLegacy);
+      L017CatalogGuard.clearCache();
+    }
+    System.out.println("Case 8 (tryHandleP12 on-demand catalog loading & zero I/O for read-only): PASS");
+  }
+
+  private static GameContext newOfflineGameContext(ServerConfig config, Database db)
+      throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static void writeServerProperties(Path propsPath, Path dbPath, Path resourceRoot)
+      throws Exception {
+    String content =
+        "db.path=" + escapePropsPath(dbPath) + "\n"
+            + "resource.root=" + escapePropsPath(resourceRoot) + "\n";
+    Files.writeString(propsPath, content, StandardCharsets.UTF_8);
+  }
+
+  private static String escapePropsPath(Path path) {
+    return path.toAbsolutePath().normalize().toString().replace("\\", "\\\\");
+  }
+
+  private static void restoreProperty(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
+    }
   }
 
   private static void seedGuildMetadata(Database db) throws SQLException {
