@@ -20,12 +20,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.EconomyAndProtocolValidator;
 import org.jfzr.fairplay.FairPlayBanStore;
@@ -65,6 +67,7 @@ public final class FairPlayHooksAndBanRecheckRegression {
       testCurrencyHooksPostCommitAndRollback(db);
       testProtocolScenePhaseDetection(ctx, gameHandler);
       testCrossContainerInventoryOidCollision(dir);
+      testNumericAccountIdBanOnlineGuards(db, gameHandler);
 
       System.out.println("PASS FairPlayHooksAndBanRecheckRegression checks=" + checks);
     } finally {
@@ -433,6 +436,118 @@ public final class FairPlayHooksAndBanRecheckRegression {
     } finally {
       FairPlayReportBridge.clear(session);
       minDb.close();
+    }
+  }
+
+  private static void testNumericAccountIdBanOnlineGuards(Database db, GameHandler gameHandler)
+      throws Exception {
+    long numericAccountId = 9101L;
+    long numericBanId = 0L;
+    long zeroBanId = 0L;
+    SessionManager sm = new SessionManager();
+    EmbeddedChannel kickGwCh = new EmbeddedChannel();
+    EmbeddedChannel kickGameCh = new EmbeddedChannel();
+    EmbeddedChannel liveGameCh = new EmbeddedChannel();
+    EmbeddedChannel liveGwCh = new EmbeddedChannel();
+    EmbeddedChannel switchCh = new EmbeddedChannel();
+    EmbeddedChannel roleCh = new EmbeddedChannel();
+    EmbeddedChannel unboundZeroCh = new EmbeddedChannel();
+    try {
+      try (Connection conn = db.open()) {
+        numericBanId =
+            FairPlayBanStore.ban(
+                conn, "ACCOUNT", String.valueOf(numericAccountId), 3600L, "数字账号ID封禁", "gm");
+        zeroBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "0", 3600L, "零值守卫验证", "gm");
+      }
+      check(numericBanId > 0L, "数字 accountId 封禁写入成功");
+
+      Session kickGw = new Session("num-kick-gw", kickGwCh, Stage.GATEWAY);
+      kickGw.account("numeric_ban_user");
+      kickGw.accountId(numericAccountId);
+      Session kickGame = new Session("num-kick-game", kickGameCh, Stage.GAME);
+      kickGame.account("numeric_ban_user");
+      kickGame.accountId(numericAccountId);
+      Session unboundZero = new Session("num-unbound-zero", unboundZeroCh, Stage.GAME);
+      unboundZero.account("unbound_safe_user");
+      unboundZero.accountId(0L);
+      sm.add(kickGw);
+      sm.add(kickGame);
+      sm.add(unboundZero);
+
+      int kicked =
+          FairPlayBanStore.kickMatching(sm, "ACCOUNT", String.valueOf(numericAccountId));
+      check(kicked == 2, "按数字 accountId 踢出在线 GAME 与 GATEWAY 会话 (kicked=" + kicked + ")");
+      check(kickGw.isRevoked() && !kickGwCh.isOpen(), "在线 GATEWAY 会话已被吊销并断开");
+      check(kickGame.isRevoked() && !kickGameCh.isOpen(), "在线 GAME 会话已被吊销并断开");
+
+      int zeroKicked = FairPlayBanStore.kickMatching(sm, "ACCOUNT", "0");
+      check(zeroKicked == 0, "accountId==0 未绑定会话不被 target_value=\"0\" 误踢");
+      check(!unboundZero.isRevoked() && unboundZeroCh.isOpen(), "未绑定会话保持在线未吊销");
+
+      Session liveGame = new Session("num-live-game", liveGameCh, Stage.GAME);
+      liveGame.account("numeric_ban_user");
+      liveGame.accountId(numericAccountId);
+      Session liveGw = new Session("num-live-gw", liveGwCh, Stage.GATEWAY);
+      liveGw.account("numeric_ban_user");
+      liveGw.accountId(numericAccountId);
+      Map<String, Object> gameBan = FairPlayBanStore.checkLiveSessionBan(db, liveGame);
+      Map<String, Object> gwBan = FairPlayBanStore.checkLiveSessionBan(db, liveGw);
+      check(gameBan != null, "checkLiveSessionBan 命中 GAME 会话数字 accountId 封禁");
+      check(gwBan != null, "checkLiveSessionBan 命中 GATEWAY 会话数字 accountId 封禁");
+      check(
+          FairPlayBanStore.checkLiveSessionBan(db, unboundZero) == null,
+          "checkLiveSessionBan 不对 accountId==0 误匹配 target_value=\"0\"");
+      check(
+          FairPlayBanStore.activeBanForAccount(db, "unbound_safe_user", 0L, 0L, "") == null,
+          "activeBanForAccount 不对 accountId==0 误匹配 target_value=\"0\"");
+
+      Method rejectSwitch =
+          GameHandler.class.getDeclaredMethod("rejectSuspendedSwitch", Session.class);
+      rejectSwitch.setAccessible(true);
+      Session switchSession = new Session("num-switch", switchCh, Stage.GAME);
+      switchSession.account("numeric_ban_user");
+      switchSession.accountId(numericAccountId);
+      boolean switchBlocked = (boolean) rejectSwitch.invoke(gameHandler, switchSession);
+      check(switchBlocked, "GameHandler.rejectSuspendedSwitch 拦截数字 accountId 封禁返回 true");
+      check(switchSession.isRevoked() && !switchCh.isOpen(), "切频被拒会话已吊销并关闭");
+
+      Method rejectRole =
+          RoleSelection.class.getDeclaredMethod(
+              "rejectSuspendedCharacter",
+              GameHandler.class,
+              Session.class,
+              CharacterDao.Character.class);
+      rejectRole.setAccessible(true);
+      Session roleSession = new Session("num-role", roleCh, Stage.GAME);
+      roleSession.account("numeric_ban_user");
+      roleSession.accountId(numericAccountId);
+      var bannedChar =
+          new CharacterDao.Character(
+              91011L, numericAccountId, 0, "NumBanChar", 1, 60, 0L, 0L, 0L, new int[7], new int[7]);
+      boolean roleBlocked =
+          (boolean) rejectRole.invoke(null, gameHandler, roleSession, bannedChar);
+      check(roleBlocked, "RoleSelection.rejectSuspendedCharacter 拦截数字 accountId 封禁返回 true");
+      check(roleSession.isRevoked() && !roleCh.isOpen(), "选角被拒会话已吊销并关闭");
+
+      FairPlayBanStore.clearSessionRecheck(liveGame);
+      FairPlayBanStore.clearSessionRecheck(liveGw);
+      FairPlayBanStore.clearSessionRecheck(unboundZero);
+    } finally {
+      try (Connection conn = db.open()) {
+        if (numericBanId > 0L) {
+          FairPlayBanStore.unban(conn, numericBanId, "test_cleanup");
+        }
+        if (zeroBanId > 0L) {
+          FairPlayBanStore.unban(conn, zeroBanId, "test_cleanup");
+        }
+      }
+      kickGwCh.finishAndReleaseAll();
+      kickGameCh.finishAndReleaseAll();
+      liveGameCh.finishAndReleaseAll();
+      liveGwCh.finishAndReleaseAll();
+      switchCh.finishAndReleaseAll();
+      roleCh.finishAndReleaseAll();
+      unboundZeroCh.finishAndReleaseAll();
     }
   }
 

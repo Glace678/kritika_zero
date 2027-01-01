@@ -436,7 +436,9 @@ public final class LoginBusinessFrames {
       return null;
     }
     String remoteIp = extractRemoteIp(session);
-    if (org.jfzr.fairplay.FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+    if (org.jfzr.fairplay.FairPlayBanStore.activeBanForAccount(
+            this.db, row.login(), row.id(), 0L, remoteIp)
+        != null) {
       return null;
     }
     return row;
@@ -558,7 +560,9 @@ public final class LoginBusinessFrames {
         return false;
       }
       String remoteIp = extractRemoteIp(session);
-      if (org.jfzr.fairplay.FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+      if (org.jfzr.fairplay.FairPlayBanStore.activeBanForAccount(
+              this.db, row.login(), row.id(), 0L, remoteIp)
+          != null) {
         session.revoke();
         this.tickets.revokeAccount(row.login());
         return false;
