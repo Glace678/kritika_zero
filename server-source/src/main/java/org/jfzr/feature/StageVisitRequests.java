@@ -22,8 +22,10 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.StagePracticeControl;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
@@ -62,6 +64,7 @@ final class StageVisitRequests {
   private static final Logger log = LoggerFactory.getLogger(StageVisitRequests.class);
   private static final int MAX_MAP_IDENTIFIER_LEN = 64;
   private static final int MAX_TEST_DIFFICULTY = 16;
+  private static final int S2C_CREATE_NPC = 0xF704;
   private static final SecureRandom INTRUSION_RNG = new SecureRandom();
   private static final String[] INTRUSION_CONFIG_TABLES = {"IntrusionInfo", "EventIntrusion"};
 
@@ -445,31 +448,61 @@ final class StageVisitRequests {
     if (stateDao == null
         || stateDao.database() == null
         || characterId <= 0
-        || !StageLobbyStateStore.isInCombatDungeon(clientSession)) {
+        || !StageLobbyStateStore.isInCombatDungeon(clientSession)
+        || !StageLobbyStateStore.isCombatReadable(clientSession)) {
       overrides.put("Result", 1);
       return;
     }
     String stageId = clientSession.currentStage().trim();
     String requestedId = packet == null ? "" : tryReadWideString(packet.body()).trim();
     IntrusionRule rule = loadIntrusionRule(stateDao, stageId, requestedId);
-    if (rule == null || rule.npcId().isBlank() || !Double.isFinite(rule.probability()) || rule.probability() <= 0.0) {
+    if (rule == null
+        || rule.npcId().isBlank()
+        || !Double.isFinite(rule.probability())
+        || rule.probability() <= 0.0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (StageLobbyStateStore.loadRunIntrusionRecord(stateDao, characterId, clientSession) != null) {
       overrides.put("Result", 1);
       return;
     }
     String runKey = StageLobbyStateStore.resolveStageRunKey(clientSession);
-    boolean triggered = StageLobbyStateStore.claimAndRollRunIntrusion(
-        stateDao,
-        characterId,
-        runKey,
-        stageId,
-        rule.npcId(),
-        rule.dropId(),
-        rule.probability(),
-        () -> StageLobbyStateStore.nextIntrusionRoll(INTRUSION_RNG));
-    if (triggered && StageLobbyStateStore.isCombatReadable(clientSession)) {
-      clientSession.stageRoom().combat().registerIntrusionNpc(clientSession, rule.npcId());
+    boolean hit =
+        rule.probability() >= 1.0
+            || StageLobbyStateStore.nextIntrusionRoll(INTRUSION_RNG) < rule.probability();
+    if (!hit) {
+      StageLobbyStateStore.recordRunIntrusionMiss(stateDao, characterId, runKey, stageId);
+      overrides.put("Result", 1);
+      return;
     }
-    overrides.put("Result", triggered ? 0 : 1);
+    StageCombatState combat = clientSession.stageRoom().combat();
+    int serial = combat.registerIntrusionNpc(clientSession, rule.npcId());
+    if (serial <= 0
+        || !StageLobbyStateStore.recordRunIntrusionHit(
+            stateDao, characterId, runKey, stageId, rule.npcId(), rule.dropId())) {
+      overrides.put("Result", 1);
+      return;
+    }
+    long maxHp = Math.max(1L, Math.round(combat.monsterMaxHp(serial)));
+    long curHp = Math.max(1L, Math.round(combat.monsterHp(serial)));
+    byte[] createBody =
+        StageCombatState.buildCreatePopInfoNpc(
+            0, serial, clientSession.playerSerial(), curHp, maxHp);
+    appendPushPacket(overrides, new Packet(S2C_CREATE_NPC, createBody));
+    overrides.put("Result", 0);
+  }
+
+  private static void appendPushPacket(Map<String, Object> overrides, Packet pushPacket) {
+    Object existing = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
+    if (existing instanceof List<?> current && !current.isEmpty()) {
+      List<Object> combined = new ArrayList<>(current.size() + 1);
+      combined.addAll(current);
+      combined.add(pushPacket);
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.copyOf(combined));
+      return;
+    }
+    overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(pushPacket));
   }
 
   private static void handleRenewNpcSummon(Session clientSession, Map<String, Object> overrides) {
@@ -527,7 +560,7 @@ final class StageVisitRequests {
     String dropExpr = dropCol.isEmpty() ? "''" : "COALESCE(" + dropCol + ", '')";
     StringBuilder sql = new StringBuilder();
     sql.append("SELECT ").append(npcCol).append(", ").append(dropExpr).append(", ").append(probCol)
-        .append(" FROM ").append(table).append(" WHERE 1=1");
+        .append(" FROM ").append(table).append(" WHERE COALESCE(").append(probCol).append(", 0) > 0");
     List<String> params = new ArrayList<>();
     if (!stageCol.isEmpty()) {
       sql.append(" AND (").append(stageCol).append(" = ? OR COALESCE(").append(stageCol).append(", '') = '')");
@@ -537,7 +570,14 @@ final class StageVisitRequests {
       sql.append(" AND ").append(idCol).append(" = ?");
       params.add(requestedId);
     }
-    sql.append(" LIMIT 1");
+    sql.append(" ORDER BY ");
+    if (!stageCol.isEmpty()) {
+      sql.append("CASE WHEN COALESCE(").append(stageCol).append(", '') = '' THEN 1 ELSE 0 END ASC, ");
+    }
+    if (!idCol.isEmpty()) {
+      sql.append(idCol).append(" ASC, ");
+    }
+    sql.append(npcCol).append(" ASC, ").append(probCol).append(" DESC LIMIT 1");
     try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
       for (int i = 0; i < params.size(); i++) {
         ps.setString(i + 1, params.get(i));

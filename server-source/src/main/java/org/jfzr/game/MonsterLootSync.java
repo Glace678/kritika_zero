@@ -185,11 +185,12 @@ public final class MonsterLootSync {
     try {
       String intrusionDropId =
           resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
-      List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
+      List<MonsterLootDao.Ground> currentEntries = monsterLootDao.death(
+          (long) clientSession.characterId(),
           clientSession.dungeonRunId(), clientSession.currentStage(),
           gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
           clientSession.combatSector(), number, questNpcId,
-          floatArray[0], floatArray[1], floatArray[2]);
+          floatArray[0], floatArray[1], floatArray[2], intrusionDropId);
       emit(gameContext, clientSession, currentEntries);
       log.info("[loot] CN death run={} sector={} npc={} serial={} drops={} intrusionDrop={}",
           clientSession.dungeonRunId(), clientSession.combatSector(),
