@@ -1977,7 +1977,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         continue;
       }
       Set<String> cleared = session.clearedSectors();
-      if (bossSectorId != null && cleared != null && cleared.contains(bossSectorId)) {
+      if (isMazeBossSectorCleared(cleared, mazeSnap, bossSectorId)) {
         state.dungeonSync.markMazeBossClearedObserved(p.serial);
         bossCleared = true;
       }
@@ -2003,6 +2003,35 @@ public final class PartyRuntimeService implements AutoCloseable {
       return true;
     }
     return false;
+  }
+
+  /**
+   * 判定玩家已清扇区集合是否包含当前迷宫运行态对应的 Boss 扇区。
+   * 生产环境 StageSectorProgress 写入 {@code stage + "/" + sector} 复合键，优先按当前迷宫分支关卡
+   * 与迷宫主关卡精确匹配，同时保留裸扇区名兼容旧测试夹具，避免其他无关关卡同名扇区误判。
+   */
+  private static boolean isMazeBossSectorCleared(
+      Set<String> cleared, PartyDungeonSync.MazeRunSnapshot mazeSnap, String bossSectorId) {
+    if (cleared == null
+        || cleared.isEmpty()
+        || mazeSnap == null
+        || bossSectorId == null
+        || bossSectorId.isBlank()) {
+      return false;
+    }
+    String branchStageId = mazeSnap.branchStageId();
+    if (branchStageId != null
+        && !branchStageId.isBlank()
+        && cleared.contains(branchStageId + "/" + bossSectorId)) {
+      return true;
+    }
+    String mazeStageId = mazeSnap.mazeStageId();
+    if (mazeStageId != null
+        && !mazeStageId.isBlank()
+        && cleared.contains(mazeStageId + "/" + bossSectorId)) {
+      return true;
+    }
+    return cleared.contains(bossSectorId);
   }
 
   private PartyDungeonSync.RunTermination refreshReconnectedMemberLocked(
