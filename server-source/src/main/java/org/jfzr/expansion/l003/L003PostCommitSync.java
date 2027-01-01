@@ -8,6 +8,8 @@ package org.jfzr.expansion.l003;
 
 import java.lang.reflect.Field;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -64,6 +66,7 @@ public final class L003PostCommitSync {
       int oldSp,
       int newSp,
       List<String> removedSkills,
+      Map<String, Long> removedSkillOids,
       List<String> grantedSkills,
       List<Integer> clearedQuickSlots,
       Map<Integer, String> newQuickSlots,
@@ -79,12 +82,26 @@ public final class L003PostCommitSync {
       Objects.requireNonNull(oldClass, "oldClass");
       Objects.requireNonNull(newClass, "newClass");
       removedSkills = removedSkills == null ? List.of() : List.copyOf(removedSkills);
+      removedSkillOids = removedSkillOids == null
+          ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(removedSkillOids));
       grantedSkills = grantedSkills == null ? List.of() : List.copyOf(grantedSkills);
       clearedQuickSlots = clearedQuickSlots == null ? List.of() : List.copyOf(clearedQuickSlots);
       newQuickSlots = newQuickSlots == null ? Map.of() : Map.copyOf(newQuickSlots);
       consumedItemFrame = consumedItemFrame == null ? null : consumedItemFrame.clone();
       actorPayload = actorPayload == null ? null : actorPayload.clone();
       nowMs = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    }
+
+    public SyncRequest(
+        String oldClass, String newClass, int oldSp, int newSp,
+        List<String> removedSkills, List<String> grantedSkills,
+        List<Integer> clearedQuickSlots, Map<Integer, String> newQuickSlots,
+        int skillTabIndex, byte[] consumedItemFrame, boolean unequippedEquipment,
+        byte[] actorPayload, BuffTickScheduler buffScheduler, SpatialAoiGrid.Scenes aoi,
+        VillagePositionStream villagePositions, long nowMs) {
+      this(oldClass, newClass, oldSp, newSp, removedSkills, Map.of(), grantedSkills,
+          clearedQuickSlots, newQuickSlots, skillTabIndex, consumedItemFrame, unequippedEquipment,
+          actorPayload, buffScheduler, aoi, villagePositions, nowMs);
     }
   }
 
@@ -137,6 +154,7 @@ public final class L003PostCommitSync {
       int characterId,
       BuffTickScheduler buffScheduler,
       long nowMs) {
+    SkillBlessings.clearForCharacter(characterId);
     StageRoom room = clientSession.stageRoom();
     if (room != null && room.combat() != null) {
       clearStageCombatState(room.combat());
@@ -246,12 +264,7 @@ public final class L003PostCommitSync {
                   .u32(0)
                   .u32(Integer.toUnsignedLong(playerSerial))
                   .toByteArray()));
-      for (String removed : request.removedSkills()) {
-        byte[] body =
-            ClassPromotionSync.skillLevel(
-                ctx.database(), cid, removed, 0, playerSerial, request.skillTabIndex());
-        ctx.sendPacket(clientSession, new Packet(OP_SKILL_LEVEL, body));
-      }
+      publishRemovedSkillFrames(ctx, clientSession, playerSerial, request);
       for (String granted : request.grantedSkills()) {
         byte[] body =
             ClassPromotionSync.skillLevel(
@@ -269,6 +282,38 @@ public final class L003PostCommitSync {
           new Packet(
               OP_QUICK_SLOT, QuickSlotBuilder.build(entry.getKey(), "SKILL", entry.getValue())));
     }
+  }
+
+  private static void publishRemovedSkillFrames(
+      GameContext ctx, Session clientSession, int playerSerial, SyncRequest request) {
+    Map<String, Long> oids = request.removedSkillOids();
+    if (oids.isEmpty()) {
+      return;
+    }
+    Collection<String> targets =
+        request.removedSkills().isEmpty() ? oids.keySet() : request.removedSkills();
+    for (String removed : targets) {
+      Long oid = oids.get(removed);
+      if (oid == null || oid <= 0L) {
+        continue;
+      }
+      byte[] body = buildRemovedSkillFrame(removed, oid, playerSerial, request.skillTabIndex());
+      ctx.sendPacket(clientSession, new Packet(OP_SKILL_LEVEL, body));
+    }
+  }
+
+  private static byte[] buildRemovedSkillFrame(
+      String skillId, long oidSkill, int playerSerial, int skillTabIndex) {
+    var instance = new LinkedHashMap<String, Object>();
+    instance.put("Id", skillId);
+    instance.put("Level", 0L);
+    instance.put("EventOptions", List.of());
+    instance.put("BonusPoint", 0L);
+    instance.put("OidSkill", oidSkill);
+    instance.put("BonusCooldown", 0.0F);
+    instance.put("CatalapisConsumeCount", 0L);
+    instance.put("UseOverClockPoint", 0L);
+    return ClassPromotionSync.skillLevel(instance, playerSerial, skillTabIndex);
   }
 
   private static void refreshSelfEquipmentAndStatus(
@@ -317,29 +362,15 @@ public final class L003PostCommitSync {
                     List.of(VillagePositionStream.entry(scene.actorSerial(), position, direction)))));
 
     return sendToCandidates(
-        ctx,
-        clientSession,
-        aoi,
-        villagePositions,
-        currentScene,
-        position,
-        direction,
-        destroyPacket,
-        createPacket,
-        positionPacket);
+        ctx, clientSession, aoi, villagePositions, scene, position, direction,
+        destroyPacket, createPacket, positionPacket);
   }
 
   private static AoiBroadcastSummary sendToCandidates(
-      GameContext ctx,
-      Session actorSession,
-      SpatialAoiGrid.Scenes aoi,
-      VillagePositionStream villagePositions,
-      RoleBusinessFrames.Scene currentScene,
-      float[] position,
-      float[] direction,
-      Packet destroyPacket,
-      Packet createPacket,
-      Packet positionPacket) {
+      GameContext ctx, Session actorSession, SpatialAoiGrid.Scenes aoi,
+      VillagePositionStream villagePositions, RoleBusinessFrames.Scene sceneIdentity,
+      float[] position, float[] direction,
+      Packet destroyPacket, Packet createPacket, Packet positionPacket) {
     SessionManager sessions = ctx.sessions();
     Collection<Session> candidates =
         aoi == null ? sessions.byStage(Stage.GAME) : aoi.candidates(actorSession, sessions);
@@ -354,7 +385,7 @@ public final class L003PostCommitSync {
         ctx.sendPacket(peer, createPacket);
         ctx.sendPacket(peer, positionPacket);
         if (villagePositions != null) {
-          villagePositions.introduced(peer, actorSession, currentScene, position, direction);
+          villagePositions.introduced(peer, actorSession, sceneIdentity, position, direction);
         }
         notified++;
       } catch (RuntimeException ex) {
@@ -384,22 +415,11 @@ public final class L003PostCommitSync {
   private static RoleBusinessFrames.Scene sceneAt(
       RoleBusinessFrames.Scene scene, float[] position, float[] direction) {
     return new RoleBusinessFrames.Scene(
-        scene.actorSerial(),
-        scene.objectType(),
-        scene.collisionGroup(),
-        scene.team(),
-        position[0],
-        position[1],
-        position[2],
-        direction[0],
-        direction[1],
-        direction[2],
-        scene.sx(),
-        scene.sy(),
-        scene.sz(),
-        scene.randomSeed(),
-        scene.stageMaster(),
-        scene.village());
+        scene.actorSerial(), scene.objectType(), scene.collisionGroup(), scene.team(),
+        position[0], position[1], position[2],
+        direction[0], direction[1], direction[2],
+        scene.sx(), scene.sy(), scene.sz(),
+        scene.randomSeed(), scene.stageMaster(), scene.village());
   }
 
   private static Field declaredCombatField(String name) {

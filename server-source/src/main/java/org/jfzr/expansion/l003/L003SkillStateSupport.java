@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -32,13 +33,17 @@ final class L003SkillStateSupport {
 
   private L003SkillStateSupport() {}
 
-  record StripSummary(List<String> removedSkills, int clearedItemQuickSlots) {}
+  record StripSummary(
+      List<String> removedSkills,
+      Map<String, Long> removedSkillOids,
+      int clearedItemQuickSlots) {}
 
   record InitSummary(List<String> grantedSkills, Map<String, Long> protocolSkillOids) {}
 
   static StripSummary stripOldSkillsAndInvalidQuickSlots(
       Connection conn, long characterId, String newClassCode) throws SQLException {
     Set<String> removed = collectNonSystemSkills(conn, characterId);
+    Map<String, Long> removedOids = snapshotRemovedProtocolSkillOids(conn, characterId);
     deleteFromSkillTable(conn, "character_skill", characterId);
     if (L003SkillLedgerSupport.tableExists(conn, "character_protocol_skill")) {
       deleteFromSkillTable(conn, "character_protocol_skill", characterId);
@@ -47,7 +52,10 @@ final class L003SkillStateSupport {
       deleteFromSkillTable(conn, "character_skill_event", characterId);
     }
     int clearedQuickSlots = cleanInvalidItemQuickSlots(conn, characterId, newClassCode);
-    return new StripSummary(List.copyOf(removed), clearedQuickSlots);
+    return new StripSummary(
+        List.copyOf(removed),
+        Collections.unmodifiableMap(new LinkedHashMap<>(removedOids)),
+        clearedQuickSlots);
   }
 
   static long casUpdateClassAndAdvanceWatermark(
@@ -107,6 +115,30 @@ final class L003SkillStateSupport {
         }
       }
     }
+  }
+
+  private static Map<String, Long> snapshotRemovedProtocolSkillOids(
+      Connection conn, long characterId) throws SQLException {
+    var snapshot = new LinkedHashMap<String, Long>();
+    if (!L003SkillLedgerSupport.tableExists(conn, "character_protocol_skill")) {
+      return snapshot;
+    }
+    String sql =
+        "SELECT skill_id, oid FROM character_protocol_skill"
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%' ORDER BY skill_id";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          String skillId = rows.getString(1);
+          long oid = rows.getLong(2);
+          if (skillId != null && !skillId.isBlank() && oid > 0L) {
+            snapshot.put(skillId, oid);
+          }
+        }
+      }
+    }
+    return snapshot;
   }
 
   private static void deleteFromSkillTable(Connection conn, String table, long characterId)
