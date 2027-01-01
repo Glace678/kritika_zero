@@ -1,5 +1,6 @@
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -8,8 +9,10 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -115,12 +118,41 @@ public final class AdminAuthBackoffAndSlotRegression {
     return ctor.newInstance(n, afterNanos);
   }
 
+  private static String getThrottleKey(AdminControlPlane plane, String address, String user)
+      throws Exception {
+    Object auth = getAuth(plane);
+    Method method = auth.getClass().getDeclaredMethod("throttleKey", String.class, String.class);
+    method.setAccessible(true);
+    return (String) method.invoke(auth, address, user);
+  }
+
+  private static void ensureDistinctSlots(
+      AdminControlPlane plane, String address, String... users) throws Exception {
+    Object auth = getAuth(plane);
+    Field saltField = auth.getClass().getDeclaredField("bucketSalt");
+    saltField.setAccessible(true);
+    byte[] salt = (byte[]) saltField.get(auth);
+    for (int attempt = 0; attempt < 256; attempt++) {
+      Set<String> keys = new HashSet<>();
+      for (String user : users) {
+        keys.add(getThrottleKey(plane, address, user));
+      }
+      if (keys.size() == users.length) {
+        return;
+      }
+      salt[0] = (byte) (salt[0] + 1);
+    }
+    throw new AssertionError("无法为测试账号分配互异槽位");
+  }
+
   /** Case 1: Viewer login on same IP cannot reset admin backoff; unknown users isolated & LRU. */
   private static void verifyViewerCannotResetAdminBackoff(Database db, SessionManager sessions)
       throws Exception {
     System.clearProperty("jfzr.p9.adminTrustedProxyCidr");
     try (var plane = new AdminControlPlane(db, sessions, 0, newSecrets())) {
       URI base = URI.create("http://127.0.0.1:" + plane.port());
+      ensureDistinctSlots(
+          plane, "127.0.0.1", "admin", "viewer", "random_ghost_alpha", "random_ghost_beta");
 
       // 1st admin failure -> 401 (n=1, backoff 500ms)
       check(
@@ -161,13 +193,16 @@ public final class AdminAuthBackoffAndSlotRegression {
           postLogin(base, "admin", WRONG_PASSWORD, null).statusCode() == 429,
           "admin attempt after 1.1s inside 2000ms window -> 429");
 
-      // Unknown usernames share a single per-IP <unknown> bucket and do not affect viewer
+      // 未知账号按固定槽位分桶：同账号立即 429，不同槽位未知账号走 401，且不影响不同槽位 viewer
       check(
           postLogin(base, "random_ghost_alpha", WRONG_PASSWORD, null).statusCode() == 401,
           "unknown user 1 -> 401");
       check(
-          postLogin(base, "random_ghost_beta", WRONG_PASSWORD, null).statusCode() == 429,
-          "unknown user 2 immediately shares per-IP unknown bucket -> 429");
+          postLogin(base, "random_ghost_alpha", WRONG_PASSWORD, null).statusCode() == 429,
+          "same unknown user immediately throttled in its slot -> 429");
+      check(
+          postLogin(base, "random_ghost_beta", WRONG_PASSWORD, null).statusCode() == 401,
+          "distinct-slot unknown user 2 does not share <unknown> bucket -> 401");
       check(
           postLogin(base, "viewer", TEST_PASSWORD, null).statusCode() == 200,
           "viewer remains unaffected by unknown user backoff -> 200");
@@ -326,6 +361,63 @@ public final class AdminAuthBackoffAndSlotRegression {
     }
   }
 
+  /** Case 4: Salted fixed-slot bucketing eliminates role-existence enumeration oracle. */
+  private static void verifyNoRoleEnumerationOracle(Database db, SessionManager sessions)
+      throws Exception {
+    System.clearProperty("jfzr.p9.adminTrustedProxyCidr");
+    var partialSecrets = new HashMap<String, char[]>();
+    partialSecrets.put("admin", TEST_PASSWORD.toCharArray());
+    partialSecrets.put("viewer", TEST_PASSWORD.toCharArray());
+
+    try (var plane = new AdminControlPlane(db, sessions, 0, partialSecrets)) {
+      URI base = URI.create("http://127.0.0.1:" + plane.port());
+      ensureDistinctSlots(
+          plane, "127.0.0.1", "nonexistent_probe", "nonexistent_probe_2", "operator", "viewer");
+
+      // 先以不存在账号触发 1 次失败退避，再立即探测未配置的 operator
+      check(
+          postLogin(base, "nonexistent_probe", WRONG_PASSWORD, null).statusCode() == 401,
+          "nonexistent_probe 首次失败 -> 401");
+      check(
+          postLogin(base, "nonexistent_probe", WRONG_PASSWORD, null).statusCode() == 429,
+          "nonexistent_probe 退避窗口内重试 -> 429");
+      int unconfiguredStatus = postLogin(base, "operator", WRONG_PASSWORD, null).statusCode();
+      check(unconfiguredStatus == 401, "未配置角色 operator 应返回 401 而非共享 <unknown> 429");
+      check(
+          postLogin(base, "operator", WRONG_PASSWORD, null).statusCode() == 429,
+          "未配置角色 operator 退避窗口内重试 -> 429");
+
+      // 同理先以另一不存在账号触发退避，再立即探测已配置的 viewer，断言二者退避前/后状态码完全一致
+      check(
+          postLogin(base, "nonexistent_probe_2", WRONG_PASSWORD, null).statusCode() == 401,
+          "nonexistent_probe_2 首次失败 -> 401");
+      check(
+          postLogin(base, "nonexistent_probe_2", WRONG_PASSWORD, null).statusCode() == 429,
+          "nonexistent_probe_2 退避窗口内重试 -> 429");
+      int configuredStatus = postLogin(base, "viewer", WRONG_PASSWORD, null).statusCode();
+      check(configuredStatus == 401, "已配置角色 viewer 应返回 401");
+      check(
+          unconfiguredStatus == configuredStatus,
+          "未配置与已配置角色在预探测后状态码必须一致");
+      check(
+          postLogin(base, "viewer", WRONG_PASSWORD, null).statusCode() == 429,
+          "已配置角色 viewer 退避窗口内重试 -> 429");
+
+      // 验证所有分桶键均采用固定槽位格式（不含 <unknown> 或明文账号），且单 IP 最多占用 16 个槽位
+      Set<String> observedSlots = new HashSet<>();
+      for (int i = 0; i < 256; i++) {
+        String key = getThrottleKey(plane, "127.0.0.1", "probe_user_" + i);
+        check(
+            key.matches("^127\\.0\\.0\\.1\\u0000slot:(?:[0-9]|1[0-5])$"),
+            "分桶键必须为固定槽位格式，实际: " + key);
+        observedSlots.add(key);
+      }
+      check(
+          observedSlots.size() <= 16 && observedSlots.size() > 1,
+          "单 IP 槽位数应受限于 16 且分散分布，实际: " + observedSlots.size());
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     var dir = Files.createTempDirectory("p9-backoff-slot-");
     try (var db = new Database(dir.resolve("fixture.db").toString())) {
@@ -333,6 +425,7 @@ public final class AdminAuthBackoffAndSlotRegression {
       verifyViewerCannotResetAdminBackoff(db, sessions);
       verifyPerIpLoginSlotIsolation(db, sessions);
       verifyTrustedProxyIsolationAndAntiSpoofing(db, sessions);
+      verifyNoRoleEnumerationOracle(db, sessions);
     }
     System.out.println("{\"adminAuthBackoffAndSlotAssertions\":" + assertions + "}");
   }
