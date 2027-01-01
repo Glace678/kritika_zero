@@ -552,14 +552,14 @@ final class GmDataOperations {
           List<Map<String, Object>> realOps =
               rows(
                   connection,
-                  RECENT_AUDIT_COLUMNS
+                  columns
                       + "WHERE action NOT LIKE '%\\_denied' ESCAPE '\\' "
                       + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_REAL_QUOTA);
           List<Map<String, Object>> deniedOps =
               rows(
                   connection,
-                  RECENT_AUDIT_COLUMNS
+                  columns
                       + "WHERE action LIKE '%\\_denied' ESCAPE '\\' "
                       + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_DENIED_QUOTA);
