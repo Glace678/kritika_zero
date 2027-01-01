@@ -38,6 +38,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L074_SocialEnforcementGuard;
 import org.jfzr.session.Session;
 import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
@@ -2740,6 +2741,15 @@ public final class RaidInstanceService {
       P12WaveStateDao dao, int characterId, long accountId, String account, byte[] body,
       Map<String, Object> overrides) {
     RaidWire.TargetPlayerReq req = RaidWire.decodeTargetPlayer(body);
+    if (req.valid()
+        && characterId > 0
+        && req.oidPlayer() > 0L
+        && !L074_SocialEnforcementGuard.checkCanInteract(dao.database(), characterId, req.oidPlayer())
+            .isAllowed()) {
+      putRequesterOrInviterReply(
+          overrides, false, 0, account, Math.max(0L, characterId), accountId, 1, 1, "", 0);
+      return;
+    }
     RaidInstanceStore.RaidDetail[] detailOut = new RaidInstanceStore.RaidDetail[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     RaidInstanceStore.MemberProfile[] inviterOut = new RaidInstanceStore.MemberProfile[1];

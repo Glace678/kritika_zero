@@ -45,6 +45,7 @@ import org.jfzr.party.PartyState.MutableParty;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.redteam.guards.L074_SocialEnforcementGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -111,6 +112,7 @@ public final class PartyRuntimeService implements AutoCloseable {
   private record MazeSettleTask(int partySerial, boolean cleared, long nowMs) {}
 
   private final PartyState state;
+  private final Database db;
   private final BiPredicate<Session, String> warpGateValidator;
   private final Function<Session, MemberMazeEligibility> memberEligibility;
   private final MemberEntryValidator memberEntryValidator;
@@ -138,7 +140,8 @@ public final class PartyRuntimeService implements AutoCloseable {
         System::currentTimeMillis,
         createContextProfileResolver(ctx),
         progressStore,
-        PartyRunLifecycleObserver.isEnabledByProperty());
+        PartyRunLifecycleObserver.isEnabledByProperty(),
+        ctx.database());
   }
 
   public PartyRuntimeService(
@@ -301,6 +304,45 @@ public final class PartyRuntimeService implements AutoCloseable {
       Function<Session, MemberProfile> profileResolver,
       PartyMazeProgressStore mazeProgressStore,
       boolean startObserver) {
+    this(
+        sessions,
+        roomInvites,
+        knownStage,
+        sink,
+        warpGateValidator,
+        stageHashToId,
+        maze,
+        stageGraphLookup,
+        memberEligibility,
+        memberEntryValidator,
+        disconnectGraceMs,
+        clockNs,
+        clockMs,
+        profileResolver,
+        mazeProgressStore,
+        startObserver,
+        null);
+  }
+
+  private PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator,
+      Map<Integer, String> stageHashToId,
+      StageReferences.Maze maze,
+      Function<String, StageGraph> stageGraphLookup,
+      Function<Session, MemberMazeEligibility> memberEligibility,
+      MemberEntryValidator memberEntryValidator,
+      long disconnectGraceMs,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      Function<Session, MemberProfile> profileResolver,
+      PartyMazeProgressStore mazeProgressStore,
+      boolean startObserver,
+      Database db) {
+    this.db = db;
     this.state =
         new PartyState(
             Objects.requireNonNull(sessions),
@@ -928,6 +970,11 @@ public final class PartyRuntimeService implements AutoCloseable {
       state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
       return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
     }
+    if (db != null
+        && !L074_SocialEnforcementGuard.checkCanSendSocialText(db, leader.characterId()).isAllowed()) {
+      state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "SOCIAL_ENFORCEMENT_DENIED");
+      return new ActionResult(Status.INVALID_STATE, 9, "SOCIAL_ENFORCEMENT_DENIED", null);
+    }
     MemberProfile leaderProfile = state.resolveProfile(leader);
     PartySnapshot snap = null;
     PartySnapshot existingSnap = null;
@@ -961,6 +1008,13 @@ public final class PartyRuntimeService implements AutoCloseable {
   public ActionResult invite(Session inviter, String inviteeName) {
     MemberProfile inviterProfile = state.hasProfileResolver() ? state.resolveProfile(inviter) : null;
     Session target = state.findSessionByName(inviteeName);
+    if (db != null
+        && PartyState.isActiveGameSession(target)
+        && !L074_SocialEnforcementGuard.checkCanInteract(db, inviter.characterId(), target.characterId())
+            .isAllowed()) {
+      emitInviteFailure(inviter, inviteeName, null, null, 9);
+      return new ActionResult(Status.INVALID_STATE, 9, "SOCIAL_ENFORCEMENT_DENIED", null);
+    }
     String targetName = PartyState.isActiveGameSession(target) ? state.displayName(target) : "";
     PartySnapshot snap = null;
     MemberSnapshot inviterSnap = null;

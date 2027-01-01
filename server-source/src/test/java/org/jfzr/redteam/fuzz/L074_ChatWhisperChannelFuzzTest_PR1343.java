@@ -511,12 +511,15 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1343 {
         closeSessions(blockedLeader, victimSession);
       }
 
-      // 3) 交易请求绕过黑名单
+      // 3) 交易请求黑名单执法（接线后已转为 DEFENDED）
       TradeTransactionService tradeService = new TradeTransactionService(db);
-      var trade = tradeService.beginTrade(401L, "VictimMain");
-      check(
-          trade != null && "PENDING".equals(trade.status()),
-          "复现 VULN-C02: 被拉黑账号绕过交易请求创建 PENDING 会话");
+      boolean tradeBlocked = false;
+      try {
+        tradeService.beginTrade(401L, "VictimMain");
+      } catch (IllegalArgumentException ex) {
+        tradeBlocked = ex.getMessage() != null && ex.getMessage().contains("social enforcement");
+      }
+      check(tradeBlocked, "DEFENDED VULN-C02: 被拉黑账号发起交易请求已被守卫拦截");
       check(
           L074_SocialEnforcementGuard.checkCanInteract(db, 401L, 101L) == Decision.DENY_BLOCKED,
           "守卫应阻断被拉黑账号发起交易请求");
@@ -545,8 +548,8 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1343 {
           new Packet(RaidInstanceService.OP_INVITE_REQUESTER, inviteBody),
           raidInviteOv);
       check(
-          Integer.valueOf(0).equals(raidInviteOv.get("Result")),
-          "复现 VULN-C02: 被拉黑账号绕过团本邀请成功");
+          Integer.valueOf(1).equals(raidInviteOv.get("Result")),
+          "DEFENDED VULN-C02: 被拉黑账号发起团本邀请已被守卫拦截");
       check(
           L074_SocialEnforcementGuard.checkCanInteract(db, 401L, 101L) == Decision.DENY_BLOCKED,
           "守卫应阻断被拉黑账号发起团本邀请");

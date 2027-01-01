@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.UUID;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels.*;
+import org.jfzr.redteam.guards.L074_SocialEnforcementGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -146,6 +147,10 @@ public final class TradeTransactionService {
       throw new IllegalArgumentException("Invalid trade initiation");
     }
     String safeTarget = targetName.trim();
+    long targetId = resolveActiveTargetIdReadOnly(safeTarget);
+    if (!L074_SocialEnforcementGuard.checkCanInteract(db, initiatorId, targetId).isAllowed()) {
+      throw new IllegalArgumentException("Trade blocked by social enforcement");
+    }
     return TradeModels.runImmediate(
         db,
         connection -> {
@@ -184,6 +189,12 @@ public final class TradeTransactionService {
       throw new IllegalArgumentException("Target already has pending trade invite: " + safeTarget);
     }
     requireNoActiveTrade(conn, targetId);
+  }
+
+  private long resolveActiveTargetIdReadOnly(String safeTarget) throws SQLException {
+    try (Connection conn = db.open()) {
+      return resolveActiveTargetId(conn, safeTarget);
+    }
   }
 
   private static long resolveActiveTargetId(Connection conn, String safeTarget)

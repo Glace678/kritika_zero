@@ -12,9 +12,11 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L074_SocialEnforcementGuard;
 import org.jfzr.session.Session;
 
 final class GuildApplications {
@@ -35,6 +37,13 @@ final class GuildApplications {
 
   void inviteGuildMember(
       Session clientSession, long characterId, Map<String, Object> lookup) {
+    long inviteeCharId =
+        resolveActiveCharacterIdByName(this.ctx.database(), text(lookup, "InviteeId"));
+    if (!L074_SocialEnforcementGuard.checkCanInteract(
+            this.ctx.database(), characterId, inviteeCharId)
+        .isAllowed()) {
+      return;
+    }
     GuildDao.Change localChange =
         this.dao.invite(
             characterId,
@@ -73,6 +82,24 @@ final class GuildApplications {
           this.ctx.sendRaw(localClientSession, currentPacket);
         }
       }
+    }
+  }
+
+  private static long resolveActiveCharacterIdByName(Database db, String name) {
+    if (db == null || name == null || name.isBlank()) {
+      return 0L;
+    }
+    String sql =
+        "SELECT id FROM game_character WHERE name=? "
+            + "AND (delete_at IS NULL OR trim(delete_at)='') ORDER BY id DESC LIMIT 1";
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, name.trim());
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    } catch (Exception ex) {
+      return 0L;
     }
   }
 
