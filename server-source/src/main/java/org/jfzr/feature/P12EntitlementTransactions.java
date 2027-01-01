@@ -427,28 +427,36 @@ final class P12EntitlementTransactions {
     ensureQuotaSchema(stateDao);
     ensurePointLedgerSchema(stateDao);
     long now = System.currentTimeMillis();
+    long[] paidCash = new long[1];
+    EntitlementPurchase purchased;
     try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              executePurchaseInTx(
-                  connection,
-                  characterId,
-                  opcode,
-                  oidProduct,
-                  entitlementKey,
-                  expiresAt,
-                  durationMs,
-                  progKey,
-                  progDelta,
-                  preference,
-                  quotaRule,
-                  now,
-                  postHook,
-                  expectedAccount));
+      purchased =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  executePurchaseInTx(
+                      connection,
+                      characterId,
+                      opcode,
+                      oidProduct,
+                      entitlementKey,
+                      expiresAt,
+                      durationMs,
+                      progKey,
+                      progDelta,
+                      preference,
+                      quotaRule,
+                      now,
+                      postHook,
+                      expectedAccount,
+                      paidCash));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
+    if (purchased != null && paidCash[0] > 0L) {
+      CashShopVipRankBridge.recordAfterCommit(stateDao, characterId, paidCash[0], null);
+    }
+    return purchased;
   }
 
   static EntitlementPurchase renewIntrusionShopAtomic(
@@ -466,14 +474,22 @@ final class P12EntitlementTransactions {
     }
     ensureQuotaSchema(stateDao);
     long now = System.currentTimeMillis();
+    long[] paidCash = new long[1];
+    EntitlementPurchase purchased;
     try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              executeIntrusionRenewInTx(connection, characterId, quotaRule, now, expectedAccount));
+      purchased =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  executeIntrusionRenewInTx(
+                      connection, characterId, quotaRule, now, expectedAccount, paidCash));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
+    if (purchased != null && paidCash[0] > 0L) {
+      CashShopVipRankBridge.recordAfterCommit(stateDao, characterId, paidCash[0], null);
+    }
+    return purchased;
   }
 
   private static EntitlementPurchase executeIntrusionRenewInTx(
@@ -481,7 +497,8 @@ final class P12EntitlementTransactions {
       int characterId,
       QuotaRule quotaRule,
       long now,
-      String expectedAccount)
+      String expectedAccount,
+      long[] paidCashOut)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_product")
         || !TradeModels.tableExists(connection, "game_character")
@@ -538,6 +555,12 @@ final class P12EntitlementTransactions {
         offer.base().productId(),
         offer.base().price(),
         cashPointAfter);
+    if (paidCashOut != null
+        && paidCashOut.length > 0
+        && offer.base().cashCurrency()
+        && offer.base().price() > 0L) {
+      paidCashOut[0] = offer.base().price();
+    }
     return new EntitlementPurchase(
         quantity, nextRenewalIndex, cycleExpiresAt, offer.base().cashCurrency());
   }
@@ -1654,6 +1677,41 @@ final class P12EntitlementTransactions {
       PurchasePostHook postHook,
       String expectedAccount)
       throws SQLException {
+    return executePurchaseInTx(
+        connection,
+        characterId,
+        opcode,
+        oidProduct,
+        entitlementKey,
+        expiresAt,
+        durationMs,
+        progKey,
+        progDelta,
+        preference,
+        quotaRule,
+        now,
+        postHook,
+        expectedAccount,
+        null);
+  }
+
+  private static EntitlementPurchase executePurchaseInTx(
+      Connection connection,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      long durationMs,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule,
+      long now,
+      PurchasePostHook postHook,
+      String expectedAccount,
+      long[] paidCashOut)
+      throws SQLException {
     if ((!TradeModels.tableExists(connection, "cash_product")
             && !TradeModels.tableExists(connection, "direct_purchase_product"))
         || !TradeModels.tableExists(connection, "game_character")
@@ -1731,6 +1789,12 @@ final class P12EntitlementTransactions {
           effectiveOid,
           offer.base().price(),
           now);
+    }
+    if (paidCashOut != null
+        && paidCashOut.length > 0
+        && offer.base().cashCurrency()
+        && offer.base().price() > 0L) {
+      paidCashOut[0] = offer.base().price();
     }
     return new EntitlementPurchase(
         quantity, progressed, effectiveExpiresAt, offer.base().cashCurrency());
@@ -2732,14 +2796,22 @@ final class P12EntitlementTransactions {
     ensureCouponSchema(stateDao);
     ensurePointLedgerSchema(stateDao);
     long now = System.currentTimeMillis();
+    long[] paidCash = new long[1];
+    boolean consumed;
     try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+      consumed =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  useDiscountCouponInTx(
+                      connection, characterId, couponId, targetOidProduct, now, paidCash));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
+    if (consumed && paidCash[0] > 0L) {
+      CashShopVipRankBridge.recordAfterCommit(stateDao, characterId, paidCash[0], null);
+    }
+    return consumed;
   }
 
   private record HeldCouponRow(long allowedOid, int discountRate, long expiresAt, String status) {}
@@ -2763,7 +2835,12 @@ final class P12EntitlementTransactions {
   }
 
   private static boolean useDiscountCouponInTx(
-      Connection connection, int characterId, long couponId, long targetOidProduct, long now)
+      Connection connection,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      long now,
+      long[] paidCashOut)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "account")
         || !TradeModels.tableExists(connection, "game_character")
@@ -2802,6 +2879,9 @@ final class P12EntitlementTransactions {
     long discountedPrice = Math.max(1L, (catalogPrice * (100L - coupon.discountRate())) / 100L);
     settleAndDeliverDiscountCouponInTx(
         connection, buyer.accountId(), characterId, couponId, effectiveOid, product, discountedPrice, now);
+    if (paidCashOut != null && paidCashOut.length > 0) {
+      paidCashOut[0] = discountedPrice;
+    }
     return true;
   }
 
@@ -2884,15 +2964,22 @@ final class P12EntitlementTransactions {
     String safeEventId =
         eventId == null || eventId.isBlank() ? P12GachaBoardService.DEFAULT_EVENT_ID : eventId.trim();
     long now = System.currentTimeMillis();
+    long[] paidCash = new long[1];
+    boolean reset;
     try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              resetGachaBoardInTx(
-                  connection, characterId, oidProduct, safeEventId, now, expectedAccount));
+      reset =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  resetGachaBoardInTx(
+                      connection, characterId, oidProduct, safeEventId, now, expectedAccount, paidCash));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
+    if (reset && paidCash[0] > 0L) {
+      CashShopVipRankBridge.recordAfterCommit(stateDao, characterId, paidCash[0], null);
+    }
+    return reset;
   }
 
   private static boolean resetGachaBoardInTx(
@@ -2901,7 +2988,8 @@ final class P12EntitlementTransactions {
       long oidProduct,
       String eventId,
       long now,
-      String expectedAccount)
+      String expectedAccount,
+      long[] paidCashOut)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "account")
         || !TradeModels.tableExists(connection, "game_character")) {
@@ -2939,6 +3027,9 @@ final class P12EntitlementTransactions {
         cashAfter);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
     refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    if (paidCashOut != null && paidCashOut.length > 0 && offer.base().price() > 0L) {
+      paidCashOut[0] = offer.base().price();
+    }
     return true;
   }
 
