@@ -1,6 +1,6 @@
 // 【模块职责】验证击退发射解算器的滞空边界、质量防溢出守卫与离散步进参数契约。
 // 【上游入口与下游输出】直接调用 KnockbackLaunchSolver 的 Motion、impact 与 tick 公开入口。
-// 【线程模型与不变量】单线程隔离测试，断言非法输入抛出明确 IllegalArgumentException，合法区间保持动量守恒与有限输出。
+// 【线程模型与不变量】单线程隔离测试，断言空参抛出 NullPointerException、越界数值抛出 IllegalArgumentException，合法区间保持速度上限与动量守恒。
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅覆盖边界与回归契约，不弱化既有物理不变量断言。
 
 package org.jfzr.zenith;
@@ -41,6 +41,20 @@ public final class L037KnockbackBoundaryTest {
     throw new AssertionError(label + ": expected IllegalArgumentException");
   }
 
+  private static void expectNullPointer(Runnable action, String expectedMessage, String label) {
+    assertions++;
+    try {
+      action.run();
+    } catch (NullPointerException ex) {
+      if (!expectedMessage.equals(ex.getMessage())) {
+        throw new AssertionError(
+            label + ": expected message '" + expectedMessage + "' got '" + ex.getMessage() + "'");
+      }
+      return;
+    }
+    throw new AssertionError(label + ": expected NullPointerException");
+  }
+
   private static void motionHoldAndNullGuards() {
     Vec origin = Vec.ZERO;
     Vec velocity = new Vec(3, 5, -2);
@@ -61,9 +75,9 @@ public final class L037KnockbackBoundaryTest {
         () -> new Motion(origin, velocity, Double.NaN, false), "hold", "NaN hold");
     expectIllegalArgument(
         () -> new Motion(origin, velocity, 1.0001, false), "hold", "hold above upper bound");
-    expectIllegalArgument(
+    expectNullPointer(
         () -> new Motion(null, velocity, 0.0, false), "position", "null position");
-    expectIllegalArgument(
+    expectNullPointer(
         () -> new Motion(origin, null, 0.0, false), "velocity", "null velocity");
 
     Motion zeroHold = new Motion(origin, velocity, 0.0, false);
@@ -106,20 +120,68 @@ public final class L037KnockbackBoundaryTest {
         () -> KnockbackLaunchSolver.impact(regular, 1e-7, false, false),
         "mass",
         "mass below 1e-6 threshold");
-    expectIllegalArgument(
-        () -> KnockbackLaunchSolver.impact(new Vec(1e308, 0.0, 0.0), 1e-6, false, false),
-        "mass",
-        "scaled momentum overflow");
-    expectIllegalArgument(
+    expectNullPointer(
         () -> KnockbackLaunchSolver.impact(null, 10.0, false, false),
         "momentum",
         "null momentum");
 
-    var minBoundary = KnockbackLaunchSolver.impact(new Vec(1.0, 0.0, -2.0), 1e-6, false, false);
-    close(minBoundary.deltaVelocity().x(), 1e6, "mass = 1e-6 boundary x");
-    close(minBoundary.deltaVelocity().y(), 0.0, "mass = 1e-6 boundary y");
-    close(minBoundary.deltaVelocity().z(), -2e6, "mass = 1e-6 boundary z");
+    var extremeOverflow =
+        KnockbackLaunchSolver.impact(new Vec(1e308, 0.0, 0.0), 1e-6, false, false);
+    close(
+        extremeOverflow.deltaVelocity().length(),
+        KnockbackLaunchSolver.MAX_LAUNCH_SPEED,
+        "scaled momentum overflow speed cap");
+    close(
+        extremeOverflow.deltaVelocity().x(),
+        KnockbackLaunchSolver.MAX_LAUNCH_SPEED,
+        "scaled momentum overflow x");
+    close(extremeOverflow.deltaVelocity().y(), 0.0, "scaled momentum overflow y");
+    close(extremeOverflow.deltaVelocity().z(), 0.0, "scaled momentum overflow z");
+    check(
+        Double.isFinite(extremeOverflow.absorbed().x())
+            && Double.isFinite(extremeOverflow.absorbed().y())
+            && Double.isFinite(extremeOverflow.absorbed().z()),
+        "scaled momentum overflow absorbed components remain finite");
+  }
 
+  private static void impactMinMassAndConservation() {
+    Vec minBoundaryMomentum = new Vec(1.0, 0.0, -2.0);
+    var minBoundary = KnockbackLaunchSolver.impact(minBoundaryMomentum, 1e-6, false, false);
+    double invSqrt5 = 1.0 / Math.sqrt(5.0);
+    close(
+        minBoundary.deltaVelocity().length(),
+        KnockbackLaunchSolver.MAX_LAUNCH_SPEED,
+        "mass = 1e-6 boundary speed cap");
+    close(
+        minBoundary.deltaVelocity().x(),
+        KnockbackLaunchSolver.MAX_LAUNCH_SPEED * invSqrt5,
+        "mass = 1e-6 boundary clamped x");
+    close(minBoundary.deltaVelocity().y(), 0.0, "mass = 1e-6 boundary clamped y");
+    close(
+        minBoundary.deltaVelocity().z(),
+        -2.0 * KnockbackLaunchSolver.MAX_LAUNCH_SPEED * invSqrt5,
+        "mass = 1e-6 boundary clamped z");
+    Vec minBoundaryReconstructed =
+        minBoundary.deltaVelocity().scale(1e-6).add(minBoundary.absorbed());
+    close(
+        minBoundaryReconstructed.minus(minBoundaryMomentum).length(),
+        0.0,
+        "mass = 1e-6 boundary momentum conservation");
+
+    Vec minBoundaryUnclampedMomentum = new Vec(1e-5, 0.0, -2e-5);
+    var minBoundaryUnclamped =
+        KnockbackLaunchSolver.impact(minBoundaryUnclampedMomentum, 1e-6, false, false);
+    close(minBoundaryUnclamped.deltaVelocity().x(), 10.0, "mass = 1e-6 unclamped x");
+    close(minBoundaryUnclamped.deltaVelocity().y(), 0.0, "mass = 1e-6 unclamped y");
+    close(minBoundaryUnclamped.deltaVelocity().z(), -20.0, "mass = 1e-6 unclamped z");
+    Vec minBoundaryUnclampedReconstructed =
+        minBoundaryUnclamped.deltaVelocity().scale(1e-6).add(minBoundaryUnclamped.absorbed());
+    close(
+        minBoundaryUnclampedReconstructed.minus(minBoundaryUnclampedMomentum).length(),
+        0.0,
+        "mass = 1e-6 unclamped momentum conservation");
+
+    Vec regular = new Vec(35.0, 70.0, -20.0);
     for (double mass : new double[] {1.0, 10.0, 35.0, 70.0, 120.0}) {
       for (boolean armored : new boolean[] {false, true}) {
         for (boolean broken : new boolean[] {false, true}) {
@@ -138,7 +200,7 @@ public final class L037KnockbackBoundaryTest {
   private static void tickBoundaryGuards() {
     Motion valid = new Motion(Vec.ZERO, new Vec(6.0, 3.0, 0.0), 0.0, false);
 
-    expectIllegalArgument(
+    expectNullPointer(
         () -> KnockbackLaunchSolver.tick(null, 0.01), "motion", "null motion in tick");
     expectIllegalArgument(
         () -> KnockbackLaunchSolver.tick(valid, 0.0), "physics step", "dt = 0");
@@ -163,6 +225,7 @@ public final class L037KnockbackBoundaryTest {
   public static void main(String[] args) {
     motionHoldAndNullGuards();
     impactMassAndOverflowGuards();
+    impactMinMassAndConservation();
     tickBoundaryGuards();
     System.out.println("L037KnockbackBoundaryTest PASS assertions=" + assertions);
   }
