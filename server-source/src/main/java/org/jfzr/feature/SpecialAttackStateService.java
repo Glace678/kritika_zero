@@ -53,6 +53,8 @@ public final class SpecialAttackStateService {
           + "bound_run_id TEXT NOT NULL DEFAULT '')";
 
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
+  private static final int CHARACTER_LOCK_STRIPES = 256;
+  private static final Object[] CHARACTER_LOCKS = createCharacterLocks();
 
   public enum State {
     IDLE,
@@ -76,18 +78,26 @@ public final class SpecialAttackStateService {
       long sectorGeneration, String boundRunId) {}
 
   private record TransitionOutcome(
-      boolean accepted, String rejectReason, int resolvedTargetSerial, boolean consumeRuntimeGauge) {
+      boolean accepted, String rejectReason, int resolvedTargetSerial) {
     static TransitionOutcome accept(int targetSerial) {
-      return new TransitionOutcome(true, "", targetSerial, false);
-    }
-
-    static TransitionOutcome acceptAndConsumeRuntime(int targetSerial) {
-      return new TransitionOutcome(true, "", targetSerial, true);
+      return new TransitionOutcome(true, "", targetSerial);
     }
 
     static TransitionOutcome reject(String reason) {
-      return new TransitionOutcome(false, reason, 0, false);
+      return new TransitionOutcome(false, reason, 0);
     }
+  }
+
+  private static Object[] createCharacterLocks() {
+    Object[] locks = new Object[CHARACTER_LOCK_STRIPES];
+    for (int i = 0; i < locks.length; i++) {
+      locks[i] = new Object();
+    }
+    return locks;
+  }
+
+  private static Object characterLock(int characterId) {
+    return CHARACTER_LOCKS[Math.floorMod(characterId, CHARACTER_LOCK_STRIPES)];
   }
 
   private SpecialAttackStateService() {}
@@ -110,12 +120,14 @@ public final class SpecialAttackStateService {
     boolean inVillage = clientSession.villageEntry();
     if (inVillage) {
       ensureSchemaPreCommitted(stateDao);
-      stateDao.runAtomic(
-          true,
-          conn -> {
-            resetStaleSessionOnSceneChange(conn, characterId, currentRunId, true, nowMs);
-            return null;
-          });
+      synchronized (characterLock(characterId)) {
+        stateDao.runAtomic(
+            true,
+            conn -> {
+              resetStaleSessionOnSceneChange(conn, characterId, currentRunId, true, nowMs);
+              return null;
+            });
+      }
       throw new BusinessRejectionException("special attack unavailable in village");
     }
 
@@ -128,19 +140,49 @@ public final class SpecialAttackStateService {
     }
 
     ensureSchemaPreCommitted(stateDao);
-    long runtimeGauge = Phase8GameplayRouter.serverAwakeningGauge(characterId);
-    TransitionOutcome outcome = stateDao.runAtomic(
-        true, conn -> applyTransition(conn, characterId, opcode, requestedTarget, combat, currentRunId, nowMs, runtimeGauge));
+    TransitionOutcome outcome;
+    synchronized (characterLock(characterId)) {
+      outcome =
+          executeTransition(
+              stateDao, characterId, opcode, requestedTarget, combat, currentRunId, nowMs);
+    }
     if (!outcome.accepted()) {
       throw new BusinessRejectionException(outcome.rejectReason());
-    }
-    if (outcome.consumeRuntimeGauge()) {
-      Phase8GameplayRouter.consumeServerAwakeningGauge(characterId, REQUIRED_GAUGE);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE
         || opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE) {
       overrides.put("Serial", playerSerial);
       overrides.put("TargetSerial", outcome.resolvedTargetSerial());
+    }
+  }
+
+  private static TransitionOutcome executeTransition(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      int requestedTarget,
+      StageCombatState combat,
+      String currentRunId,
+      long nowMs) {
+    boolean[] runtimeConsumed = {false};
+    try {
+      return stateDao.runAtomic(
+          true,
+          conn ->
+              applyTransition(
+                  conn,
+                  characterId,
+                  opcode,
+                  requestedTarget,
+                  combat,
+                  currentRunId,
+                  nowMs,
+                  runtimeConsumed));
+    } catch (RuntimeException | Error failure) {
+      if (runtimeConsumed[0]) {
+        Phase8GameplayRouter.chargeServerAwakeningGauge(characterId, REQUIRED_GAUGE);
+      }
+      throw failure;
     }
   }
 
@@ -224,14 +266,16 @@ public final class SpecialAttackStateService {
       P12WaveStateDao stateDao, int characterId, long nowMs) {
     SocialBody.require(stateDao != null && characterId > 0, "invalid reset target");
     ensureSchemaPreCommitted(stateDao);
-    return stateDao.runAtomic(true, conn -> {
-      SessionSnapshot current = readRow(conn, characterId);
-      if (current.state() != State.ACTIVATED && current.state() != State.STARTED) {
-        return false;
-      }
-      expireToIdle(conn, current, nowMs);
-      return true;
-    });
+    synchronized (characterLock(characterId)) {
+      return stateDao.runAtomic(true, conn -> {
+        SessionSnapshot current = readRow(conn, characterId);
+        if (current.state() != State.ACTIVATED && current.state() != State.STARTED) {
+          return false;
+        }
+        expireToIdle(conn, current, nowMs);
+        return true;
+      });
+    }
   }
 
   public static SessionSnapshot loadSnapshot(P12WaveStateDao stateDao, int characterId) {
@@ -242,13 +286,15 @@ public final class SpecialAttackStateService {
       P12WaveStateDao stateDao, int characterId, long nowMs) {
     SocialBody.require(stateDao != null && characterId > 0, "invalid snapshot target");
     ensureSchemaPreCommitted(stateDao);
-    return stateDao.runAtomic(true, conn -> {
-      SessionSnapshot current = readRow(conn, characterId);
-      if (current.expiresAtMs() > 0L && nowMs >= current.expiresAtMs()) {
-        return expireToIdle(conn, current, nowMs);
-      }
-      return current;
-    });
+    synchronized (characterLock(characterId)) {
+      return stateDao.runAtomic(true, conn -> {
+        SessionSnapshot current = readRow(conn, characterId);
+        if (current.expiresAtMs() > 0L && nowMs >= current.expiresAtMs()) {
+          return expireToIdle(conn, current, nowMs);
+        }
+        return current;
+      });
+    }
   }
 
   private static StageCombatState requireBoundCombat(Session clientSession, int playerSerial) {
@@ -376,7 +422,8 @@ public final class SpecialAttackStateService {
 
   private static TransitionOutcome applyTransition(
       Connection conn, int characterId, int opcode, int requestedTarget,
-      StageCombatState combat, String currentRunId, long nowMs, long runtimeGauge) throws SQLException {
+      StageCombatState combat, String currentRunId, long nowMs, boolean[] runtimeConsumed)
+      throws SQLException {
     ensureRowExists(conn, characterId, nowMs);
     SessionSnapshot current = readRow(conn, characterId);
     if (isSceneChanged(current, currentRunId, false)) {
@@ -395,10 +442,12 @@ public final class SpecialAttackStateService {
       current = expireToIdle(conn, current, nowMs);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE) {
-      return handleActivate(conn, current, requestedTarget, combat, sectorGeneration, currentRunId, nowMs, runtimeGauge);
+      return handleActivate(conn, current, requestedTarget, combat, sectorGeneration, currentRunId, nowMs);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START) {
-      return handleStart(conn, current, requestedTarget, combat, sectorGeneration, nowMs, expired, sectorChanged, runtimeGauge);
+      return handleStart(
+          conn, current, requestedTarget, combat, sectorGeneration, nowMs,
+          expired, sectorChanged, runtimeConsumed);
     }
     return handleInactivate(
         conn, current, requestedTarget, nowMs, expired, sectorChanged, previousState,
@@ -407,7 +456,8 @@ public final class SpecialAttackStateService {
 
   private static TransitionOutcome handleActivate(
       Connection conn, SessionSnapshot current, int requestedTarget,
-      StageCombatState combat, long sectorGeneration, String currentRunId, long nowMs, long runtimeGauge) throws SQLException {
+      StageCombatState combat, long sectorGeneration, String currentRunId, long nowMs)
+      throws SQLException {
     Map<Integer, String> monsters = combat.monsterSerials();
     if (requestedTarget < 0) {
       return TransitionOutcome.reject("negative special attack target");
@@ -427,6 +477,7 @@ public final class SpecialAttackStateService {
     if (nowMs < current.cooldownUntilMs()) {
       return TransitionOutcome.reject("special attack on cooldown");
     }
+    long runtimeGauge = Phase8GameplayRouter.serverAwakeningGauge(current.characterId());
     int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
     if (effectiveGauge < REQUIRED_GAUGE) {
       return TransitionOutcome.reject("insufficient special attack gauge");
@@ -441,7 +492,7 @@ public final class SpecialAttackStateService {
   private static TransitionOutcome handleStart(
       Connection conn, SessionSnapshot current, int requestedTarget,
       StageCombatState combat, long sectorGeneration, long nowMs,
-      boolean expired, boolean sectorChanged, long runtimeGauge) throws SQLException {
+      boolean expired, boolean sectorChanged, boolean[] runtimeConsumed) throws SQLException {
     if (expired) {
       return TransitionOutcome.reject("special attack expired");
     }
@@ -457,20 +508,51 @@ public final class SpecialAttackStateService {
     if (current.targetSerial() > 0 && requestedTarget != current.targetSerial()) {
       return TransitionOutcome.reject("mismatched special attack target");
     }
-    int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
-    if (effectiveGauge < REQUIRED_GAUGE) {
+    int characterId = current.characterId();
+    long runtimeBefore = Phase8GameplayRouter.serverAwakeningGauge(characterId);
+    boolean useRuntime = clampGauge(runtimeBefore) >= REQUIRED_GAUGE;
+    if (!useRuntime && current.gaugeValue() < REQUIRED_GAUGE) {
       return TransitionOutcome.reject("insufficient special attack gauge");
     }
-    int nextGauge = Math.max(0, current.gaugeValue() - REQUIRED_GAUGE);
+    if (useRuntime) {
+      String rejectReason = tryConsumeRuntimeGauge(characterId, runtimeBefore, nowMs);
+      if (rejectReason != null) {
+        return TransitionOutcome.reject(rejectReason);
+      }
+      runtimeConsumed[0] = true;
+    }
+    int nextGauge = useRuntime ? current.gaugeValue() : current.gaugeValue() - REQUIRED_GAUGE;
+    long clampedExpiresAtMs =
+        current.expiresAtMs() > 0L
+            ? Math.min(current.expiresAtMs(), nowMs + ACTIVE_DURATION_MS)
+            : nowMs + ACTIVE_DURATION_MS;
     int nextTriggers = current.triggerCount() + 1;
     updateSession(
-        conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
-        current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers,
+        conn, characterId, State.STARTED, requestedTarget, nextGauge,
+        current.activatedAtMs(), clampedExpiresAtMs, nowMs + COOLDOWN_MS, nextTriggers,
         nowMs, sectorGeneration, normalizeRunId(current.boundRunId()));
-    mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
-    return runtimeGauge > 0L
-        ? TransitionOutcome.acceptAndConsumeRuntime(requestedTarget)
-        : TransitionOutcome.accept(requestedTarget);
+    mirrorProgressionState(conn, characterId, State.STARTED.name(), nextTriggers, nowMs);
+    return TransitionOutcome.accept(requestedTarget);
+  }
+
+  private static String tryConsumeRuntimeGauge(int characterId, long runtimeBefore, long nowMs) {
+    if (Phase8GameplayRouter.isAwakeningModeActive(characterId, nowMs)) {
+      return "awakening mode active";
+    }
+    long runtimeAfter =
+        Phase8GameplayRouter.consumeServerAwakeningGauge(characterId, REQUIRED_GAUGE);
+    boolean awakeningActiveAfter = Phase8GameplayRouter.isAwakeningModeActive(characterId, nowMs);
+    if (awakeningActiveAfter) {
+      return "awakening mode active";
+    }
+    if (runtimeAfter > runtimeBefore - REQUIRED_GAUGE) {
+      long actualDeducted = Math.max(0L, runtimeBefore - runtimeAfter);
+      if (actualDeducted > 0L) {
+        Phase8GameplayRouter.chargeServerAwakeningGauge(characterId, actualDeducted);
+      }
+      return "insufficient special attack gauge";
+    }
+    return null;
   }
 
   private static int clampGauge(long value) {
@@ -510,16 +592,26 @@ public final class SpecialAttackStateService {
     return TransitionOutcome.accept(replyTarget);
   }
 
+  private static long resolveIdleCooldownUntilMs(SessionSnapshot current, long nowMs) {
+    if (current.state() != State.ACTIVATED) {
+      return current.cooldownUntilMs();
+    }
+    boolean naturalExpiry = current.expiresAtMs() > 0L && nowMs >= current.expiresAtMs();
+    long cooldownBase = naturalExpiry ? current.expiresAtMs() : nowMs;
+    return Math.max(current.cooldownUntilMs(), cooldownBase + COOLDOWN_MS);
+  }
+
   private static SessionSnapshot expireToIdle(
       Connection conn, SessionSnapshot current, long nowMs) throws SQLException {
+    long nextCooldown = resolveIdleCooldownUntilMs(current, nowMs);
     updateSession(
         conn, current.characterId(), State.IDLE, 0, current.gaugeValue(),
-        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs, 0L, "");
+        0L, 0L, nextCooldown, current.triggerCount(), nowMs, 0L, "");
     mirrorProgressionState(
         conn, current.characterId(), State.IDLE.name(), current.triggerCount(), nowMs);
     return new SessionSnapshot(
         current.characterId(), State.IDLE, 0, current.gaugeValue(),
-        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs, 0L, "");
+        0L, 0L, nextCooldown, current.triggerCount(), nowMs, 0L, "");
   }
 
   private static boolean isAwakened(Connection conn, int characterId) throws SQLException {
