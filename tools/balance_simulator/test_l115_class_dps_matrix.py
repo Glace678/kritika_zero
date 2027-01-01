@@ -126,6 +126,91 @@ class TestL115ClassDpsMatrix(unittest.TestCase):
         self.assertGreater(tg.apply_hit(2600, 1.0, 50.0, "SKILL"), 0.0)
         self.assertEqual(tg.apply_hit(2700, float("nan"), 50.0, "SKILL"), 0.0)
 
+    def test_toughness_native_loss_early_return_and_positive_behavior(self) -> None:
+        self.assertEqual(
+            toughness_native_loss(
+                {"TG_ElementalDmgRate_FIRE": -1.0, "TG_SetArmor": 10.0},
+                1.0,
+                "FIRE",
+                "NONE",
+                "SKILL",
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            toughness_native_loss(
+                {"TG_ElementalDmgRate_FIRE": 0.0, "TG_SetArmor": 10.0},
+                1.0,
+                "FIRE",
+                "NONE",
+                "SKILL",
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            toughness_native_loss({"TG_SetArmor": 10.0}, 0.0, "FIRE", "NONE", "SKILL"),
+            0.0,
+        )
+        self.assertEqual(
+            toughness_native_loss(
+                {"TG_ElementalDmgRate_FIRE": float("nan"), "TG_SetArmor": 10.0},
+                1.0,
+                "FIRE",
+                "NONE",
+                "SKILL",
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            toughness_native_loss(
+                {"TG_ElementalDmgRate_FIRE": 1e308, "TG_SetArmor": 10.0},
+                10.0,
+                "FIRE",
+                "NONE",
+                "SKILL",
+            ),
+            0.0,
+        )
+        with self.assertRaises(ValueError):
+            toughness_native_loss({"TG_SetArmor": 10.0}, float("nan"), "FIRE", "NONE", "SKILL")
+        with self.assertRaises(ValueError):
+            toughness_native_loss({"TG_SetArmor": 10.0}, float("inf"), "FIRE", "NONE", "SKILL")
+
+        # Positive rate with 0 < amount <= armor keeps max(0.1, amount - armor) == 0.1
+        self.assertAlmostEqual(
+            toughness_native_loss(
+                {"TG_ElementalDmgRate_FIRE": 1.0, "TG_SetArmor": 10.0},
+                0.05,
+                "FIRE",
+                "NONE",
+                "SKILL",
+            ),
+            0.1,
+            places=9,
+        )
+        # Ignore threshold, max cap, and CRASH multiplier remain unchanged
+        self.assertEqual(
+            toughness_native_loss(
+                {"TG_SetArmor": 10.0, "TG_SetIgnoreLessDmg": 0.1},
+                0.05,
+                "FIRE",
+                "NONE",
+                "SKILL",
+            ),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            toughness_native_loss(
+                {"TG_SetArmor": 10.0, "TG_SetMaxDmg": 50.0, "TG_SuperArmorCrashRate": 2.0},
+                1.0,
+                "FIRE",
+                "NONE",
+                "CRASH",
+            ),
+            100.0,
+            places=9,
+        )
+
     def test_end_to_end_offline_mode_artifacts_and_runtime_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)

@@ -147,6 +147,8 @@ def native_loss(values: Mapping[str, str], hit: ToughnessHit) -> float:
     amount = hit.skill_rate * 100.0
     amount *= attribute_rate(values, "TG_ElementalDmgRate_", hit.element)
     amount *= attribute_rate(values, "TG_PhysicalDmgRate_", hit.physical)
+    if not math.isfinite(amount) or amount <= 0.0:
+        return 0.0
     armor = parse_catalog_number(values, "TG_SetArmor", 0.0)
     if armor > 0.0:
         amount = max(0.1, amount - armor)
