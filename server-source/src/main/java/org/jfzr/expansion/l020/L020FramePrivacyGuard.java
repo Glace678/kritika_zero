@@ -25,28 +25,85 @@ public final class L020FramePrivacyGuard {
       long eventSeq,
       Packet packet) {}
 
+  public static final int DEFAULT_MAX_WATERMARK_ENTRIES = 65_536;
+
+  private final int maxWatermarkEntries;
   private final ConcurrentHashMap<String, SessionAudience> activeBindings =
       new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Long> epochWatermarks = new ConcurrentHashMap<>();
+  private final AtomicLong globalEpochFloor = new AtomicLong(0L);
   private final AtomicLong allowedCount = new AtomicLong(0L);
   private final AtomicLong rejectedCount = new AtomicLong(0L);
+
+  public L020FramePrivacyGuard() {
+    this(DEFAULT_MAX_WATERMARK_ENTRIES);
+  }
+
+  public L020FramePrivacyGuard(int maxWatermarkEntries) {
+    if (maxWatermarkEntries < 1) {
+      throw new IllegalArgumentException(
+          "maxWatermarkEntries must be positive: " + maxWatermarkEntries);
+    }
+    this.maxWatermarkEntries = maxWatermarkEntries;
+  }
 
   public SessionAudience bind(String sessionId, long accountOid, int characterOid) {
     if (sessionId == null || sessionId.isBlank() || accountOid <= 0L || characterOid <= 0) {
       throw new IllegalArgumentException("Invalid session audience binding parameters");
     }
-    return activeBindings.compute(
-        sessionId,
-        (key, existing) -> {
-          long nextEpoch = existing == null ? 1L : existing.bindingEpoch() + 1L;
-          return new SessionAudience(key, accountOid, characterOid, nextEpoch);
-        });
+    SessionAudience bound =
+        activeBindings.compute(
+            sessionId,
+            (key, existing) -> {
+              long existingEpoch = existing == null ? 0L : existing.bindingEpoch();
+              long lastEpoch = epochWatermarks.getOrDefault(key, 0L);
+              long baseEpoch = Math.max(Math.max(existingEpoch, lastEpoch), globalEpochFloor.get());
+              long nextEpoch = baseEpoch + 1L;
+              epochWatermarks.put(key, nextEpoch);
+              return new SessionAudience(key, accountOid, characterOid, nextEpoch);
+            });
+    pruneWatermarksIfNeeded();
+    return bound;
   }
 
   public void unbind(String sessionId) {
     if (sessionId == null || sessionId.isBlank()) {
       return;
     }
-    activeBindings.remove(sessionId);
+    activeBindings.computeIfPresent(
+        sessionId,
+        (key, existing) -> {
+          epochWatermarks.merge(key, existing.bindingEpoch(), Math::max);
+          return null;
+        });
+    pruneWatermarksIfNeeded();
+  }
+
+  public int watermarkSize() {
+    return epochWatermarks.size();
+  }
+
+  private void pruneWatermarksIfNeeded() {
+    if (epochWatermarks.size() <= maxWatermarkEntries) {
+      return;
+    }
+    int excess = epochWatermarks.size() - maxWatermarkEntries;
+    for (var entry : epochWatermarks.entrySet()) {
+      if (excess <= 0) {
+        break;
+      }
+      String sid = entry.getKey();
+      if (activeBindings.containsKey(sid)) {
+        continue;
+      }
+      Long evicted = entry.getValue();
+      if (evicted != null) {
+        globalEpochFloor.accumulateAndGet(evicted, Math::max);
+      }
+      if (epochWatermarks.remove(sid, evicted)) {
+        excess--;
+      }
+    }
   }
 
   public SessionAudience currentAudience(String sessionId) {

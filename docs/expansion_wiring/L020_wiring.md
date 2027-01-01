@@ -5,9 +5,24 @@
 在次日统一总路由装配阶段（如 `GameContext` 初始化完成后或 `P12SocialService` 发送器绑定处），挂载 L020 调度器并注册 150ms 合帧刷盘周期任务：
 
 ```java
-SocialBadgePushDispatcher l020Badges = new SocialBadgePushDispatcher(SocialBadgePushDispatcher.gameContextTransport(gameContext));
-scheduler.scheduleAtFixedRate(l020Badges::flushDue, 150L, 150L, java.util.concurrent.TimeUnit.MILLISECONDS);
+SocialBadgePushDispatcher l020Badges =
+    new SocialBadgePushDispatcher(SocialBadgePushDispatcher.gameContextTransport(gameContext));
+scheduler.scheduleAtFixedRate(
+    () -> {
+      try {
+        l020Badges.flushDue();
+      } catch (Throwable ex) {
+        log.error("L020 scheduled flushDue unexpected failure", ex);
+      }
+    },
+    150L,
+    150L,
+    java.util.concurrent.TimeUnit.MILLISECONDS);
 ```
+
+> **安全调度与适配器说明**：
+> - `ScheduledExecutorService.scheduleAtFixedRate` 若遇到未捕获异常会静默永久终止后续周期任务，接线时务必使用上述 `try-catch (Throwable)` 安全包装；同时 `L020SessionBadgeCoalescer.flushDue()` 与 `SocialBadgePushDispatcher.deliverGuarded()` 已内置单会话/单帧异常隔离，并通过 `encodeFailureCount()` / `deliveryFailureCount()` 暴露监控计数。
+> - `gameContextTransport(gameContext)` 强制校验 `session.stage() == Stage.GAME`、`channel.isActive()` 及账号/角色 OID；若通过 `P12SocialService.SocialPacketPusher` 发送，必须使用 `socialPusherTransport(pusher, sessionManager)` 或 `socialPusherTransport(pusher, audienceVerifier)`，禁止调用已废弃的裸发单参重载。
 
 ## 2. 只读钩子与会话生命周期接入说明
 
@@ -188,9 +203,22 @@ l020Push.onDailyTodoClaimed(gameContext, clientSession, playerId, changedStates,
 在次日统一总路由装配阶段（如 `GameContext` 初始化完成后或 `P12SocialService` 发送器绑定处），挂载 L020 调度器并注册 150ms 合帧刷盘周期任务：
 
 ```java
-SocialBadgePushDispatcher l020Badges = new SocialBadgePushDispatcher(SocialBadgePushDispatcher.gameContextTransport(gameContext));
-scheduler.scheduleAtFixedRate(l020Badges::flushDue, 150L, 150L, java.util.concurrent.TimeUnit.MILLISECONDS);
+SocialBadgePushDispatcher l020Badges =
+    new SocialBadgePushDispatcher(SocialBadgePushDispatcher.gameContextTransport(gameContext));
+scheduler.scheduleAtFixedRate(
+    () -> {
+      try {
+        l020Badges.flushDue();
+      } catch (Throwable ex) {
+        log.error("L020 scheduled flushDue unexpected failure", ex);
+      }
+    },
+    150L,
+    150L,
+    java.util.concurrent.TimeUnit.MILLISECONDS);
 ```
+
+> **安全调度说明**：请始终使用上述 `try-catch (Throwable)` 包装 `l020Badges.flushDue()`，避免 `ScheduledExecutorService.scheduleAtFixedRate` 因意外异常永久停止调度；传输适配器优先使用 `gameContextTransport(gameContext)` 或带 `SessionManager` 校验的 `socialPusherTransport(pusher, sessionManager)`。
 
 ## 2. 只读钩子与会话生命周期接入说明
 
