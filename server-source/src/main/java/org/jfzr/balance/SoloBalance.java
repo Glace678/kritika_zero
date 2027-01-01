@@ -112,12 +112,15 @@ public record SoloBalance(
       throw new IllegalArgumentException("Non-finite equipment stat");
     }
 
-    if (!enabled || !GEAR_KEYS.contains(key) || primaryBase <= 0) {
+    if (!enabled || key == null || !GEAR_KEYS.contains(key) || primaryBase <= 0) {
       return primaryBase;
     }
 
-    return primaryBase
-        * (10000L + (long) Math.clamp(enhance, 0, 20) * enhanceBasisPoints)
-        / 10000.0;
+    double scale = (10000L + (long) Math.clamp(enhance, 0, 20) * enhanceBasisPoints) / 10000.0;
+    double scaled = primaryBase * scale;
+    if (!Double.isFinite(scaled)) {
+      throw new IllegalArgumentException("Equipment stat overflow");
+    }
+    return scaled;
   }
 }

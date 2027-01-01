@@ -68,6 +68,7 @@ public final class L127BalanceProfileValidationTest {
     try {
       verifySoloBalanceFromAndWorldValidation();
       verifySoloBalanceNullGuards();
+      verifySoloBalanceEquipmentOverflowAndNullKey();
       verifyArmorReductionBoundsAndNonFinite();
       verifyDifficultyKeyNormalization();
       verifyScaleFeeBoundsAndOverflow();
@@ -138,6 +139,48 @@ public final class L127BalanceProfileValidationTest {
     SoloBalance.Bonus normalBonus = enabled.bonus("SSS", 1, false);
     require(normalBonus.gold() > 0 && normalBonus.cash() > 0, "合法 tier 应正常计算奖励");
     require(SoloBalance.VANILLA.bonus("SSS", 1, true).gold() == 0, "VANILLA 奖励应为 0");
+  }
+
+  private static void verifySoloBalanceEquipmentOverflowAndNullKey() {
+    SoloBalance enabled = SoloBalance.from(new Properties());
+
+    double baseAtZero = enabled.equipment("AttackPower", 0, 1e305);
+    require(
+        Double.isFinite(baseAtZero) && baseAtZero == 1e305,
+        "enhance=0 且输入 1e305 应原样返回 1e305: actual=" + baseAtZero);
+
+    double scaledAtTen = enabled.equipment("AttackPower", 10, 1e305);
+    double expectedAtTen = 1e305 * 1.3;
+    require(
+        Double.isFinite(scaledAtTen)
+            && Math.abs(scaledAtTen - expectedAtTen) <= Math.ulp(expectedAtTen) * 4.0,
+        "enhance=10 且输入 1e305 应返回有限缩放值: expected=" + expectedAtTen + " actual=" + scaledAtTen);
+
+    double maxAtZero = enabled.equipment("AttackPower", 0, Double.MAX_VALUE);
+    require(
+        Double.isFinite(maxAtZero) && maxAtZero == Double.MAX_VALUE,
+        "enhance=0 且输入 Double.MAX_VALUE 不应溢出: actual=" + maxAtZero);
+
+    requireThrows(
+        IllegalArgumentException.class,
+        () -> enabled.equipment("AttackPower", 1, Double.MAX_VALUE),
+        "真实超界输入 Double.MAX_VALUE 且 enhance>0 必须抛 IAE 而非返回 Infinity");
+    requireThrows(
+        IllegalArgumentException.class,
+        () -> enabled.equipment("AttackPower", 10, Double.MAX_VALUE),
+        "真实超界输入 Double.MAX_VALUE 且 enhance=10 必须抛 IAE 而非返回 Infinity");
+
+    requireClose(
+        enabled.equipment(null, 5, 100.0), 100.0, "启用态 key=null 应与未知键一致直接返回 primaryBase");
+    requireClose(
+        SoloBalance.VANILLA.equipment(null, 5, 100.0),
+        100.0,
+        "关闭态 key=null 应直接返回 primaryBase");
+    requireClose(enabled.equipment("AttackPower", 5, 100.0), 115.0, "常规装备属性强化计算应保持准确");
+    requireThrows(
+        IllegalArgumentException.class,
+        () -> enabled.equipment(null, 5, Double.NaN),
+        "非有限 primaryBase 即使 key=null 仍必须抛 IAE");
   }
 
   private static void verifyArmorReductionBoundsAndNonFinite() {
