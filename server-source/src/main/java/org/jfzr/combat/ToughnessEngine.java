@@ -380,6 +380,9 @@ public final class ToughnessEngine {
         currentTarget.nativeGauge
             ? ToughnessDamageFormula.nativeLoss(currentTarget.values, hit)
             : hit.appliedDamage() * ToughnessDamageFormula.typeFactor(policy.feedback(), hit.type());
+    if (issuedAsBasic && currentTarget.nativeGauge) {
+      amount = Math.min(amount, hit.appliedDamage());
+    }
     if (!Double.isFinite(amount) || amount <= 0) {
       return false;
     }
