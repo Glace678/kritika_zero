@@ -144,34 +144,17 @@ public final class InventoryDao {
       String inputPutKey,
       double amount,
       int inputPutIndex) {
-    try (Connection connection = this.db.open()) {
-      try (PreparedStatement deleteCharacterInventory =
-          connection.prepareStatement(
-              "DELETE FROM character_inventory WHERE character_id = ? AND slot_index = ?")) {
-        deleteCharacterInventory.setLong(1, putId);
-        deleteCharacterInventory.setInt(2, putIndex);
-        deleteCharacterInventory.executeUpdate();
-      }
-
-      try (PreparedStatement insertCharacterInventory =
-          connection.prepareStatement(
-              "INSERT INTO character_inventory (character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped) VALUES (?,?,?,?,?,?,?,?,?,?,0)")) {
-        insertCharacterInventory.setLong(1, putId);
-        insertCharacterInventory.setInt(2, 21346 + putIndex);
-        insertCharacterInventory.setInt(3, putIndex);
-        insertCharacterInventory.setLong(4, inputPutId);
-        insertCharacterInventory.setLong(5, localPutId);
-        insertCharacterInventory.setString(6, putKey);
-        insertCharacterInventory.setLong(7, putId2);
-        insertCharacterInventory.setString(8, inputPutKey);
-        insertCharacterInventory.setDouble(9, amount);
-        insertCharacterInventory.setInt(10, inputPutIndex);
-        insertCharacterInventory.executeUpdate();
-      }
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u5199\u5165\u80cc\u5305\u5931\u8d25: " + putId + "/" + putIndex, failure);
-    }
+    org.jfzr.redteam.guards.L099_AtomicInventorySlotGuard.putAtomic(
+        this.db,
+        putId,
+        putIndex,
+        inputPutId,
+        localPutId,
+        putKey,
+        putId2,
+        inputPutKey,
+        amount,
+        inputPutIndex);
   }
 
   public static record Item(

@@ -130,16 +130,8 @@ public final class CharacterDao {
   }
 
   public Character create(long owner, int slot, String name, int classId) {
-    try (Connection connection = db.open()) {
-      return insertCharacter(connection, owner, slot, name, classId, 1, null, null);
-    } catch (java.sql.SQLException failure) {
-      if (isUniqueConstraintViolation(failure)) {
-        log.warn("Unable to create character for account {} in slot {}", owner, slot, failure);
-        return null;
-      }
-      throw new IllegalStateException(
-          "Could not store character for account " + owner + " in slot " + slot, failure);
-    }
+    return org.jfzr.redteam.guards.L099_CharacterWriteRetryGuard.create(
+        this.db, owner, slot, name, classId);
   }
 
   private static Character insertCharacter(
@@ -776,23 +768,8 @@ public final class CharacterDao {
   }
 
   public void updateGender(long updateGenderId, int updateGenderIndex) {
-    if (updateGenderId <= 0 || updateGenderIndex < 0) {
-      throw new IllegalArgumentException(
-          "非法更新性别参数 id=" + updateGenderId + ", gender=" + updateGenderIndex);
-    }
-    try (Connection currentConnection = this.db.open();
-        PreparedStatement updateGameCharacter =
-            currentConnection.prepareStatement(
-                "UPDATE game_character SET gender = ? WHERE id = ?"); ) {
-      updateGameCharacter.setInt(1, updateGenderIndex);
-      updateGameCharacter.setLong(2, updateGenderId);
-      int updated = updateGameCharacter.executeUpdate();
-      if (updated == 0) {
-        throw new IllegalStateException("更新性别失败，角色不存在 id=" + updateGenderId);
-      }
-    } catch (java.sql.SQLException currentFailure) {
-      throw new IllegalStateException("更新性别失败 id=" + updateGenderId, currentFailure);
-    }
+    org.jfzr.redteam.guards.L099_CharacterWriteRetryGuard.updateGender(
+        this.db, updateGenderId, updateGenderIndex);
   }
 
   public boolean nameExists(String name) {

@@ -47,6 +47,7 @@ public final class L099_AtomicInventorySlotGuardTest {
     try {
       verifyLegacyInventoryDaoReproducesTear(root.resolve("legacy-d3.db"));
       verifyGuardZeroTearUnderD3Load(root.resolve("guard-d3.db"));
+      verifyWiredInventoryDaoZeroTearUnderD3Load(root.resolve("wired-dao-d3.db"));
       verifyInsertBusyRetriesAndPreventsLoss(root.resolve("busy-retry.db"));
       verifyCauseChainBusyRetriesAndPreventsLoss(root.resolve("cause-chain-busy.db"));
       verifyInsertBusyExhaustionPreservesOriginalItem(root.resolve("busy-exhaust.db"));
@@ -110,7 +111,49 @@ public final class L099_AtomicInventorySlotGuardTest {
     }
   }
 
+  private static void verifyWiredInventoryDaoZeroTearUnderD3Load(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      initInventoryTable(db, false);
+      InventoryDao dao = new InventoryDao(db);
+      seedInitialSlot0(dao);
+      ConcurrencyStats stats = runD3Stress(db, StressMode.WIRED_DAO);
+      System.out.printf(
+          "[D3-WIRED]  writesOk=%d totalReads=%d tornEmptySlotReads=%d "
+              + "duplicateSlotReads=%d finalSlot0Rows=%d%n",
+          stats.writesOk(),
+          stats.totalReads(),
+          stats.tornEmptySlotReads(),
+          stats.duplicateSlotReads(),
+          stats.finalSlot0Rows());
+      check(
+          stats.writesOk() == TOTAL_EXPECTED_WRITES,
+          "wired DAO expected writesOk=" + TOTAL_EXPECTED_WRITES + ", got " + stats.writesOk());
+      check(stats.totalReads() > 0, "wired DAO stress must perform concurrent reads");
+      check(
+          stats.tornEmptySlotReads() == 0,
+          "wired InventoryDao.put expected tornEmptySlotReads==0, got "
+              + stats.tornEmptySlotReads());
+      check(
+          stats.duplicateSlotReads() == 0,
+          "wired InventoryDao.put expected duplicateSlotReads==0, got "
+              + stats.duplicateSlotReads());
+      check(
+          stats.finalSlot0Rows() == 1,
+          "wired InventoryDao.put expected finalSlot0Rows==1, got " + stats.finalSlot0Rows());
+    }
+  }
+
+  private enum StressMode {
+    LEGACY_AUTOCOMMIT,
+    GUARD_DIRECT,
+    WIRED_DAO
+  }
+
   private static ConcurrencyStats runD3Stress(Database db, boolean useGuard) throws Exception {
+    return runD3Stress(db, useGuard ? StressMode.GUARD_DIRECT : StressMode.LEGACY_AUTOCOMMIT);
+  }
+
+  private static ConcurrencyStats runD3Stress(Database db, StressMode mode) throws Exception {
     ExecutorService pool = Executors.newFixedThreadPool(WRITER_THREADS + READER_THREADS);
     CountDownLatch ready = new CountDownLatch(WRITER_THREADS + READER_THREADS);
     CountDownLatch start = new CountDownLatch(1);
@@ -123,7 +166,7 @@ public final class L099_AtomicInventorySlotGuardTest {
     AtomicReference<Throwable> firstError = new AtomicReference<>();
 
     try {
-      submitWriters(db, useGuard, pool, ready, start, writersDone, writesOk, firstError);
+      submitWriters(db, mode, pool, ready, start, writersDone, writesOk, firstError);
       submitReaders(
           db, pool, ready, start, running, totalReads, tornEmpty, duplicateRows, firstError);
       check(ready.await(15, TimeUnit.SECONDS), "worker threads failed to become ready");
@@ -134,7 +177,7 @@ public final class L099_AtomicInventorySlotGuardTest {
       pool.shutdown();
       check(pool.awaitTermination(30, TimeUnit.SECONDS), "executor failed to terminate");
     }
-    if (useGuard && firstError.get() != null) {
+    if (mode != StressMode.LEGACY_AUTOCOMMIT && firstError.get() != null) {
       throw new AssertionError("guard stress encountered unexpected error", firstError.get());
     }
     int finalRows = countSlotRows(db, CHARACTER_ID, TARGET_SLOT);
@@ -144,7 +187,7 @@ public final class L099_AtomicInventorySlotGuardTest {
 
   private static void submitWriters(
       Database db,
-      boolean useGuard,
+      StressMode mode,
       ExecutorService pool,
       CountDownLatch ready,
       CountDownLatch start,
@@ -159,7 +202,7 @@ public final class L099_AtomicInventorySlotGuardTest {
             ready.countDown();
             try {
               start.await();
-              runWriterLoop(db, dao, useGuard, writerId, writesOk);
+              runWriterLoop(db, dao, mode, writerId, writesOk);
             } catch (Throwable failure) {
               firstError.compareAndSet(null, failure);
             } finally {
@@ -170,13 +213,15 @@ public final class L099_AtomicInventorySlotGuardTest {
   }
 
   private static void runWriterLoop(
-      Database db, InventoryDao dao, boolean useGuard, int writerId, AtomicInteger writesOk) {
+      Database db, InventoryDao dao, StressMode mode, int writerId, AtomicInteger writesOk) {
     for (int i = 0; i < WRITES_PER_WRITER; i++) {
       long serial = ((long) writerId << 16) + i + 10L;
       String itemId = "Weapon_" + writerId + "_" + i;
-      if (useGuard) {
+      if (mode == StressMode.GUARD_DIRECT) {
         L099_AtomicInventorySlotGuard.putAtomic(
             db, CHARACTER_ID, TARGET_SLOT, serial, 0L, itemId, 500L + i, "EPIC", 99.5, 1);
+      } else if (mode == StressMode.WIRED_DAO) {
+        dao.put(CHARACTER_ID, TARGET_SLOT, serial, 0L, itemId, 500L + i, "EPIC", 99.5, 1);
       } else {
         putLegacyAutocommit(
             db, CHARACTER_ID, TARGET_SLOT, serial, 0L, itemId, 500L + i, "EPIC", 99.5, 1);
