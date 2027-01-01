@@ -29,7 +29,9 @@ public final class Phase9GameplayRouter {
           0xC84E);
   private static final boolean[] TOWN_ONLY_OPCODES = buildTownOnlyTable();
   private static final Set<Integer> STATUS_SYNC_OPCODES =
-      Set.of(0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A);
+      Set.of(
+          0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A, 0x544F,
+          0x9510);
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
