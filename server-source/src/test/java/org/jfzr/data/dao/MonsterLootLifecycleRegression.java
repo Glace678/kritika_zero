@@ -50,6 +50,7 @@ public final class MonsterLootLifecycleRegression {
       verifyGroundLootStackGradeEnhanceAndStatusIsolation(
           tempDir.resolve("case13_stack_isolation.db"));
       verifyCombinedBypassChainBlocked(tempDir.resolve("case14_combined_bypass"));
+      verifyPickupSessionSnapshotAndPublishGuards(tempDir.resolve("case15_session_snapshot"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -1348,6 +1349,138 @@ public final class MonsterLootLifecycleRegression {
         check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + id)
             == expectedStatusCount, "slot " + slot + " status count mismatch");
       }
+    }
+  }
+
+  private static void verifyPickupSessionSnapshotAndPublishGuards(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("session_snapshot.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      exec(db,
+          "INSERT INTO game_character(id,account_id,slot_index,name,gold) VALUES(22,1,1,'other_char',500)");
+      var drops = persistDropsAt(db, 11L, "run-snap", "sec1", 8001, 100f, 5f, 100f, List.of(
+          new MonsterLootDao.Item("Gold", 1, 30L, "LOW", Map.of(), 0),
+          new MonsterLootDao.Item("Gold", 1, 40L, "LOW", Map.of(), 0),
+          new MonsterLootDao.Item("Gold", 1, 50L, "LOW", Map.of(), 0),
+          new MonsterLootDao.Item("Gold", 1, 60L, "LOW", Map.of(), 0)));
+      ctx = newGameContext(dbPath, resDir, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+      var session = newCombatSession("snap-session", channel, 11, 4001, "run-snap", "St1", "sec1");
+      session.scenePosition(new float[] {100f, 5f, 100f});
+
+      verifyNullSectorRejectedAndNormalGoldOrder(db, ctx, quests, session, channel, drops.get(0));
+      verifyStaleSessionPublishSkipsPackets(db, ctx, quests, session, channel, drops.get(1), drops.get(2));
+      verifyMissingCharacterSkipsGoldSyncOnly(db, ctx, quests, session, channel, drops.get(3));
+      System.out.println("  [OK] Case 15: pickup snapshots session context & publishPickupResult guards stale/null character");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyNullSectorRejectedAndNormalGoldOrder(
+      Database db, org.jfzr.game.GameContext ctx, org.jfzr.game.QuestSync quests,
+      org.jfzr.session.Session session, io.netty.channel.embedded.EmbeddedChannel channel,
+      MonsterLootDao.Ground drop) throws Exception {
+    int serial = drop.serial();
+    byte[] req = new PacketWriter().u32(serial).toByteArray();
+    session.markLootActorSent(serial);
+    session.combatSector(null);
+    org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, req);
+    checkRejectedFrame(channel, serial, "null combatSector pickup");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+        "null combatSector must not mutate gold");
+
+    session.combatSector("sec1");
+    session.markLootActorSent(serial);
+    org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, req);
+    var opcodes = drainOpcodes(channel);
+    check(opcodes.equals(List.of(9317, 51373, 63424)),
+        "normal gold pickup must emit [9317, 51373, 63424] in order, got " + opcodes);
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 130L,
+        "normal gold pickup must persist gold");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id=" + drop.id()
+        + " AND state='PICKED'") == 1L, "normal gold pickup must mark PICKED");
+  }
+
+  private static void verifyStaleSessionPublishSkipsPackets(
+      Database db, org.jfzr.game.GameContext ctx, org.jfzr.game.QuestSync quests,
+      org.jfzr.session.Session session, io.netty.channel.embedded.EmbeddedChannel channel,
+      MonsterLootDao.Ground clearedDrop, MonsterLootDao.Ground switchedDrop) throws Exception {
+    var dao = new MonsterLootDao(db);
+    var clearedClaim = dao.claim(11L, "run-snap", "sec1", clearedDrop.serial(), 100f, 5f, 100f);
+    check(clearedClaim.result() == 0 && clearedClaim.afterGold() == 170L,
+        "cleared-session claim must commit gold");
+    session.characterId(0);
+    invokePublishPickupResult(ctx, quests, session, 11, clearedDrop.serial(), clearedClaim);
+    check(drainOpcodes(channel).isEmpty(),
+        "cleared session must not receive packets from old owner");
+
+    var switchedClaim = dao.claim(11L, "run-snap", "sec1", switchedDrop.serial(), 100f, 5f, 100f);
+    check(switchedClaim.result() == 0 && switchedClaim.afterGold() == 220L,
+        "switched-session claim must commit gold");
+    session.characterId(22);
+    invokePublishPickupResult(ctx, quests, session, 11, switchedDrop.serial(), switchedClaim);
+    check(drainOpcodes(channel).isEmpty(),
+        "switched session must not receive 9317 or old owner packets");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 220L,
+        "owner gold must be conserved after stale-session publish");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=22") == 500L,
+        "other character gold must remain untouched");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id IN ("
+        + clearedDrop.id() + "," + switchedDrop.id() + ") AND state='PICKED'") == 2L,
+        "both claimed drops must remain PICKED");
+  }
+
+  private static void verifyMissingCharacterSkipsGoldSyncOnly(
+      Database db, org.jfzr.game.GameContext ctx, org.jfzr.game.QuestSync quests,
+      org.jfzr.session.Session session, io.netty.channel.embedded.EmbeddedChannel channel,
+      MonsterLootDao.Ground drop) throws Exception {
+    var dao = new MonsterLootDao(db);
+    var claim = dao.claim(11L, "run-snap", "sec1", drop.serial(), 100f, 5f, 100f);
+    check(claim.result() == 0 && claim.afterGold() == 280L,
+        "missing-character scenario claim must commit gold");
+    exec(db, "DELETE FROM game_character WHERE id=11");
+    session.characterId(11);
+    invokePublishPickupResult(ctx, quests, session, 11, drop.serial(), claim);
+    check(drainOpcodes(channel).equals(List.of(51373, 63424)),
+        "missing character must skip 9317 without NPE and still emit [51373, 63424]");
+    check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id=" + drop.id()
+        + " AND state='PICKED'") == 1L, "drop must remain PICKED");
+  }
+
+  private static void invokePublishPickupResult(
+      org.jfzr.game.GameContext ctx, org.jfzr.game.QuestSync quests,
+      org.jfzr.session.Session session, int owner, int serial, MonsterLootDao.Claim claim)
+      throws Exception {
+    var method = org.jfzr.game.MonsterLootSync.class.getDeclaredMethod(
+        "publishPickupResult",
+        org.jfzr.game.GameContext.class,
+        org.jfzr.game.QuestSync.class,
+        org.jfzr.session.Session.class,
+        int.class,
+        int.class,
+        MonsterLootDao.Claim.class);
+    method.setAccessible(true);
+    try {
+      method.invoke(null, ctx, quests, session, owner, serial, claim);
+    } catch (java.lang.reflect.InvocationTargetException wrapped) {
+      if (wrapped.getCause() instanceof Exception ex) {
+        throw ex;
+      }
+      if (wrapped.getCause() instanceof Error err) {
+        throw err;
+      }
+      throw wrapped;
     }
   }
 }
