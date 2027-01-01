@@ -67,11 +67,12 @@ def build_compressed_container_frame(
     inner_opcode: int,
     inner_body: bytes,
     outer_opcode: int = 0x1111,
-    prefix: bytes = b"\x01\x02\x03\x04",
+    prefix: bytes = b"",
     cipher: rec.SboxStreamCipher | None = None,
 ) -> bytes:
-    """Build a 0x73DE container frame wrapping an inner 0x55E0 opcode+body."""
-    container_body = prefix + struct.pack("<HH", rec.HASH_NETSTREAM, inner_opcode) + inner_body
+    """Build a standard 0x73DE container frame wrapping a 6-byte-header 0x55E0 inner frame."""
+    inner_frame = build_wire_frame(inner_opcode, inner_body, stream_hash=rec.HASH_NETSTREAM)
+    container_body = prefix + inner_frame
     return build_wire_frame(outer_opcode, container_body, stream_hash=rec.HASH_COMPRESSED, cipher=cipher)
 
 
