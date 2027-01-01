@@ -41,19 +41,19 @@ public final class UniversalStageCatalog {
 
   public static UniversalStageCatalog load(Path resources) {
     Path root = resources.toAbsolutePath().normalize();
-    String explicit = System.getProperty("jfzr.stageListDb");
-    if (explicit != null && !explicit.isBlank()) {
-      return load(root, Path.of(explicit));
-    }
-    Path local = root.resolve("Common/Database/Sdb/StageList.db");
-    Path client = root.resolveSibling("kritika_test/resource/Common/Database/Sdb/StageList.db");
-    if (Files.isRegularFile(local)) {
-      return load(root, local);
-    }
-    return load(root, Files.isRegularFile(client) ? client : null);
+    return load(root, resolveStageList(root), false);
+  }
+
+  public static UniversalStageCatalog loadStrict(Path resources) {
+    Path root = resources.toAbsolutePath().normalize();
+    return load(root, resolveStageList(root), true);
   }
 
   public static UniversalStageCatalog load(Path resources, Path binary) {
+    return load(resources, binary, false);
+  }
+
+  public static UniversalStageCatalog load(Path resources, Path binary, boolean strict) {
     var root = resources.toAbsolutePath().normalize();
     var builder = new Builder(root);
     var directory = root.resolve("Common/Database/Stage");
@@ -61,17 +61,33 @@ public final class UniversalStageCatalog {
       if (binary != null) {
         throw new IllegalArgumentException("StageList supplied without Stage XML directory");
       }
+      if (strict) {
+        throw new IllegalStateException("Stage XML directory missing: " + directory);
+      }
       return new UniversalStageCatalog(builder);
     }
     try {
       var xml = new StageXml();
       builder.scan(directory);
       builder.resolveRegistered(xml);
-      builder.references.link(root, xml, builder.unique, binary);
+      builder.references.link(root, xml, builder.unique, binary, strict);
       return new UniversalStageCatalog(builder);
     } catch (Exception failure) {
       throw new IllegalStateException("Could not compile stage catalog at " + directory, failure);
     }
+  }
+
+  private static Path resolveStageList(Path root) {
+    String explicit = System.getProperty("jfzr.stageListDb");
+    if (explicit != null && !explicit.isBlank()) {
+      return Path.of(explicit);
+    }
+    Path local = root.resolve("Common/Database/Sdb/StageList.db");
+    if (Files.isRegularFile(local)) {
+      return local;
+    }
+    Path client = root.resolveSibling("kritika_test/resource/Common/Database/Sdb/StageList.db");
+    return Files.isRegularFile(client) ? client : null;
   }
 
   private static final class Builder {
