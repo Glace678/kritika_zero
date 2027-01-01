@@ -145,12 +145,35 @@ public final class L037VecSanitizationTest {
     check(a.scale(2.0).equals(new Vec(2.0, -4.0, 6.0)), "scale remains pure");
   }
 
+  private static void testPlanarAndOverflowProtection() {
+    close(Vec.ZERO.planar(), 0.0, 0.0, "zero vector planar");
+    close(new Vec(-0.0, 99.0, -0.0).planar(), 0.0, 0.0, "negative zero planar");
+    close(new Vec(3.0, 99.0, 4.0).planar(), 5.0, 1e-12, "planar ignores y component");
+
+    double minAxis = new Vec(Double.MIN_VALUE, 5.0, 0.0).planar();
+    check(minAxis == Double.MIN_VALUE, "Double.MIN_VALUE planar axis preserved");
+    double minDiag = new Vec(Double.MIN_VALUE, 0.0, Double.MIN_VALUE).planar();
+    check(Double.isFinite(minDiag) && minDiag > 0.0, "Double.MIN_VALUE planar diagonal finite");
+
+    double exactLarge = new Vec(1.0e308, 0.0, 1.0e308).planar();
+    close(exactLarge, 1.0e308 * Math.sqrt(2.0), 1e294, "1e308 planar exact and finite");
+
+    double overflowPlanar = new Vec(1.5e308, 0.0, 1.5e308).planar();
+    check(Double.isFinite(overflowPlanar), "1.5e308 planar must be finite");
+    check(overflowPlanar == Double.MAX_VALUE, "1.5e308 planar saturated to MAX_VALUE");
+
+    double maxPlanar = new Vec(Double.MAX_VALUE, 0.0, Double.MAX_VALUE).planar();
+    check(Double.isFinite(maxPlanar), "MAX_VALUE planar must be finite");
+    check(maxPlanar == Double.MAX_VALUE, "MAX_VALUE planar saturated to MAX_VALUE");
+  }
+
   public static void main(String[] args) {
     testLengthAndOverflowProtection();
     testSanitize();
     testNormalizeOrZero();
     testClampMagnitude();
     testNullGuardsAndPureArithmetic();
+    testPlanarAndOverflowProtection();
     System.out.println("L037VecSanitizationTest PASS (" + assertions + " assertions)");
   }
 }

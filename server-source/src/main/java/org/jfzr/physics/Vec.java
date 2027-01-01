@@ -106,7 +106,17 @@ public record Vec(double x, double y, double z) {
   }
 
   public double planar() {
-    return Math.hypot(x, z);
+    double max = Math.max(Math.abs(x), Math.abs(z));
+    if (max == 0.0) {
+      return 0.0;
+    }
+    double sx = x / max;
+    double sz = z / max;
+    double result = max * Math.sqrt(sx * sx + sz * sz);
+    if (!Double.isFinite(result)) {
+      return Double.MAX_VALUE;
+    }
+    return result;
   }
 
   public double at(int i) {
