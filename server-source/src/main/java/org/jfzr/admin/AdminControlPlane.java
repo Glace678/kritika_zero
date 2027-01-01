@@ -174,7 +174,7 @@ public final class AdminControlPlane implements AutoCloseable {
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
     String adminHost = resolveAdminHost(bind);
-    PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
+    PublicOrigin publicOrigin = resolvePublicOrigin(adminHost, secureCookie);
     Cidr trustedProxy = resolveTrustedProxyCidr();
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
@@ -217,24 +217,24 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private static String resolveAdminHost(String bind) {
-    if (!"0.0.0.0".equals(bind)) {
+    String rawHost = System.getProperty("jfzr.p9.adminHost");
+    if ("0.0.0.0".equals(bind)) {
+      check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
+    } else if (rawHost == null || rawHost.isBlank()) {
       return null;
     }
-    String rawHost = System.getProperty("jfzr.p9.adminHost");
-    check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
     String host = rawHost.strip();
     check(isValidHost(host), "admin_host");
-    return host;
+    return host.toLowerCase(Locale.ROOT);
   }
 
-  private static PublicOrigin resolvePublicOrigin(
-      String bind, String adminHost, boolean secureCookie) {
+  private static PublicOrigin resolvePublicOrigin(String adminHost, boolean secureCookie) {
     String rawOrigin = System.getProperty("jfzr.p9.adminPublicOrigin");
     if (rawOrigin == null || rawOrigin.isBlank()) {
       return null;
     }
     PublicOrigin origin = parsePublicOrigin(rawOrigin.strip(), secureCookie);
-    if ("0.0.0.0".equals(bind) && adminHost != null) {
+    if (adminHost != null) {
       check(origin.host().equals(adminHost.toLowerCase(Locale.ROOT)), "admin_public_origin");
     }
     return origin;
@@ -562,12 +562,14 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private boolean isAllowedDirectHostName(String normalizedHost) {
+    if (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT))) {
+      return true;
+    }
     if ("127.0.0.1".equals(bindHost)) {
       return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost);
     }
     if ("0.0.0.0".equals(bindHost)) {
-      return (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)))
-          || "127.0.0.1".equals(normalizedHost);
+      return "127.0.0.1".equals(normalizedHost);
     }
     return normalizedHost.equals(bindHost.toLowerCase(Locale.ROOT));
   }
@@ -637,13 +639,26 @@ public final class AdminControlPlane implements AutoCloseable {
     return base;
   }
 
+  private boolean isAllowedOrigins(List<String> origins, String host) {
+    if (origins == null || origins.isEmpty()) {
+      return true;
+    }
+    if (origins.size() > 1) {
+      return false;
+    }
+    String origin = origins.get(0);
+    if (origin == null || origin.contains(",")) {
+      return false;
+    }
+    return isAllowedOrigin(origin, host);
+  }
+
   private void dispatch(HttpExchange httpExchange) throws Exception {
     String addr = resolveClientAddress(httpExchange);
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
-    String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
-    if (!hostOk || !isAllowedOrigin(origin, host)) {
+    if (!hostOk || !isAllowedOrigins(headers.get("Origin"), host)) {
       recordDenial(
           GmDataOperations.DenialTier.UNAUTH,
           addr,
