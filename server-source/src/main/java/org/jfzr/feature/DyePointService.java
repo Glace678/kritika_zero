@@ -137,7 +137,7 @@ public final class DyePointService {
         throw new IllegalArgumentException("No selected role");
       }
 
-      var changes = org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(packet.body());
+      var changes = org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(packet);
       validateChanges(changes, SoloGuildProgress.catalog(ctx.database()));
       wallet = AvatarDyes.dye(ctx.database(), clientSession.characterId(), changes);
     } catch (IllegalArgumentException rejected) {

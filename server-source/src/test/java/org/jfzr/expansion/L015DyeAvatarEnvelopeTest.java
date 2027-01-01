@@ -1,5 +1,5 @@
-// 【模块职责】验证 L015DyeAvatarEnvelopeHandler 对 0xB566 真实 CRC-16 尾帧、篡改/超长包、未选角与 legacyUplinks 兼容行为。
-// 【上游入口与下游输出】独立临时 SQLite 库、临时 XML 目录、反射 GameContext 与 Netty EmbeddedChannel 驱动处理器并校验回执与落库。
+// 【模块职责】验证生产入口 EquipmentActions.onPacket -> DyePointService.apply -> PlayerEquipInfoBuilder.dyes(Packet) 对 0xB566 真实 CRC-16 尾帧、篡改/超长包、未选角与 0xAA55 拒绝行为。
+// 【上游入口与下游输出】独立临时 SQLite 库、临时 XML 目录、反射 GameContext 与 Netty EmbeddedChannel 驱动生产处理器并校验回执与落库。
 // 【线程模型与不变量】每次运行使用独立临时目录并在 finally 中清理，不触碰正式数据库或生产资源。
 // 【安全修改指南（供人类与轻量 AI 阅读）】须分别以默认参数及 -Djfzr.test.legacyUplinks=true 运行本回归以覆盖全部路径。
 
@@ -20,10 +20,12 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
-import org.jfzr.expansion.l015.L015DyeAvatarEnvelopeHandler;
 import org.jfzr.feature.AvatarDyes;
+import org.jfzr.feature.DyePointService;
+import org.jfzr.feature.EquipmentActions;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.PlayerEquipInfoBuilder;
@@ -31,8 +33,8 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class L015DyeAvatarEnvelopeTest {
-  private static final int OP_DYE_AVATAR = L015DyeAvatarEnvelopeHandler.OP_DYE_AVATAR;
-  private static final int OP_DYE_RESULT = L015DyeAvatarEnvelopeHandler.OP_DYE_AVATAR_RESULT;
+  private static final int OP_DYE_AVATAR = 0xB566;
+  private static final int OP_DYE_RESULT = 0xE237;
   private static final int OP_DYE_POINT_CHANGED = 44858;
   private static final int COLOR_A = 101;
   private static final int COLOR_B = 102;
@@ -56,11 +58,12 @@ public final class L015DyeAvatarEnvelopeTest {
       ctx = constructContext(config, db);
 
       Session session = createSelectedSession(ctx, channel);
-      verifyRealCrc16SuccessAndReplay(ctx, session, channel, db);
-      verifyTamperedOversizedAndWrongOpcodeRejected(ctx, session, channel, db);
-      verifyUnselectedSessionRejected(ctx, channel, db);
-      verifyLegacyMagicPayloadSuffixEdgeCase(ctx, session, channel, db);
-      verifyLegacyUplinkModeCompatibility(ctx, session, channel, db, legacyMode);
+      EquipmentActions actions = new EquipmentActions(ctx);
+      verifyRealCrc16SuccessAndReplay(actions, session, channel, db);
+      verifyTamperedOversizedAndWrongOpcodeRejected(ctx, actions, session, channel, db);
+      verifyUnselectedSessionRejected(actions, channel, db);
+      verifyLegacyMagicPayloadSuffixEdgeCase(actions, session, channel, db);
+      verifyLegacyUplinkModeCompatibility(actions, session, channel, db, legacyMode);
 
       System.out.printf(
           "PASS L015DyeAvatarEnvelopeTest legacyUplinks=%s assertions=%d%n",
@@ -77,20 +80,21 @@ public final class L015DyeAvatarEnvelopeTest {
   }
 
   private static void verifyRealCrc16SuccessAndReplay(
-      GameContext ctx, Session session, EmbeddedChannel channel, Database db) throws Exception {
+      EquipmentActions actions, Session session, EmbeddedChannel channel, Database db)
+      throws Exception {
     byte[] rawBody = dyeBody(COLOR_A, COLOR_B);
     Packet framed = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x07, rawBody);
 
-    // Baseline reproduction: direct PlayerEquipInfoBuilder.dyes fails on real CRC-16 trailer.
+    // Baseline reproduction: direct PlayerEquipInfoBuilder.dyes(byte[]) fails on real CRC-16 trailer.
     boolean baselineFailed = false;
     try {
       PlayerEquipInfoBuilder.dyes(framed.body());
     } catch (IllegalArgumentException expected) {
       baselineFailed = true;
     }
-    require(baselineFailed, "direct PlayerEquipInfoBuilder.dyes must reject real CRC-16 trailer");
+    require(baselineFailed, "direct PlayerEquipInfoBuilder.dyes(byte[]) must reject real CRC-16 trailer");
 
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, framed);
+    require(actions.onPacket(session, framed), "EquipmentActions must handle 0xB566");
     List<FrameRecord> frames = drainFrames(channel);
     require(
         resultCodes(frames).equals(List.of(0)),
@@ -107,7 +111,7 @@ public final class L015DyeAvatarEnvelopeTest {
 
     // Replay identical colors: cost == 0, still returns Result=0, no extra charge, no 44858.
     Packet replay = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x08, rawBody);
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, replay);
+    require(actions.onPacket(session, replay), "EquipmentActions must handle replayed 0xB566");
     List<FrameRecord> replayFrames = drainFrames(channel);
     require(
         resultCodes(replayFrames).equals(List.of(0)),
@@ -121,14 +125,21 @@ public final class L015DyeAvatarEnvelopeTest {
   }
 
   private static void verifyTamperedOversizedAndWrongOpcodeRejected(
-      GameContext ctx, Session session, EmbeddedChannel channel, Database db) throws Exception {
+      GameContext ctx,
+      EquipmentActions actions,
+      Session session,
+      EmbeddedChannel channel,
+      Database db)
+      throws Exception {
     byte[] rawBody = dyeBody(COLOR_LEGACY_FIXTURE, COLOR_B);
     Packet valid = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x09, rawBody);
 
     // 1. Tampered CRC-16 byte
     byte[] tamperedBytes = Arrays.copyOf(valid.body(), valid.body().length);
     tamperedBytes[tamperedBytes.length - 1] ^= 0x01;
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, new Packet(OP_DYE_AVATAR, tamperedBytes));
+    require(
+        actions.onPacket(session, new Packet(OP_DYE_AVATAR, tamperedBytes)),
+        "EquipmentActions must handle tampered 0xB566");
     List<FrameRecord> tamperedFrames = drainFrames(channel);
     require(
         resultCodes(tamperedFrames).equals(List.of(1)),
@@ -138,7 +149,9 @@ public final class L015DyeAvatarEnvelopeTest {
         "tampered CRC-16 must not emit DyePointCodec.changed");
 
     // 2. Bare payload without 3-byte trailer
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, new Packet(OP_DYE_AVATAR, rawBody));
+    require(
+        actions.onPacket(session, new Packet(OP_DYE_AVATAR, rawBody)),
+        "EquipmentActions must handle bare 0xB566");
     require(
         resultCodes(drainFrames(channel)).equals(List.of(1)),
         "bare payload without trailer must return 0xE237 Result=1");
@@ -146,17 +159,19 @@ public final class L015DyeAvatarEnvelopeTest {
     // 3. Oversized payload (> 2048 bytes)
     byte[] oversizedPayload = new byte[2049];
     Packet oversized = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x0A, oversizedPayload);
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, oversized);
+    require(actions.onPacket(session, oversized), "EquipmentActions must handle oversized 0xB566");
     require(
         resultCodes(drainFrames(channel)).equals(List.of(1)),
         "oversized payload must return 0xE237 Result=1");
 
-    // 4. Wrong opcode
+    // 4. Wrong opcode: EquipmentActions declines dispatch, and DyePointService.apply rejects directly.
     Packet wrongOp = wrapRealCrc16(0x3F91, (byte) 0x0B, rawBody);
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, wrongOp);
+    require(!actions.onPacket(session, wrongOp), "EquipmentActions must ignore non-0xB566 opcode");
+    require(drainFrames(channel).isEmpty(), "ignored wrong opcode must not emit outbound frames");
+    DyePointService.apply(ctx, session, wrongOp);
     require(
         resultCodes(drainFrames(channel)).equals(List.of(1)),
-        "wrong opcode must return 0xE237 Result=1");
+        "direct DyePointService.apply with wrong opcode must return 0xE237 Result=1");
 
     require(
         queryLong(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 82L,
@@ -167,13 +182,15 @@ public final class L015DyeAvatarEnvelopeTest {
   }
 
   private static void verifyUnselectedSessionRejected(
-      GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+      EquipmentActions actions, EmbeddedChannel channel, Database db) throws Exception {
     Session unselected = new Session("l015-unselected", channel, Stage.GAME);
     unselected.account("l015user");
     unselected.accountId(1L);
     Packet framed = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x0C, dyeBody(COLOR_LEGACY_FIXTURE, COLOR_B));
 
-    L015DyeAvatarEnvelopeHandler.apply(ctx, unselected, framed);
+    require(
+        actions.onPacket(unselected, framed),
+        "EquipmentActions must handle unselected 0xB566");
     List<FrameRecord> frames = drainFrames(channel);
     require(
         resultCodes(frames).equals(List.of(1)),
@@ -187,7 +204,8 @@ public final class L015DyeAvatarEnvelopeTest {
   }
 
   private static void verifyLegacyMagicPayloadSuffixEdgeCase(
-      GameContext ctx, Session session, EmbeddedChannel channel, Database db) throws Exception {
+      EquipmentActions actions, Session session, EmbeddedChannel channel, Database db)
+      throws Exception {
     // Little-endian bytes of 0x55AA0001 end with 0xAA 0x55, colliding with legacy sentinel.
     byte[] magicSuffixBody = dyeBody(COLOR_A, COLOR_LEGACY_MAGIC_SUFFIX);
     require(
@@ -196,21 +214,53 @@ public final class L015DyeAvatarEnvelopeTest {
         "edge-case stripped payload must end with 0xAA 0x55");
 
     Packet framed = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x0D, magicSuffixBody);
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, framed);
+    require(
+        actions.onPacket(session, framed),
+        "EquipmentActions must handle 0xAA55-suffix 0xB566");
     List<FrameRecord> frames = drainFrames(channel);
     require(
         resultCodes(frames).equals(List.of(0)),
-        "valid CRC-16 payload ending with 0xAA 0x55 must succeed via sentinel shield");
+        "valid CRC-16 payload ending with 0xAA 0x55 must succeed without sentinel truncation");
     require(
         queryLong(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 77L,
         "edge-case color must charge 5 points (82->77)");
     require(
         AvatarDyes.palette(db, 5841).equals(Map.of(1, COLOR_A, 2, COLOR_LEGACY_MAGIC_SUFFIX)),
         "edge-case color must persist accurately without 3-byte truncation");
+
+    // 2046..2048B boundary payload ending with 0xAA 0x55 must not hit sentinel-shield size cap.
+    for (int boundaryLen = 2046; boundaryLen <= 2048; boundaryLen++) {
+      byte[] boundaryPayload = new byte[boundaryLen];
+      boundaryPayload[boundaryLen - 2] = (byte) 0xAA;
+      boundaryPayload[boundaryLen - 1] = (byte) 0x55;
+      Packet boundaryPacket = wrapRealCrc16(OP_DYE_AVATAR, (byte) 0x0E, boundaryPayload);
+      byte[] stripped = NativeRequestEnvelope.payload(boundaryPacket, 16, 2048);
+      require(
+          stripped.length == boundaryLen
+              && stripped[stripped.length - 2] == (byte) 0xAA
+              && stripped[stripped.length - 1] == (byte) 0x55,
+          "boundary len=" + boundaryLen + " ending in 0xAA55 must pass envelope intact");
+      String decoderMessage = null;
+      try {
+        PlayerEquipInfoBuilder.dyes(boundaryPacket);
+      } catch (IllegalArgumentException expected) {
+        decoderMessage = expected.getMessage();
+      }
+      require(
+          decoderMessage != null
+              && !decoderMessage.contains("Oversized")
+              && !decoderMessage.contains("invalid length or checksum")
+              && !decoderMessage.contains("sentinel"),
+          "boundary len=" + boundaryLen + " must reach wire decoder without sentinel/cap rejection");
+    }
   }
 
   private static void verifyLegacyUplinkModeCompatibility(
-      GameContext ctx, Session session, EmbeddedChannel channel, Database db, boolean legacyMode)
+      EquipmentActions actions,
+      Session session,
+      EmbeddedChannel channel,
+      Database db,
+      boolean legacyMode)
       throws Exception {
     byte[] rawBody = dyeBody(COLOR_LEGACY_FIXTURE, COLOR_LEGACY_MAGIC_SUFFIX);
     byte[] aa55Body = Arrays.copyOf(rawBody, rawBody.length + 3);
@@ -218,27 +268,23 @@ public final class L015DyeAvatarEnvelopeTest {
     aa55Body[rawBody.length + 1] = (byte) 0xAA;
     aa55Body[rawBody.length + 2] = (byte) 0x55;
 
-    L015DyeAvatarEnvelopeHandler.apply(ctx, session, new Packet(OP_DYE_AVATAR, aa55Body));
+    require(
+        actions.onPacket(session, new Packet(OP_DYE_AVATAR, aa55Body)),
+        "EquipmentActions must handle forged 0xAA55 0xB566");
     List<FrameRecord> frames = drainFrames(channel);
-    if (legacyMode) {
-      require(
-          resultCodes(frames).equals(List.of(0)),
-          "legacyUplinks=true must accept 0xAA55 fixture and return Result=0");
-      require(
-          queryLong(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 74L,
-          "legacyUplinks=true must charge 3 points (77->74)");
-      require(
-          AvatarDyes.palette(db, 5841)
-              .equals(Map.of(1, COLOR_LEGACY_FIXTURE, 2, COLOR_LEGACY_MAGIC_SUFFIX)),
-          "legacyUplinks=true must persist updated color");
-    } else {
-      require(
-          resultCodes(frames).equals(List.of(1)),
-          "default mode must reject 0xAA55 fixture with Result=1");
-      require(
-          queryLong(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 77L,
-          "default mode must not charge points for rejected 0xAA55 fixture");
-    }
+    require(
+        resultCodes(frames).equals(List.of(1)),
+        "forged 0xAA55 fixture must be rejected with Result=1 regardless of legacyUplinks="
+            + legacyMode);
+    require(
+        !hasOpcode(frames, OP_DYE_POINT_CHANGED),
+        "rejected 0xAA55 fixture must not emit DyePointCodec.changed");
+    require(
+        queryLong(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 77L,
+        "rejected 0xAA55 fixture must not charge points");
+    require(
+        AvatarDyes.palette(db, 5841).equals(Map.of(1, COLOR_A, 2, COLOR_LEGACY_MAGIC_SUFFIX)),
+        "rejected 0xAA55 fixture must not mutate persisted palette");
   }
 
   private static Session createSelectedSession(GameContext ctx, EmbeddedChannel channel) {
