@@ -215,6 +215,7 @@ public final class StageRoom {
     retiringThread = Thread.currentThread();
     try {
       clearRoomReferences();
+      transfers.cancel();
       retireWaves();
       combat.clearMonsterHp();
       waveSerials.retire();
