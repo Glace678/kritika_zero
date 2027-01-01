@@ -286,20 +286,49 @@ public final class ZenithCastBoundaryRegression {
           new Actor(1, false, "NORMAL", Map.of("Armor", 0d, "DamageMinusRate", Double.POSITIVE_INFINITY)),
           Attack.ORDINARY);
 
+      var halfDebuffAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlusRate", -0.5d));
       var zeroEffectiveAttacker = new Actor(1, true, "PLAYER",
           Map.of("AttackPower", 1000d, "DamagePlusRate", -1.0d));
       var negEffectiveAttacker = new Actor(1, true, "PLAYER",
           Map.of("AttackPower", 1000d, "DamagePlusRate", -1.5d));
+      var severeDebuffAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlusRate", -5.0d));
+      require(engine.roll(halfDebuffAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 500L,
+          "Zenith DamagePlusRate=-0.5 must settle to 500L");
       require(engine.roll(zeroEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
           "Zenith DamagePlusRate=-1.0 must settle to 1L without throwing");
       require(engine.roll(negEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
           "Zenith DamagePlusRate=-1.5 must settle to 1L without throwing");
+      require(engine.roll(severeDebuffAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "Zenith DamagePlusRate=-5.0 must settle to 1L without throwing");
       rejectNonFinite(engine,
           new Actor(1, true, "PLAYER", Map.of("AttackPower", 1000d, "DamagePlusRate", Double.NaN)),
           baseTarget, Attack.ORDINARY);
       rejectNonFinite(engine,
           new Actor(1, true, "PLAYER", Map.of("AttackPower", Double.MAX_VALUE, "DamagePlusRate", Double.MAX_VALUE)),
           baseTarget, Attack.ORDINARY);
+      var negInfEffectiveAttacker = new Actor(1, true, "PLAYER", Map.of(
+          "AttackPower", 1000d, "DamagePlus", -Double.MAX_VALUE, "TierAttackPower", -Double.MAX_VALUE));
+      boolean threwNegInf = false;
+      try {
+        engine.roll(negInfEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1);
+      } catch (ArithmeticException expected) {
+        threwNegInf = true;
+      }
+      require(threwNegInf,
+          "Zenith NEGATIVE_INFINITY effective attack power must throw ArithmeticException");
+      var cancelledInfAttacker = new Actor(1, true, "PLAYER", Map.of(
+          "AttackPower", Double.MAX_VALUE, "DamagePlusRate", 1.0d,
+          "TierAttackPower", -Double.MAX_VALUE, "TierAdjustmentRate", 2.0d));
+      boolean threwCancelledInf = false;
+      try {
+        engine.roll(cancelledInfAttacker, baseTarget, Attack.ORDINARY, 0, 1);
+      } catch (ArithmeticException expected) {
+        threwCancelledInf = true;
+      }
+      require(threwCancelledInf,
+          "Zenith +Infinity scaled and -Infinity tier overflow must throw ArithmeticException");
 
       checkOrdinaryFormulaBoundaries(tables);
     } finally {
