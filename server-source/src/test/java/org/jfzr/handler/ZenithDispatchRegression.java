@@ -10,7 +10,10 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.List;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
@@ -22,6 +25,7 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
 import org.jfzr.protocol.ClientUplinkTable;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -63,6 +67,9 @@ public final class ZenithDispatchRegression {
       0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B,
       0x3E07, 0xE411,
       0x97DB, 0x7B9C, 30099, 0x80EA);
+  private static final int[] PRE_CHAR_BINARY_WHITELIST = {
+      0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B, 0x3E07, 0xE411
+  };
   private static final BitSet LOADING_ALLOWED = codes(
       65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C);
   private static final int SPACE = 65536;
@@ -591,7 +598,221 @@ public final class ZenithDispatchRegression {
     }
   }
 
+  public static void verifyPreCharacterBinaryWhitelist() throws Exception {
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    String prevResCamel = System.getProperty("jfzr.resourceRoot");
+    String prevSolo = System.getProperty("singleplayer.rebalance.enabled");
+    String prevFrame = System.getProperty("jfzr.frame.mode");
+    Path work = Files.createTempDirectory("zenith-prechar-binary-");
+    Path dbPath = work.resolve("prechar.sqlite");
+    try {
+      Path resourceRoot = prepareMinimalResourceRoot(work);
+      System.setProperty("jfzr.db.path", dbPath.toString());
+      System.setProperty("jfzr.resource.root", resourceRoot.toString());
+      System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+      System.setProperty("singleplayer.rebalance.enabled", "true");
+      System.setProperty("jfzr.frame.mode", "framed");
+      try (var ctx = openContext(ServerConfig.load())) {
+        try {
+          runPreCharacterBinaryAssertions(ctx);
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(ctx.database());
+        }
+      }
+    } finally {
+      restoreProperty("jfzr.db.path", prevDb);
+      restoreProperty("jfzr.resource.root", prevRes);
+      restoreProperty("jfzr.resourceRoot", prevResCamel);
+      restoreProperty("singleplayer.rebalance.enabled", prevSolo);
+      restoreProperty("jfzr.frame.mode", prevFrame);
+      deleteRecursively(work);
+    }
+  }
+
+  private static void runPreCharacterBinaryAssertions(GameContext ctx) throws Exception {
+    var account = new AccountDao(ctx.database()).findOrCreate("prechar_bin_fixture", "");
+    var handler = new GameHandler(ctx);
+    var channel = new EmbeddedChannel();
+    try {
+      Session authPreChar = new Session("prechar-auth", channel, Stage.GAME);
+      authPreChar.account("prechar_bin_fixture");
+      authPreChar.accountId(account.id());
+      authPreChar.characterId(-1);
+      authPreChar.villageEntry(false);
+      ctx.sessions().claimAccountOwnership(authPreChar);
+
+      int tryHandleBlocked = verifyWhitelistedPreCharBinary(ctx, handler, authPreChar, channel);
+      verifyPreCharBinaryGuards(ctx, account, channel);
+      int nonWhitelistBlocked = verifyNonWhitelistedPreCharBinary(ctx, handler, authPreChar, channel);
+      if (tryHandleBlocked != 0) {
+        throw new AssertionError("expected tryHandleBlocked=0, got " + tryHandleBlocked);
+      }
+      System.out.printf(
+          "PRE_CHARACTER_BINARY_WHITELIST PASS totalPreCharBinary=%d tryHandleBlocked=%d nonWhitelistBlocked=%d%n",
+          PRE_CHAR_BINARY_WHITELIST.length, tryHandleBlocked, nonWhitelistBlocked);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static int verifyWhitelistedPreCharBinary(
+      GameContext ctx, GameHandler handler, Session authPreChar, EmbeddedChannel channel) {
+    int blocked = 0;
+    for (int op : PRE_CHAR_BINARY_WHITELIST) {
+      if (!OpcodeCatalog.isPreCharacterBinaryAllowed(op)) {
+        throw new AssertionError("whitelist opcode missing in OpcodeCatalog: 0x" + Integer.toHexString(op));
+      }
+      drainOutbound(channel);
+      authPreChar.secondPasswordRequired(false);
+      authPreChar.secondPasswordAuthenticated(false);
+      boolean handled = P12WaveRouter.tryHandle(ctx, authPreChar, signedPacket(op, new byte[0]));
+      int routerReplies = drainOutbound(channel);
+      if (!handled || routerReplies <= 0) {
+        blocked++;
+        throw new AssertionError(
+            "P12WaveRouter.tryHandle blocked pre-character op=0x"
+                + Integer.toHexString(op)
+                + " handled=" + handled + " replies=" + routerReplies);
+      }
+      authPreChar.secondPasswordRequired(false);
+      authPreChar.secondPasswordAuthenticated(false);
+      handler.onPacket(authPreChar, signedPacket(op, new byte[0]));
+      int handlerReplies = drainOutbound(channel);
+      if (handlerReplies <= 0) {
+        throw new AssertionError(
+            "GameHandler.onPacket emitted no reply for pre-character op=0x" + Integer.toHexString(op));
+      }
+    }
+    return blocked;
+  }
+
+  private static void verifyPreCharBinaryGuards(
+      GameContext ctx, AccountDao.Account account, EmbeddedChannel channel) {
+    Session unauth = new Session("prechar-unauth", channel, Stage.GAME);
+    unauth.account("unauth_prechar_user");
+    unauth.accountId(0L);
+    unauth.characterId(-1);
+    ctx.sessions().claimAccountOwnership(unauth);
+
+    Session nonOwner = new Session("prechar-non-owner", channel, Stage.GAME);
+    nonOwner.account("ghost_prechar_user");
+    nonOwner.accountId(account.id());
+    nonOwner.characterId(-1);
+
+    Session revoked = new Session("prechar-revoked", channel, Stage.GAME);
+    revoked.account("revoked_prechar_user");
+    revoked.accountId(account.id());
+    revoked.characterId(-1);
+    ctx.sessions().claimAccountOwnership(revoked);
+    revoked.revoke();
+
+    Session loading = new Session("prechar-loading", channel, Stage.GAME);
+    loading.account("loading_prechar_user");
+    loading.accountId(account.id());
+    loading.characterId(-1);
+    ctx.sessions().claimAccountOwnership(loading);
+    loading.gate().open("prechar-loading-test");
+
+    for (int op : PRE_CHAR_BINARY_WHITELIST) {
+      Packet pkt = new Packet(op, new byte[0]);
+      List<Packet> sink = new ArrayList<>();
+      if (P12WaveRouter.tryHandle(ctx, unauth, pkt) || drainOutbound(channel) > 0) {
+        throw new AssertionError("unauthenticated tryHandle must block op=0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.dispatch(ctx.database(), unauth, pkt, sink::add) || !sink.isEmpty()) {
+        throw new AssertionError("unauthenticated dispatch must block op=0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.tryHandle(ctx, nonOwner, pkt) || drainOutbound(channel) > 0) {
+        throw new AssertionError("non-owner tryHandle must block op=0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.tryHandle(ctx, revoked, pkt) || drainOutbound(channel) > 0) {
+        throw new AssertionError("revoked tryHandle must block op=0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.tryHandle(ctx, loading, pkt) || drainOutbound(channel) > 0) {
+        throw new AssertionError("loading-gate tryHandle must block op=0x" + Integer.toHexString(op));
+      }
+    }
+  }
+
+  private static int verifyNonWhitelistedPreCharBinary(
+      GameContext ctx, GameHandler handler, Session authPreChar, EmbeddedChannel channel) {
+    int blockedCount = 0;
+    for (int op = 0; op < SPACE; op++) {
+      if (!P12BinaryWireCodec.supportsC2s(op)
+          || OpcodeCatalog.isPreCharacterBinaryAllowed(op)
+          || P12WaveRouter.isRedlineOpcode(op)
+          || P12WaveRouter.isDirectOwnedOverlap(op)) {
+        continue;
+      }
+      Packet pkt = new Packet(op, new byte[0]);
+      List<Packet> sink = new ArrayList<>();
+      if (P12WaveRouter.tryHandle(ctx, authPreChar, pkt) || drainOutbound(channel) > 0) {
+        throw new AssertionError("non-whitelisted P12 op leaked in tryHandle: 0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.dispatch(ctx.database(), authPreChar, pkt, sink::add) || !sink.isEmpty()) {
+        throw new AssertionError("non-whitelisted P12 op leaked in dispatch: 0x" + Integer.toHexString(op));
+      }
+      if ("binary".equals(INDEX.resolve(op, true, true).name())) {
+        handler.onPacket(authPreChar, pkt);
+        if (drainOutbound(channel) > 0) {
+          throw new AssertionError(
+              "non-whitelisted P12 op emitted reply in GameHandler: 0x" + Integer.toHexString(op));
+        }
+      }
+      blockedCount++;
+    }
+    if (blockedCount == 0) {
+      throw new AssertionError("expected non-whitelisted P12 binary opcodes to be checked");
+    }
+    return blockedCount;
+  }
+
+  private static Packet signedPacket(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = 1;
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF, (total >>> 8) & 0xFF,
+      stream & 0xFF, (stream >>> 8) & 0xFF,
+      opcode & 0xFF, (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      crc = crcStep(crc, b);
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i] & 0xFF);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int crcStep(int crc, int input) {
+    int value = ((crc >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      value = ((value << 1) ^ ((value & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((crc << 8) & 0xFFFF) ^ value;
+  }
+
+  private static int drainOutbound(EmbeddedChannel channel) {
+    int count = 0;
+    Object msg;
+    while ((msg = channel.readOutbound()) != null) {
+      io.netty.util.ReferenceCountUtil.release(msg);
+      count++;
+    }
+    return count;
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--pre-char-binary-only".equals(args[0])) {
+      verifyPreCharacterBinaryWhitelist();
+      return;
+    }
     checkBuilder();
     checkAllowlistTable();
     verifyP12DirectOwnedOverlap();
@@ -607,6 +828,7 @@ public final class ZenithDispatchRegression {
     }
     verifyScopedModeMatrix();
     verifyVanillaScopedRejection();
+    verifyPreCharacterBinaryWhitelist();
     measure();
   }
 }
