@@ -16,6 +16,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.expansion.l022.L022StormGuard;
@@ -46,7 +47,10 @@ public final class L022TownWeatherSyncTest {
     testThroughputCapAndExceptionIsolation();
     testGmPreviewVersionRefresh();
     testConcurrentCacheAndGuardSafety();
-    System.out.println("ALL L022 TOWN WEATHER SYNC TESTS PASSED (8/8)!");
+    testFullTransitionWindowBroadcastNotSuppressed();
+    testBroadcastFailureRecoversOnNextTick();
+    testEntrySendFailureAllowsBroadcastRecoveryWhilePreservingStormLimit();
+    System.out.println("ALL L022 TOWN WEATHER SYNC TESTS PASSED (11/11)!");
   }
 
   private static void testCrossChannelDeterminism() {
@@ -272,5 +276,112 @@ public final class L022TownWeatherSyncTest {
       }
     }
     pool.shutdownNow();
+  }
+
+  private static void testFullTransitionWindowBroadcastNotSuppressed() {
+    L022TownWeatherSyncHub hub = new L022TownWeatherSyncHub(new TownWeatherClockService());
+    long boundaryMs = 900_000L * 7_000L;
+    AtomicInteger delivered = new AtomicInteger();
+    TownRecipient player =
+        new TownRecipient(90001L, "Village_Citadel", true, b -> delivered.incrementAndGet());
+    List<TownRecipient> recipients = List.of(player);
+
+    SyncDispatchResult preBoundary = hub.onTownEnter(player, boundaryMs - 5_000L);
+    check(preBoundary.dispatched(), "Pre-boundary town enter must dispatch");
+    delivered.set(0);
+
+    for (int sec = 0; sec < 16; sec++) {
+      long tickMs = boundaryMs + sec * 1_000L;
+      BroadcastReport report = hub.tickTransitionBroadcast(tickMs, recipients);
+      check(report.sentCount() == 1, "Expected frame delivery at +" + sec + "s, got " + report.sentCount());
+      check(report.suppressedByGuard() == 0, "Transition broadcast must not be suppressed at +" + sec + "s");
+      check(report.skippedUpToDate() == 0, "Distinct transition/settled frame must not be skipped at +" + sec + "s");
+      if (sec < 15) {
+        check(report.snapshot().inTransition(), "Expected transition snapshot at +" + sec + "s");
+      } else {
+        check(!report.snapshot().inTransition(), "Expected settled steady-state snapshot at +15s");
+      }
+    }
+
+    check(delivered.get() == 16, "Expected 15 transition frames + 1 settled frame, got " + delivered.get());
+    check(hub.stormGuard().suppressedStormCount() == 0L, "Transition broadcasts must not pollute suppressedStormCount");
+    check(hub.stormGuard().suppressedRateLimitCount() == 0L, "Transition broadcasts must not pollute suppressedRateLimitCount");
+
+    BroadcastReport settledRepeat = hub.tickTransitionBroadcast(boundaryMs + 16_000L, recipients);
+    check(settledRepeat.sentCount() == 0 && settledRepeat.skippedUpToDate() == 1,
+        "Settled steady-state version must be committed and skipped on subsequent ticks");
+  }
+
+  private static void testBroadcastFailureRecoversOnNextTick() {
+    L022TownWeatherSyncHub hub = new L022TownWeatherSyncHub(new TownWeatherClockService());
+    long stableMs = 900_000L * 8_000L + 30_000L;
+    AtomicBoolean failNext = new AtomicBoolean(true);
+    AtomicInteger delivered = new AtomicInteger();
+    TownRecipient player = new TownRecipient(90002L, "Village_Port", true, b -> {
+      if (failNext.get()) {
+        throw new RuntimeException("transient channel write failure");
+      }
+      delivered.incrementAndGet();
+    });
+    List<TownRecipient> recipients = List.of(player);
+
+    BroadcastReport failedTick = hub.tickTransitionBroadcast(stableMs, recipients);
+    check(failedTick.failedCount() == 1 && failedTick.sentCount() == 0,
+        "Failed broadcast tick must record failedCount=1 and sentCount=0");
+    check(hub.stormGuard().lastDeliveredVersion(90002L) == L022StormGuard.NO_VERSION,
+        "Failed broadcast must not commit snapshotVersion");
+
+    failNext.set(false);
+    BroadcastReport recoveredTick = hub.tickTransitionBroadcast(stableMs + 1_000L, recipients);
+    check(recoveredTick.sentCount() == 1 && recoveredTick.skippedUpToDate() == 0 && recoveredTick.failedCount() == 0,
+        "Next tick after channel recovery must deliver without skippedUpToDate");
+    check(delivered.get() == 1, "Recovered broadcast must deliver exactly 1 frame");
+    check(hub.stormGuard().lastDeliveredVersion(90002L) == recoveredTick.snapshot().snapshotVersion(),
+        "Successful recovery broadcast must commit snapshotVersion");
+
+    BroadcastReport afterRecovery = hub.tickTransitionBroadcast(stableMs + 2_000L, recipients);
+    check(afterRecovery.sentCount() == 0 && afterRecovery.skippedUpToDate() == 1,
+        "Subsequent tick after recovery must skip up-to-date session");
+  }
+
+  private static void testEntrySendFailureAllowsBroadcastRecoveryWhilePreservingStormLimit() {
+    L022TownWeatherSyncHub hub = new L022TownWeatherSyncHub(new TownWeatherClockService());
+    long stableMs = 900_000L * 9_000L + 30_000L;
+    AtomicBoolean failSend = new AtomicBoolean(true);
+    AtomicInteger delivered = new AtomicInteger();
+    TownRecipient player = new TownRecipient(90003L, "Village_01", true, b -> {
+      if (failSend.get()) {
+        throw new RuntimeException("transient socket error");
+      }
+      delivered.incrementAndGet();
+    });
+
+    SyncDispatchResult failedEnter = hub.onTownEnter(player, stableMs);
+    check(!failedEnter.dispatched() && failedEnter.suppressReason() == SuppressReason.SEND_FAILED,
+        "Failed onTownEnter must return SEND_FAILED");
+    check(hub.stormGuard().lastDeliveredVersion(90003L) == L022StormGuard.NO_VERSION,
+        "Failed onTownEnter must not commit snapshotVersion");
+
+    failSend.set(false);
+    BroadcastReport recovered = hub.tickTransitionBroadcast(stableMs + 1_000L, List.of(player));
+    check(recovered.sentCount() == 1 && recovered.skippedUpToDate() == 0,
+        "Scheduled broadcast must recover session after failed onTownEnter");
+    check(delivered.get() == 1, "Recovered session should receive 1 frame");
+
+    TownRecipient failingSpammer = new TownRecipient(90004L, "Village_01", true, b -> {
+      throw new RuntimeException("persistent write failure");
+    });
+    int sendFailed = 0;
+    int rateLimited = 0;
+    for (int i = 0; i < 10; i++) {
+      SyncDispatchResult r = hub.onTownEnter(failingSpammer, stableMs + i * 100L);
+      if (r.suppressReason() == SuppressReason.SEND_FAILED) {
+        sendFailed++;
+      } else if (r.suppressReason() == SuppressReason.RATE_LIMIT_SUPPRESSED) {
+        rateLimited++;
+      }
+    }
+    check(sendFailed == 3, "Failing player entries must still cap at 3 attempts per 10s, got " + sendFailed);
+    check(rateLimited == 7, "Remaining 7 rapid attempts must be rate-limited, got " + rateLimited);
   }
 }
