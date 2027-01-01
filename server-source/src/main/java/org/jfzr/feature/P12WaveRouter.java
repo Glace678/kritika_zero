@@ -21,6 +21,7 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.handler.OpcodeCatalog;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -151,11 +152,13 @@ public final class P12WaveRouter {
         || packet == null
         || clientSession.isRevoked()
         || !context.sessions().isActiveAccountOwner(clientSession)
-        || (clientSession.gate() != null && clientSession.gate().isOpen())
-        || clientSession.characterId() <= 0) {
+        || (clientSession.gate() != null && clientSession.gate().isOpen())) {
       return false;
     }
     int opcode = packet.opcode();
+    if (!isSessionEligibleForOpcode(clientSession, opcode)) {
+      return false;
+    }
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode) || routeSchema == null) {
       return false;
@@ -244,7 +247,7 @@ public final class P12WaveRouter {
       return false;
     }
     P12BinaryWireCodec.RouteSchema routeSchema = resolveRouteSchema(clientSession, packet);
-    if (routeSchema == null || clientSession.characterId() <= 0) {
+    if (routeSchema == null || !isSessionEligibleForOpcode(clientSession, opcode)) {
       return false;
     }
     if (clientSession.channel() != null && !isSceneAllowed(routeSchema, clientSession)) {
@@ -257,7 +260,7 @@ public final class P12WaveRouter {
     }
     P12WaveStateDao stateDao =
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
-    int characterId = clientSession.characterId();
+    int auditCharacterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(context, stateDao, clientSession, routeSchema, packet);
     Object rawPush = overrides.remove(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
@@ -268,7 +271,7 @@ public final class P12WaveRouter {
       postSync.collect(overrides);
     }
     stateDao.recordHit(
-        characterId,
+        auditCharacterId,
         routeSchema.wave(),
         routeSchema.systemName(),
         routeSchema.c2sOpcode(),
@@ -551,6 +554,13 @@ public final class P12WaveRouter {
       return;
     }
     P12RaidQueries.respond(new P12WaveStateDao(database, null), schema, replySink);
+  }
+
+  private static boolean isSessionEligibleForOpcode(Session clientSession, int opcode) {
+    if (clientSession.characterId() > 0) {
+      return true;
+    }
+    return OpcodeCatalog.isPreCharacterBinaryAllowed(opcode) && clientSession.accountId() > 0L;
   }
 
   private static boolean isSceneAllowed(
