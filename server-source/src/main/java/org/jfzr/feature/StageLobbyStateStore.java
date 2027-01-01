@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import io.netty.channel.Channel;
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -991,34 +992,113 @@ public final class StageLobbyStateStore {
   }
 
   static void handleSelectChaosDifficulty(
-      P12WaveStateDao dao, int characterId, Packet packet) {
-    if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 4) {
+      P12WaveStateDao dao, int characterId, Session clientSession, Packet packet) {
+    handleSelectChaosDifficulty(dao, characterId, clientSession, null, packet);
+  }
+
+  static void handleSelectChaosDifficulty(
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Path resourceRoot,
+      Packet packet) {
+    if (dao == null
+        || characterId <= 0
+        || packet == null
+        || packet.bodyLength() < 4
+        || isActiveCombatDungeon(clientSession)) {
       return;
     }
     int difficulty = P12WireDecoders.readIntAt(packet.body(), 0);
-    NavigableSet<Integer> configured = ChaosTowerPlanFiles.validDifficulties();
+    NavigableSet<Integer> configured =
+        resourceRoot != null
+            ? ChaosTowerPlanFiles.validDifficulties(resourceRoot)
+            : ChaosTowerPlanFiles.validDifficulties();
     int minDifficulty = configured.isEmpty() ? 1 : configured.first();
     int maxDifficulty = configured.isEmpty() ? MAX_CHAOS_DIFFICULTY : configured.last();
+    if (!isAllowedChaosDifficulty(difficulty, configured)) {
+      return;
+    }
+    long now = clock.millis();
+    dao.runAtomic(
+        true,
+        conn -> {
+          persistChaosDifficultyAtomic(
+              conn, characterId, difficulty, minDifficulty, maxDifficulty, now);
+          return null;
+        });
+  }
+
+  private static boolean isActiveCombatDungeon(Session session) {
+    if (!isInCombatDungeon(session)) {
+      return false;
+    }
+    var room = session.stageRoom();
+    return room == null || room.combat() == null || !room.combat().settlementDone();
+  }
+
+  private static boolean isAllowedChaosDifficulty(
+      int difficulty, NavigableSet<Integer> configured) {
     if (configured.isEmpty()) {
       log.warn(
           "[chaos-tower] Using fallback difficulty range [1..{}] because ChaosTowerInfo_CN.xml is unavailable",
           MAX_CHAOS_DIFFICULTY);
-      if (difficulty < 1 || difficulty > MAX_CHAOS_DIFFICULTY) {
-        return;
-      }
-    } else if (!configured.contains(difficulty)) {
-      return;
+      return difficulty >= 1 && difficulty <= MAX_CHAOS_DIFFICULTY;
     }
-    int maxUnlocked =
-        dao.loadProgressionLevel(characterId, "chaos_tower_max_difficulty", minDifficulty);
+    return configured.contains(difficulty);
+  }
+
+  private static void persistChaosDifficultyAtomic(
+      Connection conn,
+      int characterId,
+      int difficulty,
+      int minDifficulty,
+      int maxDifficulty,
+      long now)
+      throws SQLException {
+    int maxUnlocked = minDifficulty;
+    String selectSql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = 'chaos_tower_max_difficulty' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          maxUnlocked = rs.getInt(1);
+        }
+      }
+    }
     int clampedCap =
         Math.clamp(maxUnlocked <= 0 ? minDifficulty : maxUnlocked, minDifficulty, maxDifficulty);
     if (difficulty > clampedCap) {
       return;
     }
     String label = Integer.toString(difficulty);
-    dao.putPreference(characterId, "chaos_tower_difficulty", label);
-    dao.upsertProgressionState(characterId, "chaos_tower_difficulty", label, difficulty);
+    String prefSql =
+        "INSERT INTO p12_player_preferences (character_id, pref_key, pref_value, updated_at) "
+            + "VALUES (?, 'chaos_tower_difficulty', ?, ?) "
+            + "ON CONFLICT(character_id, pref_key) DO UPDATE SET "
+            + "pref_value = excluded.pref_value, updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(prefSql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, label);
+      ps.setLong(3, now);
+      ps.executeUpdate();
+    }
+    String progSql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, 'chaos_tower_difficulty', ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, level_value = excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(progSql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, label);
+      ps.setInt(3, difficulty);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
   }
 
   static void handleRollDice(

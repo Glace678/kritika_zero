@@ -39,8 +39,6 @@ import static org.jfzr.combat.ChaosTower.ID;
 public final class ChaosTowerPlanFiles {
   private static final Logger log = LoggerFactory.getLogger(ChaosTowerPlanFiles.class);
   private static final Map<Path, NavigableSet<Integer>> DIFFICULTY_CACHE = new ConcurrentHashMap<>();
-  private static volatile NavigableSet<Integer> lastLoadedDifficulties =
-      Collections.emptyNavigableSet();
 
   private ChaosTowerPlanFiles() {}
 
@@ -49,7 +47,7 @@ public final class ChaosTowerPlanFiles {
     if (root != null) {
       return validDifficulties(root);
     }
-    return lastLoadedDifficulties;
+    return Collections.emptyNavigableSet();
   }
 
   public static NavigableSet<Integer> validDifficulties(Path root) {
@@ -71,7 +69,6 @@ public final class ChaosTowerPlanFiles {
       NavigableSet<Integer> tiers =
           Collections.unmodifiableNavigableSet(new TreeSet<>(plan.floors().keySet()));
       DIFFICULTY_CACHE.put(normalized, tiers);
-      lastLoadedDifficulties = tiers;
       return tiers;
     } catch (RuntimeException failure) {
       log.warn(
@@ -270,7 +267,6 @@ public final class ChaosTowerPlanFiles {
       NavigableSet<Integer> tiers =
           Collections.unmodifiableNavigableSet(new TreeSet<>(routes.keySet()));
       DIFFICULTY_CACHE.put(normalized, tiers);
-      lastLoadedDifficulties = tiers;
       return new Plan(
           level,
           List.copyOf(pool),
