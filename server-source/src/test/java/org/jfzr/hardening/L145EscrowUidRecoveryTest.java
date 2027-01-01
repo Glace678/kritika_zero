@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.MailService;
 import org.jfzr.feature.Phase9Auction;
@@ -53,6 +54,7 @@ public final class L145EscrowUidRecoveryTest {
 
   public static void main(String[] args) throws Exception {
     scenarioRestartUidScanAcrossAllEscrowTables();
+    scenarioExtendedRecoveryTablesAndSerialSeqSync();
     scenarioMissingEscrowTablesSkippedSafely();
     scenarioThousandListingsMixedExpiryCancelCollisionAndReplay();
     System.out.println("PASS L145EscrowUidRecoveryTest");
@@ -106,6 +108,100 @@ public final class L145EscrowUidRecoveryTest {
         }
       }
       System.out.println("PASS scenarioRestartUidScanAcrossAllEscrowTables (1000 allocs, 0 collisions)");
+    }
+  }
+
+  private static void scenarioExtendedRecoveryTablesAndSerialSeqSync() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l145-extended-uid-scan-");
+    try (Database db = openFullFixture(dir, "extended-uid-scan.db")) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS p14_salvage_recovery ("
+            + "ticket INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL UNIQUE, "
+            + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, item_serial_hi INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS track2_merchant_sale ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, vendor TEXT NOT NULL, "
+            + "sold_for INTEGER NOT NULL, original_instance INTEGER NOT NULL, was_full INTEGER NOT NULL, "
+            + "original_tab INTEGER NOT NULL, original_slot INTEGER NOT NULL, item_id TEXT NOT NULL, "
+            + "item_row_id INTEGER NOT NULL, serial_lo INTEGER NOT NULL, serial_hi INTEGER NOT NULL, "
+            + "grade TEXT, durability REAL, enhance_level INTEGER NOT NULL, amount INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS economy_escrow_given_name ("
+            + "item_uid INTEGER PRIMARY KEY, given_name TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT");
+        InventorySerialAllocator.ensureSchema(conn);
+
+        insertInventoryItem(conn, 1L, 0, 1001L, "Equip_Blade_01", 10L);
+
+        // 1) p14_salvage_recovery 持有更高 item_serial（并注入 >= SPLIT_UID_FLOOR 验证上界过滤）
+        st.execute("INSERT INTO p14_salvage_recovery(uid,character_id,item_serial,item_serial_hi) "
+            + "VALUES(1200000,1,1200000,0)");
+        long highSentinel = SPLIT_UID_FLOOR + 99L;
+        st.execute("INSERT INTO p14_salvage_recovery(uid,character_id,item_serial,item_serial_hi) "
+            + "VALUES(" + highSentinel + ",1," + (highSentinel & 0xFFFFFFFFL) + ","
+            + ((highSentinel >>> 32) & 0xFFFFFFFFL) + ")");
+        resetUidSequence();
+        long afterSalvage = invokeAllocateUid(conn);
+        require(afterSalvage == 1_200_001L,
+            "expected > p14_salvage_recovery max 1200000, got " + afterSalvage);
+        require(readSerialSeq(conn) >= afterSalvage + 1L,
+            "item_serial_seq must advance past salvage allocation: " + readSerialSeq(conn));
+
+        // 2) track2_merchant_sale(was_full=1 与 was_full=0) 持有更高序列号
+        st.execute("INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,"
+            + "original_tab,original_slot,item_id,item_row_id,serial_lo,serial_hi,grade,durability,"
+            + "enhance_level,amount) VALUES(1,'VendorA',100,1,1,0,0,'Equip_Blade_01',10,1300000,0,"
+            + "'RARE',100.0,0,1)");
+        resetUidSequence();
+        long afterMerchantFull = invokeAllocateUid(conn);
+        require(afterMerchantFull == 1_300_001L,
+            "expected > track2_merchant_sale(was_full=1) max 1300000, got " + afterMerchantFull);
+        require(readSerialSeq(conn) >= afterMerchantFull + 1L,
+            "item_serial_seq must advance past merchant was_full=1 allocation");
+
+        st.execute("INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,"
+            + "original_tab,original_slot,item_id,item_row_id,serial_lo,serial_hi,grade,durability,"
+            + "enhance_level,amount) VALUES(1,'VendorA',100,2,0,0,1,'Equip_Blade_01',10,1350000,0,"
+            + "'RARE',100.0,0,1)");
+        resetUidSequence();
+        long afterMerchantUnsettled = invokeAllocateUid(conn);
+        require(afterMerchantUnsettled == 1_350_001L,
+            "expected > track2_merchant_sale(was_full=0) max 1350000, got " + afterMerchantUnsettled);
+
+        // 3) economy_escrow_given_name 持有更高 item_uid
+        st.execute("INSERT INTO economy_escrow_given_name(item_uid,given_name,updated_at) "
+            + "VALUES(1400000,'BladeOfDawn'," + BASE_SEC + ")");
+        resetUidSequence();
+        long afterGivenName = invokeAllocateUid(conn);
+        require(afterGivenName == 1_400_001L,
+            "expected > economy_escrow_given_name max 1400000, got " + afterGivenName);
+        require(readSerialSeq(conn) >= afterGivenName + 1L,
+            "item_serial_seq must advance past economy_escrow_given_name allocation");
+
+        // 4) item_serial_seq 预置更高水位：返回值严格大于它，且同步推进；跨模块分配器零碰撞
+        st.execute("UPDATE item_serial_seq SET next_serial=1500000 WHERE id=1");
+        resetUidSequence();
+        long afterSeq = invokeAllocateUid(conn);
+        require(afterSeq == 1_500_001L,
+            "expected > item_serial_seq watermark 1500000, got " + afterSeq);
+        long syncedSeq = readSerialSeq(conn);
+        require(syncedSeq == 1_500_002L,
+            "expected item_serial_seq synced to 1500002, got " + syncedSeq);
+
+        long otherAllocatorSerial = InventorySerialAllocator.nextLowSerial(conn);
+        require(otherAllocatorSerial > afterSeq,
+            "InventorySerialAllocator must not collide with StockInventoryTransactions UID: "
+                + otherAllocatorSerial + " vs " + afterSeq);
+
+        // 5) 64 位高位 item_serial_hi 扫描验证
+        long high64Uid = (2L << 32) | 777L;
+        st.execute("INSERT INTO p14_salvage_recovery(uid,character_id,item_serial,item_serial_hi) "
+            + "VALUES(" + high64Uid + ",1,777,2)");
+        resetUidSequence();
+        long afterHigh64 = invokeAllocateUid(conn);
+        require(afterHigh64 == high64Uid + 1L,
+            "expected > 64-bit p14_salvage_recovery UID " + high64Uid + ", got " + afterHigh64);
+        require(readSerialSeq(conn) == afterHigh64 + 1L,
+            "item_serial_seq must advance monotonically for 64-bit UID");
+      }
+      System.out.println("PASS scenarioExtendedRecoveryTablesAndSerialSeqSync");
     }
   }
 
@@ -428,8 +524,11 @@ public final class L145EscrowUidRecoveryTest {
           + "level INTEGER NOT NULL CHECK(level BETWEEN 0 AND 20),"
           + "misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 100)) STRICT");
       st.execute("CREATE TABLE IF NOT EXISTS economy_auction_escrow ("
-          + "listing_id INTEGER PRIMARY KEY, seller INTEGER NOT NULL, item_id TEXT NOT NULL,"
-          + "item_uid INTEGER NOT NULL, quantity INTEGER NOT NULL, expires INTEGER NOT NULL)");
+          + "oid INTEGER PRIMARY KEY, seller INTEGER NOT NULL, item_uid INTEGER NOT NULL UNIQUE,"
+          + "item_id TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty BETWEEN 1 AND 12),"
+          + "price INTEGER NOT NULL CHECK(price BETWEEN 1 AND 1000000), expires INTEGER NOT NULL,"
+          + "item_row_id INTEGER NOT NULL, grade TEXT NOT NULL, durability REAL NOT NULL,"
+          + "origin_uid INTEGER NOT NULL, tab INTEGER NOT NULL, origin_slot INTEGER NOT NULL) STRICT");
       st.execute("CREATE TABLE IF NOT EXISTS trade_sessions ("
           + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, partner_id INTEGER NOT NULL,"
           + "target_name TEXT NOT NULL, status TEXT NOT NULL, first_confirmer_id INTEGER NOT NULL,"
@@ -545,12 +644,23 @@ public final class L145EscrowUidRecoveryTest {
   private static void seedMaterialEscrowUid(Connection conn, long sellerId, long uid)
       throws SQLException {
     try (PreparedStatement stmt = conn.prepareStatement(
-        "INSERT INTO economy_auction_escrow(listing_id,seller,item_id,item_uid,quantity,expires) "
-            + "VALUES(999,?,'Equip_Blade_01',?,1,?)")) {
+        "INSERT INTO economy_auction_escrow("
+            + "oid,seller,item_uid,item_id,qty,price,expires,item_row_id,grade,durability,"
+            + "origin_uid,tab,origin_slot) "
+            + "VALUES(999,?,?,'Equip_Blade_01',1,500,?,10,'RARE',100.0,?,0,0)")) {
       stmt.setLong(1, sellerId);
       stmt.setLong(2, uid);
       stmt.setLong(3, BASE_SEC + 86_400L);
+      stmt.setLong(4, uid);
       stmt.executeUpdate();
+    }
+  }
+
+  private static long readSerialSeq(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("SELECT next_serial FROM item_serial_seq WHERE id=1")) {
+      require(rs.next(), "item_serial_seq row missing");
+      return rs.getLong(1);
     }
   }
 
