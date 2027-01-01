@@ -140,6 +140,18 @@ public final class SceneOwnership {
     return ScenePhase.LOBBY;
   }
 
+  public static ScenePolicy defaultPolicyForOpcode(
+      int opcode, String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
+    if ("progression.gameplay".equals(routeName)) {
+      return switch (opcode) {
+        case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+        case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+        default -> defaultPolicyForDomain(routeName, requiresCharacter, allowDuringLoading);
+      };
+    }
+    return defaultPolicyForDomain(routeName, requiresCharacter, allowDuringLoading);
+  }
+
   public static ScenePolicy defaultPolicyForDomain(
       String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
     if (routeName == null || routeName.isBlank()) {

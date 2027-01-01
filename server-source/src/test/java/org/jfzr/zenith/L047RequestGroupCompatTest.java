@@ -54,6 +54,7 @@ public final class L047RequestGroupCompatTest {
       verifyBindValidationAndMetadata();
       verifyNullAndNullDatabaseFailClosed(appender);
       verifyRuntimeSecurityGatesAndIsolation(work, appender);
+      verifyProgressionGameplayOpcodePolicies(work);
       verifyRealRoutersCompatibility(work);
     } finally {
       logger.detachAppender(appender);
@@ -299,6 +300,100 @@ public final class L047RequestGroupCompatTest {
     require(errorPropagated, "java.lang.Error must not be swallowed");
   }
 
+  private static void verifyProgressionGameplayOpcodePolicies(Path work) throws Exception {
+    int[] townOnlyOps = {0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A};
+    int[] sharedOps = {0x1F72, 0x60ED, 0x31BA};
+    int[] allGameplayOps = {0x1089, 0x4DF6, 0x1F72, 0x60ED, 0x31BA, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A};
+
+    require(
+        RequestGroup.policyFor("progression.gameplay") == ScenePolicy.ANY,
+        "policyFor(progression.gameplay) must stay backward-compatible ANY");
+    require(
+        RequestGroup.policyFor("progression.gameplay", 0x4DF6) == ScenePolicy.DUNGEON_ONLY,
+        "0x4DF6 policy must be DUNGEON_ONLY");
+    for (int op : townOnlyOps) {
+      require(
+          RequestGroup.policyFor("progression.gameplay", op) == ScenePolicy.TOWN_ONLY,
+          String.format("0x%04X policy must be TOWN_ONLY", op));
+    }
+    for (int op : sharedOps) {
+      require(
+          RequestGroup.policyFor("progression.gameplay", op) == ScenePolicy.ANY,
+          String.format("0x%04X policy must remain ANY", op));
+    }
+
+    var compat = new RequestGroup.Compatibility();
+    compat.bind("progression.gameplay", Scope.SOLO, (c, s, p) -> true, allGameplayOps);
+    require(compat.policyOf(0x4DF6, true) == ScenePolicy.DUNGEON_ONLY, "compat 0x4DF6 DUNGEON_ONLY");
+    for (int op : townOnlyOps) {
+      require(compat.policyOf(op, true) == ScenePolicy.TOWN_ONLY, "compat town-only op=" + op);
+    }
+    for (int op : sharedOps) {
+      require(compat.policyOf(op, true) == ScenePolicy.ANY, "compat shared op=" + op);
+    }
+
+    verifyProgressionGameplayRuntimeMatrix(work, compat, townOnlyOps, sharedOps);
+  }
+
+  private static void verifyProgressionGameplayRuntimeMatrix(
+      Path work,
+      RequestGroup.Compatibility compat,
+      int[] townOnlyOps,
+      int[] sharedOps) throws Exception {
+    try (GameContext soloCtx = openContext(work.resolve("gameplay.sqlite"), true)) {
+      CharacterDao.Character actor = seedActor(soloCtx.database(), "l047_gameplay");
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        Session lobby = new Session("l047-gp-lobby", channel, Stage.GAME);
+        lobby.account("l047_gameplay");
+
+        Session postSelectLobby = new Session("l047-gp-post-select", channel, Stage.GAME);
+        postSelectLobby.account("l047_gameplay");
+        postSelectLobby.selectCharacter(actor);
+
+        Session town = selectedTownSession(channel, actor);
+        town.currentStage("Village_01");
+
+        Session dungeon = selectedTownSession(channel, actor);
+        dungeon.villageEntry(false);
+        dungeon.currentStage("Stage_01");
+        dungeon.dungeonRunId("run-gp-1");
+
+        Session conflicted = selectedTownSession(channel, actor);
+        conflicted.villageEntry(true);
+        conflicted.currentStage("Village_01");
+        conflicted.dungeonRunId("run-gp-conflict");
+
+        require(!compat.run(soloCtx, lobby, new Packet(0x4DF6, new byte[0])), "0x4DF6 denied in LOBBY");
+        require(
+            !compat.run(soloCtx, postSelectLobby, new Packet(0x4DF6, new byte[0])),
+            "0x4DF6 denied in post-select LOBBY");
+        require(!compat.run(soloCtx, town, new Packet(0x4DF6, new byte[0])), "0x4DF6 denied in TOWN");
+        require(compat.run(soloCtx, dungeon, new Packet(0x4DF6, new byte[0])), "0x4DF6 allowed in DUNGEON");
+        require(
+            compat.run(soloCtx, conflicted, new Packet(0x4DF6, new byte[0])),
+            "0x4DF6 allowed in CONFLICTED (active dungeonRunId)");
+
+        for (int op : townOnlyOps) {
+          require(!compat.run(soloCtx, lobby, new Packet(op, new byte[0])), "town op denied in LOBBY");
+          require(compat.run(soloCtx, town, new Packet(op, new byte[0])), "town op allowed in TOWN");
+          require(!compat.run(soloCtx, dungeon, new Packet(op, new byte[0])), "town op denied in DUNGEON");
+          require(
+              !compat.run(soloCtx, conflicted, new Packet(op, new byte[0])),
+              "town op denied in CONFLICTED");
+        }
+
+        for (int op : sharedOps) {
+          require(!compat.run(soloCtx, lobby, new Packet(op, new byte[0])), "shared op denied in LOBBY");
+          require(compat.run(soloCtx, town, new Packet(op, new byte[0])), "shared op allowed in TOWN");
+          require(compat.run(soloCtx, dungeon, new Packet(op, new byte[0])), "shared op allowed in DUNGEON");
+        }
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
   private static void verifyRealRoutersCompatibility(Path work) throws Exception {
     try (GameContext soloCtx = openContext(work.resolve("routers.sqlite"), true)) {
       CharacterDao.Character actor = seedActor(soloCtx.database(), "l047_router");
@@ -306,6 +401,7 @@ public final class L047RequestGroupCompatTest {
       try {
         Session preChar = new Session("l047-router-prechar", channel, Stage.GAME);
         preChar.account("l047_router");
+        soloCtx.sessions().claimAccountOwnership(preChar);
         require(
             P4FeatureRouter.handle(soloCtx, preChar, new Packet(OP_OPTION_QUERY, new byte[0])),
             "P4FeatureRouter must still allow pre-character 0x80EA");
@@ -314,8 +410,10 @@ public final class L047RequestGroupCompatTest {
             "P4FeatureRouter must block pre-character 0xF969");
 
         Session dungeonSession = selectedTownSession(channel, actor);
+        dungeonSession.account("l047_router");
         dungeonSession.villageEntry(false);
         dungeonSession.dungeonRunId("run-dungeon-9");
+        soloCtx.sessions().claimAccountOwnership(dungeonSession);
         require(
             !EconomyPacketRouter.tryHandle(
                 soloCtx, dungeonSession, new Packet(OP_BANK_INIT, new byte[0])),
