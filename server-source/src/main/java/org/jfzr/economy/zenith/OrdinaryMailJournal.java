@@ -24,7 +24,9 @@ public final class OrdinaryMailJournal {
   private static final int CASH_EXCHANGE_BUY_GOLD = 0xCB21;
   private static final int AUCTION_BUY = 0x3356;
   private static final int AUCTION_CANCEL = 0x9E6C;
-  private static final int BETTING_REWARD = 0xA89C;
+  private static final int BETTING_REWARD = 0xAB57;
+  // 兼容历史环境与红队守卫存量 0xA89C 竞猜托管分录，确认全环境无未结分录后可清理。
+  private static final int LEGACY_BETTING_REWARD = 0xA89C;
   private static final int EXCHANGE_SETTLE = 0xCB21;
 
   private static final String SEND_PROOF = """
@@ -295,7 +297,7 @@ public final class OrdinaryMailJournal {
       return ("GOLD".equals(asset) || "DIA".equals(asset) || isItemAsset(asset))
           && source.matches(ESCROW_PATTERN);
     }
-    if (opcode == BETTING_REWARD) {
+    if (opcode == BETTING_REWARD || opcode == LEGACY_BETTING_REWARD) {
       return "GOLD".equals(asset) && source.matches("betting:round:[1-9][0-9]{0,18}");
     }
     return false;
