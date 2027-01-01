@@ -24,7 +24,7 @@ public final class L022WeatherObservabilityView {
 
   public Map<String, Object> snapshotStatus(long nowEpochMs) {
     L022GmWeatherPreviewController.ResolvedSkyState sky = controller.resolveSky(nowEpochMs);
-    L022ClampedAtmosphere_PR1052 atmosphere = sky.atmosphere();
+    L022ClampedAtmosphere.Preview atmosphere = sky.atmosphere();
     Map<String, Object> snapshot = new LinkedHashMap<>();
     snapshot.put("authoritativeUtcEpochMs", sky.authoritativeUtcEpochMs());
     snapshot.put("authoritativeUtcIso", Instant.ofEpochMilli(sky.authoritativeUtcEpochMs()).toString());

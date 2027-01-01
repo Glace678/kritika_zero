@@ -34,7 +34,7 @@ public final class L022GmWeatherPreviewController {
       TownWeatherClockService.Weather baseWeather,
       TownWeatherClockService.Weather effectiveWeather,
       L022CelestialEvent activeCelestialEvent,
-      L022ClampedAtmosphere_PR1052 atmosphere,
+      L022ClampedAtmosphere.Preview atmosphere,
       boolean gmPreviewActive,
       long remainingTtlSeconds,
       ActivePreview activePreview) {}
@@ -190,8 +190,8 @@ public final class L022GmWeatherPreviewController {
     TownWeatherClockService.DayPhase phase = calendarClock.dayPhaseAt(base.gameHour());
     ActivePreview active = currentActivePreview(nowEpochMs);
     if (active == null) {
-      L022ClampedAtmosphere_PR1052 clamped =
-          L022ClampedAtmosphere_PR1052.compute(base, base.weather(), L022CelestialEvent.NONE);
+      L022ClampedAtmosphere.Preview clamped =
+          L022ClampedAtmosphere.Preview.compute(base, base.weather(), L022CelestialEvent.NONE);
       return new ResolvedSkyState(
           nowEpochMs,
           phase,
@@ -204,8 +204,8 @@ public final class L022GmWeatherPreviewController {
           0L,
           null);
     }
-    L022ClampedAtmosphere_PR1052 clamped =
-        L022ClampedAtmosphere_PR1052.compute(base, active.weather(), active.celestialEvent());
+    L022ClampedAtmosphere.Preview clamped =
+        L022ClampedAtmosphere.Preview.compute(base, active.weather(), active.celestialEvent());
     long remainingMs = Math.max(0L, active.expiresAtEpochMs() - nowEpochMs);
     long remainingSec = (remainingMs + 999L) / 1_000L;
     return new ResolvedSkyState(

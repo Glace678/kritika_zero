@@ -91,3 +91,6 @@ WorldBossWindows 管活动期，WorldBossStandings 管榜单，WorldBossDamageSt
 
 ### Boss 与隐藏波次的发包入口
 StageDynamicEventPushCodec 负责七种 Boss 消息和六种隐藏波次/召唤消息。0x7EAE 的 Buffer 只写一个目录定义的数组头，之后是连续原字节；不要把每个字节包装成对象。五种限时挑战消息仍由独立计时器路径处理。
+
+### 晋级导师与天气快照
+晋级导师由 Npc.ActionListId 查询，再按 PopInfo.NpcId 找出关卡的实际生成位置。promotion_defaults.sql 只补查询索引，不代替已有导师配置。权威八通道天气与 GM 四通道预览同属 L022ClampedAtmosphere；两个枚举调色板按原语义分别维护。

@@ -109,4 +109,42 @@ public record L022ClampedAtmosphere(
     }
     return value == 0.0 ? 0.0 : value;
   }
+
+  /** Four-channel preview uses its own weather/event palette, not the authoritative sky formula. */
+  public record Preview(double wetness, double tintR, double tintG, double tintB) {
+    public Preview {
+      wetness = clamp01(wetness);
+      tintR = clamp01(tintR);
+      tintG = clamp01(tintG);
+      tintB = clamp01(tintB);
+    }
+
+    public static double clamp01(double value) {
+      if (!Double.isFinite(value)) {
+        return 0.0;
+      }
+      // Preview preserves signed zero; the authoritative town snapshot canonicalizes it.
+      if (value == 0.0) {
+        return value;
+      }
+      return clampUnit(value);
+    }
+
+    public static Preview compute(
+        TownWeatherClockService.TownAtmosphere baseAtmosphere,
+        TownWeatherClockService.Weather effectiveWeather,
+        L022CelestialEvent celestialEvent) {
+      Objects.requireNonNull(baseAtmosphere, "baseAtmosphere required");
+      Objects.requireNonNull(effectiveWeather, "effectiveWeather required");
+      Objects.requireNonNull(celestialEvent, "celestialEvent required");
+
+      double solarRad = ((baseAtmosphere.gameHour() - 6.0) / 24.0) * 2.0 * Math.PI;
+      double daylight = 0.25 + 0.75 * Math.max(0.0, Math.sin(solarRad));
+      double rawWetness = effectiveWeather.wetness + celestialEvent.wetnessDelta();
+      double rawR = daylight * effectiveWeather.tintR * celestialEvent.tintScaleR();
+      double rawG = daylight * effectiveWeather.tintG * celestialEvent.tintScaleG();
+      double rawB = daylight * effectiveWeather.tintB * celestialEvent.tintScaleB();
+      return new Preview(rawWetness, rawR, rawG, rawB);
+    }
+  }
 }

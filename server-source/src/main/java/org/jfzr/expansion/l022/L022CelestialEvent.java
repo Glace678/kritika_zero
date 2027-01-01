@@ -1,6 +1,6 @@
 // 【模块职责】定义稀缺天象彩蛋枚举白名单及其渲染色温与湿度调制参数。
 // 【上游入口与下游输出】供 L022GmWeatherPreviewController 与 L022WeatherObservabilityView 校验与合成渲染参数。
-// 【线程模型与不变量】不可变枚举常量，天然线程安全；所有调制参数均为有限实数，最终输出经由 L022ClampedAtmosphere_PR1052 钳制。
+// 【线程模型与不变量】不可变枚举常量，天然线程安全；所有调制参数均为有限实数，最终输出经由 L022ClampedAtmosphere.Preview 钳制。
 // 【安全修改指南】仅允许通过枚举白名单扩展新天象，禁止接受任意未校验字符串直通渲染层；改后运行 L022GmPreviewRbacTest。
 package org.jfzr.expansion.l022;
 

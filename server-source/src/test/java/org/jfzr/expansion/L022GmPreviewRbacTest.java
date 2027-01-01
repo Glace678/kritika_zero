@@ -13,7 +13,7 @@ import java.util.Map;
 import org.jfzr.expansion.l022.L022AuditChain;
 import org.jfzr.expansion.l022.L022CallerPrincipal;
 import org.jfzr.expansion.l022.L022CelestialEvent;
-import org.jfzr.expansion.l022.L022ClampedAtmosphere_PR1052;
+import org.jfzr.expansion.l022.L022ClampedAtmosphere;
 import org.jfzr.expansion.l022.L022CommandResult;
 import org.jfzr.expansion.l022.L022GmWeatherPreviewController;
 import org.jfzr.expansion.l022.L022WeatherObservabilityView;
@@ -250,7 +250,7 @@ public final class L022GmPreviewRbacTest {
     check(Long.valueOf(1L).equals(snap.get("stormInterceptCount")), "snapshot exposes storm count");
     check(controller.observabilityView().verifyAuditChain(), "audit chain valid after storm block");
 
-    var clamped = new L022ClampedAtmosphere_PR1052(1.85, -0.4, Double.NaN, Double.POSITIVE_INFINITY);
+    var clamped = new L022ClampedAtmosphere.Preview(1.85, -0.4, Double.NaN, Double.POSITIVE_INFINITY);
     check(clamped.wetness() == 1.0, "wetness > 1.0 must clamp to 1.0");
     check(clamped.tintR() == 0.0, "tintR < 0.0 must clamp to 0.0");
     check(clamped.tintG() == 0.0, "NaN tintG must clamp to 0.0");

@@ -6,3 +6,4 @@ CREATE TABLE IF NOT EXISTS character_promotion_sp_backup(character_id INTEGER NO
 CREATE TABLE IF NOT EXISTS promotion_default_quick_slot(class_id TEXT NOT NULL,slot INTEGER NOT NULL,skill_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(class_id,slot));
 INSERT OR IGNORE INTO gameplay_setting VALUES('promotion.skill_tab_index','0','2026-11-08 ISSUE-031: live PlayerInfo.SelectedSkillTabIndex@294=0; capture SetSkill template incorrectly targets tab8');
 INSERT OR IGNORE INTO gameplay_setting VALUES('quest.promotion_required_message','请先完成角色转职，再继续一键完成主线任务。请从技能页面的转职入口进入对应试炼，并与试炼导师对话完成转职任务。','2026-11-08 user request');
+CREATE INDEX IF NOT EXISTS idx_p23_npc_promotion_action ON Npc(ActionListId,Id);
