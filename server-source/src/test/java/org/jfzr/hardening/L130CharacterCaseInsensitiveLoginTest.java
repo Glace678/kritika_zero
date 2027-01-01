@@ -31,6 +31,8 @@ public final class L130CharacterCaseInsensitiveLoginTest {
 
       verifyCreateAndLookup(characterDao, account.id());
       verifyLifecycleAndPurge(db, characterDao);
+      verifyOwnedPendingAndSlots(db, characterDao, account.id());
+      verifyNameExistsAndRestoreConflict(db, accountDao, characterDao, account.id());
       verifyNullAndBlankInputs(characterDao);
       verifyQueryPlanUsesIndex(db);
 
@@ -115,7 +117,103 @@ public final class L130CharacterCaseInsensitiveLoginTest {
       require(!dao.restore(login, "HeroBeta"), "空登录名 restore 必须返回 false");
       require(dao.purgeExpiredByLogin(login) == 0, "空登录名 purgeExpiredByLogin 必须返回 0");
       require(dao.nextFreeSlot(login) == 0, "空登录名 nextFreeSlot 必须返回 0");
+      require(!dao.isActiveOwned(login, 1L), "空登录名 isActiveOwned 必须返回 false");
+      require(
+          dao.findPendingDeletedByLoginAndName(login, "HeroBeta") == null,
+          "空登录名 findPendingDeletedByLoginAndName 必须返回 null");
+      require(
+          dao.maxCharacterSlots(login) == CharacterDao.MAX_ROLE_PER_ACCOUNT,
+          "空登录名 maxCharacterSlots 必须返回基础上限");
       require(dao.create(login, 3, "GhostHero", 1, 1, null, null) == null, "空登录名 create 必须返回 null");
+    }
+  }
+
+  private static void verifyOwnedPendingAndSlots(Database db, CharacterDao dao, long accountId)
+      throws SQLException {
+    CharacterDao.Character beta = dao.findByName("aliceuser", "HeroBeta");
+    require(beta != null && beta.accountId() == accountId, "应存在活跃角色 HeroBeta");
+
+    String[] variants = {"AliceUser", "aliceuser", "ALICEUSER", "  aLiCeUsEr  "};
+    for (String login : variants) {
+      require(dao.isActiveOwned(login, beta.id()), "isActiveOwned(" + login + ") 应命中活跃角色");
+    }
+
+    setDeleteAt(db, beta.id(), "   ");
+    require(dao.isActiveOwned("ALICEUSER", beta.id()), "空白 delete_at 应视为活跃归属角色");
+    setDeleteAt(db, beta.id(), null);
+
+    grantExtraSlots(db, beta.id(), 2);
+    for (String login : variants) {
+      require(
+          dao.maxCharacterSlots(login) == CharacterDao.MAX_ROLE_PER_ACCOUNT + 2,
+          "maxCharacterSlots(" + login + ") 应累加已购扩展槽位");
+    }
+
+    CharacterDao.Character gamma = dao.create("aliceuser", 0, "HeroGamma", 1, 1, null, null);
+    require(gamma != null, "创建 HeroGamma 必须成功");
+    require(dao.markDeleted("ALICEUSER", "HeroGamma"), "软删 HeroGamma 必须成功");
+    require(!dao.isActiveOwned("ALICEUSER", gamma.id()), "软删后 isActiveOwned 必须返回 false");
+
+    for (String login : variants) {
+      CharacterDao.Character pending = dao.findPendingDeletedByLoginAndName(login, "HeroGamma");
+      require(
+          pending != null && pending.id() == gamma.id(),
+          "findPendingDeletedByLoginAndName(" + login + ") 必须命中待删角色");
+    }
+    require(
+        dao.findPendingDeletedByLoginAndName("ALICEUSER", "herogamma") == null,
+        "findPendingDeletedByLoginAndName 角色名应保持大小写敏感");
+  }
+
+  private static void verifyNameExistsAndRestoreConflict(
+      Database db, AccountDao accountDao, CharacterDao dao, long aliceId) throws SQLException {
+    AccountDao.Account bob = accountDao.findOrCreate("BobUser", "pw");
+    require(bob != null && bob.id() > 0, "创建第二个账号 BobUser 失败");
+
+    String[] aliceVariants = {"AliceUser", "aliceuser", "ALICEUSER", "  aLiCeUsEr  "};
+    require(dao.nameExistsForAccount(aliceId, "herobeta"), "nameExistsForAccount 应按大小写无关命中活跃角色");
+    require(dao.nameExistsForAccount(bob.id(), "HEROBETA"), "跨账号 nameExistsForAccount 应命中活跃角色");
+    require(dao.nameExistsForAccount(aliceId, "herogamma"), "同账号 nameExistsForAccount 应按大小写无关命中待删角色");
+    require(!dao.nameExistsForAccount(bob.id(), "herogamma"), "跨账号不应被他人的待删角色名拦截");
+
+    for (String login : aliceVariants) {
+      require(dao.nameExists(login, "herobeta"), "nameExists(" + login + ", herobeta) 应命中活跃角色");
+      require(dao.nameExists(login, "HEROGAMMA"), "nameExists(" + login + ", HEROGAMMA) 应命中本账号待删角色");
+    }
+    require(!dao.nameExists("BOBUSER", "herogamma"), "跨账号 nameExists 不应被他人的待删角色名拦截");
+
+    CharacterDao.Character bobHero = dao.create("BOBUSER", 0, "herogamma", 1, 1, null, null);
+    require(bobHero != null, "BobUser 创建与 Alice 待删角色仅大小写不同的活跃角色应成功");
+    require(!dao.restore("ALICEUSER", "HeroGamma"), "存在大小写不同的活跃同名角色时 restore 必须拒绝");
+
+    setDeleteAt(db, bobHero.id(), "   ");
+    require(!dao.restore("ALICEUSER", "HeroGamma"), "存在空白 delete_at 活跃同名角色时 restore 必须拒绝");
+    setDeleteAt(db, bobHero.id(), null);
+
+    require(dao.markDeleted("bobuser", "herogamma"), "软删 BobUser 的 herogamma 应成功");
+    require(dao.restore("  aLiCeUsEr  ", "HeroGamma"), "活跃冲突解除后 restore 必须成功");
+  }
+
+  private static void grantExtraSlots(Database db, long charId, int quantity) throws SQLException {
+    try (var conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement ("
+              + "character_id INTEGER NOT NULL,"
+              + "product_key TEXT NOT NULL,"
+              + "quantity INTEGER NOT NULL DEFAULT 1,"
+              + "expires_at INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL,"
+              + "PRIMARY KEY (character_id, product_key))");
+      try (var ps =
+          conn.prepareStatement(
+              "INSERT INTO p12_cashshop_entitlement"
+                  + "(character_id, product_key, quantity, expires_at, updated_at)"
+                  + " VALUES (?, 'premium_player_slot', ?, 0, 1)")) {
+        ps.setLong(1, charId);
+        ps.setInt(2, quantity);
+        ps.executeUpdate();
+      }
     }
   }
 
