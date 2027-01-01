@@ -74,6 +74,8 @@ public final class L036ZenithHubResilienceTest {
   private static void verifyIdempotentDetachAndDetachedStatusRows(Path dir) throws Exception {
     Path root = Files.createDirectories(dir.resolve("idempotent_detach"));
     ZenithPillarHub hub = ZenithPillarHub.create(root);
+    check(hub.nativePhysicsGuard().verifyNativeAbi(1, 1),
+        "ABI match must activate NATIVE_ACTIVE before detach");
     hub.detachIfActive();
     hub.detachIfActive();
     hub.detachIfActive();
@@ -85,6 +87,16 @@ public final class L036ZenithHubResilienceTest {
         "Detached Pillar I must report DETACHED");
     check("DETACHED".equals(findPillar(rows, "II").get("status")),
         "Detached Pillar II must report DETACHED");
+    Map<String, Object> p4 = findPillar(rows, "IV");
+    Map<String, Object> p5 = findPillar(rows, "V");
+    check("DETACHED".equals(p4.get("status")),
+        "Detached Pillar IV must report DETACHED");
+    check("DETACHED".equals(p5.get("status")),
+        "Detached Pillar V must report DETACHED");
+    check(String.valueOf(p4.get("detail")).contains("detached"),
+        "Detached Pillar IV detail must note detached context");
+    check(String.valueOf(p5.get("detail")).contains("detached"),
+        "Detached Pillar V detail must note detached context");
     check("DETACHED".equals(findPillar(rows, "XXI").get("status")),
         "Detached Pillar XXI must report DETACHED");
   }
@@ -204,8 +216,31 @@ public final class L036ZenithHubResilienceTest {
           "Pillar V must reflect CIRCUIT_OPEN_FALLBACK");
       check(String.valueOf(p5Tripped.get("detail")).contains("trips=10"),
           "Pillar V detail must reflect trips=10");
+      verifyNonPositiveAbiGuard(guard);
     } finally {
       hub.detachIfActive();
+    }
+  }
+
+  private static void verifyNonPositiveAbiGuard(NativePhysicsKernelGuard guard) {
+    int prevExpected = guard.snapshot().expectedAbiVersion();
+    int prevTrips = guard.snapshot().tripCount();
+    check(prevExpected > 0, "Prior expectedAbiVersion must be positive");
+    int[][] invalidPairs = {{-5, -5}, {0, 0}, {-1, 1}};
+    for (int i = 0; i < invalidPairs.length; i++) {
+      int exp = invalidPairs[i][0];
+      int act = invalidPairs[i][1];
+      check(!guard.verifyNativeAbi(exp, act),
+          "Non-positive expected ABI must fail verification: (" + exp + "," + act + ")");
+      NativeKernelSnapshot snap = guard.snapshot();
+      check(snap.mode() == NativeKernelMode.CIRCUIT_OPEN_FALLBACK,
+          "Non-positive ABI must trip CIRCUIT_OPEN_FALLBACK");
+      check(snap.expectedAbiVersion() > 0 && snap.expectedAbiVersion() == prevExpected,
+          "expectedAbiVersion must remain positive and retain previous value");
+      check(snap.tripCount() == prevTrips + i + 1,
+          "Non-positive ABI must increment tripCount");
+      check(snap.fallbackReason().contains("expected=" + exp + ",actual=" + act),
+          "fallbackReason must record raw illegal inputs");
     }
   }
 
