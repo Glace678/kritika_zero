@@ -582,7 +582,7 @@ final class P12CashShop {
         couponId = new PacketReader(packet.body()).u32();
       }
       boolean consumed =
-          P12EntitlementTransactions.useDiscountCouponAtomic(
+          CashDiscountCoupon.useDiscountCouponAtomic(
               stateDao, characterId, couponId, targetOid);
       overrides.put("Result", consumed ? 0 : 1);
       return true;
@@ -772,7 +772,7 @@ final class P12CashShop {
             entitlementKeyForOpcode(OP_CASHSHOP_PERIOD_PKG, oidProduct), expiresAt,
             null, 0, null, periodPackageQuotaRule(oidProduct),
             connection -> {
-              P12EntitlementTransactions.insertPeriodPackageScheduleInTx(
+              CashPeriodRewards.insertPeriodPackageScheduleInTx(
                   connection, characterId, oidProduct, spec, now);
               return null;
             },
@@ -794,7 +794,7 @@ final class P12CashShop {
         requestedPeriod = (int) reader.u32();
       }
     }
-    int result = P12EntitlementTransactions.claimPeriodPackageRewardAtomic(
+    int result = CashPeriodRewards.claimPeriodPackageRewardAtomic(
         stateDao, characterId, oidProduct, requestedPeriod);
     overrides.put("Result", result);
     Packet reply = P12BinaryWireCodec.encodeS2c(S2C_PERIOD_PKG_REWARD_RESULT, Map.of("Result", result));
@@ -1208,7 +1208,7 @@ final class P12CashShop {
       }
     }
     P12EntitlementTransactions.PointRefundSnapshot snapshot =
-        P12EntitlementTransactions.loadPointRefundSnapshot(stateDao, characterId);
+        CashPointHistory.loadPointRefundSnapshot(stateDao, characterId);
     overrides.put("Result", resultCode);
     overrides.put("ChargedInfos", encodeChargedInfosPayload(snapshot.chargedInfos()));
     overrides.put("PointRefunds", encodePointRefundsPayload(snapshot.pointRefunds()));
@@ -1227,7 +1227,7 @@ final class P12CashShop {
       limit = (int) Math.min(P12EntitlementTransactions.MAX_POINT_LIST_ROWS, Math.max(1L, reader.u32()));
     }
     List<P12EntitlementTransactions.PointListRow> rows =
-        P12EntitlementTransactions.loadPointListEntries(stateDao, characterId, offset, limit);
+        CashPointHistory.loadPointListEntries(stateDao, characterId, offset, limit);
     overrides.put("Result", 0);
     overrides.put("PointList", encodePointListPayload(rows));
   }

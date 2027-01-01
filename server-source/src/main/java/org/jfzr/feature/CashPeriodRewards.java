@@ -3,6 +3,9 @@
 
 package org.jfzr.feature;
 
+import java.time.LocalDate;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -174,5 +177,55 @@ final class CashPeriodRewards {
         parts[1],
         "period_package:" + row.oidProduct(),
         qty);
+  }
+
+  static void insertPeriodPackageScheduleInTx(
+      Connection connection,
+      int characterId,
+      long oidProduct,
+      PeriodPackageSpec spec,
+      long now)
+      throws SQLException {
+    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    String purchaseId = characterId + ":" + oidProduct + ":" + now + ":" + System.nanoTime();
+    expireOldPeriodSchedulesInTx(connection, buyer.accountId(), characterId, oidProduct, purchaseId);
+    LocalDate startDay = DailyGrants.businessDay();
+    String sql =
+        "INSERT INTO p12_period_package_schedule"
+            + "(purchase_id, account_id, character_id, oid_product, period_index,"
+            + " unlock_day, reward_spec, claimed_at, created_at)"
+            + " VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      for (int period = 1; period <= spec.periodDays(); period++) {
+        stmt.setString(1, purchaseId);
+        stmt.setLong(2, buyer.accountId());
+        stmt.setInt(3, characterId);
+        stmt.setLong(4, oidProduct);
+        stmt.setInt(5, period);
+        stmt.setString(6, startDay.plusDays(period - 1L).toString());
+        stmt.setString(7, spec.rewardSpec());
+        stmt.setLong(8, now);
+        stmt.executeUpdate();
+      }
+    }
+  }
+
+  static int claimPeriodPackageRewardAtomic(
+      P12WaveStateDao stateDao, int characterId, long oidProduct, int requestedPeriod) {
+    if (stateDao == null || characterId <= 0) {
+      return P12EntitlementTransactions.CLAIM_ERR_NOT_OWNED;
+    }
+    P12EntitlementTransactions.ensureQuotaSchema(stateDao);
+    long now = System.currentTimeMillis();
+    String today = DailyGrants.businessDay().toString();
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              claimPeriodPackageRewardInTx(
+                  connection, characterId, oidProduct, requestedPeriod, today, now));
+    } catch (BusinessRejectionException rejected) {
+      return P12EntitlementTransactions.CLAIM_ERR_DELIVERY_FAILED;
+    }
   }
 }

@@ -23,7 +23,6 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
-import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
 
 final class P12EntitlementTransactions {
   private static final int INTRUSION_CANDIDATE_POOL_LIMIT = 64;
@@ -51,9 +50,6 @@ final class P12EntitlementTransactions {
       Collections.synchronizedMap(new WeakHashMap<>());
 
   private static final Map<Database, Boolean> POINT_LEDGER_SCHEMA_READY =
-      Collections.synchronizedMap(new WeakHashMap<>());
-
-  private static final Map<Database, Boolean> COUPON_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
   private P12EntitlementTransactions() {}
@@ -213,86 +209,11 @@ final class P12EntitlementTransactions {
       String entitlementKey,
       long expiresAt,
       String progKey,
-      int progDelta) {
-    return purchaseEntitlementAtomic(
-        stateDao,
-        characterId,
-        opcode,
-        oidProduct,
-        entitlementKey,
-        expiresAt,
-        progKey,
-        progDelta,
-        (PreferenceWrite) null,
-        (QuotaRule) null);
-  }
-
-  static EntitlementPurchase purchaseEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long expiresAt,
-      String progKey,
-      int progDelta,
-      PreferenceWrite preference) {
-    return purchaseEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, preference, null);
-  }
-
-  static EntitlementPurchase purchaseEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long expiresAt,
-      String progKey,
-      int progDelta,
-      QuotaRule quotaRule) {
-    return purchaseEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, null, quotaRule, (PurchasePostHook) null, null);
-  }
-
-  static EntitlementPurchase purchaseEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long expiresAt,
-      String progKey,
       int progDelta,
       QuotaRule quotaRule,
       String expectedAccount) {
-    return purchaseEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, null, quotaRule, (PurchasePostHook) null, expectedAccount);
-  }
-
-  static EntitlementPurchase purchaseDurationEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long durationMs,
-      QuotaRule quotaRule) {
-    return purchaseDurationEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, durationMs, quotaRule, null, null);
-  }
-
-  static EntitlementPurchase purchaseDurationEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long durationMs,
-      QuotaRule quotaRule,
-      PurchasePostHook postHook) {
-    return purchaseDurationEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, durationMs, quotaRule, postHook, null);
+    return runPurchaseAtomic(stateDao, characterId, opcode, oidProduct, entitlementKey,
+        expiresAt, 0L, progKey, progDelta, null, quotaRule, null, expectedAccount);
   }
 
   static EntitlementPurchase purchaseDurationEntitlementAtomic(
@@ -307,21 +228,6 @@ final class P12EntitlementTransactions {
       String expectedAccount) {
     return runPurchaseAtomic(
         stateDao, characterId, opcode, oidProduct, entitlementKey, 0L, durationMs, null, 0, null, quotaRule, postHook, expectedAccount);
-  }
-
-  static EntitlementPurchase purchaseEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long expiresAt,
-      String progKey,
-      int progDelta,
-      PreferenceWrite preference,
-      QuotaRule quotaRule) {
-    return runPurchaseAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, 0L, progKey, progDelta, preference, quotaRule, null, null);
   }
 
   static EntitlementPurchase purchaseEntitlementAtomic(
@@ -351,45 +257,12 @@ final class P12EntitlementTransactions {
       int progDelta,
       PreferenceWrite preference,
       QuotaRule quotaRule,
-      P12WaveStateDao.SqlWriteWork<Void> postHook) {
-    return purchaseEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, preference, quotaRule, postHook, null);
-  }
-
-  static EntitlementPurchase purchaseEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long expiresAt,
-      String progKey,
-      int progDelta,
-      PreferenceWrite preference,
-      QuotaRule quotaRule,
       P12WaveStateDao.SqlWriteWork<Void> postHook,
       String expectedAccount) {
     PurchasePostHook adapted =
         postHook == null ? null : (conn, accountId, effectiveExpiresAt) -> postHook.execute(conn);
-    return purchaseEntitlementAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, progKey, progDelta, preference, quotaRule, adapted, expectedAccount);
-  }
-
-  private static EntitlementPurchase purchaseEntitlementAtomic(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      long oidProduct,
-      String entitlementKey,
-      long expiresAt,
-      String progKey,
-      int progDelta,
-      PreferenceWrite preference,
-      QuotaRule quotaRule,
-      PurchasePostHook postHook,
-      String expectedAccount) {
-    return runPurchaseAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, 0L, progKey, progDelta, preference, quotaRule, postHook, expectedAccount);
+    return runPurchaseAtomic(stateDao, characterId, opcode, oidProduct, entitlementKey,
+        expiresAt, 0L, progKey, progDelta, preference, quotaRule, adapted, expectedAccount);
   }
 
   private static EntitlementPurchase runPurchaseAtomic(
@@ -941,56 +814,6 @@ final class P12EntitlementTransactions {
     }
   }
 
-  static void insertPeriodPackageScheduleInTx(
-      Connection connection,
-      int characterId,
-      long oidProduct,
-      PeriodPackageSpec spec,
-      long now)
-      throws SQLException {
-    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
-    String purchaseId = characterId + ":" + oidProduct + ":" + now + ":" + System.nanoTime();
-    CashPeriodRewards.expireOldPeriodSchedulesInTx(connection, buyer.accountId(), characterId, oidProduct, purchaseId);
-    LocalDate startDay = DailyGrants.businessDay();
-    String sql =
-        "INSERT INTO p12_period_package_schedule"
-            + "(purchase_id, account_id, character_id, oid_product, period_index,"
-            + " unlock_day, reward_spec, claimed_at, created_at)"
-            + " VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?)";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      for (int period = 1; period <= spec.periodDays(); period++) {
-        stmt.setString(1, purchaseId);
-        stmt.setLong(2, buyer.accountId());
-        stmt.setInt(3, characterId);
-        stmt.setLong(4, oidProduct);
-        stmt.setInt(5, period);
-        stmt.setString(6, startDay.plusDays(period - 1L).toString());
-        stmt.setString(7, spec.rewardSpec());
-        stmt.setLong(8, now);
-        stmt.executeUpdate();
-      }
-    }
-  }
-
-  static int claimPeriodPackageRewardAtomic(
-      P12WaveStateDao stateDao, int characterId, long oidProduct, int requestedPeriod) {
-    if (stateDao == null || characterId <= 0) {
-      return CLAIM_ERR_NOT_OWNED;
-    }
-    ensureQuotaSchema(stateDao);
-    long now = System.currentTimeMillis();
-    String today = DailyGrants.businessDay().toString();
-    try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              CashPeriodRewards.claimPeriodPackageRewardInTx(
-                  connection, characterId, oidProduct, requestedPeriod, today, now));
-    } catch (BusinessRejectionException rejected) {
-      return CLAIM_ERR_DELIVERY_FAILED;
-    }
-  }
-
   static int rebateRateBps() {
     int configured = Integer.getInteger("jfzr.cashshop.rebateRateBps", DEFAULT_REBATE_RATE_BPS);
     return Math.max(0, Math.min(BPS_DENOMINATOR, configured));
@@ -1091,25 +914,6 @@ final class P12EntitlementTransactions {
     }
   }
 
-  static PointRefundSnapshot loadPointRefundSnapshot(P12WaveStateDao stateDao, int characterId) {
-    if (stateDao == null || characterId <= 0) {
-      return new PointRefundSnapshot(List.of(), List.of());
-    }
-    return stateDao.runAtomic(
-        false, connection -> CashPointHistory.queryPointRefundSnapshotReadOnly(connection, characterId));
-  }
-
-  static List<PointListRow> loadPointListEntries(
-      P12WaveStateDao stateDao, int characterId, int offset, int limit) {
-    if (stateDao == null || characterId <= 0) {
-      return List.of();
-    }
-    int safeOffset = Math.max(0, offset);
-    int safeLimit = Math.max(1, Math.min(MAX_POINT_LIST_ROWS, limit));
-    return stateDao.runAtomic(
-        false, connection -> CashPointHistory.queryPointListReadOnly(connection, characterId, safeOffset, safeLimit));
-  }
-
   static P12EconomyService.RebateClaimResult claimPendingRebatesAtomic(
       P12WaveStateDao stateDao, int characterId, long targetLedgerId) {
     if (stateDao == null || characterId <= 0) {
@@ -1159,55 +963,6 @@ final class P12EntitlementTransactions {
         balanceAfter,
         0L);
     return new P12EconomyService.RebateClaimResult(true, 0, claimedCount, claimedPoints, balanceAfter);
-  }
-
-  static void ensureCouponSchema(P12WaveStateDao stateDao) {
-    if (stateDao == null || stateDao.database() == null) {
-      return;
-    }
-    Database db = stateDao.database();
-    if (Boolean.TRUE.equals(COUPON_SCHEMA_READY.get(db))) {
-      return;
-    }
-    stateDao.runAtomic(
-        true,
-        connection -> {
-          try (Statement st = connection.createStatement()) {
-            st.execute(
-                "CREATE TABLE IF NOT EXISTS p12_cashshop_coupon ("
-                    + "coupon_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                    + "character_id INTEGER NOT NULL,"
-                    + "target_oid_product INTEGER NOT NULL DEFAULT 0,"
-                    + "discount_rate INTEGER NOT NULL DEFAULT 0,"
-                    + "expires_at INTEGER NOT NULL DEFAULT 0,"
-                    + "status TEXT NOT NULL DEFAULT 'AVAILABLE',"
-                    + "used_at INTEGER NOT NULL DEFAULT 0,"
-                    + "used_oid_product INTEGER NOT NULL DEFAULT 0)");
-          }
-          return null;
-        });
-    COUPON_SCHEMA_READY.put(db, Boolean.TRUE);
-  }
-
-  static boolean useDiscountCouponAtomic(
-      P12WaveStateDao stateDao, int characterId, long couponId, long targetOidProduct) {
-    if (stateDao == null
-        || characterId <= 0
-        || couponId <= 0L
-        || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
-      return false;
-    }
-    ensureCouponSchema(stateDao);
-    ensurePointLedgerSchema(stateDao);
-    long now = System.currentTimeMillis();
-    try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              CashDiscountCoupon.useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
-    } catch (BusinessRejectionException rejected) {
-      return false;
-    }
   }
 
   static boolean resetGachaBoardAtomic(

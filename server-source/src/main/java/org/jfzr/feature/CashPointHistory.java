@@ -3,6 +3,7 @@
 
 package org.jfzr.feature;
 
+import org.jfzr.data.dao.P12WaveStateDao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -189,5 +190,24 @@ final class CashPointHistory {
       return P12EntitlementTransactions.STATUS_VOIDED;
     }
     return P12EntitlementTransactions.STATUS_PENDING;
+  }
+
+  static P12EntitlementTransactions.PointRefundSnapshot loadPointRefundSnapshot(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return new P12EntitlementTransactions.PointRefundSnapshot(List.of(), List.of());
+    }
+    return stateDao.runAtomic(
+        false, connection -> queryPointRefundSnapshotReadOnly(connection, characterId));
+  }
+
+  static List<P12EntitlementTransactions.PointListRow> loadPointListEntries(
+      P12WaveStateDao stateDao, int characterId, int offset, int limit) {
+    if (stateDao == null || characterId <= 0) {
+      return List.of();
+    }
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = Math.max(1, Math.min(P12EntitlementTransactions.MAX_POINT_LIST_ROWS, limit));
+    return stateDao.runAtomic(
+        false, connection -> queryPointListReadOnly(connection, characterId, safeOffset, safeLimit));
   }
 }

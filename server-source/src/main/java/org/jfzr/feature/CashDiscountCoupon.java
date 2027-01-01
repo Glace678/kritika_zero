@@ -3,6 +3,12 @@
 
 package org.jfzr.feature;
 
+import java.sql.Statement;
+import java.util.Collections;
+import java.util.Map;
+import java.util.WeakHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -132,6 +138,58 @@ final class CashDiscountCoupon {
       if (stmt.executeUpdate() != 1) {
         throw new BusinessRejectionException("Discount coupon already consumed");
       }
+    }
+  }
+
+  private static final Map<Database, Boolean> COUPON_SCHEMA_READY =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  private static void ensureCouponSchema(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return;
+    }
+    Database db = stateDao.database();
+    if (Boolean.TRUE.equals(COUPON_SCHEMA_READY.get(db))) {
+      return;
+    }
+    stateDao.runAtomic(
+        true,
+        connection -> {
+          try (Statement st = connection.createStatement()) {
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p12_cashshop_coupon ("
+                    + "coupon_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    + "character_id INTEGER NOT NULL,"
+                    + "target_oid_product INTEGER NOT NULL DEFAULT 0,"
+                    + "discount_rate INTEGER NOT NULL DEFAULT 0,"
+                    + "expires_at INTEGER NOT NULL DEFAULT 0,"
+                    + "status TEXT NOT NULL DEFAULT 'AVAILABLE',"
+                    + "used_at INTEGER NOT NULL DEFAULT 0,"
+                    + "used_oid_product INTEGER NOT NULL DEFAULT 0)");
+          }
+          return null;
+        });
+    COUPON_SCHEMA_READY.put(db, Boolean.TRUE);
+  }
+
+  static boolean useDiscountCouponAtomic(
+      P12WaveStateDao stateDao, int characterId, long couponId, long targetOidProduct) {
+    if (stateDao == null
+        || characterId <= 0
+        || couponId <= 0L
+        || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
+      return false;
+    }
+    ensureCouponSchema(stateDao);
+    P12EntitlementTransactions.ensurePointLedgerSchema(stateDao);
+    long now = System.currentTimeMillis();
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+    } catch (BusinessRejectionException rejected) {
+      return false;
     }
   }
 }

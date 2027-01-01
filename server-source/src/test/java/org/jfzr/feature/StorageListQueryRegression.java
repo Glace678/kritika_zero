@@ -142,10 +142,10 @@ public final class StorageListQueryRegression {
                 (702,80,8,'CLAIMED',7,1070,9000)
             """);
       }
-      var newest = P12EntitlementTransactions.loadPointListEntries(dao, 7, 0, 2);
+      var newest = CashPointHistory.loadPointListEntries(dao, 7, 0, 2);
       expected(newest.stream().map(P12EntitlementTransactions.PointListRow::entryId).toList()
           .equals(List.of(701L, 1L)), "older purchase claimed recently missing from first page");
-      var later = P12EntitlementTransactions.loadPointListEntries(dao, 7, 205, 2);
+      var later = CashPointHistory.loadPointListEntries(dao, 7, 205, 2);
       expected(later.stream().map(P12EntitlementTransactions.PointListRow::entryId).toList()
           .equals(List.of(37L, 36L)), "later point-history page was truncated");
     } finally {

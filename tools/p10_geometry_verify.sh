@@ -28,9 +28,9 @@ flags=(-std=c++20 -O2 -ffp-contract=off -Wall -Wextra -Werror -pedantic)
 "$cxx_bin" "${flags[@]}" "$native"/{geometry,bvh,orient3,bvh_bench}.cpp -o "$scratch/bvh-bench"
 
 basic_java=("$java_bin" -XX:+PerfDisableSharedMem -Xmx384m -cp "$scratch/classes")
-"${basic_java[@]}" Phase10GeometryLegacyRegression
-"${basic_java[@]}" Phase10GeometrySceneRegression
-"${basic_java[@]}" Phase10GeometryLayoutRegression > "$out/layout_parity.json"
+"${basic_java[@]}" Phase10GeometryContracts legacy
+"${basic_java[@]}" Phase10GeometryContracts scene
+"${basic_java[@]}" Phase10GeometryContracts layout > "$out/layout_parity.json"
 python3 "$root/tools/p10_geometry_orient.py" --java "$java_bin" --classes "$scratch/classes" \
     --native "$scratch/geometry-cases" --output "$out/orientation_oracle.json"
 python3 "$root/tools/p10_geometry_cases.py" --java "$java_bin" --classes "$scratch/classes" \

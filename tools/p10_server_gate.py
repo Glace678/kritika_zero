@@ -180,7 +180,7 @@ class Gate:
         self.execute("compile-original", [*options, *original])
         self.execute("compile-phase10", [*options, "-Xlint:all", "-Werror", *additions])
 
-    def java(self, name, *arguments, group="original"):
+    def java(self, name, *arguments, group="original", entrypoint=None):
         self.execute(
             name,
             [
@@ -190,7 +190,7 @@ class Gate:
                 f"-Djfzr.p9.r2.sdb={self.options.resource}",
                 "-cp",
                 self.cp,
-                name,
+                entrypoint or name,
                 *arguments,
             ],
             group,
@@ -208,10 +208,13 @@ class Gate:
         self.java("PrivateServerLoadTest")
         self.java("StagePreloadRegression", self.options.catalog)
 
+    def geometry(self):
+        self.java("Phase10GeometryLegacyRegression", "legacy", group="room", entrypoint="Phase10GeometryContracts")
+        self.java("Phase10GeometrySceneRegression", "scene", group="room", entrypoint="Phase10GeometryContracts")
+        self.java("Phase10GeometryLayoutRegression", "layout", group="room", entrypoint="Phase10GeometryContracts")
+
     def integration(self):
-        self.java("Phase10GeometryLegacyRegression", group="room")
-        self.java("Phase10GeometrySceneRegression", group="room")
-        self.java("Phase10GeometryLayoutRegression", group="room")
+        self.geometry()
         self.java("Phase10FluidLiveRegression", group="room")
         self.java("Phase10WorldEntryRegression", self.options.nav, group="room")
         self.java("Phase10RoomWaterRegression", self.options.nav, group="room")
