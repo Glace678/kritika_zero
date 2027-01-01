@@ -6,6 +6,7 @@
 package org.jfzr.fairplay;
 
 import java.util.*;
+import java.util.function.Consumer;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import org.jfzr.feature.WriteTxn;
@@ -112,15 +113,20 @@ public final class FairPlayEnforcementEngine {
   public record Decision(
       long at, long owner, Signal signal, double score, Grade grade, boolean accept) {}
 
-  record RiskSnapshot(long at, double score, List<Long> violationTimestamps) {}
+  record RiskSnapshot(
+      long at,
+      double score,
+      List<Long> violationTimestamps,
+      List<WeightedViolation> longViolations) {}
 
-  private record WeightedViolation(long atMs, double weight) {}
+  record WeightedViolation(long atMs, double weight) {}
 
   private long at = -1;
   private double score;
   private final ArrayDeque<Long> violationWindow = new ArrayDeque<>();
   private final ArrayDeque<WeightedViolation> longViolationWindow = new ArrayDeque<>();
   private volatile Policy policy;
+  private volatile Consumer<RiskSnapshot> onViolationPersist;
 
   public FairPlayEnforcementEngine(Policy inputPolicy) {
     configure(inputPolicy);
@@ -130,12 +136,17 @@ public final class FairPlayEnforcementEngine {
     policy = Objects.requireNonNull(inputPolicy);
   }
 
+  void setViolationPersistHook(Consumer<RiskSnapshot> hook) {
+    this.onViolationPersist = hook;
+  }
+
   synchronized RiskSnapshot snapshot() {
-    return new RiskSnapshot(at, score, List.copyOf(violationWindow));
+    return new RiskSnapshot(
+        at, score, List.copyOf(violationWindow), List.copyOf(longViolationWindow));
   }
 
   synchronized boolean isLowRisk() {
-    return score <= 0.0 && violationWindow.isEmpty();
+    return score <= 0.0 && violationWindow.isEmpty() && longViolationWindow.isEmpty();
   }
 
   synchronized void resetState() {
@@ -146,9 +157,18 @@ public final class FairPlayEnforcementEngine {
     at = -1;
     score = 0.0;
     violationWindow.clear();
+    longViolationWindow.clear();
   }
 
   synchronized void restore(long restoredAt, double restoredScore, List<Long> violationTimestamps) {
+    restore(restoredAt, restoredScore, violationTimestamps, List.of());
+  }
+
+  synchronized void restore(
+      long restoredAt,
+      double restoredScore,
+      List<Long> violationTimestamps,
+      List<WeightedViolation> longViolations) {
     if (restoredAt < -1L || (this.at >= 0L && restoredAt < this.at)) {
       throw new IllegalArgumentException("clock");
     }
@@ -157,10 +177,44 @@ public final class FairPlayEnforcementEngine {
     }
     Policy currentPolicy = policy;
     List<Long> cleaned = sanitizeViolationTimestamps(restoredAt, violationTimestamps, currentPolicy);
+    List<WeightedViolation> cleanedLong =
+        sanitizeLongViolations(restoredAt, longViolations, currentPolicy);
     this.at = restoredAt;
     this.score = restoredScore;
     this.violationWindow.clear();
     this.violationWindow.addAll(cleaned);
+    this.longViolationWindow.clear();
+    this.longViolationWindow.addAll(cleanedLong);
+  }
+
+  private static List<WeightedViolation> sanitizeLongViolations(
+      long restoredAt, List<WeightedViolation> rawViolations, Policy currentPolicy) {
+    if (restoredAt < 0L || rawViolations == null || rawViolations.isEmpty()) {
+      return List.of();
+    }
+    List<WeightedViolation> filtered = new ArrayList<>(rawViolations.size());
+    for (WeightedViolation entry : rawViolations) {
+      if (entry == null) {
+        continue;
+      }
+      long atMs = entry.atMs();
+      double weight = entry.weight();
+      if (atMs < 0L || atMs > restoredAt || restoredAt - atMs > LONG_WINDOW_MS) {
+        continue;
+      }
+      if (!Double.isFinite(weight) || weight <= 0.0 || weight > 1000.0) {
+        continue;
+      }
+      filtered.add(entry);
+    }
+    if (filtered.isEmpty()) {
+      return List.of();
+    }
+    filtered.sort(Comparator.comparingLong(WeightedViolation::atMs));
+    int maxLongHistory =
+        Math.max(MIN_LONG_WINDOW_HISTORY_CAPACITY, currentPolicy.suspendViolationCap * 4);
+    int fromIndex = Math.max(0, filtered.size() - maxLongHistory);
+    return filtered.subList(fromIndex, filtered.size());
   }
 
   private static List<Long> sanitizeViolationTimestamps(
@@ -182,21 +236,45 @@ public final class FairPlayEnforcementEngine {
     int fromIndex = Math.max(0, filtered.size() - maxHistory);
     return filtered.subList(fromIndex, filtered.size());
   }
-  public synchronized Decision assess(long owner, long now, Signal inputSignal) {
+  public Decision assess(long owner, long now, Signal inputSignal) {
     Objects.requireNonNull(inputSignal, "signal");
-    if (owner <= 0 || now < 0 || now < at) {
-      throw new IllegalArgumentException("identity/clock");
+    Consumer<RiskSnapshot> hook = onViolationPersist;
+    Decision decision;
+    RiskSnapshot persistSnapshot = null;
+    synchronized (this) {
+      if (owner <= 0 || now < 0 || now < at) {
+        throw new IllegalArgumentException("identity/clock");
+      }
+      decision = evaluateValidated(owner, now, inputSignal);
+      if (hook != null && !inputSignal.allowedEvent()) {
+        persistSnapshot = snapshot();
+      }
     }
-    return evaluateValidated(owner, now, inputSignal);
+    if (persistSnapshot != null) {
+      hook.accept(persistSnapshot);
+    }
+    return decision;
   }
 
-  public synchronized Decision assessMonotonic(long owner, long epochMs, Signal inputSignal) {
+  public Decision assessMonotonic(long owner, long epochMs, Signal inputSignal) {
     Objects.requireNonNull(inputSignal, "signal");
-    if (owner <= 0 || epochMs < 0) {
-      throw new IllegalArgumentException("identity/clock");
+    Consumer<RiskSnapshot> hook = onViolationPersist;
+    Decision decision;
+    RiskSnapshot persistSnapshot = null;
+    synchronized (this) {
+      if (owner <= 0 || epochMs < 0) {
+        throw new IllegalArgumentException("identity/clock");
+      }
+      long effectiveNow = at >= 0 && epochMs < at ? at : epochMs;
+      decision = evaluateValidated(owner, effectiveNow, inputSignal);
+      if (hook != null && !inputSignal.allowedEvent()) {
+        persistSnapshot = snapshot();
+      }
     }
-    long effectiveNow = at >= 0 && epochMs < at ? at : epochMs;
-    return evaluateValidated(owner, effectiveNow, inputSignal);
+    if (persistSnapshot != null) {
+      hook.accept(persistSnapshot);
+    }
+    return decision;
   }
 
   synchronized double currentScoreSnapshot(long nowMs) {
@@ -212,7 +290,11 @@ public final class FairPlayEnforcementEngine {
 
   synchronized boolean hasActiveViolations(long nowMs) {
     Long latest = violationWindow.peekLast();
-    return latest != null && nowMs - latest <= policy.windowMs;
+    if (latest != null && nowMs - latest <= policy.windowMs) {
+      return true;
+    }
+    WeightedViolation latestLong = longViolationWindow.peekLast();
+    return latestLong != null && nowMs - latestLong.atMs() <= LONG_WINDOW_MS;
   }
 
   private Decision evaluateValidated(long owner, long now, Signal inputSignal) {
@@ -446,6 +528,10 @@ public final class FairPlayEnforcementEngine {
     Policy currentPolicy = policy;
     if (!violationWindow.isEmpty()
         && nowMs - violationWindow.peekLast() <= currentPolicy.windowMs) {
+      return true;
+    }
+    if (!longViolationWindow.isEmpty()
+        && nowMs - longViolationWindow.peekLast().atMs() <= LONG_WINDOW_MS) {
       return true;
     }
     return currentRiskScore(nowMs) >= 1.0;

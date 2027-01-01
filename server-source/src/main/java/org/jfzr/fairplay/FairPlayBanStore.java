@@ -8,6 +8,7 @@ package org.jfzr.fairplay;
 import static org.jfzr.admin.AdminSupport.*;
 import java.lang.ref.WeakReference;
 import java.net.InetSocketAddress;
+import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -48,6 +49,7 @@ public final class FairPlayBanStore {
   private static final Set<Database> TABLE_PRESENT = Collections.newSetFromMap(new WeakHashMap<>());
   private static final Map<Database, Object> WRITE_LOCKS =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Path, Object> PATH_WRITE_LOCKS = new ConcurrentHashMap<>();
   private static final Map<Database, Set<SessionManager>> SESSIONS = new WeakHashMap<>();
   private static final Map<String, WeakReference<Database>> DB_BY_URL = new ConcurrentHashMap<>();
   private static final Set<Database> REGISTERED_URLS =
@@ -145,8 +147,43 @@ public final class FairPlayBanStore {
     WeakReference<Database> ref = DB_BY_URL.get(url);
     return ref == null ? null : ref.get();
   }
+  private static Path sqlitePath(Connection connection) {
+    String url = connectionUrl(connection);
+    if (url == null || !url.startsWith("jdbc:sqlite:")) {
+      return null;
+    }
+    String raw = url.substring("jdbc:sqlite:".length());
+    int queryIdx = raw.indexOf('?');
+    if (queryIdx >= 0) {
+      raw = raw.substring(0, queryIdx);
+    }
+    if (raw.isEmpty() || ":memory:".equals(raw)) {
+      return null;
+    }
+    try {
+      return Path.of(raw).toAbsolutePath().normalize();
+    } catch (IllegalArgumentException ignored) {
+      return null;
+    }
+  }
+
   private static Object writeLock(Database db) {
+    if (db != null && db.file() != null) {
+      return PATH_WRITE_LOCKS.computeIfAbsent(
+          db.file().toAbsolutePath().normalize(), unused -> new Object());
+    }
     return WRITE_LOCKS.computeIfAbsent(db, unused -> new Object());
+  }
+
+  private static Object writeLockFor(Database db, Connection connection) {
+    if (db != null) {
+      return writeLock(db);
+    }
+    Path path = connection == null ? null : sqlitePath(connection);
+    if (path != null) {
+      return PATH_WRITE_LOCKS.computeIfAbsent(path, unused -> new Object());
+    }
+    return connection;
   }
 
   public static void bindSessions(Database db, SessionManager sessions) {
@@ -360,6 +397,37 @@ public final class FairPlayBanStore {
     return !"false".equalsIgnoreCase(System.getProperty(FAIL_CLOSED_PROP, "true").trim());
   }
 
+  @FunctionalInterface
+  private interface SqlWork<T> {
+    T run(Connection connection) throws SQLException;
+  }
+
+  private static <T> T runInWriteTxn(Connection connection, SqlWork<T> work) throws SQLException {
+    if (!connection.getAutoCommit()) {
+      return work.run(connection);
+    }
+    WriteTxn txn;
+    try {
+      txn = WriteTxn.withFiveSecondWait(connection);
+    } catch (SQLException ex) {
+      if (isAlreadyInTransaction(ex)) {
+        return work.run(connection);
+      }
+      throw ex;
+    }
+    try (txn) {
+      T result = work.run(connection);
+      txn.commit();
+      return result;
+    }
+  }
+
+  private static boolean isAlreadyInTransaction(SQLException ex) {
+    String msg = ex == null ? null : ex.getMessage();
+    return msg != null
+        && msg.toLowerCase(Locale.ROOT).contains("cannot start a transaction within a transaction");
+  }
+
   public static long ban(
       Connection connection,
       String targetType,
@@ -368,10 +436,19 @@ public final class FairPlayBanStore {
       String reason,
       String actor)
       throws SQLException {
-    ensureSchema(connection);
-    long banId = banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
+    Database resolvedDb = databaseFor(connection);
+    long banId;
+    synchronized (writeLockFor(resolvedDb, connection)) {
+      banId =
+          runInWriteTxn(
+              connection,
+              conn -> {
+                ensureSchema(conn);
+                return banInTxn(conn, targetType, targetValue, durationSeconds, reason, actor);
+              });
+    }
     notifyAccountBanned(targetType, targetValue);
-    bumpBanEpoch(null);
+    bumpBanEpoch(resolvedDb);
     return banId;
   }
 
@@ -482,6 +559,21 @@ public final class FairPlayBanStore {
 
   private static boolean unbanInternal(Database db, Connection connection, long banId, String actor)
       throws SQLException {
+    Database resolvedDb = db != null ? db : databaseFor(connection);
+    String[] target;
+    synchronized (writeLockFor(resolvedDb, connection)) {
+      target = runInWriteTxn(connection, conn -> unbanInTxn(conn, banId, actor));
+    }
+    if (target == null) {
+      return false;
+    }
+    FairPlayRiskRegistry.resetInMemoryTarget(resolvedDb, connection, target[0], target[1]);
+    bumpBanEpoch(resolvedDb);
+    return true;
+  }
+
+  private static String[] unbanInTxn(Connection connection, long banId, String actor)
+      throws SQLException {
     ensureSchema(connection);
     var targetRows =
         rows(
@@ -489,7 +581,7 @@ public final class FairPlayBanStore {
             "SELECT target_type,target_value FROM p9_fairplay_bans WHERE id=? AND active=1",
             banId);
     if (targetRows.isEmpty()) {
-      return false;
+      return null;
     }
     String targetType = Objects.toString(targetRows.getFirst().get("target_type"), "");
     String targetValue = Objects.toString(targetRows.getFirst().get("target_value"), "");
@@ -503,18 +595,11 @@ public final class FairPlayBanStore {
             who,
             banId);
     if (updated != 1) {
-      return false;
+      return null;
     }
     deactivateDuplicateActiveBans(connection, targetType, targetValue, unbannedAt, who);
-    db = databaseFor(connection);
-    if (db != null) {
-      FairPlayRiskRegistry.resetByTarget(db, targetType, targetValue);
-      FairPlayRiskRegistry.resetTarget(db, targetType, targetValue);
-    } else {
-      FairPlayRiskRegistry.resetTargetForConnection(connection, targetType, targetValue);
-    }
-    bumpBanEpoch(db);
-    return true;
+    FairPlayRiskRegistry.deletePersistedRiskInTxn(connection, targetType, targetValue);
+    return new String[] {targetType, targetValue};
   }
 
   private static void deactivateDuplicateActiveBans(
