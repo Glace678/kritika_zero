@@ -12,6 +12,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -23,6 +26,8 @@ import org.jfzr.forensics.L119BehaviorFingerprintExtractor.ActionEvent;
 import org.jfzr.forensics.L119BehaviorFingerprintExtractor.BehaviorFingerprint;
 import org.jfzr.forensics.L119ReadOnlySnapshotReader.AccountTelemetry;
 import org.jfzr.forensics.L119ReadOnlySnapshotReader.SnapshotData;
+import org.jfzr.forensics.L119ReadOnlySnapshotReader.SnapshotReadConfig;
+import org.jfzr.forensics.L119ReadOnlySnapshotReader.TimestampResolution;
 import org.jfzr.forensics.L119ReadOnlySnapshotReader.TransferEdge;
 
 public final class L119BotClusterCorrelatorTest {
@@ -36,6 +41,10 @@ public final class L119BotClusterCorrelatorTest {
     testEdgeCasesEmptySingleAndWrapAround();
     testReadOnlySnapshotRejectsWritableConnection();
     testReadOnlySnapshotFullAndDegradedReads();
+    testTimezoneNormalizationAndQuestDedup();
+    testMerchantSaleFilteringAndLegacyOptIn();
+    testTimestampOverflowAndArbitraryFractionalSeconds();
+    testSecondLevelResolutionDegradationOnMacroAndHuman();
     System.out.println("PASS L119BotClusterCorrelatorTest (" + assertions + " assertions)");
   }
 
@@ -202,12 +211,40 @@ public final class L119BotClusterCorrelatorTest {
       try (Database roDb = Database.readOnlySnapshot(fullDbPath, SoloBalance.VANILLA);
           Connection conn = roDb.open()) {
         SnapshotData data = L119ReadOnlySnapshotReader.readSnapshot(conn);
+        assertTrue(
+            data.resolution() == TimestampResolution.SECOND_LEVEL,
+            "SQLite 快照默认分辨率应为 SECOND_LEVEL");
         assertTrue(data.accountTelemetry().size() == 2, "完整库应读取到 2 个账号的遥测序列");
         AccountTelemetry acc10 = data.accountTelemetry().get(10L);
-        assertTrue(acc10 != null && acc10.events().size() == 5, "账号 10 应包含 5 条动作事件");
-        BehaviorFingerprint fp10 =
-            L119BehaviorFingerprintExtractor.extract(acc10.accountId(), acc10.events());
-        assertTrue(fp10.eventCount() == 5 && fp10.trigramCounts().size() == 3, "快照遥测应可直接抽取指纹与 3-gram");
+        assertTrue(
+            acc10 != null && acc10.events().size() == 4,
+            "默认过滤卖店旧时间后，账号 10 应包含 4 条动作事件，实际: "
+                + (acc10 == null ? "null" : acc10.events().size()));
+        assertTrue(
+            acc10.resolution() == TimestampResolution.SECOND_LEVEL,
+            "AccountTelemetry 分辨率应为 SECOND_LEVEL");
+        assertTrue(
+            L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER.equals(
+                    acc10.events().get(0).actionCode())
+                && L119BehaviorFingerprintExtractor.ACTION_QUEST_ACCEPT.equals(
+                    acc10.events().get(1).actionCode())
+                && L119BehaviorFingerprintExtractor.ACTION_QUEST_COMPLETE.equals(
+                    acc10.events().get(2).actionCode())
+                && L119BehaviorFingerprintExtractor.ACTION_QUEST_SUBMIT.equals(
+                    acc10.events().get(3).actionCode()),
+            "UTC+8 进图与 UTC 任务归一化后事件顺序应为 DUNGEON_ENTER -> QUEST_ACCEPT -> QUEST_COMPLETE -> QUEST_SUBMIT");
+        assertTrue(
+            data.diagnostics().skippedMerchantSaleRows() == 1L,
+            "默认配置应跳过 1 条 track2_merchant_sale 记录");
+        BehaviorFingerprint fp10 = L119BehaviorFingerprintExtractor.extract(acc10);
+        assertTrue(
+            fp10.eventCount() == 4
+                && fp10.trigramCounts().size() == 2
+                && fp10.resolution() == TimestampResolution.SECOND_LEVEL
+                && !fp10.subSecondMetricsAvailable()
+                && Double.isNaN(fp10.iaiEntropyBits())
+                && fp10.fftPeak().dominantFrequencyHz() == 0.0,
+            "SECOND_LEVEL 快照抽取指纹应禁用亚秒熵与 FFT 并保留 3-gram");
         assertTrue(data.transferEdges().size() == 1, "完整库应读取到 1 条已结算交易货币流转边");
         TransferEdge edge = data.transferEdges().get(0);
         assertTrue(
@@ -276,18 +313,19 @@ public final class L119BotClusterCorrelatorTest {
 
       stmt.execute("INSERT INTO game_character VALUES(101, 10, 'BotA')");
       stmt.execute("INSERT INTO game_character VALUES(201, 20, 'MuleB')");
+      // 生产库 character_dungeon_entry.entered_at 为 UTC+8，18:00:00 对应 10:00:00 UTC。
       stmt.execute(
           "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
-              + "VALUES(101, 'Stg01', '2026-10-15 10:00:00')");
+              + "VALUES(101, 'Stg01', '2026-10-15 18:00:00')");
       stmt.execute(
           "INSERT INTO character_quest_history(character_id, quest_id, accepted_at, completed_at, submitted_at) "
               + "VALUES(101, 'Q01', '2026-10-15 10:00:05', '2026-10-15 10:01:00', '2026-10-15 10:01:05')");
       stmt.execute(
           "INSERT INTO track2_merchant_sale(owner, vendor, created_at) "
-              + "VALUES(101, 'NpcShop', '2026-10-15 10:02:00')");
+              + "VALUES(101, 'NpcShop', '2026-10-12 08:00:00')");
       stmt.execute(
           "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
-              + "VALUES(201, 'Stg02', '2026-10-15 10:03:00')");
+              + "VALUES(201, 'Stg02', '2026-10-15 18:03:00')");
       stmt.execute(
           "INSERT INTO trade_sessions VALUES('tr-1', 101, 201, 'COMMITTED', 1760522580)");
       stmt.execute(
@@ -317,6 +355,280 @@ public final class L119BotClusterCorrelatorTest {
       stmt.execute(
           "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
               + "VALUES(901, 'Stg01', '2026-10-15 11:00:01')");
+    }
+  }
+
+  private static void testTimezoneNormalizationAndQuestDedup() throws Exception {
+    Path workDir = Files.createTempDirectory("l119-tz-dedup-");
+    try {
+      Path dbPath = workDir.resolve("probe3a.db");
+      try (Database db = new Database(dbPath.toString());
+          Connection conn = db.open();
+          Statement stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE character_dungeon_entry("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                + "stage_id TEXT NOT NULL, entered_at TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE character_quest_history("
+                + "character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, "
+                + "accepted_at TEXT, completed_at TEXT, submitted_at TEXT)");
+        stmt.execute("INSERT INTO game_character VALUES(301, 30, 'Probe3a')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(301, 'Stg01', '2026-10-15 18:00:00')");
+        stmt.execute(
+            "INSERT INTO character_quest_history(character_id, quest_id, accepted_at, completed_at, submitted_at) "
+                + "VALUES(301, 'Q3a', '2026-10-15 10:00:05', '2026-10-15 10:00:10', '2026-10-15 10:00:10')");
+      }
+      try (Database roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA);
+          Connection conn = roDb.open()) {
+        SnapshotData data = L119ReadOnlySnapshotReader.readSnapshot(conn);
+        AccountTelemetry acc30 = data.accountTelemetry().get(30L);
+        assertTrue(
+            acc30 != null && acc30.events().size() == 3,
+            "时区归一化与重复任务完成去重后应为 3 条事件，实际: "
+                + (acc30 == null ? "null" : acc30.events().size()));
+        assertTrue(
+            L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER.equals(
+                    acc30.events().get(0).actionCode())
+                && L119BehaviorFingerprintExtractor.ACTION_QUEST_ACCEPT.equals(
+                    acc30.events().get(1).actionCode())
+                && L119BehaviorFingerprintExtractor.ACTION_QUEST_SUBMIT.equals(
+                    acc30.events().get(2).actionCode()),
+            "归一化排序后必须为 DUNGEON_ENTER -> QUEST_ACCEPT -> QUEST_SUBMIT");
+        long t0 = Instant.parse("2026-10-15T10:00:00Z").toEpochMilli();
+        assertTrue(
+            acc30.events().get(0).timestampMs() == t0
+                && acc30.events().get(1).timestampMs() == t0 + 5_000L
+                && acc30.events().get(2).timestampMs() == t0 + 10_000L,
+            "时间戳必须零漂移对齐到 10:00:00Z / 10:00:05Z / 10:00:10Z");
+        assertTrue(
+            data.diagnostics().deduplicatedQuestCompleteEvents() == 1L,
+            "completed_at == submitted_at 应记录 1 次任务完成去重");
+        BehaviorFingerprint fp = L119BehaviorFingerprintExtractor.extract(acc30);
+        assertTrue(
+            Math.abs(fp.iaiMeanMs() - 5_000.0) < 1e-6,
+            "真实 10s 序列平均间隔应恢复为 5000.0 ms，实际: " + fp.iaiMeanMs());
+        assertTrue(
+            fp.trigramCounts().getOrDefault("DUNGEON_ENTER->QUEST_ACCEPT->QUEST_SUBMIT", 0) == 1,
+            "3-gram 必须准确反映 DUNGEON_ENTER->QUEST_ACCEPT->QUEST_SUBMIT");
+      }
+    } finally {
+      deleteTree(workDir);
+    }
+  }
+
+  private static void testMerchantSaleFilteringAndLegacyOptIn() throws Exception {
+    Path workDir = Files.createTempDirectory("l119-merchant-filter-");
+    try {
+      Path dbPath = workDir.resolve("merchant.db");
+      try (Database db = new Database(dbPath.toString());
+          Connection conn = db.open();
+          Statement stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE character_dungeon_entry("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                + "stage_id TEXT NOT NULL, entered_at TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE track2_merchant_sale("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, "
+                + "vendor TEXT NOT NULL, created_at TEXT)");
+        stmt.execute("INSERT INTO game_character VALUES(401, 40, 'Seller')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(401, 'Stg01', '2026-10-15 18:00:00')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(401, 'Stg01', '2026-10-15 18:00:10')");
+        stmt.execute(
+            "INSERT INTO track2_merchant_sale(owner, vendor, created_at) "
+                + "VALUES(401, 'NpcShop', '2026-10-12 10:00:00')");
+      }
+      try (Database roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA);
+          Connection conn = roDb.open()) {
+        SnapshotData defaultData = L119ReadOnlySnapshotReader.readSnapshot(conn);
+        AccountTelemetry acc40 = defaultData.accountTelemetry().get(40L);
+        assertTrue(acc40 != null && acc40.events().size() == 2, "默认配置应过滤卖店旧时间");
+        assertTrue(
+            acc40.events().stream()
+                .noneMatch(
+                    e -> L119BehaviorFingerprintExtractor.ACTION_MERCHANT_SALE.equals(e.actionCode())),
+            "默认配置下行为事件不得包含 ACTION_MERCHANT_SALE");
+        assertTrue(
+            defaultData.diagnostics().skippedMerchantSaleRows() == 1L,
+            "diagnostics.skippedMerchantSaleRows 应为 1");
+        BehaviorFingerprint fp = L119BehaviorFingerprintExtractor.extract(acc40);
+        assertTrue(
+            Math.abs(fp.iaiMeanMs() - 10_000.0) < 1e-6,
+            "过滤卖店旧时间后 iaiMeanMs 不应被拉大，实际: " + fp.iaiMeanMs());
+
+        SnapshotReadConfig legacyOptIn =
+            new SnapshotReadConfig(ZoneOffset.ofHours(8), ZoneOffset.UTC, ZoneOffset.UTC, true, true);
+        SnapshotData legacyData = L119ReadOnlySnapshotReader.readSnapshot(conn, legacyOptIn);
+        AccountTelemetry legacyAcc40 = legacyData.accountTelemetry().get(40L);
+        assertTrue(
+            legacyAcc40.events().stream()
+                .anyMatch(
+                    e ->
+                        L119ReadOnlySnapshotReader.ACTION_ITEM_ACQUIRED_LEGACY.equals(
+                            e.actionCode())),
+            "显式开启回溯开关时应使用隔离标签 ITEM_ACQUIRED_LEGACY");
+        assertTrue(
+            legacyAcc40.events().stream()
+                .noneMatch(
+                    e -> L119BehaviorFingerprintExtractor.ACTION_MERCHANT_SALE.equals(e.actionCode())),
+            "显式开启回溯开关时仍不得冒充 ACTION_MERCHANT_SALE");
+      }
+    } finally {
+      deleteTree(workDir);
+    }
+  }
+
+  private static void testTimestampOverflowAndArbitraryFractionalSeconds() throws Exception {
+    Path workDir = Files.createTempDirectory("l119-ts-parse-");
+    try {
+      Path dbPath = workDir.resolve("dirty-ts.db");
+      try (Database db = new Database(dbPath.toString());
+          Connection conn = db.open();
+          Statement stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE character_dungeon_entry("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                + "stage_id TEXT NOT NULL, entered_at TEXT NOT NULL)");
+        stmt.execute("INSERT INTO game_character VALUES(501, 50, 'DirtyTs')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(501, 'Stg01', '99999999999999999999')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(501, 'Stg01', '9999999999999999999')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(501, 'Stg01', '2026-10-15 18:00:01.5')");
+        stmt.execute(
+            "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                + "VALUES(501, 'Stg01', '2026-10-15 18:00:02.123456')");
+      }
+      try (Database roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA);
+          Connection conn = roDb.open()) {
+        SnapshotData data = L119ReadOnlySnapshotReader.readSnapshot(conn);
+        assertTrue(
+            data.diagnostics().skippedInvalidTimestamps() == 2L,
+            "20 位与超 Long.MAX_VALUE 的 19 位数字应安全跳过并计入 skippedInvalidTimestamps == 2，实际: "
+                + data.diagnostics().skippedInvalidTimestamps());
+        AccountTelemetry acc50 = data.accountTelemetry().get(50L);
+        assertTrue(acc50 != null && acc50.events().size() == 2, "有效小数秒记录应解析出 2 条事件");
+        long expectedHalfSec = Instant.parse("2026-10-15T10:00:01.500Z").toEpochMilli();
+        long expectedMicros = Instant.parse("2026-10-15T10:00:02.123Z").toEpochMilli();
+        assertTrue(
+            acc50.events().get(0).timestampMs() == expectedHalfSec
+                && acc50.events().get(1).timestampMs() == expectedMicros,
+            "任意小数秒 .5 与 .123456 应准确解析为毫秒时间戳");
+      }
+
+      assertTrue(
+          L119ReadOnlySnapshotReader.parseTimestampMs("-1760522580", ZoneOffset.UTC) == -1L,
+          "负值数字时间戳必须返回 -1L");
+      assertTrue(
+          L119ReadOnlySnapshotReader.parseTimestampMs("2026-10-15 10:00:02.123456789", ZoneOffset.UTC)
+              == Instant.parse("2026-10-15T10:00:02.123Z").toEpochMilli(),
+          "9 位纳秒小数应准确截断为毫秒时间戳");
+      assertTrue(
+          L119ReadOnlySnapshotReader.parseTimestampMs(
+                  "2026-10-15T18:00:00+08:00", ZoneOffset.ofHours(-5))
+              == Instant.parse("2026-10-15T10:00:00Z").toEpochMilli(),
+          "带显式时区偏移的 ISO-8601 字符串不得被 naiveOffset 覆盖");
+    } finally {
+      deleteTree(workDir);
+    }
+  }
+
+  private static void testSecondLevelResolutionDegradationOnMacroAndHuman() throws Exception {
+    Path workDir = Files.createTempDirectory("l119-sec-degrade-");
+    DateTimeFormatter sqliteUtc8 =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.ofHours(8));
+    try {
+      Path dbPath = workDir.resolve("probe2.db");
+      try (Database db = new Database(dbPath.toString());
+          Connection conn = db.open();
+          Statement stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE character_dungeon_entry("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                + "stage_id TEXT NOT NULL, entered_at TEXT NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE trade_sessions("
+                + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, "
+                + "partner_id INTEGER NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+        stmt.execute(
+            "CREATE TABLE trade_escrow_currency("
+                + "trade_id TEXT NOT NULL, owner_id INTEGER NOT NULL, "
+                + "asset TEXT NOT NULL, amount INTEGER NOT NULL, state TEXT NOT NULL)");
+        stmt.execute("INSERT INTO game_character VALUES(601, 60, 'Macro500ms')");
+        stmt.execute("INSERT INTO game_character VALUES(602, 61, 'Human200')");
+
+        long baseMs = 1_760_000_000_000L;
+        for (int i = 0; i < 60; i++) {
+          String ts = sqliteUtc8.format(Instant.ofEpochMilli(baseMs + i * 500L));
+          stmt.execute(
+              "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                  + "VALUES(601, 'Stg01', '" + ts + "')");
+        }
+        Random random = new Random(20261230L);
+        long nowMs = baseMs;
+        for (int i = 0; i < 200; i++) {
+          nowMs += 50L + random.nextInt(4950);
+          String ts = sqliteUtc8.format(Instant.ofEpochMilli(nowMs));
+          stmt.execute(
+              "INSERT INTO character_dungeon_entry(character_id, stage_id, entered_at) "
+                  + "VALUES(602, 'Stg01', '" + ts + "')");
+        }
+        stmt.execute(
+            "INSERT INTO trade_sessions VALUES('tr-sec', 601, 602, 'COMMITTED', 1760000100)");
+        stmt.execute(
+            "INSERT INTO trade_escrow_currency VALUES('tr-sec', 601, 'GOLD', 250000, 'SETTLED')");
+      }
+      try (Database roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA);
+          Connection conn = roDb.open()) {
+        SnapshotData data = L119ReadOnlySnapshotReader.readSnapshot(conn);
+        BehaviorFingerprint macroFp =
+            L119BehaviorFingerprintExtractor.extract(data.accountTelemetry().get(60L));
+        BehaviorFingerprint humanFp =
+            L119BehaviorFingerprintExtractor.extract(data.accountTelemetry().get(61L));
+        assertTrue(
+            macroFp.resolution() == TimestampResolution.SECOND_LEVEL
+                && !macroFp.subSecondMetricsAvailable()
+                && macroFp.fftPeak().dominantFrequencyHz() == 0.0
+                && Double.isNaN(macroFp.iaiEntropyBits()),
+            "1 秒精度 500ms 宏快照必须降级禁用 FFT（不得报 1.0156 Hz 混叠峰）与 50ms IAI 细桶熵");
+        assertTrue(
+            humanFp.resolution() == TimestampResolution.SECOND_LEVEL
+                && !humanFp.subSecondMetricsAvailable()
+                && humanFp.fftPeak().dominantFrequencyHz() == 0.0
+                && Double.isNaN(humanFp.iaiEntropyBits()),
+            "1 秒精度 200 条人类快照必须降级禁用 50ms IAI 细桶熵（不得触发 < 4.0 bit 假低熵）");
+        assertTrue(
+            !macroFp.trigramCounts().isEmpty()
+                && !humanFp.trigramCounts().isEmpty()
+                && humanFp.continuousActiveHourRatio() > 0.0
+                && data.transferEdges().size() == 1,
+            "降级模式下 trigramCounts、hourlyActivity 与 transferEdges 必须正常产出");
+      }
+    } finally {
+      deleteTree(workDir);
     }
   }
 

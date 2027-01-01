@@ -16,6 +16,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.jfzr.forensics.L119ReadOnlySnapshotReader.AccountTelemetry;
+import org.jfzr.forensics.L119ReadOnlySnapshotReader.TimestampResolution;
 
 public final class L119BehaviorFingerprintExtractor {
   public static final String ACTION_DUNGEON_ENTER = "DUNGEON_ENTER";
@@ -32,6 +34,7 @@ public final class L119BehaviorFingerprintExtractor {
   public static final int FFT_WINDOW_SIZE = 256;
   private static final int HOURS_PER_DAY = 24;
   private static final double SUBHARMONIC_RATIO_THRESHOLD = 0.75;
+  private static final FftPeak EMPTY_FFT_PEAK = new FftPeak(0.0, 0.0, 0.0, 0.0, 0);
 
   private L119BehaviorFingerprintExtractor() {}
 
@@ -59,7 +62,9 @@ public final class L119BehaviorFingerprintExtractor {
       FftPeak fftPeak,
       Map<String, Integer> trigramCounts,
       double[] hourlyActivity,
-      double continuousActiveHourRatio) {
+      double continuousActiveHourRatio,
+      TimestampResolution resolution,
+      boolean subSecondMetricsAvailable) {
     public BehaviorFingerprint {
       Objects.requireNonNull(fftPeak, "fftPeak must not be null");
       trigramCounts = Map.copyOf(Objects.requireNonNull(trigramCounts, "trigramCounts must not be null"));
@@ -67,6 +72,31 @@ public final class L119BehaviorFingerprintExtractor {
         throw new IllegalArgumentException("hourlyActivity must have length 24");
       }
       hourlyActivity = Arrays.copyOf(hourlyActivity, HOURS_PER_DAY);
+      Objects.requireNonNull(resolution, "resolution must not be null");
+    }
+
+    public BehaviorFingerprint(
+        long accountId,
+        int eventCount,
+        double iaiMeanMs,
+        double iaiVarianceMs,
+        double iaiEntropyBits,
+        FftPeak fftPeak,
+        Map<String, Integer> trigramCounts,
+        double[] hourlyActivity,
+        double continuousActiveHourRatio) {
+      this(
+          accountId,
+          eventCount,
+          iaiMeanMs,
+          iaiVarianceMs,
+          iaiEntropyBits,
+          fftPeak,
+          trigramCounts,
+          hourlyActivity,
+          continuousActiveHourRatio,
+          TimestampResolution.MILLISECOND_LEVEL,
+          true);
     }
 
     @Override
@@ -80,29 +110,51 @@ public final class L119BehaviorFingerprintExtractor {
   private record HourlyStats(double[] normalizedVector, double continuousActiveRatio) {}
 
   public static BehaviorFingerprint extract(long accountId, List<ActionEvent> events) {
-    return extract(accountId, events, ZoneOffset.UTC);
+    return extract(accountId, events, ZoneOffset.UTC, TimestampResolution.MILLISECOND_LEVEL);
   }
 
   public static BehaviorFingerprint extract(
       long accountId, List<ActionEvent> events, ZoneOffset zoneOffset) {
+    return extract(accountId, events, zoneOffset, TimestampResolution.MILLISECOND_LEVEL);
+  }
+
+  public static BehaviorFingerprint extract(AccountTelemetry telemetry) {
+    return extract(telemetry, ZoneOffset.UTC);
+  }
+
+  public static BehaviorFingerprint extract(AccountTelemetry telemetry, ZoneOffset zoneOffset) {
+    Objects.requireNonNull(telemetry, "telemetry must not be null");
+    return extract(telemetry.accountId(), telemetry.events(), zoneOffset, telemetry.resolution());
+  }
+
+  public static BehaviorFingerprint extract(
+      long accountId,
+      List<ActionEvent> events,
+      ZoneOffset zoneOffset,
+      TimestampResolution resolution) {
     Objects.requireNonNull(events, "events must not be null");
     Objects.requireNonNull(zoneOffset, "zoneOffset must not be null");
+    Objects.requireNonNull(resolution, "resolution must not be null");
+    boolean subSecondAvailable = resolution == TimestampResolution.MILLISECOND_LEVEL;
     if (events.isEmpty()) {
+      double emptyEntropy = subSecondAvailable ? 0.0 : Double.NaN;
       return new BehaviorFingerprint(
           accountId,
           0,
           0.0,
           0.0,
-          0.0,
-          new FftPeak(0.0, 0.0, 0.0, 0.0, 0),
+          emptyEntropy,
+          EMPTY_FFT_PEAK,
           Map.of(),
           new double[HOURS_PER_DAY],
-          0.0);
+          0.0,
+          resolution,
+          subSecondAvailable);
     }
     List<ActionEvent> sorted = new ArrayList<>(events);
     sorted.sort(Comparator.comparingLong(ActionEvent::timestampMs));
-    IaiStats iai = computeIaiStats(sorted);
-    FftPeak peak = computeFftPeak(sorted);
+    IaiStats iai = computeIaiStats(sorted, subSecondAvailable);
+    FftPeak peak = subSecondAvailable ? computeFftPeak(sorted) : EMPTY_FFT_PEAK;
     Map<String, Integer> trigrams = extractTrigrams(sorted);
     HourlyStats hourly = computeHourlyStats(sorted, zoneOffset);
     return new BehaviorFingerprint(
@@ -114,7 +166,9 @@ public final class L119BehaviorFingerprintExtractor {
         peak,
         trigrams,
         hourly.normalizedVector(),
-        hourly.continuousActiveRatio());
+        hourly.continuousActiveRatio(),
+        resolution,
+        subSecondAvailable);
   }
 
   public static double trigramCosineSimilarity(
@@ -142,20 +196,23 @@ public final class L119BehaviorFingerprintExtractor {
     return dot / (Math.sqrt(leftNormSq) * Math.sqrt(rightNormSq));
   }
 
-  private static IaiStats computeIaiStats(List<ActionEvent> sorted) {
+  private static IaiStats computeIaiStats(
+      List<ActionEvent> sorted, boolean computeSubSecondEntropy) {
     int intervalCount = sorted.size() - 1;
     if (intervalCount <= 0) {
-      return new IaiStats(0.0, 0.0, 0.0);
+      return new IaiStats(0.0, 0.0, computeSubSecondEntropy ? 0.0 : Double.NaN);
     }
     double[] deltas = new double[intervalCount];
-    int[] buckets = new int[IAI_BUCKET_COUNT];
+    int[] buckets = computeSubSecondEntropy ? new int[IAI_BUCKET_COUNT] : null;
     double sum = 0.0;
     for (int i = 0; i < intervalCount; i++) {
       long delta = Math.max(0L, sorted.get(i + 1).timestampMs() - sorted.get(i).timestampMs());
       deltas[i] = delta;
       sum += delta;
-      int bucket = (int) Math.min(IAI_BUCKET_COUNT - 1L, delta / IAI_BUCKET_STEP_MS);
-      buckets[bucket]++;
+      if (buckets != null) {
+        int bucket = (int) Math.min(IAI_BUCKET_COUNT - 1L, delta / IAI_BUCKET_STEP_MS);
+        buckets[bucket]++;
+      }
     }
     double mean = sum / intervalCount;
     double sqDiffSum = 0.0;
@@ -164,7 +221,8 @@ public final class L119BehaviorFingerprintExtractor {
       sqDiffSum += diff * diff;
     }
     double variance = sqDiffSum / intervalCount;
-    double entropy = computeShannonEntropy(buckets, intervalCount);
+    double entropy =
+        buckets != null ? computeShannonEntropy(buckets, intervalCount) : Double.NaN;
     return new IaiStats(mean, variance, entropy);
   }
 

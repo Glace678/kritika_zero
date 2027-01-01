@@ -11,11 +11,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -25,11 +27,19 @@ import java.util.Objects;
 import org.jfzr.forensics.L119BehaviorFingerprintExtractor.ActionEvent;
 
 public final class L119ReadOnlySnapshotReader {
-  private static final DateTimeFormatter SQLITE_SECONDS_FMT =
-      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-  private static final DateTimeFormatter SQLITE_MILLIS_FMT =
-      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+  public static final String ACTION_ITEM_ACQUIRED_LEGACY = "ITEM_ACQUIRED_LEGACY";
+
+  private static final DateTimeFormatter SQLITE_FLEXIBLE_FMT =
+      new DateTimeFormatterBuilder()
+          .appendPattern("yyyy-MM-dd HH:mm:ss")
+          .optionalStart()
+          .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+          .optionalEnd()
+          .toFormatter();
   private static final long EPOCH_MILLIS_THRESHOLD = 1_000_000_000_000L;
+  private static final int MAX_SIGNED_LONG_DIGITS = 19;
+  private static final long MAX_SECONDS_FOR_MILLIS = Long.MAX_VALUE / 1000L;
+  private static final ZoneOffset PRODUCTION_DUNGEON_OFFSET = ZoneOffset.ofHours(8);
 
   private static final String SQL_TABLE_EXISTS =
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1";
@@ -61,9 +71,53 @@ public final class L119ReadOnlySnapshotReader {
 
   private L119ReadOnlySnapshotReader() {}
 
-  public record AccountTelemetry(long accountId, List<ActionEvent> events) {
+  public enum TimestampResolution {
+    MILLISECOND_LEVEL,
+    SECOND_LEVEL
+  }
+
+  public record SnapshotReadConfig(
+      ZoneOffset dungeonEntryOffset,
+      ZoneOffset questHistoryOffset,
+      ZoneOffset tradeSessionOffset,
+      boolean includeLegacyMerchantSaleTimestamp,
+      boolean deduplicateIdenticalQuestTimestamps) {
+    public SnapshotReadConfig {
+      Objects.requireNonNull(dungeonEntryOffset, "dungeonEntryOffset must not be null");
+      Objects.requireNonNull(questHistoryOffset, "questHistoryOffset must not be null");
+      Objects.requireNonNull(tradeSessionOffset, "tradeSessionOffset must not be null");
+    }
+
+    public static SnapshotReadConfig productionDefaults() {
+      return new SnapshotReadConfig(
+          PRODUCTION_DUNGEON_OFFSET, ZoneOffset.UTC, ZoneOffset.UTC, false, true);
+    }
+  }
+
+  public record ReadDiagnostics(
+      long skippedInvalidTimestamps,
+      long skippedMerchantSaleRows,
+      long deduplicatedQuestCompleteEvents) {
+    public static final ReadDiagnostics EMPTY = new ReadDiagnostics(0L, 0L, 0L);
+
+    public ReadDiagnostics {
+      if (skippedInvalidTimestamps < 0L
+          || skippedMerchantSaleRows < 0L
+          || deduplicatedQuestCompleteEvents < 0L) {
+        throw new IllegalArgumentException("Diagnostic counts must not be negative");
+      }
+    }
+  }
+
+  public record AccountTelemetry(
+      long accountId, List<ActionEvent> events, TimestampResolution resolution) {
     public AccountTelemetry {
       events = List.copyOf(Objects.requireNonNull(events, "events must not be null"));
+      Objects.requireNonNull(resolution, "resolution must not be null");
+    }
+
+    public AccountTelemetry(long accountId, List<ActionEvent> events) {
+      this(accountId, events, TimestampResolution.SECOND_LEVEL);
     }
   }
 
@@ -81,33 +135,63 @@ public final class L119ReadOnlySnapshotReader {
   }
 
   public record SnapshotData(
-      Map<Long, AccountTelemetry> accountTelemetry, List<TransferEdge> transferEdges) {
+      Map<Long, AccountTelemetry> accountTelemetry,
+      List<TransferEdge> transferEdges,
+      TimestampResolution resolution,
+      ReadDiagnostics diagnostics) {
     public SnapshotData {
       accountTelemetry =
           Map.copyOf(Objects.requireNonNull(accountTelemetry, "accountTelemetry must not be null"));
       transferEdges =
           List.copyOf(Objects.requireNonNull(transferEdges, "transferEdges must not be null"));
+      Objects.requireNonNull(resolution, "resolution must not be null");
+      Objects.requireNonNull(diagnostics, "diagnostics must not be null");
+    }
+
+    public SnapshotData(
+        Map<Long, AccountTelemetry> accountTelemetry, List<TransferEdge> transferEdges) {
+      this(accountTelemetry, transferEdges, TimestampResolution.SECOND_LEVEL, ReadDiagnostics.EMPTY);
+    }
+  }
+
+  private static final class DiagnosticsAccumulator {
+    private long skippedInvalidTimestamps;
+    private long skippedMerchantSaleRows;
+    private long deduplicatedQuestCompleteEvents;
+
+    private ReadDiagnostics snapshot() {
+      return new ReadDiagnostics(
+          skippedInvalidTimestamps, skippedMerchantSaleRows, deduplicatedQuestCompleteEvents);
     }
   }
 
   public static SnapshotData readSnapshot(Connection connection) throws SQLException {
+    return readSnapshot(connection, SnapshotReadConfig.productionDefaults());
+  }
+
+  public static SnapshotData readSnapshot(Connection connection, SnapshotReadConfig config)
+      throws SQLException {
+    Objects.requireNonNull(config, "config must not be null");
     verifyQueryOnly(connection);
     if (!tableExists(connection, "game_character")) {
-      return new SnapshotData(Map.of(), List.of());
+      return new SnapshotData(
+          Map.of(), List.of(), TimestampResolution.SECOND_LEVEL, ReadDiagnostics.EMPTY);
     }
+    DiagnosticsAccumulator diagnostics = new DiagnosticsAccumulator();
     Map<Long, List<ActionEvent>> eventsByAccount = new LinkedHashMap<>();
     if (tableExists(connection, "character_dungeon_entry")) {
-      readDungeonEntries(connection, eventsByAccount);
+      readDungeonEntries(connection, config, eventsByAccount, diagnostics);
     }
     if (tableExists(connection, "character_quest_history")) {
-      readQuestHistory(connection, eventsByAccount);
+      readQuestHistory(connection, config, eventsByAccount, diagnostics);
     }
     if (tableExists(connection, "track2_merchant_sale")) {
-      readMerchantSales(connection, eventsByAccount);
+      readMerchantSales(connection, config, eventsByAccount, diagnostics);
     }
-    List<TransferEdge> transfers = readTransferEdges(connection);
+    List<TransferEdge> transfers = readTransferEdges(connection, config, diagnostics);
     Map<Long, AccountTelemetry> telemetry = buildTelemetryMap(eventsByAccount);
-    return new SnapshotData(telemetry, transfers);
+    return new SnapshotData(
+        telemetry, transfers, TimestampResolution.SECOND_LEVEL, diagnostics.snapshot());
   }
 
   public static void verifyQueryOnly(Connection connection) throws SQLException {
@@ -133,61 +217,103 @@ public final class L119ReadOnlySnapshotReader {
   }
 
   private static void readDungeonEntries(
-      Connection connection, Map<Long, List<ActionEvent>> eventsByAccount) throws SQLException {
+      Connection connection,
+      SnapshotReadConfig config,
+      Map<Long, List<ActionEvent>> eventsByAccount,
+      DiagnosticsAccumulator diagnostics)
+      throws SQLException {
     try (PreparedStatement ps = connection.prepareStatement(SQL_DUNGEON_ENTRIES);
         ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
         long accountId = rs.getLong(1);
-        addEventIfValid(
-            eventsByAccount,
-            accountId,
-            rs.getString(2),
-            L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER);
+        long ts = parseWithDiagnostics(rs.getString(2), config.dungeonEntryOffset(), diagnostics);
+        appendEvent(
+            eventsByAccount, accountId, ts, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER);
       }
     }
   }
 
   private static void readQuestHistory(
-      Connection connection, Map<Long, List<ActionEvent>> eventsByAccount) throws SQLException {
+      Connection connection,
+      SnapshotReadConfig config,
+      Map<Long, List<ActionEvent>> eventsByAccount,
+      DiagnosticsAccumulator diagnostics)
+      throws SQLException {
+    ZoneOffset offset = config.questHistoryOffset();
     try (PreparedStatement ps = connection.prepareStatement(SQL_QUEST_HISTORY);
         ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
         long accountId = rs.getLong(1);
-        addEventIfValid(
+        long acceptedMs = parseWithDiagnostics(rs.getString(2), offset, diagnostics);
+        long completedMs = parseWithDiagnostics(rs.getString(3), offset, diagnostics);
+        long submittedMs = parseWithDiagnostics(rs.getString(4), offset, diagnostics);
+        appendEvent(
             eventsByAccount,
             accountId,
-            rs.getString(2),
+            acceptedMs,
             L119BehaviorFingerprintExtractor.ACTION_QUEST_ACCEPT);
-        addEventIfValid(
-            eventsByAccount,
-            accountId,
-            rs.getString(3),
-            L119BehaviorFingerprintExtractor.ACTION_QUEST_COMPLETE);
-        addEventIfValid(
-            eventsByAccount,
-            accountId,
-            rs.getString(4),
-            L119BehaviorFingerprintExtractor.ACTION_QUEST_SUBMIT);
+        appendQuestCompletionEvents(
+            eventsByAccount, accountId, completedMs, submittedMs, config, diagnostics);
       }
     }
+  }
+
+  private static void appendQuestCompletionEvents(
+      Map<Long, List<ActionEvent>> eventsByAccount,
+      long accountId,
+      long completedMs,
+      long submittedMs,
+      SnapshotReadConfig config,
+      DiagnosticsAccumulator diagnostics) {
+    boolean duplicated =
+        config.deduplicateIdenticalQuestTimestamps()
+            && completedMs >= 0L
+            && submittedMs >= 0L
+            && completedMs == submittedMs;
+    if (duplicated) {
+      diagnostics.deduplicatedQuestCompleteEvents++;
+      appendEvent(
+          eventsByAccount,
+          accountId,
+          submittedMs,
+          L119BehaviorFingerprintExtractor.ACTION_QUEST_SUBMIT);
+      return;
+    }
+    appendEvent(
+        eventsByAccount,
+        accountId,
+        completedMs,
+        L119BehaviorFingerprintExtractor.ACTION_QUEST_COMPLETE);
+    appendEvent(
+        eventsByAccount,
+        accountId,
+        submittedMs,
+        L119BehaviorFingerprintExtractor.ACTION_QUEST_SUBMIT);
   }
 
   private static void readMerchantSales(
-      Connection connection, Map<Long, List<ActionEvent>> eventsByAccount) throws SQLException {
+      Connection connection,
+      SnapshotReadConfig config,
+      Map<Long, List<ActionEvent>> eventsByAccount,
+      DiagnosticsAccumulator diagnostics)
+      throws SQLException {
     try (PreparedStatement ps = connection.prepareStatement(SQL_MERCHANT_SALES);
         ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
+        if (!config.includeLegacyMerchantSaleTimestamp()) {
+          diagnostics.skippedMerchantSaleRows++;
+          continue;
+        }
         long accountId = rs.getLong(1);
-        addEventIfValid(
-            eventsByAccount,
-            accountId,
-            rs.getString(2),
-            L119BehaviorFingerprintExtractor.ACTION_MERCHANT_SALE);
+        long ts = parseWithDiagnostics(rs.getString(2), ZoneOffset.UTC, diagnostics);
+        appendEvent(eventsByAccount, accountId, ts, ACTION_ITEM_ACQUIRED_LEGACY);
       }
     }
   }
 
-  private static List<TransferEdge> readTransferEdges(Connection connection) throws SQLException {
+  private static List<TransferEdge> readTransferEdges(
+      Connection connection, SnapshotReadConfig config, DiagnosticsAccumulator diagnostics)
+      throws SQLException {
     if (!tableExists(connection, "trade_sessions")
         || !tableExists(connection, "trade_escrow_currency")) {
       return List.of();
@@ -196,7 +322,7 @@ public final class L119ReadOnlySnapshotReader {
     try (PreparedStatement ps = connection.prepareStatement(SQL_TRADE_TRANSFERS);
         ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
-        TransferEdge edge = parseTransferEdge(rs);
+        TransferEdge edge = parseTransferEdge(rs, config.tradeSessionOffset(), diagnostics);
         if (edge != null) {
           edges.add(edge);
         }
@@ -206,7 +332,8 @@ public final class L119ReadOnlySnapshotReader {
     return edges;
   }
 
-  private static TransferEdge parseTransferEdge(ResultSet rs) throws SQLException {
+  private static TransferEdge parseTransferEdge(
+      ResultSet rs, ZoneOffset tradeOffset, DiagnosticsAccumulator diagnostics) throws SQLException {
     String tradeId = rs.getString("trade_id");
     long initiatorId = rs.getLong("initiator_id");
     long partnerId = rs.getLong("partner_id");
@@ -224,7 +351,7 @@ public final class L119ReadOnlySnapshotReader {
     } else {
       return null;
     }
-    long timestampMs = parseTimestampMs(rs.getString("updated_at"));
+    long timestampMs = parseWithDiagnostics(rs.getString("updated_at"), tradeOffset, diagnostics);
     if (timestampMs < 0L) {
       return null;
     }
@@ -239,26 +366,41 @@ public final class L119ReadOnlySnapshotReader {
     for (Map.Entry<Long, List<ActionEvent>> entry : eventsByAccount.entrySet()) {
       List<ActionEvent> list = entry.getValue();
       list.sort(Comparator.comparingLong(ActionEvent::timestampMs));
-      result.put(entry.getKey(), new AccountTelemetry(entry.getKey(), list));
+      result.put(
+          entry.getKey(),
+          new AccountTelemetry(entry.getKey(), list, TimestampResolution.SECOND_LEVEL));
     }
     return result;
   }
 
-  private static void addEventIfValid(
+  private static long parseWithDiagnostics(
+      String rawTimestamp, ZoneOffset naiveOffset, DiagnosticsAccumulator diagnostics) {
+    long ts = parseTimestampMs(rawTimestamp, naiveOffset);
+    if (ts < 0L && rawTimestamp != null && !rawTimestamp.isBlank()) {
+      diagnostics.skippedInvalidTimestamps++;
+    }
+    return ts;
+  }
+
+  private static void appendEvent(
       Map<Long, List<ActionEvent>> eventsByAccount,
       long accountId,
-      String rawTimestamp,
+      long timestampMs,
       String actionCode) {
-    long ts = parseTimestampMs(rawTimestamp);
-    if (ts < 0L) {
+    if (timestampMs < 0L) {
       return;
     }
     eventsByAccount
         .computeIfAbsent(accountId, ignored -> new ArrayList<>())
-        .add(new ActionEvent(ts, actionCode));
+        .add(new ActionEvent(timestampMs, actionCode));
   }
 
   static long parseTimestampMs(String raw) {
+    return parseTimestampMs(raw, ZoneOffset.UTC);
+  }
+
+  static long parseTimestampMs(String raw, ZoneOffset naiveOffset) {
+    Objects.requireNonNull(naiveOffset, "naiveOffset must not be null");
     if (raw == null) {
       return -1L;
     }
@@ -267,21 +409,41 @@ public final class L119ReadOnlySnapshotReader {
       return -1L;
     }
     if (isAsciiDigits(trimmed)) {
-      long numeric = Long.parseLong(trimmed);
-      return numeric >= EPOCH_MILLIS_THRESHOLD ? numeric : numeric * 1000L;
+      return parseNumericTimestampMs(trimmed);
     }
     try {
-      return Instant.parse(trimmed).toEpochMilli();
-    } catch (DateTimeParseException ignored) {
-      return parseSqliteDateTime(trimmed);
+      return OffsetDateTime.parse(trimmed).toInstant().toEpochMilli();
+    } catch (DateTimeParseException | ArithmeticException ignored) {
+      return parseSqliteDateTime(trimmed, naiveOffset);
     }
   }
 
-  private static long parseSqliteDateTime(String text) {
+  private static long parseNumericTimestampMs(String digits) {
+    if (digits.length() > MAX_SIGNED_LONG_DIGITS) {
+      return -1L;
+    }
+    long numeric;
     try {
-      DateTimeFormatter fmt = text.contains(".") ? SQLITE_MILLIS_FMT : SQLITE_SECONDS_FMT;
-      return LocalDateTime.parse(text, fmt).toInstant(ZoneOffset.UTC).toEpochMilli();
-    } catch (DateTimeParseException ignored) {
+      numeric = Long.parseLong(digits);
+    } catch (NumberFormatException ignored) {
+      return -1L;
+    }
+    if (numeric < 0L) {
+      return -1L;
+    }
+    if (numeric >= EPOCH_MILLIS_THRESHOLD) {
+      return numeric;
+    }
+    if (numeric > MAX_SECONDS_FOR_MILLIS) {
+      return -1L;
+    }
+    return numeric * 1000L;
+  }
+
+  private static long parseSqliteDateTime(String text, ZoneOffset naiveOffset) {
+    try {
+      return LocalDateTime.parse(text, SQLITE_FLEXIBLE_FMT).toInstant(naiveOffset).toEpochMilli();
+    } catch (DateTimeParseException | ArithmeticException ignored) {
       return -1L;
     }
   }
