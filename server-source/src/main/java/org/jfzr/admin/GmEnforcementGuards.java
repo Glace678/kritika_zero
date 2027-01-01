@@ -208,6 +208,65 @@ final class GmEnforcementGuards {
     return hasRole(connection, normalizedIssuer, "GM_OPERATOR");
   }
 
+  static String findProtectedActiveBanIssuer(
+      Connection connection, AdminAuth.Login user, String targetType, String targetValue)
+      throws SQLException {
+    if (targetType == null
+        || targetValue == null
+        || targetValue.isBlank()
+        || !tableExists(connection, "p9_fairplay_bans")) {
+      return null;
+    }
+    String type = targetType.strip().toUpperCase(Locale.ROOT);
+    String trimmed = targetValue.strip();
+    long currentTime = now();
+    if ("IP".equals(type)) {
+      return findProtectedActiveIpBanIssuer(connection, user, trimmed, currentTime);
+    }
+    if (!"ACCOUNT".equals(type) && !"CHARACTER".equals(type)) {
+      return null;
+    }
+    var activeRows =
+        rows(
+            connection,
+            "SELECT actor FROM p9_fairplay_bans WHERE active=1 AND target_type=? "
+                + "AND LOWER(target_value)=? AND (expires_at=0 OR expires_at>?) ORDER BY id DESC",
+            type,
+            trimmed.toLowerCase(Locale.ROOT),
+            currentTime);
+    for (var row : activeRows) {
+      String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+      if (!canOperatorUnban(connection, user, issuer)) {
+        return issuer;
+      }
+    }
+    return null;
+  }
+
+  private static String findProtectedActiveIpBanIssuer(
+      Connection connection, AdminAuth.Login user, String ipTarget, long currentTime)
+      throws SQLException {
+    InetAddress targetAddr = parseIpLiteral(ipTarget);
+    var activeRows =
+        rows(
+            connection,
+            "SELECT target_value, actor FROM p9_fairplay_bans "
+                + "WHERE active=1 AND target_type='IP' AND (expires_at=0 OR expires_at>?) "
+                + "ORDER BY id DESC",
+            currentTime);
+    for (var row : activeRows) {
+      Object rawTarget = row.get("target_value");
+      if (rawTarget == null || !matchesIpAddress(String.valueOf(rawTarget), ipTarget, targetAddr)) {
+        continue;
+      }
+      String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+      if (!canOperatorUnban(connection, user, issuer)) {
+        return issuer;
+      }
+    }
+    return null;
+  }
+
   private static boolean hasRole(
       Connection connection, String normalizedAccount, String role) throws SQLException {
     if (scalar(
