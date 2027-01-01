@@ -194,21 +194,67 @@ public final class StageLobbyStateStore {
   }
 
   public static void observeSession(Session session) {
-    if (session != null && session.characterId() > 0) {
-      TRACKED_HOST_SESSIONS.put(session.characterId(), session);
+    if (session == null || session.characterId() <= 0) {
+      return;
     }
+    if (isInactiveSession(session)) {
+      forgetSession(session.characterId());
+      return;
+    }
+    TRACKED_HOST_SESSIONS.put(session.characterId(), session);
   }
 
   public static void forgetSession(int characterId) {
     if (characterId > 0) {
       TRACKED_HOST_SESSIONS.remove(characterId);
       VILLAGE_DPS_WARN_AT.remove(characterId);
+      RECHALLENGE_LOCKS.remove(characterId);
       unregisterSpectator(characterId);
     }
   }
 
   public static boolean isHostSessionTracked(int characterId) {
-    return characterId > 0 && TRACKED_HOST_SESSIONS.containsKey(characterId);
+    if (characterId <= 0) {
+      return false;
+    }
+    Session host = TRACKED_HOST_SESSIONS.get(characterId);
+    if (host == null) {
+      return false;
+    }
+    if (isInactiveSession(host)) {
+      forgetSession(characterId);
+      return false;
+    }
+    return true;
+  }
+
+  public static boolean hasRechallengeLock(int characterId) {
+    return characterId > 0 && RECHALLENGE_LOCKS.containsKey(characterId);
+  }
+
+  public static int sweepInactiveSessions() {
+    int removed = 0;
+    for (Map.Entry<Integer, Session> entry : TRACKED_HOST_SESSIONS.entrySet()) {
+      if (isInactiveSession(entry.getValue())) {
+        forgetSession(entry.getKey());
+        removed++;
+      }
+    }
+    for (Map.Entry<Integer, Session> entry : SPECTATOR_SESSIONS.entrySet()) {
+      if (isInactiveSession(entry.getValue())) {
+        forgetSession(entry.getKey());
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  private static boolean isInactiveSession(Session session) {
+    if (session == null || session.isRevoked()) {
+      return true;
+    }
+    Channel channel = session.channel();
+    return channel != null && !channel.isActive();
   }
 
   public static Set<Integer> spectatorsForRoom(long roomNumber) {
@@ -216,7 +262,16 @@ public final class StageLobbyStateStore {
     if (ids == null || ids.isEmpty()) {
       return Set.of();
     }
-    return Set.copyOf(ids);
+    Set<Integer> active = new LinkedHashSet<>();
+    for (Integer id : List.copyOf(ids)) {
+      Session session = SPECTATOR_SESSIONS.get(id);
+      if (session != null && isInactiveSession(session)) {
+        forgetSession(id);
+        continue;
+      }
+      active.add(id);
+    }
+    return Set.copyOf(active);
   }
 
   public static List<Session> spectatorSessionsForRoom(long roomNumber) {
@@ -227,10 +282,12 @@ public final class StageLobbyStateStore {
     List<Session> active = new ArrayList<>();
     for (Integer id : List.copyOf(ids)) {
       Session session = SPECTATOR_SESSIONS.get(id);
-      if (session == null
-          || session.isRevoked()
-          || (session.channel() != null && !session.channel().isActive())) {
+      if (session == null) {
         unregisterSpectator(id);
+        continue;
+      }
+      if (isInactiveSession(session)) {
+        forgetSession(id);
         continue;
       }
       active.add(session);
@@ -1242,10 +1299,11 @@ public final class StageLobbyStateStore {
     if (host == null) {
       return isOnlineSession(clientSession);
     }
-    if (host.isRevoked() || host.villageEntry() || isInTownScene(host)) {
+    if (isInactiveSession(host)) {
+      forgetSession(hostCharacterId);
       return true;
     }
-    return host.channel() != null && !host.channel().isActive();
+    return host.villageEntry() || isInTownScene(host);
   }
 
   static Packet buildWatchLoadEndPacket(int hostCharacterId) {
@@ -1344,6 +1402,7 @@ public final class StageLobbyStateStore {
   }
 
   public static int purgeExpiredWatchableRooms(P12WaveStateDao dao, long nowMs) {
+    sweepInactiveSessions();
     if (dao == null || dao.database() == null) {
       return 0;
     }
