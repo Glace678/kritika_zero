@@ -176,6 +176,16 @@ public final class SequentialMonitor {
     recordChannel(Metric.YIELD, goldRate);
   }
 
+  public void addExtremeMotionOnly(String profession) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
+      throw new IllegalStateException("Start a separately budgeted class epoch");
+    }
+    count++;
+    int motionIdx = Metric.MOTION.ordinal();
+    minus[motionIdx].add(false, count);
+    plus[motionIdx].add(true, count);
+  }
+
   public void recordExtremeMotionTail(String profession) {
     if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
       throw new IllegalStateException("Start a separately budgeted class epoch");

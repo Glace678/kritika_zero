@@ -66,6 +66,7 @@ public final class ObservationStream {
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
     } else {
+      syncReanchorNanos();
       droppedFrames++;
     }
     return update;
@@ -83,6 +84,7 @@ public final class ObservationStream {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
+      syncReanchorNanos();
       droppedFrames++;
     }
     return update;
@@ -93,17 +95,25 @@ public final class ObservationStream {
   }
 
   public Optional<Innovation> observeMotionOnly(Frame frame) {
+    return observeMotionOnly(frame, 0.0);
+  }
+
+  public Optional<Innovation> observeMotionOnly(Frame frame, double authorizedSpeedLimit) {
     if (monitor.observations() == SequentialMonitor.HORIZON) {
       throw new IllegalStateException("Exhausted error budget");
     }
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
-    Optional<Innovation> update = filter.observe(frame);
+    Optional<Innovation> update =
+        authorizedSpeedLimit > 0.0
+            ? filter.observe(frame, authorizedSpeedLimit)
+            : filter.observe(frame);
     if (update.isPresent()) {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance());
     } else {
+      syncReanchorNanos();
       droppedFrames++;
     }
     return update;
@@ -122,9 +132,17 @@ public final class ObservationStream {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
+      syncReanchorNanos();
       droppedFrames++;
     }
     return update;
+  }
+
+  private void syncReanchorNanos() {
+    long filterNanos = filter.previousNanos();
+    if (filterNanos > lastEventNanos) {
+      lastEventNanos = filterNanos;
+    }
   }
 
   public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {
