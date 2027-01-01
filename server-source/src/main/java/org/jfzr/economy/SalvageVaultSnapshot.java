@@ -42,6 +42,7 @@ final class SalvageVaultSnapshot {
   private static final Set<String> LEGACY_COLUMNS = Set.of(LEGACY_FIELDS.split(","));
   private static final Set<String> KNOWN_CASCADE =
       Set.of("solo_enhance_blessing", "economy_enhance_pity", "p3_worn", "p3_dye");
+  private static final List<String> UNSUPPORTED_DYE_WEAR_TABLES = List.of("p3_worn", "p3_dye");
   private static final List<TableRef> UNSUPPORTED_EXTENSION_TABLES = List.of(
       new TableRef("p12_item_star_engrave", "item_row_id"),
       new TableRef("p12_item_star_engrave_pieces", "item_row_id"),
@@ -157,6 +158,33 @@ final class SalvageVaultSnapshot {
     }
   }
 
+  static boolean hasCapacity(Connection connection, long owner, int need) throws SQLException {
+    if (need <= 0) {
+      return false;
+    }
+    if (!StockIdentity.table(connection, "p14_salvage_recovery")) {
+      return need <= CAPACITY;
+    }
+    long existing = count(connection, "SELECT count(*) FROM p14_salvage_recovery WHERE character_id=?", owner);
+    return need <= CAPACITY - existing;
+  }
+
+  static boolean hasUnsupportedExtensionState(Connection connection, long instanceId) throws SQLException {
+    for (String related : UNSUPPORTED_DYE_WEAR_TABLES) {
+      String reference = "SELECT count(*) FROM " + related + " WHERE instance=?";
+      if (StockIdentity.table(connection, related) && count(connection, reference, instanceId) != 0) {
+        return true;
+      }
+    }
+    for (TableRef ref : UNSUPPORTED_EXTENSION_TABLES) {
+      String reference = "SELECT count(*) FROM " + ref.table() + " WHERE " + ref.idColumn() + "=?";
+      if (StockIdentity.table(connection, ref.table()) && count(connection, reference, instanceId) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static void ensureCapacity(Connection connection, long owner, int next) throws SQLException {
     long existing = count(connection, "SELECT count(*) FROM p14_salvage_recovery WHERE character_id=?", owner);
     if (next <= 0 || existing + next > CAPACITY) {
@@ -185,7 +213,7 @@ final class SalvageVaultSnapshot {
         || inMerchantEscrow(connection, uid)) {
       throw new IllegalArgumentException("Item is not available for a single-owner recovery snapshot");
     }
-    for (String related : List.of("p3_worn", "p3_dye")) {
+    for (String related : UNSUPPORTED_DYE_WEAR_TABLES) {
       String reference = "SELECT count(*) FROM " + related + " WHERE instance=?";
       if (StockIdentity.table(connection, related) && count(connection, reference, id) != 0) {
         throw new IllegalArgumentException("Dye or wear relations are not recoverable yet");
