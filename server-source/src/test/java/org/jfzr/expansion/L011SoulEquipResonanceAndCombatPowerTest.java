@@ -80,6 +80,7 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
         StageCombatPowerCalculator cpCalc = new StageCombatPowerCalculator(db);
         EquipmentSnapshot emptyEquip = new EquipmentSnapshot(OWNER_ID, List.of(), "empty-v1");
 
+        testGradeBaseStatsMonotonicityAndAliases();
         testMultiSlotEquipAndResonanceZeroError(db, statusCalc, cpCalc, emptyEquip);
         testUniquenessAndBoundsGuards(db, statusCalc, cpCalc, emptyEquip);
         testEnhanceOptionUnequipPageSwitchAndRollback(
@@ -91,6 +92,55 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
       L011SoulBonusCache.invalidateAll();
       deleteRecursive(tmpDir);
     }
+  }
+
+  private static void testGradeBaseStatsMonotonicityAndAliases() {
+    String[] orderedGrades = {"LOW", "MIDDLE", "HIGH", "RARE", "LEGEND", "MYTH"};
+    double[] expectedAtk = {40.0, 80.0, 110.0, 140.0, 220.0, 320.0};
+    double[] expectedCrit = {20.0, 40.0, 55.0, 70.0, 110.0, 160.0};
+    double prevAtk = 0.0;
+    double prevCrit = 0.0;
+    for (int i = 0; i < orderedGrades.length; i++) {
+      String grade = orderedGrades[i];
+      Map<String, Double> stats = L011SoulPassiveBonusEngine.gradeBaseStats(grade);
+      double atk = stats.getOrDefault("AttackPower", 0.0);
+      double crit = stats.getOrDefault("CriticalRating", 0.0);
+      checkApprox(atk, expectedAtk[i], grade + " AttackPower");
+      checkApprox(crit, expectedCrit[i], grade + " CriticalRating");
+      check(atk > prevAtk, grade + " AttackPower must strictly increase over previous tier");
+      check(crit > prevCrit, grade + " CriticalRating must strictly increase over previous tier");
+      prevAtk = atk;
+      prevCrit = crit;
+    }
+
+    Map<String, Double> lowStats = L011SoulPassiveBonusEngine.gradeBaseStats("LOW");
+    Map<String, Double> middleStats = L011SoulPassiveBonusEngine.gradeBaseStats("MIDDLE");
+    Map<String, Double> highStats = L011SoulPassiveBonusEngine.gradeBaseStats("HIGH");
+    Map<String, Double> rareStats = L011SoulPassiveBonusEngine.gradeBaseStats("RARE");
+    Map<String, Double> legendStats = L011SoulPassiveBonusEngine.gradeBaseStats("LEGEND");
+    Map<String, Double> mythStats = L011SoulPassiveBonusEngine.gradeBaseStats("MYTH");
+
+    check(highStats.get("AttackPower") > middleStats.get("AttackPower"), "HIGH AttackPower > MIDDLE");
+    check(highStats.get("CriticalRating") > middleStats.get("CriticalRating"), "HIGH CriticalRating > MIDDLE");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("LEGENDARY").equals(legendStats), "LEGENDARY == LEGEND");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("EPIC").equals(legendStats), "EPIC == LEGEND");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("MYTHIC").equals(mythStats), "MYTHIC == MYTH");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("UNIQUE").equals(rareStats), "UNIQUE == RARE");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("UNCOMMON").equals(middleStats), "UNCOMMON == MIDDLE");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("MAGIC").equals(middleStats), "MAGIC == MIDDLE");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("NORMAL").equals(lowStats), "NORMAL == LOW");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("COMMON").equals(lowStats), "COMMON == LOW");
+
+    // 大小写混合与前后空白归一化
+    check(L011SoulPassiveBonusEngine.gradeBaseStats(" high ").equals(highStats), "mixed-case high");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("Legendary").equals(legendStats), "mixed-case Legendary");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("Mythic").equals(mythStats), "mixed-case Mythic");
+
+    // 未知/空/null 品阶安全降级至 LOW 而不抛异常
+    check(L011SoulPassiveBonusEngine.gradeBaseStats(null).equals(lowStats), "null falls back to LOW");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("").equals(lowStats), "empty falls back to LOW");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("   ").equals(lowStats), "blank falls back to LOW");
+    check(L011SoulPassiveBonusEngine.gradeBaseStats("UNKNOWN_CUSTOM").equals(lowStats), "unknown falls back to LOW");
   }
 
   private static void testMultiSlotEquipAndResonanceZeroError(
