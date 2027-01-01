@@ -6,9 +6,15 @@
 package org.jfzr.expansion.l016;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.expansion.l016.L016ChestLootLedger.ClaimRequest;
 import org.jfzr.expansion.l016.L016SecretRoomCoordinator.ChestOpenRequest;
+import org.jfzr.expansion.l016.L016SecretRoomCoordinator.RewardSettlementCallback;
+import org.jfzr.expansion.l016.L016StageEasterEggCatalog.ChestRule;
+import org.jfzr.expansion.l016.L016StageEasterEggCatalog.LootEntry;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.GameHandler;
@@ -31,7 +37,7 @@ public final class L016SecretRoomRouter {
   public static PartyDungeonSync.DungeonEventListener bind(
       GameHandler handler, GameContext ctx, PartyRuntimeService partyService) {
     L016SecretRoomCoordinator coordinator =
-        new L016SecretRoomCoordinator(
+        createCoordinator(
             ctx == null ? null : ctx.database(),
             partyService,
             new L016ChestLedgerStore(),
@@ -40,6 +46,57 @@ public final class L016SecretRoomRouter {
       COORDINATORS.put(handler, coordinator);
     }
     return coordinator;
+  }
+
+  public static L016SecretRoomCoordinator createCoordinator(
+      Database database,
+      PartyRuntimeService partyService,
+      L016ChestLedgerStore ledgerStore,
+      L016PartyRoomBroadcaster broadcaster) {
+    L016StageEasterEggCatalog catalog = L016StageEasterEggCatalog.load(database);
+    L016ChestLootLedger lootLedger = new L016ChestLootLedger();
+    RewardSettlementCallback defaultCallback = defaultSettlementCallback(catalog, lootLedger);
+    return new L016SecretRoomCoordinator(
+        database, partyService, ledgerStore, broadcaster, catalog, defaultCallback);
+  }
+
+  public static RewardSettlementCallback defaultSettlementCallback(
+      L016StageEasterEggCatalog catalog, L016ChestLootLedger lootLedger) {
+    L016ChestLootLedger effectiveLedger =
+        lootLedger == null ? new L016ChestLootLedger() : lootLedger;
+    return (conn, runKey, request, opener) -> {
+      String stageId = opener == null ? "" : opener.currentStage();
+      ChestRule rule =
+          catalog == null
+              ? null
+              : catalog.findChest(stageId, request.sectorId(), request.chestId());
+      List<LootEntry> drops =
+          (rule != null && rule.drops() != null && !rule.drops().isEmpty())
+              ? rule.drops()
+              : List.of(
+                  new LootEntry(request.itemId(), request.quantity(), 0L, "COMMON", 0, 1, 0.0F));
+      int sourceSerial = rule != null ? rule.sourceSerial() : 0;
+      float[] pos = opener == null ? null : opener.scenePosition();
+      float x = (pos != null && pos.length >= 3 && Float.isFinite(pos[0])) ? pos[0] : 0.0F;
+      float y = (pos != null && pos.length >= 3 && Float.isFinite(pos[1])) ? pos[1] : 0.0F;
+      float z = (pos != null && pos.length >= 3 && Float.isFinite(pos[2])) ? pos[2] : 0.0F;
+      String openerRunId = opener == null ? null : opener.dungeonRunId();
+      String lootRunId =
+          (openerRunId != null && !openerRunId.isBlank()) ? openerRunId : runKey.sharedRunKey();
+      ClaimRequest claimReq =
+          new ClaimRequest(
+              runKey.sharedRunKey(),
+              lootRunId,
+              request.sectorId(),
+              "CHEST",
+              request.chestId(),
+              opener == null ? 0L : opener.characterId(),
+              sourceSerial,
+              x,
+              y,
+              z);
+      effectiveLedger.claimAndPersistDrops(conn, claimReq, drops);
+    };
   }
 
   public static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
@@ -57,12 +114,16 @@ public final class L016SecretRoomRouter {
     return handler == null ? null : COORDINATORS.get(handler);
   }
 
-  static void handlePacket(GameHandler handler, Session session, Packet packet) {
+  public static void handlePacket(GameHandler handler, Session session, Packet packet) {
     if (handler == null || session == null || packet == null) {
       return;
     }
-    L016SecretRoomCoordinator coordinator = COORDINATORS.get(handler);
-    if (coordinator == null) {
+    handlePacket(COORDINATORS.get(handler), session, packet);
+  }
+
+  public static void handlePacket(
+      L016SecretRoomCoordinator coordinator, Session session, Packet packet) {
+    if (coordinator == null || session == null || packet == null) {
       return;
     }
     PacketReader reader = new PacketReader(packet.body());
@@ -80,9 +141,13 @@ public final class L016SecretRoomRouter {
   private static ChestOpenRequest decodeChestOpenRequest(PacketReader reader) {
     String sectorId = readLenPrefixedUtf8(reader);
     String chestId = readLenPrefixedUtf8(reader);
-    String itemId = readLenPrefixedUtf8(reader);
-    int quantity = reader.remaining() >= 4 ? (int) reader.u32() : 0;
-    return new ChestOpenRequest(sectorId, chestId, itemId, quantity);
+    // Keep wire-format compatibility by consuming legacy client itemId/quantity fields,
+    // but discard client-supplied loot values so authoritative server catalog always governs.
+    readLenPrefixedUtf8(reader);
+    if (reader.remaining() >= 4) {
+      reader.u32();
+    }
+    return new ChestOpenRequest(sectorId, chestId, "", 0);
   }
 
   private static String readLenPrefixedUtf8(PacketReader reader) {

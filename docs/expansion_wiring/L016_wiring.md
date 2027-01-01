@@ -170,12 +170,13 @@ index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
 
 - **所属扩展包**：`org.jfzr.expansion.l016`
 - **生产文件清单**（严格零修改存量共享 `.java` 文件）：
-  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SharedRunKeyResolver.java`：统一解析队伍共享运行键 `party:<partySerial>:<runId>` 与单人回退键 `solo:<dungeonRunId>`。
+  - `server-source/src/main/java/org/jfzr/expansion/l016/L016RunMembershipRegistry.java`：维护不可变组队运行键绑定（`dungeonRunId` / `characterId` → `BoundPartyRun`）与结本墓碑集合（`completedPartyRunKeys`，30 分钟单调时钟 TTL 惰性回收），阻断退队、踢人或结本后静默回退 `solo:` 键。
+  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SharedRunKeyResolver.java`：统一解析队伍共享运行键 `party:<partySerial>:<runId>` 与单人运行键 `solo:<dungeonRunId>`，结合 `L016RunMembershipRegistry` 严禁已参与组队或已结本会话回退单人键。
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016SharedRoomState.java`：无锁 CAS 暗门（`LOCKED -> UNLOCKED`）与宝箱（`LOCKED -> UNLOCKED -> CLAIMING -> CLAIMED`）状态槽及重放计数。
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016ChestLedgerStore.java`：基于 `Database.open()` 与 `WriteTxn.withFiveSecondWait(conn)` 的独立幂等表 `l016_secret_chest_ledger`。
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016PartyRoomBroadcaster.java`：跨 EventLoop 全队独立拷贝广播（暗门开启 `0xF973`、宝箱状态 `0xF974`）。
-  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomCoordinator.java`：协调 CAS 状态机、SQLite 写事务闭环、`PartyDungeonSync.assignDrop`、`FairPlayReportBridge` 风控上报与运行结束/TTL 回收。
-  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomRouter.java`：总路由注册入口（上行 `0xF971` / `0xF972`）与 `GameHandler` 生命周期绑定器。
+  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomCoordinator.java`：协调 CAS 状态机、服务端权威目录与空间坐标门控（`L016StageEasterEggCatalog`）、严格两阶段提交（阶段一仅执行 SQLite 写事务与默认掉落落库，阶段二在 `WriteTxn.commit()` 释放写锁后执行 `PartyDungeonSync.assignDrop` 与广播）、`FairPlayReportBridge` 风控上报与运行结束/TTL 回收。
+  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomRouter.java`：总路由注册入口（上行 `0xF971` / `0xF972`）与 `GameHandler` 生命周期绑定器；`bind(...)` 自动加载 `L016StageEasterEggCatalog` 并注入基于 `L016ChestLootLedger`（复用同一 `Connection` 事务）的默认掉落结算回调。
 - **红队回归测试**：
   - `server-source/src/test/java/org/jfzr/expansion/L016PartyConcurrentLootTest.java`
 
@@ -188,10 +189,12 @@ index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
 位置：`server-source/src/main/java/org/jfzr/handler/GameHandler.java`（紧接 `this.partyService = new org.jfzr.party.PartyRuntimeService(inputCtx);` 之后，约 L113）
 
 ```java
-this.partyService.setDungeonEventListener(org.jfzr.expansion.l016.L016SecretRoomRouter.bind(this, inputCtx, this.partyService));
+this.partyService.addDungeonEventListener(org.jfzr.expansion.l016.L016SecretRoomRouter.bind(this, inputCtx, this.partyService));
 ```
 
-> **多监听器注意**：`PartyRuntimeService.setDungeonEventListener` 当前仅持有单个监听器引用。若次日接线时已有其他扩展模块注册了 `DungeonEventListener`，请在接线处使用组合分发器同时转发 `onRunCompleted` 与 `onRunAborted` 给 `L016SecretRoomRouter.bind(...)` 返回的监听器；即使未转发，`L016SecretRoomCoordinator` 亦内置 30 分钟单调时钟 TTL 惰性回收作为兜底。
+> **多监听器与自动绑定说明**：
+> - `L016SecretRoomRouter.bind(handler, ctx, partyService)` 已自动加载 `L016StageEasterEggCatalog.load(ctx.database())` 并绑定默认 `L016ChestLootLedger` 同事务结算回调（写入 `l016_chest_drop_items` 并在存在 `monster_ground_loot` 时原子桥接），接线侧无需额外构造目录或回调。
+> - `PartyRuntimeService.addDungeonEventListener` 已公开支持多监听器；若接线处采用组合分发器或沿用 `setDungeonEventListener`，请务必同时转发 `onRunStarted`、`onRunCompleted` 与 `onRunAborted` 给 `L016SecretRoomRouter.bind(...)` 返回的监听器，以确保队伍成员在开本瞬间即完成不可变运行键绑定、结本时立即写入墓碑。即使个别事件未转发，首次组队解析时的懒绑定与 30 分钟单调时钟 TTL 惰性回收亦会兜底。
 
 ### 第 2 行：在 `GameHandler.bindPhaseCEAndCombatRoutes(index)` 中注册扩展路由
 
@@ -206,14 +209,14 @@ org.jfzr.expansion.l016.L016SecretRoomRouter.register(index);
 | 方向 | 常量名 | Opcode | 说明 |
 | :--- | :--- | :---: | :--- |
 | C2S | `L016SecretRoomRouter.OP_C2S_TRIGGER_SECRET_DOOR` | `0xF971` | 踩点触发密室暗门（载荷：`lenPrefixedUtf8(sectorId)`） |
-| C2S | `L016SecretRoomRouter.OP_C2S_OPEN_SECRET_CHEST` | `0xF972` | 开启密室宝箱（载荷：`sectorId`, `chestId`, `itemId`, `u32(quantity)`） |
+| C2S | `L016SecretRoomRouter.OP_C2S_OPEN_SECRET_CHEST` | `0xF972` | 开启密室宝箱（线格式兼容旧载荷 `sectorId`, `chestId`, `itemId`, `u32(quantity)`；**服务端严格忽略客户端上报的 `itemId` 与 `quantity`**，仅校验权威扇区与 `scenePosition()` 落入 `ChestRule.interactionArea` 后按 `L016StageEasterEggCatalog` 权威掉落表结算） |
 | S2C | `L016PartyRoomBroadcaster.OP_S2C_SECRET_DOOR_UNLOCKED` | `0xF973` | 全队/单人广播暗门已解锁状态 |
 | S2C | `L016PartyRoomBroadcaster.OP_S2C_SECRET_CHEST_STATE` | `0xF974` | 全队/单人广播宝箱已开启及归属快照 |
 
 ## 4. 依赖的既有 `public` 接口清单（零修改存量代码）
 
-- `org.jfzr.party.PartyRuntimeService`: `getMyPartyInfo(int)`, `dungeonSync()`, `memberIdsOf(int)`, `setDungeonEventListener(DungeonEventListener)`
-- `org.jfzr.party.PartyDungeonSync`: `snapshot(int)`, `assignDrop(int, String, String, int, int)`, `DungeonEventListener` (`onRunCompleted`, `onRunAborted`)
+- `org.jfzr.party.PartyRuntimeService`: `getMyPartyInfo(int)`, `dungeonSync()`, `memberIdsOf(int)`, `addDungeonEventListener(DungeonEventListener)`, `setDungeonEventListener(DungeonEventListener)`
+- `org.jfzr.party.PartyDungeonSync`: `snapshot(int)`, `assignDrop(int, String, String, int, int)`, `DungeonEventListener` (`onRunStarted`, `onRunCompleted`, `onRunAborted`)
 - `org.jfzr.data.Database`: `open()`
 - `org.jfzr.feature.WriteTxn`: `withFiveSecondWait(Connection)`, `commit()`, `rollback()`
 - `org.jfzr.game.GameContext`: `database()`, `sessions()`, `sendPacket(Session, Packet)`

@@ -123,28 +123,36 @@ public final class L016ChestLootLedger {
     Objects.requireNonNull(entries, "entries");
     try (Connection conn = db.open();
         WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-      ensureSchema(conn);
-      long claimId =
-          insertClaim(
-              conn,
-              req.sharedRunId(),
-              req.sectorId(),
-              req.eventType(),
-              req.targetId(),
-              req.characterId());
-      if (claimId <= 0L) {
-        txn.commit();
-        return ClaimOutcome.alreadyClaimed();
-      }
-      Set<String> groundCols = readTableColumns(conn, "monster_ground_loot");
-      boolean bridgeEnabled = !groundCols.isEmpty();
-      List<PersistedDrop> drops =
-          persistAllDrops(conn, claimId, req, entries, bridgeEnabled, groundCols);
+      ClaimOutcome outcome = claimAndPersistDrops(conn, req, entries);
       txn.commit();
-      return new ClaimOutcome(true, List.copyOf(drops));
+      return outcome;
     } catch (SQLException ex) {
       throw new IllegalStateException("L016 chest loot ledger transaction failed", ex);
     }
+  }
+
+  public ClaimOutcome claimAndPersistDrops(
+      Connection conn, ClaimRequest req, List<LootEntry> entries) throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    Objects.requireNonNull(req, "req");
+    Objects.requireNonNull(entries, "entries");
+    ensureSchema(conn);
+    long claimId =
+        insertClaim(
+            conn,
+            req.sharedRunId(),
+            req.sectorId(),
+            req.eventType(),
+            req.targetId(),
+            req.characterId());
+    if (claimId <= 0L) {
+      return ClaimOutcome.alreadyClaimed();
+    }
+    Set<String> groundCols = readTableColumns(conn, "monster_ground_loot");
+    boolean bridgeEnabled = !groundCols.isEmpty();
+    List<PersistedDrop> drops =
+        persistAllDrops(conn, claimId, req, entries, bridgeEnabled, groundCols);
+    return new ClaimOutcome(true, List.copyOf(drops));
   }
 
   private static void ensureSchema(Connection conn) throws SQLException {

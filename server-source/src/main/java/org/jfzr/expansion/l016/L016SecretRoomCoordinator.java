@@ -6,6 +6,7 @@
 package org.jfzr.expansion.l016;
 
 import java.sql.Connection;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -15,6 +16,9 @@ import org.jfzr.expansion.l016.L016SharedRoomState.ChestClaimRecord;
 import org.jfzr.expansion.l016.L016SharedRoomState.ChestState;
 import org.jfzr.expansion.l016.L016SharedRoomState.DoorState;
 import org.jfzr.expansion.l016.L016SharedRunKeyResolver.ResolvedRunKey;
+import org.jfzr.expansion.l016.L016StageEasterEggCatalog.ChestRule;
+import org.jfzr.expansion.l016.L016StageEasterEggCatalog.LootEntry;
+import org.jfzr.expansion.l016.L016StageEasterEggCatalog.Rect2D;
 import org.jfzr.fairplay.EconomyAndProtocolValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.party.PartyDungeonSync;
@@ -27,6 +31,7 @@ import org.slf4j.LoggerFactory;
 public final class L016SecretRoomCoordinator implements PartyDungeonSync.DungeonEventListener {
   private static final Logger log = LoggerFactory.getLogger(L016SecretRoomCoordinator.class);
   public static final long DEFAULT_ROOM_TTL_NS = 30L * 60_000_000_000L;
+  public static final float DEFAULT_POSITION_TOLERANCE = 4.5F;
   private static final long SWEEP_INTERVAL_NS = 60_000_000_000L;
 
   public enum DoorStatus {
@@ -69,9 +74,13 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
   private final PartyRuntimeService partyService;
   private final L016ChestLedgerStore ledgerStore;
   private final L016PartyRoomBroadcaster broadcaster;
+  private final L016StageEasterEggCatalog catalog;
+  private final RewardSettlementCallback defaultRewardCallback;
+  private final L016RunMembershipRegistry membershipRegistry;
   private final LongSupplier clockNs;
   private final LongSupplier clockMs;
   private final long roomTtlNs;
+  private final float positionTolerance;
   private final ConcurrentHashMap<String, L016SharedRoomState> rooms = new ConcurrentHashMap<>();
   private final AtomicLong lastSweepNs = new AtomicLong(0L);
 
@@ -98,20 +107,78 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
       LongSupplier clockNs,
       LongSupplier clockMs,
       long roomTtlNs) {
+    this(
+        database,
+        partyService,
+        ledgerStore,
+        broadcaster,
+        null,
+        null,
+        null,
+        clockNs,
+        clockMs,
+        roomTtlNs,
+        DEFAULT_POSITION_TOLERANCE);
+  }
+
+  public L016SecretRoomCoordinator(
+      Database database,
+      PartyRuntimeService partyService,
+      L016ChestLedgerStore ledgerStore,
+      L016PartyRoomBroadcaster broadcaster,
+      L016StageEasterEggCatalog catalog,
+      RewardSettlementCallback defaultRewardCallback) {
+    this(
+        database,
+        partyService,
+        ledgerStore,
+        broadcaster,
+        catalog,
+        defaultRewardCallback,
+        null,
+        System::nanoTime,
+        System::currentTimeMillis,
+        DEFAULT_ROOM_TTL_NS,
+        DEFAULT_POSITION_TOLERANCE);
+  }
+
+  public L016SecretRoomCoordinator(
+      Database database,
+      PartyRuntimeService partyService,
+      L016ChestLedgerStore ledgerStore,
+      L016PartyRoomBroadcaster broadcaster,
+      L016StageEasterEggCatalog catalog,
+      RewardSettlementCallback defaultRewardCallback,
+      L016RunMembershipRegistry membershipRegistry,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      long roomTtlNs,
+      float positionTolerance) {
     this.database = database;
     this.partyService = partyService;
     this.ledgerStore = ledgerStore == null ? new L016ChestLedgerStore() : ledgerStore;
     this.broadcaster = broadcaster;
+    this.catalog = catalog;
+    this.defaultRewardCallback = defaultRewardCallback;
     this.clockNs = clockNs == null ? System::nanoTime : clockNs;
     this.clockMs = clockMs == null ? System::currentTimeMillis : clockMs;
     this.roomTtlNs = roomTtlNs > 0L ? roomTtlNs : DEFAULT_ROOM_TTL_NS;
+    this.positionTolerance =
+        Float.isFinite(positionTolerance) && positionTolerance >= 0.0F
+            ? positionTolerance
+            : DEFAULT_POSITION_TOLERANCE;
+    this.membershipRegistry =
+        membershipRegistry != null
+            ? membershipRegistry
+            : new L016RunMembershipRegistry(this.clockNs, this.roomTtlNs);
   }
 
   public DoorTriggerResult triggerSecretDoor(Session session, String sectorId) {
     if (sectorId == null || sectorId.isBlank()) {
       return new DoorTriggerResult(DoorStatus.REJECTED_INVALID_INPUT, "", "", 0);
     }
-    ResolvedRunKey runKey = L016SharedRunKeyResolver.resolve(partyService, session);
+    ResolvedRunKey runKey =
+        L016SharedRunKeyResolver.resolve(partyService, session, membershipRegistry);
     if (runKey == null) {
       return new DoorTriggerResult(DoorStatus.REJECTED_NO_RUN, "", sectorId, 0);
     }
@@ -129,28 +196,117 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
 
   public ChestOpenResult openSecretChest(
       Session session, ChestOpenRequest request, RewardSettlementCallback rewardCallback) {
-    if (!isValidRequest(request)) {
+    if (!isValidRequest(request, catalog != null)) {
+      if (session != null) {
+        reportProtocolAnomaly(session, 1);
+      }
       return rejectedChest(ChestStatus.REJECTED_INVALID_INPUT, "", request, session);
     }
-    ResolvedRunKey runKey = L016SharedRunKeyResolver.resolve(partyService, session);
+    ResolvedRunKey runKey =
+        L016SharedRunKeyResolver.resolve(partyService, session, membershipRegistry);
     if (runKey == null) {
+      if (session != null) {
+        reportProtocolAnomaly(session, 1);
+      }
       return rejectedChest(ChestStatus.REJECTED_NO_RUN, "", request, session);
     }
+    ChestOpenRequest effectiveRequest = request;
+    if (catalog != null) {
+      effectiveRequest = resolveAuthoritativeRequest(session, runKey, request);
+      if (effectiveRequest == null) {
+        reportProtocolAnomaly(session, 1);
+        return rejectedChest(
+            ChestStatus.REJECTED_INVALID_INPUT, runKey.sharedRunKey(), request, session);
+      }
+    }
     L016SharedRoomState room = acquireRoom(runKey.sharedRunKey());
-    if (!room.isDoorUnlocked(request.sectorId())) {
+    if (!room.isDoorUnlocked(effectiveRequest.sectorId())) {
       reportProtocolAnomaly(session, room.incrementReplayCount(session.characterId()));
       return rejectedChest(
-          ChestStatus.REJECTED_DOOR_LOCKED, runKey.sharedRunKey(), request, session);
+          ChestStatus.REJECTED_DOOR_LOCKED, runKey.sharedRunKey(), effectiveRequest, session);
     }
-    AtomicReference<ChestState> chestSlot = room.chestSlot(request.sectorId(), request.chestId());
+    AtomicReference<ChestState> chestSlot =
+        room.chestSlot(effectiveRequest.sectorId(), effectiveRequest.chestId());
     chestSlot.compareAndSet(ChestState.LOCKED, ChestState.UNLOCKED);
     if (!chestSlot.compareAndSet(ChestState.UNLOCKED, ChestState.CLAIMING)) {
       if (chestSlot.get() == ChestState.CLAIMED) {
         reportProtocolAnomaly(session, room.incrementReplayCount(session.characterId()));
       }
-      return rejectedChest(ChestStatus.ALREADY_CLAIMED, runKey.sharedRunKey(), request, session);
+      return rejectedChest(
+          ChestStatus.ALREADY_CLAIMED, runKey.sharedRunKey(), effectiveRequest, session);
     }
-    return settleWinningClaim(session, runKey, room, chestSlot, request, rewardCallback);
+    RewardSettlementCallback effectiveCallback =
+        rewardCallback != null ? rewardCallback : defaultRewardCallback;
+    return settleWinningClaim(session, runKey, room, chestSlot, effectiveRequest, effectiveCallback);
+  }
+
+  private ChestOpenRequest resolveAuthoritativeRequest(
+      Session session, ResolvedRunKey runKey, ChestOpenRequest request) {
+    if (session == null || runKey == null || request == null) {
+      return null;
+    }
+    String stageId = session.currentStage();
+    String combatSector = session.combatSector();
+    if (stageId == null || stageId.isBlank() || combatSector == null || combatSector.isBlank()) {
+      return null;
+    }
+    if (!combatSector.equals(request.sectorId())) {
+      return null;
+    }
+    if (runKey.partyMode()
+        && runKey.stageId() != null
+        && !runKey.stageId().isBlank()
+        && !runKey.stageId().equals(stageId)) {
+      return null;
+    }
+    ChestRule rule = catalog.findChest(stageId, request.sectorId(), request.chestId());
+    if (rule == null || !isWithinInteractionArea(rule.interactionArea(), session.scenePosition())) {
+      return null;
+    }
+    LootEntry primaryDrop = selectPrimaryDrop(rule);
+    if (primaryDrop == null) {
+      return null;
+    }
+    return new ChestOpenRequest(
+        request.sectorId(), request.chestId(), primaryDrop.itemId(), primaryDrop.count());
+  }
+
+  private boolean isWithinInteractionArea(Rect2D area, float[] pos) {
+    if (area == null || pos == null || pos.length < 3) {
+      return false;
+    }
+    float x = pos[0];
+    float z = pos[2];
+    if (!Float.isFinite(x) || !Float.isFinite(z)) {
+      return false;
+    }
+    return x >= area.minX() - positionTolerance
+        && x <= area.maxX() + positionTolerance
+        && z >= area.minZ() - positionTolerance
+        && z <= area.maxZ() + positionTolerance;
+  }
+
+  public static LootEntry selectPrimaryDrop(ChestRule rule) {
+    if (rule == null || rule.drops() == null || rule.drops().isEmpty()) {
+      return null;
+    }
+    List<LootEntry> drops = rule.drops();
+    LootEntry fallback = null;
+    for (LootEntry entry : drops) {
+      if (entry == null
+          || entry.itemId() == null
+          || entry.itemId().isBlank()
+          || entry.count() <= 0) {
+        continue;
+      }
+      if (fallback == null) {
+        fallback = entry;
+      }
+      if (!"Gold".equals(entry.itemId())) {
+        return entry;
+      }
+    }
+    return fallback;
   }
 
   private ChestOpenResult settleWinningClaim(
@@ -172,20 +328,17 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
             dropId,
             lootRuleName,
             clockMs.getAsLong());
-    AtomicReference<PartyDungeonSync.DropAssignment> dropHolder = new AtomicReference<>();
     try {
+      // Phase 1: DB write transaction only (zero PartyDungeonSync lock nesting).
       L016ChestLedgerStore.InsertOutcome outcome =
           ledgerStore.insertAndSettle(
               database,
               entry,
-              conn ->
-                  executeSettlement(
-                      conn, runKey, request, session, dropId, rewardCallback, dropHolder));
+              conn -> executeDbSettlement(conn, runKey, request, session, rewardCallback));
       if (!outcome.inserted()) {
         chestSlot.set(ChestState.CLAIMED);
         return rejectedChest(ChestStatus.ALREADY_CLAIMED, runKey.sharedRunKey(), request, session);
       }
-      return finalizeClaimedChest(session, runKey, room, chestSlot, request, dropId, dropHolder.get());
     } catch (Exception ex) {
       chestSlot.compareAndSet(ChestState.CLAIMING, ChestState.UNLOCKED);
       log.warn(
@@ -196,25 +349,10 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
           ex.getMessage());
       return rejectedChest(ChestStatus.FAILED_ROLLED_BACK, runKey.sharedRunKey(), request, session);
     }
-  }
-
-  private void executeSettlement(
-      Connection conn,
-      ResolvedRunKey runKey,
-      ChestOpenRequest request,
-      Session opener,
-      String dropId,
-      RewardSettlementCallback rewardCallback,
-      AtomicReference<PartyDungeonSync.DropAssignment> dropHolder)
-      throws Exception {
-    if (conn == null || runKey == null || request == null || opener == null) {
-      throw new IllegalStateException("invalid settlement context");
-    }
-    if (rewardCallback != null) {
-      rewardCallback.settle(conn, runKey, request, opener);
-    }
-    if (runKey.partyMode() && partyService != null) {
-      PartyDungeonSync.DropAssignment assigned =
+    // Phase 2: Post-commit memory state & PartyDungeonSync drop assignment outside DB WriteTxn.
+    PartyDungeonSync.DropAssignment dropAssignment = null;
+    if (runKey.partyMode() && partyService != null && partyService.dungeonSync() != null) {
+      dropAssignment =
           partyService
               .dungeonSync()
               .assignDrop(
@@ -222,8 +360,23 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
                   dropId,
                   request.itemId(),
                   request.quantity(),
-                  opener.characterId());
-      dropHolder.set(assigned);
+                  session.characterId());
+    }
+    return finalizeClaimedChest(session, runKey, room, chestSlot, request, dropId, dropAssignment);
+  }
+
+  private void executeDbSettlement(
+      Connection conn,
+      ResolvedRunKey runKey,
+      ChestOpenRequest request,
+      Session opener,
+      RewardSettlementCallback rewardCallback)
+      throws Exception {
+    if (conn == null || runKey == null || request == null || opener == null) {
+      throw new IllegalStateException("invalid settlement context");
+    }
+    if (rewardCallback != null) {
+      rewardCallback.settle(conn, runKey, request, opener);
     }
   }
 
@@ -293,6 +446,7 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
   }
 
   private void maybeSweepExpired(long nowNs) {
+    membershipRegistry.maybeSweepExpired(nowNs);
     long previous = lastSweepNs.get();
     if (nowNs - previous < SWEEP_INTERVAL_NS) {
       return;
@@ -304,12 +458,28 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
   }
 
   @Override
+  public void onRunStarted(PartyDungeonSync.RunSnapshot run) {
+    if (run == null || run.runId() == null || run.runId().isBlank()) {
+      return;
+    }
+    membershipRegistry.bindPartyMembers(run);
+  }
+
+  @Override
   public void onRunCompleted(PartyDungeonSync.RunSnapshot run) {
+    if (run != null && run.runId() != null && !run.runId().isBlank()) {
+      membershipRegistry.bindPartyMembers(run);
+      membershipRegistry.markRunCompleted(run.partySerial(), run.runId());
+    }
     evictRun(run);
   }
 
   @Override
   public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+    if (run != null && run.runId() != null && !run.runId().isBlank()) {
+      membershipRegistry.bindPartyMembers(run);
+      membershipRegistry.markRunCompleted(run.partySerial(), run.runId());
+    }
     evictRun(run);
   }
 
@@ -344,19 +514,26 @@ public final class L016SecretRoomCoordinator implements PartyDungeonSync.Dungeon
     return ledgerStore;
   }
 
+  public L016RunMembershipRegistry membershipRegistry() {
+    return membershipRegistry;
+  }
+
   public static String buildDropId(String sharedRunKey, String sectorId, String chestId) {
     return "l016:" + sharedRunKey + ":" + sectorId + ":" + chestId;
   }
 
-  private static boolean isValidRequest(ChestOpenRequest request) {
-    return request != null
-        && request.sectorId() != null
-        && !request.sectorId().isBlank()
-        && request.chestId() != null
-        && !request.chestId().isBlank()
-        && request.itemId() != null
-        && !request.itemId().isBlank()
-        && request.quantity() > 0;
+  private static boolean isValidRequest(ChestOpenRequest request, boolean authoritativeCatalog) {
+    if (request == null
+        || request.sectorId() == null
+        || request.sectorId().isBlank()
+        || request.chestId() == null
+        || request.chestId().isBlank()) {
+      return false;
+    }
+    if (authoritativeCatalog) {
+      return true;
+    }
+    return request.itemId() != null && !request.itemId().isBlank() && request.quantity() > 0;
   }
 
   private static ChestOpenResult rejectedChest(

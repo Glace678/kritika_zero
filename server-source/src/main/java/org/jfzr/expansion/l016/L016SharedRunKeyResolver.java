@@ -31,40 +31,52 @@ public final class L016SharedRunKeyResolver {
   }
 
   public static ResolvedRunKey resolve(PartyRuntimeService partyService, Session session) {
+    return resolve(partyService, session, null);
+  }
+
+  public static ResolvedRunKey resolve(
+      PartyRuntimeService partyService, Session session, L016RunMembershipRegistry registry) {
     if (session == null || session.isRevoked() || session.characterId() <= 0) {
       return null;
     }
-    ResolvedRunKey partyKey = resolvePartyRun(partyService, session.characterId());
-    if (partyKey != null) {
-      return partyKey;
+    int characterId = session.characterId();
+    String dungeonRunId = session.dungeonRunId();
+    PartyModels.PartySnapshot party =
+        partyService == null ? null : partyService.getMyPartyInfo(characterId);
+    if (party != null) {
+      PartyDungeonSync sync = partyService.dungeonSync();
+      PartyDungeonSync.RunSnapshot snap =
+          sync == null ? null : sync.snapshot(party.partySerial());
+      if (snap != null
+          && !snap.completed()
+          && snap.runId() != null
+          && !snap.runId().isBlank()) {
+        String sharedKey = partyRunKey(party.partySerial(), snap.runId());
+        if (registry == null || !registry.isCompletedPartyRun(sharedKey)) {
+          if (registry != null) {
+            registry.bindPartyRun(characterId, dungeonRunId, party.partySerial(), snap.runId());
+            registry.bindPartyMembers(party, party.partySerial(), snap.runId());
+          }
+          return new ResolvedRunKey(
+              sharedKey,
+              true,
+              party.partySerial(),
+              snap.runId(),
+              snap.stageId() == null ? "" : snap.stageId(),
+              snap.sectorId() == null ? "" : snap.sectorId());
+        }
+      }
+      if (registry != null) {
+        String completedRunId = snap == null ? null : snap.runId();
+        registry.markDungeonRunCompleted(
+            characterId, dungeonRunId, party.partySerial(), completedRunId);
+      }
+      return null;
+    }
+    if (registry != null && registry.isBoundToPartyRun(characterId, dungeonRunId)) {
+      return null;
     }
     return resolveSoloRun(session);
-  }
-
-  private static ResolvedRunKey resolvePartyRun(
-      PartyRuntimeService partyService, int characterId) {
-    if (partyService == null) {
-      return null;
-    }
-    PartyModels.PartySnapshot party = partyService.getMyPartyInfo(characterId);
-    if (party == null) {
-      return null;
-    }
-    PartyDungeonSync sync = partyService.dungeonSync();
-    if (sync == null) {
-      return null;
-    }
-    PartyDungeonSync.RunSnapshot snap = sync.snapshot(party.partySerial());
-    if (snap == null || snap.completed() || snap.runId() == null || snap.runId().isBlank()) {
-      return null;
-    }
-    return new ResolvedRunKey(
-        partyRunKey(party.partySerial(), snap.runId()),
-        true,
-        party.partySerial(),
-        snap.runId(),
-        snap.stageId() == null ? "" : snap.stageId(),
-        snap.sectorId() == null ? "" : snap.sectorId());
   }
 
   private static ResolvedRunKey resolveSoloRun(Session session) {
