@@ -1,7 +1,7 @@
-// 【模块职责】提供账号级公会业务日签到护栏与东八区周四 06:00 业务周键适配器。
-// 【上游入口与下游输出】由 GuildSync 或扩展路由触发签到，只读复用 DailyGrants 业务日/周契约并写入隔离签到表与 p3_guild_xp。
-// 【线程模型与不变量】建表在写事务外幂等执行；签到以 (account_id, guild_id, business_day) 主键去重且不设级联删角色，防退会重进与小号删建刷经验。
-// 【安全修改指南（供人类与轻量 AI 阅读）】严禁修改 DailyTimer.java；修改边界或 SQL 后运行 org.jfzr.expansion.L005ContribAndAttendanceBoundaryTest。
+// 【模块职责】提供账号级公会业务日签到护栏与东八区周四 06:00 业务日/周适配器。
+// 【上游入口与下游输出】由 GuildSync 或扩展路由触发签到，只读复用 DailyGrants 业务日契约，联检 p3_guild_attendance 并遵守 database.solo().enabled() 写入隔离签到表与 p3_guild_xp。
+// 【线程模型与不变量】建表在写事务外幂等执行；签到以 (account_id, guild_id, business_day) 主键去重且事务内联检旧表，防双发 XP、退会重进与小号删建刷经验。
+// 【安全修改指南（供人类与轻量 AI 阅读）】严禁修改 DailyTimer.java 或 SoloGuildProgress.java；修改边界或 SQL 后运行 org.jfzr.expansion.L005ContribAndAttendanceBoundaryTest。
 
 package org.jfzr.expansion.l005;
 
@@ -137,6 +137,10 @@ public final class L005GuildAttendanceGuard {
       if (!inserted) {
         return rejected("ALREADY_ATTENDED_TODAY", member.accountId(), member.guildId(), dayKey);
       }
+      if (existsLegacyAttendance(conn, characterId, dayKey)) {
+        tx.commit();
+        return rejected("ALREADY_ATTENDED_LEGACY", member.accountId(), member.guildId(), dayKey);
+      }
       syncLegacyAttendanceIfPresent(conn, characterId, dayKey);
       addGuildXpIfPresent(conn, member.guildId(), loginXp);
       tx.commit();
@@ -148,9 +152,12 @@ public final class L005GuildAttendanceGuard {
   }
 
   private static int resolveLoginXp(Database database, int fallbackLoginXp) {
+    if (database == null || database.solo() == null || !database.solo().enabled()) {
+      return 0;
+    }
     AppearanceCatalog catalog = SoloGuildProgress.catalog(database);
     if (catalog != null) {
-      return database.solo().enabled() ? catalog.loginXp : 0;
+      return Math.max(0, catalog.loginXp);
     }
     return Math.max(0, fallbackLoginXp);
   }
@@ -162,12 +169,18 @@ public final class L005GuildAttendanceGuard {
         || !hasTable(conn, "game_guild")) {
       return null;
     }
+    String aliveFilter =
+        hasCharacterDeleteAtColumn(conn)
+            ? " AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')"
+            : "";
     String sql =
         "SELECT ch.account_id, m.guild_id "
             + "FROM game_character ch "
             + "INNER JOIN guild_member m ON m.character_id = ch.id "
             + "INNER JOIN game_guild g ON g.id = m.guild_id "
-            + "WHERE ch.id = ? AND ch.delete_at IS NULL AND ch.account_id > 0 AND g.novice = 0";
+            + "WHERE ch.id = ?"
+            + aliveFilter
+            + " AND ch.account_id > 0 AND g.novice = 0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -197,6 +210,21 @@ public final class L005GuildAttendanceGuard {
       ps.setLong(4, characterId);
       ps.setLong(5, clockNow.toEpochMilli());
       return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean existsLegacyAttendance(
+      Connection conn, long characterId, String dayKey) throws SQLException {
+    if (!hasTable(conn, "p3_guild_attendance")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM p3_guild_attendance WHERE cid = ? AND day = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, dayKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
@@ -250,6 +278,21 @@ public final class L005GuildAttendanceGuard {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
+    }
+  }
+
+  static boolean hasCharacterDeleteAtColumn(Connection conn) throws SQLException {
+    if (!hasTable(conn, "game_character")) {
+      return false;
+    }
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(game_character)")) {
+      while (rs.next()) {
+        if ("delete_at".equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

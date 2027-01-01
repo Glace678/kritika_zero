@@ -150,17 +150,19 @@ if (org.jfzr.expansion.l005.L005GuildSkillDispatcher.supports(packet.opcode())) 
 
 ## 次日一键挂载（仅需 2 行注册代码）
 
-### 第 1 行：拦截 `0xB263`（`RequestContributionRank`）并返回 `0xBE91` 贡献榜回包
+### 第 1 行：拦截 `0xB263`（`RequestContributionRank`）并返回原生 `0xC267`（`MemberInfoChangedBulkInt`）贡献榜回包
 
-在 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java` 的 `binaryRequest(...)` 中、`P12WaveRouter.tryHandle(...)` 之前插入 1 行：
+在 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java` 的 `binaryRequest(...)` 中、`P12WaveRouter.tryHandle(...)` 之前插入 1 行（或由 `P12SocialService` / `GuildCompetitionService` 委托 `fillContributionRankOverrides(...)` 填充与存量一致的 overrides 与 `PUSH_PACKETS_KEY`）：
 
 ```java
 if (org.jfzr.expansion.l005.L005GuildContributionHandler.tryHandle(game.ctx, session, packet)) { return; }
 ```
 
+> 说明：`0xBE91`（`NoticeGuildContribution`）已严格恢复为 `(PlayerId: wstring, DeltaPoint: u32)` 贡献增量推送格式（与 `L020GuildPushCodec` 一致），可通过 `L005GuildContributionHandler.encodeContributionNotice(playerId, deltaPoint)` 构造，不再承载排行榜快照。
+
 ### 第 2 行：在公会登录/在线交互入口启用账号级跨日签到护栏
 
-在 `server-source/src/main/java/org/jfzr/game/GuildSync.java` 的 `afterPacket(...)` 入口（以及需要在线跨日补偿的交互处）替换或前置 1 行：
+在 `server-source/src/main/java/org/jfzr/game/GuildSync.java` 的 `afterPacket(...)` 入口（以及需要在线跨日补偿的交互处）替换或前置 1 行（写事务内联检 `l005_guild_account_attendance` 与 `p3_guild_attendance` 防双发 XP，并严格遵守 `database.solo().enabled()` 开关）：
 
 ```java
 org.jfzr.expansion.l005.L005GuildAttendanceGuard.tryAttend(context.database(), session.characterId());
@@ -168,7 +170,7 @@ org.jfzr.expansion.l005.L005GuildAttendanceGuard.tryAttend(context.database(), s
 
 ## 配套记账调用（按业务埋点按需接入）
 
-当角色产生真实公会贡献行为时，调用带账号/角色归属校验的原子记账入口（同时更新 `guild_member.contribution` 与按东八区周四 06:00 对齐的 `guild_member_weekly_war`）：
+当角色产生真实公会贡献行为时，调用带账号/角色归属校验的原子记账入口（同时更新 `guild_member.contribution` 与 `GuildRankStore` 统一采用 `RaidInstanceService.weekKey`（UTC ISO `YYYY-Www`）口径的 `guild_member_weekly_war`）：
 
 ```java
 org.jfzr.expansion.l005.L005GuildContributionHandler.recordContribution(
