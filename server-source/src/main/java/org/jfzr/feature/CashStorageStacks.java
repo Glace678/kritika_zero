@@ -10,6 +10,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -38,13 +40,24 @@ final class CashStorageStacks {
     }
   }
 
+  private static long serialLow(long serial) {
+    return serial & 0xFFFF_FFFFL;
+  }
+
+  private static int serialHigh(long serial) {
+    return (int) (serial >>> 32);
+  }
+
   private static List<PartialStack> partialStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity, int cap)
       throws Exception {
     String expireFilter =
         hasInventoryColumn(db, "expire_time") ? " AND COALESCE(expire_time,'')=''" : "";
-    String sql = "SELECT id,slot_index,stack_count,"
-        + " ((coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295))"
+    String serialExpr = hasInventoryColumn(db, "item_serial_hi")
+        ? "((coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295))"
+        : "(item_serial&4294967295)";
+    String sql = "SELECT id,slot_index,stack_count, "
+        + serialExpr
         + " FROM character_inventory WHERE character_id=?"
         + " AND tab=? AND equipped=0 AND item_row_id=? AND item_id=? AND slot_index>=0"
         + " AND slot_index<? AND stack_count>0 AND stack_count<?"
@@ -68,10 +81,37 @@ final class CashStorageStacks {
     }
   }
 
+  static void backfillStackSerial(
+      Connection db, long stackId, long characterId, int tab,
+      int previousCount, int added, long serial) throws SQLException {
+    boolean hasSerialHi = hasInventoryColumn(db, "item_serial_hi");
+    String backfillSql = hasSerialHi
+        ? "UPDATE character_inventory SET stack_count=?,item_serial=?,item_serial_hi=?"
+            + " WHERE id=? AND character_id=? AND tab=? AND equipped=0 AND stack_count=?"
+        : "UPDATE character_inventory SET stack_count=?,item_serial=?"
+            + " WHERE id=? AND character_id=? AND tab=? AND equipped=0 AND stack_count=?";
+    try (var backfill = db.prepareStatement(backfillSql)) {
+      int idx = 1;
+      backfill.setInt(idx++, previousCount + added);
+      backfill.setLong(idx++, serialLow(serial));
+      if (hasSerialHi) {
+        backfill.setInt(idx++, serialHigh(serial));
+      }
+      backfill.setLong(idx++, stackId);
+      backfill.setLong(idx++, characterId);
+      backfill.setInt(idx++, tab);
+      backfill.setInt(idx, previousCount);
+      if (backfill.executeUpdate() != 1) {
+        throw new SQLException(
+            "Cash storage stack merge did not affect expected row: id=" + stackId);
+      }
+    }
+  }
+
   static int mergeCashStorageStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity,
       int cap, int remaining, List<StorageGrant> grants) throws Exception {
-    if (remaining <= 0) {
+    if (remaining <= 0 || cap <= 0) {
       return remaining;
     }
     var partial = partialStacks(db, characterId, tab, itemRow, itemId, capacity, cap);
@@ -80,10 +120,7 @@ final class CashStorageStacks {
     }
     String updateSql = "UPDATE character_inventory SET stack_count=?"
         + " WHERE id=? AND character_id=? AND tab=? AND equipped=0 AND stack_count=?";
-    String backfillSql = "UPDATE character_inventory SET stack_count=?,item_serial=?"
-        + " WHERE id=? AND character_id=? AND tab=? AND equipped=0 AND stack_count=?";
-    try (var update = db.prepareStatement(updateSql);
-        var backfill = db.prepareStatement(backfillSql)) {
+    try (var update = db.prepareStatement(updateSql)) {
       for (var stack : partial) {
         if (remaining <= 0) {
           break;
@@ -92,16 +129,7 @@ final class CashStorageStacks {
         long serial = stack.serial();
         if (serial == 0L) {
           serial = InventoryBagStore.nextSerial(db);
-          backfill.setInt(1, stack.count() + added);
-          backfill.setLong(2, serial);
-          backfill.setLong(3, stack.id());
-          backfill.setLong(4, characterId);
-          backfill.setInt(5, tab);
-          backfill.setInt(6, stack.count());
-          if (backfill.executeUpdate() != 1) {
-            throw new SQLException(
-                "Cash storage stack merge did not affect expected row: id=" + stack.id());
-          }
+          backfillStackSerial(db, stack.id(), characterId, tab, stack.count(), added, serial);
         } else {
           update.setInt(1, stack.count() + added);
           update.setLong(2, stack.id());
@@ -130,24 +158,50 @@ final class CashStorageStacks {
       int number3)
       throws Exception {
     long serial = InventoryBagStore.nextSerial(connection);
-    try (PreparedStatement insertCharacterInventory =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " character_inventory(character_id,slot_key,slot_index,item_serial,"
-                + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,"
-                + "equipped,tab)"
-                + " SELECT"
-                + " ?,?,?,?,0,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),"
-                + "coalesce(CAST(i.EquipInfo_MaxDurability"
-                + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")) {
-      insertCharacterInventory.setLong(1, claimToInventoryId);
-      insertCharacterInventory.setInt(2, SlotKey.of(number2));
-      insertCharacterInventory.setInt(3, number2);
-      insertCharacterInventory.setLong(4, serial);
-      insertCharacterInventory.setInt(5, number3);
-      insertCharacterInventory.setInt(6, currentItemInventoryTab);
-      insertCharacterInventory.setLong(7, identifier);
-      insertCharacterInventory.setString(8, text);
+    return insertCashStorageStackWithSerial(
+        connection, claimToInventoryId, currentItemInventoryTab, identifier, text,
+        number2, number3, serial);
+  }
+
+  static long insertCashStorageStackWithSerial(Connection connection,
+      long claimToInventoryId,
+      int currentItemInventoryTab,
+      long identifier,
+      String text,
+      int number2,
+      int number3,
+      long serial)
+      throws SQLException {
+    boolean hasSerialHi = hasInventoryColumn(connection, "item_serial_hi");
+    String sql = hasSerialHi
+        ? "INSERT INTO"
+            + " character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,"
+            + "equipped,tab)"
+            + " SELECT"
+            + " ?,?,?,?,?,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),"
+            + "coalesce(CAST(i.EquipInfo_MaxDurability"
+            + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?"
+        : "INSERT INTO"
+            + " character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab)"
+            + " SELECT"
+            + " ?,?,?,?,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),"
+            + "coalesce(CAST(i.EquipInfo_MaxDurability"
+            + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?";
+    try (PreparedStatement insertCharacterInventory = connection.prepareStatement(sql)) {
+      int idx = 1;
+      insertCharacterInventory.setLong(idx++, claimToInventoryId);
+      insertCharacterInventory.setInt(idx++, SlotKey.of(number2));
+      insertCharacterInventory.setInt(idx++, number2);
+      insertCharacterInventory.setLong(idx++, serialLow(serial));
+      if (hasSerialHi) {
+        insertCharacterInventory.setInt(idx++, serialHigh(serial));
+      }
+      insertCharacterInventory.setInt(idx++, number3);
+      insertCharacterInventory.setInt(idx++, currentItemInventoryTab);
+      insertCharacterInventory.setLong(idx++, identifier);
+      insertCharacterInventory.setString(idx, text);
       if (insertCharacterInventory.executeUpdate() != 1) {
         throw new IllegalStateException("Unresolved cash item definition");
       }
@@ -168,6 +222,12 @@ final class CashStorageStacks {
   static boolean insertRemainingCashStorage(
       Connection db, long characterId, int tab, long itemRow, String itemId,
       int capacity, int cap, int remaining, List<StorageGrant> grants) throws Exception {
+    if (remaining <= 0) {
+      return true;
+    }
+    if (cap <= 0) {
+      return false;
+    }
     while (remaining > 0) {
       int slot = firstEmptyStorageSlot(db, characterId, tab, capacity);
       if (slot < 0) {
@@ -185,10 +245,16 @@ final class CashStorageStacks {
   static List<StorageGrant> transferStorageStacksWithSerials(FeatureDb owner,
       Connection connection, long claimToInventoryId, long identifier, String text, int number)
       throws Exception {
+    if (number <= 0) {
+      return null;
+    }
     var item = InventoryBagStore.itemForCredit(connection, identifier);
     int tab = item.tab();
     int capacity = InventoryCapacityDao.capacity(connection, claimToInventoryId, tab);
     int cap = item.stackCap();
+    if (cap <= 0) {
+      return null;
+    }
     var grants = new ArrayList<StorageGrant>();
     int remaining = mergeCashStorageStacks(
         connection, claimToInventoryId, tab, identifier, text, capacity, cap, number, grants);
@@ -256,6 +322,8 @@ final class CashStorageStacks {
             + " FROM character_cash_storage WHERE character_id = ? AND status = 'STORED'";
     LocalDateTime nowTime =
         LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), DailyGrants.ZONE);
+    LocalDateTime nowUtc =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneOffset.UTC);
     List<Long> expiredIds = new ArrayList<>();
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
@@ -267,7 +335,7 @@ final class CashStorageStacks {
           String purchasedRaw = rows.getString(4);
           String productId = rows.getString(5);
           if (isExpiredEventEntry(
-              connection, tab, expireRaw, purchasedRaw, productId, nowMillis, nowTime)) {
+              connection, tab, expireRaw, purchasedRaw, productId, nowMillis, nowTime, nowUtc)) {
             expiredIds.add(id);
           }
         }
@@ -283,7 +351,8 @@ final class CashStorageStacks {
       String purchasedRaw,
       String productId,
       long nowMillis,
-      LocalDateTime nowTime)
+      LocalDateTime nowTime,
+      LocalDateTime nowUtc)
       throws SQLException {
     boolean eventTab = "EVENT".equalsIgnoreCase(tab == null ? "" : tab.trim());
     int expireDays = 0;
@@ -311,13 +380,23 @@ final class CashStorageStacks {
     }
     if (expireDays > 0 && purchasedRaw != null && !purchasedRaw.isBlank()) {
       try {
-        LocalDateTime bought = FeaturePackets.parseExpire(purchasedRaw.trim());
-        return bought != null && bought.plusDays(expireDays).isBefore(nowTime);
-      } catch (DateTimeParseException ignored) {
+        LocalDateTime boughtUtc = parsePurchasedUtc(purchasedRaw);
+        return boughtUtc != null && boughtUtc.plusDays(expireDays).isBefore(nowUtc);
+      } catch (DateTimeParseException invalid) {
         return false;
       }
     }
     return false;
+  }
+
+  private static LocalDateTime parsePurchasedUtc(String raw) {
+    String trimmed = raw.trim();
+    String iso = trimmed.replace(' ', 'T');
+    try {
+      return OffsetDateTime.parse(iso).withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    } catch (DateTimeParseException noOffset) {
+      return FeaturePackets.parseExpire(trimmed);
+    }
   }
 
   private static boolean isTimestampExpired(String raw, long nowMillis, LocalDateTime nowTime) {
