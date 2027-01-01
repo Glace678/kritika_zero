@@ -326,6 +326,11 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     return ReplayBlockDecoder.decode(archive, compressor);
   }
 
+  public static ReplayBlockDecoder.DecodedReplay readArchive(
+      Path archive, Path compressor, long maxDecodedHeapBytes) throws IOException {
+    return ReplayBlockDecoder.decode(archive, compressor, maxDecodedHeapBytes);
+  }
+
   @Override
   public void close() throws IOException {
     if (closed) {

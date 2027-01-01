@@ -45,6 +45,7 @@ public final class L034ReplayCodecSecurityTest {
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
       verifyDecodeBlockVarintBoundaries();
+      verifyDecodedHeapBudgetAndStreaming(root, validZstd);
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
       deleteTree(root);
@@ -287,6 +288,161 @@ public final class L034ReplayCodecSecurityTest {
         IOException.class,
         () -> ReplayBlockDecoder.decodeBlock(rawWithTrailing, 1, 1),
         "trailing byte inside raw block must be rejected");
+  }
+
+  private static void verifyDecodedHeapBudgetAndStreaming(Path root, Path validZstd)
+      throws Exception {
+    verifyDecodeBlockHeapBudgetAndArgs();
+    verifyCustomBudgetOverloadOnSmallArchive(root, validZstd);
+    verifyMaxFrameArchiveBudgetAndStreaming(root, validZstd);
+  }
+
+  private static void verifyDecodeBlockHeapBudgetAndArgs() throws Exception {
+    byte[] minimalRaw = {0x00};
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decodeBlock(minimalRaw, 16, 0xFFFF),
+        "decodeBlock with 65535 frames x 16 tracks must trip default 64 MiB heap budget");
+    expectThrows(
+        IllegalArgumentException.class,
+        () -> ReplayBlockDecoder.decodeBlock(minimalRaw, 1, 1, 0L),
+        "zero heap budget in decodeBlock must throw IllegalArgumentException");
+    expectThrows(
+        IllegalArgumentException.class,
+        () -> ReplayBlockDecoder.decodeBlock(minimalRaw, 1, 1, -16L),
+        "negative heap budget in decodeBlock must throw IllegalArgumentException");
+    expectThrows(
+        IllegalArgumentException.class,
+        () -> ReplayBlockDecoder.estimateDecodedHeapBytes(-1, 1),
+        "negative frames in estimateDecodedHeapBytes must throw IllegalArgumentException");
+    assertTrue(
+        ReplayBlockDecoder.estimateDecodedHeapBytes(Integer.MAX_VALUE, Integer.MAX_VALUE)
+            == Long.MAX_VALUE,
+        "estimateDecodedHeapBytes must saturate on overflow");
+  }
+
+  private static void verifyCustomBudgetOverloadOnSmallArchive(Path root, Path validZstd)
+      throws Exception {
+    Path smallKd2 = root.resolve("valid.kd2");
+    long estimated = ReplayBlockDecoder.estimateDecodedHeapBytes(25, 4);
+    assertTrue(
+        estimated > 0L && estimated < ReplayBlockDecoder.DEFAULT_MAX_DECODED_HEAP_BYTES,
+        "small archive heap estimate out of expected range: " + estimated);
+    expectThrows(
+        IllegalArgumentException.class,
+        () -> MatchReplayArchiveService.readArchive(smallKd2, validZstd, 0L),
+        "zero heap budget in readArchive must throw IllegalArgumentException");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(smallKd2, validZstd, estimated - 1L),
+        "tight custom heap budget below estimate must reject readArchive");
+    ReplayBlockDecoder.DecodedReplay exact =
+        MatchReplayArchiveService.readArchive(smallKd2, validZstd, estimated);
+    assertTrue(
+        exact.frames().length == 25 && exact.header().tracks() == 4,
+        "exact custom heap budget must allow readArchive");
+  }
+
+  private static void verifyMaxFrameArchiveBudgetAndStreaming(Path root, Path validZstd)
+      throws Exception {
+    Path maxKd2 = root.resolve("max-stationary.kd2");
+    int tracks = 16;
+    int rate = 120; // span = 600 frames/block -> 432,000 frames = 720 blocks
+    int totalFrames = 432_000;
+    int[][] keyFrame = new int[tracks][11];
+    for (int t = 0; t < tracks; t++) {
+      for (int c = 0; c < 11; c++) {
+        keyFrame[t][c] = (t + 1) * 100 + c;
+      }
+    }
+    int[][] lastFrame = new int[tracks][11];
+    for (int t = 0; t < tracks; t++) {
+      lastFrame[t] = keyFrame[t].clone();
+    }
+    lastFrame[tracks - 1][10] = 987_654;
+
+    try (var svc =
+        new MatchReplayArchiveService(
+            maxKd2, validZstd, MatchReplayArchiveService.Source.CONTROLLED_FIXTURE, rate, tracks)) {
+      for (int f = 0; f < totalFrames - 1; f++) {
+        svc.append(keyFrame);
+      }
+      svc.append(lastFrame);
+      svc.seal();
+    }
+
+    long beforeTempDirs = countDecodeTempDirs();
+    long beforeUsed = usedHeapBytes();
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(maxKd2, validZstd),
+        "432000 x 16 archive must be rejected with IOException instead of OOM");
+    long afterUsed = usedHeapBytes();
+    assertTrue(
+        afterUsed - beforeUsed < 32L * 1024 * 1024,
+        "rejected oversized decode caused excessive heap growth: " + (afterUsed - beforeUsed));
+    assertTrue(
+        countDecodeTempDirs() == beforeTempDirs,
+        "temp p18-decode-* directory leaked after heap budget rejection");
+
+    int[] blocksSeen = {0};
+    int[] framesSeen = {0};
+    ReplayBlockDecoder.Header streamedHeader =
+        ReplayBlockDecoder.decodeBlocks(
+            maxKd2,
+            validZstd,
+            (header, blockIndex, startFrame, blockFrames) -> {
+              assertTrue(blockIndex == blocksSeen[0], "unexpected blockIndex: " + blockIndex);
+              assertTrue(startFrame == framesSeen[0], "unexpected startFrame: " + startFrame);
+              assertTrue(blockFrames.length == 600, "unexpected block length: " + blockFrames.length);
+              if (blockIndex == 0) {
+                assertFrameEqual(keyFrame, blockFrames[0], "first keyframe mismatch");
+              }
+              if (blockIndex == 719) {
+                assertFrameEqual(keyFrame, blockFrames[0], "last block keyframe mismatch");
+                assertFrameEqual(lastFrame, blockFrames[blockFrames.length - 1], "final frame mismatch");
+              }
+              blocksSeen[0]++;
+              framesSeen[0] += blockFrames.length;
+            });
+    assertTrue(
+        streamedHeader.frames() == totalFrames
+            && streamedHeader.tracks() == tracks
+            && streamedHeader.blockCount() == 720
+            && blocksSeen[0] == 720
+            && framesSeen[0] == totalFrames,
+        "streaming decodeBlocks did not traverse all 720 blocks / 432000 frames");
+    assertTrue(
+        countDecodeTempDirs() == beforeTempDirs,
+        "temp p18-decode-* directory leaked after streaming decodeBlocks");
+
+    expectThrows(
+        IOException.class,
+        () ->
+            ReplayBlockDecoder.decodeBlocks(
+                maxKd2,
+                validZstd,
+                (header, blockIndex, startFrame, blockFrames) -> {
+                  throw new IOException("consumer abort");
+                }),
+        "consumer IOException must propagate from decodeBlocks");
+    assertTrue(
+        countDecodeTempDirs() == beforeTempDirs,
+        "temp p18-decode-* directory leaked after consumer exception");
+  }
+
+  private static void assertFrameEqual(int[][] expected, int[][] actual, String message) {
+    assertTrue(expected.length == actual.length, message + " (track count)");
+    for (int t = 0; t < expected.length; t++) {
+      assertTrue(Arrays.equals(expected[t], actual[t]), message + " (track " + t + ")");
+    }
+  }
+
+  private static long countDecodeTempDirs() throws IOException {
+    Path tmpDir = Path.of(System.getProperty("java.io.tmpdir"));
+    try (var entries = Files.list(tmpDir)) {
+      return entries.filter(p -> p.getFileName().toString().startsWith("p18-decode-")).count();
+    }
   }
 
   private static int[][][] buildSyntheticFrames(int totalFrames, int tracks) {
