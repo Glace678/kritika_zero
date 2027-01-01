@@ -6,7 +6,9 @@
 
 package org.jfzr.world.stage;
 
+import java.lang.reflect.Method;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -15,12 +17,15 @@ import java.util.Set;
 public final class ParallelMazeRouteSessionRegression {
   private ParallelMazeRouteSessionRegression() {}
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     verifyBuffPoolValidation();
     verifyUnvisitedPriorityAndNonReentrant();
     verifySingleSectorNonReentrant();
     verifyBossSingleEntryLock();
     verifyInputValidationAndStatelessCompat();
+    verifyAdjacentKindBoundsAndInitialUnlock();
+    verifyDisjointKindUnconfiguredStepRejection();
+    verifyStrictEntryBlocksCrossKindAndLegacyDeprecated();
     System.out.println("PARALLEL_MAZE_ROUTE_SESSION_REGRESSION OK");
   }
 
@@ -126,6 +131,149 @@ public final class ParallelMazeRouteSessionRegression {
     var statelessNormal = route.next(0, rng);
     require("SectorBoss".equals(statelessBoss.id()), "stateless Route.next boss compat broken");
     require(!statelessNormal.boss(), "stateless Route.next normal compat broken");
+  }
+
+  private static void verifyAdjacentKindBoundsAndInitialUnlock() {
+    var adjMaze = createMultiKindMaze(
+        Map.of(
+            1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 5), 1),
+            2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(6, 10), 2)),
+        1,
+        2);
+
+    require(ParallelMazeRules.initialUnlockedStep(adjMaze) == 1, "默认初始层应为 1");
+    require(ParallelMazeRules.initialUnlockedStep(adjMaze, 1) == 1, "Kind 1 初始层应为 1");
+    require(ParallelMazeRules.initialUnlockedStep(adjMaze, 2) == 6, "Kind 2 初始层应为 6");
+
+    // 相邻类型满层限时通关不得跨入 Kind 2（6..10）
+    require(ParallelMazeRules.nextUnlockedStep(adjMaze, 5, true) == 5,
+        "Kind 1 满层限时通关必须封顶在 5，不得跨入 Kind 2");
+    require(ParallelMazeRules.nextUnlockedStep(adjMaze, 4, true) == 5,
+        "Kind 1 4 层限时跳层必须封顶在 5");
+    require(ParallelMazeRules.nextUnlockedStep(adjMaze, 3, false) == 4,
+        "Kind 1 超时通关应正常推进到 4");
+    require(ParallelMazeRules.nextUnlockedStep(adjMaze, 6, true) == 9,
+        "Kind 2 6 层限时通关应正常推进到 9");
+    require(ParallelMazeRules.nextUnlockedStep(adjMaze, 10, true) == 10,
+        "Kind 2 满层限时通关必须封顶在 10");
+
+    // baseClearStep 高于 Kind 1 上限时，默认入口与 Kind 1 均不得越界到 Kind 2
+    var highBaseMaze = createMultiKindMaze(
+        Map.of(
+            1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 5), 1),
+            2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(6, 10), 2)),
+        8,
+        1);
+    require(ParallelMazeRules.initialUnlockedStep(highBaseMaze) == 5,
+        "默认初始层在 baseClearStep=8 时必须被 Kind 1 封顶在 5");
+    require(ParallelMazeRules.initialUnlockedStep(highBaseMaze, 1) == 5,
+        "Kind 1 初始层在 baseClearStep=8 时必须封顶在 5");
+    require(ParallelMazeRules.initialUnlockedStep(highBaseMaze, 2) == 8,
+        "Kind 2 初始层在 baseClearStep=8 时应为 8");
+
+    expectIllegalArgument(
+        () -> ParallelMazeRules.initialUnlockedStep(adjMaze, 99),
+        "未知 kindId 必须抛出 IllegalArgumentException");
+  }
+
+  private static void verifyDisjointKindUnconfiguredStepRejection() {
+    var disjointMaze = createMultiKindMaze(
+        Map.of(
+            1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 50), 1),
+            2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(101, 150), 2)),
+        1,
+        2);
+
+    require(ParallelMazeRules.initialUnlockedStep(disjointMaze, 1) == 1, "离散 Kind 1 初始层应为 1");
+    require(ParallelMazeRules.initialUnlockedStep(disjointMaze, 2) == 101, "离散 Kind 2 初始层应为 101");
+    require(ParallelMazeRules.nextUnlockedStep(disjointMaze, 50, true) == 50,
+        "离散 Kind 1 满层 50 限时通关必须封顶在 50，不得跨入 101");
+
+    expectIllegalArgument(
+        () -> ParallelMazeRules.nextUnlockedStep(disjointMaze, 100, false),
+        "离散类型间隙未配置阶梯 100（超时）必须被拒绝");
+    expectIllegalArgument(
+        () -> ParallelMazeRules.nextUnlockedStep(disjointMaze, 100, true),
+        "离散类型间隙未配置阶梯 100（限时）必须被拒绝");
+    expectIllegalArgument(
+        () -> ParallelMazeRules.nextUnlockedStep(disjointMaze, 0, false),
+        "未配置阶梯 0 必须被拒绝");
+    expectIllegalArgument(
+        () -> ParallelMazeRules.nextUnlockedStep(disjointMaze, -1, false),
+        "负值阶梯 -1 必须被拒绝");
+  }
+
+  private static void verifyStrictEntryBlocksCrossKindAndLegacyDeprecated() throws Exception {
+    var adjMaze = createMultiKindMaze(
+        Map.of(
+            1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 5), 1),
+            2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(6, 10), 2)),
+        1,
+        2);
+    int maxUnlockedAfterKind1 = ParallelMazeRules.nextUnlockedStep(adjMaze, 5, true);
+    require(maxUnlockedAfterKind1 == 5, "Kind 1 满层通关后解锁上限应保持 5");
+
+    var crossKindCheck = ParallelMazeRules.verifyEntry(
+        adjMaze, "TestStageMaze", true, maxUnlockedAfterKind1, 6, 0, false, 100_000L);
+    require(!crossKindCheck.allowed(), "8 参 verifyEntry 必须拦截跨类型越界阶梯 6");
+
+    var legalMaxCheck = ParallelMazeRules.verifyEntry(
+        adjMaze, "TestStageMaze", true, maxUnlockedAfterKind1, 5, 0, false, 100_000L);
+    require(legalMaxCheck.allowed() && legalMaxCheck.verifiedStep() == 5,
+        "8 参 verifyEntry 应放行已解锁的 Kind 1 满层 5");
+
+    var disjointMaze = createMultiKindMaze(
+        Map.of(
+            1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 50), 1),
+            2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(101, 150), 2)),
+        1,
+        2);
+    var gapCheck = ParallelMazeRules.verifyEntry(
+        disjointMaze, "TestStageMaze", true, 150, 100, 0, false, 100_000L);
+    require(!gapCheck.allowed(), "8 参 verifyEntry 必须拦截离散间隙未配置阶梯 100");
+
+    Method legacyVerifyEntry = ParallelMazeRules.class.getMethod(
+        "verifyEntry",
+        StageReferences.Maze.class,
+        String.class,
+        int.class,
+        int.class,
+        boolean.class,
+        long.class);
+    require(legacyVerifyEntry.isAnnotationPresent(Deprecated.class),
+        "6 参 verifyEntry 必须标注 @Deprecated");
+  }
+
+  private static StageReferences.Maze createMultiKindMaze(
+      Map<Integer, ParallelMazeRules.Kind> kinds, int baseClearStep, int bonusSteps) {
+    var levels = new LinkedHashMap<Integer, ParallelMazeRules.Step>();
+    var step = new ParallelMazeRules.Step(
+        10, 100, "", 0, 100, Map.of("Item_Maze_Ticket_01", 1), Map.of());
+    for (ParallelMazeRules.Kind kind : kinds.values()) {
+      for (int s = kind.steps().minimum(); s <= kind.steps().maximum(); s++) {
+        levels.put(s, step);
+      }
+    }
+    var rank = new ParallelMazeRules.Rank(
+        "NORMAL", 1, 100, new ParallelMazeRules.Range(0, 0), 0.0, "B1", null, Map.of());
+    var rules = new ParallelMazeRules(
+        levels,
+        kinds,
+        Map.of("NORMAL", rank),
+        new ParallelMazeRules.Range(1, 2),
+        new ParallelMazeRules.Range(1, 2),
+        5.0,
+        List.of(),
+        0.5,
+        baseClearStep,
+        bonusSteps,
+        1,
+        1,
+        10);
+    var branch = new StageReferences.Branch(
+        "TestStageMaze", "SectorBoss", List.of("S1", "S2"), Set.of());
+    return new StageReferences.Maze(
+        "TestStageMaze", 600, 100, List.of(branch), levels.keySet(), rules);
   }
 
   private static ParallelMazeRules createRules(
