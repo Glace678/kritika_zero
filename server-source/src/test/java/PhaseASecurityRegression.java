@@ -2183,10 +2183,18 @@ public final class PhaseASecurityRegression {
             && "Sector01".equals(valid.entrySector()) && enterOps.contains(42021),
         "valid character OP_STAGE_ENTER enters village and emits 0xA425: " + enterOps);
     handler.onPacket(valid, new Packet(37951, new byte[0]));
+    List<Integer> inVillageReturnOps = drainOpcodes(channel);
+    check(inVillageReturnOps.contains(3695) && !inVillageReturnOps.contains(11111),
+        "in-village/loading OP_RETURN_VILLAGE must reject with 3695 and no 0x2B67: " + inVillageReturnOps);
+    valid.gate().discard("finish-village-load-for-dungeon-return-check");
+    valid.villageEntry(false);
+    valid.currentStage("Ep01Stage01");
+    valid.dungeonRunId("sec-valid-run");
+    handler.onPacket(valid, new Packet(37951, new byte[0]));
     List<Integer> returnOps = drainOpcodes(channel);
     check(valid.villageEntry() && "Ep01Village01".equals(valid.currentStage())
             && "Sector01".equals(valid.combatSector()) && returnOps.contains(11111),
-        "valid character OP_RETURN_VILLAGE returns to village and emits 0x2B67: " + returnOps);
+        "valid character OP_RETURN_VILLAGE from dungeon returns to village and emits 0x2B67: " + returnOps);
   }
 
   private static void seedGateDb(Database db) throws Exception {

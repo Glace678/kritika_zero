@@ -146,8 +146,10 @@ final class TownServiceRouter {
     }
     clientSession.leaveStageRoom();
     clientSession.combatPlayerHp(-1.0);
+    clientSession.combatPlayerMp(-1.0);
     clientSession.combatHits(0);
     clientSession.clearWaveAckCounts();
+    clientSession.entrySector(null);
     clientSession.pendingSectorTail(null);
     clientSession.pendingSectorName(null);
     clientSession.pendingLoadEndBody(null);
@@ -159,7 +161,7 @@ final class TownServiceRouter {
     log.info("[Game]   ★返回城镇 ⇒ 已重置副本状态（原 stage={}；当前按【全部副本】处理，特定副本豁免待补充）", previousStage);
   }
 
-  static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
+  static boolean onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
     log.info(
         "[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}",
         Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
@@ -169,7 +171,25 @@ final class TownServiceRouter {
             : null;
     if (currentCharacter == null) {
       log.warn("[Game]   回城失败：session 无有效角色（characterId={}）", clientSession.characterId());
-      return;
+      return false;
+    }
+    if (clientSession.villageEntry() && clientSession.dungeonRunId() == null) {
+      log.warn(
+          "[dungeon-return] rejected 0x943F ReturnVillage char={} stage={} reason=already_in_village",
+          currentCharacter.id(),
+          clientSession.currentStage());
+      game.ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("当前已在城镇中")));
+      return false;
+    }
+    if (clientSession.gate() != null && clientSession.gate().isOpen()) {
+      log.warn(
+          "[dungeon-return] rejected 0x943F ReturnVillage char={} stage={} reason=loading_gate_open",
+          currentCharacter.id(),
+          clientSession.currentStage());
+      game.ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("场景正在切换，请稍后再试")));
+      return false;
     }
     TutorialProgressSync.ReturnGate gate =
         TutorialProgressSync.evaluateReturnVillage(game.ctx, clientSession, currentCharacter);
@@ -181,7 +201,7 @@ final class TownServiceRouter {
           gate.reason());
       game.ctx.sendPacket(
           clientSession, new Packet(3695, RoleListBuilder.wstr("请先完成新手教程关卡后再返回城镇")));
-      return;
+      return false;
     }
     MonsterExperienceSync.drain(game.ctx, clientSession);
     resetDungeonStateOnReturnVillage(game, clientSession);
@@ -217,11 +237,14 @@ final class TownServiceRouter {
     if (clientSession.gate() != null) {
       clientSession.gate().open("ReturnVillage(0x943F)");
     }
-    byte[] success = VillageReturnCodec.success(text, currentText, System.currentTimeMillis());
+    byte[] success =
+        VillageReturnCodec.success(
+            text, currentText, System.currentTimeMillis() & VillageReturnCodec.MAX_TIMESTAMP_U32);
     game.ctx.sendPacket(clientSession, new Packet(11111, success));
     log.info(
         "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",
         new Object[] {text, currentText, success.length});
+    return true;
   }
 
   private static void recordReturnVillageProgress(

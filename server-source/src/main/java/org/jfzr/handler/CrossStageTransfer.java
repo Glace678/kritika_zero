@@ -13,7 +13,9 @@ import java.util.UUID;
 import org.jfzr.combat.ChaosTower;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.DungeonEntry;
@@ -445,6 +447,16 @@ final class CrossStageTransfer {
       session.villageASent(false);
       session.villageCSent(false);
       session.pendingLoadEndBody(null);
+      P12CombatReports.clearSessionBuffsAndFloors(session, System.currentTimeMillis());
+      try {
+        StageG12LifecycleBridge.onStageEnded(game.ctx.database(), session);
+      } catch (RuntimeException watchCloseFailure) {
+        log.warn(
+            "[Game] Cross-stage village return committed; watchable room close failed stage={} char={}",
+            dest.stageId(),
+            session.characterId(),
+            watchCloseFailure);
+      }
     } else {
       session.stageRoom().combat().enterSectorAfterGate(session, dest.sectorId());
       session.combatBossSector(game.ctx.stageInfos().bossSector(dest.stageId(), dest.sectorId()));

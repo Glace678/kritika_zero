@@ -136,18 +136,27 @@ public final class L138LoadingGateFullTransferTest {
     session.dungeonRunId("run-return-village");
     suspendStalePacket(session, "stale-before-0x943F");
 
+    List<Integer> rejectedOps = dispatch(handler, session, channel, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+    check(rejectedOps.contains(3695) && !rejectedOps.contains(OP_RETURN_VILLAGE_OK),
+        "0x943F during open LoadingGate must reject with 3695 and no 0x2B67: " + rejectedOps);
+    check(!session.villageEntry() && "StageA".equals(session.currentStage()),
+        "rejected 0x943F during open LoadingGate must keep dungeon state");
+    check(session.gate().isOpen(), "rejected 0x943F must not discard open LoadingGate");
+
+    // Close the stale loading gate cleanly (discarding test buffer) before sending legal 0x943F.
+    session.gate().discard("finish-stale-load-before-0x943F");
     List<Integer> ops = dispatch(handler, session, channel, new Packet(OP_RETURN_VILLAGE, new byte[0]));
-    check(ops.contains(OP_RETURN_VILLAGE_OK), "0x943F emits 0x2B67 ReturnVillage ok: " + ops);
+    check(ops.contains(OP_RETURN_VILLAGE_OK), "legal 0x943F emits 0x2B67 ReturnVillage ok: " + ops);
     check(session.villageEntry() && "VillageUnlocked".equals(session.currentStage()),
-        "0x943F transitions session to VillageUnlocked");
-    check(session.gate().isOpen(), "0x943F reopens LoadingGate after discarding old dungeon gate");
+        "legal 0x943F transitions session to VillageUnlocked");
+    check(session.gate().isOpen(), "legal 0x943F opens LoadingGate for village transition");
 
     assertNonWhitelistedBlocked(handler, session, channel, "0x943F");
 
     List<Integer> loadedOps = dispatch(
         handler, session, channel, new Packet(OP_ACTORS_LOADED, new byte[0]));
     check(!session.gate().isOpen(), "0x9033 closes LoadingGate after 0x943F");
-    check(!loadedOps.contains(OP_GATED_STALE), "0x943F discards stale 0xF704 without replay");
+    check(!loadedOps.contains(OP_GATED_STALE), "0x943F does not replay stale 0xF704");
   }
 
   private static void testCrossStageDungeonDiscardsStaleReopensGateAndClosesOnLoad(

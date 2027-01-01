@@ -116,9 +116,26 @@ public final class OpcodeAllowlistAndSideEffectRegression {
       handler.onPacket(session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
       check(
           handler.loadingGateBlockedHits() == hitsBeforeAllowed,
-          "37951 ReturnVillage must pass LoadingGate during loading");
-      check(!session.gate().isOpen(), "37951 ReturnVillage must discard open LoadingGate");
-      check(!drainOutbound(channel).isEmpty(), "37951 ReturnVillage must emit village frames");
+          "37951 ReturnVillage must pass LoadingGate dispatcher allowlist during loading");
+      check(session.gate().isOpen(), "in-flight 37951 ReturnVillage must keep open LoadingGate intact");
+      List<Integer> blockedReturnOps = drainOutboundOpcodes(channel);
+      check(
+          blockedReturnOps.contains(3695) && !blockedReturnOps.contains(11111),
+          "in-flight 37951 ReturnVillage must emit 3695 rejection instead of 0x2B67: " + blockedReturnOps);
+
+      // Complete loading to release ENTRY_IN_PROGRESS and close LoadingGate, then legal 0x943F succeeds.
+      handler.onPacket(session, new Packet(OP_STAGE_LOAD_REQUEST, new byte[0]));
+      handler.onPacket(session, new Packet(OP_ACTORS_LOADED, new byte[0]));
+      drainOutbound(channel);
+      session.villageEntry(false);
+      session.currentStage(STAGE);
+      session.dungeonRunId("allowlist-run-1");
+      handler.onPacket(session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+      List<Integer> legalReturnOps = drainOutboundOpcodes(channel);
+      check(
+          legalReturnOps.contains(11111),
+          "non-loading 37951 ReturnVillage must emit 0x2B67 village return frame: " + legalReturnOps);
+      check(session.gate().isOpen(), "legal 37951 ReturnVillage must open LoadingGate for village transition");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -412,6 +429,21 @@ public final class OpcodeAllowlistAndSideEffectRegression {
     var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
     ctor.setAccessible(true);
     return ctor.newInstance(config, db);
+  }
+
+  private static List<Integer> drainOutboundOpcodes(EmbeddedChannel channel) {
+    List<Integer> ops = new ArrayList<>();
+    for (byte[] raw : drainOutbound(channel)) {
+      for (int off = 0; off + 6 <= raw.length; ) {
+        int len = (raw[off] & 0xFF) | ((raw[off + 1] & 0xFF) << 8);
+        if (len < 6 || len > raw.length - off) {
+          break;
+        }
+        ops.add((raw[off + 4] & 0xFF) | ((raw[off + 5] & 0xFF) << 8));
+        off += len;
+      }
+    }
+    return ops;
   }
 
   private static List<byte[]> drainOutbound(EmbeddedChannel channel) {

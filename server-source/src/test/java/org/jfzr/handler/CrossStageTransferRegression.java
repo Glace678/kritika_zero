@@ -19,10 +19,13 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ItemHash;
@@ -197,6 +200,7 @@ public final class CrossStageTransferRegression {
       session.nextStageEntry(true);
       session.monsterDeathOpenedDoor(true);
       session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
+      session.loadRound(1);
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       check(loadedMarksMap().containsKey(session), "pre-condition: LOADED_MARKS must contain stale mark");
@@ -231,7 +235,8 @@ public final class CrossStageTransferRegression {
       check(session.pendingLoadEndBody() != null,
           "pendingLoadEndBody must remain scheduled for 0x9033");
 
-      // Send 0x9033 (StageLoadRouter.onStageLoaded) and verify recordEntry + lock release.
+      // Send 0xFE97 + 0x9033 (StageLoadRouter.onStageLoaded) and verify recordEntry + lock release.
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       check(session.round1TailSent(), "0x9033 after cross-stage dungeon entry must set round1TailSent=true");
@@ -259,6 +264,7 @@ public final class CrossStageTransferRegression {
       CrossStageTransfer.useCrossStageLink(
           handler, session, VILLAGE, SECTOR, "WarpToB",
           new StageInfoDao.Destination(STAGE_B, SECTOR, "WarpFromVillage"));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       String dungeonRunId = session.dungeonRunId();
@@ -266,6 +272,29 @@ public final class CrossStageTransferRegression {
           "pre-condition: dungeonRunId and RUN_START_NANOS must exist before village return");
       check(receiptsMap().containsKey(session),
           "pre-condition: DungeonEntry receipt must exist before village return");
+
+      // Populate active buff, active floor, and OPEN (ACTIVE) G12 watchable room before cross-stage village return.
+      BuffTickScheduler buffs = new BuffTickScheduler(null, null);
+      P12CombatReports.bindDefaultBuffScheduler(buffs);
+      long nowMs = System.currentTimeMillis();
+      buffs.applyBuff(
+          session.playerSerial(),
+          session.playerSerial(),
+          new BuffTickScheduler.BuffSpec(
+              "TEST_CROSS_BUFF", "GENERAL", 1, 1, 60_000L, 1_000L, 0.0, 0.0, Map.of(), true, false),
+          nowMs);
+      buffs.addFloor(
+          new BuffTickScheduler.FloorEffect(
+              session.playerSerial(), 9002, "TEST_CROSS_FLOOR",
+              2.0F, 0.0F, 2.0F, 0.0F, 0.0F, 1.0F, nowMs + 60_000L, true));
+      StageG12LifecycleBridge.onSectorRenewed(ctx.database(), session, 1);
+      long roomNumber = StageG12LifecycleBridge.resolveWatchableRoomNumber(session, session.characterId());
+      check("ACTIVE".equals(queryString(ctx, "SELECT state FROM g12_watchable_stage_room WHERE room_number=" + roomNumber)),
+          "pre-condition: G12 watchable room must be ACTIVE before cross-stage village return");
+      check(!buffs.activeBuffs(session.playerSerial(), nowMs).isEmpty(),
+          "pre-condition: player must have active buff before cross-stage village return");
+      check(buffs.activeFloors(nowMs).stream().anyMatch(f -> f.ownerSerial() == session.playerSerial()),
+          "pre-condition: player must have active floor before cross-stage village return");
 
       // Cross-stage return to VILLAGE.
       CrossStageTransfer.useCrossStageLink(
@@ -282,6 +311,12 @@ public final class CrossStageTransferRegression {
           "cross-stage return to village must clear DungeonEntry receipt");
       check(!loadedMarksMap().containsKey(session),
           "cross-stage return to village must clear LOADED_MARKS");
+      check("CLOSED".equals(queryString(ctx, "SELECT state FROM g12_watchable_stage_room WHERE room_number=" + roomNumber)),
+          "cross-stage return to village must close G12 watchable room");
+      check(buffs.activeBuffs(session.playerSerial(), nowMs).isEmpty(),
+          "cross-stage return to village must clear player's active buffs");
+      check(buffs.activeFloors(nowMs).stream().noneMatch(f -> f.ownerSerial() == session.playerSerial()),
+          "cross-stage return to village must clear player's active floors");
 
       // Client completes village load with 0xFE97 -> ENTRY_IN_PROGRESS released.
       handler.onPacket(session, new Packet(0xFE97, new byte[0]));
@@ -291,6 +326,12 @@ public final class CrossStageTransferRegression {
       StageLifecycleRouter.clearEntryInProgress(session);
     } finally {
       ch.finishAndReleaseAll();
+    }
+  }
+
+  private static String queryString(GameContext ctx, String sql) throws Exception {
+    try (Connection c = ctx.database().open(); Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+      return rs.next() ? rs.getString(1) : null;
     }
   }
 
@@ -365,8 +406,8 @@ public final class CrossStageTransferRegression {
               + " StartingRectangle TEXT DEFAULT '(0,0,4,4)')");
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
-              + " IsBossSector TEXT DEFAULT 'false')");
+              + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorCenterPosition TEXT DEFAULT '(0,0,0)',"
+              + " SectorPath TEXT, IsBossSector TEXT DEFAULT 'false')");
       st.execute(
           "CREATE TABLE PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT,"
@@ -376,12 +417,31 @@ public final class CrossStageTransferRegression {
               + " _parent_row_id TEXT, Id TEXT)");
       st.execute(
           "CREATE TABLE WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
+              + " Id TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
       st.execute(
           "CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT,"
               + " AcceptNpc TEXT, CompleteNpc TEXT, StageIds TEXT, src_file TEXT)");
       st.execute("CREATE TABLE NpcInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Type TEXT)");
       st.execute("CREATE TABLE locale_text(key TEXT PRIMARY KEY, zh TEXT)");
+      st.execute(
+          "INSERT INTO StageInfo(row_id, Id, StageType, MinimumLevelToGetLicense, OpenAllDifficultiesByLevelUp,"
+              + " Level, IsStageLevelByPlayer, EnterLevelRange, MaxDailyPlayCount, RandomSector_Enable, src_file)"
+              + " VALUES"
+              + " (1, '" + VILLAGE + "', 'VILLAGE', '1', 'true', '1', 'false', '(1, 70)', '0', 'false', 'v.xml'),"
+              + " (2, '" + STAGE_A + "', 'STAGE', '1', 'true', '10', 'false', '(1, 70)', '0', 'false', 'a.xml'),"
+              + " (3, '" + STAGE_B + "', 'STAGE', '1', 'true', '10', 'false', '(1, 70)', '0', 'false', 'b.xml')");
+      st.execute(
+          "INSERT INTO Sector(row_id, _parent_table, _parent_row_id, _ordinal, Id, StartingPosition, SectorPath)"
+              + " VALUES"
+              + " (1, 'StageInfo', '1', '0', '" + SECTOR + "', '0,0,0', 'v.sec'),"
+              + " (2, 'StageInfo', '2', '0', '" + SECTOR + "', '0,0,0', 'a.sec'),"
+              + " (3, 'StageInfo', '3', '0', '" + SECTOR + "', '0,0,0', 'b.sec')");
+      st.execute(
+          "INSERT INTO WarpGate(row_id, _parent_table, _parent_row_id, Id)"
+              + " VALUES"
+              + " (1, 'Sector', '1', 'WarpFromB'),"
+              + " (2, 'Sector', '3', 'WarpFromA'),"
+              + " (3, 'Sector', '3', 'WarpFromVillage')");
     }
   }
 
@@ -418,17 +478,6 @@ public final class CrossStageTransferRegression {
             + " ('dungeon_entry.default_fatigue_cost','1')",
         "INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value) VALUES('NORMAL', 1)",
         "INSERT INTO ClassInfo(row_id, ClassType, Id, DefaultQuest) VALUES(1, 1, 'Warrior', '')",
-        "INSERT INTO StageInfo(row_id, Id, StageType, MinimumLevelToGetLicense, OpenAllDifficultiesByLevelUp,"
-            + " Level, IsStageLevelByPlayer, EnterLevelRange, MaxDailyPlayCount, RandomSector_Enable, src_file)"
-            + " VALUES"
-            + " (1, '" + VILLAGE + "', 'VILLAGE', '1', 'true', '1', 'false', '(1, 70)', '0', 'false', 'v.xml'),"
-            + " (2, '" + STAGE_A + "', 'STAGE', '1', 'true', '10', 'false', '(1, 70)', '0', 'false', 'a.xml'),"
-            + " (3, '" + STAGE_B + "', 'STAGE', '1', 'true', '10', 'false', '(1, 70)', '0', 'false', 'b.xml')",
-        "INSERT INTO Sector(row_id, _parent_table, _parent_row_id, _ordinal, Id, StartingPosition, SectorPath)"
-            + " VALUES"
-            + " (1, 'StageInfo', '1', '0', '" + SECTOR + "', '0,0,0', 'v.sec'),"
-            + " (2, 'StageInfo', '2', '0', '" + SECTOR + "', '0,0,0', 'a.sec'),"
-            + " (3, 'StageInfo', '3', '0', '" + SECTOR + "', '0,0,0', 'b.sec')",
         "INSERT INTO PopInfo(row_id, _parent_table, _parent_row_id, _parent_type, _ordinal, NpcId,"
             + " Position, Direction, LocationId, TeamId)"
             + " VALUES"
