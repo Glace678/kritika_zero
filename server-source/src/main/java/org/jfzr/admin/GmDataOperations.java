@@ -486,13 +486,23 @@ final class GmDataOperations {
     }
 
     private final int perKeyLimit;
+    private final int perPrincipalLimit;
     private final int globalLimit;
+    private final int reservedFirstSlotLimit;
     private final Object lock = new Object();
     private final ArrayDeque<Long> globalTimes;
+    private final ArrayDeque<Long> reservedTimes;
     private final Map<String, SubjectWindow> bySubject =
         new LinkedHashMap<>(64, 0.75f, true) {
           @Override
           protected boolean removeEldestEntry(Map.Entry<String, SubjectWindow> eldest) {
+            return size() > MAX_KEYS;
+          }
+        };
+    private final Map<String, ArrayDeque<Long>> byPrincipal =
+        new LinkedHashMap<>(64, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, ArrayDeque<Long>> eldest) {
             return size() > MAX_KEYS;
           }
         };
@@ -502,26 +512,68 @@ final class GmDataOperations {
     }
 
     DeniedAuditThrottle(int perKeyLimit, int globalLimit) {
-      if (perKeyLimit <= 0 || globalLimit <= 0) {
+      this(
+          perKeyLimit,
+          globalLimit,
+          defaultPerPrincipalLimit(perKeyLimit, globalLimit),
+          Math.max(1, globalLimit / 2));
+    }
+
+    DeniedAuditThrottle(
+        int perKeyLimit, int globalLimit, int perPrincipalLimit, int reservedFirstSlotLimit) {
+      if (perKeyLimit <= 0
+          || globalLimit <= 0
+          || perPrincipalLimit <= 0
+          || reservedFirstSlotLimit <= 0) {
         throw new IllegalArgumentException("throttle_limits_must_be_positive");
       }
       this.perKeyLimit = perKeyLimit;
       this.globalLimit = globalLimit;
+      this.perPrincipalLimit = perPrincipalLimit;
+      this.reservedFirstSlotLimit = reservedFirstSlotLimit;
       this.globalTimes = new ArrayDeque<>(globalLimit);
+      this.reservedTimes = new ArrayDeque<>(reservedFirstSlotLimit);
+    }
+
+    private static int defaultPerPrincipalLimit(int perKeyLimit, int globalLimit) {
+      int halfGlobal = Math.max(1, globalLimit / 2);
+      return Math.min(globalLimit, Math.max(perKeyLimit, halfGlobal));
     }
 
     long acquire(String subjectKey, long nowNs) {
+      return acquire(subjectKey, subjectKey, nowNs);
+    }
+
+    long acquire(String principalKey, String subjectKey, long nowNs) {
+      String effectivePrincipal =
+          (principalKey == null || principalKey.isEmpty()) ? subjectKey : principalKey;
       synchronized (lock) {
         pruneExpired(globalTimes, nowNs);
+        pruneExpired(reservedTimes, nowNs);
         SubjectWindow window =
             bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
         pruneExpired(window.times, nowNs);
-        if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
+        ArrayDeque<Long> principalTimes =
+            byPrincipal.computeIfAbsent(
+                effectivePrincipal, ignored -> new ArrayDeque<>(perPrincipalLimit));
+        pruneExpired(principalTimes, nowNs);
+        if (window.times.size() >= perKeyLimit || principalTimes.size() >= perPrincipalLimit) {
+          window.suppressed++;
+          return -1L;
+        }
+        boolean useReserved = globalTimes.size() >= globalLimit;
+        boolean canUseReserved =
+            useReserved
+                && window.times.isEmpty()
+                && principalTimes.isEmpty()
+                && reservedTimes.size() < reservedFirstSlotLimit;
+        if (useReserved && !canUseReserved) {
           window.suppressed++;
           return -1L;
         }
         window.times.addLast(nowNs);
-        globalTimes.addLast(nowNs);
+        principalTimes.addLast(nowNs);
+        (useReserved ? reservedTimes : globalTimes).addLast(nowNs);
         long suppressed = window.suppressed;
         window.suppressed = 0L;
         return suppressed;

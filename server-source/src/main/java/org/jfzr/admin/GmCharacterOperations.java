@@ -26,17 +26,18 @@ final class GmCharacterOperations {
       Map<String, Object> response,
       int deniedStatus,
       String errorCode,
+      Map<String, Object> deniedAfter,
       boolean recordQuota,
       long goldDelta,
       long cashDelta,
       long quotaNowNs) {
-    static EditOutcome denied(int status, String errorCode) {
-      return new EditOutcome(null, status, errorCode, false, 0L, 0L, 0L);
+    static EditOutcome denied(int status, String errorCode, Map<String, Object> deniedAfter) {
+      return new EditOutcome(null, status, errorCode, deniedAfter, false, 0L, 0L, 0L);
     }
 
     static EditOutcome committed(
         Map<String, Object> response, long goldDelta, long cashDelta, long quotaNowNs) {
-      return new EditOutcome(response, 0, null, true, goldDelta, cashDelta, quotaNowNs);
+      return new EditOutcome(response, 0, null, null, true, goldDelta, cashDelta, quotaNowNs);
     }
   }
 
@@ -90,19 +91,12 @@ final class GmCharacterOperations {
           key);
       AdminAuth.Login auditActor =
           user != null ? user : new AdminAuth.Login(actor, role, "", now(), "unknown");
-      services.sql().write(
-          true,
-          connection -> {
-            GmDataOperations.ensureSchema(connection);
-            return services.audit().append(
-                connection,
-                auditActor,
-                "gm_denied",
-                key,
-                Map.of("key", key, "role", role.name()),
-                Map.of("action", "rates", "key", key, "reason", "super_admin_required"),
-                null);
-          });
+      services.deniedAudit().record(
+          auditActor,
+          "gm_denied",
+          key,
+          Map.of("key", key, "role", role.name()),
+          Map.of("action", "rates", "key", key, "reason", "super_admin_required"));
       throw new AdminAuth.Denied(403);
     }
     double value = Double.parseDouble(args.getOrDefault("value", "NaN"));
@@ -324,16 +318,8 @@ final class GmCharacterOperations {
   }
 
   private EditOutcome denyEditCharacter(
-      Connection connection,
-      AdminAuth.Login user,
-      long charId,
-      int status,
-      String errorCode,
-      Map<String, Object> after)
-      throws Exception {
-    services.audit().append(
-        connection, user, "edit_character_denied", "char:" + charId, Map.of(), after, null);
-    return EditOutcome.denied(status, errorCode);
+      int status, String errorCode, Map<String, Object> after) {
+    return EditOutcome.denied(status, errorCode, after);
   }
 
   private EditOutcome commitEditCharacter(
@@ -347,9 +333,6 @@ final class GmCharacterOperations {
     if (user.role() != AdminAuth.Role.SUPER_ADMIN
         && GmEnforcementGuards.isProtectedCharacter(connection, services.sessions(), charId)) {
       return denyEditCharacter(
-          connection,
-          user,
-          charId,
           403,
           "protected_super_admin_target",
           Map.of("denied", true, "reason", "protected_super_admin_target"));
@@ -367,9 +350,6 @@ final class GmCharacterOperations {
     String quotaReason = editQuota.checkRejection(user, goldDelta, cashDelta, nowNs);
     if (quotaReason != null) {
       return denyEditCharacter(
-          connection,
-          user,
-          charId,
           400,
           "edit_quota_exceeded",
           Map.of(
@@ -404,6 +384,10 @@ final class GmCharacterOperations {
                     user, committed.goldDelta(), committed.cashDelta(), committed.quotaNowNs());
               }
             });
+    if (outcome.deniedAfter() != null) {
+      services.deniedAudit().record(
+          user, "edit_character_denied", "char:" + charId, Map.of(), outcome.deniedAfter());
+    }
     if (outcome.deniedStatus() == 403) {
       throw new AdminAuth.Denied(403);
     }
