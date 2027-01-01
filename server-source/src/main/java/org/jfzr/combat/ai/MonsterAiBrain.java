@@ -547,6 +547,10 @@ public final class MonsterAiBrain {
     face(dx, dz);
     if (profile.tier() != Tier.NORMAL && dist < profile.preferredRange() * 0.55) {
       moveToward(-dx, -dz, profile.moveSpeed() * 0.65, dtSec);
+      double newHomeDist = Math.hypot(posX - homeX, posZ - homeZ);
+      if (newHomeDist > maxHomeLeash) {
+        clampToHomeLeash(maxHomeLeash, newHomeDist);
+      }
       face(dx, dz);
       return reserveWindup.test(this) ? startTelegraph(nowMs) : null;
     }
@@ -773,6 +777,10 @@ public final class MonsterAiBrain {
     double scale = maxHomeLeash / currentHomeDist;
     posX = homeX + (posX - homeX) * scale;
     posZ = homeZ + (posZ - homeZ) * scale;
+    for (int i = 0; i < 4 && Math.hypot(posX - homeX, posZ - homeZ) > maxHomeLeash; i++) {
+      posX = Math.nextAfter(posX, homeX);
+      posZ = Math.nextAfter(posZ, homeZ);
+    }
   }
 
   private void stepReturnHome(double dtSec) {
