@@ -7,16 +7,20 @@ package org.jfzr.admin;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -32,15 +36,22 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 import org.jfzr.data.SaveGuardianService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.sqlite.SQLiteConnection;
 
 final class GmManualBackupStore {
+  private static final Logger log = LoggerFactory.getLogger(GmManualBackupStore.class);
   private static final int CHUNK = 262144;
+  private static final int READ_BUFFER_SIZE = 8192;
   private static final int MAX_INDEX_BYTES = 16_777_216;
   private static final int MAX_LIST_ROWS = 256;
+  private static final long OVERSIZE_WARN_INTERVAL_NS = 60_000_000_000L;
+  private static final AtomicLong LAST_OVERSIZE_WARN_NS = new AtomicLong();
   private static final String GUARDIAN_LOCK_ERROR = "Another save guardian is running";
   private static final Pattern MANIFEST_PATTERN = Pattern.compile("[0-9]{16}-[0-9a-f]{64}\\.idx");
   private static final Pattern HASH_PATTERN = Pattern.compile("[0-9a-f]{64}");
@@ -230,6 +241,8 @@ final class GmManualBackupStore {
               .sorted(Comparator.reverseOrder())
               .limit(MAX_LIST_ROWS)
               .toList();
+    } catch (NoSuchFileException ignored) {
+      return;
     }
     for (Path path : candidates) {
       ScannedBackup entry = readManifestEntry(path, channel);
@@ -240,26 +253,75 @@ final class GmManualBackupStore {
   }
 
   private static ScannedBackup readManifestEntry(Path path, String channel) throws Exception {
-    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-      return null;
-    }
-    long size = Files.size(path);
-    if (size > MAX_INDEX_BYTES) {
-      return null;
-    }
     String name = path.getFileName().toString();
     if (!MANIFEST_PATTERN.matcher(name).matches()) {
       return null;
     }
-    String digest = hash(Files.readAllBytes(path));
-    long modified = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis();
-    Map<String, Object> row =
-        Map.of(
-            "manifest", name,
-            "indexVerified", name.endsWith(digest + ".idx"),
-            "size", size,
-            "channel", channel);
-    return new ScannedBackup(modified, name, row);
+    try {
+      BasicFileAttributes attrs =
+          Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (!attrs.isRegularFile() || attrs.size() == 0L) {
+        return null;
+      }
+      if (attrs.size() > MAX_INDEX_BYTES) {
+        warnOversizedManifest(channel, name);
+        return null;
+      }
+      byte[] content = readBoundedNoFollow(path, MAX_INDEX_BYTES);
+      if (content == null) {
+        warnOversizedManifest(channel, name);
+        return null;
+      }
+      if (content.length == 0) {
+        return null;
+      }
+      String digest = hash(content);
+      long modified = attrs.lastModifiedTime().toMillis();
+      Map<String, Object> row =
+          Map.of(
+              "manifest", name,
+              "indexVerified", name.endsWith(digest + ".idx"),
+              "size", (long) content.length,
+              "channel", channel);
+      return new ScannedBackup(modified, name, row);
+    } catch (NoSuchFileException ignored) {
+      return null;
+    } catch (FileSystemException ex) {
+      if (Files.isSymbolicLink(path)) {
+        return null;
+      }
+      throw ex;
+    }
+  }
+
+  private static byte[] readBoundedNoFollow(Path path, int maxBytes) throws IOException {
+    try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS);
+        ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+      byte[] buf = new byte[READ_BUFFER_SIZE];
+      int total = 0;
+      int read;
+      while ((read = in.read(buf)) != -1) {
+        total += read;
+        if (total > maxBytes) {
+          return null;
+        }
+        out.write(buf, 0, read);
+      }
+      return out.toByteArray();
+    }
+  }
+
+  private static void warnOversizedManifest(String channel, String name) {
+    long now = System.nanoTime();
+    long prev = LAST_OVERSIZE_WARN_NS.get();
+    if ((prev == 0L || now - prev >= OVERSIZE_WARN_INTERVAL_NS)
+        && LAST_OVERSIZE_WARN_NS.compareAndSet(prev, now)) {
+      log.warn(
+          "Skipping oversized backup manifest channel={} name={} maxBytes={}",
+          channel,
+          name,
+          MAX_INDEX_BYTES);
+    }
   }
 
   private static String hash(byte[] bytes) throws Exception {
@@ -365,12 +427,16 @@ final class GmManualBackupStore {
   }
 
   private static List<String> verifyIndex(Path manifest) throws Exception {
-    if (Files.isSymbolicLink(manifest)
-        || Files.size(manifest) > MAX_INDEX_BYTES
-        || !manifest.toString().endsWith(hash(Files.readAllBytes(manifest)) + ".idx")) {
+    if (!Files.isRegularFile(manifest, LinkOption.NOFOLLOW_LINKS)) {
       throw new IOException("Snapshot index mismatch");
     }
-    List<String> ids = Files.readAllLines(manifest);
+    byte[] bytes = readBoundedNoFollow(manifest, MAX_INDEX_BYTES);
+    if (bytes == null
+        || bytes.length == 0
+        || !manifest.getFileName().toString().endsWith(hash(bytes) + ".idx")) {
+      throw new IOException("Snapshot index mismatch");
+    }
+    List<String> ids = List.of(new String(bytes, StandardCharsets.US_ASCII).split("\n", -1));
     if (ids.isEmpty() || ids.stream().anyMatch(id -> !HASH_PATTERN.matcher(id).matches())) {
       throw new IOException("Bad snapshot index");
     }
