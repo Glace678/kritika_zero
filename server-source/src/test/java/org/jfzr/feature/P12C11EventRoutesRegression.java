@@ -355,9 +355,46 @@ public final class P12C11EventRoutesRegression {
     check(
         !play2.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
         "0xBFD4 with ticket does not set STOCK_INVENTORY_SYNC_KEY");
+
+    long goldBeforeReward2 = readGold(database, CHAR_HERO);
+    int itemsBeforeReward2 =
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
+    Map<String, Object> reward2 = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900)));
+    check(intVal(reward2, "Result") == 0, "0x3458 second play reward Result=0");
+    check(
+        Boolean.TRUE.equals(reward2.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "0x3458 second play sets STOCK_GOLD_SYNC_KEY");
+    check(
+        reward2.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> list2 && !list2.isEmpty(),
+        "0x3458 second play sets STOCK_ITEMS_SYNC_KEY");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforeReward2 + P12MinigameEventService.GENERIC_GOLD_REWARD,
+        "0x3458 second play granted gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC)
+            == itemsBeforeReward2 + 1,
+        "0x3458 second play granted item");
+    P12MinigameEventService.MinigameState stateAfterPlay2 =
+        P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC);
+    check(
+        stateAfterPlay2 != null
+            && !stateAfterPlay2.activeSession()
+            && stateAfterPlay2.playCount() == 2
+            && stateAfterPlay2.bestScore() == 900,
+        "0x3458 second play resets active_session=0 and updates state");
+
     Map<String, Object> dupReward = dispatchReply(
         database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
-    check(intVal(dupReward, "Result") == 1, "0x3458 same-day duplicate reward rejected");
+    check(intVal(dupReward, "Result") == 1, "0x3458 duplicate reward without active session rejected");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforeReward2 + P12MinigameEventService.GENERIC_GOLD_REWARD,
+        "0x3458 duplicate reward grants no extra gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC)
+            == itemsBeforeReward2 + 1,
+        "0x3458 duplicate reward grants no extra item");
   }
 
   private static void verifyBuildingReward0xBF01(Database database) throws Exception {
