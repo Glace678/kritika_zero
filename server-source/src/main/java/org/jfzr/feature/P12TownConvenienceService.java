@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -59,6 +60,18 @@ public final class P12TownConvenienceService {
   public static final String EQUIP_GIVEN_NAME_COST_GOLD_PROP = P12EquipGivenNamePolicy.COST_GOLD_PROP;
   private static final int MAX_SELL_BATCH = 256;
   private static final int OP_SHOP_SELL_ITEMS = 0xFA1F;
+  private static final List<String> LOCK_COLUMNS = List.of("is_locked", "locked", "lock_state");
+  private static final Set<String> UNLOCKED_VALUES =
+      Set.of("", "0", "false", "no", "n", "unlocked");
+  private static final ThreadLocal<PendingRebuySync> PENDING_REBUY_SYNC = new ThreadLocal<>();
+
+  record PendingRebuySync(int characterId, String vendor) {}
+
+  static PendingRebuySync consumePendingRebuyVendor() {
+    PendingRebuySync pending = PENDING_REBUY_SYNC.get();
+    PENDING_REBUY_SYNC.remove();
+    return pending;
+  }
 
   private P12TownConvenienceService() {}
 
@@ -243,6 +256,7 @@ public final class P12TownConvenienceService {
       List<SellItemRequest> items,
       String visibleNpcId,
       boolean online) {
+    PENDING_REBUY_SYNC.remove();
     if (!P12StockSaveBridge.isEnabled() || stateDao == null || characterId <= 0) {
       Outcome outcome = online ? Outcome.REJECTED : Outcome.NOT_APPLICABLE;
       return new StockActionResult(outcome, 0L, 0L);
@@ -254,22 +268,33 @@ public final class P12TownConvenienceService {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
     long nowMillis = System.currentTimeMillis();
+    boolean soloEnabled =
+        stateDao.database() != null
+            && stateDao.database().solo() != null
+            && stateDao.database().solo().enabled();
     try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              executeBatchSaleInTx(connection, characterId, items, visibleNpcId, online, nowMillis));
+      StockActionResult result =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  executeBatchSaleInTx(
+                      connection, characterId, items, visibleNpcId, online, soloEnabled, nowMillis));
+      if (result.applied() && visibleNpcId != null && !visibleNpcId.isBlank()) {
+        PENDING_REBUY_SYNC.set(new PendingRebuySync(characterId, visibleNpcId));
+      }
+      return result;
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
   }
 
-  private static StockActionResult executeBatchSaleInTx(
+  static StockActionResult executeBatchSaleInTx(
       Connection connection,
       int characterId,
       List<SellItemRequest> items,
       String visibleNpcId,
       boolean online,
+      boolean soloEnabled,
       long nowMillis)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "game_character")) {
@@ -287,11 +312,15 @@ public final class P12TownConvenienceService {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
     boolean hasItemRowId = StockLedgerRows.hasColumn(connection, "character_inventory", "item_row_id");
     boolean canBuyBack = canRememberBuyBackInTx(connection, visibleNpcId);
+    boolean canCapturePreview =
+        canBuyBack && canCaptureRebuyPreviewInTx(connection, soloEnabled, hasTab, hasItemRowId);
     boolean trackBuyBackJournal =
         canBuyBack
             && UnifiedGameLedgerRepository.enabled()
             && StockIdentity.hasIdentityColumns(connection);
-    SlotContext slot = new SlotContext(characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack);
+    SlotContext slot =
+        new SlotContext(
+            characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack, canCapturePreview);
     Set<Long> touched = new HashSet<>();
     List<InventorySlotSync> syncedSlots = new ArrayList<>(items.size());
     long totalGold;
@@ -307,8 +336,6 @@ public final class P12TownConvenienceService {
       totalGold = aggregateTotals[0];
       nextGold = aggregateTotals[1];
     }
-    StockLedgerRows.incrementProgressionInTx(
-        connection, characterId, "shop_batch_sells", "SOLD", items.size(), nowMillis);
     return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold, List.copyOf(syncedSlots));
   }
 
@@ -326,7 +353,7 @@ public final class P12TownConvenienceService {
     for (SellItemRequest req : items) {
       long slotGold =
           executeTrackedBuyBackSlotInTx(connection, ctx, req, beforeGold, touched, syncedSlots);
-      beforeGold = addExactOrReject(beforeGold, slotGold);
+      beforeGold = addGoldWithinCapOrReject(beforeGold, slotGold);
       totalGold = addExactOrReject(totalGold, slotGold);
     }
     StockIdentity.assertWallet(connection, ctx.characterId(), beforeGold, dia);
@@ -349,6 +376,11 @@ public final class P12TownConvenienceService {
     }
     long unitPrice = resolveSafeSellPriceInTx(connection, slotRow.itemRowId(), slotRow.itemId());
     long slotGold = multiplyExactOrReject(unitPrice, sellCount);
+    addGoldWithinCapOrReject(beforeGold, slotGold);
+    if (sellCount == slotRow.stackCount()) {
+      return executeTrackedFullBuyBackSlotInTx(
+          connection, ctx, req, slotRow, sellCount, unitPrice, slotGold, syncedSlots);
+    }
     TownStackSaleJournal.Sale sale =
         TownStackSaleJournal.capture(
             connection,
@@ -362,12 +394,41 @@ public final class P12TownConvenienceService {
       throw new BusinessRejectionException("Missing merchant sale journal capture");
     }
     long ticket =
-        rememberBuyBackOrReject(
-            connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+        rememberBuyBackOrReject(connection, ctx, slotRow.rowId(), sellCount, unitPrice);
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
     long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), slotGold, 0L);
     sale.record(connection, ticket, ctx.visibleNpcId(), beforeGold, after[0], after[1], OP_SHOP_SELL_ITEMS);
+    syncedSlots.add(new InventorySlotSync(slotRow.resolvedTab(), req.slotIndex(), 0));
+    return slotGold;
+  }
+
+  private static long executeTrackedFullBuyBackSlotInTx(
+      Connection connection,
+      SlotContext ctx,
+      SellItemRequest req,
+      SlotRow slotRow,
+      int sellCount,
+      long unitPrice,
+      long slotGold,
+      List<InventorySlotSync> syncedSlots)
+      throws SQLException {
+    long uid = StockIdentity.owned(connection, ctx.characterId(), slotRow.rowId());
+    StockIdentity.assertStack(
+        connection, ctx.characterId(), uid, slotRow.itemId(), slotRow.stackCount());
+    long ticket =
+        rememberBuyBackOrReject(connection, ctx, slotRow.rowId(), sellCount, unitPrice);
+    applyInventoryDeductionInTx(
+        connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
+    StockIdentity.verify(connection, uid, 1);
+    long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), slotGold, 0L);
+    StockIdentity.assertWallet(connection, ctx.characterId(), after[0], after[1]);
+    String requestKey =
+        "town-full:sell:" + ticket + ":" + ctx.characterId() + ":" + ctx.visibleNpcId();
+    var journal = new UnifiedGameLedgerRepository(connection, OP_SHOP_SELL_ITEMS, requestKey);
+    journal.consume(
+        ctx.characterId(), "shop", UnifiedGameLedgerRepository.item(slotRow.itemId()), uid, sellCount, 0);
+    journal.grant(ctx.characterId(), "shop", "GOLD", 0, slotGold, after[0]);
     syncedSlots.add(new InventorySlotSync(slotRow.resolvedTab(), req.slotIndex(), 0));
     return slotGold;
   }
@@ -379,11 +440,14 @@ public final class P12TownConvenienceService {
       Set<Long> touched,
       List<InventorySlotSync> syncedSlots)
       throws SQLException {
+    long[] wallet = StockLedgerRows.readCharacterWallet(connection, ctx.characterId());
+    long runningGold = wallet[0];
     var journal = new UnifiedGameLedgerRepository(connection, OP_SHOP_SELL_ITEMS, null);
     long totalGold = 0L;
     for (SellItemRequest req : items) {
       long pieceGold =
           executeSingleSlotSaleInTx(connection, ctx, req, journal, touched, syncedSlots);
+      runningGold = addGoldWithinCapOrReject(runningGold, pieceGold);
       totalGold = addExactOrReject(totalGold, pieceGold);
     }
     long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), totalGold, 0L);
@@ -394,10 +458,15 @@ public final class P12TownConvenienceService {
   }
 
   private record SlotContext(
-      int characterId, String visibleNpcId, boolean hasTab, boolean hasItemRowId, boolean canBuyBack) {}
+      int characterId,
+      String visibleNpcId,
+      boolean hasTab,
+      boolean hasItemRowId,
+      boolean canBuyBack,
+      boolean canCapturePreview) {}
 
   private record SlotRow(
-      long rowId, String itemId, int stackCount, int resolvedTab, long itemRowId) {}
+      long rowId, String itemId, int stackCount, int resolvedTab, long itemRowId, long itemSerial) {}
 
   private static void verifyCanonicalShopNpcInTx(
       Connection connection, String visibleNpcId, boolean online) throws SQLException {
@@ -442,6 +511,23 @@ public final class P12TownConvenienceService {
         && StockLedgerRows.hasColumn(connection, "character_inventory", "created_at");
   }
 
+  private static boolean canCaptureRebuyPreviewInTx(
+      Connection connection, boolean soloEnabled, boolean hasTab, boolean hasItemRowId)
+      throws SQLException {
+    if (!soloEnabled || !hasTab || !hasItemRowId) {
+      return false;
+    }
+    return TradeModels.tableExists(connection, "ItemInfo")
+        && TradeModels.tableExists(connection, "item_detail")
+        && TradeModels.tableExists(connection, "equipment_level_status")
+        && TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_MaxDurability")
+        && StockLedgerRows.hasColumn(connection, "character_inventory", "option_choice")
+        && StockLedgerRows.hasColumn(connection, "character_inventory", "grade")
+        && StockLedgerRows.hasColumn(connection, "character_inventory", "durability")
+        && StockLedgerRows.hasColumn(connection, "character_inventory", "enhance_level")
+        && StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+  }
+
   private static long executeSingleSlotSaleInTx(
       Connection connection,
       SlotContext ctx,
@@ -460,8 +546,7 @@ public final class P12TownConvenienceService {
     long slotGold = multiplyExactOrReject(unitPrice, sellCount);
     long uid = StockIdentity.owned(connection, ctx.characterId(), slotRow.rowId());
     if (ctx.canBuyBack()) {
-      rememberBuyBackOrReject(
-          connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+      rememberBuyBackOrReject(connection, ctx, slotRow.rowId(), sellCount, unitPrice);
     }
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
@@ -492,8 +577,15 @@ public final class P12TownConvenienceService {
       throws SQLException {
     boolean filterTab = ctx.hasTab() && req.tabCategory() >= 0;
     boolean hasExpireTime = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+    boolean hasSerial = StockLedgerRows.hasColumn(connection, "character_inventory", "item_serial");
+    boolean hasSerialHi =
+        hasSerial && StockLedgerRows.hasColumn(connection, "character_inventory", "item_serial_hi");
+    String lockColumn = detectLockColumn(connection);
     String tabSelect = ctx.hasTab() ? ", tab" : ", 0";
     String rowIdSelect = ctx.hasItemRowId() ? ", COALESCE(item_row_id, 0)" : ", 0";
+    String serialSelect = hasSerial ? ", COALESCE(item_serial, 0)" : ", 0";
+    String serialHiSelect = hasSerialHi ? ", COALESCE(item_serial_hi, 0)" : ", 0";
+    String lockSelect = lockColumn != null ? ", COALESCE(CAST(" + lockColumn + " AS TEXT), '')" : ", ''";
     String whereTab = filterTab ? " AND tab = ?" : "";
     String expireFilter =
         hasExpireTime
@@ -503,11 +595,15 @@ public final class P12TownConvenienceService {
         "SELECT id, item_id, stack_count"
             + tabSelect
             + rowIdSelect
+            + serialSelect
+            + serialHiSelect
+            + lockSelect
             + " FROM character_inventory WHERE character_id = ?"
             + whereTab
             + " AND slot_index = ? AND equipped = 0"
             + expireFilter
             + " LIMIT 2";
+    SlotRow slotRow;
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setInt(1, ctx.characterId());
       if (filterTab) {
@@ -517,9 +613,20 @@ public final class P12TownConvenienceService {
         query.setInt(2, req.slotIndex());
       }
       try (ResultSet rows = query.executeQuery()) {
-        return readSingleSlotRow(rows, req.slotIndex(), touched);
+        slotRow = readSingleSlotRow(rows, req.slotIndex(), touched);
       }
     }
+    assertPetNotBoundInTx(connection, ctx.characterId(), slotRow.itemId(), slotRow.itemSerial());
+    return slotRow;
+  }
+
+  private static String detectLockColumn(Connection connection) throws SQLException {
+    for (String column : LOCK_COLUMNS) {
+      if (StockLedgerRows.hasColumn(connection, "character_inventory", column)) {
+        return column;
+      }
+    }
+    return null;
   }
 
   private static SlotRow readSingleSlotRow(ResultSet rows, int slotIndex, Set<Long> touched)
@@ -532,10 +639,60 @@ public final class P12TownConvenienceService {
     long quantity = rows.getLong(3);
     int resolvedTab = rows.getInt(4);
     long itemRowId = rows.getLong(5);
+    long serialLo = rows.getLong(6);
+    long serialHi = rows.getLong(7);
+    String lockValue = rows.getString(8);
+    if (isLockedValue(lockValue)) {
+      throw new BusinessRejectionException("Locked item cannot be sold at slot " + slotIndex);
+    }
     if (quantity < 1L || quantity > Integer.MAX_VALUE || rows.next() || !touched.add(rowId)) {
       throw new BusinessRejectionException("Ambiguous sale or invalid stack count");
     }
-    return new SlotRow(rowId, itemId, (int) quantity, resolvedTab, itemRowId);
+    long fullSerial = (serialHi << 32) | (serialLo & 0xFFFFFFFFL);
+    return new SlotRow(rowId, itemId, (int) quantity, resolvedTab, itemRowId, fullSerial);
+  }
+
+  private static boolean isLockedValue(String lockValue) {
+    if (lockValue == null) {
+      return false;
+    }
+    return !UNLOCKED_VALUES.contains(lockValue.trim().toLowerCase(Locale.ROOT));
+  }
+
+  private static void assertPetNotBoundInTx(
+      Connection connection, int characterId, String itemId, long petSerial) throws SQLException {
+    if (petSerial > 0L) {
+      var pet = PetAndServantLifecycleService.getPetInTx(connection, characterId, petSerial);
+      if (pet.isPresent() && pet.get().summoned()) {
+        throw new BusinessRejectionException("Summoned pet cannot be sold: " + petSerial);
+      }
+    }
+    if (PetAndServantLifecycleService.isPetInExpeditionInTx(
+        connection, characterId, itemId, petSerial)) {
+      throw new BusinessRejectionException("Expedition pet cannot be sold: " + itemId);
+    }
+    if (isPetRidingInTx(connection, characterId, itemId, petSerial)) {
+      throw new BusinessRejectionException("Riding pet or servant cannot be sold: " + itemId);
+    }
+  }
+
+  private static boolean isPetRidingInTx(
+      Connection connection, int characterId, String itemId, long petSerial) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p19_servant_ride_state")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM p19_servant_ride_state "
+            + "WHERE character_id = ? AND riding = 1 "
+            + "AND ((servant_serial > 0 AND servant_serial = ?) OR servant_id = ?) LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setLong(2, petSerial);
+      query.setString(3, itemId == null ? "" : itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   private static long resolveSafeSellPriceInTx(
@@ -623,15 +780,19 @@ public final class P12TownConvenienceService {
 
   private static long rememberBuyBackOrReject(
       Connection connection,
-      int characterId,
-      String visibleNpcId,
+      SlotContext ctx,
       long rowId,
       int sellCount,
       long unitPrice)
       throws SQLException {
     try {
-      return BuyBackService.remember(
-          connection, characterId, visibleNpcId, rowId, sellCount, unitPrice);
+      long ticket =
+          BuyBackService.remember(
+              connection, ctx.characterId(), ctx.visibleNpcId(), rowId, sellCount, unitPrice);
+      if (ctx.canCapturePreview()) {
+        RebuyWire.capture(connection, ticket, ctx.characterId(), rowId, sellCount);
+      }
+      return ticket;
     } catch (IllegalArgumentException rejected) {
       throw new BusinessRejectionException("BuyBack snapshot rejected: " + rejected.getMessage());
     }
@@ -665,6 +826,14 @@ public final class P12TownConvenienceService {
         throw new BusinessRejectionException("Item already sold or moved");
       }
     }
+  }
+
+  private static long addGoldWithinCapOrReject(long currentGold, long deltaGold) {
+    long nextGold = addExactOrReject(currentGold, deltaGold);
+    if (nextGold > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Native gold bound");
+    }
+    return nextGold;
   }
 
   private static long addExactOrReject(long left, long right) {

@@ -225,7 +225,6 @@ public final class InventoryActionDao {
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
     cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
-    deleteEquipGivenNameRow(connection, characterId, rowId);
   }
 
   private static void deleteEquipGivenNameRow(
