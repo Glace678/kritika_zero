@@ -18,6 +18,7 @@ public final class L119CybercafeGuardPolicy {
   public static final long DEFAULT_SYNC_WINDOW_MS = 80L;
   public static final int DEFAULT_MIN_SYNC_HITS = 5;
   public static final double DEFAULT_MIN_SYNC_RATIO = 0.25;
+  public static final double DEFAULT_STRONG_SYNC_OVERRIDE_RATIO = 0.85;
   public static final double DEFAULT_MIN_AVG_BOT_LIKELIHOOD = 0.45;
   public static final double DEFAULT_HIGH_ENTROPY_HUMAN_FLOOR_BITS = 4.0;
   public static final double DEFAULT_MAX_NETWORK_BONUS = 0.10;
@@ -54,15 +55,11 @@ public final class L119CybercafeGuardPolicy {
     if (syncWindowMs <= 0L) {
       throw new IllegalArgumentException("syncWindowMs must be > 0");
     }
-    if (maxNetworkBonus < 0.0 || maxNetworkBonus > DEFAULT_MAX_NETWORK_BONUS) {
-      throw new IllegalArgumentException("maxNetworkBonus must be within [0.0, 0.10]");
-    }
-    if (minAvgBotLikelihood < 0.0 || minAvgBotLikelihood > 1.0) {
-      throw new IllegalArgumentException("minAvgBotLikelihood must be within [0.0, 1.0]");
-    }
-    if (minSyncRatio < 0.0 || minSyncRatio > 1.0) {
-      throw new IllegalArgumentException("minSyncRatio must be within [0.0, 1.0]");
-    }
+    requireFiniteInRange(maxNetworkBonus, 0.0, DEFAULT_MAX_NETWORK_BONUS, "maxNetworkBonus");
+    requireFiniteInRange(minAvgBotLikelihood, 0.0, 1.0, "minAvgBotLikelihood");
+    requireFiniteInRange(minSyncRatio, 0.0, 1.0, "minSyncRatio");
+    requireFiniteNonNegative(highEntropyHumanFloorBits, "highEntropyHumanFloorBits");
+    requireFiniteInRange(funnelOneWayRatio, 0.0, 1.0, "funnelOneWayRatio");
     this.syncWindowMs = syncWindowMs;
     this.minSyncHits = Math.max(1, minSyncHits);
     this.minSyncRatio = minSyncRatio;
@@ -150,7 +147,8 @@ public final class L119CybercafeGuardPolicy {
   }
 
   /**
-   * Evaluates Guardrail 1 (no pure network edge) and Guardrail 2 (behavior entropy & sync gate).
+   * Evaluates Guardrail 1 (no pure network edge) and Guardrail 2 (dual-channel sync & gold-funnel
+   * gating).
    */
   public EdgeGateDecision evaluateEdgeGate(
       BehaviorFingerprint a,
@@ -159,8 +157,32 @@ public final class L119CybercafeGuardPolicy {
       boolean hasSyncBurst,
       boolean hasGoldFunnel,
       double networkBonus) {
+    boolean strongActiveSync =
+        hasSyncBurst && Double.isFinite(syncRatio) && syncRatio >= DEFAULT_STRONG_SYNC_OVERRIDE_RATIO;
+    return evaluateEdgeGate(
+        a, b, syncRatio, hasSyncBurst, hasGoldFunnel, networkBonus, strongActiveSync);
+  }
+
+  /**
+   * Evaluates dual-channel gating with explicit client-active strong-sync signal to block
+   * random-delay master-controller bypasses without weakening server-broadcast protection.
+   */
+  public EdgeGateDecision evaluateEdgeGate(
+      BehaviorFingerprint a,
+      BehaviorFingerprint b,
+      double syncRatio,
+      boolean hasSyncBurst,
+      boolean hasGoldFunnel,
+      double networkBonus,
+      boolean strongActiveSync) {
     Objects.requireNonNull(a, "fingerprint a");
     Objects.requireNonNull(b, "fingerprint b");
+    if (!Double.isFinite(syncRatio)) {
+      throw new IllegalArgumentException("syncRatio must be finite");
+    }
+    if (!Double.isFinite(networkBonus)) {
+      throw new IllegalArgumentException("networkBonus must be finite");
+    }
     double clampedBonus = Math.min(maxNetworkBonus, Math.max(0.0, networkBonus));
     double avgBotLikelihood = (a.botLikelihood() + b.botLikelihood()) * 0.5;
 
@@ -168,19 +190,81 @@ public final class L119CybercafeGuardPolicy {
       return EdgeGateDecision.reject(
           "NO_BEHAVIORAL_TRIGGER", avgBotLikelihood, syncRatio, clampedBonus);
     }
-    if (a.iaiEntropyBits() > highEntropyHumanFloorBits
-        && b.iaiEntropyBits() > highEntropyHumanFloorBits) {
-      return EdgeGateDecision.reject(
-          "HIGH_ENTROPY_HUMAN_PAIR", avgBotLikelihood, syncRatio, clampedBonus);
+
+    String syncReject = null;
+    if (hasSyncBurst) {
+      syncReject = evaluateSyncChannel(a, b, syncRatio, avgBotLikelihood, strongActiveSync);
+      if (syncReject == null) {
+        return EdgeGateDecision.accept(avgBotLikelihood, syncRatio, clampedBonus);
+      }
+    }
+
+    if (hasGoldFunnel) {
+      String funnelReject = evaluateGoldFunnelChannel(a, b, avgBotLikelihood);
+      if (funnelReject == null) {
+        return EdgeGateDecision.accept(avgBotLikelihood, syncRatio, clampedBonus);
+      }
+      if (syncReject == null) {
+        return EdgeGateDecision.reject(funnelReject, avgBotLikelihood, syncRatio, clampedBonus);
+      }
+    }
+
+    return EdgeGateDecision.reject(syncReject, avgBotLikelihood, syncRatio, clampedBonus);
+  }
+
+  private String evaluateSyncChannel(
+      BehaviorFingerprint a,
+      BehaviorFingerprint b,
+      double syncRatio,
+      double avgBotLikelihood,
+      boolean strongActiveSync) {
+    if (syncRatio < minSyncRatio) {
+      return "LOW_SYNC_RATIO";
+    }
+    if (strongActiveSync && syncRatio >= DEFAULT_STRONG_SYNC_OVERRIDE_RATIO) {
+      return null;
+    }
+    if (isHighEntropyHumanPair(a, b)) {
+      return "HIGH_ENTROPY_HUMAN_PAIR";
     }
     if (avgBotLikelihood < minAvgBotLikelihood) {
-      return EdgeGateDecision.reject(
-          "LOW_BOT_LIKELIHOOD", avgBotLikelihood, syncRatio, clampedBonus);
+      return "LOW_BOT_LIKELIHOOD";
     }
-    if (syncRatio < minSyncRatio) {
-      return EdgeGateDecision.reject("LOW_SYNC_RATIO", avgBotLikelihood, syncRatio, clampedBonus);
+    return null;
+  }
+
+  private String evaluateGoldFunnelChannel(
+      BehaviorFingerprint a, BehaviorFingerprint b, double avgBotLikelihood) {
+    if (isHighEntropyHumanPair(a, b)) {
+      return "HIGH_ENTROPY_HUMAN_PAIR";
     }
-    return EdgeGateDecision.accept(avgBotLikelihood, syncRatio, clampedBonus);
+    boolean aSparse = a.actionCount() < L119BehaviorSignalExtractor.MIN_ACTIONS_FOR_SIGNAL;
+    boolean bSparse = b.actionCount() < L119BehaviorSignalExtractor.MIN_ACTIONS_FOR_SIGNAL;
+    double effectiveLikelihood =
+        (aSparse != bSparse)
+            ? Math.max(a.botLikelihood(), b.botLikelihood())
+            : avgBotLikelihood;
+    if (effectiveLikelihood < minAvgBotLikelihood) {
+      return "LOW_BOT_LIKELIHOOD";
+    }
+    return null;
+  }
+
+  private boolean isHighEntropyHumanPair(BehaviorFingerprint a, BehaviorFingerprint b) {
+    return a.iaiEntropyBits() > highEntropyHumanFloorBits
+        && b.iaiEntropyBits() > highEntropyHumanFloorBits;
+  }
+
+  private static void requireFiniteInRange(double value, double min, double max, String name) {
+    if (!Double.isFinite(value) || value < min || value > max) {
+      throw new IllegalArgumentException(name + " must be finite and within [" + min + ", " + max + "]");
+    }
+  }
+
+  private static void requireFiniteNonNegative(double value, String name) {
+    if (!Double.isFinite(value) || value < 0.0) {
+      throw new IllegalArgumentException(name + " must be finite and >= 0");
+    }
   }
 
   public static boolean isSameExactIp(String ipA, String ipB) {

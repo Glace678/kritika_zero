@@ -22,6 +22,9 @@ import org.jfzr.forensics.L119ForensicsModels.SyncEvidencePair;
 import org.jfzr.forensics.L119ForensicsModels.TransferEdge;
 
 final class L119ClusterReportBuilder {
+  private static final long MIN_AGGREGATION_TOTAL_GOLD = 100_000L;
+  private static final int MIN_AGGREGATION_SENDERS = 3;
+
   private L119ClusterReportBuilder() {}
 
   static List<BotClusterReport> buildReports(
@@ -171,25 +174,39 @@ final class L119ClusterReportBuilder {
     return 0.5 * (deltas[mid - 1] + deltas[mid]);
   }
 
-  private static double computeGoldAggregation(Set<String> members, List<TransferEdge> transfers) {
+  static double computeGoldAggregation(Set<String> members, List<TransferEdge> transfers) {
     long totalGold = 0L;
     Map<String, Long> inbound = new HashMap<>();
+    Map<String, Set<String>> sendersByHub = new HashMap<>();
     for (TransferEdge edge : transfers) {
-      if (members.contains(edge.fromAccountId()) && edge.goldAmount() > 0L) {
+      if (members.contains(edge.fromAccountId())
+          && !edge.fromAccountId().equals(edge.toAccountId())
+          && edge.goldAmount() > 0L
+          && edge.transferCount() > 0) {
         totalGold += edge.goldAmount();
         inbound.merge(edge.toAccountId(), edge.goldAmount(), Long::sum);
+        sendersByHub
+            .computeIfAbsent(edge.toAccountId(), unused -> new HashSet<>())
+            .add(edge.fromAccountId());
       }
     }
-    if (totalGold <= 0L) {
+    if (totalGold < MIN_AGGREGATION_TOTAL_GOLD) {
       return 0.0;
     }
-    long maxInbound = 0L;
-    for (long value : inbound.values()) {
-      if (value > maxInbound) {
-        maxInbound = value;
+    long maxQualifyingInbound = 0L;
+    for (Map.Entry<String, Long> entry : inbound.entrySet()) {
+      long value = entry.getValue();
+      int senderCount = sendersByHub.getOrDefault(entry.getKey(), Set.of()).size();
+      if (senderCount >= MIN_AGGREGATION_SENDERS
+          && value >= MIN_AGGREGATION_TOTAL_GOLD
+          && value > maxQualifyingInbound) {
+        maxQualifyingInbound = value;
       }
     }
-    return L119AccountProfileExtractor.clamp01((double) maxInbound / totalGold);
+    if (maxQualifyingInbound <= 0L) {
+      return 0.0;
+    }
+    return L119AccountProfileExtractor.clamp01((double) maxQualifyingInbound / totalGold);
   }
 
   private record ClusterDraft(
