@@ -53,19 +53,21 @@ public final class LiveGmOperator {
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(LiveGmOperator.class);
   private static final long AUTH_RBAC_WARN_INTERVAL_NS = 10_000_000_000L;
+  private static final long ENFORCEMENT_DENIED_WINDOW_NS = 5_000_000_000L;
   private final GmDataOperations.DeniedAuditThrottle inGameUnauthDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
   private final GmDataOperations.DeniedAuditThrottle inGameRoleDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(10, 40);
   private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
   private final GmDataOperations.DeniedAuditThrottle enforcementDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle();
+      new GmDataOperations.DeniedAuditThrottle(1, 30, ENFORCEMENT_DENIED_WINDOW_NS);
   private final GmDataOperations.DeniedAuditThrottle unauthWebDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
   private final GmDataOperations.DeniedAuditThrottle authRbacDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(10, 60);
   private final java.util.concurrent.atomic.AtomicLong lastAuthRbacThrottleWarnNs =
       new java.util.concurrent.atomic.AtomicLong();
+  private final AtomicLong lastEnforcementThrottleWarnNs = new AtomicLong();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
   private volatile boolean lastEvidenceChainOk = true;
   private volatile boolean lastAuditChainOk = true;
@@ -191,7 +193,7 @@ public final class LiveGmOperator {
     setProtectedBindHosts(bindHost, adminHost);
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
         () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT,
-        LiveGmOperator::appendAudit, this::recordEnforcementDenial, sharedGuardian);
+        LiveGmOperator::appendAudit, this::recordThrottledDenial, sharedGuardian);
     this.characters = new GmCharacterOperations(services);
     this.mail = new GmMailOperations(services);
     this.community = new GmCommunityOperations(services);
@@ -494,7 +496,7 @@ public final class LiveGmOperator {
     if ("IP".equals(targetType)) {
       String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
       if (ipRejection != null) {
-        recordEnforcementDenial(
+        recordThrottledDenial(
             user,
             "ban_denied",
             "IP:" + targetValue,
@@ -510,6 +512,12 @@ public final class LiveGmOperator {
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
     if (outcome.banId() < 0) {
+      recordThrottledDenial(
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          Map.of("active", 0),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     int kicked =
@@ -539,14 +547,6 @@ public final class LiveGmOperator {
     if (nonSuperAdmin
         && GmEnforcementGuards.isProtectedTarget(
             connection, sessions, adminAuth, targetType, targetValue)) {
-      appendAudit(
-          connection,
-          user,
-          "ban_denied",
-          targetType + ":" + targetValue,
-          Map.of("active", 0),
-          Map.of("denied", true, "reason", "protected_super_admin_target"),
-          null);
       return new BanOutcome(-1L, Set.of());
     }
     Set<String> protectedAccounts =
@@ -565,7 +565,7 @@ public final class LiveGmOperator {
     return new BanOutcome(id, protectedAccounts);
   }
 
-  private void recordEnforcementDenial(
+  long recordThrottledDenial(
       AdminAuth.Login user,
       String action,
       String target,
@@ -575,24 +575,45 @@ public final class LiveGmOperator {
     String safeAction = GmDataOperations.sanitizeLabel(action, 40);
     String safeTarget = GmDataOperations.sanitizeLabel(target, 120);
     String throttleKey = safeActor + ":" + safeAction + ":" + safeTarget;
-    long suppressed = enforcementDeniedThrottle.acquire(throttleKey, System.nanoTime());
+    long nowNs = System.nanoTime();
+    long suppressed = enforcementDeniedThrottle.acquire(throttleKey, nowNs);
     if (suppressed < 0L) {
-      return;
+      warnEnforcementDenialThrottled(nowNs, safeActor, safeAction, safeTarget);
+      return 0L;
     }
+    String fallbackActor = safeActor.isEmpty() ? "unknown" : safeActor;
+    AdminAuth.Login auditUser =
+        user != null
+            ? user
+            : new AdminAuth.Login(fallbackActor, AdminAuth.Role.VIEWER, "", now(), "unknown");
     Map<String, Object> payload = new LinkedHashMap<>(after == null ? Map.of() : after);
     if (suppressed > 0L) {
       payload.put("suppressed", suppressed);
     }
     Map<String, Object> beforeMap = before == null ? Map.of() : before;
     try {
-      sql.write(
+      return sql.write(
           false,
           conn -> {
             ensureSchema(conn);
-            return appendAudit(conn, user, action, target, beforeMap, payload, null);
+            return appendAudit(conn, auditUser, action, target, beforeMap, payload, null);
           });
     } catch (Exception err) {
       log.warn("Failed to persist {} audit target={}", safeAction, safeTarget, err);
+      return 0L;
+    }
+  }
+
+  private void warnEnforcementDenialThrottled(
+      long nowNs, String actor, String action, String target) {
+    long prev = lastEnforcementThrottleWarnNs.get();
+    if ((prev == 0L || nowNs - prev >= ENFORCEMENT_DENIED_WINDOW_NS)
+        && lastEnforcementThrottleWarnNs.compareAndSet(prev, nowNs)) {
+      log.warn(
+          "GM denial audit throttled actor={} action={} target={}",
+          actor,
+          action,
+          target);
     }
   }
 
@@ -630,7 +651,7 @@ public final class LiveGmOperator {
                   null);
             });
     if (outcome.denied()) {
-      recordEnforcementDenial(
+      recordThrottledDenial(
           user,
           "unban_denied",
           "ban:" + banId,
@@ -916,23 +937,15 @@ public final class LiveGmOperator {
     }
   }
 
-  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs)
-      throws Exception {
+  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs) {
     long retryAfterMs = Math.max(1L, (remainingNs + 999_999L) / 1_000_000L);
     long deniedAuditId =
-        sql.write(
-            true,
-            conn -> {
-              ensureSchema(conn);
-              return appendAudit(
-                  conn,
-                  login,
-                  "gm_audit_denied",
-                  "inventory_snapshot",
-                  Map.of(),
-                  Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs),
-                  null);
-            });
+        recordThrottledDenial(
+            login,
+            "gm_audit_denied",
+            "inventory_snapshot",
+            Map.of(),
+            Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs));
     return Map.of(
         "ok", false,
         "action", "audit",
