@@ -1,14 +1,16 @@
-// 【职责】通过生产结构升级与清单查询验证保存箱的分页、归属与自动索引。
+// 【职责】验证保存箱的分页与索引，以及商城积分流水的全局排序、归属和翻页。
 // 【上下游】Windows W03 自有临时 SQLite；不给正式账号发道具。
 // 【不变量】分页与总条数来自同一查询快照，遗留库先补列后建索引。
 // 【复核】对空页、多角色、已领状态、旧标签和普通排序执行 EXPLAIN QUERY PLAN。
 package org.jfzr.feature;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 
 public final class StorageListQueryRegression {
   private static void expected(boolean condition, String name) {
@@ -119,6 +121,38 @@ public final class StorageListQueryRegression {
     }
   }
 
+  private static void pointHistoryPages(Path directory) throws Exception {
+    Path fixture = Files.createTempFile(directory, "point-history-", ".db");
+    try (var db = new Database(fixture.toString()); var connection = db.open()) {
+      var dao = new P12WaveStateDao(db);
+      P12EntitlementTransactions.ensurePointLedgerSchema(dao);
+      try (var sql = connection.createStatement()) {
+        sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, delete_at INTEGER)");
+        sql.execute("INSERT INTO game_character VALUES (7,70,NULL),(8,80,NULL)");
+        sql.execute("""
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 240)
+            INSERT INTO p12_cashshop_point_ledger(ledger_id,purchase_log_id,account_id,character_id,
+                spent_points,rebate_points,status,created_at,claimed_at)
+            SELECT n,n,70,7,80,4,CASE WHEN n=1 THEN 'CLAIMED' ELSE 'PENDING' END,
+                n,CASE WHEN n=1 THEN 1000 ELSE 0 END FROM seq
+            """);
+        sql.execute("""
+            INSERT INTO p12_cashshop_point_history(history_id,account_id,character_id,event_type,
+                points,balance_after,created_at) VALUES (701,70,7,'CLAIMED',4,1004,1000),
+                (702,80,8,'CLAIMED',7,1070,9000)
+            """);
+      }
+      var newest = P12EntitlementTransactions.loadPointListEntries(dao, 7, 0, 2);
+      expected(newest.stream().map(P12EntitlementTransactions.PointListRow::entryId).toList()
+          .equals(List.of(701L, 1L)), "older purchase claimed recently missing from first page");
+      var later = P12EntitlementTransactions.loadPointListEntries(dao, 7, 205, 2);
+      expected(later.stream().map(P12EntitlementTransactions.PointListRow::entryId).toList()
+          .equals(List.of(37L, 36L)), "later point-history page was truncated");
+    } finally {
+      Files.deleteIfExists(fixture);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     try (var db = new Database(Path.of(args[0]).toString()); var connection = db.open()) {
       try (var sql = connection.createStatement()) {
@@ -142,6 +176,7 @@ public final class StorageListQueryRegression {
       }
       expected(inventory.nextSlotIndex(connection, 70, "PURCHASE") == 1, "duplicate slot masked first gap");
     }
+    pointHistoryPages(Path.of(args[0]).toAbsolutePath().getParent());
     System.out.println("PASS storage schema upgrade, indexed stable list, category and late page");
   }
 }

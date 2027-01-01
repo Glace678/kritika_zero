@@ -13,41 +13,46 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
-import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
 
 final class P12EntitlementTransactions {
-  private static final int INTRUSION_SHELF_SLOTS = 6;
   private static final int INTRUSION_CANDIDATE_POOL_LIMIT = 64;
-  private static final DateTimeFormatter LOG_TS_FORMAT =
+
+  static final DateTimeFormatter LOG_TS_FORMAT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
   private static final int BPS_DENOMINATOR = 10_000;
+
   static final int DEFAULT_REBATE_RATE_BPS = 500;
+
   static final int MAX_POINT_REFUND_ROWS = 100;
+
   static final int MAX_POINT_LIST_ROWS = 100;
+
   static final int STATUS_PENDING = 0;
+
   static final int STATUS_CLAIMED = 1;
+
   static final int STATUS_CLAIM_PAYOUT = 2;
+
   static final int STATUS_VOIDED = 3;
+
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
+
   private static final Map<Database, Boolean> POINT_LEDGER_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
+
   private static final Map<Database, Boolean> COUPON_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -116,8 +121,6 @@ final class P12EntitlementTransactions {
       long timestamp,
       long balanceAfter) {}
 
-  private record PendingLedgerTarget(long ledgerId, long rebatePoints) {}
-
   record PreferenceWrite(String key, String fixedValue, int baseValue, int minDelta) {
     static PreferenceWrite fixed(String key, String value) {
       return new PreferenceWrite(key, value, 0, 0);
@@ -137,14 +140,15 @@ final class P12EntitlementTransactions {
     }
   }
 
-
   static final int CLAIM_OK = 0;
-  static final int CLAIM_ERR_NOT_OWNED = 1;
-  static final int CLAIM_ERR_NO_PENDING_PERIOD = 2;
-  static final int CLAIM_ERR_EXPIRED = 3;
-  static final int CLAIM_ERR_DELIVERY_FAILED = 4;
 
-  private record PendingScheduleRow(long id, long oidProduct, int periodIndex, String rewardSpec) {}
+  static final int CLAIM_ERR_NOT_OWNED = 1;
+
+  static final int CLAIM_ERR_NO_PENDING_PERIOD = 2;
+
+  static final int CLAIM_ERR_EXPIRED = 3;
+
+  static final int CLAIM_ERR_DELIVERY_FAILED = 4;
 
   static void ensureQuotaSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
@@ -505,16 +509,16 @@ final class P12EntitlementTransactions {
     long balanceAfter = settleIntrusionRenewPayment(connection, buyer, characterId, offer);
     long cycleExpiresAt =
         !expired && current.expiresAt() > now ? current.expiresAt() : nextMidnightEpochMs(now);
-    int quantity = upsertEntitlementInTx(connection, characterId, "entitlement_2184", 0L);
-    upsertDailyQuotaInTx(
+    int quantity = CashEntitlementState.upsertEntitlementInTx(connection, characterId, "entitlement_2184", 0L);
+    CashEntitlementState.upsertDailyQuotaInTx(
         connection, characterId, quotaRule.quotaKey(), nextRenewalIndex, maxCount, cycleExpiresAt, now);
-    setProgressionInTx(connection, characterId, "intrusion_shop_renew", nextRenewalIndex, now);
-    replaceIntrusionShelfInTx(connection, characterId, nextRenewalIndex, candidates, now);
+    CashEntitlementState.setProgressionInTx(connection, characterId, "intrusion_shop_renew", nextRenewalIndex, now);
+    CashIntrusionShelf.replaceIntrusionShelfInTx(connection, characterId, nextRenewalIndex, candidates, now);
     long cashPointAfter =
         offer.base().cashCurrency()
             ? balanceAfter
-            : readAccountCashPoint(connection, buyer.accountId());
-    logCashPurchaseInTx(
+            : CashPurchaseJournal.readAccountCashPoint(connection, buyer.accountId());
+    CashPurchaseJournal.logCashPurchaseInTx(
         connection,
         buyer.accountId(),
         characterId,
@@ -529,10 +533,10 @@ final class P12EntitlementTransactions {
       Connection connection, BuyerIdentity buyer, int characterId, CatalogOffer offer)
       throws SQLException {
     if (offer.base().price() <= 0L) {
-      return readAccountCashPoint(connection, buyer.accountId());
+      return CashPurchaseJournal.readAccountCashPoint(connection, buyer.accountId());
     }
     long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
-    recordGoldLedgerInTx(
+    CashPurchaseJournal.recordGoldLedgerInTx(
         connection,
         buyer.accountId(),
         characterId,
@@ -550,151 +554,6 @@ final class P12EntitlementTransactions {
         .atStartOfDay(DailyGrants.ZONE)
         .toInstant()
         .toEpochMilli();
-  }
-
-  private static void upsertDailyQuotaInTx(
-      Connection connection,
-      int characterId,
-      String quotaKey,
-      int usedCount,
-      int maxCount,
-      long expiresAt,
-      long now)
-      throws SQLException {
-    String sql =
-        "INSERT INTO p12_cashshop_quota(character_id, quota_key, used_count, max_count,"
-            + " last_purchased_at, expires_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)"
-            + " ON CONFLICT(character_id, quota_key) DO UPDATE SET"
-            + " used_count = excluded.used_count,"
-            + " max_count = CASE WHEN excluded.max_count > 0 THEN excluded.max_count ELSE max_count END,"
-            + " last_purchased_at = excluded.last_purchased_at,"
-            + " expires_at = excluded.expires_at,"
-            + " updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, quotaKey);
-      stmt.setInt(3, Math.max(0, usedCount));
-      stmt.setInt(4, Math.max(0, maxCount));
-      stmt.setLong(5, now);
-      stmt.setLong(6, Math.max(0L, expiresAt));
-      stmt.setLong(7, now);
-      stmt.executeUpdate();
-    }
-  }
-
-  private static void setProgressionInTx(
-      Connection connection, int characterId, String stateKey, int levelValue, long now)
-      throws SQLException {
-    String upsert =
-        "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
-            + " VALUES(?, ?, 'EXP', ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
-            + " level_value = excluded.level_value, updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, stateKey);
-      stmt.setInt(3, levelValue);
-      stmt.setLong(4, now);
-      stmt.executeUpdate();
-    }
-  }
-
-  private static void replaceIntrusionShelfInTx(
-      Connection connection,
-      int characterId,
-      int renewalRound,
-      List<CashCatalogQueries.IntrusionCandidate> candidates,
-      long now)
-      throws SQLException {
-    List<String> previousProductIds = readIntrusionShelfProductIds(connection, characterId);
-    List<CashCatalogQueries.IntrusionCandidate> selected =
-        selectDistinctIntrusionShelf(candidates, previousProductIds, characterId, renewalRound, now);
-    try (PreparedStatement del =
-        connection.prepareStatement("DELETE FROM p12_intrusion_shop_shelf WHERE character_id = ?")) {
-      del.setInt(1, characterId);
-      del.executeUpdate();
-    }
-    String insert =
-        "INSERT INTO p12_intrusion_shop_shelf(character_id, renewal_round, slot_index,"
-            + " oid_product, product_id, price_point, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)";
-    try (PreparedStatement ins = connection.prepareStatement(insert)) {
-      for (int slot = 0; slot < selected.size(); slot++) {
-        CashCatalogQueries.IntrusionCandidate item = selected.get(slot);
-        ins.setInt(1, characterId);
-        ins.setInt(2, renewalRound);
-        ins.setInt(3, slot);
-        ins.setLong(4, item.oidProduct());
-        ins.setString(5, item.productId());
-        ins.setInt(6, item.pricePoint());
-        ins.setLong(7, now);
-        ins.addBatch();
-      }
-      ins.executeBatch();
-    }
-  }
-
-  private static List<String> readIntrusionShelfProductIds(Connection connection, int characterId)
-      throws SQLException {
-    var ids = new ArrayList<String>();
-    String sql =
-        "SELECT product_id FROM p12_intrusion_shop_shelf WHERE character_id = ? ORDER BY slot_index";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          ids.add(rows.getString(1));
-        }
-      }
-    }
-    return ids;
-  }
-
-  private static List<CashCatalogQueries.IntrusionCandidate> selectDistinctIntrusionShelf(
-      List<CashCatalogQueries.IntrusionCandidate> candidates,
-      List<String> previousProductIds,
-      int characterId,
-      int renewalRound,
-      long now) {
-    int slotCount = Math.min(INTRUSION_SHELF_SLOTS, candidates.size());
-    var pool = new ArrayList<>(candidates);
-    long seed = now ^ ((long) characterId << 32) ^ (renewalRound * 0x9E3779B97F4A7C15L);
-    Collections.shuffle(pool, new Random(seed));
-    var selected = new ArrayList<>(pool.subList(0, slotCount));
-    if (previousProductIds.isEmpty()) {
-      return selected;
-    }
-    if (pool.size() > slotCount && sameProductSet(selected, previousProductIds)) {
-      Collections.rotate(pool, slotCount);
-      return new ArrayList<>(pool.subList(0, slotCount));
-    }
-    if (slotCount > 1 && sameProductOrder(selected, previousProductIds)) {
-      Collections.rotate(selected, 1);
-    }
-    return selected;
-  }
-
-  private static boolean sameProductSet(
-      List<CashCatalogQueries.IntrusionCandidate> selected, List<String> previousProductIds) {
-    if (selected.size() != previousProductIds.size()) {
-      return false;
-    }
-    var currentSet = new HashSet<String>(selected.size());
-    for (CashCatalogQueries.IntrusionCandidate item : selected) {
-      currentSet.add(item.productId());
-    }
-    return currentSet.equals(new HashSet<>(previousProductIds));
-  }
-
-  private static boolean sameProductOrder(
-      List<CashCatalogQueries.IntrusionCandidate> selected, List<String> previousProductIds) {
-    if (selected.size() != previousProductIds.size()) {
-      return false;
-    }
-    for (int i = 0; i < selected.size(); i++) {
-      if (!selected.get(i).productId().equals(previousProductIds.get(i))) {
-        return false;
-      }
-    }
-    return true;
   }
 
   static BuyableStatus checkBuyableStatus(
@@ -736,26 +595,6 @@ final class P12EntitlementTransactions {
     return stateDao.runAtomic(false, connection -> readQuotaRow(connection, characterId, quotaKey));
   }
 
-  private static void enforceQuotaInTx(
-      Connection connection,
-      int characterId,
-      CatalogOffer offer,
-      QuotaRule quotaRule,
-      long now)
-      throws SQLException {
-    if (quotaRule == null) {
-      return;
-    }
-    QuotaState current = readQuotaRow(connection, characterId, quotaRule.quotaKey());
-    int maxCount = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
-    if (maxCount > 0 && current.usedCount() >= maxCount) {
-      throw new BusinessRejectionException("Character quota limit reached");
-    }
-    if (quotaRule.rejectWhileActive() && current.expiresAt() > now) {
-      throw new BusinessRejectionException("Period entitlement already active");
-    }
-  }
-
   static int effectiveMaxCount(int defaultMax, int offerLimit) {
     if (defaultMax > 0 && offerLimit > 0) {
       return Math.min(defaultMax, offerLimit);
@@ -780,35 +619,7 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static void upsertQuotaInTx(
-      Connection connection,
-      int characterId,
-      String quotaKey,
-      int maxCount,
-      long expiresAt,
-      long now)
-      throws SQLException {
-    String sql =
-        "INSERT INTO p12_cashshop_quota(character_id, quota_key, used_count, max_count,"
-            + " last_purchased_at, expires_at, updated_at) VALUES(?, ?, 1, ?, ?, ?, ?)"
-            + " ON CONFLICT(character_id, quota_key) DO UPDATE SET"
-            + " used_count = used_count + 1,"
-            + " max_count = CASE WHEN excluded.max_count > 0 THEN excluded.max_count ELSE max_count END,"
-            + " last_purchased_at = excluded.last_purchased_at,"
-            + " expires_at = MAX(expires_at, excluded.expires_at),"
-            + " updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, quotaKey);
-      stmt.setInt(3, Math.max(0, maxCount));
-      stmt.setLong(4, now);
-      stmt.setLong(5, Math.max(0L, expiresAt));
-      stmt.setLong(6, now);
-      stmt.executeUpdate();
-    }
-  }
-
-  private static boolean hasTableColumn(Connection connection, String tableName, String columnName)
+  static boolean hasTableColumn(Connection connection, String tableName, String columnName)
       throws SQLException {
     try (Statement st = connection.createStatement();
         ResultSet rows = st.executeQuery("PRAGMA table_info(" + tableName + ")")) {
@@ -824,7 +635,7 @@ final class P12EntitlementTransactions {
   static void syncSoulCapacityInTx(
       Connection connection, int characterId, int baseCapacity, long blockExpiration)
       throws SQLException {
-    int delta = readProgressionLevelInTx(connection, characterId, "soul_capacity_delta");
+    int delta = CashEntitlementState.readProgressionLevelInTx(connection, characterId, "soul_capacity_delta");
     int finalCapacity = Math.max(baseCapacity, baseCapacity + delta);
     long now = System.currentTimeMillis();
     String upsertSync =
@@ -837,88 +648,9 @@ final class P12EntitlementTransactions {
       stmt.setLong(3, now);
       stmt.executeUpdate();
     }
-    upsertPreferenceInTx(
+    CashEntitlementState.upsertPreferenceInTx(
         connection, characterId, "soul_capacity_block_expiration", Long.toString(blockExpiration));
-    syncOptionalSoulCapacityColumnsInTx(connection, characterId, baseCapacity, finalCapacity);
-  }
-
-  private static int readProgressionLevelInTx(
-      Connection connection, int characterId, String stateKey) throws SQLException {
-    String sql =
-        "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, stateKey);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
-      }
-    }
-  }
-
-  private static void syncOptionalSoulCapacityColumnsInTx(
-      Connection connection, int characterId, int baseCapacity, int finalCapacity)
-      throws SQLException {
-    if (hasTableColumn(connection, "game_character", "soul_capacity")) {
-      String sql =
-          "UPDATE game_character SET soul_capacity = MAX(COALESCE(soul_capacity, ?), ?) WHERE id = ?";
-      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-        stmt.setInt(1, baseCapacity);
-        stmt.setInt(2, finalCapacity);
-        stmt.setInt(3, characterId);
-        stmt.executeUpdate();
-      }
-    }
-    if (TradeModels.tableExists(connection, "character_inventory_expansion")
-        && hasTableColumn(connection, "character_inventory_expansion", "soul_capacity")) {
-      String sql =
-          "UPDATE character_inventory_expansion"
-              + " SET soul_capacity = MAX(COALESCE(soul_capacity, ?), ?) WHERE character_id = ?";
-      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-        stmt.setInt(1, baseCapacity);
-        stmt.setInt(2, finalCapacity);
-        stmt.setInt(3, characterId);
-        stmt.executeUpdate();
-      }
-    }
-  }
-
-  private static long resolveEffectiveExpiresAt(
-      Connection connection,
-      long accountId,
-      int characterId,
-      int opcode,
-      String entitlementKey,
-      QuotaRule quotaRule,
-      long expiresAt,
-      long durationMs,
-      long now)
-      throws SQLException {
-    if (durationMs <= 0L) {
-      return expiresAt;
-    }
-    long existing = readEntitlementExpiresAt(connection, characterId, entitlementKey);
-    if (quotaRule != null) {
-      QuotaState quotaState = readQuotaRow(connection, characterId, quotaRule.quotaKey());
-      existing = Math.max(existing, quotaState.expiresAt());
-    }
-    if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
-      long accountVipBoostExpMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
-      existing = Math.max(existing, accountVipBoostExpMs);
-    }
-    return Math.max(existing, now) + durationMs;
-  }
-
-  private static long readEntitlementExpiresAt(
-      Connection connection, int characterId, String productKey) throws SQLException {
-    String sql =
-        "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, productKey);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
+    CashEntitlementState.syncOptionalSoulCapacityColumnsInTx(connection, characterId, baseCapacity, finalCapacity);
   }
 
   static EntitlementPurchase executePurchaseInTx(
@@ -1016,15 +748,15 @@ final class P12EntitlementTransactions {
     P12EntitlementCatalogGuard.validateOfferConstraints(
         connection, buyer, characterId, opcode, entitlementKey, offer);
     enforceAccountPlayerSlotLimitInTx(connection, buyer.accountId(), opcode, offer, quotaRule);
-    enforceQuotaInTx(connection, characterId, offer, quotaRule, now);
+    CashEntitlementState.enforceQuotaInTx(connection, characterId, offer, quotaRule, now);
     long customPackageOid = offer.fromDirectCatalog() ? offer.oidProduct() : oidProduct;
     List<CashShopStore.CustomPackageItem> customPackageItems =
         requireCustomPackageItemsInTx(connection, opcode, offer, customPackageOid);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
-    recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
+    CashPurchaseJournal.recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
     long effectiveExpiresAt =
-        resolveEffectiveExpiresAt(
+        CashEntitlementState.resolveEffectiveExpiresAt(
             connection,
             buyer.accountId(),
             characterId,
@@ -1034,16 +766,16 @@ final class P12EntitlementTransactions {
             expiresAt,
             durationMs,
             now);
-    int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
+    int quantity = CashEntitlementState.upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
     if (quotaRule != null) {
       int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
-      upsertQuotaInTx(
+      CashEntitlementState.upsertQuotaInTx(
           connection, characterId, quotaRule.quotaKey(), effectiveMax, effectiveExpiresAt, now);
     }
     int progressed =
         progKey == null ? 0 : incrementProgressionInTx(connection, characterId, progKey, progDelta);
     if (preference != null && preference.key() != null) {
-      upsertPreferenceInTx(
+      CashEntitlementState.upsertPreferenceInTx(
           connection, characterId, preference.key(), preference.resolveValue(progressed));
     }
     if (!customPackageItems.isEmpty()) {
@@ -1056,9 +788,9 @@ final class P12EntitlementTransactions {
     long cashPointAfter =
         offer.base().cashCurrency()
             ? balanceAfter
-            : readAccountCashPoint(connection, buyer.accountId());
+            : CashPurchaseJournal.readAccountCashPoint(connection, buyer.accountId());
     long purchaseLogId =
-        logCashPurchaseInTx(
+        CashPurchaseJournal.logCashPurchaseInTx(
             connection,
             buyer.accountId(),
             characterId,
@@ -1156,27 +888,6 @@ final class P12EntitlementTransactions {
     return items;
   }
 
-  private static void recordGoldLedgerInTx(
-      Connection connection,
-      long accountId,
-      int characterId,
-      int opcode,
-      EntitlementOffer offer,
-      long balanceAfter)
-      throws SQLException {
-    if (!UnifiedGameLedgerRepository.enabled()) {
-      return;
-    }
-    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);
-    if (offer.cashCurrency()) {
-      org.jfzr.economy.zenith.CashPointJournal.consume(
-          connection, opcode, null, accountId, "p12_cashshop", offer.price(), 0L, balanceAfter, 0L);
-      ledger.consumeAccount(accountId, "p12_cashshop", "CASH_POINT", offer.price(), balanceAfter);
-      return;
-    }
-    ledger.consume(characterId, "p12_cashshop", "GOLD", 0L, offer.price(), balanceAfter);
-  }
-
   static long deductCurrency(
       Connection connection, long accountId, int characterId, EntitlementOffer offer)
       throws SQLException {
@@ -1201,44 +912,6 @@ final class P12EntitlementTransactions {
       stmt.setLong(1, ownerId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long readAccountCashPoint(Connection connection, long accountId)
-      throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?")) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static int upsertEntitlementInTx(
-      Connection connection, int characterId, String productKey, long expiresAt)
-      throws SQLException {
-    long now = System.currentTimeMillis();
-    String upsert =
-        "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity, expires_at, updated_at)"
-            + " VALUES(?, ?, 1, ?, ?) ON CONFLICT(character_id, product_key) DO UPDATE SET"
-            + " quantity = quantity + 1, expires_at = MAX(expires_at, excluded.expires_at),"
-            + " updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, productKey);
-      stmt.setLong(3, Math.max(0L, expiresAt));
-      stmt.setLong(4, now);
-      stmt.executeUpdate();
-    }
-    try (PreparedStatement lookup =
-        connection.prepareStatement(
-            "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?")) {
-      lookup.setInt(1, characterId);
-      lookup.setString(2, productKey);
-      try (ResultSet rows = lookup.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 1;
       }
     }
   }
@@ -1268,22 +941,6 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static void upsertPreferenceInTx(
-      Connection connection, int characterId, String prefKey, String prefValue) throws SQLException {
-    long now = System.currentTimeMillis();
-    String upsert =
-        "INSERT INTO p12_player_preferences(character_id, pref_key, pref_value, updated_at)"
-            + " VALUES(?, ?, ?, ?) ON CONFLICT(character_id, pref_key) DO UPDATE SET"
-            + " pref_value = excluded.pref_value, updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, prefKey);
-      stmt.setString(3, prefValue);
-      stmt.setLong(4, now);
-      stmt.executeUpdate();
-    }
-  }
-
   static void insertPeriodPackageScheduleInTx(
       Connection connection,
       int characterId,
@@ -1293,7 +950,7 @@ final class P12EntitlementTransactions {
       throws SQLException {
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
     String purchaseId = characterId + ":" + oidProduct + ":" + now + ":" + System.nanoTime();
-    expireOldPeriodSchedulesInTx(connection, buyer.accountId(), characterId, oidProduct, purchaseId);
+    CashPeriodRewards.expireOldPeriodSchedulesInTx(connection, buyer.accountId(), characterId, oidProduct, purchaseId);
     LocalDate startDay = DailyGrants.businessDay();
     String sql =
         "INSERT INTO p12_period_package_schedule"
@@ -1315,22 +972,6 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static void expireOldPeriodSchedulesInTx(
-      Connection connection, long accountId, int characterId, long oidProduct, String newPurchaseId)
-      throws SQLException {
-    String sql =
-        "UPDATE p12_period_package_schedule SET claimed_at = -1"
-            + " WHERE account_id = ? AND character_id = ? AND oid_product = ?"
-            + " AND purchase_id <> ? AND claimed_at IS NULL";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      stmt.setLong(3, oidProduct);
-      stmt.setString(4, newPurchaseId);
-      stmt.executeUpdate();
-    }
-  }
-
   static int claimPeriodPackageRewardAtomic(
       P12WaveStateDao stateDao, int characterId, long oidProduct, int requestedPeriod) {
     if (stateDao == null || characterId <= 0) {
@@ -1343,188 +984,11 @@ final class P12EntitlementTransactions {
       return stateDao.runAtomic(
           true,
           connection ->
-              claimPeriodPackageRewardInTx(
+              CashPeriodRewards.claimPeriodPackageRewardInTx(
                   connection, characterId, oidProduct, requestedPeriod, today, now));
     } catch (BusinessRejectionException rejected) {
       return CLAIM_ERR_DELIVERY_FAILED;
     }
-  }
-
-  private static int claimPeriodPackageRewardInTx(
-      Connection connection,
-      int characterId,
-      long oidProduct,
-      int requestedPeriod,
-      String today,
-      long now)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      return CLAIM_ERR_NOT_OWNED;
-    }
-    BuyerIdentity buyer;
-    try {
-      buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
-    } catch (BusinessRejectionException missing) {
-      return CLAIM_ERR_NOT_OWNED;
-    }
-    if (!hasAnyScheduleRow(connection, buyer.accountId(), characterId, oidProduct)) {
-      return CLAIM_ERR_NOT_OWNED;
-    }
-    PendingScheduleRow row =
-        findNextClaimablePeriod(
-            connection, buyer.accountId(), characterId, oidProduct, requestedPeriod, today);
-    if (row == null) {
-      return CLAIM_ERR_NO_PENDING_PERIOD;
-    }
-    long expiresAt =
-        readEntitlementExpiresAt(connection, characterId, "period_package:" + row.oidProduct());
-    if (expiresAt <= 0L || expiresAt <= now) {
-      return CLAIM_ERR_EXPIRED;
-    }
-    if (!markPeriodClaimedInTx(connection, row.id(), buyer.accountId(), characterId, now)) {
-      return CLAIM_ERR_NO_PENDING_PERIOD;
-    }
-    deliverPeriodRewardInTx(connection, characterId, row);
-    return CLAIM_OK;
-  }
-
-  private static boolean hasAnyScheduleRow(
-      Connection connection, long accountId, int characterId, long oidProduct) throws SQLException {
-    String sql =
-        oidProduct > 0L
-            ? "SELECT 1 FROM p12_period_package_schedule"
-                + " WHERE account_id = ? AND character_id = ? AND oid_product = ? LIMIT 1"
-            : "SELECT 1 FROM p12_period_package_schedule"
-                + " WHERE account_id = ? AND character_id = ? LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      if (oidProduct > 0L) {
-        stmt.setLong(3, oidProduct);
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private static PendingScheduleRow findNextClaimablePeriod(
-      Connection connection,
-      long accountId,
-      int characterId,
-      long oidProduct,
-      int requestedPeriod,
-      String today)
-      throws SQLException {
-    StringBuilder sql =
-        new StringBuilder(
-            "SELECT s.id, s.oid_product, s.period_index, s.reward_spec"
-                + " FROM p12_period_package_schedule s"
-                + " WHERE s.account_id = ? AND s.character_id = ? AND s.claimed_at IS NULL"
-                + " AND s.unlock_day <= ?"
-                + " AND s.purchase_id = ("
-                + "   SELECT s2.purchase_id FROM p12_period_package_schedule s2"
-                + "   WHERE s2.account_id = s.account_id"
-                + "     AND s2.character_id = s.character_id"
-                + "     AND s2.oid_product = s.oid_product"
-                + "   ORDER BY s2.created_at DESC, s2.id DESC LIMIT 1"
-                + " )");
-    if (oidProduct > 0L) {
-      sql.append(" AND s.oid_product = ?");
-    }
-    if (requestedPeriod > 0) {
-      sql.append(" AND s.period_index = ?");
-    }
-    sql.append(" ORDER BY s.period_index ASC, s.id ASC LIMIT 1");
-    try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
-      int idx = 1;
-      stmt.setLong(idx++, accountId);
-      stmt.setInt(idx++, characterId);
-      stmt.setString(idx++, today);
-      if (oidProduct > 0L) {
-        stmt.setLong(idx++, oidProduct);
-      }
-      if (requestedPeriod > 0) {
-        stmt.setInt(idx, requestedPeriod);
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        return new PendingScheduleRow(
-            rows.getLong(1), rows.getLong(2), rows.getInt(3), rows.getString(4));
-      }
-    }
-  }
-
-  private static boolean markPeriodClaimedInTx(
-      Connection connection, long scheduleId, long accountId, int characterId, long now)
-      throws SQLException {
-    String sql =
-        "UPDATE p12_period_package_schedule SET claimed_at = ?"
-            + " WHERE id = ? AND account_id = ? AND character_id = ? AND claimed_at IS NULL";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, now);
-      stmt.setLong(2, scheduleId);
-      stmt.setLong(3, accountId);
-      stmt.setInt(4, characterId);
-      return stmt.executeUpdate() == 1;
-    }
-  }
-
-  private static void deliverPeriodRewardInTx(
-      Connection connection, int characterId, PendingScheduleRow row) throws SQLException {
-    String spec = row.rewardSpec() == null ? "" : row.rewardSpec().trim();
-    String[] parts = spec.split(":");
-    if (parts.length != 3 || !"CASH_STORAGE".equals(parts[0])) {
-      throw new BusinessRejectionException("Unsupported period package reward spec");
-    }
-    int qty;
-    try {
-      qty = Integer.parseInt(parts[2]);
-    } catch (NumberFormatException invalid) {
-      throw new BusinessRejectionException("Invalid period package reward quantity");
-    }
-    CashShopStore.grantStorageRewardInTx(
-        connection,
-        characterId,
-        row.oidProduct(),
-        parts[1],
-        "period_package:" + row.oidProduct(),
-        qty);
-  }
-
-  private static long logCashPurchaseInTx(
-      Connection connection,
-      long accountId,
-      int characterId,
-      String productId,
-      long price,
-      long cashPointAfter)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
-      return 0L;
-    }
-    Set<String> cols = CashCatalogQueries.loadTableColumns(connection, "cash_purchase_log");
-    boolean hasAt = cols.contains("at");
-    String sql =
-        hasAt
-            ? "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                + " cash_point_after, result, at) VALUES(?, ?, ?, ?, ?, 'OK', ?)"
-            : "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, 'OK')";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      stmt.setString(3, productId);
-      stmt.setLong(4, price);
-      stmt.setLong(5, cashPointAfter);
-      if (hasAt) {
-        stmt.setString(6, DailyGrants.now().format(LOG_TS_FORMAT));
-      }
-      stmt.executeUpdate();
-    }
-    return lastInsertRowId(connection);
   }
 
   static int rebateRateBps() {
@@ -1553,7 +1017,7 @@ final class P12EntitlementTransactions {
     stateDao.runAtomic(
         true,
         connection -> {
-          createPointLedgerTables(connection);
+          CashPurchaseJournal.createPointLedgerTables(connection);
           return null;
         });
     POINT_LEDGER_SCHEMA_READY.put(db, Boolean.TRUE);
@@ -1564,49 +1028,10 @@ final class P12EntitlementTransactions {
       return;
     }
     try (Connection connection = db.open()) {
-      createPointLedgerTables(connection);
+      CashPurchaseJournal.createPointLedgerTables(connection);
       POINT_LEDGER_SCHEMA_READY.put(db, Boolean.TRUE);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to initialize point ledger schema", failure);
-    }
-  }
-
-  private static void createPointLedgerTables(Connection connection) throws SQLException {
-    try (Statement st = connection.createStatement()) {
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS p12_cashshop_point_ledger ("
-              + "ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-              + "purchase_log_id INTEGER NOT NULL UNIQUE,"
-              + "account_id INTEGER NOT NULL,"
-              + "character_id INTEGER NOT NULL,"
-              + "oid_product INTEGER NOT NULL DEFAULT 0,"
-              + "spent_points INTEGER NOT NULL,"
-              + "rebate_points INTEGER NOT NULL,"
-              + "status TEXT NOT NULL DEFAULT 'PENDING',"
-              + "created_at INTEGER NOT NULL,"
-              + "claimed_at INTEGER NOT NULL DEFAULT 0,"
-              + "updated_at INTEGER NOT NULL DEFAULT 0)");
-      if (!hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at")) {
-        st.execute(
-            "ALTER TABLE p12_cashshop_point_ledger"
-                + " ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0");
-      }
-      st.execute(
-          "CREATE INDEX IF NOT EXISTS idx_p12_point_ledger_acct_status"
-              + " ON p12_cashshop_point_ledger(account_id, status, created_at DESC, ledger_id DESC)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS p12_cashshop_point_history ("
-              + "history_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-              + "account_id INTEGER NOT NULL,"
-              + "character_id INTEGER NOT NULL,"
-              + "event_type TEXT NOT NULL,"
-              + "points INTEGER NOT NULL,"
-              + "balance_after INTEGER NOT NULL DEFAULT 0,"
-              + "ledger_count INTEGER NOT NULL DEFAULT 0,"
-              + "created_at INTEGER NOT NULL)");
-      st.execute(
-          "CREATE INDEX IF NOT EXISTS idx_p12_point_history_acct_ts"
-              + " ON p12_cashshop_point_history(account_id, created_at DESC, history_id DESC)");
     }
   }
 
@@ -1647,7 +1072,7 @@ final class P12EntitlementTransactions {
       return;
     }
     if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
-      createPointLedgerTables(connection);
+      CashPurchaseJournal.createPointLedgerTables(connection);
     }
     String sql =
         "INSERT INTO p12_cashshop_point_ledger("
@@ -1671,124 +1096,7 @@ final class P12EntitlementTransactions {
       return new PointRefundSnapshot(List.of(), List.of());
     }
     return stateDao.runAtomic(
-        false, connection -> queryPointRefundSnapshotReadOnly(connection, characterId));
-  }
-
-  private static PointRefundSnapshot queryPointRefundSnapshotReadOnly(
-      Connection connection, int characterId) throws SQLException {
-    long accountId = resolveAccountIdReadOnly(connection, characterId);
-    if (accountId <= 0L) {
-      return new PointRefundSnapshot(List.of(), List.of());
-    }
-    long[] logTotals = readPurchaseLogSummary(connection, accountId);
-    long[] ledgerTotals = readLedgerSummary(connection, accountId);
-    List<PointRefundRow> refunds = readPointRefundRows(connection, accountId, MAX_POINT_REFUND_ROWS);
-    int purchaseCount = (int) Math.min(Integer.MAX_VALUE, Math.max(logTotals[0], ledgerTotals[0]));
-    long totalSpent = Math.max(logTotals[1], ledgerTotals[1]);
-    if (purchaseCount <= 0 && ledgerTotals[2] <= 0L) {
-      return new PointRefundSnapshot(List.of(), refunds);
-    }
-    ChargedInfoRow summary =
-        new ChargedInfoRow(
-            accountId,
-            totalSpent,
-            ledgerTotals[2],
-            ledgerTotals[3],
-            ledgerTotals[4],
-            purchaseCount,
-            ledgerTotals[5]);
-    return new PointRefundSnapshot(List.of(summary), refunds);
-  }
-
-  private static long resolveAccountIdReadOnly(Connection connection, int characterId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      return 0L;
-    }
-    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long[] readPurchaseLogSummary(Connection connection, long accountId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
-      return new long[] {0L, 0L};
-    }
-    String sql =
-        "SELECT COUNT(*), COALESCE(SUM(price_point), 0)"
-            + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? new long[] {rows.getLong(1), rows.getLong(2)} : new long[] {0L, 0L};
-      }
-    }
-  }
-
-  private static long[] readLedgerSummary(Connection connection, long accountId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
-      return new long[] {0L, 0L, 0L, 0L, 0L, 0L};
-    }
-    String sql =
-        "SELECT COUNT(*), COALESCE(SUM(spent_points), 0), COALESCE(SUM(rebate_points), 0),"
-            + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
-            + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
-            + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return new long[] {0L, 0L, 0L, 0L, 0L, 0L};
-        }
-        return new long[] {
-          rows.getLong(1),
-          rows.getLong(2),
-          rows.getLong(3),
-          rows.getLong(4),
-          rows.getLong(5),
-          rows.getLong(6)
-        };
-      }
-    }
-  }
-
-  private static List<PointRefundRow> readPointRefundRows(
-      Connection connection, long accountId, int limit) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger") || limit <= 0) {
-      return List.of();
-    }
-    String sql =
-        "SELECT ledger_id, purchase_log_id, oid_product, spent_points, rebate_points,"
-            + " status, created_at, claimed_at FROM p12_cashshop_point_ledger"
-            + " WHERE account_id = ? ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
-    List<PointRefundRow> rowsOut = new ArrayList<>();
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, limit);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          int statusCode = pointLedgerStatusCode(rows.getString(6));
-          rowsOut.add(
-              new PointRefundRow(
-                  rows.getLong(1),
-                  rows.getLong(2),
-                  rows.getLong(3),
-                  rows.getLong(4),
-                  rows.getLong(5),
-                  statusCode,
-                  rows.getLong(7),
-                  rows.getLong(8)));
-        }
-      }
-    }
-    return List.copyOf(rowsOut);
+        false, connection -> CashPointHistory.queryPointRefundSnapshotReadOnly(connection, characterId));
   }
 
   static List<PointListRow> loadPointListEntries(
@@ -1799,98 +1107,7 @@ final class P12EntitlementTransactions {
     int safeOffset = Math.max(0, offset);
     int safeLimit = Math.max(1, Math.min(MAX_POINT_LIST_ROWS, limit));
     return stateDao.runAtomic(
-        false, connection -> queryPointListReadOnly(connection, characterId, safeOffset, safeLimit));
-  }
-
-  private static List<PointListRow> queryPointListReadOnly(
-      Connection connection, int characterId, int offset, int limit) throws SQLException {
-    long accountId = resolveAccountIdReadOnly(connection, characterId);
-    if (accountId <= 0L) {
-      return List.of();
-    }
-    int fetchCap = Math.min(MAX_POINT_LIST_ROWS * 2, offset + limit);
-    List<PointListRow> combined = new ArrayList<>();
-    appendClaimHistoryRows(connection, accountId, fetchCap, combined);
-    appendLedgerPointRows(connection, accountId, fetchCap, combined);
-    if (combined.isEmpty() || offset >= combined.size()) {
-      return List.of();
-    }
-    combined.sort(
-        Comparator.comparingLong(PointListRow::timestamp)
-            .reversed()
-            .thenComparing(Comparator.comparingInt(PointListRow::statusCode).reversed())
-            .thenComparing(Comparator.comparingLong(PointListRow::entryId).reversed()));
-    int end = Math.min(combined.size(), offset + limit);
-    return List.copyOf(combined.subList(offset, end));
-  }
-
-  private static void appendClaimHistoryRows(
-      Connection connection, long accountId, int limit, List<PointListRow> target)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cashshop_point_history")) {
-      return;
-    }
-    String sql =
-        "SELECT history_id, points, balance_after, created_at FROM p12_cashshop_point_history"
-            + " WHERE account_id = ? ORDER BY created_at DESC, history_id DESC LIMIT ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, limit);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          target.add(
-              new PointListRow(
-                  rows.getLong(1),
-                  0L,
-                  0L,
-                  rows.getLong(2),
-                  STATUS_CLAIM_PAYOUT,
-                  rows.getLong(4),
-                  rows.getLong(3)));
-        }
-      }
-    }
-  }
-
-  private static void appendLedgerPointRows(
-      Connection connection, long accountId, int limit, List<PointListRow> target)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
-      return;
-    }
-    String sql =
-        "SELECT ledger_id, oid_product, spent_points, rebate_points, status, created_at, claimed_at"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?"
-            + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, limit);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          int statusCode = pointLedgerStatusCode(rows.getString(5));
-          long ts = statusCode == STATUS_CLAIMED && rows.getLong(7) > 0L ? rows.getLong(7) : rows.getLong(6);
-          target.add(
-              new PointListRow(
-                  rows.getLong(1),
-                  rows.getLong(2),
-                  rows.getLong(3),
-                  rows.getLong(4),
-                  statusCode,
-                  ts,
-                  0L));
-        }
-      }
-    }
-  }
-
-  private static int pointLedgerStatusCode(String status) {
-    if ("CLAIMED".equalsIgnoreCase(status)) {
-      return STATUS_CLAIMED;
-    }
-    if ("VOIDED".equalsIgnoreCase(status)) {
-      return STATUS_VOIDED;
-    }
-    return STATUS_PENDING;
+        false, connection -> CashPointHistory.queryPointListReadOnly(connection, characterId, safeOffset, safeLimit));
   }
 
   static P12EconomyService.RebateClaimResult claimPendingRebatesAtomic(
@@ -1914,23 +1131,23 @@ final class P12EntitlementTransactions {
         || !TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
       return new P12EconomyService.RebateClaimResult(false, 1, 0, 0L, 0L);
     }
-    long accountId = resolveAccountIdReadOnly(connection, characterId);
+    long accountId = CashPointHistory.resolveAccountIdReadOnly(connection, characterId);
     if (accountId <= 0L) {
       return new P12EconomyService.RebateClaimResult(false, 1, 0, 0L, 0L);
     }
-    long currentBalance = readAccountCashPoint(connection, accountId);
-    List<PendingLedgerTarget> pending = loadPendingLedgerTargets(connection, accountId, targetLedgerId);
+    long currentBalance = CashPurchaseJournal.readAccountCashPoint(connection, accountId);
+    List<CashPurchaseJournal.PendingLedgerTarget> pending = CashPurchaseJournal.loadPendingLedgerTargets(connection, accountId, targetLedgerId);
     if (pending.isEmpty()) {
       return new P12EconomyService.RebateClaimResult(false, 1, 0, 0L, currentBalance);
     }
-    long[] claimed = markPendingRowsClaimedInTx(connection, accountId, pending, now);
+    long[] claimed = CashPurchaseJournal.markPendingRowsClaimedInTx(connection, accountId, pending, now);
     int claimedCount = (int) claimed[0];
     long claimedPoints = claimed[1];
     if (claimedCount <= 0 || claimedPoints <= 0L) {
       return new P12EconomyService.RebateClaimResult(false, 1, 0, 0L, currentBalance);
     }
-    long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
-    insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
+    long balanceAfter = CashPurchaseJournal.creditAccountCashPointInTx(connection, accountId, claimedPoints);
+    CashPurchaseJournal.insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
     CashShopStore.recordCashCreditJournalInTx(
         connection,
         P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
@@ -1942,100 +1159,6 @@ final class P12EntitlementTransactions {
         balanceAfter,
         0L);
     return new P12EconomyService.RebateClaimResult(true, 0, claimedCount, claimedPoints, balanceAfter);
-  }
-
-  private static List<PendingLedgerTarget> loadPendingLedgerTargets(
-      Connection connection, long accountId, long targetLedgerId) throws SQLException {
-    String sql =
-        targetLedgerId > 0L
-            ? "SELECT ledger_id, rebate_points FROM p12_cashshop_point_ledger"
-                + " WHERE account_id = ? AND status = 'PENDING' AND ledger_id = ?"
-                + " ORDER BY ledger_id ASC"
-            : "SELECT ledger_id, rebate_points FROM p12_cashshop_point_ledger"
-                + " WHERE account_id = ? AND status = 'PENDING' ORDER BY ledger_id ASC";
-    List<PendingLedgerTarget> out = new ArrayList<>();
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      if (targetLedgerId > 0L) {
-        stmt.setLong(2, targetLedgerId);
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          long pts = rows.getLong(2);
-          if (pts > 0L) {
-            out.add(new PendingLedgerTarget(rows.getLong(1), pts));
-          }
-        }
-      }
-    }
-    return out;
-  }
-
-  private static long[] markPendingRowsClaimedInTx(
-      Connection connection, long accountId, List<PendingLedgerTarget> targets, long now)
-      throws SQLException {
-    int count = 0;
-    long totalPoints = 0L;
-    boolean hasUpdatedAt = hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at");
-    String sql =
-        hasUpdatedAt
-            ? "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?, updated_at = ?"
-                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'"
-            : "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?"
-                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      for (PendingLedgerTarget target : targets) {
-        int idx = 1;
-        stmt.setLong(idx++, now);
-        if (hasUpdatedAt) {
-          stmt.setLong(idx++, now);
-        }
-        stmt.setLong(idx++, target.ledgerId());
-        stmt.setLong(idx, accountId);
-        if (stmt.executeUpdate() == 1) {
-          count++;
-          totalPoints = Math.addExact(totalPoints, target.rebatePoints());
-        }
-      }
-    }
-    return new long[] {count, totalPoints};
-  }
-
-  private static long creditAccountCashPointInTx(
-      Connection connection, long accountId, long deltaPoints) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
-      stmt.setLong(1, deltaPoints);
-      stmt.setLong(2, accountId);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
-      }
-    }
-    return readAccountCashPoint(connection, accountId);
-  }
-
-  private static void insertClaimHistoryInTx(
-      Connection connection,
-      long accountId,
-      int characterId,
-      long claimedPoints,
-      long balanceAfter,
-      int ledgerCount,
-      long now)
-      throws SQLException {
-    String sql =
-        "INSERT INTO p12_cashshop_point_history("
-            + "account_id, character_id, event_type, points, balance_after, ledger_count, created_at)"
-            + " VALUES(?, ?, 'CLAIMED', ?, ?, ?, ?)";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      stmt.setLong(3, claimedPoints);
-      stmt.setLong(4, balanceAfter);
-      stmt.setInt(5, ledgerCount);
-      stmt.setLong(6, now);
-      stmt.executeUpdate();
-    }
   }
 
   static void ensureCouponSchema(P12WaveStateDao stateDao) {
@@ -2081,130 +1204,9 @@ final class P12EntitlementTransactions {
       return stateDao.runAtomic(
           true,
           connection ->
-              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+              CashDiscountCoupon.useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
     } catch (BusinessRejectionException rejected) {
       return false;
-    }
-  }
-
-  private record HeldCouponRow(long allowedOid, int discountRate, long expiresAt, String status) {}
-
-  private static HeldCouponRow loadHeldCouponInTx(
-      Connection connection, int characterId, long couponId) throws SQLException {
-    String sql =
-        "SELECT target_oid_product, discount_rate, expires_at, status FROM p12_cashshop_coupon"
-            + " WHERE coupon_id = ? AND character_id = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, couponId);
-      stmt.setInt(2, characterId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Discount coupon not found");
-        }
-        return new HeldCouponRow(
-            rows.getLong(1), rows.getInt(2), rows.getLong(3), rows.getString(4));
-      }
-    }
-  }
-
-  private static boolean useDiscountCouponInTx(
-      Connection connection, int characterId, long couponId, long targetOidProduct, long now)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "account")
-        || !TradeModels.tableExists(connection, "game_character")
-        || !TradeModels.tableExists(connection, "cash_product")
-        || !TradeModels.tableExists(connection, "character_cash_storage")) {
-      throw new BusinessRejectionException("Economy tables unavailable");
-    }
-    HeldCouponRow coupon = loadHeldCouponInTx(connection, characterId, couponId);
-    if (!"AVAILABLE".equals(coupon.status())
-        || (coupon.expiresAt() > 0L && coupon.expiresAt() <= now)
-        || coupon.discountRate() < 0
-        || coupon.discountRate() > 100) {
-      throw new BusinessRejectionException("Discount coupon unavailable or expired");
-    }
-    if (coupon.allowedOid() > 0L
-        && targetOidProduct > 0L
-        && coupon.allowedOid() != targetOidProduct) {
-      throw new BusinessRejectionException("Discount coupon not applicable to product");
-    }
-    long effectiveOid = targetOidProduct > 0L ? targetOidProduct : coupon.allowedOid();
-    if (effectiveOid <= 0L) {
-      throw new BusinessRejectionException("Discount coupon requires target product");
-    }
-    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
-    FeatureDb.Product product =
-        CashCatalogQueries.queryProductDetail(
-            connection, buyer.accountId(), buyer.classId(), effectiveOid);
-    if (product == null || product.isCashUsable() == 0) {
-      throw new BusinessRejectionException("Discount coupon target product unavailable");
-    }
-    long catalogPrice =
-        CashShopCatalogPolicy.resolveEffectivePrice(product.price(), product.discountPrice());
-    if (catalogPrice <= 0L) {
-      throw new BusinessRejectionException("Invalid discount coupon target price");
-    }
-    long discountedPrice = Math.max(1L, (catalogPrice * (100L - coupon.discountRate())) / 100L);
-    settleAndDeliverDiscountCouponInTx(
-        connection, buyer.accountId(), characterId, couponId, effectiveOid, product, discountedPrice, now);
-    return true;
-  }
-
-  private static void settleAndDeliverDiscountCouponInTx(
-      Connection connection,
-      long accountId,
-      int characterId,
-      long couponId,
-      long effectiveOid,
-      FeatureDb.Product product,
-      long discountedPrice,
-      long now)
-      throws SQLException {
-    EntitlementOffer debitOffer = new EntitlementOffer(product.productId(), discountedPrice, true);
-    long balanceAfter = deductCurrency(connection, accountId, characterId, debitOffer);
-    recordGoldLedgerInTx(
-        connection,
-        accountId,
-        characterId,
-        P12EconomyService.OP_CASHSHOP_USE_COUPON,
-        debitOffer,
-        balanceAfter);
-    markCouponUsedInTx(connection, characterId, couponId, effectiveOid, now);
-    String rewardItemId =
-        product.itemId() != null && !product.itemId().isBlank()
-            ? product.itemId()
-            : product.productId();
-    long fallbackItemRowId = product.itemRowId() > 0L ? product.itemRowId() : effectiveOid;
-    CashShopStore.grantStorageRewardInTx(
-        connection,
-        characterId,
-        fallbackItemRowId,
-        rewardItemId,
-        product.productId(),
-        Math.max(1, product.itemCount()));
-    long purchaseLogId =
-        logCashPurchaseInTx(
-            connection, accountId, characterId, product.productId(), discountedPrice, balanceAfter);
-    if (purchaseLogId > 0L && discountedPrice > 0L) {
-      recordPointRebateInTx(
-          connection, purchaseLogId, accountId, characterId, effectiveOid, discountedPrice, now);
-    }
-  }
-
-  private static void markCouponUsedInTx(
-      Connection connection, int characterId, long couponId, long effectiveOid, long now)
-      throws SQLException {
-    String updateSql =
-        "UPDATE p12_cashshop_coupon SET status = 'USED', used_at = ?, used_oid_product = ?"
-            + " WHERE coupon_id = ? AND character_id = ? AND status = 'AVAILABLE'";
-    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
-      stmt.setLong(1, now);
-      stmt.setLong(2, effectiveOid);
-      stmt.setLong(3, couponId);
-      stmt.setInt(4, characterId);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Discount coupon already consumed");
-      }
     }
   }
 
@@ -2268,14 +1270,14 @@ final class P12EntitlementTransactions {
         offer);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
-    recordGoldLedgerInTx(
+    CashPurchaseJournal.recordGoldLedgerInTx(
         connection,
         buyer.accountId(),
         characterId,
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base(),
         cashAfter);
-    logCashPurchaseInTx(
+    CashPurchaseJournal.logCashPurchaseInTx(
         connection,
         buyer.accountId(),
         characterId,
