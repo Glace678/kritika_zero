@@ -31,11 +31,14 @@ public final class L009FriendQuotaAndFrameGuardTest {
       testIncomingQuotaAndGhostExclusion(conn);
       testTtlPurgePreservesMutualFriends(conn);
       testSlidingWindowRateLimiter(conn);
+      testRollbackImmunityAndMultiAltSharedAccountRate(conn);
+      testBoundedRateLimiterEvictionPreservesActiveAccount();
       testStrictIdentityAndMemoValidation();
       testFrameBudgetSlicingAndLegacy600Memo();
       testSafeWstrU16Boundary();
       System.out.println("L009FriendQuotaAndFrameGuardTest PASS (" + passedChecks + " checks)");
     } finally {
+      L009FriendQuotaAndFrameGuard.clearRateLimitStateForTest();
       Files.deleteIfExists(dbPath);
     }
   }
@@ -149,6 +152,11 @@ public final class L009FriendQuotaAndFrameGuardTest {
   }
 
   private static void testSlidingWindowRateLimiter(Connection conn) throws Exception {
+    L009FriendQuotaAndFrameGuard.clearRateLimitStateForTest();
+    insertCharacter(conn, 901, 9001L, "RateMain", null);
+    insertCharacter(conn, 902, 9001L, "RateAlt", null);
+    insertCharacter(conn, 903, 9002L, "RateDeleted", 1_700_000_000_000L);
+
     long t0 = 1_900_000_000_000L;
     for (int i = 0; i < 3; i++) {
       L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 901, "Peer_" + i, t0 + i * 100L, 3, 10_000L);
@@ -161,6 +169,83 @@ public final class L009FriendQuotaAndFrameGuardTest {
     // 窗口滑过后应恢复允许
     L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 901, "Peer_4", t0 + 11_000L, 3, 10_000L);
     passedChecks++;
+
+    // 不存在或已软删发起角色必须拒绝且走隔离键兜底
+    expectBusinessRejection(
+        () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 99999, "Peer_X", t0, 3, 10_000L),
+        "sender_character_not_found",
+        "不存在的发起角色应被拒绝");
+    expectBusinessRejection(
+        () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 903, "Peer_X", t0, 3, 10_000L),
+        "sender_character_not_found",
+        "已软删的发起角色应被拒绝");
+  }
+
+  private static void testRollbackImmunityAndMultiAltSharedAccountRate(Connection conn)
+      throws Exception {
+    L009FriendQuotaAndFrameGuard.clearRateLimitStateForTest();
+    long t0 = 2_000_000_000_000L;
+    int maxApplies = 3;
+    long windowMs = 60_000L;
+
+    // 模拟 P12WaveStateDao.runAtomic 显式事务回滚：每次调用后 rollback，计数仍 100% 保留
+    // 且同账号下角色 901 与小号 902 交替发起申请共享同一账号级窗口上限
+    boolean originalAutoCommit = conn.getAutoCommit();
+    conn.setAutoCommit(false);
+    try {
+      L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 901, "Victim_1", t0, maxApplies, windowMs);
+      conn.rollback();
+      L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 902, "Victim_2", t0 + 100L, maxApplies, windowMs);
+      conn.rollback();
+      L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 901, "Victim_3", t0 + 200L, maxApplies, windowMs);
+      conn.rollback();
+
+      // 第 maxApplies + 1 次（切换回小号 902）必须触发 friend_apply_rate_limited
+      expectBusinessRejection(
+          () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(
+              conn, 902, "Victim_4", t0 + 300L, maxApplies, windowMs),
+          "friend_apply_rate_limited",
+          "事务回滚后同账号小号第 maxApplies+1 次申请必须被限流拦截");
+      conn.rollback();
+
+      // 直接按 accountId 调用重载方法应共享同一账号级窗口
+      expectBusinessRejection(
+          () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRateByAccount(
+              9001L, "Victim_5", t0 + 400L, maxApplies, windowMs),
+          "friend_apply_rate_limited",
+          "checkAndRecordApplyRateByAccount 应与按角色调用共享账号级窗口");
+    } finally {
+      conn.setAutoCommit(originalAutoCommit);
+    }
+  }
+
+  private static void testBoundedRateLimiterEvictionPreservesActiveAccount() {
+    L009FriendQuotaAndFrameGuard.clearRateLimitStateForTest();
+    long t0 = 3_000_000_000_000L;
+    long activeAccount = 888_888L;
+
+    // 活跃账号先在稍新时间戳打满窗口（2 次上限）
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRateByAccount(
+        activeAccount, "TargetA", t0 + 20_000L, 2, 60_000L);
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRateByAccount(
+        activeAccount, "TargetB", t0 + 20_100L, 2, 60_000L);
+
+    // 灌入 16,500 个更早时间戳的账号撑爆 16,384 上限，触发局部淘汰而非全服 clear()
+    for (int i = 0; i < 16_500; i++) {
+      long floodAccount = 1_000_000L + i;
+      L009FriendQuotaAndFrameGuard.checkAndRecordApplyRateByAccount(
+          floodAccount, "TargetFlood", t0 + i, 2, 60_000L);
+    }
+    check(
+        L009FriendQuotaAndFrameGuard.activeRateWindowCountForTest() <= 16_384,
+        "限流窗口条目数必须严格 <= 16,384，实际="
+            + L009FriendQuotaAndFrameGuard.activeRateWindowCountForTest());
+    expectBusinessRejection(
+        () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRateByAccount(
+            activeAccount, "TargetC", t0 + 21_000L, 2, 60_000L),
+        "friend_apply_rate_limited",
+        "满容局部淘汰不得清空活跃账号的既有限流计数");
+    L009FriendQuotaAndFrameGuard.clearRateLimitStateForTest();
   }
 
   private static void testStrictIdentityAndMemoValidation() {

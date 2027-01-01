@@ -1,6 +1,6 @@
-/* 【模块职责】提供全账号双向好友清理、短TTL黑名单可见性过滤（好友/详情/组队/城镇AOI）与防枚举滑动窗口限流脱敏守卫。
- * 【上游入口与下游输出】供 FriendLedger、FriendQueries、FriendPushBridge、P12TownOtherPlayerDetailService、PartyDirectoryOps、TownServiceRouter 与 FriendRequests 挂载调用；只读复用 FriendLedger.isBlockedBetweenAccounts，自举 l009_enum_rate_audit。
- * 【线程模型与不变量】并发安全（ConcurrentHashMap 缓存与按账号-操作码细粒度锁）；AOI 热路径优先读内存缓存，DB 异常安全降级不阻塞主线程；黑名单与限流拒绝回执统一不可区分。
+/* 【模块职责】提供全账号双向好友清理、短TTL黑名单可见性过滤（好友/详情/组队/城镇AOI）与防枚举有界滑动窗口限流脱敏守卫。
+ * 【上游入口与下游输出】供 FriendLedger、FriendQueries、FriendPushBridge、P12TownOtherPlayerDetailService、PartyDirectoryOps、TownServiceRouter 与 FriendRequests 挂载调用；只读复用 FriendLedger.isBlockedBetweenAccounts，通过独立 Database 异步队列落盘 l009_enum_rate_audit。
+ * 【线程模型与不变量】并发安全（有界 L009BoundedRateLimiter 与有界 blockCache 局部淘汰，无全服 clear()；审计队列上限 4,096 异步落盘，不阻塞事件循环）；AOI 热路径优先读内存缓存，DB 异常安全降级；黑名单与限流拒绝回执统一不可区分。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改过滤或限流逻辑后执行 python3 server-source/build.py 并运行 org.jfzr.expansion.L009PrivacyPresenceFilterTest。
  */
 
@@ -11,13 +11,18 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Deque;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 import org.jfzr.data.Database;
@@ -38,7 +43,17 @@ public final class L009PrivacyPresenceFilter {
   public static final int UNIFORM_REJECT_RESULT = 1;
   public static final String UNIFORM_REJECT_REASON = "rejected";
 
-  private static final int MAX_MAP_ENTRIES = 16_384;
+  public static final int MAX_MAP_ENTRIES = 16_384;
+  public static final int MAX_AUDIT_QUEUE_SIZE = 4_096;
+  private static final int BLOCK_CACHE_EVICT_BATCH = 256;
+  private static final String SQL_CREATE_AUDIT_TABLE =
+      "CREATE TABLE IF NOT EXISTS l009_enum_rate_audit ("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, actor_account_id INTEGER NOT NULL, "
+          + "target_account_id INTEGER NOT NULL, opcode INTEGER NOT NULL, "
+          + "occurred_at INTEGER NOT NULL)";
+  private static final String SQL_INSERT_AUDIT =
+      "INSERT INTO l009_enum_rate_audit("
+          + "actor_account_id, target_account_id, opcode, occurred_at) VALUES(?, ?, ?, ?)";
   private static final List<String> REJECTED_STRIP_KEYS = List.of(
       "TargetOidAccount", "OidAccount", "OidPlayer", "ClassName", "Level",
       "TargetAccountId", "TargetPlayerId", "CharacterName");
@@ -67,7 +82,12 @@ public final class L009PrivacyPresenceFilter {
 
   private record CacheEntry(boolean blocked, long expiresAtMs) {}
 
+  private record CacheEvictionCandidate(AccountPair pair, CacheEntry entry, long expiresAtMs) {}
+
   private record RateKey(long accountId, int opcode) {}
+
+  private record AuditEvent(
+      Database db, long actorAccountId, long targetAccountId, int opcode, long occurredAtMs) {}
 
   private final LongSupplier clockMs;
   private final long cacheTtlMs;
@@ -76,7 +96,19 @@ public final class L009PrivacyPresenceFilter {
   private final int addFriendLimit;
   private final int addBlockingLimit;
   private final ConcurrentHashMap<AccountPair, CacheEntry> blockCache = new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<RateKey, Deque<Long>> rateWindows = new ConcurrentHashMap<>();
+  private final Object blockCacheEvictLock = new Object();
+  private final L009BoundedRateLimiter<RateKey> rateWindows =
+      new L009BoundedRateLimiter<>(MAX_MAP_ENTRIES);
+  private final ArrayBlockingQueue<AuditEvent> auditQueue =
+      new ArrayBlockingQueue<>(MAX_AUDIT_QUEUE_SIZE);
+  private final AtomicInteger pendingAudits = new AtomicInteger();
+  private final Object auditFlushLock = new Object();
+  private final AtomicBoolean auditWorkerStarted = new AtomicBoolean();
+  private final Set<Database> initializedAuditDbs =
+      Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+  private final Set<Connection> initializedAuditConns =
+      Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+  private volatile Database auditDatabase;
 
   public L009PrivacyPresenceFilter(
       LongSupplier clockMs, long cacheTtlMs, long rateWindowMs,
@@ -145,24 +177,28 @@ public final class L009PrivacyPresenceFilter {
     return DEFAULT.checkTownAoiVisible(db, viewerAccountId, otherAccountId);
   }
 
+  public static void configureAuditDatabase(Database db) {
+    DEFAULT.setAuditDatabase(db);
+  }
+
   public static GuardDecision checkSocialActionGuard(
       Connection conn, long actorAccountId, long targetAccountId, int opcode) {
     return DEFAULT.evaluateSocialActionGuard(conn, actorAccountId, targetAccountId, opcode);
   }
 
+  public static GuardDecision checkSocialActionGuard(
+      Connection conn, Database auditDb, long actorAccountId, long targetAccountId, int opcode) {
+    return DEFAULT.evaluateSocialActionGuard(conn, auditDb, actorAccountId, targetAccountId, opcode);
+  }
+
   public static void sanitizeLookupReply(Map<String, Object> reply, boolean allowed) {
-    if (reply == null) {
+    if (reply == null || allowed) {
       return;
     }
-    if (!allowed) {
-      for (String key : REJECTED_STRIP_KEYS) {
-        reply.remove(key);
-      }
-      reply.put("Result", UNIFORM_REJECT_RESULT);
-      return;
+    for (String key : REJECTED_STRIP_KEYS) {
+      reply.remove(key);
     }
-    reply.remove("TargetOidAccount");
-    reply.remove("OidAccount");
+    reply.put("Result", UNIFORM_REJECT_RESULT);
   }
 
   public List<Integer> purgeFriendlyRelations(
@@ -181,6 +217,41 @@ public final class L009PrivacyPresenceFilter {
   public void invalidatePair(long accountA, long accountB) {
     if (accountA > 0L && accountB > 0L) {
       blockCache.remove(AccountPair.of(accountA, accountB));
+    }
+  }
+
+  public void setAuditDatabase(Database db) {
+    this.auditDatabase = db;
+  }
+
+  public Database auditDatabase() {
+    return auditDatabase;
+  }
+
+  public int rateWindowCount() {
+    return rateWindows.size();
+  }
+
+  public int blockCacheSize() {
+    return blockCache.size();
+  }
+
+  public boolean flushAuditQueue(long timeoutMillis) {
+    long deadline = System.nanoTime() + Math.max(0L, timeoutMillis) * 1_000_000L;
+    synchronized (auditFlushLock) {
+      while (pendingAudits.get() > 0 || !auditQueue.isEmpty()) {
+        long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+        if (remainingMs <= 0L) {
+          return pendingAudits.get() == 0 && auditQueue.isEmpty();
+        }
+        try {
+          auditFlushLock.wait(Math.min(remainingMs, 50L));
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          return false;
+        }
+      }
+      return true;
     }
   }
 
@@ -268,11 +339,16 @@ public final class L009PrivacyPresenceFilter {
 
   public GuardDecision evaluateSocialActionGuard(
       Connection conn, long actorAccountId, long targetAccountId, int opcode) {
+    return evaluateSocialActionGuard(conn, this.auditDatabase, actorAccountId, targetAccountId, opcode);
+  }
+
+  public GuardDecision evaluateSocialActionGuard(
+      Connection conn, Database auditDb, long actorAccountId, long targetAccountId, int opcode) {
     if (!enabled || actorAccountId <= 0L) {
       return GuardDecision.allow();
     }
     if (!tryConsumeRateQuota(actorAccountId, opcode)) {
-      recordRateAudit(conn, actorAccountId, targetAccountId, opcode);
+      recordRateAudit(conn, auditDb, actorAccountId, targetAccountId, opcode);
       return GuardDecision.uniformReject();
     }
     boolean checkBlock = opcode == P12FriendMentorService.OP_SEARCH_ACCOUNT
@@ -325,32 +401,51 @@ public final class L009PrivacyPresenceFilter {
     if (cacheTtlMs <= 0L) {
       return;
     }
-    if (blockCache.size() >= MAX_MAP_ENTRIES) {
-      blockCache.clear();
+    AccountPair pair = AccountPair.of(accountA, accountB);
+    long now = clockMs.getAsLong();
+    if (!blockCache.containsKey(pair) && blockCache.size() >= MAX_MAP_ENTRIES) {
+      evictBlockCacheCapacity(now);
     }
-    blockCache.put(AccountPair.of(accountA, accountB),
-        new CacheEntry(blocked, clockMs.getAsLong() + cacheTtlMs));
+    blockCache.put(pair, new CacheEntry(blocked, now + cacheTtlMs));
+  }
+
+  private void evictBlockCacheCapacity(long now) {
+    synchronized (blockCacheEvictLock) {
+      if (blockCache.size() < MAX_MAP_ENTRIES) {
+        return;
+      }
+      for (Map.Entry<AccountPair, CacheEntry> entry : blockCache.entrySet()) {
+        if (entry.getValue().expiresAtMs() <= now) {
+          blockCache.remove(entry.getKey(), entry.getValue());
+        }
+      }
+      if (blockCache.size() < MAX_MAP_ENTRIES) {
+        return;
+      }
+      int overflow = blockCache.size() - MAX_MAP_ENTRIES + 1;
+      int toEvict = Math.max(overflow, BLOCK_CACHE_EVICT_BATCH);
+      PriorityQueue<CacheEvictionCandidate> earliestHeap =
+          new PriorityQueue<>(
+              toEvict + 1, (a, b) -> Long.compare(b.expiresAtMs(), a.expiresAtMs()));
+      for (Map.Entry<AccountPair, CacheEntry> entry : blockCache.entrySet()) {
+        long exp = entry.getValue().expiresAtMs();
+        if (earliestHeap.size() < toEvict) {
+          earliestHeap.offer(new CacheEvictionCandidate(entry.getKey(), entry.getValue(), exp));
+        } else if (exp < earliestHeap.peek().expiresAtMs()) {
+          earliestHeap.poll();
+          earliestHeap.offer(new CacheEvictionCandidate(entry.getKey(), entry.getValue(), exp));
+        }
+      }
+      for (CacheEvictionCandidate candidate : earliestHeap) {
+        blockCache.remove(candidate.pair(), candidate.entry());
+      }
+    }
   }
 
   private boolean tryConsumeRateQuota(long actorAccountId, int opcode) {
-    if (rateWindows.size() >= MAX_MAP_ENTRIES) {
-      rateWindows.clear();
-    }
-    Deque<Long> window = rateWindows.computeIfAbsent(
-        new RateKey(actorAccountId, opcode), ignored -> new ArrayDeque<>());
     long now = clockMs.getAsLong();
-    long cutoff = now - rateWindowMs;
     int limit = rateLimitForOpcode(opcode);
-    synchronized (window) {
-      while (!window.isEmpty() && window.peekFirst() <= cutoff) {
-        window.removeFirst();
-      }
-      if (window.size() >= limit) {
-        return false;
-      }
-      window.addLast(now);
-      return true;
-    }
+    return rateWindows.tryConsume(new RateKey(actorAccountId, opcode), now, limit, rateWindowMs);
   }
 
   private int rateLimitForOpcode(int opcode) {
@@ -367,38 +462,161 @@ public final class L009PrivacyPresenceFilter {
   }
 
   private void recordRateAudit(
-      Connection conn, long actorAccountId, long targetAccountId, int opcode) {
+      Connection conn, Database auditDb, long actorAccountId, long targetAccountId, int opcode) {
+    long occurredAt = clockMs.getAsLong();
+    Database effectiveDb = auditDb != null ? auditDb : this.auditDatabase;
+    if (effectiveDb != null) {
+      enqueueAuditEvent(
+          new AuditEvent(effectiveDb, actorAccountId, targetAccountId, opcode, occurredAt));
+      return;
+    }
     if (conn == null) {
+      log.warn(
+          "[l009] enum rate audit degraded to log (no auditDb/conn) actor={} target={} opcode={} occurredAt={}",
+          actorAccountId, targetAccountId, opcode, occurredAt);
+      return;
+    }
+    try {
+      if (conn.isClosed() || conn.isReadOnly()) {
+        log.warn(
+            "[l009] enum rate audit degraded to log (read-only/closed conn) actor={} target={} opcode={} occurredAt={}",
+            actorAccountId, targetAccountId, opcode, occurredAt);
+        return;
+      }
+      ensureAuditTableForConnection(conn);
+      insertAuditRow(conn, actorAccountId, targetAccountId, opcode, occurredAt);
+    } catch (SQLException | RuntimeException failure) {
+      log.warn(
+          "[l009] enum rate audit degraded to log actor={} target={} opcode={} occurredAt={}: {}",
+          actorAccountId, targetAccountId, opcode, occurredAt, failure.getMessage());
+    }
+  }
+
+  private void enqueueAuditEvent(AuditEvent event) {
+    boolean dropped = false;
+    while (!auditQueue.offer(event)) {
+      if (auditQueue.poll() != null) {
+        dropped = true;
+        pendingAudits.decrementAndGet();
+      }
+    }
+    pendingAudits.incrementAndGet();
+    if (dropped) {
+      log.warn(
+          "[l009] enum rate audit queue full (capacity={}), dropped oldest event actor={} opcode={}",
+          MAX_AUDIT_QUEUE_SIZE, event.actorAccountId(), event.opcode());
+    }
+    ensureAuditWorkerStarted();
+  }
+
+  private void ensureAuditWorkerStarted() {
+    if (!auditWorkerStarted.compareAndSet(false, true)) {
+      return;
+    }
+    Thread worker = new Thread(this::runAuditWorkerLoop, "l009-enum-rate-audit");
+    worker.setDaemon(true);
+    worker.start();
+  }
+
+  private void runAuditWorkerLoop() {
+    while (true) {
+      AuditEvent event;
+      try {
+        event = auditQueue.take();
+      } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+      try {
+        writeAuditToDatabase(event);
+      } catch (Throwable failure) {
+        log.warn(
+            "[l009] async enum rate audit write failed actor={} target={} opcode={}: {}",
+            event.actorAccountId(), event.targetAccountId(), event.opcode(), failure.getMessage());
+      } finally {
+        if (pendingAudits.decrementAndGet() <= 0) {
+          synchronized (auditFlushLock) {
+            auditFlushLock.notifyAll();
+          }
+        }
+      }
+    }
+  }
+
+  private void writeAuditToDatabase(AuditEvent event) {
+    Database db = event.db();
+    if (db.isReadOnlySnapshot()) {
+      log.warn(
+          "[l009] enum rate audit degraded to log (read-only snapshot db) actor={} target={} opcode={} occurredAt={}",
+          event.actorAccountId(), event.targetAccountId(), event.opcode(), event.occurredAtMs());
+      return;
+    }
+    try (Connection auditConn = db.open()) {
+      if (auditConn.isReadOnly()) {
+        log.warn(
+            "[l009] enum rate audit degraded to log (read-only auditConn) actor={} target={} opcode={} occurredAt={}",
+            event.actorAccountId(), event.targetAccountId(), event.opcode(), event.occurredAtMs());
+        return;
+      }
+      ensureAuditTableForDatabase(db, auditConn);
+      insertAuditRow(
+          auditConn,
+          event.actorAccountId(),
+          event.targetAccountId(),
+          event.opcode(),
+          event.occurredAtMs());
+    } catch (SQLException | RuntimeException failure) {
+      log.warn(
+          "[l009] enum rate audit DB write failed actor={} target={} opcode={} occurredAt={}: {}",
+          event.actorAccountId(),
+          event.targetAccountId(),
+          event.opcode(),
+          event.occurredAtMs(),
+          failure.getMessage());
+    }
+  }
+
+  private void ensureAuditTableForDatabase(Database db, Connection conn) throws SQLException {
+    if (initializedAuditDbs.contains(db)) {
       return;
     }
     try (Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS l009_enum_rate_audit ("
-          + "id INTEGER PRIMARY KEY AUTOINCREMENT, actor_account_id INTEGER NOT NULL, "
-          + "target_account_id INTEGER NOT NULL, opcode INTEGER NOT NULL, "
-          + "occurred_at INTEGER NOT NULL)");
-      String sql = "INSERT INTO l009_enum_rate_audit("
-          + "actor_account_id, target_account_id, opcode, occurred_at) VALUES(?, ?, ?, ?)";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, actorAccountId);
-        ps.setLong(2, targetAccountId);
-        ps.setInt(3, opcode);
-        ps.setLong(4, clockMs.getAsLong());
-        ps.executeUpdate();
-      }
-    } catch (SQLException | RuntimeException failure) {
-      log.warn("[l009] enum rate audit skipped actor={} opcode={}: {}",
-          actorAccountId, opcode, failure.getMessage());
+      st.execute(SQL_CREATE_AUDIT_TABLE);
+    }
+    initializedAuditDbs.add(db);
+  }
+
+  private void ensureAuditTableForConnection(Connection conn) throws SQLException {
+    if (initializedAuditConns.contains(conn)) {
+      return;
+    }
+    try (Statement st = conn.createStatement()) {
+      st.execute(SQL_CREATE_AUDIT_TABLE);
+    }
+    initializedAuditConns.add(conn);
+  }
+
+  private static void insertAuditRow(
+      Connection conn, long actorAccountId, long targetAccountId, int opcode, long occurredAt)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(SQL_INSERT_AUDIT)) {
+      ps.setLong(1, actorAccountId);
+      ps.setLong(2, targetAccountId);
+      ps.setInt(3, opcode);
+      ps.setLong(4, occurredAt);
+      ps.executeUpdate();
     }
   }
 
   private static List<Integer> queryAffectedPeerCharacters(
       Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
-    String sql = "SELECT DISTINCT peer.id FROM game_character peer WHERE peer.account_id = ? AND ("
+    String sql = "SELECT DISTINCT peer.id FROM game_character peer "
+        + "WHERE peer.account_id = ? AND peer.delete_at IS NULL AND ("
         + "EXISTS (SELECT 1 FROM p12_friend_relation rel "
-        + "  JOIN game_character act ON act.name = rel.target_name AND act.account_id = ? "
+        + "  JOIN game_character act ON act.name = rel.target_name AND act.account_id = ? AND act.delete_at IS NULL "
         + "  WHERE rel.character_id = peer.id AND rel.relation_type = 'FRIEND') "
         + "OR EXISTS (SELECT 1 FROM p12_friend_relation rel "
-        + "  JOIN game_character act ON act.id = rel.character_id AND act.account_id = ? "
+        + "  JOIN game_character act ON act.id = rel.character_id AND act.account_id = ? AND act.delete_at IS NULL "
         + "  WHERE rel.target_name = peer.name AND rel.relation_type = 'FRIEND')) "
         + "ORDER BY peer.id ASC";
     List<Integer> peerIds = new ArrayList<>();
@@ -418,10 +636,10 @@ public final class L009PrivacyPresenceFilter {
   private static void deleteBidirectionalFriends(
       Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
     String sql = "DELETE FROM p12_friend_relation WHERE relation_type = 'FRIEND' AND ("
-        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
-        + " AND target_name IN (SELECT name FROM game_character WHERE account_id = ?)) OR "
-        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
-        + " AND target_name IN (SELECT name FROM game_character WHERE account_id = ?)))";
+        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ? AND delete_at IS NULL) "
+        + " AND target_name IN (SELECT name FROM game_character WHERE account_id = ? AND delete_at IS NULL)) OR "
+        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ? AND delete_at IS NULL) "
+        + " AND target_name IN (SELECT name FROM game_character WHERE account_id = ? AND delete_at IS NULL)))";
     executePairUpdate(conn, sql, actorAccountId, targetAccountId);
   }
 
@@ -431,18 +649,18 @@ public final class L009PrivacyPresenceFilter {
       return;
     }
     String legacySql = "DELETE FROM p12_friend_relation WHERE relation_type = 'BEST_FRIEND' AND ("
-        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
+        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ? AND delete_at IS NULL) "
         + " AND target_name IN (SELECT login FROM account WHERE id = ?)) OR "
-        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
+        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ? AND delete_at IS NULL) "
         + " AND target_name IN (SELECT login FROM account WHERE id = ?)))";
     executePairUpdate(conn, legacySql, actorAccountId, targetAccountId);
     if (!tableExists(conn, "p12_best_friend_relation")) {
       return;
     }
     String bestSql = "DELETE FROM p12_best_friend_relation WHERE "
-        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
+        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ? AND delete_at IS NULL) "
         + " AND target_login IN (SELECT login FROM account WHERE id = ?)) OR "
-        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
+        + "(character_id IN (SELECT id FROM game_character WHERE account_id = ? AND delete_at IS NULL) "
         + " AND target_login IN (SELECT login FROM account WHERE id = ?))";
     executePairUpdate(conn, bestSql, actorAccountId, targetAccountId);
   }

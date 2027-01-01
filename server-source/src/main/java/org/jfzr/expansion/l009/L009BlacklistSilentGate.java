@@ -375,7 +375,7 @@ public final class L009BlacklistSilentGate {
       OptionalLong reqAcc = resolveAccountIdByCharacterId(conn, requesterCharId);
       OptionalLong tgtAcc = resolveAccountIdByCharacterName(conn, targetName);
       if (reqAcc.isEmpty() || tgtAcc.isEmpty()) {
-        return GateDecision.allow(Channel.SOCIAL_APPLY);
+        return GateDecision.silentSwallowOk(Channel.SOCIAL_APPLY);
       }
       return evaluateSocialApply(conn, reqAcc.getAsLong(), tgtAcc.getAsLong());
     } catch (SQLException ex) {

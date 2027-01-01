@@ -24,7 +24,9 @@
        L009FriendQuotaAndFrameGuard.checkIncomingPendingQuota(connection, name);
      }
      ```
-     > 注：若需严格保持最小 2 行调用，可在进入 `FRIEND` 申请分支时先执行 `checkIncomingPendingQuota(connection, name)` 与 `checkAndRecordApplyRate(...)`，并将 `purgeExpiredPendingApplies(connection, now)` 合并在同一写事务前段。
+     > 注：
+     > 1. `checkAndRecordApplyRate` 通过只读查询 `game_character (delete_at IS NULL)` 解析 `account_id`，并扣减进程内账号级有界滑动窗口（`L009BoundedRateLimiter`，容量上限 16,384，采用过期清理+局部最旧淘汰，绝不写业务事务连接，免疫 `BusinessRejectionException` 回滚且同账号多小号共享配额）；若调用方已持有 `actor.accountId()`，也可直接调用 `checkAndRecordApplyRateByAccount(actor.accountId(), name, nowMillis)`。
+     > 2. 若需严格保持最小 2 行调用，可在进入 `FRIEND` 申请分支时先执行 `checkIncomingPendingQuota(connection, name)` 与 `checkAndRecordApplyRate(...)`，并将 `purgeExpiredPendingApplies(connection, now)` 合并在同一写事务前段。
   2. 在 `countByKind(String kind)`（`L197-L199`）替换为：
      ```java
      if (L009FriendQuotaAndFrameGuard.isEnabled()) {
@@ -98,7 +100,7 @@
 - **运行期特性开关**: JVM 系统属性 `-Djfzr.l009.friendGuard.enabled=true|false`（默认 `true`）。
 - **紧急回滚**:
   1. 启动参数增加 `-Djfzr.l009.friendGuard.enabled=false` 即可在不回退代码的情况下立即恢复基线 `7762519c` 原逻辑；
-  2. 限流自举表 `l009_friend_apply_rate` 为模块独占表，不影响任何存量表结构，回滚时无需执行反向数据库迁移。
+  2. 限流计数采用进程内账号级有界滑动窗口（重启重置，无业务事务写盘），`ensureRateLimitSchema(Connection)` 保留为向后兼容空操作，回滚时无需执行任何数据库迁移。
 
 ---
 
@@ -158,8 +160,9 @@ if (!L009MentorBreakGuardStore.tryClaimPairMilestone(
 # L009 全账号隐私、AOI 可见性过滤与防枚举限流守卫 — 次日串行挂载清单
 
 - **基线提交**：`7762519cf4b71769a47675f59cc31976ddbb3a4b` (`7762519c`)
-- **独立模块**：`server-source/src/main/java/org/jfzr/expansion/l009/L009PrivacyPresenceFilter.java`
+- **独立模块**：`server-source/src/main/java/org/jfzr/expansion/l009/L009PrivacyPresenceFilter.java`（复用 `L009BoundedRateLimiter` 有界滑动窗口与局部淘汰黑名单缓存，容器上限 `16,384`）
 - **回归测试**：`server-source/src/test/java/org/jfzr/expansion/L009PrivacyPresenceFilterTest.java`
+- **启动期独立审计库装配（推荐）**：在服务启动 `GameContext ctx` 就绪后调用 `L009PrivacyPresenceFilter.configureAuditDatabase(ctx.database())`（或在调用点使用重载 `checkSocialActionGuard(connection, ctx.database(), actorAccountId, targetAccountId, opcode)`），使 `l009_enum_rate_audit` 通过上限 `4,096` 的有界内存异步队列在独立短事务中落盘，不受只读连接或业务事务回滚影响；未配置独立 `Database` 且仅传入只读连接时，审计自动安全降级为结构化告警日志，绝不阻塞主逻辑。
 - **功能开关与回滚**：`L009PrivacyPresenceFilter.setEnabled(false)` 可在运行期一键降级关闭全部过滤与限流守卫（默认 `true`）；调用 `L009PrivacyPresenceFilter.shared().clearAllState()` 可清空内存黑名单缓存与限流滑动窗口。
 
 ---
@@ -275,7 +278,7 @@ if (!L009PrivacyPresenceFilter.isTownAoiVisible(
         connection, actor.accountId(), targetAccountId, opcode);
     if (!decision.allowed()) { L009PrivacyPresenceFilter.sanitizeLookupReply(fields, false); SocialBody.require(false, decision.reason()); }
     ```
-  - 在 `OP_SEARCH_ACCOUNT`（L116 返回前）执行脱敏，剥离内部 `TargetOidAccount`：
+  - 在 `OP_SEARCH_ACCOUNT`（L116 返回前）执行回包脱敏：放行分支 `sanitizeLookupReply(fields, true)` 完整保留合法回包所需的 `TargetOidAccount` 与 `TargetAccountId`；拒绝/限流分支 `sanitizeLookupReply(fields, false)` 剥离全部敏感字段（含 `TargetOidAccount`、`OidAccount`、`OidPlayer`、`ClassName`、`Level`、`TargetAccountId`、`TargetPlayerId`、`CharacterName`）并统一设置 `Result=1`：
     ```java
     L009PrivacyPresenceFilter.sanitizeLookupReply(fields, true);
     ```
@@ -420,7 +423,7 @@ if (gate.isSilentIntercept()) { overrides.put("Result", gate.wireResultCode()); 
 var gate = L009BlacklistSilentGate.fromSystemProperties().evaluateSocialApply(connection, actor.accountId(), targetAccountId);
 if (gate.isSilentIntercept()) { fields.put("Result", gate.wireResultCode()); return; }
 ```
-- **行为说明**：返回 `SILENT_SWALLOW_OK`（`wireResultCode=0`），跳过 `ledger.save(...)` 与 `postCommitPushes.add(...)`，不写入 `p12_friend_relation` / `p12_best_friend_relation` 待审记录且不向目标推送申请通知，消除 `Result=1` 状态差分。
+- **行为说明**：返回 `SILENT_SWALLOW_OK`（`wireResultCode=0`），跳过 `ledger.save(...)` 与 `postCommitPushes.add(...)`，不写入 `p12_friend_relation` / `p12_best_friend_relation` 待审记录且不向目标推送申请通知，消除 `Result=1` 状态差分；其中按角色名判定的 `evaluateSocialApplyByCharName` 对不存在角色名与已软删角色名亦统一返回 `SILENT_SWALLOW_OK`，与 `evaluateSocialApplyByCharIds` 及双向拉黑分支完全一致，消除存在性侧信道。
 
 ---
 
