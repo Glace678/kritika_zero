@@ -11,6 +11,8 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -83,6 +85,7 @@ public final class L017WorldBossLifecycleEngine {
   private WorldBossService.BossInstance activeInstance;
   private WorldBossCatalog.Window trackedWindow;
   private long settledInstanceId = -1L;
+  private boolean lastAdmissionAllowed;
 
   public L017WorldBossLifecycleEngine(
       Database db,
@@ -132,40 +135,59 @@ public final class L017WorldBossLifecycleEngine {
     this.settlementListener = settlementListener;
   }
 
-  public synchronized LifecycleSnapshot tick(Instant now) throws SQLException {
+  public LifecycleSnapshot tick(Instant now) throws SQLException {
     return tick(now, 1);
   }
 
-  public synchronized LifecycleSnapshot tick(Instant now, int onlineParticipants)
-      throws SQLException {
+  public LifecycleSnapshot tick(Instant now, int onlineParticipants) throws SQLException {
     Objects.requireNonNull(now, "now");
     if (onlineParticipants < 0) {
       throw new IllegalArgumentException("onlineParticipants must be non-negative");
     }
-    if (!catalog.enabled()) {
-      transitionTo(LifecycleState.IDLE, 0L, now, "catalog_disabled");
-      return buildSnapshot(now, null, false);
+    List<Runnable> callbacks = new ArrayList<>(2);
+    LifecycleSnapshot snapshot;
+    synchronized (this) {
+      snapshot = tickLocked(now, onlineParticipants, callbacks);
     }
-    if (state == LifecycleState.ACTIVE && activeInstance != null) {
-      return tickActiveInstance(now, onlineParticipants);
-    }
-    Optional<WorldBossCatalog.Window> optWindow = catalog.scheduledWindow(now, zone);
-    if (optWindow.isEmpty()) {
-      transitionTo(LifecycleState.IDLE, 0L, now, "no_schedule");
-      return buildSnapshot(now, null, false);
-    }
-    return tickNonActiveWindow(now, onlineParticipants, optWindow.get());
+    dispatchCallbacks(callbacks);
+    return snapshot;
   }
 
-  private LifecycleSnapshot tickActiveInstance(Instant now, int onlineParticipants)
-      throws SQLException {
+  private LifecycleSnapshot tickLocked(
+      Instant now, int onlineParticipants, List<Runnable> callbacks) throws SQLException {
+    if (!catalog.enabled()) {
+      WorldBossService.expireOverdue(db, now);
+      return resetToIdle(now, "catalog_disabled", callbacks);
+    }
+    if (state == LifecycleState.ACTIVE && activeInstance != null) {
+      return tickActiveInstance(now, onlineParticipants, callbacks);
+    }
+    WorldBossService.expireOverdue(db, now);
+    Optional<WorldBossCatalog.Window> optWindow = catalog.scheduledWindow(now, zone);
+    if (optWindow.isEmpty()) {
+      return resetToIdle(now, "no_schedule", callbacks);
+    }
+    return tickNonActiveWindow(now, onlineParticipants, optWindow.get(), callbacks);
+  }
+
+  private LifecycleSnapshot resetToIdle(Instant now, String reason, List<Runnable> callbacks) {
+    activeInstance = null;
+    lastAdmissionAllowed = false;
+    transitionTo(LifecycleState.IDLE, 0L, now, reason, callbacks);
+    return buildSnapshot(now, null, false);
+  }
+
+  private LifecycleSnapshot tickActiveInstance(
+      Instant now, int onlineParticipants, List<Runnable> callbacks) throws SQLException {
     WorldBossService.BossInstance refreshed = reloadInstance(activeInstance.instanceId());
     if (refreshed != null) {
       activeInstance = refreshed;
     }
+    boolean admitted = isAdmissionAllowed(trackedWindow, onlineParticipants);
+    lastAdmissionAllowed = admitted;
     if ("KILLED".equals(activeInstance.status())) {
-      lockSettled(LifecycleState.KILLED, activeInstance, now, "boss_killed");
-      return buildSnapshot(now, trackedWindow, isAdmissionAllowed(trackedWindow, onlineParticipants));
+      lockSettled(LifecycleState.KILLED, activeInstance, now, "boss_killed", callbacks);
+      return buildSnapshot(now, trackedWindow, admitted);
     }
     Instant end = Instant.ofEpochSecond(activeInstance.windowEndEpoch());
     if (!now.isBefore(end) || "EXPIRED".equals(activeInstance.status())) {
@@ -174,64 +196,80 @@ public final class L017WorldBossLifecycleEngine {
       if (frozen != null) {
         activeInstance = frozen;
       }
-      lockSettled(LifecycleState.ESCAPED, activeInstance, now, "window_timeout_escaped");
-      return buildSnapshot(now, trackedWindow, isAdmissionAllowed(trackedWindow, onlineParticipants));
+      if ("KILLED".equals(activeInstance.status())) {
+        lockSettled(LifecycleState.KILLED, activeInstance, now, "boss_killed", callbacks);
+      } else {
+        lockSettled(
+            LifecycleState.ESCAPED, activeInstance, now, "window_timeout_escaped", callbacks);
+      }
+      return buildSnapshot(now, trackedWindow, admitted);
     }
-    return buildSnapshot(now, trackedWindow, isAdmissionAllowed(trackedWindow, onlineParticipants));
+    return buildSnapshot(now, trackedWindow, admitted);
   }
 
   private LifecycleSnapshot tickNonActiveWindow(
-      Instant now, int onlineParticipants, WorldBossCatalog.Window window) throws SQLException {
+      Instant now,
+      int onlineParticipants,
+      WorldBossCatalog.Window window,
+      List<Runnable> callbacks)
+      throws SQLException {
     boolean admitted = isAdmissionAllowed(window, onlineParticipants);
+    lastAdmissionAllowed = admitted;
     if (isTerminalState() && sameWindow(trackedWindow, window)) {
       return buildSnapshot(now, trackedWindow, admitted);
     }
     if (window.contains(now)) {
-      return enterActiveIfAdmitted(now, window, admitted);
+      return enterActiveIfAdmitted(now, window, admitted, callbacks);
     }
     Instant previewStart = window.starts().minusSeconds(previewLeadSeconds);
     if (!now.isBefore(previewStart) && now.isBefore(window.starts())) {
       trackedWindow = window;
       activeInstance = null;
-      transitionTo(LifecycleState.PREVIEW, 0L, now, "preview_countdown");
+      transitionTo(LifecycleState.PREVIEW, 0L, now, "preview_countdown", callbacks);
       return buildSnapshot(now, window, admitted);
     }
     if (isTerminalState()) {
       return buildSnapshot(now, trackedWindow, admitted);
     }
     trackedWindow = window;
-    transitionTo(LifecycleState.IDLE, 0L, now, "awaiting_preview");
+    activeInstance = null;
+    transitionTo(LifecycleState.IDLE, 0L, now, "awaiting_preview", callbacks);
     return buildSnapshot(now, window, admitted);
   }
 
   private LifecycleSnapshot enterActiveIfAdmitted(
-      Instant now, WorldBossCatalog.Window window, boolean admitted) throws SQLException {
+      Instant now, WorldBossCatalog.Window window, boolean admitted, List<Runnable> callbacks)
+      throws SQLException {
     trackedWindow = window;
     if (!admitted) {
-      transitionTo(LifecycleState.PREVIEW, 0L, now, "waiting_minimum_members");
+      activeInstance = null;
+      transitionTo(LifecycleState.PREVIEW, 0L, now, "waiting_minimum_members", callbacks);
       return buildSnapshot(now, window, false);
     }
-    Optional<WorldBossService.BossInstance> spawned =
-        WorldBossService.spawnForWindow(db, catalog, now, bossIndex, bossLevel);
-    if (spawned.isEmpty()) {
-      transitionTo(LifecycleState.IDLE, 0L, now, "spawn_unavailable");
+    WorldBossCatalog.Encounter enc = catalog.encounters().get(bossIndex);
+    Long hp = catalog.health().get(bossLevel);
+    if (enc == null || hp == null || hp <= 0L) {
+      activeInstance = null;
+      transitionTo(LifecycleState.IDLE, 0L, now, "spawn_unavailable", callbacks);
       return buildSnapshot(now, window, true);
     }
-    activeInstance = spawned.get();
-    enrageTracker.reset(activeInstance.instanceId());
+    activeInstance =
+        WorldBossService.spawnInstance(
+            db, bossIndex, bossLevel, enc.stage(), enc.npc(), hp, window.starts(), window.ends(), now);
+    syncEnragePhaseSilently(activeInstance, now);
     if ("KILLED".equals(activeInstance.status())) {
-      lockSettled(LifecycleState.KILLED, activeInstance, now, "already_killed");
+      recoverSettled(LifecycleState.KILLED, activeInstance, now, "already_killed", callbacks);
       return buildSnapshot(now, window, true);
     }
     if ("EXPIRED".equals(activeInstance.status())) {
-      lockSettled(LifecycleState.ESCAPED, activeInstance, now, "already_expired");
+      recoverSettled(LifecycleState.ESCAPED, activeInstance, now, "already_expired", callbacks);
       return buildSnapshot(now, window, true);
     }
-    transitionTo(LifecycleState.ACTIVE, activeInstance.instanceId(), now, "window_opened");
+    transitionTo(LifecycleState.ACTIVE, activeInstance.instanceId(), now, "window_opened", callbacks);
     return buildSnapshot(now, window, true);
   }
 
-  public synchronized Optional<SettlementEvent> syncAfterDamage(
+  public Optional<SettlementEvent> syncAfterDamage(
       WorldBossService.DamageResult damageResult,
       long finisherCharacterId,
       String finisherName,
@@ -239,6 +277,24 @@ public final class L017WorldBossLifecycleEngine {
       throws SQLException {
     Objects.requireNonNull(damageResult, "damageResult");
     Objects.requireNonNull(now, "now");
+    List<Runnable> callbacks = new ArrayList<>(2);
+    Optional<SettlementEvent> result;
+    synchronized (this) {
+      result =
+          syncAfterDamageLocked(
+              damageResult, finisherCharacterId, finisherName, now, callbacks);
+    }
+    dispatchCallbacks(callbacks);
+    return result;
+  }
+
+  private Optional<SettlementEvent> syncAfterDamageLocked(
+      WorldBossService.DamageResult damageResult,
+      long finisherCharacterId,
+      String finisherName,
+      Instant now,
+      List<Runnable> callbacks)
+      throws SQLException {
     if (activeInstance == null) {
       return Optional.empty();
     }
@@ -246,20 +302,22 @@ public final class L017WorldBossLifecycleEngine {
     if (reloaded != null) {
       activeInstance = reloaded;
     }
-    if (damageResult.killedNow() || "KILLED".equals(damageResult.status())) {
+    if (damageResult.killedNow()
+        || "KILLED".equals(damageResult.status())
+        || "KILLED".equals(activeInstance.status())) {
       return lockSettled(
-          LifecycleState.KILLED, activeInstance, finisherCharacterId, finisherName, now, "boss_killed");
+          LifecycleState.KILLED, activeInstance, finisherCharacterId, finisherName, now, "boss_killed", callbacks);
     }
-    if ("EXPIRED".equals(damageResult.status())) {
+    if ("EXPIRED".equals(damageResult.status()) || "EXPIRED".equals(activeInstance.status())) {
       return lockSettled(
-          LifecycleState.ESCAPED, activeInstance, 0L, "", now, "window_timeout_escaped");
+          LifecycleState.ESCAPED, activeInstance, 0L, "", now, "window_timeout_escaped", callbacks);
     }
     return Optional.empty();
   }
 
   public synchronized LifecycleSnapshot currentSnapshot(Instant now) {
     Objects.requireNonNull(now, "now");
-    return buildSnapshot(now, trackedWindow, admissionPolicy == AdmissionPolicy.SOLO_ALLOW_LOW_ACTIVITY);
+    return buildSnapshot(now, trackedWindow, lastAdmissionAllowed);
   }
 
   public boolean isAdmissionAllowed(WorldBossCatalog.Window window, int onlineParticipants) {
@@ -296,50 +354,63 @@ public final class L017WorldBossLifecycleEngine {
     return admissionPolicy;
   }
 
-  private Optional<SettlementEvent> lockSettled(
-      LifecycleState outcome, WorldBossService.BossInstance inst, Instant now, String reason) {
-    return lockSettled(
-        outcome, inst, inst.finishCharacterId(), inst.finishPlayerName(), now, reason);
+  private void syncEnragePhaseSilently(WorldBossService.BossInstance inst, Instant now) {
+    enrageTracker.reset(inst.instanceId());
+    if (inst.currentHp() < inst.maxHp()) {
+      enrageTracker.evaluate(inst.instanceId(), inst.currentHp(), inst.maxHp(), now);
+    }
+  }
+
+  private void recoverSettled(
+      LifecycleState outcome, WorldBossService.BossInstance inst, Instant now, String reason,
+      List<Runnable> callbacks) {
+    settledInstanceId = inst.instanceId();
+    transitionTo(outcome, inst.instanceId(), now, reason, callbacks);
   }
 
   private Optional<SettlementEvent> lockSettled(
-      LifecycleState outcome,
-      WorldBossService.BossInstance inst,
-      long finishCid,
-      String finishName,
-      Instant now,
-      String reason) {
-    transitionTo(outcome, inst.instanceId(), now, reason);
+      LifecycleState outcome, WorldBossService.BossInstance inst, Instant now, String reason,
+      List<Runnable> callbacks) {
+    return lockSettled(
+        outcome, inst, inst.finishCharacterId(), inst.finishPlayerName(), now, reason, callbacks);
+  }
+
+  private Optional<SettlementEvent> lockSettled(
+      LifecycleState outcome, WorldBossService.BossInstance inst, long finishCid, String finishName,
+      Instant now, String reason, List<Runnable> callbacks) {
     if (settledInstanceId == inst.instanceId()) {
       return Optional.empty();
     }
     settledInstanceId = inst.instanceId();
+    transitionTo(outcome, inst.instanceId(), now, reason, callbacks);
     long finalCid = inst.finishCharacterId() > 0L ? inst.finishCharacterId() : finishCid;
     String finalName = resolveFinisherName(inst.finishPlayerName(), finishName);
     SettlementEvent event =
         new SettlementEvent(
-            inst.instanceId(),
-            outcome,
-            outcome == LifecycleState.KILLED,
-            inst.currentHp(),
-            inst.maxHp(),
-            finalCid,
-            finalName,
-            now);
+            inst.instanceId(), outcome, outcome == LifecycleState.KILLED,
+            inst.currentHp(), inst.maxHp(), finalCid, finalName, now);
     if (settlementListener != null) {
-      settlementListener.accept(event);
+      callbacks.add(() -> settlementListener.accept(event));
     }
     return Optional.of(event);
   }
 
-  private void transitionTo(LifecycleState next, long instanceId, Instant now, String reason) {
+  private void transitionTo(
+      LifecycleState next, long instanceId, Instant now, String reason, List<Runnable> callbacks) {
     if (state == next) {
       return;
     }
     LifecycleState prev = state;
     state = next;
     if (stateListener != null) {
-      stateListener.accept(new StateTransitionEvent(prev, next, instanceId, now, reason));
+      StateTransitionEvent event = new StateTransitionEvent(prev, next, instanceId, now, reason);
+      callbacks.add(() -> stateListener.accept(event));
+    }
+  }
+
+  private static void dispatchCallbacks(List<Runnable> callbacks) {
+    for (Runnable callback : callbacks) {
+      callback.run();
     }
   }
 
@@ -359,20 +430,8 @@ public final class L017WorldBossLifecycleEngine {
     Instant wEnd = window != null ? window.ends() : null;
     int minMembers = window != null ? window.minimumMembers() : 0;
     return new LifecycleSnapshot(
-        state,
-        instId,
-        bossIndex,
-        bossLevel,
-        maxHp,
-        curHp,
-        enrageTracker.currentPhase(),
-        previewSec,
-        battleSec,
-        wStart,
-        wEnd,
-        minMembers,
-        admitted,
-        now);
+        state, instId, bossIndex, bossLevel, maxHp, curHp, enrageTracker.currentPhase(),
+        previewSec, battleSec, wStart, wEnd, minMembers, admitted, now);
   }
 
   private WorldBossService.BossInstance reloadInstance(long instanceId) throws SQLException {
