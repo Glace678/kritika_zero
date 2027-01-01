@@ -12,12 +12,18 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.MonsterLootDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageLobbyStateStore;
+import org.jfzr.game.GameContext;
 import org.jfzr.game.MonsterLootSync;
+import org.jfzr.protocol.GroundLootCodec;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -25,9 +31,11 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class StageIntrusionSummonTransformRegression {
   private static final int S2C_RENEW_NPC_SUMMON = 23426;
+  private static final int S2C_CREATE_NPC = 0xF704;
   private static int assertions;
 
   private StageIntrusionSummonTransformRegression() {}
@@ -430,6 +438,12 @@ public final class StageIntrusionSummonTransformRegression {
         dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, namedBody);
     StageLobbyStateStore.TransformState namedState =
         StageLobbyStateStore.loadActiveTransform(dao, 8104, hero);
+    StageLobbyStateStore.TransformState firstMonsterPersisted =
+        StageLobbyStateStore.loadActiveTransform(dao, 8104, hero, 900201);
+    StageLobbyStateStore.TransformState secondMonsterPersisted =
+        StageLobbyStateStore.loadActiveTransform(dao, 8104, hero, 900202);
+    List<StageLobbyStateStore.TransformState> allRunTransforms =
+        StageLobbyStateStore.loadActiveTransforms(dao, 8104, hero);
     check(
         Boolean.TRUE.equals(okNamed.get("IsValiationPass"))
             && namedState != null
@@ -438,8 +452,17 @@ public final class StageIntrusionSummonTransformRegression {
             && "Boss_Goblin01".equals(namedState.baseNpcId())
             && "NAMED".equals(namedState.npcRank())
             && "Boss_Goblin01".equals(hero.questNpcId(900202))
-            && Math.abs(combat.monsterMaxHp(900202) - 6000.0) < 0.01,
-        "0xD509 accepts NamedNpc BaseNpcId mapping, refreshes HP, and preserves questNpc");
+            && Math.abs(combat.monsterMaxHp(900202) - 6000.0) < 0.01
+            && allRunTransforms.size() == 2
+            && firstMonsterPersisted != null
+            && "Mob_Slime02".equals(firstMonsterPersisted.npcId())
+            && secondMonsterPersisted != null
+            && "Named_Shadow01".equals(secondMonsterPersisted.npcId())
+            && "Mob_Slime02".equals(
+                StageLobbyStateStore.resolveCombatTransformNpcId(dao, 8104, hero, 900201))
+            && "Named_Shadow01".equals(
+                StageLobbyStateStore.resolveCombatTransformNpcId(dao, 8104, hero, 900202)),
+        "0xD509 accepts NamedNpc BaseNpcId mapping, preserves multi-monster transform rows without overwrite");
 
     // 房间怪物全部死亡后再次变身应被拒绝
     combat.markDestroyed(new int[] {900201, 900202});
@@ -450,6 +473,17 @@ public final class StageIntrusionSummonTransformRegression {
     check(
         Boolean.FALSE.equals(deadRoomReply.get("IsValiationPass")),
         "0xD509 rejects transform after room monsters are destroyed");
+
+    // 已标记死亡但血量仍残留正值的怪物触发 combat.applyMonsterTransform=false -> 拒绝且不写库
+    spawnAliveMonster(hero, 2, 900203, "Mob_Slime01");
+    combat.markDestroyed(new int[] {900203});
+    Map<String, Object> destroyedRejectReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+    check(
+        Boolean.FALSE.equals(destroyedRejectReply.get("IsValiationPass"))
+            && StageLobbyStateStore.loadActiveTransform(dao, 8104, hero, 900203) == null
+            && StageLobbyStateStore.loadActiveTransforms(dao, 8104, hero).size() == 2,
+        "0xD509 rejects destroyed monster when applyMonsterTransform returns false without DB write");
   }
 
   private static void verifyLiveSessionTransformSpoofBlocked(Database db, P12WaveStateDao dao) {
@@ -513,6 +547,279 @@ public final class StageIntrusionSummonTransformRegression {
     }
   }
 
+  private static void verifyIntrusionSpawnPushAndLootAward(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("intrusion-loot.db");
+    Path resDir = Files.createDirectories(tempDir.resolve("intrusion-res"));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Database db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    try {
+      db.applySchema();
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'intr_hero','x')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,gold) "
+                + "VALUES(8108,1,0,'IntrusionLive',100)");
+        st.execute(
+            "CREATE TABLE IntrusionInfo ("
+                + "Id TEXT, StageId TEXT, NpcId TEXT, Probability REAL, DropId TEXT)");
+        st.execute(
+            "INSERT INTO IntrusionInfo VALUES "
+                + "('A_ZERO', 'Ep01Stage01', 'Boss_Zero_Disabled', 0.0, 'Drop_Disabled')");
+        st.execute(
+            "INSERT INTO IntrusionInfo VALUES "
+                + "('B_WILD', '', 'Boss_Wildcard', 1.0, 'Drop_Wild')");
+        st.execute(
+            "INSERT INTO IntrusionInfo VALUES "
+                + "('C_EXACT', 'Ep01Stage01', 'Boss_Intruder_01', 1.0, 'Drop_Intrusion_Ep01')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,"
+                + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,InventoryTab TEXT,"
+                + "EquipInfo_MaxDurability INTEGER,ItemLevel INTEGER DEFAULT 1,"
+                + "EquipInfo_EquipPart TEXT DEFAULT '',src_file TEXT DEFAULT '',"
+                + "EquipInfo_Status_key TEXT DEFAULT '',EquipInfo_Status_value TEXT DEFAULT '')");
+        st.execute(
+            "INSERT OR REPLACE INTO ItemInfo(row_id,Id,MaxStackCount,MaxPossessionLimit,Grade,"
+                + "InventoryTab,EquipInfo_MaxDurability) "
+                + "VALUES(1,'Intrusion_Reward_Gem',10,0,'RARE','BAG',100)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level INTEGER,"
+                + "ItemDropRule_Id TEXT,ItemDropRule_EquipableItemLevelRange TEXT)");
+        st.execute("INSERT OR REPLACE INTO StageInfo VALUES(1,'Ep01Stage01',20,'R1','(1,20)')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS stage_difficulty_enum(wire_value INTEGER PRIMARY KEY,name TEXT)");
+        st.execute("INSERT OR REPLACE INTO stage_difficulty_enum VALUES(0,'NORMAL')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY,Id TEXT,RaceId TEXT,"
+                + "Ignorable TEXT,AiScript TEXT,HpGaugeLine TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO Npc VALUES(1,'Boss_Intruder_01','Goblin','false','AI_Boss','3')");
+        st.execute("CREATE TABLE IF NOT EXISTS monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER)");
+        st.execute("INSERT OR REPLACE INTO monster_loot_rank VALUES('BOSS',2)");
+        st.execute("CREATE TABLE IF NOT EXISTS monster_loot_gold(key TEXT PRIMARY KEY,value REAL)");
+        st.execute("INSERT OR REPLACE INTO monster_loot_gold VALUES('Basis',10),('Increment',5)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_loot_npc_definition("
+                + "npc_id TEXT PRIMARY KEY,definition_xml TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_loot_category("
+                + "category_id TEXT PRIMARY KEY,definition_xml TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER,quest_id TEXT,state TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS quest_rule_definition("
+                + "quest_id TEXT,category TEXT,level INTEGER,definition_xml TEXT)");
+        String bossXml =
+            "<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"20\"/>"
+                + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"NONE\"/></ItemDropInfo></item>";
+        String catXml =
+            "<item><Id value=\"Drop_Intrusion_Ep01\"/><DropProbability value=\"100\"/>"
+                + "<DropCount value=\"1\"/><DropInfos>"
+                + "<item><Id value=\"Intrusion_Reward_Gem\"/><Probability value=\"100\"/>"
+                + "<DropCount value=\"(1,1)\"/></item></DropInfos></item>";
+        st.execute("INSERT OR REPLACE INTO monster_loot_npc_definition VALUES('Boss_Intruder_01','" + bossXml + "')");
+        st.execute("INSERT OR REPLACE INTO monster_loot_npc VALUES('Boss_Intruder_01','" + bossXml + "')");
+        st.execute("INSERT OR REPLACE INTO monster_loot_category VALUES('Drop_Intrusion_Ep01','" + catXml + "')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+                + "sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+                + "PRIMARY KEY(character_id,run_id,sector_id,npc_serial))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,"
+                + "npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial INTEGER,"
+                + "item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+                + "grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,"
+                + "z REAL NOT NULL,npc_rank INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,"
+                + "state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,"
+                + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+                + "UNIQUE(character_id,run_id,run_serial))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+                + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
+                + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+      }
+
+      NpcClassifier.bindDatabase(db);
+      ServerConfig config =
+          new ServerConfig(
+              "127.0.0.1", 23333, 23332, 23331,
+              dbPath.toString(), resDir.toString(), ServerConfig.FrameMode.FRAMED, 4096,
+              "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+              false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+              SoloBalance.VANILLA);
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session liveHero = new Session("c09-intrusion-live-8108", channel, Stage.GAME);
+      liveHero.characterId(8108);
+      liveHero.playerSerial(51008);
+      liveHero.account("IntrusionLive");
+      liveHero.villageEntry(false);
+      liveHero.currentStage("Ep01Stage01");
+      liveHero.combatSector("sec1");
+      liveHero.dungeonRunId("run-intrusion-live-001");
+
+      // 不可读线程（已注销通道）调用 0x2997 -> 拒绝且不落库
+      EmbeddedChannel closedChannel = new EmbeddedChannel();
+      closedChannel.close();
+      Session unreadableHero = new Session("c09-intrusion-closed-8109", closedChannel, Stage.GAME);
+      unreadableHero.characterId(8109);
+      unreadableHero.playerSerial(51009);
+      unreadableHero.currentStage("Ep01Stage01");
+      unreadableHero.dungeonRunId("run-intrusion-unreadable-001");
+      List<Packet> unreadableSink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db,
+          unreadableHero,
+          new Packet(P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]),
+          unreadableSink::add);
+      Map<String, Object> unreadableReply =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12CombatStageService.OP_INTRUSION_NPC_POP),
+              unreadableSink.get(0).body());
+      check(
+          ((Number) unreadableReply.get("Result")).intValue() != 0
+              && unreadableSink.size() == 1
+              && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8109, unreadableHero) == null,
+          "0x2997 rejects non-readable combat session without persisting run row");
+
+      // 合法在线会话触发 0x2997 -> 跳过 prob=0 与通配符，选中精确关卡规则并推送 0xF704 CreateNpc
+      List<Packet> liveSink = new ArrayList<>();
+      boolean handled =
+          P12WaveRouter.dispatch(
+              db,
+              liveHero,
+              new Packet(P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]),
+              liveSink::add);
+      check(handled && liveSink.size() == 2, "0x2997 on live channel emits reply + 0xF704 push");
+      Map<String, Object> hitReply =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12CombatStageService.OP_INTRUSION_NPC_POP),
+              liveSink.get(0).body());
+      Packet createNpcPush = liveSink.get(1);
+      PacketReader createReader = new PacketReader(createNpcPush.body());
+      createReader.u32(); // spawnIndex
+      int pushedSerial = (int) createReader.u32();
+      StageLobbyStateStore.IntrusionRunRecord rec =
+          StageLobbyStateStore.loadRunIntrusionRecord(dao, 8108, liveHero);
+      check(
+          ((Number) hitReply.get("Result")).intValue() == 0
+              && createNpcPush.opcode() == S2C_CREATE_NPC
+              && pushedSerial > 0
+              && "Boss_Intruder_01".equals(liveHero.questNpcId(pushedSerial))
+              && rec != null
+              && "Boss_Intruder_01".equals(rec.npcId())
+              && "Drop_Intrusion_Ep01".equals(rec.dropId()),
+          "0x2997 selects positive exact-stage rule and pushes 0xF704 CreateNpc with matching serial");
+
+      // 击杀乱入 Boss -> MonsterLootSync.drain 消费 intrusionDropId，生成真实地面掉落并下发 DROP 包
+      liveHero.lootPosition(pushedSerial, new float[] {120f, 5f, 180f});
+      liveHero.noteQuestDeath(pushedSerial);
+      MonsterLootSync.drain(ctx, liveHero);
+      List<MonsterLootDao.Ground> grounds =
+          new MonsterLootDao(db).ground(8108L, "run-intrusion-live-001", "sec1");
+      List<Integer> emittedOpcodes = drainOutboundOpcodes(channel);
+      StageLobbyStateStore.IntrusionRunRecord afterKill =
+          StageLobbyStateStore.loadRunIntrusionRecord(dao, 8108, liveHero);
+      check(
+          grounds.stream().anyMatch(g -> "Intrusion_Reward_Gem".equals(g.item().id()))
+              && emittedOpcodes.contains(GroundLootCodec.DROP)
+              && afterKill != null
+              && afterKill.dropId().isEmpty(),
+          "killing intrusion boss awards configured intrusionDropId item and emits GroundLootCodec.DROP");
+    } finally {
+      NpcClassifier.bindDatabase(null);
+      P12WaveRouter.shutdownBatchEngine(db);
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+      deleteDbFiles(dbPath);
+      Files.deleteIfExists(resDir);
+    }
+  }
+
+  private static List<Integer> drainOutboundOpcodes(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    List<Integer> opcodes = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof io.netty.buffer.ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        for (int off = 0; off + 6 <= bytes.length; ) {
+          int len = (bytes[off] & 255) | ((bytes[off + 1] & 255) << 8);
+          if (len < 6 || len > bytes.length - off) {
+            break;
+          }
+          opcodes.add((bytes[off + 4] & 255) | ((bytes[off + 5] & 255) << 8));
+          off += len;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return opcodes;
+  }
+
+  private static void verifyLegacyTransformTableMigration(Path legacyDbPath) throws Exception {
+    try (Database db = new Database(legacyDbPath.toString())) {
+      try {
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE NpcInfo (Id TEXT, Rank TEXT, Level INTEGER, MaxHp REAL)");
+          st.execute("CREATE TABLE NpcTransformInfo (source_npc_id TEXT, target_npc_id TEXT)");
+          st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime01', 'NORMAL', 10, 1200.0)");
+          st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime02', 'NORMAL', 15, 3000.0)");
+          st.execute("INSERT INTO NpcTransformInfo VALUES ('Mob_Slime01', 'Mob_Slime02')");
+          // 创建旧版 (character_id, run_key) 主键表并写入一条存量记录
+          st.execute(
+              "CREATE TABLE g12_stage_transform_state ("
+                  + "character_id INTEGER NOT NULL, run_key TEXT NOT NULL, stage_id TEXT NOT NULL, "
+                  + "target_serial INTEGER NOT NULL, npc_id TEXT NOT NULL, "
+                  + "source_table TEXT NOT NULL DEFAULT '', base_npc_id TEXT NOT NULL DEFAULT '', "
+                  + "npc_rank TEXT NOT NULL DEFAULT '', npc_level INTEGER NOT NULL DEFAULT 0, "
+                  + "move_position INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+                  + "PRIMARY KEY (character_id, run_key))");
+          st.execute(
+              "INSERT INTO g12_stage_transform_state VALUES "
+                  + "(8110, 'run-legacy-001', 'Ep01Stage03', 910001, 'Mob_Slime02', "
+                  + "'NpcInfo', '', 'NORMAL', 15, 0, 1000)");
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session hero = makeOfflineSession(8110, 51010, "LegacyMigHero");
+        hero.currentStage("Ep01Stage03");
+        hero.dungeonRunId("run-legacy-001");
+        spawnAliveMonster(hero, 0, 910002, "Mob_Slime01");
+
+        byte[] body =
+            new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(1).toByteArray();
+        Map<String, Object> reply =
+            dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, body);
+        List<StageLobbyStateStore.TransformState> states =
+            StageLobbyStateStore.loadActiveTransforms(dao, 8110, hero);
+        check(
+            Boolean.TRUE.equals(reply.get("IsValiationPass"))
+                && states.size() == 2
+                && StageLobbyStateStore.loadActiveTransform(dao, 8110, hero, 910001) != null
+                && StageLobbyStateStore.loadActiveTransform(dao, 8110, hero, 910002) != null,
+            "legacy g12_stage_transform_state auto-migrates PK to (character_id, run_key, monster_serial)");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      deleteDbFiles(legacyDbPath);
+    }
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -538,6 +845,8 @@ public final class StageIntrusionSummonTransformRegression {
     }
     verifyEventConfigXmlIntrusion(tempDir.resolve("xml.db"));
     verifyLiveSessionFailClosedWithoutNpcTable(tempDir.resolve("live.db"));
+    verifyIntrusionSpawnPushAndLootAward(tempDir);
+    verifyLegacyTransformTableMigration(tempDir.resolve("legacy-transform.db"));
     Files.deleteIfExists(tempDir);
     System.out.println("{\"stageIntrusionSummonTransformAssertions\":" + assertions + ",\"status\":\"PASS\"}");
   }

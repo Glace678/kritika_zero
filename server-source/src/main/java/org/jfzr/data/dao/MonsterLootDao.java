@@ -40,7 +40,14 @@ public final class MonsterLootDao {
 
   public List<MonsterLootDao.Ground> death(long character, String run, String stage,
       String difficulty, String sector, int serial, String npc, float x, float y, float z) {
-    return MonsterDropGeneration.death(this, character, run, stage, difficulty, sector, serial, npc, x, y, z);
+    return death(character, run, stage, difficulty, sector, serial, npc, x, y, z, "");
+  }
+
+  public List<MonsterLootDao.Ground> death(long character, String run, String stage,
+      String difficulty, String sector, int serial, String npc, float x, float y, float z,
+      String intrusionDropId) {
+    return MonsterDropGeneration.death(
+        this, character, run, stage, difficulty, sector, serial, npc, x, y, z, intrusionDropId);
   }
 
   public MonsterLootDao.Claim claim(
