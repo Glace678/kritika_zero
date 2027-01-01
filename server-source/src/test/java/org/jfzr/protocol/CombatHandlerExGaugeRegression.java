@@ -9,6 +9,8 @@ package org.jfzr.protocol;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,6 +22,8 @@ import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -52,6 +56,7 @@ public final class CombatHandlerExGaugeRegression {
   private static void verifyMonsterHitsPlayerDoesNotChargeEx(FormulaTables tables) {
     Fixture fixture = createFixture(tables);
     try {
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
       List<Integer> opcodes = new ArrayList<>();
       byte[] payload = buildHitReportPayload(new int[][] {{PLAYER_SERIAL, MONSTER_SERIAL}});
       int applied =
@@ -65,6 +70,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID)) < EPS,
           "纯怪物打玩家不得增加 EX 能量，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore,
+          "纯怪物打玩家不得增加觉醒能量，实际增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -74,6 +83,7 @@ public final class CombatHandlerExGaugeRegression {
   private static void verifyPlayerHitsMonsterChargesEx(FormulaTables tables) {
     Fixture fixture = createFixture(tables);
     try {
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
       List<Integer> opcodes = new ArrayList<>();
       byte[] payload = buildHitReportPayload(new int[][] {{MONSTER_SERIAL, PLAYER_SERIAL}});
       int applied =
@@ -87,6 +97,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "纯玩家非 EX 打怪应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore + 10L,
+          "纯玩家非 EX 打怪应充能 +10L 觉醒，实际增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -96,6 +110,7 @@ public final class CombatHandlerExGaugeRegression {
   private static void verifyMixedPacketChargesOnlyPlayerHits(FormulaTables tables) {
     Fixture fixture = createFixture(tables);
     try {
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
       List<Integer> changeHpTargets = new ArrayList<>();
       byte[] payload =
           buildHitReportPayload(
@@ -121,6 +136,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "同包混合仅玩家打怪 1 次应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore + 10L,
+          "同包混合仅玩家打怪 1 次应充能 +10L 觉醒，实际增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
       require(
           changeHpTargets.equals(List.of(MONSTER_SERIAL, PLAYER_SERIAL)),
           "包装回调必须保持原有下发帧顺序，实际=" + changeHpTargets);
@@ -213,9 +232,8 @@ public final class CombatHandlerExGaugeRegression {
     Session session = new Session("combat-ex-gauge-regression", channel, Stage.GAME);
     session.characterId(CHARACTER_ID);
     session.playerSerial(PLAYER_SERIAL);
-    session.scenePosition(new float[] {10.0f, 0.0f, 0.0f});
-    session.lootPosition(MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
-    session.lootPosition(UNSETTLED_MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
+    session.villageEntry(false);
+    session.identityFrameSent(true);
     session.actorStatusValues(
         Map.of(
             "MaxHp", PLAYER_MAX_HP,
@@ -226,6 +244,10 @@ public final class CombatHandlerExGaugeRegression {
     session.combatPlayerHp(PLAYER_MAX_HP);
 
     StageCombatState room = session.stageRoom().combat();
+    room.setCurrentSector(session, "Sector01");
+    anchorPlayer(room, session, new float[] {10.0f, 0.0f, 0.0f});
+    session.lootPosition(MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
+    session.lootPosition(UNSETTLED_MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     room.roleLevel = 1;
     room.damageEngine = new DamageFormulaEngine(tables);
 
@@ -250,6 +272,32 @@ public final class CombatHandlerExGaugeRegression {
         UNSETTLED_MONSTER_SERIAL,
         new StageMonsterRoster.Opponent("UnsettledMob", monsterStats));
     return new Fixture(channel, session, room);
+  }
+
+  private static void anchorPlayer(StageCombatState room, Session session, float[] pos) {
+    long now = System.nanoTime();
+    session.scenePosition(pos);
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
+    Packet pkt1 =
+        new Packet(
+            P12CombatReports.OP_POSITION_SYNC,
+            positionSyncBody(session.playerSerial(), pos[0], pos[1], pos[2], 1000));
+    Packet pkt2 =
+        new Packet(
+            P12CombatReports.OP_POSITION_SYNC,
+            positionSyncBody(session.playerSerial(), pos[0], pos[1], pos[2], 1050));
+    room.geometry.observe(session, pkt1, now - 50_000_000L);
+    room.geometry.observe(session, pkt2, now);
+  }
+
+  private static byte[] positionSyncBody(int serial, float x, float y, float z, int ts) {
+    ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.putFloat(x);
+    buf.putFloat(y);
+    buf.putFloat(z);
+    buf.putInt(ts);
+    return buf.array();
   }
 
   private static void armExCastWindow(SkillCast casts, int contactCount) throws Exception {
