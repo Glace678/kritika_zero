@@ -136,12 +136,25 @@ public final class FriendQueries {
   public static List<BlockingRecord> listBlocking(Connection connection, int characterId)
       throws SQLException {
     String classExpr = CommunityIdentity.classNameExpression(connection, "target");
-    String sql = "SELECT rel.rowid, target.id, target.name, " + classExpr
-        + ", target.level, COALESCE(rel.memo, ''), rel.updated_at "
-        + "FROM p12_friend_relation rel "
-        + "JOIN game_character target ON target.name=rel.target_name AND target.delete_at IS NULL "
-        + "WHERE rel.character_id=? AND rel.relation_type='BLOCKED' "
-        + "ORDER BY rel.updated_at DESC, rel.rowid DESC";
+    String sql = "SELECT oid_block, target_id, target_name, class_name, level, memo, updated_at "
+        + "FROM ("
+        + "  SELECT rel.rowid AS oid_block, target.id AS target_id, target.name AS target_name, "
+        + classExpr + " AS class_name, target.level AS level, "
+        + "  COALESCE(rel.memo, '') AS memo, rel.updated_at AS updated_at, "
+        + "  ROW_NUMBER() OVER ("
+        + "    PARTITION BY rel.target_name "
+        + "    ORDER BY CASE WHEN target.delete_at IS NULL THEN 0 ELSE 1 END ASC, "
+        + "      rel.updated_at DESC, rel.rowid DESC, target.id DESC"
+        + "  ) AS rn "
+        + "  FROM game_character actor "
+        + "  JOIN game_character blocker ON blocker.account_id=actor.account_id "
+        + "  JOIN p12_friend_relation rel "
+        + "    ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED' "
+        + "  JOIN game_character target ON target.name=rel.target_name "
+        + "  WHERE actor.id=?"
+        + ") ranked "
+        + "WHERE rn=1 "
+        + "ORDER BY updated_at DESC, oid_block DESC";
     List<BlockingRecord> results = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);

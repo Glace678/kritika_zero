@@ -218,6 +218,15 @@ public final class FriendLedger {
           "SELECT 1 FROM p12_best_friend_relation WHERE character_id=? AND target_login=? LIMIT 1",
           actor.characterId(), name);
     }
+    if (BLOCKED.equals(kind)) {
+      String sql = """
+          SELECT 1 FROM p12_friend_relation rel
+          JOIN game_character ch ON ch.id=rel.character_id
+          WHERE ch.account_id=? AND rel.target_name=? AND rel.relation_type='BLOCKED'
+          LIMIT 1
+          """;
+      return exists(sql, actor.accountId(), name);
+    }
     return exists(
         "SELECT 1 FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=? LIMIT 1",
         actor.characterId(), name, kind);
@@ -233,6 +242,14 @@ public final class FriendLedger {
           """;
       return queryInt(sql, actor.accountId());
     }
+    if (BLOCKED.equals(kind)) {
+      String sql = """
+          SELECT COUNT(DISTINCT rel.target_name) FROM p12_friend_relation rel
+          JOIN game_character ch ON ch.id=rel.character_id
+          WHERE ch.account_id=? AND rel.relation_type='BLOCKED'
+          """;
+      return queryInt(sql, actor.accountId());
+    }
     return queryInt(
         "SELECT COUNT(*) FROM p12_friend_relation WHERE character_id=? AND relation_type=?",
         actor.characterId(), kind);
@@ -243,6 +260,15 @@ public final class FriendLedger {
       ensureBestFriendSchema();
       change("DELETE FROM p12_best_friend_relation WHERE character_id=? AND target_login=?",
           actor.characterId(), name);
+      return;
+    }
+    if (BLOCKED.equals(kind)) {
+      String sql = """
+          DELETE FROM p12_friend_relation
+          WHERE relation_type='BLOCKED' AND target_name=?
+            AND character_id IN (SELECT id FROM game_character WHERE account_id=?)
+          """;
+      require(executeUpdate(sql, name, actor.accountId()) >= 1, "unmatched social operation");
       return;
     }
     change("DELETE FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=?",
@@ -448,6 +474,16 @@ public final class FriendLedger {
           """;
       return returningRowId(
           sql, "no matching relationship to annotate", value, now, actor.accountId(), name);
+    }
+    if (BLOCKED.equals(kind)) {
+      String sql = """
+          UPDATE p12_friend_relation SET memo=?,updated_at=?
+          WHERE relation_type='BLOCKED' AND target_name=?
+            AND character_id IN (SELECT id FROM game_character WHERE account_id=?)
+          RETURNING rowid
+          """;
+      return returningRowId(
+          sql, "no matching relationship to annotate", value, now, name, actor.accountId());
     }
     String sql = """
         UPDATE p12_friend_relation SET memo=?,updated_at=?
