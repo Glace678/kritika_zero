@@ -499,56 +499,94 @@ public final class VillagePositionStream {
   public record DirectionSync(
       int serial, float x, float y, float z, short dirX, short dirY, short moveX, short moveY) {}
 
-  public int onMovementUplink(Session sender, Packet packet) {
-    if (sender == null || packet == null || !isMovementUplink(packet.opcode())) {
-      return 0;
+  public record UplinkOutcome(
+      boolean accepted, int fanoutCount, String rejectReason, float[] authoritativePosition) {
+    public UplinkOutcome {
+      authoritativePosition =
+          authoritativePosition == null ? null : authoritativePosition.clone();
     }
-    if (!canBroadcast(sender)) {
-      rollbackToLastAccepted(sender, "cannot_broadcast", null);
-      return 0;
-    }
-    try {
-      if (packet.opcode() == OP_POSITION_SYNC) {
-        PositionSync p = decodePositionSync(packet.body());
-        if (p.serial() != sender.playerSerial()) {
-          rollbackToLastAccepted(sender, "position_serial_mismatch", new float[] {p.x(), p.y(), p.z()});
-          return 0;
-        }
-        return broadcastPositionSync(sender, new float[] {p.x(), p.y(), p.z()}, p.timeStamp());
-      }
-      if (packet.opcode() == OP_DIRECTION_SYNC) {
-        DirectionSync d = decodeDirectionSync(packet.body());
-        if (d.serial() != sender.playerSerial()) {
-          rollbackToLastAccepted(sender, "direction_serial_mismatch", new float[] {d.x(), d.y(), d.z()});
-          return 0;
-        }
-        return broadcastDirectionSync(
-            sender, new float[] {d.x(), d.y(), d.z()}, d.dirX(), d.dirY(), d.moveX(), d.moveY());
-      }
-      ActionSync a = decodeActionSync(packet.body());
-      if (a.serial() != sender.playerSerial()) {
-        rollbackToLastAccepted(sender, "action_serial_mismatch", new float[] {a.x(), a.y(), a.z()});
-        return 0;
-      }
-      return broadcastActionSync(sender, a);
-    } catch (IllegalArgumentException badWire) {
-      rollbackToLastAccepted(sender, "bad_wire:" + badWire.getMessage(), null);
-      return 0;
+
+    @Override
+    public float[] authoritativePosition() {
+      return authoritativePosition == null ? null : authoritativePosition.clone();
     }
   }
 
+  private static UplinkOutcome acceptedOutcome(int fanoutCount, float[] pos) {
+    return new UplinkOutcome(true, Math.max(0, fanoutCount), null, copyPoint(pos));
+  }
+
+  private static UplinkOutcome rejectedOutcome(Session sender, String reason) {
+    float[] anchor = sender == null ? null : sender.scenePosition();
+    return new UplinkOutcome(false, 0, reason, anchor);
+  }
+
+  public int onMovementUplink(Session sender, Packet packet) {
+    return onMovementUplinkWithOutcome(sender, packet).fanoutCount();
+  }
+
+  public UplinkOutcome onMovementUplinkWithOutcome(Session sender, Packet packet) {
+    if (sender == null || packet == null || !isMovementUplink(packet.opcode())) {
+      return rejectedOutcome(sender, "invalid_uplink");
+    }
+    if (!canBroadcast(sender)) {
+      rollbackToLastAccepted(sender, "cannot_broadcast", null);
+      return rejectedOutcome(sender, "cannot_broadcast");
+    }
+    try {
+      return dispatchMovementUplinkWithOutcome(sender, packet);
+    } catch (IllegalArgumentException badWire) {
+      String reason = "bad_wire:" + badWire.getMessage();
+      rollbackToLastAccepted(sender, reason, null);
+      return rejectedOutcome(sender, reason);
+    }
+  }
+
+  private UplinkOutcome dispatchMovementUplinkWithOutcome(Session sender, Packet packet) {
+    if (packet.opcode() == OP_POSITION_SYNC) {
+      PositionSync p = decodePositionSync(packet.body());
+      float[] pos = new float[] {p.x(), p.y(), p.z()};
+      if (p.serial() != sender.playerSerial()) {
+        rollbackToLastAccepted(sender, "position_serial_mismatch", pos);
+        return rejectedOutcome(sender, "position_serial_mismatch");
+      }
+      return broadcastPositionSyncWithOutcome(sender, pos, p.timeStamp());
+    }
+    if (packet.opcode() == OP_DIRECTION_SYNC) {
+      DirectionSync d = decodeDirectionSync(packet.body());
+      float[] pos = new float[] {d.x(), d.y(), d.z()};
+      if (d.serial() != sender.playerSerial()) {
+        rollbackToLastAccepted(sender, "direction_serial_mismatch", pos);
+        return rejectedOutcome(sender, "direction_serial_mismatch");
+      }
+      return broadcastDirectionSyncWithOutcome(
+          sender, pos, d.dirX(), d.dirY(), d.moveX(), d.moveY());
+    }
+    ActionSync a = decodeActionSync(packet.body());
+    if (a.serial() != sender.playerSerial()) {
+      rollbackToLastAccepted(sender, "action_serial_mismatch", new float[] {a.x(), a.y(), a.z()});
+      return rejectedOutcome(sender, "action_serial_mismatch");
+    }
+    return broadcastActionSyncWithOutcome(sender, a);
+  }
+
   public int broadcastPositionSync(Session sender, float[] pos, int timeStamp) {
+    return broadcastPositionSyncWithOutcome(sender, pos, timeStamp).fanoutCount();
+  }
+
+  private UplinkOutcome broadcastPositionSyncWithOutcome(
+      Session sender, float[] pos, int timeStamp) {
     if (!canBroadcast(sender)) {
       rollbackToLastAccepted(sender, "position_cannot_broadcast", pos);
-      return 0;
+      return rejectedOutcome(sender, "position_cannot_broadcast");
     }
     if (!validPoint(pos)) {
       rollbackToLastAccepted(sender, "position_invalid_point", pos);
-      return 0;
+      return rejectedOutcome(sender, "position_invalid_point");
     }
     if (!acceptMotion(sender, pos, StampKind.POSITION, timeStamp)) {
       rollbackToLastAccepted(sender, "position_motion_rejected", pos);
-      return 0;
+      return rejectedOutcome(sender, "position_motion_rejected");
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
@@ -556,25 +594,31 @@ public final class VillagePositionStream {
     changed(sender);
     int budget = prepareMovementFanout(sender, OP_POSITION_SYNC);
     if (budget <= 0) {
-      return 0;
+      return acceptedOutcome(0, pos);
     }
-    return fanoutMovement(
+    int delivered = fanoutMovement(
         sender, OP_POSITION_SYNC, pos, encodePositionSync(sender.playerSerial(), pos, timeStamp), budget);
+    return acceptedOutcome(delivered, pos);
   }
 
   public int broadcastDirectionSync(
       Session sender, float[] pos, short dirX, short dirY, short moveX, short moveY) {
+    return broadcastDirectionSyncWithOutcome(sender, pos, dirX, dirY, moveX, moveY).fanoutCount();
+  }
+
+  private UplinkOutcome broadcastDirectionSyncWithOutcome(
+      Session sender, float[] pos, short dirX, short dirY, short moveX, short moveY) {
     if (!canBroadcast(sender)) {
       rollbackToLastAccepted(sender, "direction_cannot_broadcast", pos);
-      return 0;
+      return rejectedOutcome(sender, "direction_cannot_broadcast");
     }
     if (!validPoint(pos)) {
       rollbackToLastAccepted(sender, "direction_invalid_point", pos);
-      return 0;
+      return rejectedOutcome(sender, "direction_invalid_point");
     }
     if (!acceptMotion(sender, pos, StampKind.NONE, 0)) {
       rollbackToLastAccepted(sender, "direction_motion_rejected", pos);
-      return 0;
+      return rejectedOutcome(sender, "direction_motion_rejected");
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
@@ -586,29 +630,34 @@ public final class VillagePositionStream {
     }
     int budget = prepareMovementFanout(sender, OP_DIRECTION_SYNC);
     if (budget <= 0) {
-      return 0;
+      return acceptedOutcome(0, pos);
     }
     Packet pkt = encodeDirectionSync(sender.playerSerial(), pos, dirX, dirY, moveX, moveY);
-    return fanoutMovement(sender, OP_DIRECTION_SYNC, pos, pkt, budget);
+    int delivered = fanoutMovement(sender, OP_DIRECTION_SYNC, pos, pkt, budget);
+    return acceptedOutcome(delivered, pos);
   }
 
   public int broadcastActionSync(Session sender, ActionSync action) {
+    return broadcastActionSyncWithOutcome(sender, action).fanoutCount();
+  }
+
+  private UplinkOutcome broadcastActionSyncWithOutcome(Session sender, ActionSync action) {
     if (action == null
         || !canBroadcast(sender)
         || !VillageMotionFields.validActionParams(action.params())
         || !VillageMotionFields.validFiniteTimeBits(action.clientTime())
         || !VillageMotionFields.validFiniteTimeBits(action.prevActionPlayTime())) {
       rollbackToLastAccepted(sender, "action_invalid_fields", null);
-      return 0;
+      return rejectedOutcome(sender, "action_invalid_fields");
     }
     float[] pos = new float[] {action.x(), action.y(), action.z()};
     if (!validPoint(pos)) {
       rollbackToLastAccepted(sender, "action_invalid_point", pos);
-      return 0;
+      return rejectedOutcome(sender, "action_invalid_point");
     }
     if (!acceptMotion(sender, pos, StampKind.ACTION, action.clientTime())) {
       rollbackToLastAccepted(sender, "action_motion_rejected", pos);
-      return 0;
+      return rejectedOutcome(sender, "action_motion_rejected");
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
@@ -616,10 +665,11 @@ public final class VillagePositionStream {
     changed(sender);
     int budget = prepareMovementFanout(sender, OP_ACTION_SYNC);
     if (budget <= 0) {
-      return 0;
+      return acceptedOutcome(0, pos);
     }
     ActionSync sanitized = action.skipValidation() ? new ActionSync(action.serial(), action.actionSerial(), action.actionHash(), action.params(), action.x(), action.y(), action.z(), action.dirX(), action.dirY(), action.moveX(), action.moveY(), action.clientTime(), action.randomSeed(), action.prevActionSerial(), action.prevActionPlayTime(), false) : action;
-    return fanoutMovement(sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), sanitized), budget);
+    int delivered = fanoutMovement(sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), sanitized), budget);
+    return acceptedOutcome(delivered, pos);
   }
 
   private static void recordVillageReturnPosition(Session sender, float[] pos) {
