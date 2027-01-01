@@ -40,7 +40,10 @@ public final class L049P18ArenaPoolSafetyTest {
     testLeaseTimeoutScanAndDeduplication();
     testRuntimeTelemetryBoundedKeysAndCounters();
     testZeroAllocationTokenHotPath();
-    System.out.println("L049P18ArenaPoolSafetyTest PASS (6/6)");
+    testLegacyDelayedReleaseBlockedForActiveToken();
+    testLegacyDelayedReleaseBlockedForActiveLease();
+    testReverseIsolationAndMixedModeTimeoutScan();
+    System.out.println("L049P18ArenaPoolSafetyTest PASS (9/9)");
   }
 
   private static void testAbaDelayedDoubleReleaseRejected() {
@@ -295,6 +298,91 @@ public final class L049P18ArenaPoolSafetyTest {
       }
     }
     return sum;
+  }
+
+  private static void testLegacyDelayedReleaseBlockedForActiveToken() {
+    var pool = new ArenaPacketPool(1, 2, 11);
+    long globalRejectedBefore = ArenaPacketPool.doubleReleaseRejected();
+    int[][] aBuf = pool.tryBorrow();
+    assertTrue(aBuf != null, "A 旧版借出必须成功");
+    pool.release(aBuf);
+
+    long tokenB = pool.tryBorrowToken();
+    assertTrue(tokenB >= 0L, "B 代次令牌借出必须成功");
+    int[][] bBuf = pool.bufferOf(tokenB);
+    bBuf[0][0] = 305419896;
+    bBuf[1][10] = 1985229328;
+
+    expectThrows(IllegalStateException.class, () -> pool.release(aBuf));
+    assertTrue(bBuf[0][0] == 305419896 && bBuf[1][10] == 1985229328, "B 令牌缓冲数据不得被旧版归还破坏");
+    assertTrue(pool.activeLeases() == 1, "活跃租约数必须维持为 1");
+    assertTrue(pool.rejectedDoubleReleases() == 1L, "实例拒收计数必须递增 1");
+    assertTrue(
+        ArenaPacketPool.doubleReleaseRejected() == globalRejectedBefore + 1L,
+        "全局拒收计数必须递增 1");
+    assertTrue(pool.tryBorrowToken() == -1L, "池耗尽时再次借出必须返回 -1L");
+    int[][] stillB = pool.bufferOf(tokenB);
+    assertTrue(stillB == bBuf && stillB[0][0] == 305419896, "B 令牌查询必须保持有效");
+    assertTrue(pool.releaseToken(tokenB), "B 合法归还令牌必须成功");
+    assertTrue(pool.activeLeases() == 0, "归还后活跃租约数必须归零");
+  }
+
+  private static void testLegacyDelayedReleaseBlockedForActiveLease() {
+    var pool = new ArenaPacketPool(1, 2, 11);
+    long globalRejectedBefore = ArenaPacketPool.doubleReleaseRejected();
+    int[][] aBuf = pool.tryBorrow();
+    assertTrue(aBuf != null, "A 旧版借出必须成功");
+    pool.release(aBuf);
+
+    ArenaPacketPool.Lease leaseB = pool.tryBorrowLease();
+    assertTrue(leaseB != null, "B Lease 借出必须成功");
+    leaseB.buffer()[0][0] = 305419896;
+    leaseB.buffer()[1][10] = 1985229328;
+
+    expectThrows(IllegalStateException.class, () -> pool.release(aBuf));
+    assertTrue(
+        leaseB.buffer()[0][0] == 305419896 && leaseB.buffer()[1][10] == 1985229328,
+        "B Lease 缓冲数据不得被旧版归还破坏");
+    assertTrue(pool.activeLeases() == 1, "活跃租约数必须维持为 1");
+    assertTrue(pool.rejectedDoubleReleases() == 1L, "实例拒收计数必须递增 1");
+    assertTrue(
+        ArenaPacketPool.doubleReleaseRejected() == globalRejectedBefore + 1L,
+        "全局拒收计数必须递增 1");
+    assertTrue(pool.tryBorrowLease() == null, "池耗尽时 tryBorrowLease 必须返回 null");
+
+    leaseB.close();
+    assertTrue(pool.activeLeases() == 0, "B close 后活跃租约数必须归零");
+    try (ArenaPacketPool.Lease next = pool.tryBorrowLease()) {
+      assertTrue(next != null, "B close 后槽位必须恢复可用");
+      assertAllZero(next.buffer(), "B close 后重借槽位必须全零");
+    }
+  }
+
+  private static void testReverseIsolationAndMixedModeTimeoutScan() {
+    var fakeClock = new AtomicLong(5_000_000L);
+    var pool = new ArenaPacketPool(2, 2, 11, fakeClock::get);
+
+    long oldToken = pool.tryBorrowToken();
+    assertTrue(oldToken >= 0L && pool.releaseToken(oldToken), "准备历史过期令牌必须成功");
+
+    int[][] legacyBuf = pool.tryBorrow();
+    long activeToken = pool.tryBorrowToken();
+    assertTrue(legacyBuf != null && activeToken >= 0L, "混合模式双槽位借出必须成功");
+    try {
+      legacyBuf[0][0] = 9001;
+      expectThrows(IllegalStateException.class, () -> pool.bufferOf(oldToken));
+      assertTrue(!pool.releaseToken(oldToken), "历史过期令牌不得释放旧版活跃槽位");
+      assertTrue(legacyBuf[0][0] == 9001 && pool.activeLeases() == 2, "旧版活跃槽位数据与活跃计数不得受影响");
+
+      fakeClock.addAndGet(501L);
+      assertTrue(pool.scanExpiredLeases(500L) == 2, "旧版与代次两种活跃租约均应识别超时");
+      assertTrue(pool.expiredLeaseCount() == 2L, "两种模式超时计数应合计为 2");
+      assertTrue(pool.scanExpiredLeases(500L) == 2 && pool.expiredLeaseCount() == 2L, "重复扫描不得重复累加超时");
+    } finally {
+      pool.release(legacyBuf);
+      assertTrue(pool.releaseToken(activeToken), "代次活跃令牌归还必须成功");
+    }
+    assertTrue(pool.activeLeases() == 0 && pool.scanExpiredLeases(500L) == 0, "全部归还后超时扫描应归零");
   }
 
   private static void fillSentinel(int[][] block, int value) {
