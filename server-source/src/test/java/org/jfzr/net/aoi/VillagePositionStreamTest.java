@@ -211,8 +211,13 @@ public final class VillagePositionStreamTest {
       Method refreshMethod = VillagePositionStream.class.getDeclaredMethod("refresh", actorSeat.getClass());
       refreshMethod.setAccessible(true);
 
-      // 场景 A: y = 1e9f 超出 maxWorldCoord
-      actor.scenePosition(new float[] {10f, 1e9f, 0f});
+      // 场景 A: y = 1e9f 超出 maxWorldCoord（通过反射注入 SessionVillagePose 模拟底层异常状态）
+      Field villageField = Session.class.getDeclaredField("village");
+      villageField.setAccessible(true);
+      Object villagePose = villageField.get(actor);
+      Field posField = villagePose.getClass().getDeclaredField("scenePosition");
+      posField.setAccessible(true);
+      posField.set(villagePose, new float[] {10f, 1e9f, 0f});
       boolean refreshedOverY = (boolean) refreshMethod.invoke(stream, actorSeat);
       check(!refreshedOverY, "refresh() 对 y=1e9f 必须返回 false");
       check(frameField.get(actorSeat) == initialFrame, "y=1e9f 时不得更新 seat.frame");
@@ -220,11 +225,6 @@ public final class VillagePositionStreamTest {
       check(frameField.get(actorSeat) == initialFrame, "changed() 在 y=1e9f 时不得更新 seat.frame");
 
       // 场景 B: NaN 坐标（通过反射注入 SessionVillagePose 模拟底层异常状态）
-      Field villageField = Session.class.getDeclaredField("village");
-      villageField.setAccessible(true);
-      Object villagePose = villageField.get(actor);
-      Field posField = villagePose.getClass().getDeclaredField("scenePosition");
-      posField.setAccessible(true);
       posField.set(villagePose, new float[] {Float.NaN, 0f, 0f});
 
       boolean refreshedNan = (boolean) refreshMethod.invoke(stream, actorSeat);
@@ -243,11 +243,55 @@ public final class VillagePositionStreamTest {
     }
   }
 
+  private static void testNullScenePositionPeerDoesNotThrowNpeOnMovementUplink() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    VillagePositionStream stream = new VillagePositionStream(
+        sm, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get, 10.0);
+
+    Session alice = makeVillageSession(sm, 1, "TownA", "Square", 0f, 0f, 0f);
+    Session bob = makeVillageSession(sm, 2, "TownA", "Square", 10f, 0f, 0f);
+    Session ghost = makeVillageSession(sm, 3, "TownA", "Square", 15f, 0f, 0f);
+    try {
+      // 同服存在刚清空 scenePosition 的 Stage.GAME 会话（模拟切图瞬态）
+      ghost.scenePosition(null);
+
+      Packet move1 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {5f, 0f, 0f}, 100);
+      int delivered1 = stream.onMovementUplink(alice, move1);
+      check(delivered1 == 1, "存在空坐标同屏会话时正常邻居仍应收到 1 条移动广播");
+      check(rx.containsKey(2) && rx.get(2).size() == 1, "bob 应收到 alice 的移动帧");
+      check(!rx.containsKey(3), "空坐标会话 ghost 不得收到广播");
+
+      // ghost 恢复合法坐标后应可正常被提升并接收后续移动
+      ghost.scenePosition(new float[] {15f, 0f, 0f});
+      clock.addAndGet(100_000_000L);
+      Packet move2 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {10f, 0f, 0f}, 200);
+      int delivered2 = stream.onMovementUplink(alice, move2);
+      check(delivered2 == 2, "ghost 恢复合法坐标后应恢复接收广播");
+
+      // 已入网会话再次清空 scenePosition 并触发 changed() 时应安全移出网格、零 NPE
+      ghost.scenePosition(null);
+      stream.changed(ghost);
+      clock.addAndGet(100_000_000L);
+      Packet move3 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {15f, 0f, 0f}, 300);
+      int delivered3 = stream.onMovementUplink(alice, move3);
+      check(delivered3 == 1, "ghost 再次清空坐标后应仅向 bob 广播且零异常");
+    } finally {
+      closeSessions(alice, bob, ghost);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testFirstPacketTeleportAfterPreHookPollutionRejectedAndRolledBack();
     testTownSwitchFirstPacketTeleportRejectedAndRolledBack();
     testLegitimateFirstPacketBroadcastsNormally();
     testRefreshRejectsOutOfBoundsAndNanWithoutUpdatingFrame();
+    testNullScenePositionPeerDoesNotThrowNpeOnMovementUplink();
     System.out.println("PASS: VillagePositionStreamTest");
   }
 }

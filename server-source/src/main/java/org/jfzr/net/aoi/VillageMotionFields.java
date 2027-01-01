@@ -35,6 +35,7 @@ public final class VillageMotionFields {
     RoleBusinessFrames.Scene sceneIdentity;
     long lastAcceptedNanos;
     float[] lastAcceptedPos;
+    boolean hasAcceptedMotion;
     long lastPullbackNanos = Long.MIN_VALUE;
     int rejectedStreak;
     int lastPositionTimestamp;
@@ -64,6 +65,7 @@ public final class VillageMotionFields {
       stageRoom = session.stageRoom();
       sceneIdentity = session.sceneIdentity();
       lastAcceptedPos = null;
+      hasAcceptedMotion = false;
       lastPullbackNanos = Long.MIN_VALUE;
       rejectedStreak = 0;
       lastPositionTimestamp = 0;

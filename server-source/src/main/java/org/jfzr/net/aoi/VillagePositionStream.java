@@ -6,11 +6,9 @@ package org.jfzr.net.aoi;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -62,14 +60,12 @@ public final class VillagePositionStream {
   private final long pullbackMinIntervalNanos;
   private final TieredInterestGrid grid;
   private final SpatialAoiGrid<Session> movementGrid = new SpatialAoiGrid<>(FANOUT_CELL_METRES);
-  private final IdentityHashMap<Session, long[]> fanoutTimestamps = new IdentityHashMap<>();
   private final IdentityHashMap<Session, FanoutThrottle> fanoutThrottles = new IdentityHashMap<>();
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
   private final IdentityHashMap<Session, MotionState> motionStates = new IdentityHashMap<>();
   private final Seat[] members;
   private final int[] selected;
   private final ArrayList<Session> pendingGameSessions = new ArrayList<>();
-  private final ArrayList<Session> trackedNonGameSessions = new ArrayList<>();
   private long lastPendingCheckNanos = Long.MIN_VALUE;
   private int lastSyncedGameCount = -1;
   private long lastSyncedGameHash;
@@ -255,8 +251,6 @@ public final class VillagePositionStream {
     }
     movementGrid.remove(session);
     pendingGameSessions.remove(session);
-    trackedNonGameSessions.remove(session);
-    fanoutTimestamps.remove(session);
     fanoutThrottles.remove(session);
     motionStates.remove(session);
     allGameSessionsIndexed = false;
@@ -643,6 +637,7 @@ public final class VillagePositionStream {
     }
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
+    state.hasAcceptedMotion = true;
     state.lastAcceptedNanos = clock.getAsLong();
     state.rejectedStreak = 0;
     session.scenePosition(anchor.clone());
@@ -669,17 +664,9 @@ public final class VillagePositionStream {
       return null;
     }
     MotionState state = motionStates.get(sender);
-    float[] anchor = null;
-    if (state != null && state.sameContext(sender) && validPoint(state.lastAcceptedPos)) {
-      anchor = state.lastAcceptedPos;
-    } else if (canBroadcast(sender)
-        && (state == null || state.sceneIdentity != sender.sceneIdentity())) {
-      float[] identityAnchor = sceneIdentityAnchor(sender);
-      if (identityAnchor != null) {
-        state = seedAnchor(sender, state, false, identityAnchor, clock.getAsLong());
-        anchor = state.lastAcceptedPos;
-      }
-    }
+    boolean hasContextAnchor =
+        state != null && state.sameContext(sender) && validPoint(state.lastAcceptedPos);
+    float[] anchor = hasContextAnchor ? state.lastAcceptedPos : sceneIdentityAnchor(sender);
     if (anchor == null) {
       return null;
     }
@@ -688,6 +675,9 @@ public final class VillagePositionStream {
     Seat actor = existing(sender);
     if (actor != null) {
       refresh(actor);
+    }
+    if (!hasContextAnchor || !state.hasAcceptedMotion) {
+      return null;
     }
     state.rejectedStreak++;
     long now = clock.getAsLong();
@@ -716,44 +706,6 @@ public final class VillagePositionStream {
       return "n/a";
     }
     return "(" + pos[0] + ", " + pos[1] + ", " + pos[2] + ")";
-  }
-
-  private static boolean sameStageContext(MotionState state, Session sender) {
-    return state != null
-        && state.initialized
-        && state.characterId == sender.characterId()
-        && state.villageEntry == sender.villageEntry()
-        && Objects.equals(state.stage, sender.currentStage())
-        && state.stageRoom == sender.stageRoom();
-  }
-
-  private static float[] sceneSpawnPoint(Session sender) {
-    RoleBusinessFrames.Scene scene = sender.sceneIdentity();
-    if (scene == null) {
-      return null;
-    }
-    return new float[] {scene.x(), scene.y(), scene.z()};
-  }
-
-  private float[] rollbackAnchor(Session sender, MotionState state) {
-    if (sameStageContext(state, sender) && validPoint(state.lastAcceptedPos)) {
-      return state.lastAcceptedPos;
-    }
-    return sceneSpawnPoint(sender);
-  }
-
-  private float[] initialAnchor(Session sender, MotionState state, boolean sameCtx) {
-    if (sameCtx && state.lastAcceptedPos != null) {
-      return state.lastAcceptedPos;
-    }
-    if (sameStageContext(state, sender) && validPoint(state.lastAcceptedPos)) {
-      return state.lastAcceptedPos;
-    }
-    float[] spawn = sceneSpawnPoint(sender);
-    if (spawn != null) {
-      return spawn;
-    }
-    return sender.scenePosition();
   }
 
   private void seedAnchorFromPublished(Session peer, float[] publishedPosition) {
@@ -860,6 +812,7 @@ public final class VillagePositionStream {
       state = ensureMotionState(sender, state, sameCtx);
     }
     state.lastAcceptedPos = copyPoint(pos);
+    state.hasAcceptedMotion = true;
     state.rejectedStreak = 0;
     recordAcceptedStamp(state, now, kind, stamp);
     return true;
@@ -939,6 +892,7 @@ public final class VillagePositionStream {
     }
     float[] pos = session.scenePosition();
     if (!canBroadcast(session)
+        || !validPoint(pos)
         || (!session.villageEntry() && session.stageRoom() == null)) {
       if (movementGrid.contains(session)) {
         movementGrid.remove(session);
@@ -963,16 +917,6 @@ public final class VillagePositionStream {
     if (spaceChanged) {
       allGameSessionsIndexed = false;
     }
-  }
-
-  private boolean nonGameSessionsChanged() {
-    for (int i = 0; i < trackedNonGameSessions.size(); i++) {
-      Session peer = trackedNonGameSessions.get(i);
-      if (peer.stage() == Stage.GAME || sessions.get(peer.id()) != peer) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private static long gameSessionsHash(List<Session> gameSessions) {
@@ -1020,8 +964,6 @@ public final class VillagePositionStream {
     }
     coldSyncCount++;
     pendingGameSessions.clear();
-    trackedNonGameSessions.clear();
-    Collection<Session> snapshot = sessions.all();
     int indexedGameCount = 0;
     boolean allIndexed = true;
     for (Session peer : gameSessions) {
