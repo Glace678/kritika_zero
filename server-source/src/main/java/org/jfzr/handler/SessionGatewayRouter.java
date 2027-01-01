@@ -70,6 +70,7 @@ final class SessionGatewayRouter {
     clientSession.switchPending(false);
     if (clientSession.account() != null && !clientSession.account().isEmpty()) {
       game.ctx.loginFrames().revokeSwitchTickets(clientSession.account());
+      game.ctx.sessions().revokeAccountSessions(clientSession.account(), null, clientSession);
     }
     P12WaveRouter.flushBatchEngine(game.ctx.database());
     Packet reply = P12BinaryWireCodec.encodeS2c(F_LOGOFF, Map.of("Result", 0));

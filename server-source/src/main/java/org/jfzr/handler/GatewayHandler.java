@@ -156,7 +156,10 @@ public final class GatewayHandler
   }
 
   private void handlePacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
+    if (clientSession.isRevoked()
+        || clientSession.shutdownRequested()
+        || clientSession.switchChannelRequested()) {
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
@@ -365,6 +368,9 @@ public final class GatewayHandler
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
       clientSession.account(canonicalAccount);
       clientSession.accountId(accountId);
+      this.ctx
+          .sessions()
+          .revokeAccountSessions(canonicalAccount, Stage.GATEWAY, clientSession);
       log.info(
           "[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted",
           canonicalAccount,

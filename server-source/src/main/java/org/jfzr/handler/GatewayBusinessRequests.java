@@ -115,13 +115,32 @@ final class GatewayBusinessRequests {
   }
 
   private void onRequestSwitchChannel(Session clientSession, Packet packet) {
+    if (clientSession == null
+        || clientSession.isRevoked()
+        || clientSession.switchChannelRequested()) {
+      log.warn(
+          "[Gateway] 拒绝重复或已吊销的 RequestSwitchChannel session={} account='{}' revoked={}"
+              + " switchRequested={}",
+          clientSession == null ? "null" : clientSession.id(),
+          clientSession == null ? "" : clientSession.account(),
+          clientSession != null && clientSession.isRevoked(),
+          clientSession != null && clientSession.switchChannelRequested());
+      if (clientSession != null) {
+        clientSession.revoke();
+        this.ctx.sessions().remove(clientSession);
+        if (clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
+      }
+      return;
+    }
     log.info(
         "[Gateway] RequestSwitchChannel \u6536\u5230 body={} \u2192 \u56de AllowSwitchChannel",
         Hex.toHex(packet.body()));
+    clientSession.switchChannelRequested(true);
     try {
       Packet reply = this.loginFrames.byOpcode(clientSession, 28780);
-      clientSession.switchChannelRequested(true);
-      this.ctx.sendPacket(clientSession, reply);
+      this.ctx.sendPacketRevokeAndClose(clientSession, reply);
     } catch (IllegalArgumentException rejected) {
       handleRejectedRequest(clientSession, "4761", rejected, true);
     }

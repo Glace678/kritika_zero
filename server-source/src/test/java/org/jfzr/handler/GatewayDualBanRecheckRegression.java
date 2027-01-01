@@ -7,6 +7,11 @@ package org.jfzr.handler;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,15 +19,23 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.game.GameContext;
+import org.jfzr.launcher.LauncherAccounts;
+import org.jfzr.launcher.LauncherApi;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.AccountRegistry;
+import org.jfzr.session.LoginRateLimiter;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -62,6 +75,10 @@ public final class GatewayDualBanRecheckRegression {
       testScenarioCAllowSwitchAndSessionGatewayRouterGuards(ctx, db);
       testScenarioDAccountLevelRevocationApis();
       testNormalUnbannedLoginAndSwitchFlow(ctx);
+      testSwitchChannelRevokesAndBlocksReissue(ctx);
+      testAutoAdvanceRevokesAndSkipsRevokedSession(db, dir);
+      testGatewaySingleSessionEvictsPreviousGateway(ctx);
+      testCrossStageLogoffTakeoverAndLauncherLogoutRevokeGateway(ctx, dir);
       System.out.println("GATEWAY_DUAL_BAN_RECHECK_REGRESSION PASS assertions=" + assertions);
     } finally {
       if (ctx != null) {
@@ -181,7 +198,7 @@ public final class GatewayDualBanRecheckRegression {
 
   private static void testScenarioBDbBanBlocksLiveGatewayConnection(GameContext ctx, Database db)
       throws Exception {
-    GatewayHandler gateway = new GatewayHandler(ctx);
+    GatewayHandler gateway = newSyncGatewayHandler(ctx);
     int[] opcodes = {32119, 63239, 4761, 2151, 33002, 63849};
     for (int opcode : opcodes) {
       setAccountBanned(db, "DbBanGateway01", false);
@@ -189,7 +206,7 @@ public final class GatewayDualBanRecheckRegression {
       Session gw = new Session("probe-3b-gw-" + opcode, ch, Stage.GATEWAY);
       ctx.sessions().add(gw);
       try {
-        gateway.onPacket(gw, buildLogonPacket("DbBanGateway01", "StrongPass#2026"));
+        logonSync(gateway, gw, ch, "DbBanGateway01", "StrongPass#2026");
         check(!gw.isRevoked() && ch.isOpen(), "Scenario B: logon succeeds before ban op=" + opcode);
         drainOutbound(ch);
 
@@ -337,7 +354,7 @@ public final class GatewayDualBanRecheckRegression {
   }
 
   private static void testNormalUnbannedLoginAndSwitchFlow(GameContext ctx) {
-    GatewayHandler gateway = new GatewayHandler(ctx);
+    GatewayHandler gateway = newSyncGatewayHandler(ctx);
     GameHandler game = new GameHandler(ctx);
     EmbeddedChannel gwCh = new EmbeddedChannel();
     EmbeddedChannel gameCh = new EmbeddedChannel();
@@ -346,7 +363,7 @@ public final class GatewayDualBanRecheckRegression {
     ctx.sessions().add(gwSession);
     ctx.sessions().add(gameSession);
     try {
-      gateway.onPacket(gwSession, buildLogonPacket("NormalPlayer01", "StrongPass#2026"));
+      logonSync(gateway, gwSession, gwCh, "NormalPlayer01", "StrongPass#2026");
       check(!gwSession.isRevoked() && gwCh.isOpen(), "Normal flow: logon succeeds");
       drainOutbound(gwCh);
 
@@ -428,6 +445,383 @@ public final class GatewayDualBanRecheckRegression {
     writer.u16(text.length() + 1);
     writer.bytes(raw);
     writer.u16(0);
+  }
+
+  private static void testSwitchChannelRevokesAndBlocksReissue(GameContext ctx) throws Exception {
+    GatewayHandler gateway = newSyncGatewayHandler(ctx);
+    GameHandler game = new GameHandler(ctx);
+    EmbeddedChannel gwCh = new EmbeddedChannel();
+    EmbeddedChannel gameCh = new EmbeddedChannel();
+    Session gwSession = new Session("sw-revoke-gw", gwCh, Stage.GATEWAY);
+    Session gameSession = new Session("sw-revoke-game", gameCh, Stage.GAME);
+    ctx.sessions().add(gwSession);
+    ctx.sessions().add(gameSession);
+    try {
+      logonSync(gateway, gwSession, gwCh, "NormalPlayer01", "StrongPass#2026");
+      check(!gwSession.isRevoked() && gwCh.isOpen(), "Switch revoke: gateway logon succeeds");
+      drainOutbound(gwCh);
+
+      gateway.onPacket(gwSession, new Packet(4761, new byte[0]));
+      Packet allowReply = readFirstOutboundPacket(gwCh, ctx.frameCodec());
+      check(allowReply != null && allowReply.opcode() == 28780, "Switch revoke: 28780 flushed before close");
+      check(gwSession.switchChannelRequested(), "Switch revoke: switchChannelRequested set");
+      check(gwSession.isRevoked(), "Switch revoke: gateway session marked revoked after 28780");
+      check(!gwCh.isOpen(), "Switch revoke: gateway channel closed after 28780");
+      check(ctx.sessions().get(gwSession.id()) == null, "Switch revoke: removed from SessionManager");
+
+      // Normal client can still claim the issued 28780 ticket on the game server.
+      byte[] claimBody = extractSwitchClaimBody(allowReply.body());
+      game.onPacket(gameSession, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, claimBody));
+      check(!gameSession.isRevoked() && gameCh.isOpen(), "Switch revoke: normal game switch succeeds");
+      drainOutbound(gameCh);
+
+      // Replaying 4761, 32119, or 63849 on the closed/revoked gateway session must be rejected with no ticket.
+      gateway.onPacket(gwSession, new Packet(4761, new byte[0]));
+      check(drainOutbound(gwCh) == 0, "Switch revoke: second 4761 emits no packet");
+      check(
+          ctx.loginFrames().revokeSwitchTickets("NormalPlayer01") == 0,
+          "Switch revoke: second 4761 issues no new ticket in AccountRegistry");
+      gateway.onPacket(gwSession, new Packet(32119, new byte[0]));
+      gateway.onPacket(gwSession, new Packet(63849, new byte[0]));
+      check(drainOutbound(gwCh) == 0, "Switch revoke: 32119/63849 blocked after switch");
+    } finally {
+      ctx.sessions().remove(gwSession);
+      ctx.sessions().remove(gameSession);
+      game.onDisconnect(gameSession);
+      gwCh.finishAndReleaseAll();
+      gameCh.finishAndReleaseAll();
+      gateway.close();
+    }
+  }
+
+  private static void testAutoAdvanceRevokesAndSkipsRevokedSession(Database db, Path dir)
+      throws Exception {
+    ServerConfig autoCfg =
+        new ServerConfig(
+            "127.0.0.1", 23333, 23332, 23331, dir.resolve("dual-ban.db").toString(), dir.toString(),
+            ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+            false, 65389, false, false, "13", true, 1, 8, 30, 15, false, "", SoloBalance.VANILLA);
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    GameContext autoCtx = ctor.newInstance(autoCfg, db);
+    EmbeddedChannel activeCh = new EmbeddedChannel();
+    EmbeddedChannel revokedCh = new EmbeddedChannel();
+    Session activeGw = new Session("auto-adv-active", activeCh, Stage.GATEWAY);
+    Session revokedGw = new Session("auto-adv-revoked", revokedCh, Stage.GATEWAY);
+    try {
+      activeGw.account("NormalPlayer01");
+      activeGw.accountId(1004L);
+      autoCtx.sessions().add(activeGw);
+      autoCtx.startAutoAdvance(activeGw);
+      activeCh.advanceTimeBy(2, TimeUnit.SECONDS);
+      activeCh.runScheduledPendingTasks();
+      Packet allowReply = readFirstOutboundPacket(activeCh, autoCtx.frameCodec());
+      check(allowReply != null && allowReply.opcode() == 28780, "AutoAdvance: flushes 28780");
+      check(activeGw.switchChannelRequested(), "AutoAdvance: sets switchChannelRequested");
+      check(activeGw.isRevoked() && !activeCh.isOpen(), "AutoAdvance: revokes and closes gateway");
+      check(
+          autoCtx.loginFrames().revokeSwitchTickets("NormalPlayer01") == 1,
+          "AutoAdvance: exactly one ticket issued");
+
+      revokedGw.account("NormalPlayer01");
+      revokedGw.accountId(1004L);
+      autoCtx.sessions().add(revokedGw);
+      autoCtx.startAutoAdvance(revokedGw);
+      revokedGw.revoke();
+      revokedCh.advanceTimeBy(2, TimeUnit.SECONDS);
+      revokedCh.runScheduledPendingTasks();
+      check(drainOutbound(revokedCh) == 0, "AutoAdvance: skips revoked session");
+      check(
+          autoCtx.loginFrames().revokeSwitchTickets("NormalPlayer01") == 0,
+          "AutoAdvance: revoked session issues no ticket");
+    } finally {
+      autoCtx.sessions().remove(activeGw);
+      autoCtx.sessions().remove(revokedGw);
+      activeCh.finishAndReleaseAll();
+      revokedCh.finishAndReleaseAll();
+    }
+  }
+
+  private static void testGatewaySingleSessionEvictsPreviousGateway(GameContext ctx) {
+    GatewayHandler gateway = newSyncGatewayHandler(ctx);
+    EmbeddedChannel ch1 = new EmbeddedChannel();
+    EmbeddedChannel ch2 = new EmbeddedChannel();
+    Session gw1 = new Session("single-gw-1", ch1, Stage.GATEWAY);
+    Session gw2 = new Session("single-gw-2", ch2, Stage.GATEWAY);
+    ctx.sessions().add(gw1);
+    ctx.sessions().add(gw2);
+    try {
+      logonSync(gateway, gw1, ch1, "NormalPlayer01", "StrongPass#2026");
+      check(!gw1.isRevoked() && ch1.isOpen(), "Single gateway: first logon active");
+      drainOutbound(ch1);
+
+      logonSync(gateway, gw2, ch2, "normalplayer01", "StrongPass#2026");
+      check(!gw2.isRevoked() && ch2.isOpen(), "Single gateway: second logon active");
+      check(gw1.isRevoked() && !ch1.isOpen(), "Single gateway: first gateway revoked and closed");
+      drainOutbound(ch2);
+
+      gateway.onPacket(gw1, new Packet(32119, new byte[0]));
+      gateway.onPacket(gw1, new Packet(63849, new byte[0]));
+      gateway.onPacket(gw1, new Packet(4761, new byte[0]));
+      check(drainOutbound(ch1) == 0, "Single gateway: evicted gateway cannot access 32119/63849/4761");
+    } finally {
+      ctx.sessions().remove(gw1);
+      ctx.sessions().remove(gw2);
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      gateway.close();
+    }
+  }
+
+  private static void testCrossStageLogoffTakeoverAndLauncherLogoutRevokeGateway(
+      GameContext ctx, Path dir) throws Exception {
+    GatewayHandler gateway = newSyncGatewayHandler(ctx);
+    GameHandler game = new GameHandler(ctx);
+
+    // 1) OP_LOG_OFF revokes lingering Stage.GATEWAY session and blocks 32119/63849/4761.
+    EmbeddedChannel gwLogoffCh = new EmbeddedChannel();
+    EmbeddedChannel gameLogoffCh = new EmbeddedChannel();
+    Session gwLogoff = new Session("xstage-logoff-gw", gwLogoffCh, Stage.GATEWAY);
+    Session gameLogoff = new Session("xstage-logoff-game", gameLogoffCh, Stage.GAME);
+    ctx.sessions().add(gwLogoff);
+    ctx.sessions().add(gameLogoff);
+    try {
+      logonSync(gateway, gwLogoff, gwLogoffCh, "NormalPlayer01", "StrongPass#2026");
+      drainOutbound(gwLogoffCh);
+      byte[] claim = extractSwitchClaimBody(ctx.loginFrames().allowSwitchChannel(gwLogoff).body());
+      game.onPacket(gameLogoff, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, claim));
+      drainOutbound(gameLogoffCh);
+
+      // Re-attach a live gateway session while game session is active, then OP_LOG_OFF.
+      EmbeddedChannel gwLiveCh = new EmbeddedChannel();
+      Session gwLive = new Session("xstage-logoff-gw2", gwLiveCh, Stage.GATEWAY);
+      ctx.sessions().add(gwLive);
+      try {
+        logonSync(gateway, gwLive, gwLiveCh, "NormalPlayer01", "StrongPass#2026");
+        check(!gwLive.isRevoked() && gwLiveCh.isOpen(), "Cross-stage logoff: gateway active");
+        drainOutbound(gwLiveCh);
+
+        game.onPacket(gameLogoff, new Packet(OpcodeCatalog.OP_LOGOFF, new byte[0]));
+        check(gwLive.isRevoked() && !gwLiveCh.isOpen(), "Cross-stage logoff: gateway revoked & closed");
+        gateway.onPacket(gwLive, new Packet(32119, new byte[0]));
+        gateway.onPacket(gwLive, new Packet(63849, new byte[0]));
+        gateway.onPacket(gwLive, new Packet(4761, new byte[0]));
+        check(drainOutbound(gwLiveCh) == 0, "Cross-stage logoff: gateway 32119/63849/4761 blocked");
+      } finally {
+        ctx.sessions().remove(gwLive);
+        gwLiveCh.finishAndReleaseAll();
+      }
+    } finally {
+      ctx.sessions().remove(gwLogoff);
+      ctx.sessions().remove(gameLogoff);
+      game.onDisconnect(gameLogoff);
+      gwLogoffCh.finishAndReleaseAll();
+      gameLogoffCh.finishAndReleaseAll();
+    }
+
+    // 2) Game takeover revokes lingering Stage.GATEWAY sessions.
+    EmbeddedChannel gwTakeoverCh = new EmbeddedChannel();
+    EmbeddedChannel gameACh = new EmbeddedChannel();
+    EmbeddedChannel gameBCh = new EmbeddedChannel();
+    Session gwTakeover = new Session("xstage-takeover-gw", gwTakeoverCh, Stage.GATEWAY);
+    Session gameA = new Session("xstage-takeover-a", gameACh, Stage.GAME);
+    Session gameB = new Session("xstage-takeover-b", gameBCh, Stage.GAME);
+    ctx.sessions().add(gwTakeover);
+    ctx.sessions().add(gameA);
+    ctx.sessions().add(gameB);
+    try {
+      Session helperGw = new Session("xstage-helper-a", null, Stage.GATEWAY);
+      helperGw.account("NormalPlayer01");
+      byte[] claimA = extractSwitchClaimBody(ctx.loginFrames().allowSwitchChannel(helperGw).body());
+      game.onPacket(gameA, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, claimA));
+      drainOutbound(gameACh);
+
+      logonSync(gateway, gwTakeover, gwTakeoverCh, "NormalPlayer01", "StrongPass#2026");
+      check(!gwTakeover.isRevoked() && gwTakeoverCh.isOpen(), "Cross-stage takeover: gateway active");
+      drainOutbound(gwTakeoverCh);
+
+      byte[] claimB = extractSwitchClaimBody(ctx.loginFrames().allowSwitchChannel(helperGw).body());
+      game.onPacket(gameB, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, claimB));
+      check(gameA.isRevoked() && !gameACh.isOpen(), "Cross-stage takeover: old game session revoked");
+      check(gwTakeover.isRevoked() && !gwTakeoverCh.isOpen(), "Cross-stage takeover: gateway revoked & closed");
+      check(!gameB.isRevoked() && gameBCh.isOpen(), "Cross-stage takeover: new game session active");
+      gateway.onPacket(gwTakeover, new Packet(32119, new byte[0]));
+      gateway.onPacket(gwTakeover, new Packet(63849, new byte[0]));
+      check(drainOutbound(gwTakeoverCh) == 0, "Cross-stage takeover: gateway 32119/63849 blocked");
+    } finally {
+      ctx.sessions().remove(gwTakeover);
+      ctx.sessions().remove(gameA);
+      ctx.sessions().remove(gameB);
+      game.onDisconnect(gameB);
+      gwTakeoverCh.finishAndReleaseAll();
+      gameACh.finishAndReleaseAll();
+      gameBCh.finishAndReleaseAll();
+    }
+
+    // 3) LauncherApi /api/logout revokes all Stage.GATEWAY and Stage.GAME sessions.
+    String launcherAccount = "LauncherLogout01";
+    new LauncherAccounts(ctx.database()).register(launcherAccount, "StrongPass1!");
+    Path keyFile = dir.resolve("launcher-logout.key");
+    String controlSecret = "test-launcher-logout-key-0123456789abcdef0123456789";
+    Files.writeString(keyFile, controlSecret, StandardCharsets.UTF_8);
+    int port;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      port = socket.getLocalPort();
+    }
+    String prevKey = System.getProperty("jfzr.launcher.key");
+    String prevPort = System.getProperty("jfzr.launcher.port");
+    System.setProperty("jfzr.launcher.key", keyFile.toString());
+    System.setProperty("jfzr.launcher.port", Integer.toString(port));
+    EmbeddedChannel gwLauncherCh = new EmbeddedChannel();
+    EmbeddedChannel gameLauncherCh = new EmbeddedChannel();
+    Session gwLauncher = new Session("xstage-launcher-gw", gwLauncherCh, Stage.GATEWAY);
+    Session gameLauncher = new Session("xstage-launcher-game", gameLauncherCh, Stage.GAME);
+    ctx.sessions().add(gwLauncher);
+    ctx.sessions().add(gameLauncher);
+    try (LauncherApi ignored = new LauncherApi(ctx)) {
+      HttpClient client = HttpClient.newHttpClient();
+      HttpRequest loginReq =
+          HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/login"))
+              .header("X-JFZR-Control", controlSecret)
+              .header("Content-Type", "application/x-www-form-urlencoded")
+              .POST(
+                  HttpRequest.BodyPublishers.ofString(
+                      "account=" + launcherAccount + "&password=StrongPass1!"))
+              .build();
+      HttpResponse<String> loginRes = client.send(loginReq, HttpResponse.BodyHandlers.ofString());
+      check(
+          loginRes.statusCode() == 200,
+          "Launcher logout: /api/login returns 200 (got " + loginRes.statusCode() + ")");
+      String sessionToken = extractJsonString(loginRes.body(), "session");
+      check(!sessionToken.isEmpty(), "Launcher logout: session token issued");
+
+      gwLauncher.account(launcherAccount);
+      byte[] claim = extractSwitchClaimBody(ctx.loginFrames().allowSwitchChannel(gwLauncher).body());
+      game.onPacket(gameLauncher, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, claim));
+      drainOutbound(gameLauncherCh);
+
+      // Re-add an active gateway session to verify /api/logout cleans both gateway and game sessions.
+      EmbeddedChannel gwLauncher2Ch = new EmbeddedChannel();
+      Session gwLauncher2 = new Session("xstage-launcher-gw2", gwLauncher2Ch, Stage.GATEWAY);
+      gwLauncher2.account(launcherAccount);
+      ctx.sessions().add(gwLauncher2);
+      try {
+        HttpRequest logoutReq =
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/logout"))
+                .header("X-JFZR-Control", controlSecret)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("session=" + sessionToken))
+                .build();
+        HttpResponse<String> logoutRes = client.send(logoutReq, HttpResponse.BodyHandlers.ofString());
+        check(logoutRes.statusCode() == 200, "Launcher logout: /api/logout returns 200");
+        check(gwLauncher2.isRevoked() && !gwLauncher2Ch.isOpen(),
+            "Launcher logout: active gateway session revoked and closed");
+        check(gameLauncher.isRevoked() && !gameLauncherCh.isOpen(),
+            "Launcher logout: active game session revoked and closed");
+        gateway.onPacket(gwLauncher2, new Packet(32119, new byte[0]));
+        gateway.onPacket(gwLauncher2, new Packet(63849, new byte[0]));
+        gateway.onPacket(gwLauncher2, new Packet(4761, new byte[0]));
+        check(drainOutbound(gwLauncher2Ch) == 0, "Launcher logout: gateway 32119/63849/4761 blocked");
+      } finally {
+        ctx.sessions().remove(gwLauncher2);
+        gwLauncher2Ch.finishAndReleaseAll();
+      }
+    } finally {
+      if (prevKey == null) {
+        System.clearProperty("jfzr.launcher.key");
+      } else {
+        System.setProperty("jfzr.launcher.key", prevKey);
+      }
+      if (prevPort == null) {
+        System.clearProperty("jfzr.launcher.port");
+      } else {
+        System.setProperty("jfzr.launcher.port", prevPort);
+      }
+      Files.deleteIfExists(keyFile);
+      ctx.sessions().remove(gwLauncher);
+      ctx.sessions().remove(gameLauncher);
+      game.onDisconnect(gameLauncher);
+      gwLauncherCh.finishAndReleaseAll();
+      gameLauncherCh.finishAndReleaseAll();
+      gateway.close();
+    }
+  }
+
+  private static Packet readFirstOutboundPacket(EmbeddedChannel ch, FrameCodec codec) {
+    ch.runPendingTasks();
+    Object msg = ch.readOutbound();
+    if (!(msg instanceof ByteBuf buf)) {
+      return null;
+    }
+    try {
+      byte[] raw = new byte[buf.readableBytes()];
+      buf.readBytes(raw);
+      Packet inner = FrameCodec.unwrapContainer(raw);
+      if (inner != null) {
+        return inner;
+      }
+      FrameCodec.Decoded decoded = codec.tryDecode(raw, raw.length);
+      return decoded.frame();
+    } finally {
+      buf.release();
+    }
+  }
+
+  private static String extractJsonString(String json, String key) {
+    String prefix = "\"" + key + "\":\"";
+    int start = json.indexOf(prefix);
+    if (start < 0) {
+      return "";
+    }
+    int from = start + prefix.length();
+    int end = json.indexOf('"', from);
+    return end > from ? json.substring(from, end) : "";
+  }
+
+  private static GatewayHandler newSyncGatewayHandler(GameContext ctx) {
+    ExecutorService direct =
+        new AbstractExecutorService() {
+          private volatile boolean shutdown;
+
+          @Override
+          public void shutdown() {
+            shutdown = true;
+          }
+
+          @Override
+          public List<Runnable> shutdownNow() {
+            shutdown = true;
+            return List.of();
+          }
+
+          @Override
+          public boolean isShutdown() {
+            return shutdown;
+          }
+
+          @Override
+          public boolean isTerminated() {
+            return shutdown;
+          }
+
+          @Override
+          public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return true;
+          }
+
+          @Override
+          public void execute(Runnable command) {
+            command.run();
+          }
+        };
+    return new GatewayHandler(ctx, direct, new LoginRateLimiter());
+  }
+
+  private static void logonSync(
+      GatewayHandler gateway, Session session, EmbeddedChannel ch, String account, String pass) {
+    gateway.onPacket(session, buildLogonPacket(account, pass));
+    ch.runPendingTasks();
   }
 
   private static int drainOutbound(EmbeddedChannel ch) {

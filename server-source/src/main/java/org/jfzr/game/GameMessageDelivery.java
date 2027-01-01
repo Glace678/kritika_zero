@@ -89,44 +89,73 @@ final class GameMessageDelivery {
   }
 
   ChannelFuture sendPacketAndClose(Session clientSession, Packet inputPacket) {
-    if (clientSession == null || clientSession.channel() == null || inputPacket == null) {
+    return sendPacketAndClose(clientSession, inputPacket, false);
+  }
+
+  ChannelFuture sendPacketRevokeAndClose(Session clientSession, Packet inputPacket) {
+    return sendPacketAndClose(clientSession, inputPacket, true);
+  }
+
+  private ChannelFuture sendPacketAndClose(
+      Session clientSession, Packet inputPacket, boolean revokeOnComplete) {
+    if (clientSession == null || inputPacket == null) {
       return null;
     }
     var channel = clientSession.channel();
-    if (!channel.eventLoop().inEventLoop()) {
-      Packet copy = detached(inputPacket);
-      ChannelPromise promise = channel.newPromise();
-      try {
-        channel
-            .eventLoop()
-            .execute(
-                () -> {
-                  ChannelFuture written = writeFrameAndCloseOnLoop(clientSession, copy);
-                  if (written == null) {
-                    promise.trySuccess();
-                  } else {
-                    written.addListener(
-                        future -> {
-                          if (future.isSuccess()) {
-                            promise.trySuccess();
-                          } else {
-                            promise.tryFailure(future.cause());
-                          }
-                        });
-                  }
-                });
-      } catch (RejectedExecutionException stopped) {
-        channel.close();
-        promise.tryFailure(stopped);
+    if (channel == null) {
+      if (revokeOnComplete) {
+        revokeAndDetach(clientSession);
       }
-      return promise;
+      return null;
     }
-    return writeFrameAndCloseOnLoop(clientSession, inputPacket);
+    if (!channel.eventLoop().inEventLoop()) {
+      return enqueueSendAndClose(clientSession, detached(inputPacket), revokeOnComplete);
+    }
+    return writeFrameAndCloseOnLoop(clientSession, inputPacket, revokeOnComplete);
   }
 
-  private ChannelFuture writeFrameAndCloseOnLoop(Session clientSession, Packet inputPacket) {
+  private ChannelFuture enqueueSendAndClose(
+      Session clientSession, Packet copy, boolean revokeOnComplete) {
+    var channel = clientSession.channel();
+    ChannelPromise promise = channel.newPromise();
+    try {
+      channel
+          .eventLoop()
+          .execute(() -> completeQueuedSendAndClose(clientSession, copy, revokeOnComplete, promise));
+    } catch (RejectedExecutionException stopped) {
+      if (revokeOnComplete) {
+        revokeAndDetach(clientSession);
+      }
+      channel.close();
+      promise.tryFailure(stopped);
+    }
+    return promise;
+  }
+
+  private void completeQueuedSendAndClose(
+      Session clientSession, Packet copy, boolean revokeOnComplete, ChannelPromise promise) {
+    ChannelFuture written = writeFrameAndCloseOnLoop(clientSession, copy, revokeOnComplete);
+    if (written == null) {
+      promise.trySuccess();
+      return;
+    }
+    written.addListener(
+        future -> {
+          if (future.isSuccess()) {
+            promise.trySuccess();
+          } else {
+            promise.tryFailure(future.cause());
+          }
+        });
+  }
+
+  private ChannelFuture writeFrameAndCloseOnLoop(
+      Session clientSession, Packet inputPacket, boolean revokeOnComplete) {
     var channel = clientSession.channel();
     if (!channel.isActive()) {
+      if (revokeOnComplete) {
+        revokeAndDetach(clientSession);
+      }
       return channel.close();
     }
     byte[] currentBody = inputPacket.body();
@@ -136,9 +165,21 @@ final class GameMessageDelivery {
     }
     clientSession.countTx(packetBuffer.length);
     clientSession.countTxFrame();
-    return channel
-        .writeAndFlush(Unpooled.wrappedBuffer(packetBuffer))
-        .addListener(ChannelFutureListener.CLOSE);
+    ChannelFuture written = channel.writeAndFlush(Unpooled.wrappedBuffer(packetBuffer));
+    if (revokeOnComplete) {
+      return written.addListener(
+          (ChannelFutureListener)
+              future -> {
+                revokeAndDetach(clientSession);
+                future.channel().close();
+              });
+    }
+    return written.addListener(ChannelFutureListener.CLOSE);
+  }
+
+  private void revokeAndDetach(Session clientSession) {
+    clientSession.revoke();
+    context.sessions().remove(clientSession);
   }
 
   void sendInventoryDefinition(Session clientSession, byte[] payload) {

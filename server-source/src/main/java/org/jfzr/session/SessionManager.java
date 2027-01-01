@@ -205,22 +205,40 @@ public final class SessionManager {
   }
 
   public int revokeAccountSessions(String account) {
+    return revokeAccountSessions(account, null, null);
+  }
+
+  public int revokeAccountSessions(String account, Stage stage) {
+    return revokeAccountSessions(account, stage, null);
+  }
+
+  public int revokeAccountSessions(String account, Stage stage, Session exclude) {
     String key = normalizeAccount(account);
     if (key.isEmpty()) {
       return 0;
     }
     var targets = new LinkedHashSet<Session>();
     for (Session session : this.sessions.values()) {
+      if (session == exclude) {
+        continue;
+      }
+      if (stage != null && session.stage() != stage) {
+        continue;
+      }
       if (key.equals(normalizeAccount(session.account()))) {
         targets.add(session);
       }
     }
-    Session owner = this.activeGameByAccount.remove(key);
-    if (owner != null) {
-      targets.add(owner);
+    if (stage == null || stage == Stage.GAME) {
+      Session owner = this.activeGameByAccount.get(key);
+      if (owner != null && owner != exclude) {
+        this.activeGameByAccount.remove(key, owner);
+        targets.add(owner);
+      }
     }
     for (Session session : targets) {
       session.revoke();
+      this.sessions.remove(session.id(), session);
       this.activeGameByAccount.remove(key, session);
       closeChannelQuietly(session);
     }
