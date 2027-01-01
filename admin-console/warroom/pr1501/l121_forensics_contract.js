@@ -3,6 +3,12 @@
 // 【线程模型与不变量】纯无状态模块，零网络写请求，哈希序列化严格对齐 AdminSupport.json 与 FairPlayEnforcementEngine。
 // 【安全修改指南】修改字段映射或验真逻辑后运行 node admin-console/warroom/test_warroom.mjs 验证。
 
+import {
+  CONTRACT_FAMILIES,
+  detectForensicsContract,
+  normalizeForensicsPayload,
+} from "../l121_forensics_normalizer.js";
+
 export const CONTRACT_VERSION = "l121-forensics-bundle/v1";
 const GENESIS_HASH = "0".repeat(64);
 
@@ -251,15 +257,8 @@ function filterValidRecords(list, normalizer, warnings, label) {
   return out;
 }
 
-export function validateForensicsBundle(raw) {
+function validateStrictL121V1(raw, warnings) {
   const errors = [];
-  const warnings = [];
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { valid: false, errors: ["bundle root must be a JSON object"], warnings, bundle: null };
-  }
-  if (raw.schemaVersion !== CONTRACT_VERSION) {
-    errors.push(`unsupported schemaVersion: ${String(raw.schemaVersion)}`);
-  }
   if (!raw.source || typeof raw.source !== "object") {
     errors.push("missing required object: source");
   }
@@ -285,21 +284,29 @@ export function validateForensicsBundle(raw) {
   if (errors.length > 0) {
     return { valid: false, errors, warnings, bundle: null };
   }
+  const evidenceChain = filterValidRecords(raw.evidenceChain, normalizeEvidenceItem, warnings, "evidenceChain");
+  const chainVerifiable = evidenceChain.length > 0 && evidenceChain.every((r) => Boolean(r.previous && r.digest));
   const bundle = {
     schemaVersion: CONTRACT_VERSION,
+    sourceSchemaVersion: CONTRACT_VERSION,
+    contractFamily: CONTRACT_FAMILIES.L121_BUNDLE_V1,
+    contractLabel: CONTRACT_VERSION,
     source: {
       kind: toCleanString(raw.source.kind, "offline_bundle"),
       dbPath: toCleanString(raw.source.dbPath),
       readOnly: raw.source.readOnly !== false,
       exportedBy: toCleanString(raw.source.exportedBy, "unknown"),
       missingTables: Array.isArray(raw.source.missingTables) ? raw.source.missingTables.map(String) : [],
+      immutableMode: Boolean(raw.source.immutableMode),
     },
     exportedAtMs: Math.trunc(exportedAtMs),
     policySnapshot: {
       abnormalPriceRatio: toFiniteNumber(raw.policySnapshot.abnormalPriceRatio, 5.0),
       hardBlockPriceRatio: toFiniteNumber(raw.policySnapshot.hardBlockPriceRatio, 0.0),
     },
-    evidenceChain: filterValidRecords(raw.evidenceChain, normalizeEvidenceItem, warnings, "evidenceChain"),
+    evidenceChain,
+    signals: evidenceChain,
+    accounts: [],
     telemetryReport: {
       totalEvents: toFiniteNumber(raw.telemetryReport.totalEvents, raw.marketAuditEvents.length),
       totalDeals: toFiniteNumber(raw.telemetryReport.totalDeals, raw.fundTopologyEdges.length),
@@ -308,10 +315,87 @@ export function validateForensicsBundle(raw) {
       activeBans: toFiniteNumber(raw.telemetryReport.activeBans, 0),
     },
     marketAuditEvents: filterValidRecords(raw.marketAuditEvents, normalizeAuditEvent, warnings, "marketAuditEvents"),
+    fundTopologyNodes: [],
     fundTopologyEdges: filterValidRecords(raw.fundTopologyEdges, normalizeTopologyEdge, warnings, "fundTopologyEdges"),
     bans: Array.isArray(raw.bans) ? filterValidRecords(raw.bans, normalizeBanItem, warnings, "bans") : [],
+    forensicsModules: { l116: null, l117: null, l118: null, l119: null, l120: null },
+    chainVerifiable,
   };
   return { valid: true, errors, warnings, bundle };
+}
+
+export function validateForensicsBundle(raw) {
+  const warnings = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { valid: false, errors: ["bundle root must be a JSON object"], warnings, bundle: null };
+  }
+  if (raw.schemaVersion === CONTRACT_VERSION) {
+    return validateStrictL121V1(raw, warnings);
+  }
+  const detected = detectForensicsContract(raw);
+  if (!detected.supported) {
+    return {
+      valid: false,
+      errors: [`unsupported schemaVersion: ${String(raw.schemaVersion ?? detected.label)}`],
+      warnings,
+      bundle: null,
+    };
+  }
+  let normalized;
+  try {
+    normalized = normalizeForensicsPayload(raw);
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+      warnings,
+      bundle: null,
+    };
+  }
+  warnings.push(...normalized.warnings);
+  const evidenceChain = filterValidRecords(normalized.evidenceChain, normalizeEvidenceItem, warnings, "evidenceChain");
+  const marketAuditEvents = filterValidRecords(normalized.marketAuditEvents, normalizeAuditEvent, warnings, "marketAuditEvents");
+  const fundTopologyEdges = filterValidRecords(normalized.fundTopologyEdges, normalizeTopologyEdge, warnings, "fundTopologyEdges");
+  const bans = filterValidRecords(normalized.bans, normalizeBanItem, warnings, "bans");
+  const activeBans = bans.filter((b) => b.active).length;
+  const bundle = {
+    schemaVersion: CONTRACT_VERSION,
+    sourceSchemaVersion: normalized.sourceSchemaVersion,
+    contractFamily: normalized.contractFamily,
+    contractLabel: normalized.contractLabel,
+    source: {
+      kind: toCleanString(normalized.source?.kind, normalized.contractFamily.toLowerCase()),
+      dbPath: toCleanString(normalized.source?.dbPath),
+      readOnly: normalized.source?.readOnly !== false,
+      exportedBy: toCleanString(normalized.source?.exportedBy, "unknown"),
+      missingTables: Array.isArray(normalized.source?.missingTables) ? normalized.source.missingTables : [],
+      immutableMode: Boolean(normalized.source?.immutableMode),
+    },
+    exportedAtMs: Math.trunc(toFiniteNumber(normalized.exportedAtMs, 0)),
+    policySnapshot: {
+      ...(normalized.policySnapshot || {}),
+      abnormalPriceRatio: toFiniteNumber(normalized.policySnapshot?.abnormalPriceRatio, 5.0),
+      hardBlockPriceRatio: toFiniteNumber(normalized.policySnapshot?.hardBlockPriceRatio, 0.0),
+    },
+    evidenceChain,
+    signals: normalized.signals,
+    accounts: normalized.accounts,
+    telemetryReport: {
+      ...(normalized.telemetryReport || {}),
+      totalEvents: toFiniteNumber(normalized.telemetryReport?.totalEvents, marketAuditEvents.length),
+      totalDeals: toFiniteNumber(normalized.telemetryReport?.totalDeals, fundTopologyEdges.length),
+      totalEvidence: toFiniteNumber(normalized.telemetryReport?.totalEvidence, evidenceChain.length),
+      totalBans: toFiniteNumber(normalized.telemetryReport?.totalBans, bans.length),
+      activeBans: toFiniteNumber(normalized.telemetryReport?.activeBans, activeBans),
+    },
+    marketAuditEvents,
+    fundTopologyNodes: normalized.fundTopologyNodes,
+    fundTopologyEdges,
+    bans,
+    forensicsModules: normalized.forensicsModules,
+    chainVerifiable: normalized.chainVerifiable,
+  };
+  return { valid: true, errors: [], warnings, bundle };
 }
 
 export function normalizeForensicsBundle(raw) {

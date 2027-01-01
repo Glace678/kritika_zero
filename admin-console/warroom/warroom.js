@@ -16,6 +16,7 @@ import {
   computeHealthPanelState,
   renderHealthPanel,
 } from './l121_health_panel.js';
+import { normalizeForensicsPayload } from './l121_forensics_normalizer.js';
 
 export const FORENSICS_BUNDLE_SCHEMA = 'l121-forensics-bundle/v1';
 
@@ -70,19 +71,13 @@ export async function createMockBundle() {
   };
 }
 
-/** 安全解析离线 l121-forensics-bundle/v1 JSON 文本。 */
+/** 安全解析多契约离线取证包 JSON 文本（支持 L116–L120 与 l121-forensics-bundle/v1）。 */
 export function parseForensicsBundleJson(rawText) {
-  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
-    throw new Error('离线取证包内容为空');
-  }
-  const parsed = JSON.parse(rawText);
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.evidenceChain)) {
-    throw new Error('离线取证包缺少 evidenceChain 数组');
-  }
-  if (parsed.schema && parsed.schema !== FORENSICS_BUNDLE_SCHEMA) {
-    throw new Error(`不支持的取证包契约版本: ${parsed.schema}`);
-  }
-  return parsed;
+  const normalized = normalizeForensicsPayload(rawText);
+  return {
+    ...normalized,
+    schema: normalized.sourceSchemaVersion,
+  };
 }
 
 function makeEl(doc, tag, text, className) {
@@ -187,8 +182,12 @@ function buildToolbar(doc, controller) {
     if (!file) {
       return;
     }
-    const text = await file.text();
-    await controller.loadOfflineBundleText(text);
+    try {
+      const text = await file.text();
+      await controller.loadOfflineBundleText(text);
+    } catch (err) {
+      controller.setStatusMessage(`离线取证包解析失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   });
   bar.append(fileInput);
   return bar;
@@ -268,12 +267,48 @@ export function createWarroomController(root, options = {}) {
     activeMode = 'offline';
     const bundle = parseForensicsBundleJson(rawText);
     if (statusSlot) {
-      statusSlot.textContent = `数据源：离线取证包（${bundle.schema ?? FORENSICS_BUNDLE_SCHEMA}）`;
+      statusSlot.textContent = `数据源：离线取证包（${bundle.contractLabel} · ${bundle.sourceSchemaVersion}）`;
     }
-    return renderSnapshot(bundle, {
+    if (!bundle.chainVerifiable) {
+      const records = bundle.signals.length > 0 ? bundle.signals : bundle.evidenceChain;
+      const report = {
+        status: VERIFY_STATUS.PARTIAL_DB_FALLBACK,
+        sourceShape: bundle.contractFamily,
+        checkedCount: 0,
+        brokenRecordId: null,
+        expectedDigest: null,
+        actualDigest: null,
+        windowTruncated: false,
+        parseWarnings: [],
+        reason: bundle.warnings[0] || `契约 ${bundle.sourceSchemaVersion} 不含逐行 FairPlay 哈希链，未伪造全链验真`,
+        records,
+      };
+      const healthState = computeHealthPanelState({
+        records,
+        tuningRows: [],
+        policySnapshot: bundle.policySnapshot ?? null,
+        reviewReport: bundle.reviewReport ?? null,
+        sseLatencyStats: tracker.snapshot(),
+        mode: activeMode,
+      });
+      if (badgeSlot && drawerSlot && panelSlot) {
+        renderEvidenceBadge(badgeSlot, report);
+        renderBrokenDrawer(drawerSlot, report);
+        renderHealthPanel(panelSlot, healthState);
+      }
+      return { report, healthState, bundle };
+    }
+    const result = await renderSnapshot(bundle, {
       policySnapshot: bundle.policySnapshot ?? null,
       reviewReport: bundle.reviewReport ?? null,
     });
+    return { ...result, bundle };
+  }
+
+  function setStatusMessage(message) {
+    if (statusSlot) {
+      statusSlot.textContent = String(message);
+    }
   }
 
   function connectSse(url = '/api/events') {
@@ -309,6 +344,7 @@ export function createWarroomController(root, options = {}) {
     loadMock,
     loadOfflineBundleText,
     renderSnapshot,
+    setStatusMessage,
     connectSse,
     destroy,
     getTracker: () => tracker,

@@ -8,6 +8,10 @@ import {
   normalizeFairPlayRows,
   normalizeTuningRows,
 } from './l121_live_adapter.js';
+import {
+  CONTRACT_FAMILIES,
+  normalizeForensicsPayload,
+} from '../l121_forensics_normalizer.js';
 
 const STAGES = [
   '城镇·科尔迪斯广场',
@@ -278,25 +282,107 @@ export class MockFeedController {
   }
 }
 
-export function parseForensicsBundle(rawText) {
-  const parsed = JSON.parse(rawText);
-  let rawFairplay = [];
-  if (Array.isArray(parsed.fairplay)) {
-    rawFairplay = parsed.fairplay;
-  } else if (Array.isArray(parsed.rows)) {
-    rawFairplay = parsed.rows;
+function mapPolicyToTuning(policySnapshot) {
+  const base = normalizeTuningRows([]);
+  if (!policySnapshot || typeof policySnapshot !== 'object') {
+    return base;
   }
-  const fairplayRows = normalizeFairPlayRows(rawFairplay);
+  return {
+    observe: Number(policySnapshot.watch ?? policySnapshot.observe ?? base.observe),
+    correct: Number(policySnapshot.correct ?? base.correct),
+    quarantine: Number(policySnapshot.quarantine ?? base.quarantine),
+    suspend: Number(policySnapshot.suspend ?? base.suspend),
+    enforce: Number(policySnapshot.enforce ?? base.enforce),
+  };
+}
+
+function mapNormalizedTopology(normalized) {
+  const edges = normalized.fundTopologyEdges.map(e => ({
+    source: String(e.source || e.src || e.sourceAccountId || ''),
+    target: String(e.target || e.dst || e.targetAccountId || ''),
+    type: e.type || 'STAR_AGGREGATION',
+    amount: Number(e.amount || 0),
+  })).filter(e => e.source && e.target);
+  const nodeMap = new Map();
+  for (const n of normalized.fundTopologyNodes) {
+    const id = String(n.id || n.accountId || '');
+    if (id) {
+      nodeMap.set(id, {
+        id,
+        label: n.label || id,
+        role: n.role || 'ACCOUNT',
+        taint: Number(n.taint ?? n.taintRatio ?? 0),
+        gold: Number(n.gold ?? 0),
+      });
+    }
+  }
+  for (const edge of edges) {
+    for (const id of [edge.source, edge.target]) {
+      if (!nodeMap.has(id)) {
+        nodeMap.set(id, { id, label: id, role: 'ACCOUNT', taint: 0.5, gold: edge.amount });
+      }
+    }
+  }
+  return { nodes: Array.from(nodeMap.values()), edges };
+}
+
+function mapRiskLevelToVerdict(riskLevel) {
+  if (riskLevel === 'CRITICAL') {
+    return 'AUTO_SUSPEND';
+  }
+  if (riskLevel === 'HIGH') {
+    return 'QUARANTINE';
+  }
+  return 'OBSERVE';
+}
+
+function projectFairplayRows(normalized) {
+  if (normalized.signals.length > 0) {
+    return normalizeFairPlayRows(normalized.signals);
+  }
+  if (normalized.contractFamily === CONTRACT_FAMILIES.L116_RISK_REPORT_V1 && normalized.accounts.length > 0) {
+    return normalized.accounts.map((acc, idx) => ({
+      id: idx + 1,
+      at: Math.trunc((normalized.exportedAtMs || 0) / 1000),
+      owner: acc.accountId,
+      category: (acc.matchedOperators && acc.matchedOperators[0]) || 'RMT_RISK',
+      family: 'ECONOMY',
+      observed: acc.taintedGold,
+      allowance: acc.totalGold,
+      hard: acc.riskLevel === 'CRITICAL' || acc.riskLevel === 'HIGH',
+      score: acc.riskScore,
+      verdict: mapRiskLevelToVerdict(acc.riskLevel),
+      previous: null,
+      digest: null,
+      detail: null,
+      chainContinuity: 'PARTIAL_DB_FALLBACK',
+      sourceShape: 'l116.risk-report.v1',
+    }));
+  }
+  return [];
+}
+
+export function parseForensicsBundle(rawText) {
+  const normalized = normalizeForensicsPayload(rawText);
+  const fairplayRows = projectFairplayRows(normalized);
+  const topology = mapNormalizedTopology(normalized);
   return {
     mode: 'mock',
-    live: parsed.live || null,
-    world: Array.isArray(parsed.world) ? parsed.world : [],
-    worldCapped: Array.isArray(parsed.world) && parsed.world.length >= 200,
+    contractFamily: normalized.contractFamily,
+    sourceSchemaVersion: normalized.sourceSchemaVersion,
+    contractLabel: normalized.contractLabel,
+    chainVerifiable: normalized.chainVerifiable,
+    warnings: normalized.warnings,
+    accounts: normalized.accounts,
+    forensicsModules: normalized.forensicsModules,
+    live: null,
+    world: [],
+    worldCapped: false,
     fairplay: fairplayRows,
     fairplayDenied: false,
-    bans: Array.isArray(parsed.bans) ? parsed.bans : [],
-    tuning: Array.isArray(parsed.tuning) ? normalizeTuningRows(parsed.tuning) : normalizeTuningRows([]),
-    topology: parsed.topology || buildInitialTopology(),
+    bans: normalized.bans,
+    tuning: mapPolicyToTuning(normalized.policySnapshot),
+    topology,
     telemetry: {
       source: 'offline_forensics_bundle',
       gcPauseP99Ms: null,

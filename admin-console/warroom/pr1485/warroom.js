@@ -337,7 +337,10 @@ function bindWarroomControls(ctx) {
       setText($('btn-mock-pause'), '继续回放');
       ctx.state.mode = 'mock';
       ctx.applySnapshot(bundle);
-      ctx.setStatus({ level: 'info', message: `已加载离线取证包：${file.name}（${bundle.fairplay.length} 条证据）` });
+      ctx.setStatus({
+        level: 'info',
+        message: `已加载离线取证包：${file.name} [${bundle.contractLabel || bundle.sourceSchemaVersion}]（${bundle.fairplay.length} 条记录，${bundle.topology.edges.length} 条边）`,
+      });
     } catch (err) {
       ctx.setStatus({ level: 'error', message: `离线取证包解析失败：${err.message}` });
     }

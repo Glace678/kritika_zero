@@ -4,6 +4,7 @@
 // 【验证入口】在浏览器切换 MOCK / OFFLINE 模式或执行 node --test admin-console/warroom/test_warroom.mjs。
 
 import { buildCapabilityMatrix, computeWorldTruncated } from './l121_live_adapter.js';
+import { CONTRACT_FAMILIES, normalizeForensicsPayload } from '../l121_forensics_normalizer.js';
 
 const MOCK_STAGES = [
   'village_wind_valley',
@@ -115,47 +116,95 @@ export function createMockSnapshot(tick = 0) {
   };
 }
 
-export function parseOfflineBundle(rawText, fileName = 'bundle.json') {
-  const parsed = JSON.parse(rawText);
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('取证包格式无效：顶层必须为 JSON 对象');
+function policyToTuningRows(policySnapshot) {
+  if (!policySnapshot || typeof policySnapshot !== 'object') {
+    return [];
   }
-  const live = Array.isArray(parsed.live) ? parsed.live[0] : parsed.live;
-  const world = Array.isArray(parsed.world) ? parsed.world : [];
-  const fairplay = Array.isArray(parsed.fairplay) ? parsed.fairplay : [];
-  const bans = Array.isArray(parsed.bans) ? parsed.bans : [];
-  const tuning = Array.isArray(parsed.tuning) ? parsed.tuning : [];
-  const telemetry = Array.isArray(parsed.telemetry) ? parsed.telemetry : [];
-  const role = parsed.role || 'GM_OPERATOR';
+  return Object.entries(policySnapshot)
+    .filter(([, val]) => typeof val === 'number' || typeof val === 'string')
+    .map(([key, val]) => ({ key, default: val }));
+}
+
+function projectOfflineFairplay(normalized) {
+  if (normalized.signals.length > 0) {
+    return normalized.signals.map((sig, idx) => ({
+      id: sig.id ?? idx + 1,
+      at: sig.at,
+      owner: sig.owner,
+      category: sig.category || sig.kind || 'UNKNOWN',
+      score: sig.score ?? 0,
+      verdict: sig.verdict || 'OBSERVE',
+      detail: sig.detail || '',
+      previous: sig.previous ?? null,
+      digest: sig.digest ?? null,
+    }));
+  }
+  if (normalized.contractFamily === CONTRACT_FAMILIES.L116_RISK_REPORT_V1 && normalized.accounts.length > 0) {
+    return normalized.accounts.map((acc, idx) => ({
+      id: idx + 1,
+      at: normalized.exportedAtMs || 0,
+      owner: acc.accountId,
+      category: (acc.matchedOperators && acc.matchedOperators[0]) || 'RMT_RISK',
+      score: acc.riskScore,
+      verdict: acc.riskLevel,
+      detail: `taintRatio=${acc.taintRatio}, taintedGold=${acc.taintedGold}/${acc.totalGold}`,
+      previous: null,
+      digest: null,
+    }));
+  }
+  return [];
+}
+
+export function parseOfflineBundle(rawText, fileName = 'bundle.json') {
+  const normalized = normalizeForensicsPayload(rawText);
+  const fairplay = projectOfflineFairplay(normalized);
+  const bans = normalized.bans.map((b) => ({
+    owner: b.targetValue || b.owner || '',
+    reason: b.reason || '',
+    active: Boolean(b.active),
+    at: b.createdAt || 0,
+  }));
+  const tuning = policyToTuningRows(normalized.policySnapshot);
+  const telemetry = normalized.telemetryReport ? [normalized.telemetryReport] : [];
+  const role = 'GM_OPERATOR';
   const caps = buildCapabilityMatrix(role);
 
   return {
     status: 'OFFLINE_REPLAY',
-    statusDetail: '取证包回放：' + fileName,
+    statusDetail: `取证包回放：${fileName}（${normalized.contractLabel}）`,
     meshRole: 'OFFLINE',
+    contractFamily: normalized.contractFamily,
+    sourceSchemaVersion: normalized.sourceSchemaVersion,
+    contractLabel: normalized.contractLabel,
+    chainVerifiable: normalized.chainVerifiable,
+    warnings: normalized.warnings,
+    accounts: normalized.accounts,
+    fundTopologyNodes: normalized.fundTopologyNodes,
+    fundTopologyEdges: normalized.fundTopologyEdges,
+    forensicsModules: normalized.forensicsModules,
     session: {
-      user: parsed.user || 'forensic-replay',
+      user: 'forensic-replay',
       role,
       expires: null,
       mode: 'offline-bundle',
     },
     capabilities: caps,
-    live: live || null,
-    views: { live: live ? [live] : [], world, fairplay, bans, tuning, telemetry },
+    live: null,
+    views: { live: [], world: [], fairplay, bans, tuning, telemetry },
     viewStates: {
-      live: { status: live ? 'READY' : 'EMPTY', reason: null },
+      live: { status: 'EMPTY', reason: null },
       world: { status: 'READY', reason: null },
       fairplay: { status: 'READY', reason: null },
       bans: { status: 'READY', reason: null },
       tuning: { status: 'READY', reason: null },
       telemetry: { status: 'READY', reason: null },
     },
-    worldTruncated: computeWorldTruncated(world, live),
+    worldTruncated: computeWorldTruncated([], null),
     frameCount: 0,
-    lastSignalRevision: live && live.signalRevision !== undefined ? live.signalRevision : null,
+    lastSignalRevision: null,
     remainingSec: null,
     expiringSoon: false,
     pollDelayMs: 0,
-    updatedAt: parsed.at ? parsed.at * 1000 : Date.now(),
+    updatedAt: normalized.exportedAtMs || Date.now(),
   };
 }

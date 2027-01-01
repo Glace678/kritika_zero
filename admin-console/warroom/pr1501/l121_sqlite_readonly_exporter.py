@@ -20,13 +20,14 @@ REQUIRED_TABLES = (
 )
 
 
-def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
+def open_readonly_sqlite(db_path: Path, immutable: bool = False) -> sqlite3.Connection:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"SQLite file not found: {resolved}")
     encoded = quote(resolved.as_posix(), safe="/:")
-    uri = f"file:{encoded}?mode=ro&immutable=1"
+    uri = f"file:{encoded}?mode=ro&immutable=1" if immutable else f"file:{encoded}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
+    conn.execute("PRAGMA query_only = ON;")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -168,8 +169,8 @@ def fetch_bans(conn: sqlite3.Connection, tables: set[str]) -> list[dict]:
     ]
 
 
-def export_readonly_bundle(db_path: Path) -> dict:
-    conn = open_readonly_sqlite(db_path)
+def export_readonly_bundle(db_path: Path, immutable: bool = False) -> dict:
+    conn = open_readonly_sqlite(db_path, immutable=immutable)
     try:
         tables = fetch_existing_tables(conn)
         missing_tables = [name for name in REQUIRED_TABLES if name not in tables]
@@ -188,6 +189,7 @@ def export_readonly_bundle(db_path: Path) -> dict:
             "kind": "sqlite_readonly_snapshot",
             "dbPath": db_path.name,
             "readOnly": True,
+            "immutableMode": bool(immutable),
             "exportedBy": "l121_sqlite_readonly_exporter.py",
             "missingTables": missing_tables,
         },
@@ -216,12 +218,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--db", required=True, type=Path, help="Path to SQLite snapshot file")
     parser.add_argument("--out", required=True, type=Path, help="Output JSON bundle path")
+    parser.add_argument(
+        "--immutable",
+        action="store_true",
+        default=False,
+        help="Open static offline snapshot with immutable=1 (skips WAL/SHM; do not use on live WAL DBs)",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    bundle = export_readonly_bundle(args.db)
+    bundle = export_readonly_bundle(args.db, immutable=args.immutable)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0
