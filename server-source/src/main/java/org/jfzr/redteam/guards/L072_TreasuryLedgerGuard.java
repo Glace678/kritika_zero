@@ -86,16 +86,21 @@ public final class L072_TreasuryLedgerGuard {
     if (!PvpMatchService.hasTable(conn, "game_character")) {
       return;
     }
-    String sql = "SELECT gold, dia FROM game_character WHERE id = ?";
+    if (addGold > 0L) {
+      assertCurrencyHeadroom(conn, characterId, "gold", addGold);
+    }
+    if (addDia > 0L) {
+      assertCurrencyHeadroom(conn, characterId, "dia", addDia);
+    }
+  }
+
+  private static void assertCurrencyHeadroom(
+      Connection conn, int characterId, String column, long add) throws SQLException {
+    String sql = "SELECT " + column + " FROM game_character WHERE id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return;
-        }
-        long currentGold = rs.getLong(1);
-        long currentDia = rs.getLong(2);
-        if (wouldOverflowInt32(currentGold, addGold) || wouldOverflowInt32(currentDia, addDia)) {
+        if (rs.next() && wouldOverflowInt32(rs.getLong(1), add)) {
           throw new BusinessRejectionException("WALLET_OVERFLOW");
         }
       }
@@ -104,17 +109,40 @@ public final class L072_TreasuryLedgerGuard {
 
   public static void recordBossSummonGoldSink(
       Connection conn, int characterId, long cost, long goldAfter) throws SQLException {
+    String requestKey = "guild:boss:summon:" + characterId + ":" + cost + ":" + UUID.randomUUID();
+    recordGuildGoldSink(
+        conn,
+        GuildExpeditionService.OP_SUMMON_GUILD_BOSS,
+        requestKey,
+        characterId,
+        BOSS_SUMMON_SINK,
+        cost,
+        goldAfter);
+  }
+
+  public static void recordGuildGoldSink(
+      Connection conn,
+      int opcode,
+      String requestKey,
+      long characterId,
+      String sink,
+      long cost,
+      long goldAfter) throws SQLException {
     Objects.requireNonNull(conn, "conn");
     if (cost <= 0L) {
       return;
     }
-    if (characterId <= 0 || cost > Integer.MAX_VALUE || goldAfter < 0L) {
-      throw new BusinessRejectionException("Invalid boss summon ledger entry");
+    if (characterId <= 0L || cost > Integer.MAX_VALUE || goldAfter < 0L) {
+      throw new BusinessRejectionException("Invalid guild gold sink ledger entry");
     }
-    String requestKey = "guild:boss:summon:" + characterId + ":" + cost + ":" + UUID.randomUUID();
-    var ledger = new UnifiedGameLedgerRepository(
-        conn, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, requestKey);
-    ledger.consume(characterId, BOSS_SUMMON_SINK, "GOLD", 0L, cost, goldAfter);
+    if (sink == null || sink.isBlank()) {
+      throw new BusinessRejectionException("Invalid guild gold sink metadata");
+    }
+    String effectiveKey = (requestKey != null && !requestKey.isBlank())
+        ? requestKey
+        : "guild:sink:" + sink + ":" + characterId + ":" + cost + ":" + UUID.randomUUID();
+    var ledger = new UnifiedGameLedgerRepository(conn, opcode, effectiveKey);
+    ledger.consume(characterId, sink, "GOLD", 0L, cost, goldAfter);
   }
 
   public static void recordGuildRewardGrant(

@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.GuildSync;
@@ -81,11 +82,15 @@ public final class L005GuildSkillDispatcher {
     ensureLifecycleSchemaCommitted(dao);
     TxOutcome outcome = dao.runAtomic(true, conn -> executeInTx(conn, characterId, op, args));
     applyOverrides(op, account, outcome.result(), overrides);
+    if (outcome.goldDebited()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
     emitPushAndSync(context, session, op, outcome, pushSink);
   }
 
   private record TxOutcome(
-      GuildDao.SkillLifecycleResult result, long guildOid, String skillId, int skillLevel) {}
+      GuildDao.SkillLifecycleResult result, long guildOid, String skillId, int skillLevel,
+      boolean goldDebited) {}
 
   private static TxOutcome executeInTx(
       Connection conn, int characterId, int op, List<String> args) throws SQLException {
@@ -94,7 +99,7 @@ public final class L005GuildSkillDispatcher {
     String skillArg = targetArg(args);
     GuildDao.SkillLifecycleResult res = dispatchSkillOp(conn, characterId, op, reqGuild, skillArg, args, nowMs);
     if (res.result() != 0) {
-      return new TxOutcome(res, 0L, skillArg, 0);
+      return new TxOutcome(res, 0L, skillArg, 0, false);
     }
     GuildDao.ActorGuild actor = GuildDao.loadActorGuild(conn, characterId);
     long guildOid = actor == null ? 0L : actor.oid();
@@ -102,7 +107,11 @@ public final class L005GuildSkillDispatcher {
     if (op == GuildExpeditionService.OP_LEARN_GUILD_SKILL && guildOid > 0L) {
       level = readSkillLevel(conn, guildOid, skillArg);
     }
-    return new TxOutcome(res, guildOid, skillArg, level);
+    boolean goldDebited = (op == GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION
+        && GuildDao.skillExtendGoldCost(conn) > 0L)
+        || (op == GuildExpeditionService.OP_RESET_GUILD_SKILL
+            && GuildDao.skillResetGoldCost(conn) > 0L);
+    return new TxOutcome(res, guildOid, skillArg, level, goldDebited);
   }
 
   private static GuildDao.SkillLifecycleResult dispatchSkillOp(
