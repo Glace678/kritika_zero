@@ -219,7 +219,17 @@ public final class Phase8EconomyCodec {
     if (packet.opcode() != 0xDAFF) {
       throw new IllegalArgumentException("Wrong Reidentify opcode");
     }
+    return parseReidentifyPayload(packet);
+  }
 
+  public static ReidentifyRequest readReidentifyAllInOne(Packet packet) {
+    if (packet.opcode() != 0xD73C) {
+      throw new IllegalArgumentException("Wrong ReidentifyAllInOne opcode");
+    }
+    return parseReidentifyPayload(packet);
+  }
+
+  private static ReidentifyRequest parseReidentifyPayload(Packet packet) {
     var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 18, 4096));
     String itemId = QuestCodec.readString(packetReader);
     String protectorId = QuestCodec.readString(packetReader);
