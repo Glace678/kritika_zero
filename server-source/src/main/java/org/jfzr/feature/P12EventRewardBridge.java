@@ -17,6 +17,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.redteam.guards.L073_EventRewardLedgerGuard;
 
 final class P12EventRewardBridge {
   record RewardBundleSync(
@@ -112,34 +113,43 @@ final class P12EventRewardBridge {
 
   static boolean grantGoldStrictInTx(Connection connection, int characterId, long goldDelta)
       throws SQLException {
+    return applyGoldStrictInTx(connection, characterId, goldDelta) >= 0L;
+  }
+
+  static boolean grantGoldStrictInTx(
+      Connection connection,
+      int characterId,
+      long goldDelta,
+      int opcode,
+      String sourceTag,
+      String requestKey)
+      throws SQLException {
+    long balanceAfter = applyGoldStrictInTx(connection, characterId, goldDelta);
+    if (balanceAfter < 0L) {
+      return false;
+    }
+    boolean recorded =
+        L073_EventRewardLedgerGuard.recordEventRewardGoldLedger(
+            connection, characterId, opcode, sourceTag, requestKey, goldDelta, balanceAfter);
+    L073_EventRewardLedgerGuard.requireLedgerRecorded(goldDelta, recorded);
+    return true;
+  }
+
+  private static long applyGoldStrictInTx(Connection connection, int characterId, long goldDelta)
+      throws SQLException {
     if (goldDelta < 0L) {
       throw new BusinessRejectionException("invalid negative event gold reward: " + goldDelta);
     }
     if (goldDelta == 0L) {
-      return false;
+      return -1L;
     }
     requireStockCharacterInTx(connection, characterId);
     if (TradeModels.columnExists(connection, "game_character", "dia")
         && TradeModels.columnExists(connection, "game_character", "updated_at")) {
-      StockLedgerRows.adjustCharacterWallet(connection, characterId, goldDelta, 0L);
-      return true;
+      return StockLedgerRows.adjustCharacterWallet(connection, characterId, goldDelta, 0L)[0];
     }
-    if (goldDelta > Integer.MAX_VALUE) {
-      throw new BusinessRejectionException("wallet ceiling exceeded for event reward");
-    }
-    long ceiling = Integer.MAX_VALUE - goldDelta;
-    String sql =
-        "UPDATE game_character SET gold = gold + ? "
-            + "WHERE id = ? AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, goldDelta);
-      stmt.setInt(2, characterId);
-      stmt.setLong(3, ceiling);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("wallet ceiling exceeded for event reward");
-      }
-      return true;
-    }
+    return L073_EventRewardLedgerGuard.applyCharacterGoldDeltaStrict(
+        connection, characterId, goldDelta);
   }
 
   static RewardBundleSync grantRewardBundleStrictInTx(
@@ -154,6 +164,27 @@ final class P12EventRewardBridge {
       throw new BusinessRejectionException("invalid negative event reward bundle");
     }
     boolean goldUpdated = grantGoldStrictInTx(connection, characterId, goldDelta);
+    List<FeatureDb.InventoryChange> changes =
+        grantRewardItemChangesInTx(connection, characterId, itemId, itemCount, null, fullMessage);
+    return new RewardBundleSync(goldUpdated, changes, toAcquiredSlots(changes));
+  }
+
+  static RewardBundleSync grantRewardBundleStrictInTx(
+      Connection connection,
+      int characterId,
+      long goldDelta,
+      String itemId,
+      int itemCount,
+      String fullMessage,
+      int opcode,
+      String sourceTag,
+      String requestKey)
+      throws SQLException {
+    if (goldDelta < 0L || itemCount < 0) {
+      throw new BusinessRejectionException("invalid negative event reward bundle");
+    }
+    boolean goldUpdated =
+        grantGoldStrictInTx(connection, characterId, goldDelta, opcode, sourceTag, requestKey);
     List<FeatureDb.InventoryChange> changes =
         grantRewardItemChangesInTx(connection, characterId, itemId, itemCount, null, fullMessage);
     return new RewardBundleSync(goldUpdated, changes, toAcquiredSlots(changes));

@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -25,6 +26,8 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L073_EventRewardLedgerGuard;
+import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 
 /** Social and ranking activity event handlers for Wave 5 (0xD347, 0x69A9, 0x1B0B, 0x6326). */
@@ -73,6 +76,15 @@ public final class P12SocialActivityEventService {
         created_at INTEGER NOT NULL)""";
 
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
+  private static final ConcurrentHashMap<Integer, Long> VILLAGE_ENTRY_MS = new ConcurrentHashMap<>();
+
+  public static void recordVillageEntry(int characterId, long enteredAtMs) {
+    if (characterId > 0 && enteredAtMs > 0L) {
+      VILLAGE_ENTRY_MS.put(characterId, enteredAtMs);
+    }
+  }
+
+  public static void clearVillageEntry(int characterId) { VILLAGE_ENTRY_MS.remove(characterId); }
 
   public record PowerRankEntry(int rank, int characterId, String name, int level, long power) {}
 
@@ -113,6 +125,16 @@ public final class P12SocialActivityEventService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    return handle(stateDao, characterId, null, opcode, packet, overrides);
+  }
+
+  public static boolean handle(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     long nowMillis = System.currentTimeMillis();
     if (opcode == P12EventSessionService.OP_EVENT_POWER_RANKING) {
       handlePowerRanking(stateDao, characterId, packet, overrides, nowMillis);
@@ -123,7 +145,8 @@ public final class P12SocialActivityEventService {
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_PARKING_VILLAGE) {
-      handleParkingVillage(stateDao, characterId, packet, overrides, nowMillis);
+      long enteredAtMs = resolveVillageEntryMs(characterId, clientSession);
+      handleParkingVillage(stateDao, characterId, packet, overrides, nowMillis, enteredAtMs);
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND) {
@@ -131,6 +154,15 @@ public final class P12SocialActivityEventService {
       return true;
     }
     return false;
+  }
+
+  private static long resolveVillageEntryMs(int characterId, Session clientSession) {
+    Long recorded = VILLAGE_ENTRY_MS.get(characterId);
+    if (recorded != null && recorded > 0L) {
+      return recorded;
+    }
+    return clientSession != null && clientSession.connectedAt() != null
+        ? clientSession.connectedAt().toEpochMilli() : 0L;
   }
 
   static void handlePowerRanking(
@@ -176,13 +208,19 @@ public final class P12SocialActivityEventService {
   }
 
   static void handleParkingVillage(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Packet packet,
-      Map<String, Object> overrides,
-      long nowMillis) {
+      P12WaveStateDao stateDao, int characterId, Packet packet,
+      Map<String, Object> overrides, long nowMillis) {
+    handleParkingVillage(
+        stateDao, characterId, packet, overrides, nowMillis, resolveVillageEntryMs(characterId, null));
+  }
+
+  static void handleParkingVillage(
+      P12WaveStateDao stateDao, int characterId, Packet packet,
+      Map<String, Object> overrides, long nowMillis, long enteredAtMs) {
     SocialBody.require(characterId > 0 && packet != null, "invalid parking village actor");
-    int stayMinutes = parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    int stayMinutes = L073_EventRewardLedgerGuard.computeAuthoritativeStayMinutes(
+        enteredAtMs, nowMillis, L073_EventRewardLedgerGuard.MIN_AUTHORITATIVE_STAY_MINUTES);
     requireActive(stateDao, EVENT_KEY_PARKING_VILLAGE, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
@@ -333,8 +371,10 @@ public final class P12SocialActivityEventService {
         throw new BusinessRejectionException("parking village reward already claimed today");
       }
     }
+    String requestKey = "l073:0x1B0B:" + characterId + ":" + businessDay;
     return deliverActivityRewardInTx(
-        connection, characterId, REWARD_ITEM_PARKING_VILLAGE, 1, PARKING_VILLAGE_GOLD_REWARD);
+        connection, characterId, REWARD_ITEM_PARKING_VILLAGE, 1, PARKING_VILLAGE_GOLD_REWARD,
+        P12EventSessionService.OP_EVENT_PARKING_VILLAGE, "event_parking_village", requestKey);
   }
 
   private static RewardSync recommendFriendInTx(
@@ -365,8 +405,10 @@ public final class P12SocialActivityEventService {
         throw new BusinessRejectionException("account already used friend recommendation");
       }
     }
+    String requestKey = "l073:0x6326:" + actor.accountId() + ":" + characterId;
     return deliverActivityRewardInTx(
-        connection, characterId, REWARD_ITEM_RECOMMEND_FRIEND, 1, RECOMMEND_FRIEND_GOLD_REWARD);
+        connection, characterId, REWARD_ITEM_RECOMMEND_FRIEND, 1, RECOMMEND_FRIEND_GOLD_REWARD,
+        P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND, "event_recommend_friend", requestKey);
   }
 
   private static ActorRow findCharacterById(Connection connection, int characterId)
@@ -400,16 +442,13 @@ public final class P12SocialActivityEventService {
   }
 
   private static RewardSync deliverActivityRewardInTx(
-      Connection connection, int characterId, String itemId, int count, long goldReward)
+      Connection connection, int characterId, String itemId, int count, long goldReward,
+      int opcode, String sourceTag, String requestKey)
       throws SQLException {
     P12EventRewardBridge.RewardBundleSync granted =
         P12EventRewardBridge.grantRewardBundleStrictInTx(
-            connection,
-            characterId,
-            goldReward,
-            itemId,
-            count,
-            "inventory full for activity reward");
+            connection, characterId, goldReward, itemId, count,
+            "inventory full for activity reward", opcode, sourceTag, requestKey);
     return new RewardSync(granted.goldUpdated(), granted.changes());
   }
 

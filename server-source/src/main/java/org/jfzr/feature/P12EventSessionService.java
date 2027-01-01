@@ -418,7 +418,7 @@ public final class P12EventSessionService {
               .handleSchoolAttendance(stateDao, characterId, clientSession, packet, overrides);
           return;
         }
-        handleEvent(stateDao, characterId, opcode, packet, overrides);
+        handleEvent(stateDao, characterId, clientSession, opcode, packet, overrides);
         return;
       }
       // 两种 SimplePlayerInfo 均为单个 PlayerId 上报，非角色选择、授权或授奖命令。
@@ -929,13 +929,16 @@ public final class P12EventSessionService {
   private static void handleEvent(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (handleEventAttendanceAndBingo(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleEventAttendanceAndBingo(
+        stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
-    if (handleEventGachaAndMinigames(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleEventGachaAndMinigames(
+        stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
     if (P12OnTimeAndPeriodEventService.handleDefault(
@@ -949,6 +952,7 @@ public final class P12EventSessionService {
   private static boolean handleEventAttendanceAndBingo(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -967,12 +971,14 @@ public final class P12EventSessionService {
           .handleFatigueEvent(stateDao, characterId, packet, overrides);
       return true;
     }
-    return P12SocialActivityEventService.handle(stateDao, characterId, opcode, packet, overrides);
+    return P12SocialActivityEventService.handle(
+        stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   private static boolean handleEventGachaAndMinigames(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -1021,11 +1027,13 @@ public final class P12EventSessionService {
       return true;
     }
     if (opcode == OP_EVENT_MINIGAME_PLAY) {
-      P12MinigameEventService.handleMiniGamePlay(stateDao, characterId, packet, overrides);
+      P12MinigameEventService.handleMiniGamePlay(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_MINIGAME_REWARD) {
-      P12MinigameEventService.handleMiniGameReward(stateDao, characterId, packet, overrides);
+      P12MinigameEventService.handleMiniGameReward(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_EVENT_KRIPET_EXP) {
