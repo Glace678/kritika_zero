@@ -51,8 +51,12 @@ public final class L130CharacterSoftDeleteCollisionTest {
     require(dao.markDeleted(login, "HeroA"), "markDeleted old HeroA failed");
     require(dao.isDeletePending(login, "HeroA"), "old HeroA must be pending before recreate");
 
-    CharacterDao.Character newRole = dao.create(accId, 1, "HeroA", 2);
-    require(newRole != null && newRole.slot() == 1, "create new HeroA in slot 1 failed");
+    require(
+        dao.create(accId, 1, "HeroA", 2) == null,
+        "recreating HeroA on same account during delete grace period must be rejected");
+    CharacterDao.Character newRole =
+        insertLegacyActiveCharacter(db, dao, accId, 1, "HeroA", 2);
+    require(newRole != null && newRole.slot() == 1, "seed legacy active HeroA in slot 1 failed");
     require(newRole.id() != oldRole.id(), "new HeroA must have distinct id");
 
     assertActivePreferred(dao, login, "HeroA", newRole.id(), 1, "low-slot soft-deleted collision");
@@ -86,8 +90,12 @@ public final class L130CharacterSoftDeleteCollisionTest {
     require(oldRole != null && oldRole.slot() == 2, "create old HeroHigh in slot 2 failed");
     require(dao.markDeleted(login, "HeroHigh"), "markDeleted old HeroHigh failed");
 
-    CharacterDao.Character newRole = dao.create(accId, 0, "HeroHigh", 3);
-    require(newRole != null && newRole.slot() == 0, "create new HeroHigh in slot 0 failed");
+    require(
+        dao.create(accId, 0, "HeroHigh", 3) == null,
+        "recreating HeroHigh on same account during delete grace period must be rejected");
+    CharacterDao.Character newRole =
+        insertLegacyActiveCharacter(db, dao, accId, 0, "HeroHigh", 3);
+    require(newRole != null && newRole.slot() == 0, "seed legacy active HeroHigh in slot 0 failed");
     assertActivePreferred(dao, login, "HeroHigh", newRole.id(), 0, "high-slot soft-deleted collision");
 
     setDeleteAt(db, oldRole.id(), LocalDateTime.now().minusHours(1).toString());
@@ -159,6 +167,30 @@ public final class L130CharacterSoftDeleteCollisionTest {
     require(
         dao.deleteRemainingSeconds(login, name) == 0L,
         label + ": active row remaining seconds must be 0");
+  }
+
+  private static CharacterDao.Character insertLegacyActiveCharacter(
+      Database db, CharacterDao dao, long accountId, int slot, String name, int classId)
+      throws SQLException {
+    String sql =
+        "INSERT INTO game_character(account_id, slot_index, name, class_id, level, exp, gold, dia,"
+            + " created_at, updated_at) VALUES (?, ?, ?, ?, 1, 0, 0, 0, ?, ?) RETURNING id";
+    String now = LocalDateTime.now().toString();
+    long id;
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setInt(2, slot);
+      ps.setString(3, name);
+      ps.setInt(4, classId);
+      ps.setString(5, now);
+      ps.setString(6, now);
+      try (var rows = ps.executeQuery()) {
+        require(rows.next(), "legacy active character insert must return id");
+        id = rows.getLong(1);
+      }
+    }
+    return dao.findById(id);
   }
 
   private static void setDeleteAt(Database db, long charId, String deleteAt) throws SQLException {

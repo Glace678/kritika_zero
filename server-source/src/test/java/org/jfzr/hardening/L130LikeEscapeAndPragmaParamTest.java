@@ -189,6 +189,7 @@ public final class L130LikeEscapeAndPragmaParamTest {
 
   @SuppressWarnings("unchecked")
   private static void verifySessionValuesPragmaParam(Connection db) throws Exception {
+    SessionValuesDao.ensureSecondPasswordSchema(db);
     var outcome = SessionValuesDao.createSecondPassword(db, 500L, "1234", 1_700_000_000_000L);
     check(outcome.success(), "createSecondPassword should succeed via parameterized tableColumns");
 
