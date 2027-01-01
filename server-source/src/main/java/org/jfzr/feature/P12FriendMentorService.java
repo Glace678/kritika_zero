@@ -122,6 +122,7 @@ public final class P12FriendMentorService {
 
   public static final int BREAK_REQUEST_NEGOTIATE = 1;
   public static final int BREAK_REQUEST_FORCE = 2;
+  public static final int S2C_PLAYER_INFO_CHANGE = 9317;
   public static final int S2C_TOTAL_MENTORING_INFO_CHANGE = 48288;
   public static final int S2C_OPPONENT_MENTORING_BREAK_DENIED = 57063;
   public static final int MAX_MENTOR_TITLE_LENGTH = 100;
@@ -514,7 +515,7 @@ public final class P12FriendMentorService {
         requestType == BREAK_REQUEST_NEGOTIATE || requestType == BREAK_REQUEST_FORCE,
         "invalid_break_request_type");
 
-    long penaltyMicros =
+    BreakOutcome outcome =
         stateDao.runAtomic(
             true,
             conn -> {
@@ -522,6 +523,8 @@ public final class P12FriendMentorService {
               long now = nowEpochSecond();
               ActiveBreakTarget target = findActiveBreakTarget(conn, oid, targetId);
               SocialBody.require(target != null, "active_binding_not_found");
+              long peerId = target.mentorId() == oid ? target.apprenticeId() : target.mentorId();
+              boolean peerIsMentor = peerId == target.mentorId();
               if (requestType == BREAK_REQUEST_NEGOTIATE) {
                 SocialBody.require(
                     target.breakRequesterId() == 0 || target.breakExpiresAt() <= now,
@@ -538,7 +541,7 @@ public final class P12FriendMentorService {
                         now,
                         target.bindingId());
                 SocialBody.require(updated == 1, "active_binding_not_found");
-                return 0L;
+                return new BreakOutcome(peerId, target.bindingId(), expiresAt, 0L, peerIsMentor);
               }
               int updated =
                   exec(
@@ -564,10 +567,20 @@ public final class P12FriendMentorService {
               long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
               recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
               recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
-              return toAppleMicros(penaltyExpireAt);
+              return new BreakOutcome(
+                  peerId, target.bindingId(), 0L, toAppleMicros(penaltyExpireAt), peerIsMentor);
             });
     overrides.put("RequestType", requestType);
-    overrides.put("PenaltyExpireTime", penaltyMicros);
+    overrides.put("PenaltyExpireTime", outcome.penaltyMicros());
+    if (requestType == BREAK_REQUEST_NEGOTIATE) {
+      emitPush(
+          outcome.peerId(),
+          S2C_TOTAL_MENTORING_INFO_CHANGE,
+          buildNegotiateBreakFields(
+              outcome.peerIsMentor(), oid, outcome.bindingId(), outcome.breakExpiresAt()));
+    } else {
+      emitPush(outcome.peerId(), S2C_TOTAL_MENTORING_INFO_CHANGE, buildBrokenMentoringFields());
+    }
   }
 
   private static void handleMentorBreakAgree(
@@ -577,7 +590,7 @@ public final class P12FriendMentorService {
     boolean agree = body.bit();
     body.done();
 
-    long deniedRequesterId =
+    long requesterId =
         stateDao.runAtomic(
             true,
             conn -> {
@@ -600,7 +613,10 @@ public final class P12FriendMentorService {
                         now,
                         bindingId);
                 SocialBody.require(updated == 1, "active_binding_not_found");
-                return 0L;
+                long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
+                recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
+                recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
+                return target.breakRequesterId();
               }
               int updated =
                   exec(
@@ -613,8 +629,12 @@ public final class P12FriendMentorService {
               SocialBody.require(updated == 1, "active_binding_not_found");
               return target.breakRequesterId();
             });
-    if (!agree && deniedRequesterId > 0) {
-      emitPush(deniedRequesterId, S2C_OPPONENT_MENTORING_BREAK_DENIED, Map.of());
+    if (requesterId > 0) {
+      if (agree) {
+        emitPush(requesterId, S2C_TOTAL_MENTORING_INFO_CHANGE, buildBrokenMentoringFields());
+      } else {
+        emitPush(requesterId, S2C_OPPONENT_MENTORING_BREAK_DENIED, Map.of());
+      }
     }
   }
 
@@ -670,6 +690,40 @@ public final class P12FriendMentorService {
 
   private record ActiveBreakTarget(
       long bindingId, long mentorId, long apprenticeId, long breakRequesterId, long breakExpiresAt) {}
+
+  private record BreakOutcome(
+      long peerId, long bindingId, long breakExpiresAt, long penaltyMicros, boolean peerIsMentor) {}
+
+  record PartyStageClearOutcome(
+      int advanced, List<MentorGraduation.GraduatedPair> graduatedPairs) {}
+
+  private record CharacterWalletView(String name, long gold) {}
+
+  private record GraduationPushSnapshot(
+      CharacterWalletView mentor,
+      CharacterWalletView apprentice,
+      int mentorGraduatedCount,
+      boolean mentorHasActiveApprentice,
+      long graduatedAt) {}
+
+  private static Map<String, Object> buildNegotiateBreakFields(
+      boolean peerIsMentor, long requesterId, long bindingId, long breakExpiresAt) {
+    return Map.of(
+        "Type_1", peerIsMentor ? "MENTOR" : "MENTEE",
+        "OidPlayer_11", requesterId,
+        "OidRequest_34", bindingId,
+        "OidPlayer_35", requesterId,
+        "ExpireDate_36", toAppleMicros(breakExpiresAt));
+  }
+
+  private static Map<String, Object> buildBrokenMentoringFields() {
+    return Map.of(
+        "Type_1", "NONE",
+        "OidPlayer_11", 0L,
+        "OidRequest_34", 0L,
+        "OidPlayer_35", 0L,
+        "ExpireDate_36", 0L);
+  }
 
   private static long readNonNegativeLong(SocialBody body, String reason) {
     long lo = Integer.toUnsignedLong(body.number());
@@ -1134,18 +1188,23 @@ public final class P12FriendMentorService {
 
   public static boolean onApprenticeLevelUp(
       P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
+    return P12SocialService.onApprenticeLevelUp(stateDao, apprenticeId, currentLevel);
+  }
+
+  static MentorGraduation.GraduatedPair onApprenticeLevelUpGraduated(
+      P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
     if (stateDao == null || apprenticeId <= 0 || currentLevel < MentorGraduation.GRADUATION_LEVEL) {
-      return false;
+      return null;
     }
     try {
-      return MentorGraduation.autoGraduateOnLevelUp(stateDao, apprenticeId, currentLevel);
+      return MentorGraduation.autoGraduateOnLevelUpWithPair(stateDao, apprenticeId, currentLevel);
     } catch (BusinessRejectionException rejected) {
       log.warn(
           "[mentor] auto-graduation deferred on level up apprentice={} level={} reason={}",
           apprenticeId,
           currentLevel,
           rejected.getMessage());
-      return false;
+      return null;
     }
   }
 
@@ -1154,17 +1213,131 @@ public final class P12FriendMentorService {
       Collection<Long> memberCharacterIds,
       int pointsDelta,
       String clearKey) {
+    return P12SocialService.onPartyStageCleared(
+        stateDao, memberCharacterIds, pointsDelta, clearKey);
+  }
+
+  static PartyStageClearOutcome onPartyStageClearedWithGraduations(
+      P12WaveStateDao stateDao,
+      Collection<Long> memberCharacterIds,
+      int pointsDelta,
+      String clearKey) {
     if (stateDao == null || memberCharacterIds == null || pointsDelta <= 0
         || clearKey == null || clearKey.isBlank()) {
-      return 0;
+      return new PartyStageClearOutcome(0, List.of());
     }
     List<Long> members = collectValidMembers(memberCharacterIds);
     if (members.size() < 2) {
-      return 0;
+      return new PartyStageClearOutcome(0, List.of());
     }
     String normalizedKey = clearKey.trim();
     return stateDao.runAtomic(
         true, conn -> advancePartyMilestones(conn, members, pointsDelta, normalizedKey));
+  }
+
+  static void emitGraduationPushes(
+      P12WaveStateDao stateDao, List<MentorGraduation.GraduatedPair> graduatedPairs) {
+    if (pushHook == null || stateDao == null || graduatedPairs == null || graduatedPairs.isEmpty()) {
+      return;
+    }
+    for (MentorGraduation.GraduatedPair pair : graduatedPairs) {
+      pushGraduatedPair(stateDao, pair);
+    }
+  }
+
+  private static void pushGraduatedPair(
+      P12WaveStateDao stateDao, MentorGraduation.GraduatedPair pair) {
+    try {
+      GraduationPushSnapshot snap =
+          stateDao.runAtomic(false, conn -> queryGraduationPushSnapshot(conn, pair));
+      long gradMicros = toAppleMicros(snap.graduatedAt());
+      if (snap.mentor() != null) {
+        emitGoldSync(pair.mentorId(), snap.mentor());
+        emitPush(
+            pair.mentorId(),
+            S2C_TOTAL_MENTORING_INFO_CHANGE,
+            Map.of(
+                "Type_1", snap.mentorHasActiveApprentice() ? "MENTOR" : "NONE",
+                "GraduateCount_6", snap.mentorGraduatedCount(),
+                "IsGraduated_7", false,
+                "OidPlayer_11", 0L,
+                "OidRequest_34", 0L,
+                "OidPlayer_35", 0L,
+                "ExpireDate_36", 0L,
+                "GraduateDateTime_37", gradMicros));
+      }
+      if (snap.apprentice() != null) {
+        String mentorName = snap.mentor() == null ? "" : snap.mentor().name();
+        emitGoldSync(pair.apprenticeId(), snap.apprentice());
+        emitPush(
+            pair.apprenticeId(),
+            S2C_TOTAL_MENTORING_INFO_CHANGE,
+            Map.of(
+                "Type_1", "NONE",
+                "IsGraduated_7", true,
+                "GraduateMentorName_8", mentorName,
+                "OidPlayer_11", 0L,
+                "OidRequest_34", 0L,
+                "OidPlayer_35", 0L,
+                "ExpireDate_36", 0L,
+                "GraduateDateTime_37", gradMicros));
+      }
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[mentor] post-graduation push failed binding={} mentor={} apprentice={}: {}",
+          pair.bindingId(),
+          pair.mentorId(),
+          pair.apprenticeId(),
+          failure.getMessage());
+    }
+  }
+
+  private static void emitGoldSync(long characterId, CharacterWalletView wallet) {
+    String goldText = Long.toString(Math.max(0L, wallet.gold()));
+    String oldGoldText = FeatureConfig.GOLD_MODE == 3 ? goldText : "";
+    emitPush(
+        characterId,
+        S2C_PLAYER_INFO_CHANGE,
+        Map.of(
+            "PlayerId", wallet.name(),
+            "Type", FeatureConfig.GOLD_TYPE,
+            "Value", goldText,
+            "OldValue", oldGoldText,
+            "CauseEnum", 12));
+  }
+
+  private static GraduationPushSnapshot queryGraduationPushSnapshot(
+      Connection conn, MentorGraduation.GraduatedPair pair) throws SQLException {
+    CharacterWalletView mentor = queryCharacterWallet(conn, pair.mentorId());
+    CharacterWalletView apprentice = queryCharacterWallet(conn, pair.apprenticeId());
+    int graduatedCount =
+        (int)
+            scalar(
+                conn,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? AND status='GRADUATED'",
+                pair.mentorId());
+    boolean hasActive =
+        scalar(
+                conn,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? AND status='ACTIVE'",
+                pair.mentorId())
+            > 0L;
+    return new GraduationPushSnapshot(mentor, apprentice, graduatedCount, hasActive, pair.graduatedAt());
+  }
+
+  private static CharacterWalletView queryCharacterWallet(Connection conn, long characterId)
+      throws SQLException {
+    String sql = "SELECT name, gold FROM game_character WHERE id=? AND delete_at IS NULL";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        String name = rs.getString(1);
+        return new CharacterWalletView(name == null ? "" : name, rs.getLong(2));
+      }
+    }
   }
 
   private static void tryLazyAutoGraduation(
@@ -1195,16 +1368,17 @@ public final class P12FriendMentorService {
     return new ArrayList<>(unique);
   }
 
-  private static int advancePartyMilestones(
+  private static PartyStageClearOutcome advancePartyMilestones(
       Connection conn, List<Long> members, int pointsDelta, String clearKey) throws SQLException {
     ensureMentorSchema(conn);
     MentorGraduation.ensureClaimSchema(conn);
     List<MentorBinding> bindings = queryActivePartyBindings(conn, members);
     if (bindings.isEmpty()) {
-      return 0;
+      return new PartyStageClearOutcome(0, List.of());
     }
     long now = Instant.now().getEpochSecond();
     int advanced = 0;
+    List<MentorGraduation.GraduatedPair> graduatedPairs = new ArrayList<>();
     for (MentorBinding binding : bindings) {
       int logged =
           exec(
@@ -1231,10 +1405,14 @@ public final class P12FriendMentorService {
       }
       advanced++;
       if ((long) binding.milestonePoints() + pointsDelta >= GRADUATION_POINTS) {
-        tryGraduateWithSavepoint(conn, binding.bindingId(), clearKey);
+        MentorGraduation.GraduatedPair graduated =
+            tryGraduateWithSavepoint(conn, binding.bindingId(), clearKey);
+        if (graduated != null) {
+          graduatedPairs.add(graduated);
+        }
       }
     }
-    return advanced;
+    return new PartyStageClearOutcome(advanced, List.copyOf(graduatedPairs));
   }
 
   private static List<MentorBinding> queryActivePartyBindings(Connection conn, List<Long> members)
@@ -1271,17 +1449,19 @@ public final class P12FriendMentorService {
     return out;
   }
 
-  private static void tryGraduateWithSavepoint(Connection conn, long bindingId, String clearKey)
-      throws SQLException {
+  private static MentorGraduation.GraduatedPair tryGraduateWithSavepoint(
+      Connection conn, long bindingId, String clearKey) throws SQLException {
     String savepoint = "mentor_grad_" + bindingId;
     try (Statement st = conn.createStatement()) {
       st.execute("SAVEPOINT " + savepoint);
     }
     try {
-      MentorGraduation.graduateInTransaction(conn, bindingId);
+      MentorGraduation.GraduatedPair graduated =
+          MentorGraduation.graduateInTransactionWithPair(conn, bindingId);
       try (Statement st = conn.createStatement()) {
         st.execute("RELEASE SAVEPOINT " + savepoint);
       }
+      return graduated;
     } catch (BusinessRejectionException rejected) {
       try (Statement st = conn.createStatement()) {
         st.execute("ROLLBACK TO SAVEPOINT " + savepoint);
@@ -1292,6 +1472,7 @@ public final class P12FriendMentorService {
           bindingId,
           clearKey,
           rejected.getMessage());
+      return null;
     }
   }
 

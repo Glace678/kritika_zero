@@ -1759,7 +1759,6 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "single-member party returns 0");
     long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
     check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
-    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
     long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
     long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
     check(
@@ -2318,8 +2317,13 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       check(
           pushEvents.contains("202:" + P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED),
           "BreakMentorAgreeRequest deny triggers OpponentMentoringBreakDenied push hook");
-      // Re-negotiate -> opponent agrees -> BROKEN with no penalty
+      // Re-negotiate -> opponent agrees -> BROKEN with no penalty, 24h unbind cooldown, and 48288 push
+      pushEvents.clear();
       decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, negotiateBreak, true);
+      check(
+          pushEvents.contains("201:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE),
+          "negotiate BreakMentor invokes TotalMentoringInfoChange push hook to opponent");
+      pushEvents.clear();
       callFriendSystem(
           dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), true);
       check(
@@ -2328,20 +2332,33 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       check(
           scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201,202)") == 0L,
           "negotiated break incurs no penalty");
+      check(
+          pushEvents.contains("202:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE),
+          "BreakMentorAgreeRequest agree triggers TotalMentoringInfoChange push hook to requester");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_cooldown WHERE character_id IN (201,202)") == 2L,
+          "BreakMentorAgreeRequest agree records 24h unbind cooldown for both sides");
 
-      // Re-register & re-bind, then force break -> writes p12_mentor_penalty and blocks during cooldown
+      // Re-register -> immediate re-apply during 24h cooldown is rejected; after cooldown expires, re-bind & force break
       long regId2 =
           ((Number) decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true).get("OidRegist"))
               .longValue();
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), false);
+      exec(db, "DELETE FROM p12_mentor_cooldown WHERE character_id IN (201,202)");
       long binding2 =
           ((Number) decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), true).get("OidApply"))
               .longValue();
       callFriendSystem(dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(binding2).u8(1).toByteArray(), true);
 
+      pushEvents.clear();
       byte[] forceBreak =
           new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(binding2).toByteArray();
       Map<String, Object> forceResp =
           decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, forceBreak, true);
+      check(
+          pushEvents.contains("201:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE),
+          "force BreakMentor triggers TotalMentoringInfoChange push hook to opponent");
       check(
           ((Number) forceResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_FORCE
               && ((Number) forceResp.get("PenaltyExpireTime")).longValue() > 0L,

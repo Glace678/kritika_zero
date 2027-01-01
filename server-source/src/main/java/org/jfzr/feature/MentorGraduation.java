@@ -29,6 +29,8 @@ final class MentorGraduation {
   static final long MENTOR_GRADUATION_WINDOW_SECONDS = 86_400L;
   static final String GRADUATION_MILESTONE_ID = "GRADUATION";
 
+  record GraduatedPair(long bindingId, long mentorId, long apprenticeId, long graduatedAt) {}
+
   private MentorGraduation() {}
 
   static void ensureClaimSchema(Connection conn) throws SQLException {
@@ -58,6 +60,11 @@ final class MentorGraduation {
   }
 
   static boolean graduateInTransaction(Connection conn, long bindingId) throws SQLException {
+    return graduateInTransactionWithPair(conn, bindingId) != null;
+  }
+
+  static GraduatedPair graduateInTransactionWithPair(Connection conn, long bindingId)
+      throws SQLException {
     ensureMentorSchema(conn);
     ensureClaimSchema(conn);
     MentorBinding b = MentorReadModel.queryBinding(conn, bindingId);
@@ -67,8 +74,13 @@ final class MentorGraduation {
 
   static boolean autoGraduateOnLevelUp(
       P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
+    return autoGraduateOnLevelUpWithPair(stateDao, apprenticeId, currentLevel) != null;
+  }
+
+  static GraduatedPair autoGraduateOnLevelUpWithPair(
+      P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
     if (stateDao == null || apprenticeId <= 0 || currentLevel < GRADUATION_LEVEL) {
-      return false;
+      return null;
     }
     return stateDao.runAtomic(
         true,
@@ -77,11 +89,11 @@ final class MentorGraduation {
           ensureClaimSchema(conn);
           int dbLevel = queryCharacterLevel(conn, apprenticeId);
           if (dbLevel < GRADUATION_LEVEL) {
-            return false;
+            return null;
           }
           Long activeBindingId = findActiveBindingIdForApprentice(conn, apprenticeId);
           if (activeBindingId == null) {
-            return false;
+            return null;
           }
           MentorBinding b = MentorReadModel.queryBinding(conn, activeBindingId);
           return graduateBinding(conn, b, dbLevel);
@@ -106,7 +118,7 @@ final class MentorGraduation {
             return false;
           }
           MentorBinding b = MentorReadModel.queryBinding(conn, activeBindingId);
-          return graduateBinding(conn, b, level);
+          return graduateBinding(conn, b, level) != null;
         });
   }
 
@@ -150,7 +162,7 @@ final class MentorGraduation {
         });
   }
 
-  private static boolean graduateBinding(
+  private static GraduatedPair graduateBinding(
       Connection conn, MentorBinding b, int apprenticeLevel) throws SQLException {
     validateMentorPair(b);
     int mentorLevel = queryCharacterLevel(conn, b.mentorId());
@@ -159,24 +171,25 @@ final class MentorGraduation {
             && apprenticeLevel >= GRADUATION_LEVEL
             && b.milestonePoints() >= MIN_GRADUATION_MILESTONE_POINTS;
     if (!"ACTIVE".equals(b.status()) || b.graduated() || !eligible) {
-      return false;
+      return null;
     }
     if (!recordUniqueClaim(conn, b, GRADUATION_MILESTONE_ID)) {
-      return false;
+      return null;
     }
+    long now = nowEpochSecond();
     int n =
         exec(
             conn,
             "UPDATE p12_mentor_binding SET status='GRADUATED',graduation_claimed=1,updated_at=? "
                 + "WHERE id=? AND graduation_claimed=0 AND status='ACTIVE'",
-            nowEpochSecond(),
+            now,
             b.bindingId());
     if (n != 1) {
       throw new BusinessRejectionException("graduation_state_conflict");
     }
     grantReward(conn, b.mentorId(), GRADUATION_GOLD, GRADUATION_ESSENCE);
     grantReward(conn, b.apprenticeId(), GRADUATION_GOLD, GRADUATION_ESSENCE);
-    return true;
+    return new GraduatedPair(b.bindingId(), b.mentorId(), b.apprenticeId(), now);
   }
 
   private static boolean recordUniqueClaim(

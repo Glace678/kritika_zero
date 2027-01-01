@@ -163,7 +163,16 @@ public final class SocialRuntimeBridgeRegression {
 
       dispatch(handler, bob, P12FriendMentorService.OP_BREAK_MENTOR,
           new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(applyId).toByteArray());
-      drain(chAlice);
+      List<Packet> aliceBreakReqFrames = readOutboundPackets(chAlice);
+      Packet breakReqPush =
+          requirePacket(aliceBreakReqFrames, P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE);
+      Map<String, Object> breakReqDec = P12BinaryWireCodec.decodeS2c(
+          P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, breakReqPush.body());
+      check(((Number) breakReqDec.get("OidRequest")).longValue() == applyId
+          && ((Number) breakReqDec.get("OidPlayer_35")).longValue() == bob.characterId()
+          && ((Number) breakReqDec.get("OidPlayer_22")).longValue() == 0L
+          && ((Number) breakReqDec.get("ExpireDate")).longValue() > 0L,
+          "48288 negotiate break push mismatch: " + breakReqDec);
       drain(chBob);
       dispatch(handler, alice, P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
           new PacketWriter().u64(applyId).u8(0).toByteArray());
@@ -171,6 +180,79 @@ public final class SocialRuntimeBridgeRegression {
       List<Packet> bobDenyFrames = readOutboundPackets(chBob);
       Packet denyPush = requirePacket(bobDenyFrames, P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED);
       check(denyPush.bodyLength() == 0, "57063 OpponentMentoringBreakDenied expected empty body");
+
+      // 4b. 再次发起协商断绝并同意 -> 发起方收到 48288 状态清空推送
+      dispatch(handler, bob, P12FriendMentorService.OP_BREAK_MENTOR,
+          new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(applyId).toByteArray());
+      drain(chAlice);
+      drain(chBob);
+      dispatch(handler, alice, P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+          new PacketWriter().u64(applyId).u8(1).toByteArray());
+      drain(chAlice);
+      List<Packet> bobAgreeFrames = readOutboundPackets(chBob);
+      Packet agreePush =
+          requirePacket(bobAgreeFrames, P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE);
+      Map<String, Object> agreeDec = P12BinaryWireCodec.decodeS2c(
+          P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, agreePush.body());
+      check("NONE".equals(agreeDec.get("Type"))
+          && ((Number) agreeDec.get("OidPlayer")).longValue() == 0L
+          && ((Number) agreeDec.get("OidPlayer_22")).longValue() == 0L
+          && ((Number) agreeDec.get("OidRequest")).longValue() == 0L
+          && ((Number) agreeDec.get("OidPlayer_35")).longValue() == 0L,
+          "48288 agree break push mismatch: " + agreeDec);
+
+      // 4c. 自动毕业实时推送 -> 师父(Alice)与徒弟(Bob)均在线收到 9317 金币同步包与 48288 师徒状态包
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "DELETE FROM p12_mentor_cooldown WHERE character_id IN ("
+                + alice.characterId()
+                + ","
+                + bob.characterId()
+                + ")");
+      }
+      long gradApplyId =
+          P12FriendMentorService.applyMentor(dao, registId, alice.characterId(), bob.characterId());
+      check(P12FriendMentorService.replyMentor(dao, alice.characterId(), gradApplyId, true),
+          "re-accept Bob as apprentice after cooldown cleared");
+      P12FriendMentorService.recordMilestone(dao, gradApplyId, P12FriendMentorService.GRADUATION_POINTS - 10);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET level=60, gold=10000 WHERE id=" + alice.characterId());
+        st.execute("UPDATE game_character SET level=60, gold=5000 WHERE id=" + bob.characterId());
+      }
+      drain(chAlice);
+      drain(chBob);
+      check(
+          P12SocialService.onPartyStageCleared(
+                  dao, List.of((long) alice.characterId(), (long) bob.characterId()), 10, "bridge-grad-clear-1")
+              == 1,
+          "party stage clear triggers auto-graduation for Alice & Bob");
+      List<Packet> aliceGradFrames = readOutboundPackets(chAlice);
+      List<Packet> bobGradFrames = readOutboundPackets(chBob);
+      Packet aliceGoldPkt = requirePacket(aliceGradFrames, P12FriendMentorService.S2C_PLAYER_INFO_CHANGE);
+      Packet bobGoldPkt = requirePacket(bobGradFrames, P12FriendMentorService.S2C_PLAYER_INFO_CHANGE);
+      Map<String, Object> aliceGoldDec =
+          P12BinaryWireCodec.decodeS2c(P12FriendMentorService.S2C_PLAYER_INFO_CHANGE, aliceGoldPkt.body());
+      Map<String, Object> bobGoldDec =
+          P12BinaryWireCodec.decodeS2c(P12FriendMentorService.S2C_PLAYER_INFO_CHANGE, bobGoldPkt.body());
+      check("Wind".equals(aliceGoldDec.get("PlayerId"))
+          && Long.toString(10000L + P12FriendMentorService.GRADUATION_GOLD).equals(aliceGoldDec.get("Value")),
+          "9317 mentor graduation gold sync mismatch: " + aliceGoldDec);
+      check("Snow".equals(bobGoldDec.get("PlayerId"))
+          && Long.toString(5000L + P12FriendMentorService.GRADUATION_GOLD).equals(bobGoldDec.get("Value")),
+          "9317 apprentice graduation gold sync mismatch: " + bobGoldDec);
+      Packet aliceGradInfo =
+          requirePacket(aliceGradFrames, P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE);
+      Packet bobGradInfo =
+          requirePacket(bobGradFrames, P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE);
+      Map<String, Object> aliceGradDec = P12BinaryWireCodec.decodeS2c(
+          P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, aliceGradInfo.body());
+      Map<String, Object> bobGradDec = P12BinaryWireCodec.decodeS2c(
+          P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, bobGradInfo.body());
+      check(((Number) aliceGradDec.get("GraduateCount")).intValue() == 1,
+          "48288 mentor GraduateCount expected 1: " + aliceGradDec);
+      check(Boolean.TRUE.equals(bobGradDec.get("IsGraduated"))
+          && "Wind".equals(bobGradDec.get("GraduateMentorName")),
+          "48288 apprentice IsGraduated expected true: " + bobGradDec);
 
       // 5. Bob 下线 -> Alice 收到 4532(OnLine=false) 与 65135(IsOnLine=false)，且 0xA6B6 显示 OnLine=false
       chBob.close();
