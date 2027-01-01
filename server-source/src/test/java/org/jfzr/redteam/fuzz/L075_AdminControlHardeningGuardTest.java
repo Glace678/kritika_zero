@@ -20,6 +20,9 @@ public final class L075_AdminControlHardeningGuardTest {
   public static void main(String[] args) throws Exception {
     testOriginValidation();
     testRefererValidation();
+    testPublicOriginValidation();
+    testDefaultPortNormalization();
+    testControlCharRejection();
     testSecFetchSiteValidation();
     testLoopbackCliCompatibility();
     testSensitiveQueryParamRejection();
@@ -121,6 +124,100 @@ public final class L075_AdminControlHardeningGuardTest {
         "无 authority 的 javascript: Referer 应拦截");
   }
 
+  private static void testPublicOriginValidation() {
+    String publicOrigin = "https://admin.example.com";
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "https://admin.example.com", null, "same-origin", HOST, true, publicOrigin),
+        "反向代理同源 Origin 应放行");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "https://admin.example.com:443", null, "same-origin", HOST, true, publicOrigin),
+        "反向代理携带默认端口 443 的 Origin 应规范化并放行");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://admin.example.com/console?view=live", "same-origin", HOST, true, publicOrigin),
+        "反向代理缺失 Origin 但携带同源 Referer 应放行");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://admin.example.com:443/login", null, HOST, true, publicOrigin),
+        "反向代理 Referer 携带默认端口 443 应规范化并放行");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://attacker.evil/csrf-login", null, HOST, true, publicOrigin),
+        "反向代理场景下省略 Origin 携带跨站 Referer 应拦截");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "http://127.0.0.1:8080/login", null, HOST, true, publicOrigin),
+        "反向代理场景下与 publicOrigin 不匹配的本地 Referer 应拦截");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "http://admin.example.com", null, null, HOST, true, publicOrigin),
+        "反向代理协议降级 Origin 应拦截");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://admin.example.com:8443/login", null, HOST, true, "https://admin.example.com:8443"),
+        "非默认端口 publicOrigin 同源 Referer 应放行");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://admin.example.com/login", null, HOST, true, "https://admin.example.com:8443"),
+        "非默认端口 publicOrigin 端口不匹配 Referer 应拦截");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, null, null, HOST, true, publicOrigin),
+        "配置 publicOrigin 时无 Origin/Referer 的本地运维 CLI 仍应放行");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "https://admin.example.com", null, null, HOST, true, "https://admin.example.com/bad-path"),
+        "非法带路径的 canonicalPublicOrigin 应 fail-closed 拦截");
+  }
+
+  private static void testDefaultPortNormalization() {
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://admin.example.com/login", null, "admin.example.com:443", true),
+        "HTTPS Host 显式 443 与省略端口 Referer 应规范化匹配");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "https://admin.example.com:443/login", null, "admin.example.com", true),
+        "HTTPS Host 省略端口与显式 443 Referer 应规范化匹配");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "http://admin.example.com/login", null, "admin.example.com:80", false),
+        "HTTP Host 显式 80 与省略端口 Referer 应规范化匹配");
+    check(
+        L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "http://admin.example.com:80", null, null, "admin.example.com", false),
+        "HTTP Origin 显式 80 与省略端口 Host 应规范化匹配");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "http://127.0.0.1:8080/", null, null, HOST, false),
+        "携带尾部斜杠路径的非法 Origin 应拦截");
+  }
+
+  private static void testControlCharRejection() {
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            "http://127.0.0.1:8080\r\nX-Injected: 1", null, null, HOST, false),
+        "含 CRLF 的 Origin 应拦截");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, "http://127.0.0.1:8080/login\0evil", null, HOST, false),
+        "含 NUL 字节的 Referer 应拦截");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, null, null, "127.0.0.1:8080\n", false),
+        "含控制字符的 Host 应拦截");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, null, "same-origin\r", HOST, false),
+        "含控制字符的 Sec-Fetch-Site 应拦截");
+    check(
+        !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
+            null, null, null, HOST, true, "https://admin.example.com\0"),
+        "含控制字符的 canonicalPublicOrigin 应拦截");
+  }
+
   private static void testSecFetchSiteValidation() {
     check(
         !L075_AdminControlHardeningGuard.isAllowedOriginOrReferer(
@@ -158,29 +255,43 @@ public final class L075_AdminControlHardeningGuardTest {
   private static void testSensitiveQueryParamRejection() {
     String[] blockedQueries = {
       "view=live&password=secret",
+      "view=live&passwd=secret",
       "view=live&pass=1234",
       "view=live&pwd=abc",
       "view=live&token=xyz",
       "view=live&secret=s1",
+      "view=live&cookie=P9=abc",
       "view=live&csrf=deadbeef",
+      "view=live&session=sess1",
+      "view=live&ticket=tk1",
+      "view=live&api_key=abc",
+      "view=live&apikey=abc",
+      "view=live&control_key=ctrl1",
       "view=live&auth=bearer",
+      "view=live&authorization=Basic+123",
       "view=live&key=k1",
       "view=live&TOKEN=UPPER",
       "PaSsWoRd=mixed",
       "view=live&%70assword=encoded",
       "view=live&%2570assword=double_encoded",
+      "view=live&%2563ookie=double_encoded_cookie",
       "view=live&%74%6f%6b%65%6e=hex_encoded",
       "view=live&%54%4F%4B%45%4E=upper_hex",
       "view=live&token",
-      "view=live&api_key=abc",
       "view=live&csrf-token=abc",
       "view=live&user.secret=abc",
-      "view=live&%20password%20=padded"
+      "view=live&%20password%20=padded",
+      "view=live&bad%ZZkey=1",
+      "view=live&q=%2",
+      "view=live&%25ZZ=1",
+      "view=live\r\nX-Injected:1",
+      "view=live&q=ok\0",
+      "view=live&%00=1"
     };
     for (String query : blockedQueries) {
       check(
           L075_AdminControlHardeningGuard.hasSensitiveQueryParam(query),
-          "应拦截敏感查询串: " + query);
+          "应拦截敏感或畸形查询串: " + query);
     }
   }
 
@@ -190,13 +301,14 @@ public final class L075_AdminControlHardeningGuardTest {
       "",
       "   ",
       "view=live",
+      "view=inventory&id=1",
       "view=telemetry",
       "view=bans&active=true",
       "view=catalog&q=sword",
+      "view=catalog&q=%E5%89%91",
       "view=characters&q=password",
       "view=audit&author=alice&compass=north&keyword=blade",
-      "view=live&&q=ok",
-      "view=live&bad%ZZkey=1"
+      "view=live&&q=ok"
     };
     for (String query : allowedQueries) {
       check(

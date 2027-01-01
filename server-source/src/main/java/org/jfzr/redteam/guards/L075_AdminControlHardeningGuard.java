@@ -17,46 +17,86 @@ import java.util.function.Supplier;
 
 public final class L075_AdminControlHardeningGuard {
   private static final Set<String> SENSITIVE_QUERY_KEYS =
-      Set.of("password", "pass", "pwd", "token", "secret", "csrf", "auth", "key");
+      Set.of(
+          "password",
+          "passwd",
+          "pass",
+          "pwd",
+          "secret",
+          "token",
+          "cookie",
+          "csrf",
+          "session",
+          "ticket",
+          "api_key",
+          "apikey",
+          "control_key",
+          "auth",
+          "authorization",
+          "key");
   private static final int MAX_DECODE_ROUNDS = 2;
 
   private L075_AdminControlHardeningGuard() {}
 
   /**
-   * 校验管理控制面 HTTP 请求的 Origin、Referer 与 Sec-Fetch-Site 头。
-   *
-   * <p>规则：
-   * 1. Sec-Fetch-Site 为 cross-site 时无条件拒绝；
-   * 2. Host 缺失或空白时拒绝；
-   * 3. Origin 存在时，必须精确匹配预期 scheme://host；
-   * 4. Origin 缺失但 Referer 存在时，解析后的 scheme 与 rawAuthority 必须精确匹配预期源；
-   * 5. Origin 与 Referer 均缺失（且非 cross-site）时放行，保持本地回环运维 CLI 兼容。
+   * 校验管理控制面 HTTP 请求的 Origin、Referer 与 Sec-Fetch-Site 头（向后兼容 5 参数重载）。
    */
   public static boolean isAllowedOriginOrReferer(
       String origin, String referer, String secFetchSite, String host, boolean secureCookie) {
-    if (isCrossSiteFetch(secFetchSite)) {
+    return isAllowedOriginOrReferer(origin, referer, secFetchSite, host, secureCookie, null);
+  }
+
+  /**
+   * 校验管理控制面 HTTP 请求的 Origin、Referer、Sec-Fetch-Site 与可选反向代理 publicOrigin。
+   *
+   * <p>规则：
+   * 1. Origin、Referer、Host、Sec-Fetch-Site 或 canonicalPublicOrigin 含 ISO 控制字符时直接拒绝；
+   * 2. Sec-Fetch-Site 为 cross-site 时无条件拒绝；
+   * 3. Host 缺失或空白时拒绝；
+   * 4. 若已配置 canonicalPublicOrigin，则以其规范化源（去除 80/443 默认端口）作为预期源，否则以预期 scheme://host 规范化；
+   * 5. Origin 存在时，规范化后必须精确匹配预期源；
+   * 6. Origin 缺失但 Referer 存在时，解析后的 scheme 与 host[:port]（规范化 80/443 默认端口）必须精确匹配预期源；
+   * 7. Origin 与 Referer 均缺失（且非 cross-site）时放行，保持本地回环运维 CLI 兼容。
+   */
+  public static boolean isAllowedOriginOrReferer(
+      String origin,
+      String referer,
+      String secFetchSite,
+      String host,
+      boolean secureCookie,
+      String canonicalPublicOrigin) {
+    if (hasAnyControlChar(origin, referer, secFetchSite, host, canonicalPublicOrigin)) {
       return false;
     }
-    if (host == null || host.isBlank()) {
+    if (isCrossSiteFetch(secFetchSite) || host == null || host.isBlank()) {
       return false;
     }
-    String expectedScheme = secureCookie ? "https" : "http";
-    String expectedAuthority = host.strip();
-    String expectedOrigin = expectedScheme + "://" + expectedAuthority;
+    String expectedOrigin = resolveExpectedOrigin(host, secureCookie, canonicalPublicOrigin);
+    if (expectedOrigin == null) {
+      return false;
+    }
     if (origin != null) {
-      return expectedOrigin.equals(origin.strip());
+      String actualOrigin = canonicalizeUriOrigin(origin, false);
+      return expectedOrigin.equals(actualOrigin);
     }
     if (referer != null) {
-      return isAllowedReferer(referer, expectedScheme, expectedAuthority);
+      String actualRefererOrigin = canonicalizeUriOrigin(referer, true);
+      return expectedOrigin.equals(actualRefererOrigin);
     }
     return true;
   }
 
   /**
-   * 检测原始 URL 查询串中是否包含敏感凭据键名（大小写不敏感，支持百分号解码及分隔词元校验）。
+   * 检测原始 URL 查询串中是否包含敏感凭据键名、ISO 控制字符或非法百分号编码（大小写不敏感，支持最多 2 轮解码及分隔词元校验）。
    */
   public static boolean hasSensitiveQueryParam(String rawQuery) {
-    if (rawQuery == null || rawQuery.isBlank()) {
+    if (rawQuery == null || rawQuery.isEmpty()) {
+      return false;
+    }
+    if (containsControlChar(rawQuery) || hasMalformedPercentEncoding(rawQuery)) {
+      return true;
+    }
+    if (rawQuery.isBlank()) {
       return false;
     }
     for (String segment : rawQuery.split("&")) {
@@ -85,53 +125,136 @@ public final class L075_AdminControlHardeningGuard {
     return Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
   }
 
+  private static boolean hasAnyControlChar(String... values) {
+    for (String value : values) {
+      if (containsControlChar(value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsControlChar(String text) {
+    return text != null && text.codePoints().anyMatch(Character::isISOControl);
+  }
+
   private static boolean isCrossSiteFetch(String secFetchSite) {
     return secFetchSite != null && "cross-site".equalsIgnoreCase(secFetchSite.strip());
   }
 
-  private static boolean isAllowedReferer(
-      String referer, String expectedScheme, String expectedAuthority) {
-    String trimmed = referer.strip();
+  private static String resolveExpectedOrigin(
+      String host, boolean secureCookie, String canonicalPublicOrigin) {
+    if (canonicalPublicOrigin != null && !canonicalPublicOrigin.isBlank()) {
+      return canonicalizeUriOrigin(canonicalPublicOrigin, false);
+    }
+    String expectedScheme = secureCookie ? "https" : "http";
+    return canonicalizeUriOrigin(expectedScheme + "://" + host.strip(), false);
+  }
+
+  private static String canonicalizeUriOrigin(String rawUri, boolean allowPathOrQuery) {
+    String trimmed = rawUri.strip();
     if (trimmed.isEmpty()) {
-      return false;
+      return null;
     }
-    URI uri;
+    URI uri = parseUriOrNull(trimmed);
+    if (uri == null || uri.getRawUserInfo() != null) {
+      return null;
+    }
+    if (!allowPathOrQuery && hasPathQueryOrFragment(uri)) {
+      return null;
+    }
+    String scheme = normalizeHttpScheme(uri.getScheme());
+    String host = uri.getHost();
+    if (scheme == null || host == null || host.isEmpty()) {
+      return null;
+    }
+    return formatCanonicalOrigin(scheme, host, uri.getPort(), uri.getRawAuthority());
+  }
+
+  private static URI parseUriOrNull(String value) {
     try {
-      uri = URI.create(trimmed);
+      return URI.create(value);
     } catch (IllegalArgumentException invalidUri) {
-      return false;
+      return null;
     }
-    String scheme = uri.getScheme();
-    String rawAuthority = uri.getRawAuthority();
-    if (scheme == null || rawAuthority == null || uri.getRawUserInfo() != null) {
-      return false;
+  }
+
+  private static boolean hasPathQueryOrFragment(URI uri) {
+    String rawPath = uri.getRawPath();
+    return (rawPath != null && !rawPath.isEmpty())
+        || uri.getRawQuery() != null
+        || uri.getRawFragment() != null;
+  }
+
+  private static String normalizeHttpScheme(String rawScheme) {
+    if (rawScheme == null) {
+      return null;
     }
-    return expectedScheme.equalsIgnoreCase(scheme) && expectedAuthority.equals(rawAuthority);
+    String lower = rawScheme.toLowerCase(Locale.ROOT);
+    if ("http".equals(lower) || "https".equals(lower)) {
+      return lower;
+    }
+    return null;
+  }
+
+  private static String formatCanonicalOrigin(
+      String scheme, String host, int port, String rawAuthority) {
+    if (port == 0 || port > 65535 || rawAuthority == null) {
+      return null;
+    }
+    String expectedRawAuthority = port < 0 ? host : host + ":" + port;
+    if (!expectedRawAuthority.equalsIgnoreCase(rawAuthority)) {
+      return null;
+    }
+    int defaultPort = "https".equals(scheme) ? 443 : 80;
+    int effectivePort = port < 0 ? defaultPort : port;
+    String normalizedHost = host.toLowerCase(Locale.ROOT);
+    if (effectivePort == defaultPort) {
+      return scheme + "://" + normalizedHost;
+    }
+    return scheme + "://" + normalizedHost + ":" + effectivePort;
+  }
+
+  private static boolean hasMalformedPercentEncoding(String text) {
+    int length = text.length();
+    for (int i = 0; i < length; i++) {
+      if (text.charAt(i) != '%') {
+        continue;
+      }
+      if (i + 2 >= length || !isHexDigit(text.charAt(i + 1)) || !isHexDigit(text.charAt(i + 2))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isHexDigit(char ch) {
+    return (ch >= '0' && ch <= '9')
+        || (ch >= 'a' && ch <= 'f')
+        || (ch >= 'A' && ch <= 'F');
   }
 
   private static boolean isSensitiveKey(String rawKey) {
     if (matchesSensitiveToken(rawKey)) {
       return true;
     }
-    String decoded = decodeKey(rawKey);
-    return !decoded.equals(rawKey) && matchesSensitiveToken(decoded);
-  }
-
-  private static String decodeKey(String rawKey) {
     String current = rawKey;
     for (int round = 0; round < MAX_DECODE_ROUNDS; round++) {
       String next;
       try {
         next = URLDecoder.decode(current, StandardCharsets.UTF_8);
       } catch (IllegalArgumentException malformedEncoding) {
-        return current;
+        return true;
+      }
+      if (containsControlChar(next) || matchesSensitiveToken(next)) {
+        return true;
       }
       if (next.equals(current)) {
-        return current;
+        return false;
       }
       current = next;
     }
-    return current;
+    return false;
   }
 
   private static boolean matchesSensitiveToken(String candidate) {
