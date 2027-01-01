@@ -18,6 +18,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,7 @@ import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.MentorReadModel.CharacterMentorProfile;
+import org.jfzr.feature.MentorReadModel.MentorOpponentCard;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
@@ -906,10 +908,16 @@ public final class P12FriendMentorService {
     }
   }
 
+  private record ReplyOutcome(
+      boolean updated, MentorOpponentCard mentorCard, MentorOpponentCard apprenticeCard) {
+    private static final ReplyOutcome REJECTED = new ReplyOutcome(false, null, null);
+    private static final ReplyOutcome DECLINED = new ReplyOutcome(true, null, null);
+  }
+
   public static boolean replyMentor(
       P12WaveStateDao stateDao, long mentorId, long applyId, boolean accept) {
     String next = accept ? "ACTIVE" : "BROKEN";
-    long acceptedApprenticeId =
+    ReplyOutcome outcome =
         stateDao.runAtomic(
             true,
             conn -> {
@@ -919,7 +927,7 @@ public final class P12FriendMentorService {
               if (accept) {
                 apprenticeId = findPendingApprenticeId(conn, applyId, mentorId);
                 if (apprenticeId <= 0 || !hasActiveMentorRoom(conn, mentorId, apprenticeId)) {
-                  return -1L;
+                  return ReplyOutcome.REJECTED;
                 }
                 CommunityIdentity.requireDirectory(conn);
                 ActiveCharacter mentor = activeCharacter(conn, mentorId);
@@ -930,12 +938,12 @@ public final class P12FriendMentorService {
                 requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
                 if (FriendLedger.isBlockedBetweenAccounts(
                     conn, mentor.accountId(), apprentice.accountId())) {
-                  return -1L;
+                  return ReplyOutcome.REJECTED;
                 }
                 requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, now);
                 if (MentorReadModel.queryPenaltyExpireAt(conn, mentorId) > now
                     || MentorReadModel.queryPenaltyExpireAt(conn, apprenticeId) > now) {
-                  return -1L;
+                  return ReplyOutcome.REJECTED;
                 }
               }
               int n =
@@ -946,17 +954,56 @@ public final class P12FriendMentorService {
                       now,
                       applyId,
                       mentorId);
-              return n == 1 ? apprenticeId : -1L;
+              if (n != 1) {
+                return ReplyOutcome.REJECTED;
+              }
+              if (!accept || apprenticeId <= 0L) {
+                return ReplyOutcome.DECLINED;
+              }
+              return new ReplyOutcome(
+                  true,
+                  MentorReadModel.queryOpponentCard(conn, mentorId),
+                  MentorReadModel.queryOpponentCard(conn, apprenticeId));
             });
-    if (acceptedApprenticeId < 0L) {
+    if (!outcome.updated()) {
       return false;
     }
-    if (accept && acceptedApprenticeId > 0L) {
-      Map<String, Object> changeFields = Map.of("OidPlayer", acceptedApprenticeId);
-      emitPush(mentorId, S2C_TOTAL_MENTORING_INFO_CHANGE, changeFields);
-      emitPush(acceptedApprenticeId, S2C_TOTAL_MENTORING_INFO_CHANGE, Map.of("OidPlayer", mentorId));
+    if (accept && outcome.mentorCard() != null && outcome.apprenticeCard() != null) {
+      emitTotalMentoringAcceptPushes(outcome.mentorCard(), outcome.apprenticeCard());
     }
     return true;
+  }
+
+  private static void emitTotalMentoringAcceptPushes(
+      MentorOpponentCard mentor, MentorOpponentCard apprentice) {
+    emitPush(
+        mentor.characterId(),
+        S2C_TOTAL_MENTORING_INFO_CHANGE,
+        buildTotalMentoringAcceptFields("MENTOR", apprentice, isCharacterOnline(apprentice.characterId())));
+    emitPush(
+        apprentice.characterId(),
+        S2C_TOTAL_MENTORING_INFO_CHANGE,
+        buildTotalMentoringAcceptFields("MENTEE", mentor, isCharacterOnline(mentor.characterId())));
+  }
+
+  private static Map<String, Object> buildTotalMentoringAcceptFields(
+      String roleType, MentorOpponentCard opponent, boolean opponentOnline) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("Type_1", roleType);
+    fields.put("OidPlayer_11", opponent.characterId());
+    fields.put("CharacterName_12", opponent.characterName());
+    fields.put("ClassName_13", opponent.className());
+    fields.put("Level_15", opponent.level());
+    fields.put("OnLine_18", opponentOnline);
+    fields.put("IsOvercome_19", opponent.isOvercome());
+    return Map.copyOf(fields);
+  }
+
+  private static boolean isCharacterOnline(long characterId) {
+    if (characterId <= 0L || characterId > Integer.MAX_VALUE) {
+      return false;
+    }
+    return P12SocialService.socialPresenceLookup().findOnlineCharacter((int) characterId).isPresent();
   }
 
   private static void validateMentorApplication(Connection conn, long mentorId, long apprenticeId)

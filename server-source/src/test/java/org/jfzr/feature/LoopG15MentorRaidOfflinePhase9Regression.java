@@ -1986,6 +1986,63 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(reader.remaining() == 0, "no unread trailing bytes");
   }
 
+  private static void verifyApplyWireList(
+      byte[] body,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      long expectedFirstRegistId,
+      String firstClassType,
+      String firstCharName,
+      String firstTitle,
+      String firstMessage,
+      int firstLevel) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Apply Result == 0");
+    check(reader.u16() == 16407 && reader.u16() == 14652, "ApplyInfos tag=16407 type=14652");
+    long count = reader.u32();
+    check(count == expectedCount, "ApplyInfos count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == MentorReadModel.APPLY_ENTRY_TYPE16,
+          "apply item header at " + i);
+      long oidApply = reader.u64();
+      check(
+          reader.u16() == MentorReadModel.APPLY_INFO_TAG16
+              && reader.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+          "apply ApplyInfo struct header at " + i);
+      long oidRegist = reader.u64();
+      long oidPlayer = reader.u64();
+      String classType = readWireWstring(reader);
+      String charName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      long level = reader.u32();
+      int timeType = reader.u16();
+      long villageDps = reader.u64();
+      int isOverCome = reader.u8();
+      check(reader.u16() == 60949 && reader.u16() == 30425, "Apply ExpiredTime date_time header");
+      long expiredTime = reader.u64();
+      check(oidApply > 0 && oidPlayer > 0 && timeType >= 0 && villageDps >= 0 && isOverCome <= 1
+              && expiredTime >= 0,
+          "valid apply scalar bounds at " + i);
+      if (i == 0) {
+        check(oidRegist == expectedFirstRegistId, "first apply oidRegist=" + oidRegist);
+        check(firstClassType.equals(classType), "first apply ClassType=" + classType);
+        check(firstCharName.equals(charName), "first apply CharacterName=" + charName);
+        check(firstTitle.equals(title), "first apply Title=" + title);
+        check(firstMessage.equals(message), "first apply Message=" + message);
+        check(level == firstLevel, "first apply Level=" + level);
+      }
+    }
+    check(reader.u16() == expectedPage, "Apply Page matches");
+    check(reader.u16() == expectedPageSize, "Apply PageSize matches");
+    check(reader.u32() == expectedTotalPages, "Apply TotalPageCount matches");
+    check(reader.remaining() == 0, "Apply no unread trailing bytes");
+  }
+
   private static void verifyBoardWireList(
       byte[] body,
       int expectedCount,
@@ -2006,6 +2063,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
               && reader.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
           "board item header at " + i);
       long postId = reader.u64();
+      long parentId = reader.u64();
       long authorId = reader.u64();
       String authorName = readWireWstring(reader);
       String title = readWireWstring(reader);
@@ -2014,8 +2072,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           reader.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && reader.u16() == 30425,
           "board createdAt date_time header");
       long createdAt = reader.u64();
-      check(postId > 0 && authorId > 0 && createdAt > 0, "board post ids/time valid");
+      check(postId > 0 && parentId >= 0 && authorId > 0 && createdAt > 0, "board post ids/time valid");
       if (i == 0) {
+        check(parentId == 0L, "first board entry is top-level parentId=0");
         check(firstAuthorName.equals(authorName), "first board CharacterName=" + authorName);
         check(firstTitle.equals(title), "first board Title=" + title);
         check(firstMessage.equals(message), "first board Message=" + message);
@@ -2047,9 +2106,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
             61792, 0, 1, 10, 1, "", "", "", "", 0);
-        verifyEnrollmentWireList(
+        verifyApplyWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
-            16407, 0, 1, 10, 1, "", "", "", "", 0);
+            0, 1, 10, 1, 0L, "", "", "", "", 0);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
             0, 1, 10, 1, "", "", "");
@@ -2068,9 +2127,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
             61792, 2, 1, 10, 1, "", "MentorTwo", "T2", "Msg2", 70);
-        verifyEnrollmentWireList(
+        verifyApplyWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
-            16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
+            2, 1, 10, 1, reg1, "", "PupilTwo", "T1", "Msg1", 25);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
             3, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
@@ -2081,17 +2140,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
             61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70);
-        verifyEnrollmentWireList(
+        verifyApplyWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
-            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25);
+            2, 1, 10, 1, reg1, "ROGUE", "PupilTwo", "T1", "Msg1", 25);
 
         // 5. 越界页（page=99）均返回 Result=0、0 元素数组且无残余字节
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page99Req).body(),
             61792, 0, 99, 10, 1, "", "", "", "", 0);
-        verifyEnrollmentWireList(
+        verifyApplyWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page99Req).body(),
-            16407, 0, 99, 10, 1, "", "", "", "", 0);
+            0, 99, 10, 1, 0L, "", "", "", "", 0);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page99Req).body(),
             0, 99, 10, 1, "", "", "");
