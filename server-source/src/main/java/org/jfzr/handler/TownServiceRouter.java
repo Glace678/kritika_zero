@@ -183,23 +183,21 @@ final class TownServiceRouter {
           clientSession, new Packet(3695, RoleListBuilder.wstr("请先完成新手教程关卡后再返回城镇")));
       return;
     }
-    MonsterExperienceSync.drain(game.ctx, clientSession);
-    resetDungeonStateOnReturnVillage(game, clientSession);
     String text = returnVillageFor(game, currentCharacter);
-
     StageLicenseDao.ReturnPoint returnPoint =
-        currentCharacter == null
-            ? null
-            : game.ctx.stageLicenses().latestOriginPoint(currentCharacter.id(), text);
+        game.ctx.stageLicenses().latestOriginPoint(currentCharacter.id(), text);
     String currentText =
         returnPoint == null ? game.ctx.stageInfos().startingSector(text) : returnPoint.sector();
+    long returnTimestampU32 = Integer.toUnsignedLong((int) (System.currentTimeMillis() / 1000L));
+    byte[] success = VillageReturnCodec.success(text, currentText, returnTimestampU32);
+
+    MonsterExperienceSync.drain(game.ctx, clientSession);
+    resetDungeonStateOnReturnVillage(game, clientSession);
     clientSession.pendingVillageReturn(returnPoint);
     log.info(
         "[dungeon-return] \u56de\u57ce\u76ee\u7684\u5730={} \uff08\u6765\u6e90={}\uff09",
         text,
-        currentCharacter == null
-            ? "\u914d\u7f6e\u9ed8\u8ba4"
-            : "origin_village/current_village \u94fe");
+        "origin_village/current_village \u94fe");
     recordReturnVillageProgress(game, clientSession, currentCharacter, text, gate.completeTutorial());
 
     String previousRunId = clientSession.dungeonRunId();
@@ -217,7 +215,6 @@ final class TownServiceRouter {
     if (clientSession.gate() != null) {
       clientSession.gate().open("ReturnVillage(0x943F)");
     }
-    byte[] success = VillageReturnCodec.success(text, currentText, System.currentTimeMillis());
     game.ctx.sendPacket(clientSession, new Packet(11111, success));
     log.info(
         "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",
