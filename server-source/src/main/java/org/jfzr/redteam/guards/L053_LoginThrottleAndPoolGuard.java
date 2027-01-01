@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -181,31 +182,52 @@ public final class L053_LoginThrottleAndPoolGuard {
     }
   }
 
-  public Decision checkAndRecordRegister(String remoteIp) {
-    long now = nowMillis.getAsLong();
-    String normIp = normalizeIp(remoteIp);
-    String key = normIp.isEmpty() ? "local" : normIp;
+  public Decision checkRegisterAllowed(String remoteIp) {
+    return checkRegisterAllowed(remoteIp, nowMillis.getAsLong());
+  }
+
+  public Decision checkRegisterAllowed(String remoteIp, long nowMs) {
+    RegisterState existing = registerWindows.get(normalizeRegisterKey(remoteIp));
+    if (existing == null) {
+      return Decision.allow();
+    }
+    long cutoff = nowMs - config.registerWindowMs();
+    int activeCount = 0;
+    long oldestActive = Long.MAX_VALUE;
+    for (long ts : existing.timestamps()) {
+      if (ts > cutoff) {
+        activeCount++;
+        if (ts < oldestActive) {
+          oldestActive = ts;
+        }
+      }
+    }
+    if (activeCount >= config.registerMaxPerWindow()) {
+      long retryAfter = Math.max(1L, (oldestActive + config.registerWindowMs()) - nowMs);
+      return Decision.deny(retryAfter, "register_rate_limited");
+    }
+    return Decision.allow();
+  }
+
+  public Decision recordRegisterSuccess(String remoteIp) {
+    return recordRegisterSuccess(remoteIp, nowMillis.getAsLong());
+  }
+
+  public Decision recordRegisterSuccess(String remoteIp, long nowMs) {
+    String key = normalizeRegisterKey(remoteIp);
     Decision[] holder = new Decision[] {Decision.allow()};
-    if (!registerWindows.containsKey(key) && registerWindows.size() >= config.maxTrackedKeys()) {
-      synchronized (registerCapLock) {
-        evictIfFull(
-            registerWindows,
-            RegisterState::lastSeenMs,
-            state -> state.isStale(now, config.registerWindowMs()));
-        registerWindows.compute(key, (k, existing) -> nextRegisterState(existing, now, holder));
-      }
-      return holder[0];
-    }
-    registerWindows.compute(key, (k, existing) -> nextRegisterState(existing, now, holder));
-    if (registerWindows.size() > config.maxTrackedKeys()) {
-      synchronized (registerCapLock) {
-        evictIfFull(
-            registerWindows,
-            RegisterState::lastSeenMs,
-            state -> state.isStale(now, config.registerWindowMs()));
-      }
-    }
+    computeBounded(
+        registerWindows,
+        registerCapLock,
+        key,
+        RegisterState::lastSeenMs,
+        state -> state.isStale(nowMs, config.registerWindowMs()),
+        (k, existing) -> nextRegisterState(existing, nowMs, holder));
     return holder[0];
+  }
+
+  public Decision checkAndRecordRegister(String remoteIp) {
+    return recordRegisterSuccess(remoteIp, nowMillis.getAsLong());
   }
 
   public <V> int enforcePerAccountQuota(
@@ -310,29 +332,43 @@ public final class L053_LoginThrottleAndPoolGuard {
     return remoteIp.trim().toLowerCase(Locale.ROOT);
   }
 
+  private static String normalizeRegisterKey(String remoteIp) {
+    String normIp = normalizeIp(remoteIp);
+    return normIp.isEmpty() ? "local" : normIp;
+  }
+
   private FailureState updateFailure(
       ConcurrentHashMap<String, FailureState> map,
       Object capLock,
       String key,
       int threshold,
       long now) {
+    return computeBounded(
+        map,
+        capLock,
+        key,
+        FailureState::lastSeenMs,
+        state -> state.isStale(now, config.failureWindowMs()),
+        (k, existing) -> nextFailureState(existing, threshold, now));
+  }
+
+  private <T> T computeBounded(
+      ConcurrentHashMap<String, T> map,
+      Object capLock,
+      String key,
+      ToLongFunction<T> lastSeenExtractor,
+      Predicate<T> isExpired,
+      BiFunction<String, T, T> remapping) {
     if (!map.containsKey(key) && map.size() >= config.maxTrackedKeys()) {
       synchronized (capLock) {
-        evictIfFull(
-            map,
-            FailureState::lastSeenMs,
-            state -> state.isStale(now, config.failureWindowMs()));
-        return map.compute(key, (k, existing) -> nextFailureState(existing, threshold, now));
+        evictIfFull(map, lastSeenExtractor, isExpired);
+        return map.compute(key, remapping);
       }
     }
-    FailureState updated =
-        map.compute(key, (k, existing) -> nextFailureState(existing, threshold, now));
+    T updated = map.compute(key, remapping);
     if (map.size() > config.maxTrackedKeys()) {
       synchronized (capLock) {
-        evictIfFull(
-            map,
-            FailureState::lastSeenMs,
-            state -> state.isStale(now, config.failureWindowMs()));
+        evictIfFull(map, lastSeenExtractor, isExpired);
       }
     }
     return updated;
@@ -375,13 +411,17 @@ public final class L053_LoginThrottleAndPoolGuard {
     long[] prev = existing == null ? new long[0] : existing.timestamps();
     long[] active = new long[prev.length + 1];
     int count = 0;
+    long oldestActive = Long.MAX_VALUE;
     for (long ts : prev) {
       if (ts > cutoff) {
         active[count++] = ts;
+        if (ts < oldestActive) {
+          oldestActive = ts;
+        }
       }
     }
     if (count >= config.registerMaxPerWindow()) {
-      long retryAfter = Math.max(1L, (active[0] + config.registerWindowMs()) - now);
+      long retryAfter = Math.max(1L, (oldestActive + config.registerWindowMs()) - now);
       holder[0] = Decision.deny(retryAfter, "register_rate_limited");
       long[] kept = new long[count];
       System.arraycopy(active, 0, kept, 0, count);
