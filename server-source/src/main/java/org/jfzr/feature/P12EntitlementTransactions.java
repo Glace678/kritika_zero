@@ -2658,15 +2658,26 @@ final class P12EntitlementTransactions {
 
   private static long creditAccountCashPointInTx(
       Connection connection, long accountId, long deltaPoints) throws SQLException {
+    if (deltaPoints <= 0L || deltaPoints > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Rebate credit delta out of 32-bit range");
+    }
     try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
+        connection.prepareStatement(
+            "UPDATE account SET cash_point = cash_point + ?"
+                + " WHERE id = ? AND cash_point >= 0 AND cash_point <= 2147483647 - ?")) {
       stmt.setLong(1, deltaPoints);
       stmt.setLong(2, accountId);
+      stmt.setLong(3, deltaPoints);
       if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
+        throw new BusinessRejectionException(
+            "Rebate credit rejected (account missing, negative balance, or 32-bit overflow)");
       }
     }
-    return readAccountCashPoint(connection, accountId);
+    long balanceAfter = readAccountCashPoint(connection, accountId);
+    if (balanceAfter < 0L || balanceAfter > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Account cash_point out of 32-bit range after credit");
+    }
+    return balanceAfter;
   }
 
   private static void insertClaimHistoryInTx(
