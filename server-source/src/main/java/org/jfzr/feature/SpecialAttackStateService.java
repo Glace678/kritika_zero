@@ -128,7 +128,7 @@ public final class SpecialAttackStateService {
     }
 
     ensureSchemaPreCommitted(stateDao);
-    long runtimeGauge = Phase8GameplayRouter.serverAwakeningGauge(characterId);
+    long runtimeGauge = Phase8GameplayRouter.serverAwakeningGauge(characterId, nowMs);
     TransitionOutcome outcome = stateDao.runAtomic(
         true, conn -> applyTransition(conn, characterId, opcode, requestedTarget, combat, currentRunId, nowMs, runtimeGauge));
     if (!outcome.accepted()) {
@@ -427,8 +427,9 @@ public final class SpecialAttackStateService {
     if (nowMs < current.cooldownUntilMs()) {
       return TransitionOutcome.reject("special attack on cooldown");
     }
-    int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
-    if (effectiveGauge < REQUIRED_GAUGE) {
+    boolean sufficientGauge =
+        current.gaugeValue() >= REQUIRED_GAUGE || clampGauge(runtimeGauge) >= REQUIRED_GAUGE;
+    if (!sufficientGauge) {
       return TransitionOutcome.reject("insufficient special attack gauge");
     }
     updateSession(
@@ -457,18 +458,19 @@ public final class SpecialAttackStateService {
     if (current.targetSerial() > 0 && requestedTarget != current.targetSerial()) {
       return TransitionOutcome.reject("mismatched special attack target");
     }
-    int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
-    if (effectiveGauge < REQUIRED_GAUGE) {
+    boolean consumeDb = current.gaugeValue() >= REQUIRED_GAUGE;
+    boolean consumeRuntime = !consumeDb && clampGauge(runtimeGauge) >= REQUIRED_GAUGE;
+    if (!consumeDb && !consumeRuntime) {
       return TransitionOutcome.reject("insufficient special attack gauge");
     }
-    int nextGauge = Math.max(0, current.gaugeValue() - REQUIRED_GAUGE);
+    int nextGauge = consumeDb ? current.gaugeValue() - REQUIRED_GAUGE : current.gaugeValue();
     int nextTriggers = current.triggerCount() + 1;
     updateSession(
         conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
         current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers,
         nowMs, sectorGeneration, normalizeRunId(current.boundRunId()));
     mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
-    return runtimeGauge > 0L
+    return consumeRuntime
         ? TransitionOutcome.acceptAndConsumeRuntime(requestedTarget)
         : TransitionOutcome.accept(requestedTarget);
   }
