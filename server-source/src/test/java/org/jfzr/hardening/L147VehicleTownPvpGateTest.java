@@ -66,6 +66,7 @@ public final class L147VehicleTownPvpGateTest {
 
       verifyNonVillageStageBlocked(ctx, db, channels);
       verifyNonBlankDungeonRunIdBlocked(ctx, db, channels);
+      verifyInactiveOrDisplacedSessionRejectedByRouter(ctx, db, channels);
       verifyActivePvpSiegeTournamentMountBlocked(ctx, db, channels);
       verifyMountedMoveSpeedAndRestoreBlockedInPvp(ctx, db, channels);
       verifyRecoveryAfterPvpSettled(ctx, db, channels);
@@ -148,6 +149,54 @@ public final class L147VehicleTownPvpGateTest {
     check(
         !VehicleValidationService.isAuthorizedTownSession(db, rider),
         "isAuthorizedTownSession false when dungeonRunId non-empty");
+    clearSessions(ctx, channels);
+  }
+
+  private static void verifyInactiveOrDisplacedSessionRejectedByRouter(
+      GameContext ctx, Database db, List<EmbeddedChannel> channels) throws Exception {
+    int bikeHash = (int) OpcodeHash.hash(BIKE_ID);
+    EmbeddedChannel inactiveCh = newChannel(channels);
+    EmbeddedChannel displacedCh = newChannel(channels);
+    EmbeddedChannel activeCh = newChannel(channels);
+    EmbeddedChannel peerCh = newChannel(channels);
+
+    registerSession(ctx, peerCh, PEER_CHAR_ID, PEER_SERIAL, VILLAGE_STAGE, true, null);
+
+    // 1. Session added without claiming active account ownership must be rejected by 0x1089
+    Session unclaimed = new Session("l147-unclaimed-" + CHAR_ID, inactiveCh, Stage.GAME);
+    unclaimed.account("l147_acc");
+    unclaimed.accountId(1L);
+    unclaimed.characterId((int) CHAR_ID);
+    unclaimed.playerSelected(true);
+    unclaimed.playerSerial(RIDER_SERIAL);
+    unclaimed.villageEntry(true);
+    unclaimed.currentStage(VILLAGE_STAGE);
+    unclaimed.dungeonRunId(null);
+    unclaimed.combatPlayerHp(1000.0);
+    ctx.sessions().add(unclaimed);
+    check(!ctx.sessions().isActiveAccountOwner(unclaimed), "unclaimed session is not active owner");
+    check(
+        !invokePhase8RouterHandle(ctx, unclaimed, rideRequest(bikeHash)),
+        "unclaimed session 0x1089 rejected by Phase8GameplayRouter");
+    check(drainRidePackets(inactiveCh).isEmpty(), "unclaimed session 0 replies");
+    check(drainRidePackets(peerCh).isEmpty(), "unclaimed session 0 broadcasts");
+    check("NONE".equals(readRideState(db, CHAR_ID)), "unclaimed session 0 DB writes");
+
+    // 2. Displaced session (顶号) loses active account ownership and must be rejected by 0x1089
+    Session oldRider =
+        registerSession(ctx, displacedCh, CHAR_ID, RIDER_SERIAL, VILLAGE_STAGE, true, null);
+    check(ctx.sessions().isActiveAccountOwner(oldRider), "oldRider initially active owner");
+    Session newRider =
+        registerSession(ctx, activeCh, CHAR_ID, RIDER_SERIAL + 10, VILLAGE_STAGE, true, null);
+    check(!ctx.sessions().isActiveAccountOwner(oldRider), "displaced oldRider lost ownership");
+    check(ctx.sessions().isActiveAccountOwner(newRider), "newRider gained active ownership");
+    check(
+        !invokePhase8RouterHandle(ctx, oldRider, rideRequest(bikeHash)),
+        "displaced session 0x1089 rejected by Phase8GameplayRouter");
+    check(drainRidePackets(displacedCh).isEmpty(), "displaced session 0 replies");
+    check(drainRidePackets(peerCh).isEmpty(), "displaced session 0 broadcasts");
+    check("NONE".equals(readRideState(db, CHAR_ID)), "displaced session 0 DB writes");
+
     clearSessions(ctx, channels);
   }
 
@@ -479,13 +528,18 @@ public final class L147VehicleTownPvpGateTest {
     }
   }
 
-  private static void dispatchViaPhase8Router(GameContext ctx, Session session, Packet packet)
-      throws Exception {
+  private static boolean invokePhase8RouterHandle(
+      GameContext ctx, Session session, Packet packet) throws Exception {
     Method handleMethod =
         Phase8GameplayRouter.class.getDeclaredMethod(
             "handle", GameContext.class, Session.class, Packet.class);
     handleMethod.setAccessible(true);
-    boolean handled = (boolean) handleMethod.invoke(null, ctx, session, packet);
+    return (boolean) handleMethod.invoke(null, ctx, session, packet);
+  }
+
+  private static void dispatchViaPhase8Router(GameContext ctx, Session session, Packet packet)
+      throws Exception {
+    boolean handled = invokePhase8RouterHandle(ctx, session, packet);
     check(handled, "Phase8GameplayRouter handled 0x1089");
   }
 
@@ -554,6 +608,7 @@ public final class L147VehicleTownPvpGateTest {
     s.dungeonRunId(dungeonRunId);
     s.combatPlayerHp(1000.0);
     ctx.sessions().add(s);
+    ctx.sessions().claimAccountOwnership(s);
     return s;
   }
 
