@@ -67,7 +67,7 @@ public final class RawLzmaCodec {
       byte[] payload, RawLzmaCodec.Properties inputProperties, int decompressIndex) {
     if (payload == null
         || payload.length == 0
-        || payload.length > MAX_BYTES
+        || payload.length > DEFAULT_MAX_DECOMPRESS_BYTES
         || decompressIndex < 0
         || decompressIndex > DEFAULT_MAX_DECOMPRESS_BYTES) {
       throw new IllegalArgumentException("Invalid LZMA input limits");
@@ -77,16 +77,28 @@ public final class RawLzmaCodec {
       throw new IllegalArgumentException("LZMA dictionary size exceeds allowed limit");
     }
 
+    long maxRatioBytes =
+        Math.max(
+            (long) MIN_RATIO_CHECK_BYTES,
+            (long) payload.length * (long) DEFAULT_MAX_EXPANSION_RATIO);
+    int effectiveOutputBudget = (int) Math.min((long) decompressIndex, maxRatioBytes);
+    int effectiveDictionarySize =
+        clampedDictionarySize(inputProperties.dictionarySize(), effectiveOutputBudget);
+
     try {
       ByteArrayInputStream sourceStream = new ByteArrayInputStream(payload);
       try (LZMAInputStream lzmaInputStream =
           new LZMAInputStream(
-              sourceStream, -1L, inputProperties.encode()[0], inputProperties.dictionarySize())) {
+              sourceStream, -1L, inputProperties.encode()[0], effectiveDictionarySize)) {
         return readBounded(lzmaInputStream, sourceStream, payload.length, decompressIndex);
       }
     } catch (IOException ioException) {
       throw new IllegalArgumentException("Cannot decode LZMA stream", ioException);
     }
+  }
+
+  static int clampedDictionarySize(int declaredDict, int outputBudget) {
+    return Math.max(4096, Math.min(declaredDict, Math.max(4096, outputBudget)));
   }
 
   private static byte[] readBounded(
@@ -98,7 +110,6 @@ public final class RawLzmaCodec {
     ByteArrayOutputStream payloadStream =
         new ByteArrayOutputStream(Math.min(maxOutputBytes, STREAM_CHUNK_BYTES));
     byte[] buffer = new byte[STREAM_CHUNK_BYTES];
-    long maxExpandedBytes = (long) compressedLength * (long) DEFAULT_MAX_EXPANSION_RATIO;
     int totalRead = 0;
     int number;
     while ((number = lzmaInputStream.read(buffer)) >= 0) {
@@ -106,7 +117,9 @@ public final class RawLzmaCodec {
         throw new IllegalArgumentException("LZMA output exceeds allowed size");
       }
       int nextTotal = totalRead + number;
-      if (nextTotal > MIN_RATIO_CHECK_BYTES && nextTotal > maxExpandedBytes) {
+      long consumed = Math.max(1L, (long) compressedLength - sourceStream.available());
+      if (nextTotal > MIN_RATIO_CHECK_BYTES
+          && nextTotal > consumed * (long) DEFAULT_MAX_EXPANSION_RATIO) {
         throw new IllegalArgumentException("LZMA expansion ratio exceeds allowed limit");
       }
       payloadStream.write(buffer, 0, number);
@@ -136,6 +149,8 @@ public final class RawLzmaCodec {
       int maxExpansionRatio) {
     validateSizedLimits(
         payload, inputProperties, expectedOutputBytes, maxOutputBytes, maxExpansionRatio);
+    int effectiveDictionarySize =
+        clampedDictionarySize(inputProperties.dictionarySize(), expectedOutputBytes);
     try {
       ByteArrayInputStream sourceStream = new ByteArrayInputStream(payload);
       try (LZMAInputStream lzmaInputStream =
@@ -143,8 +158,9 @@ public final class RawLzmaCodec {
               sourceStream,
               (long) expectedOutputBytes,
               inputProperties.encode()[0],
-              inputProperties.dictionarySize())) {
-        return readExactBounded(lzmaInputStream, sourceStream, expectedOutputBytes);
+              effectiveDictionarySize)) {
+        return readExactBounded(
+            lzmaInputStream, sourceStream, payload.length, expectedOutputBytes, maxExpansionRatio);
       }
     } catch (IOException ioException) {
       throw new IllegalArgumentException("Cannot decode sized LZMA stream", ioException);
@@ -157,7 +173,7 @@ public final class RawLzmaCodec {
       int expectedOutputBytes,
       int maxOutputBytes,
       int maxExpansionRatio) {
-    if (maxOutputBytes < 0 || maxOutputBytes > MAX_BYTES) {
+    if (maxOutputBytes < 0 || maxOutputBytes > DEFAULT_MAX_DECOMPRESS_BYTES) {
       throw new IllegalArgumentException("Invalid LZMA output limit");
     }
     if (maxExpansionRatio <= 0) {
@@ -165,7 +181,7 @@ public final class RawLzmaCodec {
     }
     if (payload == null
         || payload.length == 0
-        || payload.length > MAX_BYTES
+        || payload.length > DEFAULT_MAX_DECOMPRESS_BYTES
         || expectedOutputBytes < 0
         || expectedOutputBytes > maxOutputBytes) {
       throw new IllegalArgumentException("Invalid LZMA input limits");
@@ -175,12 +191,17 @@ public final class RawLzmaCodec {
       throw new IllegalArgumentException("LZMA expansion ratio exceeds allowed limit");
     }
     Objects.requireNonNull(inputProperties);
+    if (inputProperties.dictionarySize() > DEFAULT_MAX_DICTIONARY_BYTES) {
+      throw new IllegalArgumentException("LZMA dictionary size exceeds allowed limit");
+    }
   }
 
   private static byte[] readExactBounded(
       LZMAInputStream lzmaInputStream,
       ByteArrayInputStream sourceStream,
-      int expectedOutputBytes)
+      int compressedLength,
+      int expectedOutputBytes,
+      int maxExpansionRatio)
       throws IOException {
     ByteArrayOutputStream outputStream =
         new ByteArrayOutputStream(Math.min(expectedOutputBytes, STREAM_CHUNK_BYTES));
@@ -191,8 +212,14 @@ public final class RawLzmaCodec {
       if (read > expectedOutputBytes - totalRead) {
         throw new IllegalArgumentException("LZMA stream size differs from expected raw size");
       }
+      int nextTotal = totalRead + read;
+      long consumed = Math.max(1L, (long) compressedLength - sourceStream.available());
+      if (nextTotal > MIN_RATIO_CHECK_BYTES
+          && nextTotal > consumed * (long) maxExpansionRatio) {
+        throw new IllegalArgumentException("LZMA expansion ratio exceeds allowed limit");
+      }
       outputStream.write(buffer, 0, read);
-      totalRead += read;
+      totalRead = nextTotal;
     }
     if (totalRead != expectedOutputBytes || sourceStream.available() != 0) {
       throw new IllegalArgumentException("LZMA stream size differs from expected raw size");

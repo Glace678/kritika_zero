@@ -18,7 +18,10 @@ public final class RawLzmaCodecDecompressGuardRegression {
     verifyValidRoundTrips();
     verifyZeroLengthBoundary();
     verifyDecompressionBombsRejected();
+    verifyTrailingPaddingBombRejectedEarly();
     verifyDictionarySizeLimits();
+    verifyDictionaryClamping();
+    verifySizedLimitsAndInputBounds();
     verifyInputAndStreamBoundaryRejections();
     System.out.println("PASS: RawLzmaCodec.decompress guards and dictionary limits verified");
   }
@@ -96,6 +99,114 @@ public final class RawLzmaCodecDecompressGuardRegression {
                 bomb8M.bytes(), DEFAULT_PROPERTIES, RawLzmaCodec.DEFAULT_MAX_DECOMPRESS_BYTES),
         "expansion ratio",
         "8 MiB bomb streamed under 4 MiB decompressIndex");
+  }
+
+  private static void verifyTrailingPaddingBombRejectedEarly() {
+    int fourMiB = RawLzmaCodec.DEFAULT_MAX_DECOMPRESS_BYTES;
+    byte[] zero4M = new byte[fourMiB];
+
+    // 4 MiB 全零压缩块（约 668B）附加 64 KiB 尾部垃圾，使 payload.length * 64 > 4 MiB
+    var eosBomb = RawLzmaCodec.compress(zero4M, DEFAULT_PROPERTIES, true);
+    byte[] eosPadded = Arrays.copyOf(eosBomb.bytes(), eosBomb.bytes().length + 65_536);
+    Arrays.fill(eosPadded, eosBomb.bytes().length, eosPadded.length, (byte) 0x5A);
+    require(
+        (long) eosPadded.length * (long) RawLzmaCodec.DEFAULT_MAX_EXPANSION_RATIO > fourMiB,
+        "尾填充后总长度 * 64 必须超过 4 MiB 以复现静态比例绕过");
+    rejectsWithMessage(
+        () -> RawLzmaCodec.decompress(eosPadded, DEFAULT_PROPERTIES, fourMiB),
+        "expansion ratio",
+        "decompress 尾填充炸弹必须在流式早期被膨胀比拦截");
+
+    var sizedBomb = RawLzmaCodec.compress(zero4M, DEFAULT_PROPERTIES, false);
+    byte[] sizedPadded = Arrays.copyOf(sizedBomb.bytes(), sizedBomb.bytes().length + 65_536);
+    Arrays.fill(sizedPadded, sizedBomb.bytes().length, sizedPadded.length, (byte) 0x5A);
+    require(
+        (long) sizedPadded.length * (long) RawLzmaCodec.DEFAULT_MAX_EXPANSION_RATIO > fourMiB,
+        "decompressSized 尾填充后总长度 * 64 必须超过 4 MiB");
+    rejectsWithMessage(
+        () -> RawLzmaCodec.decompressSized(sizedPadded, DEFAULT_PROPERTIES, fourMiB),
+        "expansion ratio",
+        "decompressSized 尾填充炸弹必须在流式早期被膨胀比拦截");
+  }
+
+  private static void verifyDictionaryClamping() {
+    int fourMiB = RawLzmaCodec.DEFAULT_MAX_DICTIONARY_BYTES;
+    require(
+        RawLzmaCodec.clampedDictionarySize(fourMiB, 0) == 4096,
+        "输出预算为 0 时字典下限应保持 4096");
+    require(
+        RawLzmaCodec.clampedDictionarySize(fourMiB, 256) == 4096,
+        "输出预算小于 4096 时字典下限应保持 4096");
+    require(
+        RawLzmaCodec.clampedDictionarySize(fourMiB, 16384) == 16384,
+        "输出预算 16 KiB 时 4 MiB 字典应裁剪为 16 KiB");
+    require(
+        RawLzmaCodec.clampedDictionarySize(16384, fourMiB) == 16384,
+        "声明字典小于输出预算时应保持声明字典大小");
+
+    RawLzmaCodec.Properties maxDictProps = new RawLzmaCodec.Properties(3, 0, 2, fourMiB);
+    var emptyEos = RawLzmaCodec.compress(new byte[0], maxDictProps, true);
+    require(
+        RawLzmaCodec.decompress(emptyEos.bytes(), maxDictProps, 0).length == 0,
+        "4 MiB 声明字典的空流 decompress 往返应正常");
+    var emptySized = RawLzmaCodec.compress(new byte[0], maxDictProps, false);
+    require(
+        RawLzmaCodec.decompressSized(emptySized.bytes(), maxDictProps, 0).length == 0,
+        "4 MiB 声明字典的空流 decompressSized 往返应正常");
+
+    byte[] small256 = new byte[256];
+    new Random(20270101L).nextBytes(small256);
+    var small256Eos = RawLzmaCodec.compress(small256, maxDictProps, true);
+    require(
+        Arrays.equals(
+            small256, RawLzmaCodec.decompress(small256Eos.bytes(), maxDictProps, small256.length)),
+        "4 MiB 声明字典的 256B 载荷 decompress 往返应正常");
+    var small256Sized = RawLzmaCodec.compress(small256, maxDictProps, false);
+    require(
+        Arrays.equals(
+            small256,
+            RawLzmaCodec.decompressSized(small256Sized.bytes(), maxDictProps, small256.length)),
+        "4 MiB 声明字典的 256B 载荷 decompressSized 往返应正常");
+
+    byte[] medium16K = new byte[16 * 1024];
+    new Random(20270102L).nextBytes(medium16K);
+    var medium16KSized = RawLzmaCodec.compress(medium16K, maxDictProps, false);
+    require(
+        Arrays.equals(
+            medium16K,
+            RawLzmaCodec.decompressSized(medium16KSized.bytes(), maxDictProps, medium16K.length)),
+        "4 MiB 声明字典的 16 KiB 载荷 decompressSized 往返应正常");
+  }
+
+  private static void verifySizedLimitsAndInputBounds() {
+    byte[] small256 = new byte[256];
+    new Random(20270103L).nextBytes(small256);
+    var small256Sized = RawLzmaCodec.compress(small256, DEFAULT_PROPERTIES, false);
+
+    rejectsWithMessage(
+        () ->
+            RawLzmaCodec.decompressSized(
+                small256Sized.bytes(),
+                DEFAULT_PROPERTIES,
+                small256.length,
+                RawLzmaCodec.DEFAULT_MAX_DECOMPRESS_BYTES + 1,
+                RawLzmaCodec.DEFAULT_MAX_EXPANSION_RATIO),
+        "Invalid LZMA output limit",
+        "5 参 decompressSized 必须拒绝超过 4 MiB 的 maxOutputBytes");
+
+    byte[] oversizedInput = new byte[RawLzmaCodec.DEFAULT_MAX_DECOMPRESS_BYTES + 1];
+    rejects(
+        () -> RawLzmaCodec.decompress(oversizedInput, DEFAULT_PROPERTIES, 1024),
+        "decompress 必须拒绝超过 4 MiB 的压缩输入");
+    rejects(
+        () ->
+            RawLzmaCodec.decompressSized(
+                oversizedInput,
+                DEFAULT_PROPERTIES,
+                1024,
+                RawLzmaCodec.DEFAULT_MAX_DECOMPRESS_BYTES,
+                RawLzmaCodec.DEFAULT_MAX_EXPANSION_RATIO),
+        "decompressSized 必须拒绝超过 4 MiB 的压缩输入");
   }
 
   private static void verifyDictionarySizeLimits() {
