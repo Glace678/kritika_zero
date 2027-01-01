@@ -71,7 +71,7 @@ public final class L038GjkCaToleranceTest {
     }
 
     private static void verifyZeroAngularSpeedInfiniteRadius() {
-        Convex hugeCapsule = new Convex.Capsule(new Vec3(-1e200, 0, 0), Vec3.ZERO, 0.5);
+        Convex hugeCapsule = new Convex.Capsule(new Vec3(-Double.MAX_VALUE, -Double.MAX_VALUE, 0), Vec3.ZERO, 0.5);
         if (!Double.isInfinite(hugeCapsule.radius())) {
             throw new AssertionError("expected overflowing Capsule radius");
         }
@@ -101,7 +101,7 @@ public final class L038GjkCaToleranceTest {
     }
 
     private static void verifyNonZeroAngularSpeedInfiniteRadius() {
-        Convex hugeCapsule = new Convex.Capsule(new Vec3(-1e200, 0, 0), Vec3.ZERO, 0.5);
+        Convex hugeCapsule = new Convex.Capsule(new Vec3(-Double.MAX_VALUE, -Double.MAX_VALUE, 0), Vec3.ZERO, 0.5);
         Convex unitBox = new Convex.Box(new Vec3(1, 1, 1));
         Motion spinningHuge = new Motion(hugeCapsule, Vec3.ZERO, Vec3.ZERO, Z, 0, 1.0);
         Motion separated = Motion.fixed(unitBox, new Vec3(10.0, 0, 0));
