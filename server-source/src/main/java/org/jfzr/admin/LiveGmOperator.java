@@ -613,7 +613,7 @@ public final class LiveGmOperator {
                   return new UnbanOutcome(null, true, deniedIssuer);
                 }
               }
-              boolean ok = FairPlayBanStore.unban(connection, banId, user.user());
+              boolean ok = FairPlayBanStore.unban(db, connection, banId, user.user());
               check(ok, "ban_not_active");
               long auditId =
                   appendAudit(

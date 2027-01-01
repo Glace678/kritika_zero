@@ -21,6 +21,7 @@ import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import org.jfzr.physics.Vec;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -34,9 +35,13 @@ public final class L136RiskPersistenceAndBoundsTest {
       verifyInv5HighRiskSurvivesLruFlood(tempDir);
       verifyInv4StatesBounded();
       verifyTelemetryReviewPrioritizesHighRiskStreams();
+      verifyLongWindowPersistenceResetAndLegacyCompat(tempDir);
+      verifyStageProjectileContactPersistsAcrossRestart(tempDir);
       System.out.println("PROBE_4_RECONNECT_LAUNDERING_BLOCKED=true");
       System.out.println("INV_5_HIGH_RISK_SURVIVES_LRU_FLOOD=true");
       System.out.println("INV_4_STATES_BOUNDED=true");
+      System.out.println("LONG_WINDOW_PERSIST_AND_RESET_OK=true");
+      System.out.println("COMBAT_VIOLATION_PERSIST_ACROSS_RESTART_OK=true");
       System.out.println("L136RiskPersistenceAndBoundsTest: ALL PASSED");
     } finally {
       deleteRecursively(tempDir);
@@ -204,6 +209,123 @@ public final class L136RiskPersistenceAndBoundsTest {
       for (Session session : sessions) {
         FairPlayReportBridge.clear(session);
       }
+    }
+  }
+
+  private static void verifyLongWindowPersistenceResetAndLegacyCompat(Path dir) throws Exception {
+    Path dbPath = dir.resolve("long-window-persist.db");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    Signal soft34 = new Signal(Signal.Kind.SPEED, 34, 1200.0, 600.0, false);
+    long baseMs = System.currentTimeMillis() - 50L * 60L * 1000L;
+
+    try (Database db1 = new Database(dbPath.toString())) {
+      FairPlayEnforcementEngine engine =
+          FairPlayRiskRegistry.engineFor(db1, "long_window_user", 5001L, policy);
+      // 3 batches spaced >15m apart: 5 + 5 + 4 = 14 violations (longWeightSum = 476 < 480)
+      long[] offsetsMinutes = {0, 1, 2, 3, 4, 20, 21, 22, 23, 24, 40, 41, 42, 43};
+      FairPlayEnforcementEngine.Decision last = null;
+      for (long min : offsetsMinutes) {
+        last = engine.assessMonotonic(5001L, baseMs + min * 60_000L, soft34);
+      }
+      check(
+          last != null && last.grade() != FairPlayEnforcementEngine.Grade.QUARANTINE,
+          "累计 14 次 weight=34 (476<480) 尚不应触发长窗 QUARANTINE，实际="
+              + (last == null ? "null" : last.grade()));
+      FairPlayRiskRegistry.persist(db1, "long_window_user", 5001L, engine);
+    }
+
+    try (Database db2 = new Database(dbPath.toString())) {
+      FairPlayEnforcementEngine restored =
+          FairPlayRiskRegistry.engineFor(db2, "long_window_user", 5001L, policy);
+      // 15th violation at +44m: short window has 5 (<6), long window sum = 510 >= 480 -> QUARANTINE
+      FairPlayEnforcementEngine.Decision fifteenth =
+          restored.assessMonotonic(5001L, baseMs + 44L * 60_000L, soft34);
+      check(
+          fifteenth.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE,
+          "跨重启后第 15 次违规应由持久化长窗触发 QUARANTINE，实际=" + fifteenth.grade());
+
+      // reset() must clear longViolationWindow so a single weight=34 grades OBSERVE, not QUARANTINE
+      restored.reset();
+      FairPlayEnforcementEngine.Decision afterReset =
+          restored.assessMonotonic(5001L, baseMs + 45L * 60_000L, soft34);
+      check(
+          afterReset.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
+          "reset() 后单次 weight=34 应保持 OBSERVE 而非被残留长窗抬升，实际="
+              + afterReset.grade());
+    }
+
+    // Legacy table without long_window_csv must restore without throwing no such column
+    Path legacyPath = dir.resolve("legacy-risk-schema.db");
+    try (Database legacyDb = new Database(legacyPath.toString())) {
+      try (Connection conn = legacyDb.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_fairplay_risk_state("
+                + "account_key TEXT PRIMARY KEY,"
+                + "score REAL NOT NULL,"
+                + "last_at_ms INTEGER NOT NULL,"
+                + "violation_window_csv TEXT NOT NULL,"
+                + "updated_at INTEGER NOT NULL)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_risk_state(account_key,score,last_at_ms,violation_window_csv,updated_at) "
+                + "VALUES(?,?,?,?,?)",
+            "legacy_user",
+            45.0,
+            baseMs + 40L * 60_000L,
+            String.valueOf(baseMs + 40L * 60_000L),
+            baseMs + 40L * 60_000L);
+      }
+      FairPlayEnforcementEngine legacyEngine =
+          FairPlayRiskRegistry.engineFor(legacyDb, "legacy_user", 5002L, policy);
+      FairPlayEnforcementEngine.Decision legacyDec =
+          legacyEngine.assessMonotonic(5002L, baseMs + 40L * 60_000L + 1000L, soft34);
+      check(
+          legacyDec.score() >= 70.0,
+          "旧表（无 long_window_csv 列）应正常恢复短窗与分数，实际 score=" + legacyDec.score());
+      FairPlayRiskRegistry.persist(legacyDb, "legacy_user", 5002L, legacyEngine);
+    }
+  }
+
+  private static void verifyStageProjectileContactPersistsAcrossRestart(Path dir) throws Exception {
+    Path dbPath = dir.resolve("combat-violation-persist.db");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    Session session = new Session("l136-combat-persist", null, Stage.GAME);
+    session.account("combat_cheater");
+    session.characterId(6001);
+
+    try (Database db1 = new Database(dbPath.toString())) {
+      StageCombatState room = new StageCombatState();
+      var dbField = StageCombatState.class.getDeclaredField("combatDb");
+      dbField.setAccessible(true);
+      dbField.set(room, db1);
+
+      boolean accepted =
+          room.validateClientDamageClaim(
+              session, 1, 2, 50_000.0, false, 1_000.0, (op, payload) -> {});
+      check(!accepted, "异常高伤声明应被 StageProjectileContact 拦截");
+
+      try (Connection conn = db1.open()) {
+        long rows =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key=?",
+                "combat_cheater");
+        check(rows == 1L, "StageProjectileContact 战斗违规后应立即落库 p9_fairplay_risk_state");
+      }
+    }
+
+    try (Database db2 = new Database(dbPath.toString())) {
+      FairPlayEnforcementEngine restored =
+          FairPlayRiskRegistry.engineFor(db2, "combat_cheater", 6001L, policy);
+      FairPlayEnforcementEngine.Decision next =
+          restored.assessMonotonic(
+              6001L,
+              System.currentTimeMillis() + 1000L,
+              new Signal(Signal.Kind.SPEED, 5, 650.0, 600.0, false));
+      check(
+          next.score() >= 80.0,
+          "StageProjectileContact 战斗违规跨重启后应保留风险分与窗口，实际 score=" + next.score());
     }
   }
 
