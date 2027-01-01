@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改公会技能加成、扣费规则或同步裁剪后运行本回归与既有六套回归。
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -70,7 +73,7 @@ public final class GuildSkillBonusCostSyncRegression {
             "learned Lv2 AttackPower=+250, got " + activeLv2);
 
         // Advance time past expiration -> bonuses must drop to empty
-        long expMs = queryLong(db,
+        long expMs = longOrZero(db,
             "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=777 AND skill_id='GUILD_ATK_01'");
         check(SoloGuildProgress.bonuses(db, 101L, expMs + 1000L).isEmpty(),
             "expired skill must grant zero combat bonuses");
@@ -93,35 +96,35 @@ public final class GuildSkillBonusCostSyncRegression {
     try (Database db = new Database(dbPath.toString())) {
       db.applySchema();
       seedFullGuildWorld(db);
-      exec(db, "INSERT INTO guild_rule VALUES"
+      executeSql(db, "INSERT INTO guild_rule VALUES"
           + "('" + GuildDao.RULE_SKILL_EXTEND_GOLD_COST + "','10000','test'),"
           + "('" + GuildDao.RULE_SKILL_RESET_GOLD_COST + "','20000','test'),"
           + "('" + GuildDao.RULE_RENAME_GOLD_COST + "','50000','test')");
       Session master = plainSession(101, "acc_master");
       try {
         dispatchP12(db, master, GuildExpeditionService.OP_LEARN_GUILD_SKILL, wstr("GUILD_ATK_01"));
-        long expBefore = queryLong(db,
+        long expBefore = longOrZero(db,
             "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=777 AND skill_id='GUILD_ATK_01'");
 
         // 1. 0x3D31 insufficient gold -> rejected, expiration unchanged
-        exec(db, "UPDATE game_character SET gold=5000 WHERE id=101");
+        executeSql(db, "UPDATE game_character SET gold=5000 WHERE id=101");
         Map<String, Object> extFail = decode(
             GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION,
             dispatchP12(db, master, GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION, wstr("GUILD_ATK_01")));
         check(!Long.valueOf(0L).equals(extFail.get("Result")), "0x3D31 rejects insufficient gold");
         check(gold(db, 101) == 5000L, "0x3D31 keeps gold unchanged on reject");
-        check(queryLong(db,
+        check(longOrZero(db,
             "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=777 AND skill_id='GUILD_ATK_01'")
             == expBefore, "0x3D31 keeps expiration unchanged on reject");
 
         // 0x3D31 sufficient gold -> debited & extended
-        exec(db, "UPDATE game_character SET gold=15000 WHERE id=101");
+        executeSql(db, "UPDATE game_character SET gold=15000 WHERE id=101");
         Map<String, Object> extOk = decode(
             GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION,
             dispatchP12(db, master, GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION, wstr("GUILD_ATK_01")));
         check(Long.valueOf(0L).equals(extOk.get("Result")), "0x3D31 succeeds with sufficient gold");
         check(gold(db, 101) == 5000L, "0x3D31 atomically debits 10000 gold");
-        check(queryLong(db,
+        check(longOrZero(db,
             "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=777 AND skill_id='GUILD_ATK_01'")
             > expBefore, "0x3D31 extends expiration");
 
@@ -131,18 +134,18 @@ public final class GuildSkillBonusCostSyncRegression {
             dispatchP12(db, master, GuildExpeditionService.OP_RESET_GUILD_SKILL, new byte[0]));
         check(!Long.valueOf(0L).equals(resetFail.get("Result")), "0x78E9 rejects insufficient gold");
         check(gold(db, 101) == 5000L, "0x78E9 keeps gold unchanged on reject");
-        check(queryLong(db,
+        check(longOrZero(db,
             "SELECT level FROM guild_skill_state WHERE guild_id=777 AND skill_id='GUILD_ATK_01'")
             == 1L, "0x78E9 preserves skill level on reject");
 
         // 0x78E9 sufficient gold -> debited & reset
-        exec(db, "UPDATE game_character SET gold=25000 WHERE id=101");
+        executeSql(db, "UPDATE game_character SET gold=25000 WHERE id=101");
         Map<String, Object> resetOk = decode(
             GuildExpeditionService.OP_RESET_GUILD_SKILL,
             dispatchP12(db, master, GuildExpeditionService.OP_RESET_GUILD_SKILL, new byte[0]));
         check(Long.valueOf(0L).equals(resetOk.get("Result")), "0x78E9 succeeds with sufficient gold");
         check(gold(db, 101) == 5000L, "0x78E9 atomically debits 20000 gold");
-        check(queryLong(db,
+        check(longOrZero(db,
             "SELECT level FROM guild_skill_state WHERE guild_id=777 AND skill_id='GUILD_ATK_01'")
             == 0L, "0x78E9 resets skill level to 0");
 
@@ -155,7 +158,7 @@ public final class GuildSkillBonusCostSyncRegression {
             "0xD288 preserves guild name on reject");
 
         // 0xD288 sufficient gold -> debited & renamed
-        exec(db, "UPDATE game_character SET gold=80000 WHERE id=101");
+        executeSql(db, "UPDATE game_character SET gold=80000 WHERE id=101");
         Map<String, Object> renOk = decode(
             GuildExpeditionService.OP_CHANGE_GUILD_ID,
             dispatchP12(db, master, GuildExpeditionService.OP_CHANGE_GUILD_ID, wstr("RenamedHero")));
@@ -173,7 +176,7 @@ public final class GuildSkillBonusCostSyncRegression {
     try (Database db = new Database(dbPath.toString())) {
       db.applySchema();
       seedFullGuildWorld(db);
-      try (GameContext ctx = createContext(db, dir)) {
+      try (GameContext ctx = createContext(db)) {
         new GuildHandler(ctx);
         EmbeddedChannel memberCh = new EmbeddedChannel();
         Session onlineMember = new Session("online-member-102", memberCh, Stage.GAME);
@@ -222,7 +225,7 @@ public final class GuildSkillBonusCostSyncRegression {
               "recordGuildBossBattleResult calls refreshAfterBossPointChange and pushes to online member");
 
           // 6. Competition apply pushes GuildSync refresh
-          exec(db, "INSERT OR REPLACE INTO guild_rule VALUES('GuildCompetitionMinLevel','1','test'),"
+          executeSql(db, "INSERT OR REPLACE INTO guild_rule VALUES('GuildCompetitionMinLevel','1','test'),"
               + "('GuildCompetitionMinMembers','1','test')");
           clearOutbound(memberCh);
           dispatchP12(db, master, GuildExpeditionService.OP_GUILD_COMP_APPLY, new byte[0]);
@@ -251,16 +254,16 @@ public final class GuildSkillBonusCostSyncRegression {
         GuildExpeditionService.ensureGuildBossSchema(conn);
         return null;
       });
-      exec(db, "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(777,"
+      executeSql(db, "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(777,"
           + OVERFLOW_VALUE + ",1000)");
-      exec(db, "INSERT INTO guild_dia_distribution(request_key,guild_id,actor_character_id,"
+      executeSql(db, "INSERT INTO guild_dia_distribution(request_key,guild_id,actor_character_id,"
           + "target_character_id,amount,created_at) VALUES('ovf1',777,101,101,"
           + OVERFLOW_VALUE + ",1000)");
-      exec(db, "INSERT INTO guild_boss_member_progress(guild_id,character_id,boss_point,"
+      executeSql(db, "INSERT INTO guild_boss_member_progress(guild_id,character_id,boss_point,"
           + "rewarded_level,highest_cleared_stage_level,last_reward_reacquisitionable,updated_at) "
           + "VALUES(777,101," + OVERFLOW_VALUE + ",0,1,0,1000)");
 
-      try (GameContext ctx = createContext(db, dir)) {
+      try (GameContext ctx = createContext(db)) {
         Session master = plainSession(101, "acc_master");
         Packet infoPacket = GuildSync.info(ctx, master);
         Map<String, Object> decoded = GuildCodec.decode(21060, infoPacket.body()).values();
@@ -290,9 +293,9 @@ public final class GuildSkillBonusCostSyncRegression {
     }
   }
 
-  private static GameContext createContext(Database db, Path dir) throws Exception {
-    Path resCandidate = Path.of("resource-minimal");
-    String resRoot = (Files.isDirectory(resCandidate) ? resCandidate : dir).toAbsolutePath().toString();
+  private static GameContext createContext(Database db) throws Exception {
+    Path resources = Path.of(System.getProperty("jfzr.resource.root", "resource-minimal")).toRealPath();
+    String resRoot = resources.toString();
     ServerConfig config = new ServerConfig("127.0.0.1", 39138, 39136, 39135, db.file().toString(),
         resRoot, ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
         "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
@@ -418,20 +421,8 @@ public final class GuildSkillBonusCostSyncRegression {
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static long gold(Database db, int charId) throws Exception {
-    return queryLong(db, "SELECT gold FROM game_character WHERE id=" + charId);
-  }
-
-  private static long queryLong(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
-    }
+    return longOrZero(db, "SELECT gold FROM game_character WHERE id=" + charId);
   }
 
   private static void check(boolean cond, String msg) {

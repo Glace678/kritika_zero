@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改动公会技能或改名逻辑后运行本测试及既有公会回归。
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -126,7 +128,7 @@ public final class GuildSkillAndRenameRegression {
 
       // 模拟已过期：0x5CBC 仅清理已到期技能
       long pastMs = System.currentTimeMillis() - 60_000L;
-      exec(db, "UPDATE guild_skill_state SET expiration_time_ms=" + pastMs + " WHERE guild_id=10");
+      executeSql(db, "UPDATE guild_skill_state SET expiration_time_ms=" + pastMs + " WHERE guild_id=10");
       dispatchP12(db, master, 0x5CBC, wstr("GUILD_ATK_01"));
       check(queryInt(db, "SELECT buff_active FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'") == 0,
           "expired skill cleared to buff_active=0");
@@ -209,7 +211,7 @@ public final class GuildSkillAndRenameRegression {
       check("RenamedAlpha".equals(new GuildDao(db).find(10L, "").id()), "cooldown did not mutate game_guild");
 
       // 冷却过期后允许再次改名
-      exec(db, "UPDATE guild_rename_cooldown SET block_expiration_ms=" + (System.currentTimeMillis() - 1000L)
+      executeSql(db, "UPDATE guild_rename_cooldown SET block_expiration_ms=" + (System.currentTimeMillis() - 1000L)
           + " WHERE guild_id=10");
       Packet ok2Reply = dispatchP12(db, master, 0xD288, wstr("FinalAlpha"));
       Map<String, Object> ok2Dec = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0xD288), ok2Reply.body());
@@ -345,12 +347,6 @@ public final class GuildSkillAndRenameRegression {
     check(handled, "P12WaveRouter handled op=0x" + Integer.toHexString(opcode));
     P12WaveRouter.flushBatchEngine(db);
     return replies.isEmpty() ? null : replies.get(0);
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static int count(Database db, String sql) throws Exception {

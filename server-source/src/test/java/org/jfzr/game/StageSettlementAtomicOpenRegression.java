@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】保持缺局号不造 UUID/不清空指标、异常整事务回滚与 0x3BBF 互斥断言完整。
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
@@ -133,7 +136,7 @@ public final class StageSettlementAtomicOpenRegression {
       Session session, EmbeddedChannel channel, Database db,
       org.jfzr.balance.RunMetrics.Snapshot stats, org.jfzr.feature.DailyMissionService daily,
       String triggerName, String table, String reason, String runPrefix) throws Exception {
-    execSql(db, "CREATE TRIGGER " + triggerName + " BEFORE INSERT ON " + table
+    executeSql(db, "CREATE TRIGGER " + triggerName + " BEFORE INSERT ON " + table
         + " BEGIN SELECT RAISE(ABORT,'" + reason + "'); END");
     try {
       expectNonConfigFailure(() -> dao.prepareOpen(
@@ -145,7 +148,7 @@ public final class StageSettlementAtomicOpenRegression {
       assertZeroSettlementRows(db, runPrefix + " sync");
       require(drainOpcodes(channel).isEmpty(), runPrefix + " DB failure must not emit 3695 or CLEAR");
     } finally {
-      execSql(db, "DROP TRIGGER " + triggerName);
+      executeSql(db, "DROP TRIGGER " + triggerName);
     }
   }
 
@@ -168,7 +171,7 @@ public final class StageSettlementAtomicOpenRegression {
         "character_id=1 AND stage_id='" + STAGE + "' AND difficulty='CHALLENGE'") == 1,
         "first open must unlock CHALLENGE license");
     require(countRows(db, "p4_daily_evidence") == 1, "first open must record 1 daily evidence");
-    require(scalar(db, "SELECT sum(count) FROM p4_daily_counter") == 1,
+    require(longOrZero(db, "SELECT sum(count) FROM p4_daily_counter") == 1,
         "first open must increment daily counter once");
 
     // 第二次 open（同 runId 重放）：全部幂等且不重复下发执照变更包。
@@ -178,23 +181,23 @@ public final class StageSettlementAtomicOpenRegression {
         "replay open must only re-emit CLEAR packet without re-publishing license, got " + replayOps);
     require(countRows(db, "stage_settlement_run") == 1, "replay open must not duplicate board");
     require(countRows(db, "character_stage_clear") == 1, "replay open must not duplicate clear");
-    require(scalar(db, "SELECT sum(count) FROM p4_daily_counter") == 1,
+    require(longOrZero(db, "SELECT sum(count) FROM p4_daily_counter") == 1,
         "replay open must not double-count daily mission");
 
     // 并发翻牌 claim：多线程同时领取卡片 0，仅一次非 replay，金币仅加一次。
-    long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long goldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
     runConcurrentClaims(dao, runId, 6);
-    long goldAfter = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long goldAfter = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
     require(goldAfter == goldBefore + 25L,
         "concurrent claims must grant card gold exactly once: before=" + goldBefore + " after=" + goldAfter);
-    require(scalar(db, "SELECT sum(stack_count) FROM character_inventory WHERE character_id=1") == 2L,
+    require(longOrZero(db, "SELECT sum(stack_count) FROM character_inventory WHERE character_id=1") == 2L,
         "concurrent claims must grant solo material exactly once (qty=2)");
 
     // 再次通过 StageSettlementSync.claim 走重放路径，确认无重复发放且 claimed_at 已落库供 0x3BBF 互斥。
     sync.claim(session, new PacketWriter().u32(0).toByteArray());
     List<Integer> claimOps = drainOpcodes(channel);
     require(claimOps.contains(StageSettlementCodec.REWARD), "claim replay must emit REWARD packet");
-    require(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldAfter,
+    require(longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == goldAfter,
         "sync claim replay must not grant extra gold");
     require(countWhere(db, "stage_settlement_run",
         "character_id=1 AND run_id='" + runId + "' AND claimed_at IS NOT NULL") == 1,
@@ -435,24 +438,12 @@ public final class StageSettlementAtomicOpenRegression {
     return ctor.newInstance(config, db);
   }
 
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection c = db.open(); Statement s = c.createStatement()) {
-      s.execute(sql);
-    }
-  }
-
   private static long countRows(Database db, String table) throws Exception {
-    return scalar(db, "SELECT count(*) FROM " + table);
+    return longOrZero(db, "SELECT count(*) FROM " + table);
   }
 
   private static long countWhere(Database db, String table, String where) throws Exception {
-    return scalar(db, "SELECT count(*) FROM " + table + " WHERE " + where);
-  }
-
-  private static long scalar(Database db, String sql) throws Exception {
-    try (Connection c = db.open(); Statement s = c.createStatement(); var rs = s.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
-    }
+    return longOrZero(db, "SELECT count(*) FROM " + table + " WHERE " + where);
   }
 
   private static void require(boolean condition, String message) {

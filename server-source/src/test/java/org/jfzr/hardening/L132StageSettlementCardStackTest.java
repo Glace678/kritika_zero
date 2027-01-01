@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改翻牌奖励发放逻辑后须确保品级/词条隔离、普通合并、拆槽与满包回滚全部通过。
 package org.jfzr.hardening;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -82,7 +84,7 @@ public final class L132StageSettlementCardStackTest {
       seedBaseFixture(db);
       long plainId = insertPlainStack(db, 0, "LOW", 4);
       // 禁止对既有普通堆叠执行 grade 字段 UPDATE，验证合并路径不会触发冗余元数据覆写。
-      exec(db, "CREATE TRIGGER forbid_plain_grade_update BEFORE UPDATE OF grade ON character_inventory"
+      executeSql(db, "CREATE TRIGGER forbid_plain_grade_update BEFORE UPDATE OF grade ON character_inventory"
           + " WHEN OLD.id=" + plainId
           + " BEGIN SELECT RAISE(ABORT,'unexpected grade overwrite on merged stack'); END");
 
@@ -109,7 +111,7 @@ public final class L132StageSettlementCardStackTest {
     try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       seedBaseFixture(db);
       long plainId = insertPlainStack(db, 0, "LOW", 8);
-      exec(db, "CREATE TRIGGER forbid_overflow_grade_update BEFORE UPDATE OF grade ON character_inventory"
+      executeSql(db, "CREATE TRIGGER forbid_overflow_grade_update BEFORE UPDATE OF grade ON character_inventory"
           + " WHEN OLD.id=" + plainId
           + " BEGIN SELECT RAISE(ABORT,'unexpected grade overwrite on partially merged stack'); END");
 
@@ -275,12 +277,6 @@ public final class L132StageSettlementCardStackTest {
     try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
       rs.next();
       return rs.getLong(1);
-    }
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 

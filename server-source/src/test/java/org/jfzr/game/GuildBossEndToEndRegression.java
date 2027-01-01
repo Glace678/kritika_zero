@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整公会 Boss 门槛、锁租约或投影逻辑后运行本回归与既有五套回归。
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -177,14 +180,14 @@ public final class GuildBossEndToEndRegression {
     check(gold(db, 101) == 500_000L, "master gold unchanged on low guild level");
 
     // 5. Upgrade guild to level 2, test insufficient gold rejection
-    exec(db, "UPDATE game_guild SET level=2 WHERE id=777");
-    exec(db, "UPDATE game_character SET gold=50000 WHERE id=101");
+    executeSql(db, "UPDATE game_guild SET level=2 WHERE id=777");
+    executeSql(db, "UPDATE game_character SET gold=50000 WHERE id=101");
     Map<String, Object> poorReply = dispatchDecode(db, master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]);
     check(((Number) poorReply.get("Result")).intValue() == 4, "insufficient gold summon rejected");
     check(gold(db, 101) == 50_000L, "insufficient gold unchanged");
 
     // 6. Fund master and summon stage 1 -> succeeds
-    exec(db, "UPDATE game_character SET gold=500000 WHERE id=101");
+    executeSql(db, "UPDATE game_character SET gold=500000 WHERE id=101");
     Map<String, Object> okReply = dispatchDecode(db, master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]);
     check(((Number) okReply.get("Result")).intValue() == 0, "eligible master summon succeeds");
     check(gold(db, 101) == 400_000L, "stage 1 summon cost 100000 debited");
@@ -235,7 +238,7 @@ public final class GuildBossEndToEndRegression {
     check("GuildMasterA".equals(afterContendB.playingPlayerId()), "Member B could not overwrite PlayingPlayerId");
 
     // Simulate lock expiration -> 0x9186 cleans expired lock, Member B can enter
-    exec(db, "UPDATE guild_boss_spawn SET lock_expires_at=1 WHERE guild_id=777");
+    executeSql(db, "UPDATE guild_boss_spawn SET lock_expires_at=1 WHERE guild_id=777");
     DecodedBossInfos afterExpire = decodeBossInfos(
         dispatchRaw(db, member, GuildExpeditionService.OP_GET_GUILD_BOSS_INFOS, new byte[0]).body());
     check(afterExpire.playingPlayerId().isEmpty(), "expired lock cleaned by 0x9186");
@@ -299,7 +302,7 @@ public final class GuildBossEndToEndRegression {
     check(Long.valueOf(1L).equals(rewardInfoB.get("HighestClearedStageLevel")), "B sees cleared stage 1");
 
     // Upgrade guild to level 4 and summon stage 2
-    exec(db, "UPDATE game_guild SET level=4 WHERE id=777");
+    executeSql(db, "UPDATE game_guild SET level=4 WHERE id=777");
     Map<String, Object> stage2Summon = dispatchDecode(db, master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]);
     check(((Number) stage2Summon.get("Result")).intValue() == 0, "stage 2 summon succeeds after stage 1 clear");
     DecodedBossInfos stage2Infos = decodeBossInfos(
@@ -369,7 +372,7 @@ public final class GuildBossEndToEndRegression {
     check(gold(db, 105) == zeroGoldBefore, "zero-contrib member cannot claim guild boss reward");
 
     // 2. Player 101 (already claimed stage 1 in guild 777) hops to guild 779
-    exec(db, "UPDATE guild_member SET guild_id=779, grade='NORMAL' WHERE character_id=101");
+    executeSql(db, "UPDATE guild_member SET guild_id=779, grade='NORMAL' WHERE character_id=101");
 
     // Guild 779 summons and clears stage 1 with Player 101 participating
     Map<String, Object> bSummon1 =
@@ -476,24 +479,12 @@ public final class GuildBossEndToEndRegression {
     return s;
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static long gold(Database db, int charId) throws Exception {
-    return queryLong(db, "SELECT gold FROM game_character WHERE id=" + charId);
+    return longOrZero(db, "SELECT gold FROM game_character WHERE id=" + charId);
   }
 
   private static long dia(Database db, int charId) throws Exception {
-    return queryLong(db, "SELECT dia FROM game_character WHERE id=" + charId);
-  }
-
-  private static long queryLong(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
-    }
+    return longOrZero(db, "SELECT dia FROM game_character WHERE id=" + charId);
   }
 
   private static boolean hasTable(Database db, String table) throws Exception {

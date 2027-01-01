@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP062",
+  "checkpoint": "CP063",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-01T15:57:07.292962+00:00",
+  "utc": "2027-01-01T16:13:04.367593+00:00",
   "parents": {
-    "kritika_zero": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
-    "kritika123": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3"
+    "kritika_zero": "797c81833c51a84e6f1305ef90c05328c83d3768",
+    "kritika123": "6c0c40e86cd1ae596654c9d82aa06acdc5addfe3"
   },
   "previous_index": {
-    "server_commit": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+    "server_commit": "797c81833c51a84e6f1305ef90c05328c83d3768",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "6d92d4bfafca333c4c9816f1d60bbeb6e04a67e53466d9b84be479115beba14c"
+    "sha256": "35dec3268eb5ca4717bcfb0dc57ddfedfb45ddff81f5f6a40300f8a19718c3fe"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,611 +19,276 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Exact SQLite guild settlement; verified registered native map-schedule shape; two predeclared independent performance candidates rejected with three real same-machine paired groups.",
+  "scope": "Real registered guild board and exact own SQLite fixtures, 12 pairs of initially unchanged domain suites then actual live rechecks, internal native repeated formatting with unchanged C ABI data.",
   "current": {
-    "M03_M04_M05_M06_guild_treasury": {
-      "scope": "Real first-party GuildExpeditionService, ordinary public direct and idempotent settlement methods, two independent guilds, two simultaneous legitimate deposits. Owned isolated SQLite only and independent post-close integer storage/receipt checks. Legacy noninteger and two simulated storage faults stay distinct from real deployed player reports. Not a full tournament or network/HUD gate. No authentication settings or game-balance changes.",
-      "status": "One exact guild balance ledger for normal credit, idempotent settlement and authorized payouts. A MAX+1 sum may not turn into a SQLite REAL then be reported as a legitimate integer. Ignored/rewritten credits cannot survive as successful receipts. An already malformed noninteger balance is rejected without changing it; rollback and ordinary next retry use the same receipt. Normal prizes, costs, money supply, permission and protocol did not change. Independent post-close SQLite inspection, no player corpus or network acceptance claimed.",
-      "physical": {
-        "server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java": [
-          3381,
-          3261
-        ],
-        "server-source/src/main/java/org/jfzr/pvp/GuildTreasuryLedger.java": 146,
-        "server-source/src/test/java/org/jfzr/game/GuildSettlementBridgeRegression.java": [
-          451,
-          451
+    "M03_M04_M05_M06_guild_weekly_records": {
+      "status": "One owned class reads the guild summary and weekly stage map. The ordinary live SQLite connection reads a coherent snapshot and explicitly immutable copies retain their read-only contract. Contributions only total the requesting guild’s eligible runs, with distinct people per stage and one clear time per run. No changes to fees, existing results, schema, authorization or protocol. A first private diagnostic CTE branch with an inapplicable transaction on immutable snapshots was not deployed. The accepted branch uses the existing contribution primary key to avoid global materialization; run and stage scans remain in this no-extra-index corpus.",
+      "experimental_scale": {
+        "rows": 6408,
+        "contributions": 51209,
+        "guilds": 142,
+        "week": "2026-W53",
+        "expected": {
+          "modern": "4294967285:2:8:1:19687443340020000,9401:109:46:3:19687443340080000,9440:0:31:0:19687443340100000",
+          "legacy": "4294967285:2:8:1:19687443340020000,9401:306:75:4:19687443340080000,9440:0:31:0:19687443340100000,9777:80:42:1:19687443201700000"
+        },
+        "indexes": [
+          [
+            "sqlite_autoindex_guild_expedition_contrib_1",
+            null
+          ],
+          [
+            "ux_guild_expedition_active_stage",
+            "CREATE UNIQUE INDEX ux_guild_expedition_active_stage ON guild_expedition_run(guild_id, stage_hash) WHERE settled = 0"
+          ]
         ]
       },
       "normal_build": {
-        "parent": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+        "parent": "797c81833c51a84e6f1305ef90c05328c83d3768",
         "stock_and_fresh_candidate": [
-          "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774",
-          "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11"
+          "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11",
+          "a3c2c5e980063b15c8cf9c4ea2e644c8b6c1d8a9e1a5e779eea3233fe5a5814a"
         ],
-        "tracked_input_count": 1999,
-        "all_other_jar_members_identical": 5766,
+        "tracked_input_count": 2000,
+        "all_other_jar_members_identical": 5767,
         "changed_members": [
+          "org/jfzr/pvp/GuildExpeditionRecords.class",
           "org/jfzr/pvp/GuildExpeditionService$ActorGuild.class",
           "org/jfzr/pvp/GuildExpeditionService$DistributeDiaRequest.class",
           "org/jfzr/pvp/GuildExpeditionService$GuildMemberContext.class",
-          "org/jfzr/pvp/GuildExpeditionService.class",
-          "org/jfzr/pvp/GuildTreasuryLedger.class"
+          "org/jfzr/pvp/GuildExpeditionService.class"
         ],
         "unexpected": [],
-        "normal_build": "BUILD OK: 1952 sources, 5732 classes"
+        "normal_build": "BUILD OK: 1953 sources, 5733 classes"
       },
-      "staged": {
-        "scope": "Real first-party GuildExpeditionService, ordinary public direct and idempotent settlement methods, two independent guilds, two simultaneous legitimate deposits. Owned isolated SQLite only and independent post-close integer storage/receipt checks. Legacy noninteger and two simulated storage faults stay distinct from real deployed player reports. Not a full tournament or network/HUD gate. No authentication settings or game-balance changes.",
-        "mode": "stage",
-        "jars": {
-          "A": "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774",
-          "B": "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11"
-        },
+      "original_worktree_build": {
+        "ordinary": "server-source/build.py",
+        "same_full_jar_sha": "a3c2c5e980063b15c8cf9c4ea2e644c8b6c1d8a9e1a5e779eea3233fe5a5814a",
+        "normal_source": "actual authorized Git working tree",
+        "normal_build": "BUILD OK: 1953 sources, 5733 classes"
+      },
+      "source_lines": {
+        "server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java": [
+          3261,
+          3125
+        ],
+        "server-source/src/main/java/org/jfzr/pvp/GuildExpeditionRecords.java": [
+          null,
+          156
+        ],
+        "server-source/src/test/java/org/jfzr/game/GuildSkillBonusCostSyncRegression.java": [
+          453,
+          444
+        ]
+      },
+      "repeated_SQLite_component": {
+        "A_ns": 13402500,
+        "B_ns": 1047500,
+        "win_groups": 3,
+        "reduction_pct": 92.18429397500466
+      },
+      "whole_first_party_registered_embedded": {
+        "A_ns": 29804700,
+        "B_ns": 16280900,
+        "win_groups": 3,
+        "reduction_pct": 45.374722778622164
+      },
+      "scope": "Three fresh A/B, B/A, A/B groups, 13 actual serialized complete boards per Java process. Native SQLite query additionally measured 17 times per side per group using the same state. Not an Internet latency or M10–M13 claim. Three ordinary modern fixture board rows matched all unsigned wire fields including negative stage key and empty stage; four legacy rows included historical week correctly. First private decoder mistakenly expected tag zero for all entries; old diagnostic retained. Corrected from the existing independent registered writer/reader using index-dependent map value tags.",
+      "raw": "cp063-guild-stage-selected/correct-native-tags/timing.json",
+      "byte_series_sha": "ec07f0d37e5386f50d78a650374251178383746e0541c1b9c420418553bf2ac0",
+      "targeted_root": "cp063-guild-stage-selected/correct-native-tags/targeted.json",
+      "live": {
+        "complete": true,
         "rows": [
           {
-            "case": "A-compile",
+            "case": "live-existing-0",
             "exit": 0,
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "last": []
+            "last": [
+              "00:10:31.477 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
+              "00:10:31.481 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
+              "00:10:31.526 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "PASS: GuildExpeditionLifecycleRegression"
+            ]
           },
           {
-            "case": "A-ordinary",
+            "case": "live-existing-1",
             "exit": 0,
-            "sha": "adbd36e09c6dc133e17b24c44e5b84e0020fbd11ed08fa9cbe7a0d4cdae94a46",
             "last": [
-              "23:52:04.043 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-ordinary.sqlite",
-              "23:52:04.139 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS ordinary"
+              "guild_reply=played:28261:871b70e404522f0c79128758eed4a910a472afe74a7626ef7dcb520879930605",
+              "expedition_after=played:54874:913/7",
+              "guild_reply=played:54874:e807c6bd520f450c8c034f53c32ac039e2b7a37e326d95f2135ca51b77446f3e",
+              "guild_query_result=fixed requests=8 isolated_accounts=1 selected_characters=2"
             ]
           },
           {
-            "case": "A-wide",
-            "exit": 1,
-            "sha": "d28f78f8da1ac9f24cae61ca422209d5a7d46709f822df289d4dc63dac7b3dd6",
-            "last": [
-              "23:52:05.033 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-wide.sqlite",
-              "23:52:05.116 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "Exception in thread \"main\" java.lang.AssertionError: accepted an unrepresentable sum",
-              "\tat TreasuryNormal.wide(TreasuryNormal.java:54)",
-              "\tat TreasuryNormal.main(TreasuryNormal.java:100)"
-            ]
-          },
-          {
-            "case": "A-ignored",
-            "exit": 1,
-            "sha": "a9a596f698cd99aace4ea2f0da3cd1a4d423447ea78e627f73add0cf3976f5d5",
-            "last": [
-              "23:52:05.957 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-ignored.sqlite",
-              "23:52:06.045 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "Exception in thread \"main\" java.lang.AssertionError: reported a credit that did not persist",
-              "\tat TreasuryNormal.failedWrite(TreasuryNormal.java:71)",
-              "\tat TreasuryNormal.main(TreasuryNormal.java:101)"
-            ]
-          },
-          {
-            "case": "A-rewritten",
-            "exit": 1,
-            "sha": "6facc7d71544e40b5cfb7e5c2eaa1032562e1f36920059f029461b29d9952885",
-            "last": [
-              "23:52:06.908 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-rewritten.sqlite",
-              "23:52:07.001 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "Exception in thread \"main\" java.lang.AssertionError: reported a credit that did not persist",
-              "\tat TreasuryNormal.failedWrite(TreasuryNormal.java:71)",
-              "\tat TreasuryNormal.main(TreasuryNormal.java:101)"
-            ]
-          },
-          {
-            "case": "A-noninteger",
-            "exit": 1,
-            "sha": "547fca6196bbf7a3ce03decfa9aa6d7cbca46b7672b09097ff1d6fc068b792c7",
-            "last": [
-              "23:52:07.873 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-noninteger.sqlite",
-              "23:52:07.962 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "Exception in thread \"main\" java.lang.AssertionError: truncated existing noninteger balance",
-              "\tat TreasuryNormal.nonInteger(TreasuryNormal.java:85)",
-              "\tat TreasuryNormal.main(TreasuryNormal.java:102)"
-            ]
-          },
-          {
-            "case": "B-compile",
+            "case": "live-existing-2",
             "exit": 0,
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "last": []
-          },
-          {
-            "case": "B-ordinary",
-            "exit": 0,
-            "sha": "05b4d444dbf2d9f67b4e03e7707415dfc5d3361c64f2aadb190c077bfc8eb433",
             "last": [
-              "23:52:10.080 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-ordinary.sqlite",
-              "23:52:10.172 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS ordinary"
+              "00:10:37.036 INFO  [main] o.j.game.GameContext - 角色资料使用独立编码器与持久化业务数据",
+              "00:10:37.036 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
+              "00:10:37.194 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "PASS: GuildSkillBonusCostSyncRegression"
             ]
           },
           {
-            "case": "B-wide",
+            "case": "live-modern-immutable",
             "exit": 0,
-            "sha": "45609fa371f246e953ea4ec9a341eb6db7bb02e7300f0bb83cb7895b37a70bc7",
             "last": [
-              "23:52:11.046 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-wide.sqlite",
-              "23:52:11.135 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS wide"
+              "IMMUTABLE ordinary stage and summary present 80 1"
+            ],
+            "stored_source": "c9d8e7a97049b85bd2bd92e090d11e2a9f36af0222605ed45ee880d52e058ab0",
+            "unchanged_after": true,
+            "evidence": [
+              "IMMUTABLE ordinary stage and summary present 80 1"
             ]
           },
           {
-            "case": "B-ignored",
+            "case": "live-modern-embedded",
             "exit": 0,
-            "sha": "29397d9aeafb74eef7698dda950fc6930ff0d6bdda6e05fd6ad14c529a6122ee",
+            "expected_rows": "4294967285:2:8:1:19687443340020000,9401:109:46:3:19687443340080000,9440:0:31:0:19687443340100000",
+            "actual_rows": "4294967285:2:8:1:19687443340020000,9401:109:46:3:19687443340080000,9440:0:31:0:19687443340100000",
+            "unmodified_capture": "live-modern-embedded.log"
+          },
+          {
+            "case": "live-legacy-immutable",
+            "exit": 0,
             "last": [
-              "23:52:11.971 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-ignored.sqlite",
-              "23:52:12.056 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS ignored"
+              "IMMUTABLE ordinary stage and summary present 80 1"
+            ],
+            "stored_source": "6d10c8c90deadd1c503110a81bf886e9d90f9ac44d6cdfff3789f4afef775759",
+            "unchanged_after": true,
+            "evidence": [
+              "IMMUTABLE ordinary stage and summary present 80 1"
             ]
           },
           {
-            "case": "B-rewritten",
+            "case": "live-legacy-embedded",
             "exit": 0,
-            "sha": "559c25826de564e8582f29c4b180672000065574d256e44c44e1405ff2699a6a",
-            "last": [
-              "23:52:12.927 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-rewritten.sqlite",
-              "23:52:13.000 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS rewritten"
-            ]
-          },
-          {
-            "case": "B-noninteger",
-            "exit": 0,
-            "sha": "66259f3e9dbe3693b699b47d3a9686529ba23a92a706f447a8f17af303927cb4",
-            "last": [
-              "23:52:13.834 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-noninteger.sqlite",
-              "23:52:13.917 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS noninteger"
-            ]
+            "expected_rows": "4294967285:2:8:1:19687443340020000,9401:306:75:4:19687443340080000,9440:0:31:0:19687443340100000,9777:80:42:1:19687443201700000",
+            "actual_rows": "4294967285:2:8:1:19687443340020000,9401:306:75:4:19687443340080000,9440:0:31:0:19687443340100000,9777:80:42:1:19687443201700000",
+            "unmodified_capture": "live-legacy-embedded.log"
           }
         ],
-        "states": {
-          "A": {
-            "ordinary": {
-              "treasury": [
-                [
-                  71,
-                  28,
-                  "integer",
-                  3000
-                ],
-                [
-                  72,
-                  19,
-                  "integer",
-                  1798818724262
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:left",
-                  71
-                ],
-                [
-                  "TREASURY:next",
-                  71
-                ],
-                [
-                  "TREASURY:right",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "wide": {
-              "treasury": [
-                [
-                  71,
-                  9.223372036854776e+18,
-                  "real",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:at",
-                  71
-                ],
-                [
-                  "TREASURY:near",
-                  71
-                ],
-                [
-                  "TREASURY:overflow",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "ignored": {
-              "treasury": [
-                [
-                  71,
-                  15,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:second",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "rewritten": {
-              "treasury": [
-                [
-                  71,
-                  22,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:second",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "noninteger": {
-              "treasury": [
-                [
-                  71,
-                  7.5,
-                  "real",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:initial",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            }
-          },
-          "B": {
-            "ordinary": {
-              "treasury": [
-                [
-                  71,
-                  28,
-                  "integer",
-                  3000
-                ],
-                [
-                  72,
-                  19,
-                  "integer",
-                  1798818730276
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:left",
-                  71
-                ],
-                [
-                  "TREASURY:next",
-                  71
-                ],
-                [
-                  "TREASURY:right",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "wide": {
-              "treasury": [
-                [
-                  71,
-                  9223372036854775807,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:at",
-                  71
-                ],
-                [
-                  "TREASURY:near",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "ignored": {
-              "treasury": [
-                [
-                  71,
-                  23,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:second",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "rewritten": {
-              "treasury": [
-                [
-                  71,
-                  23,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:second",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "noninteger": {
-              "treasury": [
-                [
-                  71,
-                  7.5,
-                  "real",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:initial",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            }
-          }
-        }
+        "scope": "Existing guild lifecycle, normal queries and guild skill/sync regression including the ordinary embedded master payout. Read-only SQLite snapshots opened by the existing first-party API and verified unchanged. Private legacy/modern normal stages are embedded, not real authenticated TCP."
       },
-      "normal_live": {
-        "scope": "Real first-party GuildExpeditionService, ordinary public direct and idempotent settlement methods, two independent guilds, two simultaneous legitimate deposits. Owned isolated SQLite only and independent post-close integer storage/receipt checks. Legacy noninteger and two simulated storage faults stay distinct from real deployed player reports. Not a full tournament or network/HUD gate. No authentication settings or game-balance changes.",
-        "mode": "live",
-        "jars": {
-          "live": "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11"
-        },
-        "rows": [
-          {
-            "case": "live-compile",
-            "exit": 0,
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "last": []
-          },
-          {
-            "case": "live-ordinary",
-            "exit": 0,
-            "sha": "01738909eda1f356a9073180ecd7a14a88e7a8549067088860e5f54deeca1a9a",
-            "last": [
-              "23:53:48.859 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-ordinary.sqlite",
-              "23:53:48.940 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS ordinary"
-            ]
-          },
-          {
-            "case": "live-wide",
-            "exit": 0,
-            "sha": "b61606720159a255f665ad966a0aba38681d60dc3fc30983c72b3ed03a901056",
-            "last": [
-              "23:53:49.810 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-wide.sqlite",
-              "23:53:49.905 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS wide"
-            ]
-          },
-          {
-            "case": "live-ignored",
-            "exit": 0,
-            "sha": "3afcfa7b065ec9e0d26d6f316013699753f5a04adb5da758769f9b3434792af7",
-            "last": [
-              "23:53:50.756 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-ignored.sqlite",
-              "23:53:50.836 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS ignored"
-            ]
-          },
-          {
-            "case": "live-rewritten",
-            "exit": 0,
-            "sha": "cb203c06658d1146877d4797a2ae8d84c12efe2ed76cd979af4f0f4d1afcfafd",
-            "last": [
-              "23:53:51.704 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-rewritten.sqlite",
-              "23:53:51.788 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS rewritten"
-            ]
-          },
-          {
-            "case": "live-noninteger",
-            "exit": 0,
-            "sha": "812132ebc07f87a0b84637b52d2795316d2a1c603b45d4333d4bdb7e1475c444",
-            "last": [
-              "23:53:52.604 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-noninteger.sqlite",
-              "23:53:52.683 INFO  [main] o.jfzr.data.Database - schema 已应用",
-              "PASS noninteger"
-            ]
-          }
+      "plan": {
+        "A": [
+          [
+            3,
+            0,
+            0,
+            "MATERIALIZE c"
+          ],
+          [
+            11,
+            3,
+            0,
+            "SCAN guild_expedition_contrib USING INDEX sqlite_autoindex_guild_expedition_contrib_1"
+          ],
+          [
+            52,
+            0,
+            0,
+            "SCAN r"
+          ],
+          [
+            64,
+            0,
+            0,
+            "BLOOM FILTER ON c (run_id=?)"
+          ],
+          [
+            74,
+            0,
+            0,
+            "SEARCH c USING AUTOMATIC COVERING INDEX (run_id=?) LEFT-JOIN"
+          ],
+          [
+            81,
+            0,
+            0,
+            "USE TEMP B-TREE FOR GROUP BY"
+          ],
+          [
+            138,
+            0,
+            0,
+            "CORRELATED SCALAR SUBQUERY 1"
+          ],
+          [
+            143,
+            138,
+            0,
+            "USE TEMP B-TREE FOR count(DISTINCT)"
+          ],
+          [
+            146,
+            138,
+            0,
+            "SCAN r2"
+          ],
+          [
+            156,
+            138,
+            0,
+            "SEARCH c2 USING COVERING INDEX sqlite_autoindex_guild_expedition_contrib_1 (run_id=?)"
+          ]
         ],
-        "states": {
-          "live": {
-            "ordinary": {
-              "treasury": [
-                [
-                  71,
-                  28,
-                  "integer",
-                  3000
-                ],
-                [
-                  72,
-                  19,
-                  "integer",
-                  1798818829047
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:left",
-                  71
-                ],
-                [
-                  "TREASURY:next",
-                  71
-                ],
-                [
-                  "TREASURY:right",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "wide": {
-              "treasury": [
-                [
-                  71,
-                  9223372036854775807,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:at",
-                  71
-                ],
-                [
-                  "TREASURY:near",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "ignored": {
-              "treasury": [
-                [
-                  71,
-                  23,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:second",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "rewritten": {
-              "treasury": [
-                [
-                  71,
-                  23,
-                  "integer",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:second",
-                  71
-                ],
-                [
-                  "TREASURY:start",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            },
-            "noninteger": {
-              "treasury": [
-                [
-                  71,
-                  7.5,
-                  "real",
-                  3000
-                ]
-              ],
-              "settlements": [
-                [
-                  "TREASURY:initial",
-                  71
-                ]
-              ],
-              "integrity": "ok"
-            }
-          }
-        }
-      },
-      "source_before": {
-        "main": {
-          "files": 1951,
-          "sloc": 477123,
-          "physical_lines": 539056,
-          "over_450_sloc": 133,
-          "ordered_count_list_sha256": "b85e49381c3913663f0bfcaf7a73feece29e74bd92b36a1a25ed8f9e5e6f667d"
-        },
-        "test": {
-          "files": 1426,
-          "sloc": 513465,
-          "physical_lines": 576536,
-          "over_450_sloc": 251,
-          "ordered_count_list_sha256": "e7c24c04d161b2f747ea858d2840e5a2f292e19ae79f94722c72de8d4b3b7bde"
-        }
-      },
-      "source_now": {
+        "B": [
+          [
+            7,
+            0,
+            0,
+            "SCAN r"
+          ],
+          [
+            15,
+            0,
+            0,
+            "USE TEMP B-TREE FOR GROUP BY"
+          ],
+          [
+            36,
+            0,
+            0,
+            "CORRELATED SCALAR SUBQUERY 1"
+          ],
+          [
+            42,
+            36,
+            0,
+            "SEARCH c USING INDEX sqlite_autoindex_guild_expedition_contrib_1 (run_id=?)"
+          ],
+          [
+            89,
+            0,
+            0,
+            "CORRELATED SCALAR SUBQUERY 2"
+          ],
+          [
+            94,
+            89,
+            0,
+            "USE TEMP B-TREE FOR count(DISTINCT)"
+          ],
+          [
+            97,
+            89,
+            0,
+            "SCAN r2"
+          ],
+          [
+            107,
+            89,
+            0,
+            "SEARCH c2 USING COVERING INDEX sqlite_autoindex_guild_expedition_contrib_1 (run_id=?)"
+          ]
+        ]
+      }
+    },
+    "M05_batch_test_cleanup": {
+      "status": "Thirteen existing isolated suites were trialled on the same untouched CP062 production JAR before and after replacing only equivalent SQLite helpers; all assertions, entry classes, transactions and explicitly-required-row checks were kept. Twelve passed both forms and are selected, collectively removing 19 redundant helpers and 86 physical lines; each was rerun through its own full main on the genuinely rebuilt CP063 production JAR. The excluded equipment-unlock suite failed online BELT on both, neither its cleanup nor changes to authentication were accepted. Separately removed two duplicate helpers and replaced the empty-temp resource fallback for the normal guild skill/sync test, preserving real shared formula inputs in an isolated working directory.",
+      "counter_before": {
         "main": {
           "files": 1952,
           "sloc": 477143,
@@ -639,9 +304,211 @@
           "ordered_count_list_sha256": "70b7a83fe89096558039f44b41e455d4bbf0c35e097e761df8bb4e225056270c"
         }
       },
-      "limit": "M04/M05 not met. Original unchanged embedded guild sync suite compiled on both but fails on both at the online refresh assertion 0x3C2D. Its full suite is not green and no successful embedded or real TCP payout claimed from it. Investigate separately.",
-      "existing_suite": {
-        "scope": "Unmodified original normal guild skill/sync suite including the existing master-to-member 200-dia payout into an embedded first-party domain session; not TCP authentication, physical multiplayer or a new permission. Both old and new run independently.",
+      "counter_now": {
+        "main": {
+          "files": 1953,
+          "sloc": 477155,
+          "physical_lines": 539102,
+          "over_450_sloc": 133,
+          "ordered_count_list_sha256": "03d1c25b6ed44f80804afb137c4c629c3c17ad26ad09066f3824c0ca6a5ffb56"
+        },
+        "test": {
+          "files": 1426,
+          "sloc": 513379,
+          "physical_lines": 576441,
+          "over_450_sloc": 251,
+          "ordered_count_list_sha256": "2198692929989fe995fa2ded282025a637a3af8dfa93d7dbf99bf36ae5b82ff5"
+        }
+      },
+      "suite_paths": [
+        "server-source/src/test/java/TownRenameAndEquipGivenNameRegression.java",
+        "server-source/src/test/java/org/jfzr/expansion/L012EconomyAndLedgerTest.java",
+        "server-source/src/test/java/org/jfzr/game/GuildBossEndToEndRegression.java",
+        "server-source/src/test/java/org/jfzr/game/GuildExpeditionLifecycleRegression.java",
+        "server-source/src/test/java/org/jfzr/game/GuildSiegeStateMachineRegression.java",
+        "server-source/src/test/java/org/jfzr/game/GuildSkillAndRenameRegression.java",
+        "server-source/src/test/java/org/jfzr/game/MonsterExperienceSyncBoundaryRegression.java",
+        "server-source/src/test/java/org/jfzr/game/StageSettlementAtomicOpenRegression.java",
+        "server-source/src/test/java/org/jfzr/handler/StageWarpPresenceBoundaryRegression.java",
+        "server-source/src/test/java/org/jfzr/hardening/L132StageSettlementCardStackTest.java",
+        "server-source/src/test/java/org/jfzr/hardening/L133BankGoldCapTest.java",
+        "server-source/src/test/java/org/jfzr/hardening/L149SkillResetSyncTest.java"
+      ],
+      "removed": {
+        "server-source/src/test/java/TownRenameAndEquipGivenNameRegression.java": [
+          {
+            "name": "queryString",
+            "shared": "textOrEmpty",
+            "actual_invocations": 41,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "queryInt",
+            "shared": "intOrZero",
+            "actual_invocations": 11,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "queryLong",
+            "shared": "longOrZero",
+            "actual_invocations": 5,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/expansion/L012EconomyAndLedgerTest.java": [
+          {
+            "name": "execSql",
+            "shared": "executeSql",
+            "actual_invocations": 10,
+            "removed_source_lines": 6
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/game/GuildBossEndToEndRegression.java": [
+          {
+            "name": "exec",
+            "shared": "executeSql",
+            "actual_invocations": 6,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "queryLong",
+            "shared": "longOrZero",
+            "actual_invocations": 2,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/game/GuildExpeditionLifecycleRegression.java": [
+          {
+            "name": "queryLong",
+            "shared": "longOrZero",
+            "actual_invocations": 5,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/game/GuildSiegeStateMachineRegression.java": [
+          {
+            "name": "exec",
+            "shared": "executeSql",
+            "actual_invocations": 5,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "queryLong",
+            "shared": "longOrZero",
+            "actual_invocations": 36,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "queryString",
+            "shared": "textOrEmpty",
+            "actual_invocations": 2,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/game/GuildSkillAndRenameRegression.java": [
+          {
+            "name": "exec",
+            "shared": "executeSql",
+            "actual_invocations": 2,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/game/MonsterExperienceSyncBoundaryRegression.java": [
+          {
+            "name": "exec",
+            "shared": "executeSql",
+            "actual_invocations": 2,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/game/StageSettlementAtomicOpenRegression.java": [
+          {
+            "name": "execSql",
+            "shared": "executeSql",
+            "actual_invocations": 2,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "scalar",
+            "shared": "longOrZero",
+            "actual_invocations": 8,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/handler/StageWarpPresenceBoundaryRegression.java": [
+          {
+            "name": "executeSql",
+            "shared": "executeSql",
+            "actual_invocations": 15,
+            "removed_source_lines": 5
+          },
+          {
+            "name": "queryInt",
+            "shared": "intOrMinusOne",
+            "actual_invocations": 13,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/hardening/L132StageSettlementCardStackTest.java": [
+          {
+            "name": "exec",
+            "shared": "executeSql",
+            "actual_invocations": 2,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/hardening/L133BankGoldCapTest.java": [
+          {
+            "name": "exec",
+            "shared": "executeSql",
+            "actual_invocations": 6,
+            "removed_source_lines": 5
+          }
+        ],
+        "server-source/src/test/java/org/jfzr/hardening/L149SkillResetSyncTest.java": [
+          {
+            "name": "execSql",
+            "shared": "executeSql",
+            "actual_invocations": 1,
+            "removed_source_lines": 6
+          }
+        ]
+      },
+      "known_unselected": {
+        "server-source/src/test/java/org/jfzr/feature/EquipSlotUnlockRegression.java": {
+          "A": {
+            "exit": 1,
+            "last": [
+              "00:08:47.849 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "Exception in thread \"main\" java.lang.AssertionError: EquipSlotUnlockRegression failed: online BELT unlock tryHandle succeeds",
+              "\tat org.jfzr.feature.EquipSlotUnlockRegression.check(EquipSlotUnlockRegression.java:953)",
+              "\tat org.jfzr.feature.EquipSlotUnlockRegression.verifyInventorySlotSyncAndWire60812(EquipSlotUnlockRegression.java:509)",
+              "\tat org.jfzr.feature.EquipSlotUnlockRegression.main(EquipSlotUnlockRegression.java:76)"
+            ],
+            "log": "A-EquipSlotUnlockRegression.log",
+            "sha256": "5937270472ac7d7943577dbbbeae296240fda05b14cb3f51acfae7cf9c1ca8ab"
+          },
+          "B": {
+            "exit": 1,
+            "last": [
+              "00:09:24.879 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "Exception in thread \"main\" java.lang.AssertionError: EquipSlotUnlockRegression failed: online BELT unlock tryHandle succeeds",
+              "\tat org.jfzr.feature.EquipSlotUnlockRegression.check(EquipSlotUnlockRegression.java:947)",
+              "\tat org.jfzr.feature.EquipSlotUnlockRegression.verifyInventorySlotSyncAndWire60812(EquipSlotUnlockRegression.java:511)",
+              "\tat org.jfzr.feature.EquipSlotUnlockRegression.main(EquipSlotUnlockRegression.java:78)"
+            ],
+            "log": "B-EquipSlotUnlockRegression.log",
+            "sha256": "6150015e7cd3aec1c5c322ed9b63ec78521bd31f4639c07911d71afd7cf7b05a"
+          }
+        }
+      },
+      "fresh_on_live_jar": "cp063-fixture-sweep/live.json",
+      "M04_M05": "M04 477155 >357265; M05 513379 >201320 and 1426>180. No all-green or test-file-count reduction claim."
+    },
+    "ordinary_guild_online_fixture": {
+      "status": "The unmodified GuildSkillBonusCostSyncRegression on the same CP061/CP062 jars both passes from the real repository root (contains the registered PlayerStatus.lua); the earlier empty-temporary-directory runs are not erased. The revised test additionally passed from another directory given the existing jfzr.resource.root setting on the current production build. Normal embedded guild skill/200-diamond payout/party refresh only; not authenticated TCP or account creation.",
+      "original_cp062_compare": {
+        "scope": "Unmodified original normal guild skill/sync suite from the repository root with its real shipped resource-minimal formula, including the existing master-to-member 200-dia payout into an embedded first-party domain session; not TCP authentication, physical multiplayer or a new permission. Both old and new run independently.",
         "rows": [
           {
             "side": "A",
@@ -652,14 +519,14 @@
           {
             "side": "A",
             "step": "normal",
-            "exit": 1,
+            "exit": 0,
             "last": [
-              "\t... 27 common frames omitted",
-              "23:54:39.034 INFO  [main] o.j.game.GameContext - 关闭上下文",
-              "Exception in thread \"main\" java.lang.AssertionError: GuildSkillBonusCostSyncRegression failed: 0x3C2D pushes GuildSync refresh to online member",
-              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.check(GuildSkillBonusCostSyncRegression.java:439)",
-              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.verifyOnlineSyncPushAndBossPointRefresh(GuildSkillBonusCostSyncRegression.java:189)",
-              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.main(GuildSkillBonusCostSyncRegression.java:41)"
+              "23:58:45.152 INFO  [main] o.j.p.OpcodeRegistry - Opcode catalog: 1614 names, 1596 distinct numeric identifiers",
+              "23:58:45.157 WARN  [main] o.j.game.GameContext - [ctx] 注入任务 NPC 名单失败: [SQLITE_ERROR] SQL error or missing database (no such table: Quest)",
+              "23:58:45.182 INFO  [main] o.j.game.GameContext - 角色资料使用独立编码器与持久化业务数据",
+              "23:58:45.182 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
+              "23:58:45.334 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "PASS: GuildSkillBonusCostSyncRegression"
             ]
           },
           {
@@ -671,388 +538,127 @@
           {
             "side": "B",
             "step": "normal",
-            "exit": 1,
+            "exit": 0,
             "last": [
-              "\t... 27 common frames omitted",
-              "23:54:41.744 INFO  [main] o.j.game.GameContext - 关闭上下文",
-              "Exception in thread \"main\" java.lang.AssertionError: GuildSkillBonusCostSyncRegression failed: 0x3C2D pushes GuildSync refresh to online member",
-              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.check(GuildSkillBonusCostSyncRegression.java:439)",
-              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.verifyOnlineSyncPushAndBossPointRefresh(GuildSkillBonusCostSyncRegression.java:189)",
-              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.main(GuildSkillBonusCostSyncRegression.java:41)"
+              "23:58:49.254 INFO  [main] o.j.p.OpcodeRegistry - Opcode catalog: 1614 names, 1596 distinct numeric identifiers",
+              "23:58:49.257 WARN  [main] o.j.game.GameContext - [ctx] 注入任务 NPC 名单失败: [SQLITE_ERROR] SQL error or missing database (no such table: Quest)",
+              "23:58:49.277 INFO  [main] o.j.game.GameContext - 角色资料使用独立编码器与持久化业务数据",
+              "23:58:49.279 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
+              "23:58:49.426 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "PASS: GuildSkillBonusCostSyncRegression"
             ]
           }
         ]
-      }
+      },
+      "actual": "cp063-guild-stage-selected/correct-native-tags/live-targeted.json"
     },
-    "owned_registered_map_schedule": {
-      "status": "Existing CLI identifies the real declared root and arrays before reading the registered map schedule. A neighboring original XML under the expected name previously published empty data as valid. This and six other invalid table/list/member cases fail without publishing; an explicitly declared empty table remains a valid empty calendar. The actual registered directory and digest-pinned archive stay byte-identical on 34 rows.",
+    "native_caption_atlas": {
+      "status": "Formatting a second small amount on one existing internal atlas object must replace the old digits and badge, not append them. Existing public normal batch callers allocate fresh objects, so this is an internal reuse correction, not evidence of incorrect past game output. Four-glyph 907 with badge then single 4 reproduced old failure and new pass. Actual MinGW make caption-layout-regression through the live worktree passed, and all 384 normal C ABI placement/batch shapes yield identical 6057976 raw bytes in stock, candidate and live. No G19 latency claim from batch work.",
       "staged": {
-        "scope": "Existing real first-party CLI on unchanged directory/verified archive. Registered wrong adjacent original MapRenderQuestInfo bytes under the expected input name are differentiated from a correctly declared empty MapRenderTimeInfo. Six isolated shape variants and actual intact data; no source edits or third-party client, no guessed rendering.",
         "rows": [
           {
-            "case": "actual",
             "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
+            "registered_exit": 14,
+            "old_failure_means": "last number and badge were retained instead of replacing them",
+            "ABI_shapes": 384,
+            "ABI_bytes": 6057976,
+            "ABI_sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
           },
           {
-            "case": "archive",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
-          },
-          {
-            "case": "wrong-real-table",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 0,
-            "sha256": "30d77dec20a6a0ff8c7a437ca567fb82ca21e95db1f660ce7634799db6262f3d"
-          },
-          {
-            "case": "empty-correct",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 0,
-            "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
-          },
-          {
-            "case": "duplicate-root-list",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "001ef1b04b70e758244b7a03d1ff52a8ad27f7f540a2c2894f5ebf2c33569516"
-          },
-          {
-            "case": "wrong-list-type",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "32786d7fa8e30e3c552a0816c4fd653029fd0f1a99097adaf142430248d6b69a"
-          },
-          {
-            "case": "unknown-member",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "7fa4ddf524e06f09c7278433cb9b036e769699d7550d2bd62c781a5bd28c57fa"
-          },
-          {
-            "case": "missing-sector-list",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 32,
-            "sha256": "0e6988f8145fa7b3a3b180955ce8632bbb32892db627a7a533eaec0a0b04429d"
-          },
-          {
-            "case": "missing-condition-list",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 33,
-            "sha256": "8d56350c12ed3f795fb11bed6b70f721f5136c572e537dc0cde126cab50ebfc0"
-          },
-          {
-            "case": "unknown-weekday-element",
-            "side": "A",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "3a28f8cb82a9890490613a0ed73657b921e2c9bdfda023f35c2e9be2a8d59a1b"
-          },
-          {
-            "case": "actual",
             "side": "B",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
-          },
-          {
-            "case": "archive",
-            "side": "B",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
-          },
-          {
-            "case": "wrong-real-table",
-            "side": "B",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "empty-correct",
-            "side": "B",
-            "exit": 0,
-            "published": true,
-            "rows": 0,
-            "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
-          },
-          {
-            "case": "duplicate-root-list",
-            "side": "B",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "wrong-list-type",
-            "side": "B",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "unknown-member",
-            "side": "B",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "missing-sector-list",
-            "side": "B",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "missing-condition-list",
-            "side": "B",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "unknown-weekday-element",
-            "side": "B",
-            "exit": 1,
-            "published": false
+            "registered_exit": 0,
+            "old_failure_means": null,
+            "ABI_shapes": 384,
+            "ABI_bytes": 6057976,
+            "ABI_sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
           }
         ],
-        "source_unchanged": {
-          "DBList.xml": "f945c5e7502c987f01f3d60ecde2911667728c14ba41bee1e7014e4b03aaeb3e",
-          "MapRenderTimeInfo.xml": "75959660bf02ec8e2b18b94ad6a3baa41eeae29b78b39476b0e5ecf81a17ed06",
-          "MapRenderQuestInfo.xml": "e3dc4aa03bb2df559ba3daa5787f7f370a39cb8196f63db942c720c6b6e8185b"
-        }
+        "scope": "A reusable internal atlas value must replace the preceding number and gold decoration. Existing normal batches allocate fresh formatters; this does not establish a defect in historical displayed gameplay or any G19 performance improvement."
       },
       "live": {
-        "scope": "Existing real first-party CLI on unchanged directory/verified archive. Registered wrong adjacent original MapRenderQuestInfo bytes under the expected input name are differentiated from a correctly declared empty MapRenderTimeInfo. Six isolated shape variants and actual intact data; no source edits or third-party client, no guessed rendering.",
         "rows": [
           {
-            "case": "actual",
             "side": "live",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
-          },
-          {
-            "case": "archive",
-            "side": "live",
-            "exit": 0,
-            "published": true,
-            "rows": 34,
-            "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
-          },
-          {
-            "case": "wrong-real-table",
-            "side": "live",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "empty-correct",
-            "side": "live",
-            "exit": 0,
-            "published": true,
-            "rows": 0,
-            "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
-          },
-          {
-            "case": "duplicate-root-list",
-            "side": "live",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "wrong-list-type",
-            "side": "live",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "unknown-member",
-            "side": "live",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "missing-sector-list",
-            "side": "live",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "missing-condition-list",
-            "side": "live",
-            "exit": 1,
-            "published": false
-          },
-          {
-            "case": "unknown-weekday-element",
-            "side": "live",
-            "exit": 1,
-            "published": false
+            "registered_exit": 0,
+            "old_failure_means": null,
+            "ABI_shapes": 384,
+            "ABI_bytes": 6057976,
+            "ABI_sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
           }
         ],
-        "source_unchanged": {
-          "DBList.xml": "f945c5e7502c987f01f3d60ecde2911667728c14ba41bee1e7014e4b03aaeb3e",
-          "MapRenderTimeInfo.xml": "75959660bf02ec8e2b18b94ad6a3baa41eeae29b78b39476b0e5ecf81a17ed06",
-          "MapRenderQuestInfo.xml": "e3dc4aa03bb2df559ba3daa5787f7f370a39cb8196f63db942c720c6b6e8185b"
-        }
+        "scope": "A reusable internal atlas value must replace the preceding number and gold decoration. Existing normal batches allocate fresh formatters; this does not establish a defect in historical displayed gameplay or any G19 performance improvement."
+      },
+      "registered": {
+        "entry": "make caption-layout-regression",
+        "exit": 0,
+        "last": [
+          "x86_64-w64-mingw32-g++.exe -fno-ident -std=c++20 -O2 -fno-fast-math \"D:/����֮��/kritika123/engine_physics_next/zenith_camera.cpp\" \"D:/����֮��/kritika123/engine_physics_next/caption_layout_regression.cpp\" -o \"D:/KritikaWork/p23-validation/cp063-caption-text/live-make/p20-caption-layout.exe\"",
+          "cd \"D:/KritikaWork/p23-validation/cp063-caption-text/live-make\" && ./p20-caption-layout.exe",
+          "unplaced exact norm boundary, invalid center ignored only for a new label, rejection atomic",
+          "tight anchor 10.75,4.00 -> 16.00,4.00; nearest 16.00,4.00\\ntight anchor 5.00,8.75 -> 5.00,13.00; nearest 5.00,13.00\\ntight anchor 10.75,8.75 -> 16.00,13.00; nearest 16.00,13.00\\ntight anchor 10.25,8.25 -> 5.00,4.00; nearest 5.00,4.00\\ntight anchor 10.50,8.50 -> 5.00,4.00; nearest 5.00,4.00\\nsix exact internal-gutter grids fit; one-ULP smaller refusals write nothing",
+          "fractional caption: layout=96 glyph=96 physical end=96",
+          "native captions: 64 styled serials, all pairs/bounds and atomic rejection pass"
+        ]
       }
     },
-    "M13_normal_clean_compile": {
-      "status": "Six fresh actual whole source builds (three same-PC pairs) on the normal unmodified CP061 javac compiler route; experiment only changes the private candidate compiler JVM collector. Exact manifest and all 5769 decompressed members plus the stock javac diagnostic notes match. Time improves 3.14%, below 5%; both peak memory indicators worsen materially. Reject, no runtime or production build setting changed. Not pristine main or an M13 pass. Three initial private rehearsals remain separate.",
-      "raw": "cp062-compiler-actual/run.json",
-      "medians": {
-        "stock": {
-          "elapsed_s": 32.231296,
-          "peak_tree_RSS_B": 815460352,
-          "peak_tree_private_B": 838262784
-        },
-        "candidate": {
-          "elapsed_s": 31.217837,
-          "peak_tree_RSS_B": 1150681088,
-          "peak_tree_private_B": 1518247936
-        }
-      },
-      "pair_wins": 3,
-      "eligible": false,
-      "compared_parent": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe"
-    },
-    "M19_G19_complete_native": {
-      "status": "Genuine normal native 64 labels × two rooms × 144 frames in 3×8 independent fresh process pairs; original registered regression and 384 public sorted/shuffled/reversed shapes exact. Only clamp+slot locality is considered, without moving work out of the timed entry, warming/skipping frame 0 or changing geometry. Median group P95 5450→5800ns; 19→19 spikes across 24 runs per side; zero of three group P95 wins. Reject, existing production archive/header unchanged; not a 0/288 acceptance.",
-      "raw": "cp062-caption-pairs/result.json",
-      "native_cases": {
-        "A": {
-          "original_registered": "pass",
-          "public_sorted_shuffled_descending_shapes": 384,
-          "public_geometry_bytes": 6057976,
-          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
-          "formal_exe_sha": "ab568279d591d833455cb8327d0a3091a46952ec3fbd367e9abc8466ecabc46e"
-        },
-        "B": {
-          "original_registered": "pass",
-          "public_sorted_shuffled_descending_shapes": 384,
-          "public_geometry_bytes": 6057976,
-          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
-          "formal_exe_sha": "b6fd090810f51b096569148260bf33a4b95a1ec0cdd89c8ab02dffcf7cb18776"
-        }
-      },
-      "groups": {
-        "1": {
-          "A": {
-            "p95_median": 5350.0,
-            "spikes": 9
-          },
-          "B": {
-            "p95_median": 5800.0,
-            "spikes": 7
-          }
-        },
-        "2": {
-          "A": {
-            "p95_median": 5450.0,
-            "spikes": 5
-          },
-          "B": {
-            "p95_median": 5800.0,
-            "spikes": 9
-          }
-        },
-        "3": {
-          "A": {
-            "p95_median": 5550.0,
-            "spikes": 5
-          },
-          "B": {
-            "p95_median": 5900.0,
-            "spikes": 3
-          }
-        }
-      },
-      "spikes": {
-        "A": 19,
-        "B": 19
-      },
-      "selection": false
-    },
-    "CP061_SSH_recovery": {
-      "status": "Both original host-key-pinned ordinary SSH22 pushes and independent original-ref/main readbacks succeeded after transport stalls. No forced write, alternative credentials, changed persistent config or 443 write. CP061 client first confirmed push returned 15:48:17Z; subsequent strict readback 15:48:54Z, near 30m25s from the previous independent read. No retroactive gap-free claim.",
-      "actual_prior_pair": {
+    "transport_recovery": {
+      "status": "Prior CP062 both normal feature pushes succeeded over the original strict SSH22, verified independently against feature and unchanged main after transient connection closures; verified raw originals are linked rather than inferred from local Git.",
+      "remote": {
         "kritika_zero": {
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
           "base_main": "c76e293b7c4418ee9f28afb345869eede2877633",
-          "sha": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+          "sha": "797c81833c51a84e6f1305ef90c05328c83d3768",
           "parents": [
-            "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71"
+            "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe"
           ],
-          "prior_checkpoint": "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71",
-          "bundle": "kritika_zero-CP061.bundle",
-          "bundle_bytes": 36681,
-          "bundle_sha256": "0c4b0b5608c7c073ca38410be7da064be3a8e7805476c0fe3676e797cad100b6",
-          "verified_at": "2027-01-01T15:36:50.801983+00:00",
+          "prior_checkpoint": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+          "bundle": "kritika_zero-CP062.bundle",
+          "bundle_bytes": 21817,
+          "bundle_sha256": "ec71cbb6c51b7f3662ad65be0eec69aff5285f1b7cca259dd673b1bb5b872571",
+          "verified_at": "2027-01-01T15:57:08.217908+00:00",
           "remote_verified": true,
-          "remote_readback_at": "2027-01-01T15:45:38.589874+00:00",
+          "remote_readback_at": "2027-01-01T16:02:56.666497+00:00",
           "remote_main_observed": "c76e293b7c4418ee9f28afb345869eede2877633",
           "worktree_clean": true
         },
         "kritika123": {
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
           "base_main": "170e164b8e590ed1affe6875a4d270fb99d1547d",
-          "sha": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3",
+          "sha": "6c0c40e86cd1ae596654c9d82aa06acdc5addfe3",
           "parents": [
-            "181e0f57860f58d68da060664f0a429e69daf041"
+            "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3"
           ],
-          "prior_checkpoint": "181e0f57860f58d68da060664f0a429e69daf041",
-          "bundle": "kritika123-CP061.bundle",
-          "bundle_bytes": 1160,
-          "bundle_sha256": "5c4d8cd212399ec2151085557ee51c9b7ccb90b5865343aa60120645030a02a7",
-          "verified_at": "2027-01-01T15:36:51.449709+00:00",
+          "prior_checkpoint": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3",
+          "bundle": "kritika123-CP062.bundle",
+          "bundle_bytes": 1335,
+          "bundle_sha256": "9f5a33de9f87610a725e79550101577bf9e141a55e99985a765a055d11679d7a",
+          "verified_at": "2027-01-01T15:57:08.923218+00:00",
           "remote_verified": true,
-          "remote_readback_at": "2027-01-01T15:48:54.600558+00:00",
+          "remote_readback_at": "2027-01-01T16:03:36.775657+00:00",
           "remote_main_observed": "170e164b8e590ed1affe6875a4d270fb99d1547d",
           "worktree_clean": true
         }
       }
     },
-    "unchanged_limits": "No historical receipt restored by these tests. No whole M01–M24, stage-seven clearance, G19/G54 success, authenticated pet trade, third-party client or physical mobile pass.",
+    "unchanged_limits": "CP063 fully measured components only. No M01–M24 or stage-seven completion, authenticated pet/gear full TCP, original third-party client, physical mobile, restored past receipts or G19/G54 acceptance claimed.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+          "sha": "797c81833c51a84e6f1305ef90c05328c83d3768",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP061.bundle",
-          "bundle_sha256": "0c4b0b5608c7c073ca38410be7da064be3a8e7805476c0fe3676e797cad100b6",
-          "remote_readback_at": "2027-01-01T15:45:38.589874+00:00"
+          "bundle": "kritika_zero-CP062.bundle",
+          "bundle_sha256": "ec71cbb6c51b7f3662ad65be0eec69aff5285f1b7cca259dd673b1bb5b872571",
+          "remote_readback_at": "2027-01-01T16:02:56.666497+00:00"
         },
         "kritika123": {
-          "sha": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3",
+          "sha": "6c0c40e86cd1ae596654c9d82aa06acdc5addfe3",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP061.bundle",
-          "bundle_sha256": "5c4d8cd212399ec2151085557ee51c9b7ccb90b5865343aa60120645030a02a7",
-          "remote_readback_at": "2027-01-01T15:48:54.600558+00:00"
+          "bundle": "kritika123-CP062.bundle",
+          "bundle_sha256": "9f5a33de9f87610a725e79550101577bf9e141a55e99985a765a055d11679d7a",
+          "remote_readback_at": "2027-01-01T16:03:36.775657+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP062\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP063\\recovery.json",
       "documented_recovery_gap": {
         "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
         "to_client_remote_readback": "2027-01-01T06:48:23.461771+00:00",
@@ -1072,1245 +678,713 @@
     }
   },
   "receipts": {
-    "checkpoints/CP061/kritika123-clientwindow-status.json": {
-      "bytes": 1152,
-      "sha256": "7c6341e0246d328c8751b9345ad85b12c6209c5c7a16059e685995a7b709725f"
+    "checkpoints/CP062/kritika123-exact-status.json": {
+      "bytes": 6043,
+      "sha256": "5da200395e48adef92c77dff88d9b2a853c4b552414a0e29abe826d0c16e0420"
     },
-    "cp061-independent-ssh-refs.py": {
-      "bytes": 2548,
-      "sha256": "6a91d44ecffee7f3f6251c6689a0f9c900f2dd5644b395cb0a169e32a1070af3"
+    "checkpoints/CP062/kritika_zero-exact-status.json": {
+      "bytes": 4910,
+      "sha256": "e1e37274aed77e5c18961855cb735fd2aa79da2a95857265818ef32a689d0244"
     },
-    "cp061-retry-pair.py": {
-      "bytes": 2048,
-      "sha256": "53b6c09c9136f788ad886e507ef1e06a91a9c1cdc3f93b2a3cfd344b9eb2a75d"
+    "cp062-ssh-exact.py": {
+      "bytes": 2613,
+      "sha256": "fad430eb17f751383c3722313b5a9b277997779691f521161bb8273fd416a88f"
     },
-    "cp062-caption-pairs/1-1-A.err": {
+    "cp063-caption-text/A-cases.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/1-1-A.out": {
-      "bytes": 735995,
-      "sha256": "f70eeda43aa4ee9b1304bb86b72902e15e68686d26a987721dde62d033e66985"
-    },
-    "cp062-caption-pairs/1-1-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-1-B.out": {
-      "bytes": 735992,
-      "sha256": "c36d0a34d3bd1f09fdaf59a0819fa1ee58c6b797eb34fe57dc25024114e1f94c"
-    },
-    "cp062-caption-pairs/1-2-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-2-A.out": {
-      "bytes": 735992,
-      "sha256": "687c8e93848aef39325f81753264af9e89c9c377673de36ce02c60b151cabfa9"
-    },
-    "cp062-caption-pairs/1-2-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-2-B.out": {
-      "bytes": 735994,
-      "sha256": "63918a5f384295179c1b0307d533f3194338acce4d27445dc6b0079c286d959e"
-    },
-    "cp062-caption-pairs/1-3-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-3-A.out": {
-      "bytes": 735992,
-      "sha256": "af72a99b44f3b7bd622121263c28a0f0c4c7d9628c425c06826e236fa6758b0f"
-    },
-    "cp062-caption-pairs/1-3-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-3-B.out": {
-      "bytes": 735991,
-      "sha256": "f64a3bf46d8e21ccdc9f2699745e9c5f70063c4ff3fb7906db524417be84878e"
-    },
-    "cp062-caption-pairs/1-4-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-4-A.out": {
-      "bytes": 735991,
-      "sha256": "8b20a67366a4c33af8877b15dfb43c537182a5bc21cf116827346c00182a69f6"
-    },
-    "cp062-caption-pairs/1-4-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-4-B.out": {
-      "bytes": 735993,
-      "sha256": "f707e64f1b66f65294b0ed127cc6b0a432e51321ab819405079887e2ea1be860"
-    },
-    "cp062-caption-pairs/1-5-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-5-A.out": {
-      "bytes": 735992,
-      "sha256": "ffa73be7c8c4b89fe3fd5e0cd8986387e666aa453987c67afed0cbf17d964246"
-    },
-    "cp062-caption-pairs/1-5-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-5-B.out": {
-      "bytes": 735994,
-      "sha256": "d53e7c6b96e684b10b139b8b808c2d23a744eed3496e4d0fab4ce7466af7b379"
-    },
-    "cp062-caption-pairs/1-6-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-6-A.out": {
-      "bytes": 735994,
-      "sha256": "c3a84ffcaaa2964b0339504eaa1e6972128771a90a5d08407909b45228b1ac96"
-    },
-    "cp062-caption-pairs/1-6-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-6-B.out": {
-      "bytes": 735991,
-      "sha256": "4622e4e3d45ad113d9c4c185a9d787f0bda6f240d7a7f13d44c1d6d0c9b1d388"
-    },
-    "cp062-caption-pairs/1-7-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-7-A.out": {
-      "bytes": 735991,
-      "sha256": "00ba700fc1efa585b9bff4eed5e867578bb9df8e55131722dd337cba92c552a4"
-    },
-    "cp062-caption-pairs/1-7-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-7-B.out": {
-      "bytes": 735991,
-      "sha256": "bad93cf167e7e1dcf75c4e98564ffed43514773a0caba72988e1596bddc21884"
-    },
-    "cp062-caption-pairs/1-8-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-8-A.out": {
-      "bytes": 735994,
-      "sha256": "5374f407673638f3c18aeec8f39e958ed62053a88ce3ad03ce7b4dba33470749"
-    },
-    "cp062-caption-pairs/1-8-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/1-8-B.out": {
-      "bytes": 735991,
-      "sha256": "85abb70ba482165bddc6431253683abf63cdf4041968d5d51edbee7e44db46c0"
-    },
-    "cp062-caption-pairs/2-1-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-1-A.out": {
-      "bytes": 735991,
-      "sha256": "cfb3a4b9d72215706d40f6b4f6540b66cb026a4569feb6bd45ac1c99208af3c9"
-    },
-    "cp062-caption-pairs/2-1-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-1-B.out": {
-      "bytes": 735991,
-      "sha256": "e8bcf36b10e453c12914a9a0224f8d334eb48c0dbfda18e71e8437b819c24c90"
-    },
-    "cp062-caption-pairs/2-2-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-2-A.out": {
-      "bytes": 735995,
-      "sha256": "d96cc6a09536c7fc1f3793751246cc1eb02db8b8419a0973438f959745941174"
-    },
-    "cp062-caption-pairs/2-2-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-2-B.out": {
-      "bytes": 735992,
-      "sha256": "8d060a7e91061424ee26731326f0c479d3d7966f9d5d87ecbf632930efeb6b79"
-    },
-    "cp062-caption-pairs/2-3-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-3-A.out": {
-      "bytes": 735991,
-      "sha256": "22b9b125ed0790b3f50c66a32ec13cab6468ea7e58ceac9fd93464fc11b89401"
-    },
-    "cp062-caption-pairs/2-3-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-3-B.out": {
-      "bytes": 735991,
-      "sha256": "d5c7947a4ff2fa88b4cd85d380c0fd2efcc78724cf127067c87e2b5cb2a054bb"
-    },
-    "cp062-caption-pairs/2-4-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-4-A.out": {
-      "bytes": 735991,
-      "sha256": "f76627a094ab3ef7df0cc562e69e7618b3cc78e6a457f08064a20ce541bbeea4"
-    },
-    "cp062-caption-pairs/2-4-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-4-B.out": {
-      "bytes": 735991,
-      "sha256": "ddb464832a274c6611e0f04a7fffef107b0184c883c312a033bc85c72de91040"
-    },
-    "cp062-caption-pairs/2-5-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-5-A.out": {
-      "bytes": 735993,
-      "sha256": "d8fc4da332647eda67c6d8e7100daf757c7eef2059fface62a21879e50153a37"
-    },
-    "cp062-caption-pairs/2-5-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-5-B.out": {
-      "bytes": 735993,
-      "sha256": "468822fd0811079ee6cbc99dc157d5e40bd79482659ea3989f2203a6046aba3b"
-    },
-    "cp062-caption-pairs/2-6-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-6-A.out": {
-      "bytes": 735992,
-      "sha256": "b2761bba74c7bb08170f7a06ffcb4b63a7130091f450f9bc62bf11c2337872c9"
-    },
-    "cp062-caption-pairs/2-6-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-6-B.out": {
-      "bytes": 735994,
-      "sha256": "7995ca7ee905f1d0b2be77a3372dbef1025f99c1a2f8191fa89e09fadd4086bf"
-    },
-    "cp062-caption-pairs/2-7-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-7-A.out": {
-      "bytes": 735991,
-      "sha256": "477045f87d9b55e41c33f01b4f42d51af54697c3fc1d3023ae610bb72517a36e"
-    },
-    "cp062-caption-pairs/2-7-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-7-B.out": {
-      "bytes": 735991,
-      "sha256": "baf996db0c50debcf5d01fc6c4665777e0b3e4d9aa4cd40e1a78b4c1c025d05b"
-    },
-    "cp062-caption-pairs/2-8-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-8-A.out": {
-      "bytes": 735993,
-      "sha256": "3202bb1f30afb00735c63f962c940cb6caeb42d2914d99debf60b3de5563a12f"
-    },
-    "cp062-caption-pairs/2-8-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/2-8-B.out": {
-      "bytes": 735992,
-      "sha256": "bb02808781bd4e8b29f0d4a0512881c29f07435b1ef0b0d2bc6b08762dd05c67"
-    },
-    "cp062-caption-pairs/3-1-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-1-A.out": {
-      "bytes": 735993,
-      "sha256": "f9c6ae8aac6a92c8ae714f789e3f9a76c42b49004ba83d68a19ef0f5a1a0b152"
-    },
-    "cp062-caption-pairs/3-1-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-1-B.out": {
-      "bytes": 735992,
-      "sha256": "f3cfd2af1ea41dfe2f23476705d5cad9a9c8bd031f43d5a615dd878341a48425"
-    },
-    "cp062-caption-pairs/3-2-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-2-A.out": {
-      "bytes": 735992,
-      "sha256": "ef1e76f851b915bb953602c14aa65fa9b5b64fa146c6a7207ca02aa2b3bc4779"
-    },
-    "cp062-caption-pairs/3-2-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-2-B.out": {
-      "bytes": 735991,
-      "sha256": "34091f88d8ac857bf7eafa0c9546c0b01e984add7c8767167c5117f0253e4ea4"
-    },
-    "cp062-caption-pairs/3-3-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-3-A.out": {
-      "bytes": 735991,
-      "sha256": "4c8b01572fc1760e0363cdbd2d157d23f14f050a91c394714093279e24afc9b0"
-    },
-    "cp062-caption-pairs/3-3-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-3-B.out": {
-      "bytes": 735992,
-      "sha256": "f0c6a518a14c3453e00741ff98d886b0ad557e3ba4b6478ee37dc12d48041a7f"
-    },
-    "cp062-caption-pairs/3-4-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-4-A.out": {
-      "bytes": 735995,
-      "sha256": "7dc57954eaf0ef1b2480c92996ba56d9c0419db8f9733cb9baee73b99a880775"
-    },
-    "cp062-caption-pairs/3-4-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-4-B.out": {
-      "bytes": 735991,
-      "sha256": "0508fd1753ead3747920b6bc74a7283ada34f5a9c9caea747b826c3c55d16dc8"
-    },
-    "cp062-caption-pairs/3-5-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-5-A.out": {
-      "bytes": 735991,
-      "sha256": "8c674e7e3c4fbc4c35479c931b0eddf844ce21f99672f4322aece391369210d3"
-    },
-    "cp062-caption-pairs/3-5-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-5-B.out": {
-      "bytes": 735991,
-      "sha256": "50835998d804de81d1bbb96f751068f4880d81b2a582deb941dd11b0df2d5ec2"
-    },
-    "cp062-caption-pairs/3-6-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-6-A.out": {
-      "bytes": 735992,
-      "sha256": "850e320d77974c6d741202d6909141b4d379b640b3b4b426d54c7cc35d67c844"
-    },
-    "cp062-caption-pairs/3-6-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-6-B.out": {
-      "bytes": 735991,
-      "sha256": "6b56ee48382d0d77f88354db0c3edc8335d98090ebb354b65a02eb9cdd2588f6"
-    },
-    "cp062-caption-pairs/3-7-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-7-A.out": {
-      "bytes": 735991,
-      "sha256": "17f228b537fa0f71ade8197df895fb1dd9501a8c4c613dd8305b0e3f741b7064"
-    },
-    "cp062-caption-pairs/3-7-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-7-B.out": {
-      "bytes": 735993,
-      "sha256": "f8c812a9f6c3febc0b3cbf7907fe72ea33764cdba7273ad5bdef03ad35c5b733"
-    },
-    "cp062-caption-pairs/3-8-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-8-A.out": {
-      "bytes": 735993,
-      "sha256": "8dba5dc0579fbada10d0c9929458efea402316e1e49eca64ba4f65f89d815b07"
-    },
-    "cp062-caption-pairs/3-8-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/3-8-B.out": {
-      "bytes": 735992,
-      "sha256": "c97a340cb66bd4d11e2d16c84099f944cf213045901a9f14c4ca2596652af9ea"
-    },
-    "cp062-caption-pairs/A-cases.bin": {
+    "cp063-caption-text/A-cases.out": {
       "bytes": 6057976,
       "sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
     },
-    "cp062-caption-pairs/A-cases.err": {
+    "cp063-caption-text/A-compile-abi-cases.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/A-compile-cases.err": {
+    "cp063-caption-text/A-compile-abi-cases.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/A-compile-cases.out": {
+    "cp063-caption-text/A-compile-registered.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/A-compile-formal.err": {
+    "cp063-caption-text/A-compile-registered.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/A-compile-formal.out": {
+    "cp063-caption-text/A-registered.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/A-compile-registered.err": {
+    "cp063-caption-text/A-registered.out": {
+      "bytes": 518,
+      "sha256": "742be9b2ac0cdf58dc3172ece3846a9ae98048b03ce4eee05280930dd9473e19"
+    },
+    "cp063-caption-text/B-cases.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/A-compile-registered.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/A-registered.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/A-registered.out": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
-    },
-    "cp062-caption-pairs/B-cases.bin": {
+    "cp063-caption-text/B-cases.out": {
       "bytes": 6057976,
       "sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
     },
-    "cp062-caption-pairs/B-cases.err": {
+    "cp063-caption-text/B-compile-abi-cases.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/B-compile-cases.err": {
+    "cp063-caption-text/B-compile-abi-cases.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/B-compile-cases.out": {
+    "cp063-caption-text/B-compile-registered.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/B-compile-formal.err": {
+    "cp063-caption-text/B-compile-registered.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/B-compile-formal.out": {
+    "cp063-caption-text/B-registered.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/B-compile-registered.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/B-compile-registered.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/B-registered.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-caption-pairs/B-registered.out": {
+    "cp063-caption-text/B-registered.out": {
       "bytes": 598,
       "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
     },
-    "cp062-caption-pairs/SeriesFixture.cpp": {
-      "bytes": 2536,
-      "sha256": "78e91ddea84af6c41b2c920bfc7612abbdd40c8d1919e0610b63887592586e28"
+    "cp063-caption-text/applied.json": {
+      "bytes": 254,
+      "sha256": "6af52351d2c8d82bccafe57f739af86df5c0c45313486083771dd61195e86614"
     },
-    "cp062-caption-pairs/driver.err": {
+    "cp063-caption-text/live-cases.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/driver.out": {
+    "cp063-caption-text/live-cases.out": {
+      "bytes": 6057976,
+      "sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
+    },
+    "cp063-caption-text/live-compile-abi-cases.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-caption-pairs/plan.json": {
-      "bytes": 3914,
-      "sha256": "f9c5bf944073549c2f8873e60c4c593a7232ba8c21c957112a92baf721256a15"
-    },
-    "cp062-caption-pairs/prepare.py": {
-      "bytes": 3212,
-      "sha256": "76417e7bcf7357767f484bf036bc6e5c7440177f1a6aaa9b0c5895cb7b5a7f73"
-    },
-    "cp062-caption-pairs/result.json": {
-      "bytes": 26849,
-      "sha256": "dc41d28d96cd6f71cb903e981c0e0f722c9eff4686ac6f50fd09e5e10225abca"
-    },
-    "cp062-caption-pairs/verify.py": {
-      "bytes": 5306,
-      "sha256": "91dcbd676a62db7a166428ede793ece1a8c3884ed10317a48e965473fb643eb3"
-    },
-    "cp062-compiler-actual/1-candidate/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-actual/1-candidate/driver.log": {
-      "bytes": 120,
-      "sha256": "394509068bf9b72aeb6bd3aae0eb3d1c1a95f1c5e5cb517f4583c674e52b9c31"
-    },
-    "cp062-compiler-actual/1-stock/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-actual/1-stock/driver.log": {
-      "bytes": 116,
-      "sha256": "303f5aa83703089f5fc09b44596fba5ba37ae2380216170e5faac888220146de"
-    },
-    "cp062-compiler-actual/2-candidate/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-actual/2-candidate/driver.log": {
-      "bytes": 120,
-      "sha256": "c96c74d4499c9f764bf0bf876df070a237eb07dd0ed17fa5136007b4f2c47d40"
-    },
-    "cp062-compiler-actual/2-stock/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-actual/2-stock/driver.log": {
-      "bytes": 116,
-      "sha256": "c6913e9945d2544493c448f81061ecd1be41d6aab3702aba331b32d5de90beaa"
-    },
-    "cp062-compiler-actual/3-candidate/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-actual/3-candidate/driver.log": {
-      "bytes": 120,
-      "sha256": "f53781ec524b9cff0a5713b5d82d1b120416a796c53dc219db365008640d39fe"
-    },
-    "cp062-compiler-actual/3-stock/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-actual/3-stock/driver.log": {
-      "bytes": 116,
-      "sha256": "0e9531718572d259a3d0587b3eeca097120ede3114867ba7bec1a8ec0dbb219a"
-    },
-    "cp062-compiler-actual/driver.err": {
+    "cp063-caption-text/live-compile-abi-cases.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-compiler-actual/driver.log": {
+    "cp063-caption-text/live-compile-registered.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-compiler-actual/run.json": {
-      "bytes": 7522,
-      "sha256": "b5254db42e0950e5b9d507aeef781468d267c08b89f2b5e7957c444684aa8391"
-    },
-    "cp062-compiler-actual/run.py": {
-      "bytes": 6976,
-      "sha256": "1427d9a4b513fc4940b71858b7a9c18ed53a3c37146842de2a872d7bb0f26f99"
-    },
-    "cp062-compiler-collector/driver.err": {
-      "bytes": 610,
-      "sha256": "462e0958871250f68843e62f9b312531453a52d43138c1f8c6fdd09438e2c955"
-    },
-    "cp062-compiler-collector/driver.log": {
+    "cp063-caption-text/live-compile-registered.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-compiler-collector/run.json": {
-      "bytes": 743,
-      "sha256": "81d3e0f5295e59e01de2a6235d30fd3e9513ba34e43f5066654a0b4b6b53c8b7"
+    "cp063-caption-text/live-driver.log": {
+      "bytes": 192,
+      "sha256": "e269a1ed98ed260e8d019488daa29abfbd0e54b5fa924295580d04ece201378c"
     },
-    "cp062-compiler-collector/run.py": {
-      "bytes": 5983,
-      "sha256": "7b3910217584ba4a0027ab55f37984e4b35df8480da82e2f0d4db47a2c50e3af"
+    "cp063-caption-text/live-registered-make.log": {
+      "bytes": 985,
+      "sha256": "59848a63586ceb2f987ac5cb37fb1d3066175c430af214625831830b5f147392"
     },
-    "cp062-compiler-livepairs/driver.err": {
-      "bytes": 388,
-      "sha256": "7d4ad6de715b867ae26d1d0b62b53843070ea2e51bb0797f933c8c3737868aaf"
-    },
-    "cp062-compiler-livepairs/driver.log": {
+    "cp063-caption-text/live-registered.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-compiler-livepairs/run.json": {
-      "bytes": 743,
-      "sha256": "7d2526068d3fd25f0a00f9595108248fb688532bd98f9f028aad0c0fac1855e3"
+    "cp063-caption-text/live-registered.out": {
+      "bytes": 598,
+      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
     },
-    "cp062-compiler-livepairs/run.py": {
-      "bytes": 6978,
-      "sha256": "a41e950a594516359bb913ad1d3ba4a9a5c4c7d97f6537e9ca05fdcfdd1de8c3"
+    "cp063-caption-text/live.json": {
+      "bytes": 508,
+      "sha256": "efbffc8f91e4e737fcfdf49832e1a030d4e2434c4bfddc30ccb085593f33ebcc"
     },
-    "cp062-compiler-rounds/1-stock/build/compile.log": {
-      "bytes": 228,
-      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
-    },
-    "cp062-compiler-rounds/1-stock/driver.log": {
-      "bytes": 116,
-      "sha256": "35d5f51393577f80d049754f62aa2fce5d352a98dd0c2626e1934a41af0aadd0"
-    },
-    "cp062-compiler-rounds/driver.err": {
-      "bytes": 255,
-      "sha256": "ace9b1fcb9d8daf762452f0638c58b72f245b89d3a3c256870a70fa5d230d4c9"
-    },
-    "cp062-compiler-rounds/driver.log": {
+    "cp063-caption-text/make-driver.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-compiler-rounds/run.json": {
-      "bytes": 2267,
-      "sha256": "80f216453e18bff61f468d77cc7c88e62c9b3a0fa7ba02c4fd5bcde86d15c2b4"
+    "cp063-caption-text/make-registered.py": {
+      "bytes": 673,
+      "sha256": "bcb409c4d5d9f149e8179517b9bf3bcd2e98444a360f6519c66cc05c46dcbe28"
     },
-    "cp062-compiler-rounds/run.py": {
-      "bytes": 6083,
-      "sha256": "f0e87241b425b28bdcfd61ffe27fb54bc643d9ee528ca3d172df66d7cdccd855"
+    "cp063-caption-text/make.json": {
+      "bytes": 1145,
+      "sha256": "b825ad230ff7102c19363a5dacbb0a85d8323481805938fdf62290a2efabe2cc"
     },
-    "cp062-guild-treasury/A-guild-sync-compile.log": {
+    "cp063-caption-text/normal.py": {
+      "bytes": 4865,
+      "sha256": "28a7622ab2f2286f8598804e76e907288b156d7534f8bd0385b3828ee25fc682"
+    },
+    "cp063-caption-text/plan.json": {
+      "bytes": 805,
+      "sha256": "38bf365408ac1824116e05d7b7564796836a4de4171ce21ccc1a7f006aa72d27"
+    },
+    "cp063-caption-text/stage-driver.log": {
+      "bytes": 436,
+      "sha256": "c57c93133ee30134eb83cdf270a39a7d7b049cef1a5099d55332addf80dfa644"
+    },
+    "cp063-caption-text/stage.json": {
+      "bytes": 798,
+      "sha256": "a9fc956e7fed2d86851207a681f5a6488b508fac90464c52220477959d7d9f90"
+    },
+    "cp063-fixture-sweep/A-EquipSlotUnlockRegression.log": {
+      "bytes": 3919,
+      "sha256": "5937270472ac7d7943577dbbbeae296240fda05b14cb3f51acfae7cf9c1ca8ab"
+    },
+    "cp063-fixture-sweep/A-GuildBossEndToEndRegression.log": {
+      "bytes": 2598,
+      "sha256": "ec78f2e95b07ce107ee8b45f1ab4aaf80eb0542b06dce9ee57cfc37013d9b696"
+    },
+    "cp063-fixture-sweep/A-GuildExpeditionLifecycleRegression.log": {
+      "bytes": 2723,
+      "sha256": "c0beb2d65283995cb2219489008d9aebb848f534b18488c9c272f022a2f47b2d"
+    },
+    "cp063-fixture-sweep/A-GuildSiegeStateMachineRegression.log": {
+      "bytes": 2985,
+      "sha256": "3a5dd22a2d6501f48cf7cf25c28b0b595624b5f1f9b9945a1dfe7bb09b0433c0"
+    },
+    "cp063-fixture-sweep/A-GuildSkillAndRenameRegression.log": {
+      "bytes": 1617,
+      "sha256": "4a72cf03d42fd3feba2510006e419d77d81f8209e93efc758053d620aebb6ebc"
+    },
+    "cp063-fixture-sweep/A-L012EconomyAndLedgerTest.log": {
+      "bytes": 191,
+      "sha256": "8dec61db68f1afe64209599647f0d90706af3dd438dcdad3455440d7f81072d6"
+    },
+    "cp063-fixture-sweep/A-L132StageSettlementCardStackTest.log": {
+      "bytes": 1592,
+      "sha256": "10f630af7aac4aaf473b8f3552dc3eccc54d30148c38f67b3bb4fa111b88e0bc"
+    },
+    "cp063-fixture-sweep/A-L133BankGoldCapTest.log": {
+      "bytes": 2658,
+      "sha256": "d6ecd1f2bc3be01fbb03a3c90bd54dde596e14f920f679fa63030394f0ec4cc2"
+    },
+    "cp063-fixture-sweep/A-L149SkillResetSyncTest.log": {
+      "bytes": 2396,
+      "sha256": "f38d77a867232bf9c1f81f7f96422cc1b18c2038adda9f7e1ff2456f0aa1808b"
+    },
+    "cp063-fixture-sweep/A-MonsterExperienceSyncBoundaryRegression.log": {
+      "bytes": 8001,
+      "sha256": "fbce52c7ad7e221c4912cdc3b017e3a60fc75166c613873c87a7159c3e627973"
+    },
+    "cp063-fixture-sweep/A-StageSettlementAtomicOpenRegression.log": {
+      "bytes": 7266,
+      "sha256": "57ed8f4218726c32b1e0d2a1b3a925da80313e263f4c606a9c7cc295fff2703f"
+    },
+    "cp063-fixture-sweep/A-StageWarpPresenceBoundaryRegression.log": {
+      "bytes": 1496,
+      "sha256": "bc838c53e6f18266cf255082913d3596e9980bb6d5ca9cf4882edd94859a2b23"
+    },
+    "cp063-fixture-sweep/A-TownRenameAndEquipGivenNameRegression.log": {
+      "bytes": 3200,
+      "sha256": "13cec3eee019e0010c56e3ae7980471a8fbad237d9a3798b3069db002339a822"
+    },
+    "cp063-fixture-sweep/A-javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-guild-treasury/A-guild-sync-normal.log": {
-      "bytes": 6143,
-      "sha256": "987cb9df3147dcef69dbb2b94efa9456eafe8ddcc72dd6d4ca02813aa4260a83"
+    "cp063-fixture-sweep/B-EquipSlotUnlockRegression.log": {
+      "bytes": 3919,
+      "sha256": "6150015e7cd3aec1c5c322ed9b63ec78521bd31f4639c07911d71afd7cf7b05a"
     },
-    "cp062-guild-treasury/B-guild-sync-compile.log": {
+    "cp063-fixture-sweep/B-GuildBossEndToEndRegression.log": {
+      "bytes": 2592,
+      "sha256": "9ea9e6edff744a117384396b732951ded3d0b5a7ed4436df8e96575561e52a1e"
+    },
+    "cp063-fixture-sweep/B-GuildExpeditionLifecycleRegression.log": {
+      "bytes": 2722,
+      "sha256": "ec9922cd7b66f801b5e7476514a86f3a7bc9e90d56dfa65b83693ba6d6310b7b"
+    },
+    "cp063-fixture-sweep/B-GuildSiegeStateMachineRegression.log": {
+      "bytes": 2988,
+      "sha256": "14f242e98c59496214279d2fa04c781f6359c7b5db4740cbeb3c21d6530ea7ca"
+    },
+    "cp063-fixture-sweep/B-GuildSkillAndRenameRegression.log": {
+      "bytes": 1620,
+      "sha256": "cbef53b3b3d56951e0dc30cc94c601fb4e57ba63f417e154f6f743ae988908f9"
+    },
+    "cp063-fixture-sweep/B-L012EconomyAndLedgerTest.log": {
+      "bytes": 191,
+      "sha256": "74a841a660f261361210fa75c818a2ee3244705bef255110eda8b994982e79a4"
+    },
+    "cp063-fixture-sweep/B-L132StageSettlementCardStackTest.log": {
+      "bytes": 1587,
+      "sha256": "9934286403bd546349b32316c4ac6189d71147ba0603bc11f55ac55b4588093f"
+    },
+    "cp063-fixture-sweep/B-L133BankGoldCapTest.log": {
+      "bytes": 2663,
+      "sha256": "410fc6280baedee529f7bdaac2882bfe3aee1acc6b7dc524afdb6c5d7c5f7f13"
+    },
+    "cp063-fixture-sweep/B-L149SkillResetSyncTest.log": {
+      "bytes": 2396,
+      "sha256": "10e4b905aa17667d435228a6a1fcb857eaef55a0ecbbf92b118a66213af71a51"
+    },
+    "cp063-fixture-sweep/B-MonsterExperienceSyncBoundaryRegression.log": {
+      "bytes": 8000,
+      "sha256": "ce577aadee9bbe08c159905553fb3baaab1a71b80af6aaf86030c0d85429c2bf"
+    },
+    "cp063-fixture-sweep/B-StageSettlementAtomicOpenRegression.log": {
+      "bytes": 7265,
+      "sha256": "bd840f8db6d6780a2482d16501c51f93f75712b8a074e272d4665bdadf832286"
+    },
+    "cp063-fixture-sweep/B-StageWarpPresenceBoundaryRegression.log": {
+      "bytes": 1494,
+      "sha256": "b4edc34c2d953fbc155b9703819e754beffd30c7612463d488147de4b782a26b"
+    },
+    "cp063-fixture-sweep/B-TownRenameAndEquipGivenNameRegression.log": {
+      "bytes": 3202,
+      "sha256": "c834b15698d1d0bcfd58642dc748ca5d8eefa0f69cb4c9d231222b21a1b89b7b"
+    },
+    "cp063-fixture-sweep/B-javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-guild-treasury/B-guild-sync-normal.log": {
-      "bytes": 6143,
-      "sha256": "42bb493bf52e5d3f6b663d2f7ab66cb74a981dd4b0ea86b06849922944dd4adb"
+    "cp063-fixture-sweep/applied.json": {
+      "bytes": 1841,
+      "sha256": "230a3cc87b68268ae6ad63e8e79117e080b138db2968c548fff46d8c4cecceee"
     },
-    "cp062-guild-treasury/TreasuryNormal.java": {
-      "bytes": 5368,
-      "sha256": "6605528df5e87d780ea98820145d7a103039ca4e53c1131694c9e848178bca30"
+    "cp063-fixture-sweep/candidates.json": {
+      "bytes": 68526,
+      "sha256": "07c0d6f75294d665b04d859096ac672b85b75b3c4bd37f8f069abe09c48ee694"
     },
-    "cp062-guild-treasury/applied.json": {
-      "bytes": 439,
-      "sha256": "0bbf161f462f76e602529bc5f408b0dc4de35c5612b3d86980946eabad54820f"
+    "cp063-fixture-sweep/compare.py": {
+      "bytes": 5841,
+      "sha256": "7a919dc040b2c3fb5f93533d94c3a454dd90750822b445de31d92b8c4723bc6d"
     },
-    "cp062-guild-treasury/build.json": {
-      "bytes": 728,
-      "sha256": "4e5b4629021fed02da3f148aa66b04c420a8c5f2e5407359b3761f414b0487a9"
+    "cp063-fixture-sweep/live-GuildBossEndToEndRegression.log": {
+      "bytes": 2595,
+      "sha256": "7ce46a8af20378391952c1562413d13455198b3213e9abd706031a228e175e0b"
     },
-    "cp062-guild-treasury/build.py": {
-      "bytes": 2432,
-      "sha256": "f4a2790dacb0e2c29f68bc7402f33420211564bb354b63433198819c4ce33a79"
+    "cp063-fixture-sweep/live-GuildExpeditionLifecycleRegression.log": {
+      "bytes": 2722,
+      "sha256": "696688ef10dd5826764e869142ffa47c1b4fe42d2c90765e64c084e44b88aab4"
     },
-    "cp062-guild-treasury/live-driver.err": {
+    "cp063-fixture-sweep/live-GuildSiegeStateMachineRegression.log": {
+      "bytes": 2988,
+      "sha256": "b8c0652aafcc586484769668e71355ac0ca3590e95f0f6a7f8dacb87e8e8c384"
+    },
+    "cp063-fixture-sweep/live-GuildSkillAndRenameRegression.log": {
+      "bytes": 1617,
+      "sha256": "5f312e690890dc5d2f6131e6eb2aa92803cdb88c08d3039e6a4343e3328e20bc"
+    },
+    "cp063-fixture-sweep/live-L012EconomyAndLedgerTest.log": {
+      "bytes": 192,
+      "sha256": "29e3770009d9bbc9c59d0f101c206973f05453e57ebcceb67d81ebd1f9878a0f"
+    },
+    "cp063-fixture-sweep/live-L132StageSettlementCardStackTest.log": {
+      "bytes": 1592,
+      "sha256": "879ebc95463db7d8ee04c8f6d9b9950c6c0296efe99e44328fda495eff711f1f"
+    },
+    "cp063-fixture-sweep/live-L133BankGoldCapTest.log": {
+      "bytes": 2663,
+      "sha256": "97cb4e8733bc86e5d8e7ae03c3ca05c7e69cfe9e8fe5a0b98f49f74e3da62c1b"
+    },
+    "cp063-fixture-sweep/live-L149SkillResetSyncTest.log": {
+      "bytes": 2396,
+      "sha256": "80d7f5742f5233e861c75a9a823da0f970cd837b779a44fa3a5a64f2e852356b"
+    },
+    "cp063-fixture-sweep/live-MonsterExperienceSyncBoundaryRegression.log": {
+      "bytes": 8000,
+      "sha256": "f4c206f451985750747aa91529502467713bd5cba0316108de75b6ab5877a8c1"
+    },
+    "cp063-fixture-sweep/live-StageSettlementAtomicOpenRegression.log": {
+      "bytes": 7267,
+      "sha256": "126037a0f9f4a5fb0b2096c74d7f856c8c71daf25c90fc8f9b7e07a9b8496517"
+    },
+    "cp063-fixture-sweep/live-StageWarpPresenceBoundaryRegression.log": {
+      "bytes": 1494,
+      "sha256": "ba12fb8f79e9d2771c51c67d7ce3a33fef59c97f05bfe21761f9e993f5b48a06"
+    },
+    "cp063-fixture-sweep/live-TownRenameAndEquipGivenNameRegression.log": {
+      "bytes": 3200,
+      "sha256": "8a6cc16ca5891226c637f731a69e0b98da5b414e8ea36b79024eb1786192648f"
+    },
+    "cp063-fixture-sweep/live-driver.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-guild-treasury/live-driver.out": {
-      "bytes": 138,
-      "sha256": "79e291cc36e1003a747bac825fbb0a870bf37937960ffdfd110408518e0e2260"
-    },
-    "cp062-guild-treasury/live-live-compile.log": {
+    "cp063-fixture-sweep/live-javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-guild-treasury/live-live-ignored.log": {
-      "bytes": 222,
-      "sha256": "3afcfa7b065ec9e0d26d6f316013699753f5a04adb5da758769f9b3434792af7"
+    "cp063-fixture-sweep/live.json": {
+      "bytes": 12315,
+      "sha256": "7260149717965400ee0d1ad0f73f494a0991bcd4f4f1e62214630e539401f390"
     },
-    "cp062-guild-treasury/live-live-ignored.sqlite": {
-      "bytes": 487424,
-      "sha256": "1bd0850a9f42c145613af8d1fdaf312589d3b5f51ccf4d0c110afb21688e9473"
+    "cp063-fixture-sweep/live.py": {
+      "bytes": 1600,
+      "sha256": "371d425d21e50350c216f247ae60b6779be9bc97e9a18bfd1aeb4522870feb03"
     },
-    "cp062-guild-treasury/live-live-noninteger.log": {
-      "bytes": 228,
-      "sha256": "812132ebc07f87a0b84637b52d2795316d2a1c603b45d4333d4bdb7e1475c444"
+    "cp063-fixture-sweep/plan.json": {
+      "bytes": 9859,
+      "sha256": "6ba4607d062c7e5ad4da334b70079bb069507c09e428c821f2eae145ee893b93"
     },
-    "cp062-guild-treasury/live-live-noninteger.sqlite": {
-      "bytes": 487424,
-      "sha256": "1fc44cd43225d46e6cfd04fb516ce2fccf6fda5b801698c49ba348e52cd2ad9e"
+    "cp063-fixture-sweep/trial-driver.log": {
+      "bytes": 7,
+      "sha256": "6730957cc0bf8a441022ed48d5afbab9ec88589e2edce2958f2648c26e8c8c69"
     },
-    "cp062-guild-treasury/live-live-ordinary.log": {
-      "bytes": 224,
-      "sha256": "01738909eda1f356a9073180ecd7a14a88e7a8549067088860e5f54deeca1a9a"
+    "cp063-fixture-sweep/trial.json": {
+      "bytes": 23233,
+      "sha256": "618bd782cc7d9d8ec33a8f89238ddb119a2edb55e7ce2b3833b00e4c8950e2ae"
     },
-    "cp062-guild-treasury/live-live-ordinary.sqlite": {
-      "bytes": 487424,
-      "sha256": "225d55314004789a12f4708cb10fedcf805ad83af03fde7fd535cc4c7a707ab0"
-    },
-    "cp062-guild-treasury/live-live-rewritten.log": {
-      "bytes": 226,
-      "sha256": "cb203c06658d1146877d4797a2ae8d84c12efe2ed76cd979af4f0f4d1afcfafd"
-    },
-    "cp062-guild-treasury/live-live-rewritten.sqlite": {
-      "bytes": 487424,
-      "sha256": "1637b93f2d0dc0a2fc5f242426998daf8870f7feeb9780fbdb62cab4bb0570e3"
-    },
-    "cp062-guild-treasury/live-live-wide.log": {
-      "bytes": 216,
-      "sha256": "b61606720159a255f665ad966a0aba38681d60dc3fc30983c72b3ed03a901056"
-    },
-    "cp062-guild-treasury/live-live-wide.sqlite": {
-      "bytes": 487424,
-      "sha256": "0533c01de1ca7833a833f3621f6207152813686e12ee87661065d61335740e75"
-    },
-    "cp062-guild-treasury/live-normal-build.log": {
-      "bytes": 121,
-      "sha256": "5898a60bac33c4de305bcbd612c72d38f97de083c46c0e422d1aaf5055663eed"
-    },
-    "cp062-guild-treasury/live.json": {
-      "bytes": 5058,
-      "sha256": "8f84a53df31f746eabffaa429422fc70206e773a69471b99390c71ab7b8cffb6"
-    },
-    "cp062-guild-treasury/normal-build.log": {
-      "bytes": 149,
-      "sha256": "94c03046e0f654d03ed0dbb755e9f6c509a61f52ca71ad5b0e7e5521c8ee4656"
-    },
-    "cp062-guild-treasury/normal-release-driver.log": {
-      "bytes": 661,
-      "sha256": "0d19c247223da774ee59b8382aca8f165dbbf7c1dcb4843465652e8ec6ee4678"
-    },
-    "cp062-guild-treasury/ordinary-suite.py": {
-      "bytes": 1489,
-      "sha256": "b0117af72bfb52b783cb0a8853fa906f0d322f245d8db4b9fb7ddeede974b52c"
-    },
-    "cp062-guild-treasury/ordinary-sync-driver.err": {
+    "cp063-guild-regression/A-guild-sync-compile.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-guild-treasury/ordinary-sync-driver.out": {
-      "bytes": 1422,
-      "sha256": "40362d8a639533ff5b28d8812469fa8eace2178c7d69887ad9c505ca68197309"
+    "cp063-guild-regression/A-guild-sync-normal.log": {
+      "bytes": 27130,
+      "sha256": "4948eb6a4c49b37c655e91e96263112a2fe688805350bc8960e95383070902ee"
     },
-    "cp062-guild-treasury/ordinary-sync-suite.json": {
-      "bytes": 1998,
-      "sha256": "5f9122751811294d6999e0e7b3d5b18f6bd2a76f10c87d59e697fa0faf92ff9b"
-    },
-    "cp062-guild-treasury/pipeline-driver.err": {
+    "cp063-guild-regression/B-guild-sync-compile.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp062-guild-treasury/pipeline-driver.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-guild-treasury/pipeline.json": {
-      "bytes": 324,
-      "sha256": "9a45ce835e9d5c026eb811c3f7fd62b711fbc6c7229a719f64988e481152c296"
-    },
-    "cp062-guild-treasury/pipeline.py": {
-      "bytes": 1022,
-      "sha256": "94af88598f677ece6dff70089d1a4b98fe3785b10472b1fd7f29309da291548c"
-    },
-    "cp062-guild-treasury/prepare.py": {
-      "bytes": 6067,
-      "sha256": "f8d785b049b0a97eb2ace5289ef5da98617adbfa2725f26974bfa2cb0923871f"
-    },
-    "cp062-guild-treasury/production-plan.json": {
-      "bytes": 1611,
-      "sha256": "af043ad24f8040c592ab84c3ec0706ab2f90c2886284e607dd72aec6979a909f"
-    },
-    "cp062-guild-treasury/stage-A-compile.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-guild-treasury/stage-A-ignored.log": {
-      "bytes": 405,
-      "sha256": "a9a596f698cd99aace4ea2f0da3cd1a4d423447ea78e627f73add0cf3976f5d5"
-    },
-    "cp062-guild-treasury/stage-A-ignored.sqlite": {
-      "bytes": 487424,
-      "sha256": "b1e571cbe32a124e467fb88994710755007d453e8110a2f186ec5aed7c610a88"
-    },
-    "cp062-guild-treasury/stage-A-noninteger.log": {
-      "bytes": 406,
-      "sha256": "547fca6196bbf7a3ce03decfa9aa6d7cbca46b7672b09097ff1d6fc068b792c7"
-    },
-    "cp062-guild-treasury/stage-A-noninteger.sqlite": {
-      "bytes": 487424,
-      "sha256": "1fc44cd43225d46e6cfd04fb516ce2fccf6fda5b801698c49ba348e52cd2ad9e"
-    },
-    "cp062-guild-treasury/stage-A-ordinary.log": {
-      "bytes": 222,
-      "sha256": "adbd36e09c6dc133e17b24c44e5b84e0020fbd11ed08fa9cbe7a0d4cdae94a46"
-    },
-    "cp062-guild-treasury/stage-A-ordinary.sqlite": {
-      "bytes": 487424,
-      "sha256": "ceed796207b37557b4cb529e5f1e8b5f7791b4e72c4479ef4b9679da81670c91"
-    },
-    "cp062-guild-treasury/stage-A-rewritten.log": {
-      "bytes": 407,
-      "sha256": "6facc7d71544e40b5cfb7e5c2eaa1032562e1f36920059f029461b29d9952885"
-    },
-    "cp062-guild-treasury/stage-A-rewritten.sqlite": {
-      "bytes": 487424,
-      "sha256": "3fac41b5c5c868719b79eb9ed0a34a455eeb4841cf833b9f7f614e6449992b82"
-    },
-    "cp062-guild-treasury/stage-A-wide.log": {
-      "bytes": 388,
-      "sha256": "d28f78f8da1ac9f24cae61ca422209d5a7d46709f822df289d4dc63dac7b3dd6"
-    },
-    "cp062-guild-treasury/stage-A-wide.sqlite": {
-      "bytes": 487424,
-      "sha256": "4b1b3a3fdc98a4b17f93c588c7358da49d40b234b9d5bb0dd2b20b1a44145f53"
-    },
-    "cp062-guild-treasury/stage-B-compile.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-guild-treasury/stage-B-ignored.log": {
-      "bytes": 220,
-      "sha256": "29397d9aeafb74eef7698dda950fc6930ff0d6bdda6e05fd6ad14c529a6122ee"
-    },
-    "cp062-guild-treasury/stage-B-ignored.sqlite": {
-      "bytes": 487424,
-      "sha256": "1bd0850a9f42c145613af8d1fdaf312589d3b5f51ccf4d0c110afb21688e9473"
-    },
-    "cp062-guild-treasury/stage-B-noninteger.log": {
-      "bytes": 226,
-      "sha256": "66259f3e9dbe3693b699b47d3a9686529ba23a92a706f447a8f17af303927cb4"
-    },
-    "cp062-guild-treasury/stage-B-noninteger.sqlite": {
-      "bytes": 487424,
-      "sha256": "1fc44cd43225d46e6cfd04fb516ce2fccf6fda5b801698c49ba348e52cd2ad9e"
-    },
-    "cp062-guild-treasury/stage-B-ordinary.log": {
-      "bytes": 222,
-      "sha256": "05b4d444dbf2d9f67b4e03e7707415dfc5d3361c64f2aadb190c077bfc8eb433"
-    },
-    "cp062-guild-treasury/stage-B-ordinary.sqlite": {
-      "bytes": 487424,
-      "sha256": "f66675147d553790bd6646f748fa02530c786ac560b928435d0faa01c90e3187"
-    },
-    "cp062-guild-treasury/stage-B-rewritten.log": {
-      "bytes": 224,
-      "sha256": "559c25826de564e8582f29c4b180672000065574d256e44c44e1405ff2699a6a"
-    },
-    "cp062-guild-treasury/stage-B-rewritten.sqlite": {
-      "bytes": 487424,
-      "sha256": "1637b93f2d0dc0a2fc5f242426998daf8870f7feeb9780fbdb62cab4bb0570e3"
-    },
-    "cp062-guild-treasury/stage-B-wide.log": {
-      "bytes": 214,
-      "sha256": "45609fa371f246e953ea4ec9a341eb6db7bb02e7300f0bb83cb7895b37a70bc7"
-    },
-    "cp062-guild-treasury/stage-B-wide.sqlite": {
-      "bytes": 487424,
-      "sha256": "0533c01de1ca7833a833f3621f6207152813686e12ee87661065d61335740e75"
-    },
-    "cp062-guild-treasury/stage.json": {
-      "bytes": 10416,
-      "sha256": "2147a223ec3cf6bf974c6415a080e3c13b709ee00d684b4f4b05b2185b378d38"
-    },
-    "cp062-guild-treasury/staged-real-isolated-driver.log": {
-      "bytes": 232,
-      "sha256": "1d7ad8c9f2c47d1b8d2093519e395371bc21225fb2be4ee2cc0971733694b7da"
-    },
-    "cp062-guild-treasury/validate.py": {
-      "bytes": 4332,
-      "sha256": "7765f12054272c45c2775d675f6f877b75025a8edcf8147e4aa118546fdb9674"
-    },
-    "cp062-map-schema/applied.json": {
-      "bytes": 113,
-      "sha256": "51b2a0cfaede400a89e101f8dbeafbd58a4aab6225d5418426160cc16158a32c"
-    },
-    "cp062-map-schema/duplicate-root-list/MapRenderTimeInfo.xml": {
-      "bytes": 44138,
-      "sha256": "1bfe8c806fe9c733332087a790138c04298cb93e786520b55826c04b525db132"
-    },
-    "cp062-map-schema/empty-correct/MapRenderTimeInfo.xml": {
-      "bytes": 129,
-      "sha256": "05935a6e99a139326ecb613b139cf1ce96c46327504076fd323d97329bcf61be"
-    },
-    "cp062-map-schema/live-driver.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-driver.out": {
-      "bytes": 302,
-      "sha256": "3cdfd1c8688bcf0bfe99fbf14399d3e266efa4d89591abc5eb6d93e51fc09dd2"
-    },
-    "cp062-map-schema/live-live-actual.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-actual.json": {
-      "bytes": 18515,
-      "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
-    },
-    "cp062-map-schema/live-live-actual.out": {
-      "bytes": 1789,
-      "sha256": "1d8235be095c628104ce92e17b1a4bae1f05e2808e04d33b316d663f3da0cfcf"
-    },
-    "cp062-map-schema/live-live-archive.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-archive.json": {
-      "bytes": 18438,
-      "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
-    },
-    "cp062-map-schema/live-live-archive.out": {
-      "bytes": 1678,
-      "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
-    },
-    "cp062-map-schema/live-live-duplicate-root-list.err": {
-      "bytes": 72,
-      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
-    },
-    "cp062-map-schema/live-live-duplicate-root-list.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-empty-correct.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-empty-correct.json": {
-      "bytes": 942,
-      "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
-    },
-    "cp062-map-schema/live-live-empty-correct.out": {
-      "bytes": 904,
-      "sha256": "53ddb1de41bf5b46f9d6565cbce467c1e380bcc28a526a6089b0e0a46df12110"
-    },
-    "cp062-map-schema/live-live-missing-condition-list.err": {
-      "bytes": 69,
-      "sha256": "10eb5de228e1762d564a2a84e7d5dafe4ad2bd14e3484124a770df07f107a6c1"
-    },
-    "cp062-map-schema/live-live-missing-condition-list.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-missing-sector-list.err": {
-      "bytes": 72,
-      "sha256": "8658bd8afaa28817c9561bcedbf9163c4d01580a17c8fd8451285c2190a3e64d"
-    },
-    "cp062-map-schema/live-live-missing-sector-list.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-unknown-member.err": {
-      "bytes": 69,
-      "sha256": "d8aa255eb45c524e8818c943ad9b61acec3b9e488ab6fbfa78c773e53acd0ff2"
-    },
-    "cp062-map-schema/live-live-unknown-member.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-unknown-weekday-element.err": {
-      "bytes": 61,
-      "sha256": "cc0194b95f14cbb725a716665008a431aef79f90b11918e62114488336f31d74"
-    },
-    "cp062-map-schema/live-live-unknown-weekday-element.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-wrong-list-type.err": {
-      "bytes": 72,
-      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
-    },
-    "cp062-map-schema/live-live-wrong-list-type.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live-live-wrong-real-table.err": {
-      "bytes": 72,
-      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
-    },
-    "cp062-map-schema/live-live-wrong-real-table.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/live.json": {
-      "bytes": 2166,
-      "sha256": "311e696e1aa33effdcc5734f147801be22ab20b0921741482c127e737ea81274"
-    },
-    "cp062-map-schema/missing-condition-list/MapRenderTimeInfo.xml": {
-      "bytes": 42992,
-      "sha256": "452c10d771546e15597bebb6352c8f0f4a79dcaee7641eea3807b10929bc7ae6"
-    },
-    "cp062-map-schema/missing-sector-list/MapRenderTimeInfo.xml": {
-      "bytes": 41580,
-      "sha256": "f5d6f190d95b76df278003b7ba57bc9373e50afe546646baa66087209edded52"
-    },
-    "cp062-map-schema/normal.py": {
-      "bytes": 5681,
-      "sha256": "d56be7d573b0c7aa4ab421042a290817f0ca6aada5c74f7d643d9db341dcd998"
-    },
-    "cp062-map-schema/plan.json": {
-      "bytes": 574,
-      "sha256": "0c8b58404cb6b848413a3f8ed1ceaac2743d379f9d1e444f995ddc70af5c2a83"
-    },
-    "cp062-map-schema/stage-A-actual.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-actual.json": {
-      "bytes": 18515,
-      "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
-    },
-    "cp062-map-schema/stage-A-actual.out": {
-      "bytes": 1789,
-      "sha256": "1d8235be095c628104ce92e17b1a4bae1f05e2808e04d33b316d663f3da0cfcf"
-    },
-    "cp062-map-schema/stage-A-archive.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-archive.json": {
-      "bytes": 18438,
-      "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
-    },
-    "cp062-map-schema/stage-A-archive.out": {
-      "bytes": 1678,
-      "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
-    },
-    "cp062-map-schema/stage-A-duplicate-root-list.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-duplicate-root-list.json": {
-      "bytes": 18515,
-      "sha256": "001ef1b04b70e758244b7a03d1ff52a8ad27f7f540a2c2894f5ebf2c33569516"
-    },
-    "cp062-map-schema/stage-A-duplicate-root-list.out": {
-      "bytes": 1789,
-      "sha256": "79508f8422d84fd937495102e05cdc6fe15cabefd26d70f54bbfb0756f52cd93"
-    },
-    "cp062-map-schema/stage-A-empty-correct.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-empty-correct.json": {
-      "bytes": 942,
-      "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
-    },
-    "cp062-map-schema/stage-A-empty-correct.out": {
-      "bytes": 904,
-      "sha256": "53ddb1de41bf5b46f9d6565cbce467c1e380bcc28a526a6089b0e0a46df12110"
-    },
-    "cp062-map-schema/stage-A-missing-condition-list.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-missing-condition-list.json": {
-      "bytes": 17422,
-      "sha256": "8d56350c12ed3f795fb11bed6b70f721f5136c572e537dc0cde126cab50ebfc0"
-    },
-    "cp062-map-schema/stage-A-missing-condition-list.out": {
-      "bytes": 1184,
-      "sha256": "1e17042d82d39bdc3caa09d674e049b8e4dbb965ac563a0c6c43d02ea84159f9"
-    },
-    "cp062-map-schema/stage-A-missing-sector-list.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-missing-sector-list.json": {
-      "bytes": 16931,
-      "sha256": "0e6988f8145fa7b3a3b180955ce8632bbb32892db627a7a533eaec0a0b04429d"
-    },
-    "cp062-map-schema/stage-A-missing-sector-list.out": {
-      "bytes": 1184,
-      "sha256": "dabc05b7e9eade84580799aab876ff0591cdcfc36465d100cec913be173453b9"
-    },
-    "cp062-map-schema/stage-A-unknown-member.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-unknown-member.json": {
-      "bytes": 18532,
-      "sha256": "7fa4ddf524e06f09c7278433cb9b036e769699d7550d2bd62c781a5bd28c57fa"
-    },
-    "cp062-map-schema/stage-A-unknown-member.out": {
-      "bytes": 1806,
-      "sha256": "0e82d347c597dcae94eafd2539f176fef4571c259178711560727db55e998e1c"
-    },
-    "cp062-map-schema/stage-A-unknown-weekday-element.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-unknown-weekday-element.json": {
-      "bytes": 18533,
-      "sha256": "3a28f8cb82a9890490613a0ed73657b921e2c9bdfda023f35c2e9be2a8d59a1b"
-    },
-    "cp062-map-schema/stage-A-unknown-weekday-element.out": {
-      "bytes": 1807,
-      "sha256": "066c1f33330380cb5dd0c212310116d0f6de028f0248d06273fccc1b4ee74096"
-    },
-    "cp062-map-schema/stage-A-wrong-list-type.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-wrong-list-type.json": {
-      "bytes": 18515,
-      "sha256": "32786d7fa8e30e3c552a0816c4fd653029fd0f1a99097adaf142430248d6b69a"
-    },
-    "cp062-map-schema/stage-A-wrong-list-type.out": {
-      "bytes": 1789,
-      "sha256": "80f19d5706228ab3740bd41cf0eca2da7a6b16dcdef3e9e3e399137fedcdb49f"
-    },
-    "cp062-map-schema/stage-A-wrong-real-table.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-A-wrong-real-table.json": {
-      "bytes": 1190,
-      "sha256": "30d77dec20a6a0ff8c7a437ca567fb82ca21e95db1f660ce7634799db6262f3d"
-    },
-    "cp062-map-schema/stage-A-wrong-real-table.out": {
-      "bytes": 1152,
-      "sha256": "423e61ed9089d98bd5e947f145cf79414bfd23cb42ab9c3adcb01c1a02c1d5cc"
-    },
-    "cp062-map-schema/stage-B-actual.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-actual.json": {
-      "bytes": 18515,
-      "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
-    },
-    "cp062-map-schema/stage-B-actual.out": {
-      "bytes": 1789,
-      "sha256": "1d8235be095c628104ce92e17b1a4bae1f05e2808e04d33b316d663f3da0cfcf"
-    },
-    "cp062-map-schema/stage-B-archive.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-archive.json": {
-      "bytes": 18438,
-      "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
-    },
-    "cp062-map-schema/stage-B-archive.out": {
-      "bytes": 1678,
-      "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
-    },
-    "cp062-map-schema/stage-B-duplicate-root-list.err": {
-      "bytes": 72,
-      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
-    },
-    "cp062-map-schema/stage-B-duplicate-root-list.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-empty-correct.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-empty-correct.json": {
-      "bytes": 942,
-      "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
-    },
-    "cp062-map-schema/stage-B-empty-correct.out": {
-      "bytes": 904,
-      "sha256": "53ddb1de41bf5b46f9d6565cbce467c1e380bcc28a526a6089b0e0a46df12110"
-    },
-    "cp062-map-schema/stage-B-missing-condition-list.err": {
-      "bytes": 69,
-      "sha256": "10eb5de228e1762d564a2a84e7d5dafe4ad2bd14e3484124a770df07f107a6c1"
-    },
-    "cp062-map-schema/stage-B-missing-condition-list.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-missing-sector-list.err": {
-      "bytes": 72,
-      "sha256": "8658bd8afaa28817c9561bcedbf9163c4d01580a17c8fd8451285c2190a3e64d"
-    },
-    "cp062-map-schema/stage-B-missing-sector-list.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-unknown-member.err": {
-      "bytes": 69,
-      "sha256": "d8aa255eb45c524e8818c943ad9b61acec3b9e488ab6fbfa78c773e53acd0ff2"
-    },
-    "cp062-map-schema/stage-B-unknown-member.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-unknown-weekday-element.err": {
-      "bytes": 61,
-      "sha256": "cc0194b95f14cbb725a716665008a431aef79f90b11918e62114488336f31d74"
-    },
-    "cp062-map-schema/stage-B-unknown-weekday-element.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-wrong-list-type.err": {
-      "bytes": 72,
-      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
-    },
-    "cp062-map-schema/stage-B-wrong-list-type.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage-B-wrong-real-table.err": {
-      "bytes": 72,
-      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
-    },
-    "cp062-map-schema/stage-B-wrong-real-table.out": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp062-map-schema/stage.json": {
-      "bytes": 4298,
-      "sha256": "9c36dbd45f2d8d5531b6a619596718801ef7855c462998b967d22e7be8a1690d"
-    },
-    "cp062-map-schema/unknown-member/MapRenderTimeInfo.xml": {
-      "bytes": 44114,
-      "sha256": "06e70dbd9b5278720305995d436ef4ecd5988c8446013ee4541278ffee2481ec"
-    },
-    "cp062-map-schema/unknown-weekday-element/MapRenderTimeInfo.xml": {
-      "bytes": 44145,
-      "sha256": "10c0f7ec355fe2d7e23043deb39c987256f9e4ee0a5512caf60b4d01f4116164"
-    },
-    "cp062-map-schema/wrong-list-type/MapRenderTimeInfo.xml": {
-      "bytes": 44102,
-      "sha256": "53187e03c8fb8a35bce2af9ac7bf9d5c384fe5b314a43be5cfeae2c52b4ea852"
-    },
-    "cp062-map-schema/wrong-real-table/MapRenderTimeInfo.xml": {
-      "bytes": 10956,
-      "sha256": "e3dc4aa03bb2df559ba3daa5787f7f370a39cb8196f63db942c720c6b6e8185b"
-    },
-    "cp062-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "977587cc54dd5c7cb8cb1597df087d689ee7d971ebd81b6c03c630a8e21e4866"
-    },
-    "cp062-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "c4a22b84d3de76fd250bfeb4253abac3fd49acd49c92a71a13b441800e7ab812"
-    },
-    "cp062-record-and-pair.py": {
+    "cp063-guild-regression/B-guild-sync-normal.log": {
+      "bytes": 27126,
+      "sha256": "ac3dac3b4009f627fa09862862718b97563c6ba665eeca4f1a1a11e3bf705ecb"
+    },
+    "cp063-guild-regression/ordinary-sync-suite.json": {
+      "bytes": 2075,
+      "sha256": "b9c20639781d39c7cedce5a4f043a878e03bcedd9897027bf7330de738c1bdfc"
+    },
+    "cp063-guild-regression/rerun-root.py": {
+      "bytes": 1570,
+      "sha256": "c89cbaf9faa1dfc3266640a19a25c56845fa8251009185d32f3a4ab35fd14963"
+    },
+    "cp063-guild-regression/root-out.log": {
+      "bytes": 1430,
+      "sha256": "2c78219f6a51c252f4979e1a5b34266b106b7f090bd4ecae675f1e1d134f7601"
+    },
+    "cp063-guild-stage-query/build.json": {
+      "bytes": 731,
+      "sha256": "6b0cabd41d776ee61cf216460edba4f0b4beb21b81a0b6085c94defad14e5b63"
+    },
+    "cp063-guild-stage-query/build.py": {
+      "bytes": 2405,
+      "sha256": "501ad03ef2106098caf676e58a39622c36c485ffba8ba3e6110e0e2bd3e9cd98"
+    },
+    "cp063-guild-stage-query/compile-driver.log": {
+      "bytes": 664,
+      "sha256": "7cbf7530eb2613291e0314854955a7698bd3019f5ec88de928c411b728dabfdb"
+    },
+    "cp063-guild-stage-query/normal-build.log": {
+      "bytes": 152,
+      "sha256": "f05ec99febc941faa3d5c4e55825b0454b52674444359abb9c237010a62b94d6"
+    },
+    "cp063-guild-stage-query/prepare.py": {
       "bytes": 9139,
-      "sha256": "0d122c8e5e32680d446e26c2637bbd4196f74b4a84fbcb893488961013946589"
+      "sha256": "3bbe55821f625ee47d7f737b79cbc02e2771605b693a8f6476e55b0198e60f1c"
+    },
+    "cp063-guild-stage-query/production-plan.json": {
+      "bytes": 3103,
+      "sha256": "99910a4187abbf0f609cc185652a6ecd6ed5a65769fc70f4b52c7c1050d41584"
+    },
+    "cp063-guild-stage-selected/A-existing-0.log": {
+      "bytes": 2722,
+      "sha256": "7e059be43429bd98d3bfbe49549763380d8691be182de84e19dfe1bb417402fe"
+    },
+    "cp063-guild-stage-selected/A-existing-1.log": {
+      "bytes": 1667,
+      "sha256": "c6a898275530a6179931411dac3010681c48192e1ad66749b6f36909d4f6097e"
+    },
+    "cp063-guild-stage-selected/A-existing-2.log": {
+      "bytes": 27130,
+      "sha256": "6820e72c172fbb3c78bc4819cc02a5fd6cbaf1d037e9b38f1bebcac5d0b4406c"
+    },
+    "cp063-guild-stage-selected/A-legacy-embedded.log": {
+      "bytes": 679,
+      "sha256": "d8e033f227e1dc6340a82b8b61faacf9912af29b305490f67b16527dfca34d4f"
+    },
+    "cp063-guild-stage-selected/A-legacy-immutable.log": {
+      "bytes": 51,
+      "sha256": "10a5f8c325b1ba22cb14e5730f85ae2226fd3c168aabeb77ac3f40782b3c53eb"
+    },
+    "cp063-guild-stage-selected/A-modern-immutable.log": {
+      "bytes": 51,
+      "sha256": "10a5f8c325b1ba22cb14e5730f85ae2226fd3c168aabeb77ac3f40782b3c53eb"
+    },
+    "cp063-guild-stage-selected/RecordBoard.java": {
+      "bytes": 4502,
+      "sha256": "7eeda3dc7bbcba0f0d38d3a216e30c1e00778156c771299ae08d103c300ef9ea"
+    },
+    "cp063-guild-stage-selected/all-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/applied.json": {
+      "bytes": 444,
+      "sha256": "39e94cab8305913bd17a81de443ad6162e2da77c969fdb5d5b9f750e9a2907d9"
+    },
+    "cp063-guild-stage-selected/build.json": {
+      "bytes": 731,
+      "sha256": "c3c245fa698241157d5ba7f6cd682a1197a8ce4a9e58bc31c110be11f1106dc4"
+    },
+    "cp063-guild-stage-selected/build.py": {
+      "bytes": 2405,
+      "sha256": "501ad03ef2106098caf676e58a39622c36c485ffba8ba3e6110e0e2bd3e9cd98"
+    },
+    "cp063-guild-stage-selected/compile-A.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/compile-B.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/compile-driver.log": {
+      "bytes": 664,
+      "sha256": "a141f7599d543bc147d6075b4becb33e3f242bc488da52b619fda124f6d8de76"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/1-A-wire.log": {
+      "bytes": 839,
+      "sha256": "67be32c869561283698be49132274fda89c3e80bc720b20b20b259e7467195d8"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/1-B-wire.log": {
+      "bytes": 839,
+      "sha256": "5a76dcd09c833155ac67797ccac2dbfd04cbfa1f0a76d1de70e226fcc6864eb6"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/2-A-wire.log": {
+      "bytes": 839,
+      "sha256": "c3097384e952fd2257a783d0561697b1270afeb7b6c8caadcd482c910c570fb5"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/2-B-wire.log": {
+      "bytes": 839,
+      "sha256": "2b28c9688c371ee8a9c86ecb3d2c0ea0d8a5447aaebdda926646a6c8ae3e61c5"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/3-A-wire.log": {
+      "bytes": 839,
+      "sha256": "e955e9f920270cd5ee3315a22f92313e5dc15c0d51247e10bde195aa92099268"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/3-B-wire.log": {
+      "bytes": 839,
+      "sha256": "2e73ebdc761cf3fa5efe3081e7efb398edf2ac3c09ad2e9e28050413c2b9c813"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/A-legacy-embedded.log": {
+      "bytes": 898,
+      "sha256": "6f7b7895939f2e5cdb19c73be7509818cec2c50b9ef5ec648421b40c3deaa5cf"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/B-existing-0.log": {
+      "bytes": 2723,
+      "sha256": "949c11cc5a6c4c5603d93c35aa1f9f5041e5901ad5dbc46be33e639ca1899d57"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/B-existing-1.log": {
+      "bytes": 1687,
+      "sha256": "3004be0cb19e9bac2775e117365819b6073edc075088645fd8911f95d04d79cb"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/B-existing-2.log": {
+      "bytes": 27125,
+      "sha256": "59dda1c59202b6c7bdfd4adb20ad9bf352590ee70c9ce78e9d0894fe6962558b"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/B-legacy-embedded.log": {
+      "bytes": 898,
+      "sha256": "55590ec10a7966b4fbfaca6e62d2ca9ea0f15cbbf1fd34f044c4a4e98ae7a9f4"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/B-legacy-immutable.log": {
+      "bytes": 51,
+      "sha256": "10a5f8c325b1ba22cb14e5730f85ae2226fd3c168aabeb77ac3f40782b3c53eb"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/B-modern-immutable.log": {
+      "bytes": 51,
+      "sha256": "10a5f8c325b1ba22cb14e5730f85ae2226fd3c168aabeb77ac3f40782b3c53eb"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/RecordBoard.java": {
+      "bytes": 4519,
+      "sha256": "d842b484248dd1c46f9b99faf60d011120f9ca0e6dd00001404b9f80627db8d7"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/all-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/compile-A.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/compile-B.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/compile-live.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-existing-0.log": {
+      "bytes": 2723,
+      "sha256": "5a52662b835139da9ab288065b4cc24857561b3fcb807e539218d0a0fcbb31c2"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-existing-1.log": {
+      "bytes": 1693,
+      "sha256": "b95c555f827d2eed28e7d13562d17316ecd26c9c779f897fec1482157fe7344f"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-existing-2.log": {
+      "bytes": 27125,
+      "sha256": "f7494748519f580119701a7d9fbb60ddb92e5a8aca37c1c9e91433a521effa02"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-legacy-embedded.log": {
+      "bytes": 904,
+      "sha256": "44c8bf4c4719d4cfd67bf9341dd73814513ecc090aa028acb55779b3303de8c0"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-legacy-immutable.log": {
+      "bytes": 51,
+      "sha256": "10a5f8c325b1ba22cb14e5730f85ae2226fd3c168aabeb77ac3f40782b3c53eb"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-modern-embedded.log": {
+      "bytes": 873,
+      "sha256": "578ddad125efb002adde8ba47afcd8b05d3fbf23cbb506c4f9de6d35d086150e"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-modern-immutable.log": {
+      "bytes": 51,
+      "sha256": "10a5f8c325b1ba22cb14e5730f85ae2226fd3c168aabeb77ac3f40782b3c53eb"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-targeted-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-targeted.json": {
+      "bytes": 3263,
+      "sha256": "2369702c3fdcd23d70539f338dd380cf0eec6b1bed278e0feddb89f01cbe37fe"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/live-verify.py": {
+      "bytes": 8598,
+      "sha256": "029f9b50ff801ce719fbb70ab779a9bf14b7dbfdb9eac83043774b94377977af"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/normal-run.py": {
+      "bytes": 8589,
+      "sha256": "ed08e45c06b6a0ef5b31a6558cdb8f9ab5e426cfeb38c94fa4d08a04c4c71751"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/normal.py": {
+      "bytes": 8383,
+      "sha256": "2e0e71812a41700e25256ccdab59ad0b865912aee070d1d8340120d7de56098e"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/pairs-r2-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/pipeline-r2.json": {
+      "bytes": 31,
+      "sha256": "d81a917e5baa78021878af4519d474e81560c8bd58d1fb6381d1d3d1c5185673"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/pipeline.json": {
+      "bytes": 31,
+      "sha256": "495d44e56ac5c1ca9e3b6746a27ccf24af9bcd3e518fa9507fb98025782014cd"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/rechecked-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/run-all.py": {
+      "bytes": 419,
+      "sha256": "37b37569d04381f070fb7308e1a104a5cee09c103ef954c4755e7e5a706d0b24"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/run-evidence.py": {
+      "bytes": 421,
+      "sha256": "79e5de6b55e35d3aac727d993b22d0f3b959dd09c6ea1cb1838daf95657864ab"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/setup-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/targeted-driver.log": {
+      "bytes": 913,
+      "sha256": "1d567cd9f9dd393f7db6444cab6a78a33590ec5d7eff230565ac4ec60e4eb3f5"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/targeted-r2-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/targeted.json": {
+      "bytes": 5976,
+      "sha256": "c970e776032e3719f4e8a1fd0401d6d667985ec5e61e80d0c934d4109cc800de"
+    },
+    "cp063-guild-stage-selected/correct-native-tags/timing.json": {
+      "bytes": 9052,
+      "sha256": "734ab55e2cb5c110787eb000bf0b068ab773894cd1f22c52d866af321d4a7413"
+    },
+    "cp063-guild-stage-selected/live-build.json": {
+      "bytes": 253,
+      "sha256": "4a505a92aaa315822d9801ce580962370baf743560a73d07e8ed5bad4b745c8c"
+    },
+    "cp063-guild-stage-selected/live-normal-build.log": {
+      "bytes": 120,
+      "sha256": "3e6feabe58bae03f7c9d2e1317ca9e738acb24ce7d24c9642266f72dd791b252"
+    },
+    "cp063-guild-stage-selected/normal-build.log": {
+      "bytes": 155,
+      "sha256": "8f799cdb03867699058cd01dfec243012b6f23aef1d0891a7dac28bfdccd3be1"
+    },
+    "cp063-guild-stage-selected/normal.py": {
+      "bytes": 11189,
+      "sha256": "5dc8cf7ce4f4deee9febc7a2e477017606a05640e7cff3709d7a3db9b8f44ea7"
+    },
+    "cp063-guild-stage-selected/pipeline.json": {
+      "bytes": 31,
+      "sha256": "495d44e56ac5c1ca9e3b6746a27ccf24af9bcd3e518fa9507fb98025782014cd"
+    },
+    "cp063-guild-stage-selected/prepare.py": {
+      "bytes": 9437,
+      "sha256": "fd7e5b85415e3fdf83c72bd34a6c12d3d84181e8eac1fdd0b43da0096af7d2c0"
+    },
+    "cp063-guild-stage-selected/production-plan.json": {
+      "bytes": 3178,
+      "sha256": "0bcf08ab99de1df637455afc944abd1e96d354ea196b9f12b41c81f415c3aae8"
+    },
+    "cp063-guild-stage-selected/publish-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/publish-live.py": {
+      "bytes": 2081,
+      "sha256": "e5a3f60dd6115a1c2ae89f32a1954f6cda899e6ba4db7802f02f53b6f6730394"
+    },
+    "cp063-guild-stage-selected/run-all.py": {
+      "bytes": 419,
+      "sha256": "37b37569d04381f070fb7308e1a104a5cee09c103ef954c4755e7e5a706d0b24"
+    },
+    "cp063-guild-stage-selected/seed-init.log": {
+      "bytes": 208,
+      "sha256": "b682e608c0b494966126fdf6d5e5b404cbe7ded76773f9d661746262faae08cf"
+    },
+    "cp063-guild-stage-selected/seed-legacy.sqlite": {
+      "bytes": 3624960,
+      "sha256": "6d10c8c90deadd1c503110a81bf886e9d90f9ac44d6cdfff3789f4afef775759"
+    },
+    "cp063-guild-stage-selected/seed-modern.sqlite": {
+      "bytes": 3624960,
+      "sha256": "c9d8e7a97049b85bd2bd92e090d11e2a9f36af0222605ed45ee880d52e058ab0"
+    },
+    "cp063-guild-stage-selected/seed.json": {
+      "bytes": 1855,
+      "sha256": "df86bd6c142c31467e68ca2736cfc6ee763b16c5cb1e3c7dbc4599273625dfa3"
+    },
+    "cp063-guild-stage-selected/setup-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-guild-stage-selected/targeted-driver.log": {
+      "bytes": 1518,
+      "sha256": "0ca4076b3b23f897b67a6e24ce9a260c111d3826663cf66655d84c98d8be7ac7"
+    },
+    "cp063-guild-stage-selected/targeted.json": {
+      "bytes": 2419,
+      "sha256": "eab1b17c6854e500e0c64f089aff76571c41a45355e0252448a92bea7af7c7fd"
+    },
+    "cp063-owned-sloc/counter.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp063-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "8abf658aa85efdf4ccf153c9289146a9c4b7a4ae58acb13233e1996e8f6987a7"
+    },
+    "cp063-owned-sloc/run.py": {
+      "bytes": 1468,
+      "sha256": "25537501ae6895e9341aa912c33d87face452a87ca910623b9c05a6d6deb0c79"
+    },
+    "cp063-record-and-pair.py": {
+      "bytes": 10492,
+      "sha256": "6b57412326b9e1b73f3b2eefaafb97764c7f9da3b9070dfa29b300577514a70c"
     }
   }
 }

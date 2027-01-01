@@ -5,11 +5,13 @@
 
 package org.jfzr.handler;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+import static org.jfzr.testing.SqliteFixture.intOrMinusOne;
+
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.jfzr.handler.StageSectorRouter.WarpGateState;
@@ -57,19 +59,19 @@ public final class StageWarpPresenceBoundaryRegression {
       WarpGateState enter2 = state(101L, "Ep01Village01", "Sector01", "WarpGate01", true, "EFF_01", 201L);
       check(StageWarpPresence.store(db, session, enter1), "first stepIn=true succeeds");
       check(StageWarpPresence.store(db, session, enter2), "duplicate stepIn=true returns true");
-      check(queryInt(db, "SELECT count FROM warp_write_counter WHERE id=1") == 1,
+      check(intOrMinusOne(db, "SELECT count FROM warp_write_counter WHERE id=1") == 1,
           "2 identical stepIn=true packets trigger only 1 DB write");
 
       WarpGateState exit1 = state(101L, "Ep01Village01", "Sector01", "WarpGate01", false, "EFF_01", 300L);
       WarpGateState exit2 = state(101L, "Ep01Village01", "Sector01", "WarpGate01", false, "EFF_01", 301L);
       check(StageWarpPresence.store(db, session, exit1), "first stepIn=false succeeds");
       check(StageWarpPresence.store(db, session, exit2), "duplicate stepIn=false returns true");
-      check(queryInt(db, "SELECT count FROM warp_write_counter WHERE id=1") == 2,
+      check(intOrMinusOne(db, "SELECT count FROM warp_write_counter WHERE id=1") == 2,
           "2 identical stepIn=false packets trigger only 1 DB write");
 
       WarpGateState reenter = state(101L, "Ep01Village01", "Sector01", "WarpGate01", true, "EFF_01", 400L);
       check(StageWarpPresence.store(db, session, reenter), "re-enter after exit succeeds");
-      check(queryInt(db, "SELECT count FROM warp_write_counter WHERE id=1") == 3,
+      check(intOrMinusOne(db, "SELECT count FROM warp_write_counter WHERE id=1") == 3,
           "re-entering same gate after exit writes to DB again");
     } finally {
       StageWarpPresence.clearCharacter(db, session);
@@ -82,7 +84,7 @@ public final class StageWarpPresenceBoundaryRegression {
     try {
       WarpGateState sector1 = state(102L, "Ep01Village01", "Sector01", "WarpGate01", true, "EFF_S1", 500L);
       check(StageWarpPresence.store(db, session, sector1), "Sector01 persisted");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=102 AND sector_id='Sector01'") == 1,
           "Sector01 row exists before switch");
 
@@ -96,10 +98,10 @@ public final class StageWarpPresenceBoundaryRegression {
       check(!StageWarpPresence.store(db, session, sector2), "failed Sector02 store returns false");
       check(StageWarpPresence.active(102L, "Ep01Village01", "Sector02") == null,
           "ACTIVE not switched to Sector02 after failed write");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=102 AND sector_id='Sector01'") == 1,
           "Sector01 row preserved after WriteTxn rollback");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=102") == 1,
           "total persisted rows remain 1 after rollback");
 
@@ -107,10 +109,10 @@ public final class StageWarpPresenceBoundaryRegression {
       check(StageWarpPresence.store(db, session, sector2), "Sector02 retry succeeds after trigger dropped");
       check(StageWarpPresence.active(102L, "Ep01Village01", "Sector02") != null,
           "ACTIVE switches to Sector02 on successful retry");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=102 AND sector_id='Sector01'") == 0,
           "Sector01 row pruned once Sector02 commits");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=102 AND sector_id='Sector02'") == 1,
           "Sector02 row persisted after commit");
     } finally {
@@ -132,7 +134,7 @@ public final class StageWarpPresenceBoundaryRegression {
           state(103L, "Ep01Village01", "Sector01", "WarpGate01", false, "EFF1", 702L)), "leave gate 1");
       check(StageWarpPresence.store(db, session,
           state(103L, "Ep01Village01", "Sector01", "WarpGate01", false, "EFF1", 703L)), "replay leave gate 1");
-      check(queryInt(db, "SELECT count FROM warp_write_counter WHERE id=1") == 1,
+      check(intOrMinusOne(db, "SELECT count FROM warp_write_counter WHERE id=1") == 1,
           "replayed stale leave gate 1 only writes once");
       WarpGateState active = StageWarpPresence.active(103L, "Ep01Village01", "Sector01");
       check(active != null && "WarpGate02".equals(active.gateId()),
@@ -178,7 +180,7 @@ public final class StageWarpPresenceBoundaryRegression {
       active = StageWarpPresence.active(104L, "Ep01Village01", "Sector01");
       check(active != null && "WarpGate01".equals(active.gateId()),
           "successful retry activates gate 1");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT step_in FROM character_location_effect_state WHERE character_id=104 AND gate_id='WarpGate01'") == 1,
           "retry persisted step_in=1");
     } finally {
@@ -197,7 +199,7 @@ public final class StageWarpPresenceBoundaryRegression {
       session.combatSector("Sector01");
       check(StageWarpPresence.store(db, session,
           state(105L, "Ep02Village02", "Sector01", "OtherStageGate", true, "EFF2", 901L)), "switch to Ep02");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=105 AND stage_id='Ep01Village01'") == 0,
           "old stage pruned on switch");
 
@@ -212,7 +214,7 @@ public final class StageWarpPresenceBoundaryRegression {
       check(StageWarpPresence.store(db, session,
           state(105L, "Ep01Village01", "Sector01", "WarpGate01", true, "EFF1", 2000L)),
           "return to Ep01 not falsely deduplicated");
-      check(queryInt(db,
+      check(intOrMinusOne(db,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=105") <= 16,
           "character rows capped at <= 16");
     } finally {
@@ -226,7 +228,7 @@ public final class StageWarpPresenceBoundaryRegression {
       check(StageWarpPresence.store(secondDb, session,
           state(106L, "Ep01Village01", "Sector01", "WarpGate01", true, "EFF1", 3000L)),
           "second Database instance creates table independently");
-      check(queryInt(secondDb,
+      check(intOrMinusOne(secondDb,
           "SELECT COUNT(*) FROM character_location_effect_state WHERE character_id=106") == 1,
           "second Database persisted row");
     } finally {
@@ -264,18 +266,6 @@ public final class StageWarpPresenceBoundaryRegression {
     executeSql(db, "DROP TRIGGER IF EXISTS trg_warp_count_ins");
     executeSql(db, "DROP TRIGGER IF EXISTS trg_warp_count_upd");
     executeSql(db, "DROP TABLE IF EXISTS warp_write_counter");
-  }
-
-  private static void executeSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
-  private static int queryInt(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getInt(1) : -1;
-    }
   }
 
   private static void deleteTree(Path root) throws Exception {

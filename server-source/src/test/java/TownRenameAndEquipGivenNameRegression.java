@@ -3,6 +3,10 @@
 // 【线程模型与不变量】每次运行使用独占临时目录与 Database，所有失败/非法路径必须原子回滚且零脏写。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整改名校验、扣卡顺序或刻名协议偏移后必须运行本回归测试与 P12AllWavesRegression。
 
+import static org.jfzr.testing.SqliteFixture.intOrZero;
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+import static org.jfzr.testing.SqliteFixture.textOrEmpty;
+
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -78,18 +82,18 @@ public final class TownRenameAndEquipGivenNameRegression {
         "bind ticket consumed and deleted");
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 2,
         "unbind ticket untouched when bind ticket existed");
-    check("NewHero01".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+    check("NewHero01".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
         "game_character.name updated to NewHero01");
-    check("NewHero01".equals(queryString(db,
+    check("NewHero01".equals(textOrEmpty(db,
         "SELECT target_name FROM p12_friend_relation WHERE character_id=2")),
         "p12_friend_relation.target_name synced to NewHero01");
-    check("NewHero01".equals(queryString(db,
+    check("NewHero01".equals(textOrEmpty(db,
         "SELECT actor_name FROM p12_mentor_registration WHERE character_id=1")),
         "p12_mentor_registration.actor_name synced to NewHero01");
-    check("NewHero01".equals(queryString(db,
+    check("NewHero01".equals(textOrEmpty(db,
         "SELECT player_name FROM rank_dps_record WHERE character_id=1")),
         "rank_dps_record.player_name synced to NewHero01");
-    check("NewHero01".equals(queryString(db,
+    check("NewHero01".equals(textOrEmpty(db,
         "SELECT actor_name FROM p12_activity_rank WHERE character_id=1")),
         "p12_activity_rank.actor_name synced to NewHero01");
 
@@ -121,9 +125,9 @@ public final class TownRenameAndEquipGivenNameRegression {
     check("剑魔02".equals(res2.get("AlterationName")), "unbind rename AlterationName == 剑魔02");
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "unbind ticket decremented from 2 to 1");
-    check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+    check("剑魔02".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
         "game_character.name updated to 剑魔02");
-    check("剑魔02".equals(queryString(db,
+    check("剑魔02".equals(textOrEmpty(db,
         "SELECT target_name FROM p12_friend_relation WHERE character_id=2")),
         "p12_friend_relation.target_name synced to 剑魔02");
   }
@@ -137,7 +141,7 @@ public final class TownRenameAndEquipGivenNameRegression {
     check(((Number) noTicketRes.get("Result")).intValue() != 0, "no ticket rejected (Result != 0)");
     check("BladeKing".equals(noTicketRes.get("AlterationName")),
         "no ticket still echoes AlterationName == BladeKing");
-    check("HeroB".equals(queryString(db, "SELECT name FROM game_character WHERE id=2")),
+    check("HeroB".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=2")),
         "HeroB name unchanged after no-ticket rejection");
 
     // 2. Empty packet -> Result != 0, AlterationName == ""
@@ -157,7 +161,7 @@ public final class TownRenameAndEquipGivenNameRegression {
     check("HeroB".equals(dupRes.get("AlterationName")), "duplicate name echoes requested name");
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "duplicate name does not consume ticket");
-    check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+    check("剑魔02".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
         "character 1 name unchanged after duplicate rejection");
 
     // 4. Invalid chars / spaces / punctuation / too short -> rejected, ticket untouched
@@ -192,9 +196,9 @@ public final class TownRenameAndEquipGivenNameRegression {
     check(((Number) tradeRes.get("Result")).intValue() != 0, "pending trade blocks rename");
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "pending trade does not consume ticket");
-    check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+    check("剑魔02".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
         "character 1 name unchanged during pending trade");
-    check("剑魔02".equals(queryString(db,
+    check("剑魔02".equals(textOrEmpty(db,
         "SELECT target_name FROM p12_friend_relation WHERE character_id=2")),
         "friend target_name unchanged during pending trade");
   }
@@ -233,7 +237,7 @@ public final class TownRenameAndEquipGivenNameRegression {
           "unverified cost 0xF0A6 Serial == 0");
       check("".equals(unverifiedRes.get("GivenName")),
           "unverified cost 0xF0A6 GivenName == empty");
-      check(queryInt(db,
+      check(intOrZero(db,
           "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_equipment_given_name'")
           == 0, "fail-closed unverified 0xF0A6 writes zero schema or rows");
     } finally {
@@ -250,7 +254,7 @@ public final class TownRenameAndEquipGivenNameRegression {
     try {
       Session sessionA = newOnlineSession("accA", 1, townCh, true, 100.0);
       int scrollsBefore = ticketCount(db, 1, "Test_Equip_GivenName_Scroll");
-      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long goldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
 
       // 1. Engrave bag item serial 7701
       Map<String, Object> bagRes =
@@ -261,7 +265,7 @@ public final class TownRenameAndEquipGivenNameRegression {
       check("破晓之刃".equals(bagRes.get("GivenName")), "bag equip GivenName == 破晓之刃");
       check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore - 1,
           "engraving bag item deducts 1 cost item");
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 250L,
+      check(longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 250L,
           "engraving bag item deducts 250 gold");
 
       // 2. Engrave worn avatar item serial 7702
@@ -273,7 +277,7 @@ public final class TownRenameAndEquipGivenNameRegression {
       check("星耀皇冠".equals(wornRes.get("GivenName")), "worn equip GivenName == 星耀皇冠");
       check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore - 2,
           "engraving worn item deducts 1 more cost item");
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 500L,
+      check(longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 500L,
           "engraving worn item deducts 250 more gold");
 
       // 3. Re-read from p12_equipment_given_name via fresh connection and verify CharacterAppearanceService.snapshot
@@ -302,9 +306,9 @@ public final class TownRenameAndEquipGivenNameRegression {
     setEquipGivenNameCostProps("Test_Equip_GivenName_Scroll", 1, 250L);
     try {
       Session sessionA = newSession("accA", 1);
-      int rowsBefore = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+      int rowsBefore = intOrZero(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
       int scrollsBefore = ticketCount(db, 1, "Test_Equip_GivenName_Scroll");
-      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long goldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
 
       // 1. Empty packet
       Map<String, Object> emptyRes =
@@ -369,13 +373,13 @@ public final class TownRenameAndEquipGivenNameRegression {
       check(((Number) poorItemRes.get("Result")).intValue() != 0,
           "insufficient cost item rejected");
 
-      int rowsAfter = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+      int rowsAfter = intOrZero(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
       check(rowsAfter == rowsBefore, "rejected 0xF0A6 calls wrote zero dirty rows");
       check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore,
           "rejected 0xF0A6 calls kept cost item count intact");
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+      check(longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
           "rejected 0xF0A6 calls kept gold intact");
-      check("破晓之刃".equals(queryString(db,
+      check("破晓之刃".equals(textOrEmpty(db,
           "SELECT given_name FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701")),
           "existing given name intact after rejected calls");
     } finally {
@@ -396,7 +400,7 @@ public final class TownRenameAndEquipGivenNameRegression {
           }
           return null;
         });
-    check(queryInt(db,
+    check(intOrZero(db,
         "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701") == 0,
         "InventoryActionDao.deleteItemAuxRowsInTx cleaned serial 7701 given name");
 
@@ -410,7 +414,7 @@ public final class TownRenameAndEquipGivenNameRegression {
           }
           return null;
         });
-    check(queryInt(db,
+    check(intOrZero(db,
         "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7702") == 0,
         "SQLite AFTER DELETE trigger cleaned serial 7702 given name on direct DELETE");
 
@@ -429,7 +433,7 @@ public final class TownRenameAndEquipGivenNameRegression {
           InventoryActionDao.consumeInventoryStackInTx(conn, 1, 1, 9, 1);
           return null;
         });
-    check(queryInt(db,
+    check(intOrZero(db,
         "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=55555") == 0,
         "InventoryActionDao.cleanupInventoryAuxTablesInTx swept orphan given name row");
   }
@@ -587,7 +591,7 @@ public final class TownRenameAndEquipGivenNameRegression {
           "online non-town session returns empty AlterationName");
       check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 3,
           "online non-town rejection does not consume ticket");
-      check("acc_peer".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+      check("acc_peer".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
           "online non-town rejection leaves name unchanged");
 
       Session deadTown = newOnlineSession("accPeer", 1, channel, true, 0.0);
@@ -600,7 +604,7 @@ public final class TownRenameAndEquipGivenNameRegression {
           "online dead session returns empty AlterationName");
       check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 3,
           "online dead rejection does not consume ticket");
-      check("acc_peer".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+      check("acc_peer".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
           "online dead rejection leaves name unchanged");
     } finally {
       channel.finishAndReleaseAll();
@@ -624,73 +628,73 @@ public final class TownRenameAndEquipGivenNameRegression {
 
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 2,
         "full-sync rename decrements ticket from 3 to 2");
-    check("NewHero".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
         "full-sync game_character.name updated to NewHero");
 
     // BEST_FRIEND row storing account.login ('acc_peer') must remain untouched, while FRIEND updates.
-    check("acc_peer".equals(queryString(db,
+    check("acc_peer".equals(textOrEmpty(db,
         "SELECT target_name FROM p12_friend_relation WHERE character_id=3 AND relation_type='BEST_FRIEND'")),
         "BEST_FRIEND target_name remains acc_peer");
-    check(queryInt(db,
+    check(intOrZero(db,
         "SELECT COUNT(*) FROM p12_friend_relation WHERE character_id=3 AND relation_type='BEST_FRIEND'") == 1,
         "BEST_FRIEND row count unchanged");
-    check("NewHero".equals(queryString(db,
+    check("NewHero".equals(textOrEmpty(db,
         "SELECT target_name FROM p12_friend_relation WHERE character_id=2 AND relation_type='FRIEND'")),
         "FRIEND target_name updated to NewHero");
-    check(queryInt(db,
+    check(intOrZero(db,
         "SELECT COUNT(*) FROM p12_friend_relation WHERE character_id=4 AND relation_type='FRIEND'") == 1,
         "duplicate FRIEND row deduplicated cleanly");
 
     // Verify all 19 newly synchronized business tables.
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_player_rating WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM pvp_player_rating WHERE character_id=1")),
         "pvp_player_rating.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_match_queue WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM pvp_match_queue WHERE character_id=1")),
         "pvp_match_queue.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_room_member WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM pvp_room_member WHERE character_id=1")),
         "pvp_room_member.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT inviter_name FROM pvp_room_invite WHERE invite_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT inviter_name FROM pvp_room_invite WHERE invite_id=1")),
         "pvp_room_invite.inviter_name synced");
-    check("NewHero".equals(queryString(db, "SELECT target_name FROM pvp_room_invite WHERE invite_id=2")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT target_name FROM pvp_room_invite WHERE invite_id=2")),
         "pvp_room_invite.target_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_room_watcher WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM pvp_room_watcher WHERE character_id=1")),
         "pvp_room_watcher.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_tournament_entry WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM pvp_tournament_entry WHERE character_id=1")),
         "pvp_tournament_entry.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT winner_player_name FROM pvp_tournament_schedule WHERE season_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT winner_player_name FROM pvp_tournament_schedule WHERE season_id=1")),
         "pvp_tournament_schedule.winner_player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT red_player_name FROM pvp_tournament_match WHERE match_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT red_player_name FROM pvp_tournament_match WHERE match_id=1")),
         "pvp_tournament_match.red_player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT winner_player_name FROM pvp_tournament_match WHERE match_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT winner_player_name FROM pvp_tournament_match WHERE match_id=1")),
         "pvp_tournament_match.winner_player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT blue_player_name FROM pvp_tournament_match WHERE match_id=2")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT blue_player_name FROM pvp_tournament_match WHERE match_id=2")),
         "pvp_tournament_match.blue_player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_guild_siege_entry WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM pvp_guild_siege_entry WHERE character_id=1")),
         "pvp_guild_siege_entry.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT finish_player_name FROM wb_instances WHERE instance_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT finish_player_name FROM wb_instances WHERE instance_id=1")),
         "wb_instances.finish_player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM wb_damage_log WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM wb_damage_log WHERE character_id=1")),
         "wb_damage_log.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM raid_member WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM raid_member WHERE character_id=1")),
         "raid_member.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM raid_join_requester WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM raid_join_requester WHERE character_id=1")),
         "raid_join_requester.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT inviter_name FROM raid_join_invite WHERE inviter_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT inviter_name FROM raid_join_invite WHERE inviter_id=1")),
         "raid_join_invite.inviter_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM rank_vip_cash_record WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM rank_vip_cash_record WHERE character_id=1")),
         "rank_vip_cash_record.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT player_name FROM minigame_player WHERE character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT player_name FROM minigame_player WHERE character_id=1")),
         "minigame_player.player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT target_name FROM p12_recommend_friend WHERE target_character_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT target_name FROM p12_recommend_friend WHERE target_character_id=1")),
         "p12_recommend_friend.target_name synced");
-    check("NewHero".equals(queryString(db, "SELECT notice_writer FROM game_guild WHERE id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT notice_writer FROM game_guild WHERE id=1")),
         "game_guild.notice_writer synced");
-    check("NewHero".equals(queryString(db, "SELECT win_player_name FROM p12_betting_round WHERE round_id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT win_player_name FROM p12_betting_round WHERE round_id=1")),
         "p12_betting_round.win_player_name synced");
-    check("NewHero".equals(queryString(db, "SELECT target_name FROM e2_user_reports WHERE reporter_id=2 AND category=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT target_name FROM e2_user_reports WHERE reporter_id=2 AND category=1")),
         "e2_user_reports non-conflicting row synced");
-    check(queryInt(db, "SELECT COUNT(*) FROM e2_user_reports WHERE reporter_id=3 AND category=2 AND target_name='NewHero'") == 1,
+    check(intOrZero(db, "SELECT COUNT(*) FROM e2_user_reports WHERE reporter_id=3 AND category=2 AND target_name='NewHero'") == 1,
         "e2_user_reports duplicate conflict deduplicated without unique failure");
-    check(queryInt(db, "SELECT COUNT(*) FROM e2_user_reports WHERE target_name='acc_peer'") == 0,
+    check(intOrZero(db, "SELECT COUNT(*) FROM e2_user_reports WHERE target_name='acc_peer'") == 0,
         "e2_user_reports has zero stale old-name rows");
   }
 
@@ -718,9 +722,9 @@ public final class TownRenameAndEquipGivenNameRegression {
     }
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == ticketsBefore,
         "concurrent unique constraint rolls back rename ticket deduction atomically");
-    check("NewHero".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+    check("NewHero".equals(textOrEmpty(db, "SELECT name FROM game_character WHERE id=1")),
         "concurrent unique constraint leaves character name unchanged");
-    check(queryInt(db, "SELECT COUNT(*) FROM game_character WHERE name='RaceHero'") == 0,
+    check(intOrZero(db, "SELECT COUNT(*) FROM game_character WHERE name='RaceHero'") == 0,
         "concurrent unique constraint rolled back trigger insert cleanly");
   }
 
@@ -896,24 +900,6 @@ public final class TownRenameAndEquipGivenNameRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
-    }
-  }
-
-  private static String queryString(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getString(1) : "";
-    }
-  }
-
-  private static int queryInt(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getInt(1) : 0;
-    }
-  }
-
-  private static long queryLong(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
     }
   }
 

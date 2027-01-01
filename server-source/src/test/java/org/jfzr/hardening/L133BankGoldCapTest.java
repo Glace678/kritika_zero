@@ -5,6 +5,8 @@
 
 package org.jfzr.hardening;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.ByteBuffer;
@@ -106,7 +108,7 @@ public final class L133BankGoldCapTest {
       bank.initialize(CHAR_ID, PERSONAL_CAT);
       boolean rejected = false;
       try {
-        exec(db, "UPDATE p8_bank_account SET gold = 2147483648 WHERE owner_id = " + CHAR_ID);
+        executeSql(db, "UPDATE p8_bank_account SET gold = 2147483648 WHERE owner_id = " + CHAR_ID);
       } catch (SQLException expected) {
         rejected = true;
       }
@@ -117,7 +119,7 @@ public final class L133BankGoldCapTest {
 
   private static void verifyLegacyOverCapWithdraw(Path dbPath) throws Exception {
     try (var db = openIsolatedDb(dbPath, 50_000L)) {
-      exec(
+      executeSql(
           db,
           """
           CREATE TABLE p8_bank_account (
@@ -128,7 +130,7 @@ public final class L133BankGoldCapTest {
               PRIMARY KEY (owner_id, category)
           )
           """);
-      exec(
+      executeSql(
           db,
           "INSERT INTO p8_bank_account(owner_id,category,gold,capacity) VALUES("
               + ACCOUNT_ID
@@ -214,8 +216,8 @@ public final class L133BankGoldCapTest {
     props.setProperty("singleplayer.rebalance.enabled", "true");
     var db = new Database(dbPath.toString(), SoloBalance.from(props));
     db.applySchema();
-    exec(db, "INSERT INTO account(id,login,password_hash) VALUES(" + ACCOUNT_ID + ",'cap_tester','')");
-    exec(
+    executeSql(db, "INSERT INTO account(id,login,password_hash) VALUES(" + ACCOUNT_ID + ",'cap_tester','')");
+    executeSql(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES("
             + CHAR_ID
@@ -228,7 +230,7 @@ public final class L133BankGoldCapTest {
   }
 
   private static void setWalletGold(Database db, long charId, long gold) throws Exception {
-    exec(db, "UPDATE game_character SET gold=" + gold + " WHERE id=" + charId);
+    executeSql(db, "UPDATE game_character SET gold=" + gold + " WHERE id=" + charId);
   }
 
   private static long readWalletGold(Database db, long charId) throws Exception {
@@ -317,12 +319,6 @@ public final class L133BankGoldCapTest {
       }
     }
     return result;
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static void deleteTree(Path dir) throws Exception {

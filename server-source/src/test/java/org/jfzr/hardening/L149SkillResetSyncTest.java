@@ -6,6 +6,8 @@
 
 package org.jfzr.hardening;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.ByteBuffer;
@@ -403,7 +405,7 @@ public final class L149SkillResetSyncTest {
                 + " VALUES(1,'" + SKILL_ID + "',2,4,'paid')",
             "INSERT INTO character_skill_spending(id,character_id,skill_id,old_level,new_level,sp_cost)"
                 + " VALUES(1,1,'" + SKILL_ID + "',0,1,2),(2,1,'" + SKILL_ID + "',1,2,3)")) {
-      execSql(db, sql);
+      executeSql(db, sql);
     }
   }
 
@@ -494,13 +496,6 @@ public final class L149SkillResetSyncTest {
     Packet found =
         packets.stream().filter(p -> p.opcode() == opcode).findFirst().orElseThrow();
     return ByteBuffer.wrap(found.body(), 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long scalar(Database db, String sql) throws Exception {

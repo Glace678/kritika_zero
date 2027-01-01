@@ -4,6 +4,8 @@
 // 【修改后的验证入口】运行 python3 server-source/build.py 后编译执行 org.jfzr.expansion.L012EconomyAndLedgerTest。
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -58,7 +60,7 @@ public final class L012EconomyAndLedgerTest {
     L012AccountPointLedger.adjust(db, accountId, PointTrack.NORMAL, 50);
 
     for (long oid = 1; oid <= 10; oid++) {
-      execSql(
+      executeSql(
           db,
           "INSERT INTO account_login_redraw_card(account_id,oid_card,card_hash,redraw_count)"
               + " VALUES(" + accountId + "," + oid + "," + OpcodeHash.hash("Card_Low_01") + ",0)");
@@ -146,7 +148,7 @@ public final class L012EconomyAndLedgerTest {
     long charA = 201L;
     long charB = 202L;
 
-    execSql(
+    executeSql(
         db,
         "INSERT INTO account_login_card(account_id,card_id,count) VALUES"
             + " (20,'Card_Low_01',3),(20,'Card_Rare_01',2),(20,'Card_Myth_01',2)");
@@ -184,7 +186,7 @@ public final class L012EconomyAndLedgerTest {
         "INV-05: Char B and account_login_profile match Char A three-track balances");
 
     // Also test 0xF3B8 DisassembleAllCard on RARE (gradeIndex=3) from Char B
-    execSql(db, "UPDATE account_login_card SET count=4 WHERE account_id=20 AND card_id='Card_Rare_01'");
+    executeSql(db, "UPDATE account_login_card SET count=4 WHERE account_id=20 AND card_id='Card_Rare_01'");
     Packet pAllRare = guard.dispatchWire(db, charB, wireRequest(0xF3B8, 3));
     WireCardPointReply allRareReply = decodeCardPointReply(pAllRare, false);
     check(
@@ -200,7 +202,7 @@ public final class L012EconomyAndLedgerTest {
     long charC = 301L;
     long charD = 302L;
 
-    execSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES (301,'points',7),(302,'points',5)");
+    executeSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES (301,'points',7),(302,'points',5)");
 
     PointBalance firstRead = L012AccountPointLedger.readBalanceForCharacter(db, charC);
     check(
@@ -258,26 +260,26 @@ public final class L012EconomyAndLedgerTest {
   }
 
   private static void seedSchema(Database db) throws Exception {
-    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    executeSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL)");
     LoginProtocolMigration.apply(db, "local-world");
     Phase9Endgame.install(db);
-    execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
-    execSql(
+    executeSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    executeSql(
         db,
         "INSERT INTO RandomCardInfo(Id,Grade) VALUES"
             + " ('Card_Low_01','LOW'),('Card_Low_02','LOW'),('Card_Low_03','LOW'),"
             + " ('Card_Mid_01','MIDDLE'),('Card_High_01','HIGH'),"
             + " ('Card_Rare_01','RARE'),('Card_Rare_02','RARE'),"
             + " ('Card_Myth_01','MYTH'),('Card_Myth_02','MYTH')");
-    execSql(
+    executeSql(
         db,
         "INSERT INTO account(id,login) VALUES"
             + " (10,'acc10'),(11,'acc11'),(20,'acc20'),(30,'acc30'),(31,'acc31')");
-    execSql(
+    executeSql(
         db,
         "INSERT INTO game_character(id,account_id,name) VALUES"
             + " (101,10,'Char10A'),(111,11,'Char11A'),"
@@ -360,13 +362,6 @@ public final class L012EconomyAndLedgerTest {
         var rs = st.executeQuery(sql)) {
       check(rs.next(), "missing row for " + sql);
       return rs.getLong(1);
-    }
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 

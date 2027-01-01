@@ -5,6 +5,8 @@
 
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -191,7 +193,7 @@ public final class GuildExpeditionLifecycleRegression {
     var hit2 = handler.reportExpeditionDamage(session, runId, 400L);
     require(hit2.ok() && hit2.remainingHp() == 0L, "member kill should leave 0 hp");
 
-    long clearSec = queryLong(db, "SELECT clear_time_sec FROM guild_expedition_run WHERE run_id=" + runId);
+    long clearSec = longOrZero(db, "SELECT clear_time_sec FROM guild_expedition_run WHERE run_id=" + runId);
     require(clearSec > 0L, "clear_time_sec must be > 0 after boss defeated");
 
     var memberSettle = handler.settleExpedition(session, runId, 101L);
@@ -210,7 +212,7 @@ public final class GuildExpeditionLifecycleRegression {
         + GuildExpeditionService.walletDiamonds(p12Dao, Math.toIntExact(member.id()));
     require(walletSum == 101L, "wallet diamond sum must conserve diamondPool");
 
-    long lockCount = queryLong(db,
+    long lockCount = longOrZero(db,
         "SELECT COUNT(*) FROM guild_expedition_claim_lock WHERE run_id=" + runId);
     require(lockCount == 2L, "claim lock must record both rewarded members");
 
@@ -239,11 +241,11 @@ public final class GuildExpeditionLifecycleRegression {
       Database db, Session session, CharacterDao.Character master,
       CharacterDao.Character fresh, long guildId) throws Exception {
     require(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "SUPPORTED_OPCODES size == 6");
-    long dbPoints = queryLong(db,
+    long dbPoints = longOrZero(db,
         "SELECT COALESCE(SUM(c.clear_points),0) FROM guild_expedition_run r "
             + "JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
             + "WHERE r.guild_id=" + guildId + " AND r.settled=1");
-    long dbClearSec = queryLong(db,
+    long dbClearSec = longOrZero(db,
         "SELECT COALESCE(SUM(clear_time_sec),0) FROM guild_expedition_run "
             + "WHERE guild_id=" + guildId + " AND settled=1");
 
@@ -284,7 +286,7 @@ public final class GuildExpeditionLifecycleRegression {
     require(!sha256(topStagePkt.body()).equals(sha256(emptyStagePkt.body())),
         "0xD65A SHA-256 must differ between populated and empty stages");
 
-    long compRows = queryLong(db, "SELECT COUNT(*) FROM p12_guild_competition");
+    long compRows = longOrZero(db, "SELECT COUNT(*) FROM p12_guild_competition");
     require(compRows == 0L, "queries must never write p12_guild_competition");
   }
 
@@ -399,12 +401,6 @@ public final class GuildExpeditionLifecycleRegression {
       ps.setLong(2, guildId);
       ps.setString(3, grade);
       ps.executeUpdate();
-    }
-  }
-
-  private static long queryLong(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
     }
   }
 

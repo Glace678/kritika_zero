@@ -699,7 +699,7 @@ public final class GuildExpeditionService {
     overrides.put("Result", 0);
     overrides.put("PlayerId", account);
     if (op == OP_MY_STAGE_RECORDS) {
-      fillMyStageRecordList(dao, characterId, overrides);
+      GuildExpeditionRecords.fillStages(dao, characterId, overrides);
       return;
     }
     if (op == OP_MY_RANK_LIST || op == OP_MY_RANK_INFO || op == OP_STAGE_TOP_RECORDS) {
@@ -707,7 +707,7 @@ public final class GuildExpeditionService {
       return;
     }
     if (op == OP_CLEAR_INFO || op == OP_TOP_RANK_LIST) {
-      fillReadOnlyExpedition(dao, characterId, overrides);
+      GuildExpeditionRecords.fillSummary(dao, characterId, overrides);
       return;
     }
     if (COMPETITION_OPCODES.contains(op)) {
@@ -904,74 +904,6 @@ public final class GuildExpeditionService {
     return out;
   }
 
-  private static void fillMyStageRecordList(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    fillReadOnlyExpedition(dao, characterId, overrides);
-    try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_expedition_run")
-          || !PvpMatchService.hasTable(conn, "guild_expedition_contrib")) {
-        overrides.put("StageRecordList", ContainerPayload.mapOf(List.of(), 0, STAGE_RECORD_TYPE16));
-        return;
-      }
-      int guildId = resolveCharacterGuildId(conn, characterId);
-      if (guildId <= 0) {
-        overrides.put("StageRecordList", ContainerPayload.mapOf(List.of(), 0, STAGE_RECORD_TYPE16));
-        return;
-      }
-      List<Map.Entry<byte[], byte[]>> entries = loadGuildStageRecordEntries(conn, guildId);
-      overrides.put("StageRecordList", ContainerPayload.mapOf(entries, 0, STAGE_RECORD_TYPE16));
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read guild stage records", failure);
-    }
-  }
-
-  private static List<Map.Entry<byte[], byte[]>> loadGuildStageRecordEntries(
-      Connection conn, int guildId) throws SQLException {
-    boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
-    String currentWeek = RaidInstanceService.weekKey(Instant.now());
-    String andWeek2 = hasWeekKey ? " AND r2.week_key = ?" : "";
-    String andWeek = hasWeekKey ? " AND r.week_key = ?" : "";
-    String sql = "SELECT r.stage_hash, "
-        + "COALESCE(SUM(c.run_points), 0) AS pts, "
-        + "COALESCE(SUM(r.clear_time_sec), 0) AS clear_sec, "
-        + "(SELECT COUNT(DISTINCT c2.character_id) FROM guild_expedition_run r2 "
-        + "  JOIN guild_expedition_contrib c2 ON c2.run_id = r2.run_id "
-        + "  WHERE r2.guild_id = r.guild_id AND r2.stage_hash = r.stage_hash "
-        + "  AND r2.settled = 1" + andWeek2 + ") AS members, "
-        + "MAX(CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END) AS ts "
-        + "FROM guild_expedition_run r "
-        + "LEFT JOIN (SELECT run_id, COALESCE(SUM(clear_points), 0) AS run_points "
-        + "  FROM guild_expedition_contrib GROUP BY run_id) c ON c.run_id = r.run_id "
-        + "WHERE r.guild_id = ? AND r.settled = 1" + andWeek
-        + " GROUP BY r.stage_hash ORDER BY r.stage_hash ASC";
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = 1;
-      if (hasWeekKey) {
-        ps.setString(idx++, currentWeek);
-      }
-      ps.setInt(idx++, guildId);
-      if (hasWeekKey) {
-        ps.setString(idx, currentWeek);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          int stageHash = rs.getInt(1);
-          byte[] keyBytes = new PacketWriter().u32(stageHash).toByteArray();
-          byte[] valBytes = new PacketWriter()
-              .u32(stageHash)
-              .u32(rs.getLong(2))
-              .u32(rs.getLong(3))
-              .u32(rs.getLong(4))
-              .u64(toAppleMicros(rs.getLong(5)))
-              .toByteArray();
-          entries.add(Map.entry(keyBytes, valBytes));
-        }
-      }
-    }
-    return entries;
-  }
-
   public static int resolveCharacterGuildId(Connection conn, int characterId) throws SQLException {
     if (conn == null || characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
       return 0;
@@ -1009,74 +941,6 @@ public final class GuildExpeditionService {
       }
     }
     return false;
-  }
-
-  private static void fillReadOnlyExpedition(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_expedition_run")) {
-        overrides.put("GuildName", "");
-        overrides.put("GuildId", "");
-        overrides.put("OidGuild", 0L);
-        overrides.put("GuildLevel", 0L);
-        overrides.put("RankNumber", 0L);
-        overrides.put("JoinMemberCount", 0L);
-        overrides.put("TotalPoint", 0L);
-        overrides.put("RatingPoint", 0);
-        return;
-      }
-      if (readExpedition(conn, characterId, overrides)) {
-        return;
-      }
-      overrides.put("GuildName", "");
-      overrides.put("GuildId", "");
-      overrides.put("OidGuild", 0L);
-      overrides.put("JoinMemberCount", 0L);
-      overrides.put("TotalPoint", 0L);
-      overrides.put("RatingPoint", 0);
-      overrides.put("RankNumber", 0L);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read expedition stats", failure);
-    }
-  }
-
-  private static boolean readExpedition(
-      Connection conn, int characterId, Map<String, Object> overrides) throws SQLException {
-    String sql = "SELECT r.guild_id, r.guild_name, COUNT(c.character_id), COALESCE(SUM(c.clear_points),0) "
-        + "FROM guild_expedition_run r LEFT JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
-        + "WHERE EXISTS (SELECT 1 FROM guild_expedition_contrib me WHERE me.run_id=r.run_id AND me.character_id=?) "
-        + "GROUP BY r.run_id ORDER BY r.run_id DESC LIMIT 1";
-    try (var query = conn.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      try (var row = query.executeQuery()) {
-        if (!row.next()) {
-          return false;
-        }
-        long points = row.getLong(4);
-        overrides.put("OidGuild", row.getLong(1));
-        overrides.put("GuildId", row.getString(2));
-        overrides.put("GuildName", row.getString(2));
-        overrides.put("JoinMemberCount", row.getLong(3));
-        overrides.put("TotalPoint", points);
-        overrides.put("RatingPoint", (int) points);
-        overrides.put("RankNumber", computeGuildExpeditionRank(conn, points));
-        return true;
-      }
-    }
-  }
-
-  private static long computeGuildExpeditionRank(Connection conn, long myPoints)
-      throws SQLException {
-    String sql = "SELECT COUNT(*) + 1 FROM ("
-        + "SELECT r.run_id, COALESCE(SUM(c.clear_points),0) AS pts "
-        + "FROM guild_expedition_run r LEFT JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
-        + "GROUP BY r.run_id HAVING pts > ?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, myPoints);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 1L;
-      }
-    }
   }
 
   public static byte[] encodeDistributeDiaRequest(

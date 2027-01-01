@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】保留发包失败不重入、配置缺失丢弃及跨扇区重试幂等三类回归断言。
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -85,7 +87,7 @@ public final class MonsterExperienceSyncBoundaryRegression {
       throws Exception {
     var channel = new EmbeddedChannel();
     try {
-      exec(db, "CREATE TRIGGER xp_transient_fault BEFORE INSERT ON monster_exp_death "
+      executeSql(db, "CREATE TRIGGER xp_transient_fault BEFORE INSERT ON monster_exp_death "
           + "WHEN NEW.npc_serial=7001 BEGIN SELECT RAISE(ROLLBACK,'transient-lock'); END");
       Session session = activeDungeonSession(channel, "run-retry", "stage_ok", "sec1");
       session.questNpc(7001, "poc2_mob");
@@ -96,7 +98,7 @@ public final class MonsterExperienceSyncBoundaryRegression {
       need(queryLong(db, "SELECT COUNT(*) FROM monster_exp_death WHERE npc_serial=7001") == 0L,
           "failed transaction must not leave death row");
 
-      exec(db, "DROP TRIGGER xp_transient_fault");
+      executeSql(db, "DROP TRIGGER xp_transient_fault");
       session.combatSector("sec2");
       session.questNpc(7001, "poc2_mob");
       session.retryExperienceDeath(7001);
@@ -205,12 +207,6 @@ public final class MonsterExperienceSyncBoundaryRegression {
       st.execute("INSERT INTO character_exp_curve VALUES(1, 1000),(2, 2000)");
       st.execute("INSERT INTO account(id, login, password_hash) VALUES(1, 'xp-tester', '')");
       st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp) VALUES(7, 1, 0, 'XpGuard', 1, 1, 0)");
-    }
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 
