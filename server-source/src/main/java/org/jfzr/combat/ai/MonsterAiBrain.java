@@ -763,7 +763,11 @@ public final class MonsterAiBrain {
     if (leashBreak) {
       lastLeashDisengageMs = nowMs;
     }
-    return transition(State.IDLE, nowMs);
+    AiEvent event = transition(State.IDLE, nowMs);
+    if (!returningHome) {
+      completeReturnHomeReset();
+    }
+    return event;
   }
 
   private void clampToHomeLeash(double maxHomeLeash, double currentHomeDist) {

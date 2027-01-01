@@ -21,6 +21,8 @@ public final class L043BossLeashAntiCheeseTest {
     verifyEnrageTargetDeathDisengagesAndReturnsHome();
     verifyTelegraphTargetLossDisengagesAndReturnsHome();
     verifyCooldownDamagePreservedBeforeHomeReset();
+    verifyHomeRadiusDisengageResetsHpPhaseAndThreatImmediately();
+    verifyRepeatedHomeHitAndDisengageCannotCheeseKillBoss();
     System.out.println("{\"status\":\"PASS\",\"suite\":\"L043BossLeashAntiCheeseTest\",\"assertions\":"
         + assertions + "}");
   }
@@ -178,5 +180,61 @@ public final class L043BossLeashAntiCheeseTest {
         "applyDamage still deducts HP during LEASH_DISENGAGE_COOLDOWN_MS");
     check(boss.state() == MonsterAiBrain.State.IDLE && boss.isReturningHome(),
         "boss remains IDLE and returningHome during leash cooldown hits");
+  }
+
+  private static void verifyHomeRadiusDisengageResetsHpPhaseAndThreatImmediately() {
+    MonsterAiBrain boss = new MonsterAiBrain(4306, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long t = 0L;
+    MonsterAiBrain.AiEvent enrage2 = boss.applyDamage(9001, 550.0, t += 100L);
+    check(enrage2 != null && enrage2.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 2,
+        "origin boss enters phase 2 ENRAGE below 50% HP");
+    MonsterAiBrain.AiEvent enrage3 = boss.applyDamage(9001, 250.0, t += 100L);
+    check(enrage3 != null && enrage3.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 3,
+        "origin boss enters phase 3 ENRAGE at 200 HP");
+    check(boss.threatTableSize() == 1 && Math.hypot(boss.posX(), boss.posZ()) <= 10.0,
+        "origin boss has active threat and remains within HOME_ARRIVAL_RADIUS");
+
+    // Target dies/clears at origin -> ENRAGE exits via disengageToIdle with returningHome=false.
+    MonsterAiBrain.AiEvent disengage = boss.tick(t += 650L, 100.0, 0.0, false);
+    check(disengage != null && disengage.toState() == MonsterAiBrain.State.IDLE,
+        "origin boss disengages to IDLE when target is lost");
+    check(!boss.isReturningHome(),
+        "origin boss stays returningHome=false within HOME_ARRIVAL_RADIUS");
+    check(Math.abs(boss.hp() - boss.maxHp()) < 1e-6,
+        "origin boss restores full HP immediately on disengage (hp=" + boss.hp() + ")");
+    check(boss.phase() == 1 && boss.threatTableSize() == 0,
+        "origin boss resets phase to 1 and clears threat immediately on disengage");
+
+    // Verify enragePhase2Triggered and enragePhase3Triggered were both reset.
+    MonsterAiBrain.AiEvent reEnrage2 = boss.applyDamage(9002, 550.0, t += 100L);
+    check(reEnrage2 != null && reEnrage2.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 2,
+        "origin boss triggers phase 2 ENRAGE again after immediate home reset");
+    MonsterAiBrain.AiEvent reEnrage3 = boss.applyDamage(9002, 250.0, t += 100L);
+    check(reEnrage3 != null && reEnrage3.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 3,
+        "origin boss triggers phase 3 ENRAGE again after immediate home reset");
+  }
+
+  private static void verifyRepeatedHomeHitAndDisengageCannotCheeseKillBoss() {
+    MonsterAiBrain boss = new MonsterAiBrain(4307, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long t = 0L;
+    for (int round = 1; round <= 5; round++) {
+      boss.applyDamage(9100 + round, 260.0, t += 100L);
+      check(boss.state() == MonsterAiBrain.State.AGGRO && boss.hp() < boss.maxHp(),
+          "round " + round + " hit puts boss into AGGRO with reduced HP");
+      check(Math.hypot(boss.posX(), boss.posZ()) <= 10.0,
+          "round " + round + " boss stays within HOME_ARRIVAL_RADIUS before disengage");
+
+      // Attacker vanishes/stealths before boss moves > 10.0 from home.
+      MonsterAiBrain.AiEvent disengage = boss.tick(t += 100L, 200.0, 0.0, false);
+      check(disengage != null && disengage.toState() == MonsterAiBrain.State.IDLE,
+          "round " + round + " disengages immediately to IDLE");
+      check(!boss.isDead() && !boss.isReturningHome(),
+          "round " + round + " boss survives and does not need return walk");
+      check(Math.abs(boss.hp() - boss.maxHp()) < 1e-6 && boss.phase() == 1
+          && boss.threatTableSize() == 0,
+          "round " + round + " resets HP to full, phase to 1, and clears threat");
+    }
+    check(!boss.isDead() && Math.abs(boss.hp() - 1000.0) < 1e-6,
+        "5 hit-and-disengage rounds at origin leave boss alive at full HP");
   }
 }
