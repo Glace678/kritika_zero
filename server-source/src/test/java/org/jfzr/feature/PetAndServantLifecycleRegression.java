@@ -435,11 +435,13 @@ public final class PetAndServantLifecycleRegression {
     // 9. Read-only SQLite connection (?mode=ro) projection check: must perform zero writes
     verifyReadOnlyConnectionProjection(dbFile, rules);
     verifyHardenedItemPredicates(rules, clock);
+    verifyAccountLevelExpeditionMutex(rules, clock);
 
     System.out.println(
         "PetAndServantLifecycleRegression PASS: hatch, feed, rollback, evolve, transform state,"
             + " *InTx runAtomic, LEFT JOIN read-only projection, summon/expedition mutex,"
-            + " servant mount, item validation hardening, and SQLite reopen recovery verified");
+            + " account-level expedition mutex, servant mount, item validation hardening,"
+            + " and SQLite reopen recovery verified");
   }
 
   private static void verifyTransformAndInTxFlows(
@@ -908,6 +910,215 @@ public final class PetAndServantLifecycleRegression {
         ps.setLong(3, sourceUid);
         ps.executeUpdate();
       }
+    }
+  }
+
+  private static void verifyAccountLevelExpeditionMutex(LifecycleRules rules, MutableClock clock)
+      throws Exception {
+    verifyAccountIdColumnExpeditionMutex(rules, clock);
+    verifyLegacyNoAccountIdExpeditionMutex(rules, clock);
+    verifyMinimalNoGameCharacterExpeditionFallback(rules, clock);
+  }
+
+  private static void verifyAccountIdColumnExpeditionMutex(
+      LifecycleRules rules, MutableClock clock) throws Exception {
+    Path dbPath = Files.createTempFile("p19-expedition-account-id-", ".db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      PetAndServantLifecycleService.ensureSchema(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, delete_at TEXT)");
+        st.execute("INSERT INTO game_character VALUES (3101, 7001, NULL)");
+        st.execute("INSERT INTO game_character VALUES (3102, 7001, NULL)");
+        st.execute("INSERT INTO game_character VALUES (3201, 7002, NULL)");
+        st.execute(
+            "CREATE TABLE p4_account_collection("
+                + "account_id INTEGER NOT NULL, category TEXT NOT NULL, collection_id TEXT NOT NULL)");
+        st.execute("INSERT INTO p4_account_collection VALUES (7001, 'PET', 'Pet_Shared_Fox')");
+        st.execute("INSERT INTO p4_account_collection VALUES (7002, 'PET', 'Pet_Shared_Fox')");
+        st.execute(
+            "CREATE TABLE p9_explore_pet_binding("
+                + "owner INTEGER NOT NULL, slot INTEGER NOT NULL, pet_id TEXT NOT NULL,"
+                + " pet_serial INTEGER NOT NULL, repeat_count INTEGER NOT NULL DEFAULT 0,"
+                + " account_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, slot))");
+        st.execute(
+            "INSERT INTO p9_explore_pet_binding"
+                + "(owner, slot, pet_id, pet_serial, repeat_count, account_id)"
+                + " VALUES (3101, 0, 'Pet_Shared_Fox', 0, 0, 7001)");
+      }
+
+      PetAndServantLifecycleService defaultAuthService =
+          new PetAndServantLifecycleService(db, rules);
+      defaultAuthService.hatchOrAdoptPet(3102L, 910002L, "Pet_Shared_Fox");
+      defaultAuthService.hatchOrAdoptPet(3201L, 910004L, "Pet_Shared_Fox");
+
+      // 1. Same-account charB blocked on mountServant + projection reflects expedition
+      expectFailure(
+          () -> defaultAuthService.mountServant(3102L, "Pet_Shared_Fox", 910001L),
+          Reason.PET_ON_EXPEDITION,
+          "same-account charB must be blocked from mounting shared collection pet on expedition");
+      PetProjection charBProj =
+          defaultAuthService.listPetProjections(3102L).stream()
+              .filter(p -> p.petSerial() == 910002L)
+              .findFirst()
+              .orElseThrow();
+      require(charBProj.onExpedition(), "expeditionExistsExpr must show onExpedition=true for charB");
+      require(
+          defaultAuthService.queryPetProjection(3102L, 910002L).orElseThrow().onExpedition(),
+          "queryPetProjection must show onExpedition=true for charB");
+
+      // 2. Different-account charC with same-named shared collection pet is unaffected
+      ServantRideState charCRide =
+          defaultAuthService.mountServant(3201L, "Pet_Shared_Fox", 910004L);
+      require(charCRide.riding(), "different-account charC must mount same-named pet");
+      PetProjection charCProj =
+          defaultAuthService.listPetProjections(3201L).stream()
+              .filter(p -> p.petSerial() == 910004L)
+              .findFirst()
+              .orElseThrow();
+      require(!charCProj.onExpedition(), "different-account charC projection must be false");
+
+      // 3. 64-bit independent pet instances remain strictly isolated by pet_serial
+      defaultAuthService.hatchOrAdoptPet(3101L, 920001L, "Pet_Instance_Wolf");
+      defaultAuthService.hatchOrAdoptPet(3102L, 920002L, "Pet_Instance_Wolf");
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO p9_explore_pet_binding"
+                + "(owner, slot, pet_id, pet_serial, repeat_count, account_id)"
+                + " VALUES (3101, 1, 'Pet_Instance_Wolf', 920001, 0, 7001)");
+      }
+      ServantRideState peerInstanceRide =
+          defaultAuthService.mountServant(3102L, "Pet_Instance_Wolf", 920002L);
+      require(peerInstanceRide.riding(), "distinct pet_serial instance must not be blocked");
+      PetProjection peerProj =
+          defaultAuthService.listPetProjections(3102L).stream()
+              .filter(p -> p.petSerial() == 920002L)
+              .findFirst()
+              .orElseThrow();
+      require(!peerProj.onExpedition(), "distinct pet_serial projection must be false");
+
+      // 4. Releasing expedition restores normal mount and projection state
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM p9_explore_pet_binding WHERE owner = 3101 AND slot = 0");
+      }
+      ServantRideState charBAfterRelease =
+          defaultAuthService.mountServant(3102L, "Pet_Shared_Fox", 910002L);
+      require(charBAfterRelease.riding(), "charB can mount after expedition ends");
+      PetProjection charBProjAfter =
+          defaultAuthService.listPetProjections(3102L).stream()
+              .filter(p -> p.petSerial() == 910002L)
+              .findFirst()
+              .orElseThrow();
+      require(!charBProjAfter.onExpedition(), "projection returns to false after release");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyLegacyNoAccountIdExpeditionMutex(
+      LifecycleRules rules, MutableClock clock) throws Exception {
+    Path dbPath = Files.createTempFile("p19-expedition-legacy-schema-", ".db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      PetAndServantLifecycleService.ensureSchema(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, delete_at TEXT)");
+        st.execute("INSERT INTO game_character VALUES (3101, 7001, NULL)");
+        st.execute("INSERT INTO game_character VALUES (3102, 7001, NULL)");
+        st.execute("INSERT INTO game_character VALUES (3201, 7002, NULL)");
+        st.execute(
+            "CREATE TABLE p4_account_collection("
+                + "account_id INTEGER NOT NULL, category TEXT NOT NULL, collection_id TEXT NOT NULL)");
+        st.execute("INSERT INTO p4_account_collection VALUES (7001, 'PET', 'Pet_Shared_Fox')");
+        st.execute("INSERT INTO p4_account_collection VALUES (7002, 'PET', 'Pet_Shared_Fox')");
+        st.execute(
+            "CREATE TABLE p9_explore_pet_binding("
+                + "owner INTEGER NOT NULL, slot INTEGER NOT NULL, pet_id TEXT NOT NULL,"
+                + " pet_serial INTEGER NOT NULL, repeat_count INTEGER NOT NULL DEFAULT 0,"
+                + " PRIMARY KEY(owner, slot))");
+        st.execute(
+            "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial, repeat_count)"
+                + " VALUES (3101, 0, 'Pet_Shared_Fox', 0, 0)");
+      }
+
+      PetAndServantLifecycleService defaultAuthService =
+          new PetAndServantLifecycleService(db, rules);
+      defaultAuthService.hatchOrAdoptPet(3102L, 930002L, "Pet_Shared_Fox");
+      defaultAuthService.hatchOrAdoptPet(3201L, 930003L, "Pet_Shared_Fox");
+
+      expectFailure(
+          () -> defaultAuthService.mountServant(3102L, "Pet_Shared_Fox", 930002L),
+          Reason.PET_ON_EXPEDITION,
+          "legacy table without account_id must still block same-account charB via game_character");
+      PetProjection charBProj =
+          defaultAuthService.listPetProjections(3102L).stream()
+              .filter(p -> p.petSerial() == 930002L)
+              .findFirst()
+              .orElseThrow();
+      require(charBProj.onExpedition(), "legacy table projection must show onExpedition=true");
+
+      ServantRideState charCRide =
+          defaultAuthService.mountServant(3201L, "Pet_Shared_Fox", 930003L);
+      require(charCRide.riding(), "legacy table must not block different-account charC");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyMinimalNoGameCharacterExpeditionFallback(
+      LifecycleRules rules, MutableClock clock) throws Exception {
+    Path dbPath = Files.createTempFile("p19-expedition-minimal-schema-", ".db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      PetAndServantLifecycleService.ensureSchema(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p9_explore_pet_binding("
+                + "owner INTEGER NOT NULL, slot INTEGER NOT NULL, pet_id TEXT NOT NULL,"
+                + " pet_serial INTEGER NOT NULL, PRIMARY KEY(owner, slot))");
+        st.execute(
+            "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial)"
+                + " VALUES (3101, 0, 'Pet_Shared_Fox', 0)");
+      }
+
+      PetAndServantLifecycleService service =
+          new PetAndServantLifecycleService(db, rules, clock, (conn, cid, sid, serial) -> true);
+      service.hatchOrAdoptPet(3101L, 940001L, "Pet_Shared_Fox");
+      service.hatchOrAdoptPet(3102L, 940002L, "Pet_Shared_Fox");
+
+      expectFailure(
+          () -> service.mountServant(3101L, "Pet_Shared_Fox", 940001L),
+          Reason.PET_ON_EXPEDITION,
+          "minimal schema without game_character must still block same owner");
+      PetProjection charAProj =
+          service.listPetProjections(3101L).stream()
+              .filter(p -> p.petSerial() == 940001L)
+              .findFirst()
+              .orElseThrow();
+      require(charAProj.onExpedition(), "minimal schema projection must show true for same owner");
+
+      ServantRideState charBRide = service.mountServant(3102L, "Pet_Shared_Fox", 940002L);
+      require(charBRide.riding(), "minimal schema degrades cleanly for other character without SQL error");
+      PetProjection charBProj =
+          service.listPetProjections(3102L).stream()
+              .filter(p -> p.petSerial() == 940002L)
+              .findFirst()
+              .orElseThrow();
+      require(!charBProj.onExpedition(), "minimal schema projection degrades cleanly without SQL error");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
     }
   }
 
