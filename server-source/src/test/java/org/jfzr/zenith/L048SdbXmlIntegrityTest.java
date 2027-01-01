@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.sql.SQLException;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
 import javax.xml.stream.XMLStreamException;
@@ -60,6 +61,7 @@ public final class L048SdbXmlIntegrityTest {
       verifyExplicitManifestMapChecks(workspace);
       verifyStrictManifestPropertyCheck(workspace);
       verifyNullDirectoryRejected(workspace);
+      verifyScalarNestedFieldPathHasNoSentinel(workspace);
       System.out.println("PASS L048SdbXmlIntegrityTest");
     } finally {
       deleteTree(workspace);
@@ -280,6 +282,84 @@ public final class L048SdbXmlIntegrityTest {
       expectThrows(
           IllegalArgumentException.class, () -> new SdbImporter(db).importAll(null, Map.of()));
       requireZeroLeases(db, "null-arg");
+    }
+  }
+
+  private static void verifyScalarNestedFieldPathHasNoSentinel(Path workspace) throws Exception {
+    String xml =
+        "<root><item type=\"Trial::PathSample\">"
+            + "<Outer value=\"1\"><Inner value=\"2\"/></Outer>"
+            + "<Group><Sub value=\"g1\"/></Group>"
+            + "<Tags><item value=\"a\"/><item value=\"b\"/></Tags>"
+            + "<item value=\"r1\"/><item value=\"r2\"/>"
+            + "<Node><Node value=\"nested\"/></Node>"
+            + "<Dup value=\"d1\"><Dup value=\"d2\"/></Dup>"
+            + "<Tail value=\"ok\"/>"
+            + "</item></root>";
+    Path dir = Files.createDirectory(workspace.resolve("scalar-nested-path"));
+    Files.writeString(dir.resolve("PathSample.xml"), xml, StandardCharsets.UTF_8);
+
+    try (var db = new Database(workspace.resolve("scalar-nested-path.db").toString())) {
+      new SdbImporter(db).importAll(dir);
+      Map<String, String> fieldMap = readFieldMap(db, "PathSample");
+      assertCleanFieldMap(fieldMap);
+      assertPathSampleRowValues(db);
+      requireZeroLeases(db, "scalar-nested-path");
+    }
+  }
+
+  private static Map<String, String> readFieldMap(Database db, String table) throws SQLException {
+    var result = new HashMap<String, String>();
+    try (var conn = db.open();
+        var stmt =
+            conn.prepareStatement(
+                "SELECT raw_path, column_name FROM sdb_source_field_map WHERE table_name=?")) {
+      stmt.setString(1, table);
+      try (var rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          result.put(rs.getString(1), rs.getString(2));
+        }
+      }
+    }
+    return result;
+  }
+
+  private static void assertCleanFieldMap(Map<String, String> fieldMap) {
+    for (var entry : fieldMap.entrySet()) {
+      String rawPath = entry.getKey();
+      String colName = entry.getValue();
+      require(rawPath.indexOf('\u0000') < 0, "raw_path 不得包含 NUL 字节: " + rawPath);
+      require(!colName.startsWith("_skip_"), "column_name 不得包含 _skip_ 哨兵前缀: " + colName);
+    }
+    require("Outer".equals(fieldMap.get("Outer")), "缺少 Outer 字段映射: " + fieldMap);
+    require("Outer_Inner".equals(fieldMap.get("Outer/Inner")), "缺少 Outer/Inner 映射: " + fieldMap);
+    require("Group_Sub".equals(fieldMap.get("Group/Sub")), "缺少 Group/Sub 映射: " + fieldMap);
+    require("Tags".equals(fieldMap.get("Tags")), "缺少 Tags 标量数组映射: " + fieldMap);
+    require("array".equals(fieldMap.get("array")), "缺少根级 array 映射: " + fieldMap);
+    require("Node_Node".equals(fieldMap.get("Node/Node")), "缺少同名对象嵌套 Node/Node 映射: " + fieldMap);
+    require("Dup".equals(fieldMap.get("Dup")), "缺少同名标量外层 Dup 映射: " + fieldMap);
+    require("Dup_Dup".equals(fieldMap.get("Dup/Dup")), "缺少同名标量嵌套 Dup/Dup 映射: " + fieldMap);
+    require("Tail".equals(fieldMap.get("Tail")), "缺少后续兄弟字段 Tail 映射: " + fieldMap);
+  }
+
+  private static void assertPathSampleRowValues(Database db) throws SQLException {
+    String sql =
+        "SELECT Outer, Outer_Inner, Group_Sub, Tags, array, Node_Node, Dup, Dup_Dup, Tail"
+            + " FROM PathSample";
+    try (var conn = db.open();
+        var stmt = conn.createStatement();
+        var rs = stmt.executeQuery(sql)) {
+      require(rs.next(), "PathSample 表应包含 1 行数据");
+      require("1".equals(rs.getString("Outer")), "Outer 列值异常");
+      require("2".equals(rs.getString("Outer_Inner")), "Outer_Inner 列值异常");
+      require("g1".equals(rs.getString("Group_Sub")), "Group_Sub 列值异常");
+      require("a|b".equals(rs.getString("Tags")), "Tags 标量数组聚合值异常");
+      require("r1|r2".equals(rs.getString("array")), "根级 array 聚合值异常");
+      require("nested".equals(rs.getString("Node_Node")), "Node_Node 列值异常");
+      require("d1".equals(rs.getString("Dup")), "Dup 列值异常");
+      require("d2".equals(rs.getString("Dup_Dup")), "Dup_Dup 列值异常");
+      require("ok".equals(rs.getString("Tail")), "Tail 列值异常");
+      require(!rs.next(), "PathSample 表不应超过 1 行");
     }
   }
 
