@@ -238,14 +238,29 @@ public final class L046QuotaAndRateLimitTest {
         !gameLimiter.tryConsumeFrame(t0 + 500_000L),
         "41st frame within <1ms must be rejected by 100ms sub-window cap");
 
-    // Clock rollback must NOT grant extra quota.
+    // Clock rollback must NOT grant extra quota or pull back the monotonic high-water anchor.
     long rolledBack = t0 - TimeUnit.SECONDS.toNanos(5);
     require(!gameLimiter.tryConsumeFrame(rolledBack), "clock rollback must not grant extra frame quota");
     require(gameLimiter.windowFrames() == 40, "clock rollback cleared windowFrames: " + gameLimiter.windowFrames());
 
-    // Advancing 100ms from the reset rollback baseline opens a fresh sub-window bucket.
-    long after100Ms = rolledBack + TimeUnit.MILLISECONDS.toNanos(100);
-    require(gameLimiter.tryConsumeFrame(after100Ms), "frame after 100ms sub-window advance should succeed");
+    // Advancing 100ms from rolledBack (still below t0) must keep rejecting; only t0 + 100ms opens a fresh bucket.
+    long rolledBackPlus100Ms = rolledBack + TimeUnit.MILLISECONDS.toNanos(100);
+    require(!gameLimiter.tryConsumeFrame(rolledBackPlus100Ms), "advance still below high-water mark must reject");
+    require(gameLimiter.windowFrames() == 40, "rollback sub-window advance altered windowFrames: " + gameLimiter.windowFrames());
+    long after100Ms = t0 + TimeUnit.MILLISECONDS.toNanos(100);
+    require(gameLimiter.tryConsumeFrame(after100Ms), "frame after monotonic 100ms advance should succeed");
+
+    // Negative-clock same-second 16-frame burst with rollback-and-advance must reject the 17th frame.
+    InboundRateLimiter negWsLimiter = new InboundRateLimiter(Stage.WORLD_STATUS);
+    long negBase = -500_000_000_000L;
+    for (int i = 0; i < InboundRateLimiter.DEFAULT_MAX_PPS_WORLD_STATUS; i++) {
+      long ts = negBase + TimeUnit.MILLISECONDS.toNanos((i % 9) * 100L);
+      require(negWsLimiter.tryConsumeFrame(ts), "negative-clock burst frame rejected at " + i);
+    }
+    require(
+        !negWsLimiter.tryConsumeFrame(negBase + TimeUnit.MILLISECONDS.toNanos(900)),
+        "17th frame within 1s under negative clock rollback must be rejected");
+    require(negWsLimiter.windowFrames() == 16, "negative-clock rollback altered windowFrames: " + negWsLimiter.windowFrames());
 
     // Unauthenticated stages enforce 16 KiB/s byte quota and <=16 frames/100ms burst cap.
     InboundRateLimiter wsLimiter = new InboundRateLimiter(Stage.WORLD_STATUS);
@@ -255,6 +270,14 @@ public final class L046QuotaAndRateLimitTest {
     require(gwLimiter.maxBurstFramesPer100Ms() <= 16, "GATEWAY burst cap > 16: " + gwLimiter.maxBurstFramesPer100Ms());
     require(gwLimiter.tryConsumeBytes(t0, 16 * 1024), "16KiB exact should pass");
     require(!gwLimiter.tryConsumeBytes(t0, 1), "16KiB + 1B should fail for GATEWAY");
+
+    // Positive-clock BPS rollback must not prematurely expire buckets within 1s.
+    long t0Plus500Ms = t0 + TimeUnit.MILLISECONDS.toNanos(500);
+    require(wsLimiter.tryConsumeBytes(t0, 8192), "first 8192B at t0 should pass");
+    require(wsLimiter.tryConsumeBytes(t0Plus500Ms, 8192), "second 8192B at t0+500ms should pass");
+    require(!wsLimiter.tryConsumeBytes(t0, 8192), "bytes at rolled-back t0 must be rejected");
+    require(!wsLimiter.tryConsumeBytes(t0Plus500Ms, 8192), "3rd 8192B after rollback+advance must be rejected");
+    require(wsLimiter.windowBytes() == 16384, "positive-clock BPS rollback altered windowBytes: " + wsLimiter.windowBytes());
     System.out.println("check5_rate_limiter_subwindow_negative_rollback=ok");
   }
 
