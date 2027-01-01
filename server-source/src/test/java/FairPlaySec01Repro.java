@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单线程隔离会话与临时 SQLite，不共享外部状态；测试结束恢复系统属性并清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 SEC-01 检测阈值后必须复跑本入口及 P12CombatReportRegression。
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -276,9 +277,123 @@ public final class FairPlaySec01Repro {
     }
   }
 
+  private static MovementConsistencyValidator.Authority bridgeAuthority(String fieldName)
+      throws Exception {
+    Field field = FairPlayReportBridge.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (MovementConsistencyValidator.Authority) field.get(null);
+  }
+
+  private static void verifySingleWindowLagCatchupAndDecay() {
+    var auth = new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+    var validator = newValidator();
+    check(
+        validator.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        "1.4秒追包回归锚点初始化");
+    check(
+        validator.observe(6000L, 7400L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "6000ms窗口内1.4秒卡顿追包(advanced=7400ms)单窗应返回OK");
+    check(
+        validator.observe(12_000L, 13_400L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "追包后第1个正常窗口应返回OK");
+    check(
+        validator.observe(18_000L, 19_400L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "追包后第2个正常窗口应返回OK并完成drift与clockExcessMs归零");
+    check(
+        validator.observe(24_000L, 26_800L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "状态完全恢复后再次发生偶发1.4秒追包仍应返回OK");
+  }
+
+  private static void verifyAuthorityFlightBounds(
+      MovementConsistencyValidator.Authority auth,
+      long okAtMs,
+      long overTimeAtMs,
+      long overCapAtMs,
+      double overCapY,
+      String label) {
+    var timeValidator = newValidator();
+    check(
+        timeValidator.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        label + " 滞空回归锚点");
+    check(
+        timeValidator.observe(100L, 100L, new Vec(0, 50, 0), 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        label + " 起跳离地");
+    check(
+        timeValidator.observe(okAtMs, okAtMs, new Vec(0, 50, 0), 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        label + " 合法滞空上限内放行");
+    Signal overTime =
+        timeValidator.observe(
+            overTimeAtMs, overTimeAtMs, new Vec(0, 50, 0), 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(
+        overTime.kind() == Signal.Kind.FLIGHT && overTime.weight() == 60,
+        label + " 超厘米制滞空上限必须触发FLIGHT(60)");
+
+    var capValidator = newValidator();
+    check(
+        capValidator.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        label + " 高度帽回归锚点");
+    check(
+        capValidator.observe(100L, 100L, new Vec(0, 50, 0), 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        label + " 高度帽起跳离地");
+    Signal overCap =
+        capValidator.observe(
+            overCapAtMs, overCapAtMs, new Vec(0, overCapY, 0), 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(
+        overCap.kind() == Signal.Kind.FLIGHT && overCap.weight() == 60,
+        label + " 越过厘米制抛物线高度帽必须触发FLIGHT(60)");
+  }
+
+  private static void verifyMobilityWindowCentimeterGravity() throws Exception {
+    var dashAuth = bridgeAuthority("DASH_AUTHORITY");
+    var knockbackAuth = bridgeAuthority("KNOCKBACK_AUTHORITY");
+    check(dashAuth.gravity() == 981.0, "DASH_AUTHORITY 重力必须为厘米制 981.0");
+    check(knockbackAuth.gravity() == 981.0, "KNOCKBACK_AUTHORITY 重力必须为厘米制 981.0");
+
+    // DASH: floatMs=1000ms, jump=600, max t=1.603s -> airStart=100ms 时 t=1.0s(2100ms)合法(cap=290.3), t=2.0s(3100ms)触发FLIGHT
+    verifyAuthorityFlightBounds(dashAuth, 2100L, 3100L, 2100L, 400.0, "DASH");
+    // KNOCKBACK: floatMs=3000ms, jump=1800, max t=4.050s -> airStart=100ms 时 t=3.5s(6600ms)合法, t=4.5s(7600ms)触发FLIGHT
+    verifyAuthorityFlightBounds(knockbackAuth, 6600L, 7600L, 5100L, 2500.0, "KNOCKBACK");
+
+    Session session = new Session("sec01-dash-gravity", null, Stage.GAME);
+    session.characterId(503);
+    session.account("sec01_dash_flyer");
+    session.playerSerial(1503);
+    try {
+      FairPlayReportBridge.grantMobilityWindow(session, FairPlayReportBridge.MobilityKind.DASH, 5_000L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {0f, 0f, 0f}, 1000L)
+              == Signal.OK,
+          "DASH 桥接地面锚点OK");
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {0f, 50f, 0f}, 1050L)
+              == Signal.OK,
+          "DASH 桥接离地起跳OK");
+      Thread.sleep(2_750L);
+      Signal hover =
+          FairPlayReportBridge.checkPosition(null, session, new float[] {0f, 50f, 0f}, 3800L);
+      check(
+          hover.kind() == Signal.Kind.FLIGHT && hover.weight() == 60,
+          "DASH 授权窗口内超时悬停必须通过桥接层触发FLIGHT(60)");
+    } finally {
+      FairPlayReportBridge.clear(session);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     verifyCase3aClockRollbackBypass();
+    verifySingleWindowLagCatchupAndDecay();
     verifyHighLatencyClockZeroFalsePositive();
+    verifyMobilityWindowCentimeterGravity();
     verifyCase3bAirSlopeFlightBypass();
     verifyCase3cCombatResourceBypass();
     System.out.println("{\"suite\":\"FairPlaySec01Repro\",\"assertions\":" + assertions + "}");

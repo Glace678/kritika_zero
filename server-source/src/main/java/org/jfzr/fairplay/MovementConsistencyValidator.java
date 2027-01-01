@@ -83,9 +83,6 @@ public final class MovementConsistencyValidator {
   private static final long ROLLBACK_WINDOW_MS = 10_000L;
   private static final int MAX_ROLLBACKS_IN_WINDOW = 4;
   private static final long CLIENT_STALL_WINDOW_MS = 6_000L;
-  private static final double CLOCK_DEBT_RATIO = 1.03;
-  private static final double CLOCK_DEBT_DECAY_MS = 180.0;
-  private static final double CLOCK_DEBT_THRESHOLD_MS = 1200.0;
   private static final long SPIKE_WINDOW_MS = 6_000L;
   private static final double SPIKE_SPEED_MULTIPLIER = 1.8;
   private static final double SPIKE_MIN_STEP_RATIO = 0.25;
@@ -105,7 +102,7 @@ public final class MovementConsistencyValidator {
   private long lastClientAdvanceAt = -1L;
   private long rollbackT0 = -1L, rollbackT1 = -1L, rollbackT2 = -1L;
   private long spikePrev1 = -1L, spikePrev2 = -1L;
-  private double airFloor, budget, clockDebtMs, clockExcessMs;
+  private double airFloor, budget, clockExcessMs;
   private int drift, reorderCount, midRollbackCount, cleanClockWindows;
 
   public MovementConsistencyValidator(ServerPhysicsWorld world, Bounds bounds) {
@@ -236,13 +233,7 @@ public final class MovementConsistencyValidator {
         drift = Math.max(0, drift - 1);
       }
     }
-    double debtExcess = advanced - CLOCK_DEBT_RATIO * dt;
-    if (debtExcess > 0.0) {
-      clockDebtMs += debtExcess;
-    } else {
-      clockDebtMs = Math.max(0.0, clockDebtMs - CLOCK_DEBT_DECAY_MS);
-    }
-    if (drift >= 2 || clockDebtMs >= CLOCK_DEBT_THRESHOLD_MS || clockExcessMs >= CLOCK_EXCESS_THRESHOLD_MS) {
+    if (drift >= 2 || clockExcessMs >= CLOCK_EXCESS_THRESHOLD_MS) {
       return critical(CLOCK, (double) advanced / dt, 1.06);
     }
 
@@ -327,7 +318,6 @@ public final class MovementConsistencyValidator {
         midRollbackCount = 0;
         longWindowDt = 0L;
         longWindowAdvanced = 0L;
-        clockDebtMs = 0.0;
         clockExcessMs = 0.0;
         cleanClockWindows = 0;
         rollbackT0 = -1L;
