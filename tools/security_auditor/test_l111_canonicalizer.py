@@ -15,12 +15,14 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import l111_canonicalizer as canon
+import l111_semantic_diff as semdiff
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPECIAL_OFFER_XML = REPO_ROOT / "resource-minimal/Common/Database/SpecialOfferCashShopInfo.xml"
 DBLIST_XML = REPO_ROOT / "resource-minimal/Common/Database/DBList.xml"
 ENHANCE_LUA = REPO_ROOT / "resource-minimal/Common/Script/Formula/Enhance.lua"
 SCALAR_SCHEMA_TSV = REPO_ROOT / "server-source/src/main/resources/native_scalar_schema.tsv"
+P12_S2C_CATALOG_TSV = REPO_ROOT / "server-source/src/main/resources/p12_s2c_catalog.tsv"
 
 
 class TestL111Canonicalizer(unittest.TestCase):
@@ -122,6 +124,54 @@ class TestL111Canonicalizer(unittest.TestCase):
         new_rec = json.loads(alerts[0].new_value or "{}")
         self.assertEqual(old_rec["wire_type"], "u32")
         self.assertEqual(new_rec["wire_type"], "u64")
+
+    def test_p12_s2c_catalog_composite_key_and_field_tamper_detection(self) -> None:
+        raw = P12_S2C_CATALOG_TSV.read_bytes()
+        baseline = canon.canonicalize_bytes(raw, "p12_s2c_catalog.tsv")
+        self.assertEqual(baseline.detected_encoding, "utf-8")
+        self.assertEqual(baseline.key_columns, ("s2c_op", "s2c_msg", "onpacket_va"))
+        self.assertEqual(len(baseline.entries), 909)
+        self.assertEqual(len(baseline.alerts), 0)
+
+        key_va = "s2c_op=2038|s2c_msg=RequestFriendInfos|onpacket_va=0x01b9b7d0"
+        key_none = "s2c_op=2038|s2c_msg=RequestFriendInfos|onpacket_va=none"
+        self.assertIn(key_va, baseline.entries)
+        self.assertIn(key_none, baseline.entries)
+
+        # 篡改第 336 行 (onpacket_va=none) 的 field_spec，确认精确命中对应三元键
+        original_line = (
+            "2038\t3\tFriendSystem\tRequestFriendInfos\tc2s_direct_reply\t0x02097140\tnone\t"
+            "Result|i32|0|0;Friends|array|7383|14652;MyRankInfo|struct_hdr|61449|30264;"
+            "RankValue1|i64|0|0;RankValue2|i64|0|0;LastUpdateDate|date_time|25232|30425"
+        )
+        tampered_line = original_line.replace("RankValue1|i64|0|0", "RankValue1|u64|0|0", 1)
+        text = raw.decode("utf-8")
+        self.assertIn(original_line, text)
+        tampered = canon.canonicalize_bytes(
+            text.replace(original_line, tampered_line, 1).encode("utf-8"),
+            "p12_s2c_catalog.tsv",
+        )
+
+        alerts = canon.diff_canonical_assets(baseline, tampered)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].severity, "HIGH")
+        self.assertEqual(alerts[0].locator, key_none)
+        old_rec = json.loads(alerts[0].old_value or "{}")
+        new_rec = json.loads(alerts[0].new_value or "{}")
+        self.assertIn("RankValue1|i64|0|0", old_rec["field_spec"])
+        self.assertIn("RankValue1|u64|0|0", new_rec["field_spec"])
+
+        # 验证语义差异引擎同样使用 (0, 3, 6) 三元主键且无 # 行号后缀退化
+        extracted = semdiff.extract_tsv("server-source/src/main/resources/p12_s2c_catalog.tsv", raw)
+        self.assertEqual(len(extracted["rows"]), 909)
+        self.assertIn("2038|RequestFriendInfos|0x01b9b7d0", extracted["rows"])
+        self.assertIn("2038|RequestFriendInfos|none", extracted["rows"])
+        self.assertFalse(any("#" in pk for pk in extracted["rows"]))
+
+        # 验证列数不足 7 列的自定义夹具不会越界，平滑回退推断逻辑
+        short_cols = ["s2c_op", "wave", "system", "s2c_msg"]
+        short_rows = [["2038", "3", "FriendSystem", "RequestFriendInfos"]]
+        self.assertEqual(semdiff._tsv_pk_indices("p12_s2c_catalog.tsv", short_cols, short_rows), (0,))
 
     def test_undeclared_duplicate_primary_key_fallback_and_high_alert(self) -> None:
         tsv_data = "# id\tvalue\n100\talpha\n100\tbeta\n200\tgamma\n".encode("utf-8")

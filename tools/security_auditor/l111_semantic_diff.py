@@ -350,8 +350,8 @@ def _tsv_pk_indices(rel: str, cols: list[str], raw_rows: list[list[str]]) -> tup
     name = Path(rel).name
     if name == "native_scalar_schema.tsv" and len(cols) >= 3:
         return (0, 1, 2)
-    if name == "p12_s2c_catalog.tsv" and len(cols) >= 4:
-        return (0, 3)
+    if name == "p12_s2c_catalog.tsv" and len(cols) >= 7:
+        return (0, 3, 6)
     for k in (1, 2, 3):
         if len(cols) >= k and len({tuple(r[:k]) for r in raw_rows}) == len(raw_rows):
             return tuple(range(k))
