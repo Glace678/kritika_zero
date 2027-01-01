@@ -46,10 +46,10 @@ final class PvpPacketHandler {
     if (handleWatchAndEntryOps(dao, characterId, name, op, packet, overrides)) {
       return;
     }
-    if (handleMatchOps(dao, characterId, name, op, overrides)) {
+    if (handleMatchOps(dao, characterId, name, session, op, overrides)) {
       return;
     }
-    if (handleTournamentOps(dao, characterId, name, op, overrides)) {
+    if (handleTournamentOps(dao, characterId, name, session, op, overrides)) {
       return;
     }
     handleChannelAndSiegeOps(dao, characterId, name, session, op, packet, overrides);
@@ -340,7 +340,8 @@ final class PvpPacketHandler {
   }
 
   private static boolean handleMatchOps(
-      P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, String name, Session session, int op,
+      Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_RANK_LIST) {
       var snap = PvpMatchViews.rankListSnapshot(dao, characterId);
       long battlePoint = Math.max(0L, (long) snap.rating());
@@ -361,7 +362,7 @@ final class PvpPacketHandler {
       return true;
     }
     if (op == PvpMatchService.OP_START_PVP) {
-      handleStartPvp(dao, characterId, overrides);
+      handleStartPvp(dao, characterId, session, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_COUNTDOWN_END) {
@@ -411,7 +412,8 @@ final class PvpPacketHandler {
   }
 
   private static boolean handleTournamentOps(
-      P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, String name, Session session, int op,
+      Map<String, Object> overrides) {
     int season = PvpMatchService.activeSeasonId(dao);
     if (op == PvpMatchService.OP_APPLY_TOURN) {
       var res = PvpMatchService.applyTournament(dao, season, characterId, name);
@@ -442,6 +444,10 @@ final class PvpPacketHandler {
     }
     if (op == PvpMatchService.OP_JOIN_FINALS_ROOM) {
       var res = PvpMatchService.joinTournamentFinalsRoom(dao, season, characterId, name);
+      if (res.success() && session != null) {
+        PvpMatchService.dismountParticipantsOnCombatEntry(
+            dao.database(), java.util.Set.of(characterId), session);
+      }
       PvpMatchViews.populateFinalsRoomJoinOverrides(res, name, overrides);
       return true;
     }
@@ -494,7 +500,7 @@ final class PvpPacketHandler {
       P12WaveStateDao dao, int characterId, String name, Session session, int op, Packet packet,
       Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_JOIN_SIEGE_ENTRY || op == PvpMatchService.OP_JOIN_SIEGE) {
-      handleJoinSiege(dao, characterId, name, op, packet, overrides);
+      handleJoinSiege(dao, characterId, name, session, op, packet, overrides);
       return;
     }
     if (op == PvpMatchService.OP_KICK_SIEGE_ENTRY) {
@@ -684,17 +690,14 @@ final class PvpPacketHandler {
   }
 
   private static void handleJoinSiege(
-      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      P12WaveStateDao dao, int characterId, String name, Session session, int op, Packet packet,
       Map<String, Object> overrides) {
     long[] parsed = parseSiegeJoinArgs(packet.body());
     int zoneIndex = (int) parsed[0];
     long guildId = parsed[1];
     boolean isWatch = parsed[2] != 0L;
-    PvpMatchStore.SiegeJoinOutcome outcome = dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.joinSiegeEntry(
-          conn, zoneIndex, guildId, characterId, name, isWatch, System.currentTimeMillis());
-    });
+    PvpMatchStore.SiegeJoinOutcome outcome =
+        PvpMatchService.joinSiegeEntry(dao, zoneIndex, guildId, characterId, name, isWatch, session);
     overrides.put("Result", outcome.ok() ? 0 : 1);
     if (op == PvpMatchService.OP_JOIN_SIEGE_ENTRY) {
       overrides.put("RoomNumber", outcome.roomSerial());
@@ -917,11 +920,15 @@ final class PvpPacketHandler {
   }
 
   private static void handleStartPvp(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
     PvpMatchService.StartMatchResult result = PvpMatchService.startRoom(dao, characterId);
     if (!result.started()) {
       overrides.put("Result", 1);
       return;
+    }
+    if (session != null) {
+      PvpMatchService.dismountParticipantsOnCombatEntry(
+          dao.database(), java.util.Set.of(characterId), session);
     }
     overrides.put("StageHash", result.stageHash());
     overrides.put("TimeStamp", result.timeStamp());

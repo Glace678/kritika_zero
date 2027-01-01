@@ -12,16 +12,22 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.pvp.arena.PracticeRating;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.pvp.arena.PvpCombatLedger;
@@ -317,6 +323,117 @@ public final class PvpMatchService {
     }
   }
 
+  static void dismountParticipantsOnCombatEntry(
+      Database db, Collection<Integer> participantIds, Session triggeringSession) {
+    if (db == null) {
+      return;
+    }
+    Set<Integer> targetIds = new HashSet<>();
+    if (participantIds != null) {
+      for (Integer cid : participantIds) {
+        if (cid != null && cid > 0) {
+          targetIds.add(cid);
+        }
+      }
+    }
+    if (triggeringSession != null && triggeringSession.characterId() > 0) {
+      targetIds.add(triggeringSession.characterId());
+    }
+    if (targetIds.isEmpty()) {
+      return;
+    }
+    List<Session> matchedSessions = new ArrayList<>();
+    Set<Session> matchedSet = Collections.newSetFromMap(new IdentityHashMap<>());
+    Set<Integer> onlineCharacterIds = new HashSet<>();
+    for (Session session : onlineSessions()) {
+      if (session != null && !session.isRevoked() && targetIds.contains(session.characterId())) {
+        if (matchedSet.add(session)) {
+          matchedSessions.add(session);
+        }
+        onlineCharacterIds.add(session.characterId());
+      }
+    }
+    if (triggeringSession != null
+        && !triggeringSession.isRevoked()
+        && matchedSet.add(triggeringSession)) {
+      matchedSessions.add(triggeringSession);
+      if (triggeringSession.characterId() > 0) {
+        onlineCharacterIds.add(triggeringSession.characterId());
+      }
+    }
+    BiConsumer<Session, Packet> broadcaster =
+        (sender, dismountPacket) -> broadcastCombatDismount(sender, dismountPacket, targetIds);
+    for (Session session : matchedSessions) {
+      VehicleValidationService.dismountOnSceneChange(
+          db, session, false, PvpPacketHandler::pushS2c, broadcaster);
+    }
+    for (Session session : matchedSessions) {
+      session.villageEntry(false);
+    }
+    for (int cid : targetIds) {
+      if (!onlineCharacterIds.contains(cid)) {
+        VehicleValidationService.clearRideStateOnSceneChange(db, cid, false);
+      }
+    }
+  }
+
+  private static void broadcastCombatDismount(
+      Session sender, Packet dismountPacket, Set<Integer> participantIds) {
+    if (sender == null || dismountPacket == null) {
+      return;
+    }
+    Set<Session> delivered = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Session peer : onlineSessions()) {
+      if (peer == null || peer.isRevoked()) {
+        continue;
+      }
+      Channel ch = peer.channel();
+      if (ch != null && !ch.isActive()) {
+        continue;
+      }
+      boolean sameStage = Phase8GameplayRouter.shouldReceiveVehicleBroadcast(sender, peer);
+      boolean participant = participantIds != null && participantIds.contains(peer.characterId());
+      if ((sameStage || participant) && delivered.add(peer)) {
+        PvpPacketHandler.pushS2c(peer, dismountPacket);
+      }
+    }
+    if (!sender.isRevoked() && delivered.add(sender)) {
+      PvpPacketHandler.pushS2c(sender, dismountPacket);
+    }
+  }
+
+  public static PvpMatchStore.SiegeJoinOutcome joinSiegeEntry(
+      P12WaveStateDao dao,
+      int zoneIndex,
+      long guildId,
+      int characterId,
+      String playerName,
+      boolean isWatch) {
+    return joinSiegeEntry(dao, zoneIndex, guildId, characterId, playerName, isWatch, null);
+  }
+
+  static PvpMatchStore.SiegeJoinOutcome joinSiegeEntry(
+      P12WaveStateDao dao,
+      int zoneIndex,
+      long guildId,
+      int characterId,
+      String playerName,
+      boolean isWatch,
+      Session session) {
+    if (dao == null) {
+      return new PvpMatchStore.SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
+    PvpMatchStore.SiegeJoinOutcome outcome = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.joinSiegeEntry(
+          conn, zoneIndex, guildId, characterId, playerName, isWatch, System.currentTimeMillis());
+    });
+    if (outcome.ok()) {
+      dismountParticipantsOnCombatEntry(dao.database(), Set.of(characterId), session);
+    }
+    return outcome;
+  }
+
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -461,36 +578,51 @@ public final class PvpMatchService {
     return (int) Math.max(1L, nowMillis / 1000L);
   }
 
+  private record StartMatchOutcome(StartMatchResult result, Set<Integer> participantIds) {}
+
   public static StartMatchResult startRoom(P12WaveStateDao dao, int characterId) {
     if (dao == null || characterId <= 0) {
       return new StartMatchResult(false, 0, 0, 0, 0, 0);
     }
-    return dao.runAtomic(true, conn -> startRoomAtomic(conn, characterId));
+    StartMatchOutcome outcome = dao.runAtomic(true, conn -> startRoomAtomic(conn, characterId));
+    if (outcome.result().started()) {
+      dismountParticipantsOnCombatEntry(dao.database(), outcome.participantIds(), null);
+    }
+    return outcome.result();
   }
 
-  private static StartMatchResult startRoomAtomic(Connection conn, int characterId)
+  private static StartMatchOutcome startRoomAtomic(Connection conn, int characterId)
       throws SQLException {
     ensureSchema(conn);
     int room = PvpMatchStore.findActiveRoom(conn, characterId);
     if (room <= 0) {
-      return new StartMatchResult(false, 0, 0, 0, 0, 0);
+      return new StartMatchOutcome(new StartMatchResult(false, 0, 0, 0, 0, 0), Set.of());
     }
     PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
     if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != characterId) {
-      return new StartMatchResult(false, room, 0, 0, 0, 0);
+      return new StartMatchOutcome(new StartMatchResult(false, room, 0, 0, 0, 0), Set.of());
     }
     if (!PvpMatchStore.canStartRoom(conn, room, characterId, meta.trial())) {
-      return new StartMatchResult(false, room, 0, 0, 0, 0);
+      return new StartMatchOutcome(new StartMatchResult(false, room, 0, 0, 0, 0), Set.of());
     }
     long now = System.currentTimeMillis();
     if (!PvpMatchStore.markRoomPlaying(conn, room, now)) {
-      return new StartMatchResult(false, room, 0, 0, 0, 0);
+      return new StartMatchOutcome(new StartMatchResult(false, room, 0, 0, 0, 0), Set.of());
     }
     int stageHash = stageHashForMap(meta.mapId());
     int timeStamp = unixSeconds(now);
     int specialStageType = meta.ranked() ? 1 : 0;
     PvpMatchStore.initRoomRoundState(conn, room, stageHash, timeStamp, now);
-    return new StartMatchResult(true, room, stageHash, timeStamp, specialStageType, 1);
+    Set<Integer> participantIds = new HashSet<>();
+    participantIds.add(characterId);
+    for (PvpMatchStore.RoomMemberRow member : PvpMatchStore.loadRoomMembers(conn, room)) {
+      if (member.characterId() > 0) {
+        participantIds.add(member.characterId());
+      }
+    }
+    return new StartMatchOutcome(
+        new StartMatchResult(true, room, stageHash, timeStamp, specialStageType, 1),
+        participantIds);
   }
 
   private record CountdownBroadcast(CountdownResult result, Set<Integer> recipientIds) {}
@@ -1513,7 +1645,21 @@ public final class PvpMatchService {
       return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
     }
     String safeName = playerName == null ? "" : playerName;
-    return dao.runAtomic(true, conn -> joinFinalsRoomAtomic(conn, seasonId, characterId, safeName));
+    FinalsRoomJoinResult result =
+        dao.runAtomic(true, conn -> joinFinalsRoomAtomic(conn, seasonId, characterId, safeName));
+    if (result.success()) {
+      Set<Integer> participantIds = new HashSet<>();
+      participantIds.add(characterId);
+      if (result.room() != null && result.room().members() != null) {
+        for (PvpMatchViews.RoomMemberView member : result.room().members()) {
+          if (member.characterId() > 0) {
+            participantIds.add(member.characterId());
+          }
+        }
+      }
+      dismountParticipantsOnCombatEntry(dao.database(), participantIds, null);
+    }
+    return result;
   }
 
   private static FinalsRoomJoinResult joinFinalsRoomAtomic(

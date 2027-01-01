@@ -11,6 +11,7 @@ import java.util.WeakHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.fairplay.CombatConsistencyValidator;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
@@ -83,6 +84,7 @@ final class StageTargetDamage {
       session.stageRoom().metrics().hitTaken(remaining == 0.0);
     }
     session.combatPlayerHp(remaining);
+    VehicleValidationService.dismountOnCombatDamage(session);
     if (remaining == 0.0) {
       StageCombatCoordinator.clearBlessings(room);
     }

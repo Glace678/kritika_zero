@@ -16,6 +16,8 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.fairplay.EconomyAndProtocolValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
@@ -89,6 +91,12 @@ public final class CombatActionRouter {
     GameContext ctx = game == null ? null : game.ctx;
     if (ctx == null || clientSession == null) {
       return;
+    }
+    if (!clientSession.villageEntry()) {
+      VehicleValidationService.dismountOnCombatIfMounted(
+          ctx,
+          clientSession,
+          (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(ctx, sender, reply));
     }
     double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
