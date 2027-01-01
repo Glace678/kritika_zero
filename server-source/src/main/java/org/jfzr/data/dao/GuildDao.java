@@ -475,76 +475,14 @@ public final class GuildDao {
 
   public GuildDao.Change invite(
       long inviteId, String inviteKey, String inputInviteKey, String localInviteKey) {
-    GuildDao.Change denied = precheckInviteAuthority(inviteId, inviteKey);
-    if (denied != null) {
-      return denied;
-    }
     return GuildInvitations.invite(this, inviteId, inviteKey, inputInviteKey, localInviteKey);
   }
 
   public GuildDao.Change acceptInvite(long acceptInviteId, String acceptInviteKey,
       long inputAcceptInviteId, String inputAcceptInviteKey, long localAcceptInviteId,
       String localAcceptInviteKey, boolean enabled) {
-    GuildDao.Change denied =
-        precheckAcceptInviteAuthority(acceptInviteId, acceptInviteKey, inputAcceptInviteId);
-    if (denied != null) {
-      return denied;
-    }
     return GuildInvitations.acceptInvite(this, acceptInviteId, acceptInviteKey, inputAcceptInviteId,
         inputAcceptInviteKey, localAcceptInviteId, localAcceptInviteKey, enabled);
-  }
-
-  private GuildDao.Change precheckInviteAuthority(long inviteId, String inviteKey) {
-    try (Connection connection = db.open()) {
-      GuildDao.Guild guild = GuildDirectory.current(connection, inviteId);
-      if (guild == null || guild.novice() || !guild.id().equals(inviteKey)) {
-        return null;
-      }
-      String grade = GuildMembership.grade(connection, inviteId, guild.oid());
-      if (!hasAuthority(connection, guild.oid(), grade, AUTH_KEY_RECRUIT, true)) {
-        return new GuildDao.Change(5, guild, 0L, false);
-      }
-      return null;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Guild invite authority check failed", failure);
-    }
-  }
-
-  private GuildDao.Change precheckAcceptInviteAuthority(
-      long acceptInviteId, String acceptInviteKey, long inputAcceptInviteId) {
-    return transaction(connection -> {
-      GuildDao.Guild guild = GuildDirectory.find(connection, inputAcceptInviteId, acceptInviteKey);
-      if (guild == null || guild.novice() || !guild.id().equals(acceptInviteKey)) {
-        return null;
-      }
-      long inviterId = lookupInvitationInviter(connection, guild.oid(), acceptInviteId);
-      if (inviterId <= 0L) {
-        return null;
-      }
-      String inviterGrade = GuildMembership.grade(connection, inviterId, guild.oid());
-      if (hasAuthority(connection, guild.oid(), inviterGrade, AUTH_KEY_RECRUIT, true)) {
-        return null;
-      }
-      try (PreparedStatement delete = connection.prepareStatement(
-          "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-        delete.setLong(1, guild.oid());
-        delete.setLong(2, acceptInviteId);
-        delete.executeUpdate();
-      }
-      return new GuildDao.Change(5, guild, acceptInviteId, false);
-    });
-  }
-
-  private static long lookupInvitationInviter(
-      Connection connection, long guildId, long inviteeId) throws SQLException {
-    try (PreparedStatement query = connection.prepareStatement(
-        "SELECT inviter_id FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-      query.setLong(1, guildId);
-      query.setLong(2, inviteeId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
   }
 
   public boolean hasAuthority(long guildId, String grade, String authorityKey) {
@@ -571,10 +509,10 @@ public final class GuildDao {
       return true;
     }
     int bit = authorityGradeBit(grade);
-    if (bit == 0) {
+    if (bit == 0 || connection == null || guildId <= 0L) {
       return false;
     }
-    if (guildId <= 0L || !hasTable(connection, "guild_management_authority")) {
+    if (!hasTable(connection, "guild_management_authority")) {
       return defaultManagerAllowed && bit == AUTH_MASK_MANAGER;
     }
     String sql =
@@ -594,9 +532,6 @@ public final class GuildDao {
   private static int authorityGradeBit(String grade) {
     if ("MANAGER".equalsIgnoreCase(grade)) {
       return AUTH_MASK_MANAGER;
-    }
-    if ("NORMAL".equalsIgnoreCase(grade)) {
-      return AUTH_MASK_NORMAL;
     }
     return 0;
   }

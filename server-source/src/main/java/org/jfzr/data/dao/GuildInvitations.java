@@ -8,8 +8,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.List;
 import java.util.Objects;
+import org.jfzr.redteam.guards.L072_GuildAuthorityGuard;
 
 final class GuildInvitations {
   static GuildDao.Change invite(
@@ -32,8 +32,8 @@ final class GuildInvitations {
             return new GuildDao.Change(3, null, 0L, false);
           }
 
-          if (!List.of("MASTER", "MANAGER")
-              .contains(GuildMembership.grade(connection, inviteId, currentGuild.oid()))) {
+          String inviterGrade = GuildMembership.grade(connection, inviteId, currentGuild.oid());
+          if (!canRecruitInTx(connection, currentGuild.oid(), inviterGrade)) {
             return new GuildDao.Change(5, currentGuild, 0L, false);
           }
           long identifier = 0L;
@@ -111,8 +111,9 @@ final class GuildInvitations {
           if (inviterId == 0L) {
             return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
           }
-          if (!List.of("MASTER", "MANAGER")
-              .contains(GuildMembership.grade(connection, inviterId, currentGuild.oid()))) {
+          String inviterGrade = GuildMembership.grade(connection, inviterId, currentGuild.oid());
+          if (!canRecruitInTx(connection, currentGuild.oid(), inviterGrade)
+              && (enabled || inviterGrade.isEmpty())) {
             deleteInvitation(connection, currentGuild.oid(), acceptInviteId);
             return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
           }
@@ -133,6 +134,14 @@ final class GuildInvitations {
 
           return new GuildDao.Change(enabled ? 0 : 8, currentGuild, inviterId, true);
         });
+  }
+
+  private static boolean canRecruitInTx(Connection connection, long guildId, String grade)
+      throws SQLException {
+    if ("NORMAL".equalsIgnoreCase(grade)) {
+      return false;
+    }
+    return L072_GuildAuthorityGuard.canRecruit(connection, guildId, grade);
   }
 
   static void revokeByInviter(Connection connection, long guildId, long inviterId)

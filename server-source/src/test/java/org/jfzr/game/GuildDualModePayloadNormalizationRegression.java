@@ -173,16 +173,20 @@ public final class GuildDualModePayloadNormalizationRegression {
     check(queryInt(db, "SELECT count(*) FROM guild_management_authority") == 0,
         "0xCA1A malformed payloads write 0 rows");
 
-    // 正例：真实 3B 尾经在线 LocalChannel 正确回包 0x976E 并落库
+    // 正例：真实 3B 尾经在线 LocalChannel 正确回包 0x976E 并落库（部分更新返回完整 7 键合并矩阵）
     Packet ok3b = dispatchP12(db, master, op, withCrcTrailer(op, authBody, 10));
     check(ok3b != null && ok3b.opcode() == 0x976E, "0xCA1A 3B CRC emits 0x976E");
-    check(P12BinaryWireCodec.decodeFixedMapS2c(0x976E, ok3b.body(), 4, 4).size() == 2,
+    check(P12BinaryWireCodec.decodeFixedMapS2c(0x976E, ok3b.body(), 4, 4).size() == 7,
+        "0xCA1A 3B CRC returns full 7-key merged authority matrix");
+    check(queryInt(db, "SELECT count(*) FROM guild_management_authority") == 2,
         "0xCA1A 3B CRC persisted 2 authority entries");
 
     // 正例：无尾载荷兼容
     matrix.put(GuildExpeditionService.AUTH_KEY_NOTICE, GuildExpeditionService.AUTH_MASK_MASTER);
     Packet okRaw = dispatchP12(db, master, op, GuildExpeditionService.encodeUpdateAuthorityRequest(matrix));
-    check(okRaw != null && P12BinaryWireCodec.decodeFixedMapS2c(0x976E, okRaw.body(), 4, 4).size() == 3,
+    check(okRaw != null && P12BinaryWireCodec.decodeFixedMapS2c(0x976E, okRaw.body(), 4, 4).size() == 7,
+        "0xCA1A trailerless returns full 7-key merged authority matrix");
+    check(queryInt(db, "SELECT count(*) FROM guild_management_authority") == 3,
         "0xCA1A trailerless persisted 3 authority entries");
   }
 
