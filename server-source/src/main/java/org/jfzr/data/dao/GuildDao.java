@@ -10,9 +10,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
@@ -388,29 +390,139 @@ public final class GuildDao {
 
   public List<GuildDao.Applicant> applicants(long applicantsId) {
     try (Connection connection = db.open()) {
-      String sql =
-          "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player"
-              + " FROM guild_application a JOIN game_character ch ON ch.id=a.character_id"
-              + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
-              + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
-              + " WHERE a.guild_id=? AND " + alivePredicate(db, connection, "ch")
-              + " GROUP BY ch.id ORDER BY a.created_at,ch.id";
-      int maxMemo = GuildTextPolicy.maxApplicationMemo(connection);
-      try (PreparedStatement findGuildApplication = connection.prepareStatement(sql)) {
-        findGuildApplication.setLong(1, applicantsId);
-        var matches = new ArrayList<GuildDao.Applicant>();
-        try (ResultSet rows = findGuildApplication.executeQuery()) {
-          while (rows.next()) {
-            matches.add(new GuildDao.Applicant(
-                rows.getLong(1), rows.getString(2), rows.getString(4),
-                rows.getInt(3), GuildTextPolicy.clampForWire(rows.getString(5), maxMemo),
-                rows.getLong(6)));
-          }
-        }
-        return matches;
-      }
+      return applicants(connection, applicantsId);
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
+    }
+  }
+
+  private List<GuildDao.Applicant> applicants(Connection connection, long applicantsId)
+      throws SQLException {
+    String sql =
+        "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player"
+            + " FROM guild_application a JOIN game_character ch ON ch.id=a.character_id"
+            + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+            + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
+            + " WHERE a.guild_id=? AND " + alivePredicate(db, connection, "ch")
+            + " GROUP BY ch.id ORDER BY a.created_at,ch.id";
+    int maxMemo = GuildTextPolicy.maxApplicationMemo(connection);
+    try (PreparedStatement findGuildApplication = connection.prepareStatement(sql)) {
+      findGuildApplication.setLong(1, applicantsId);
+      var matches = new ArrayList<GuildDao.Applicant>();
+      try (ResultSet rows = findGuildApplication.executeQuery()) {
+        while (rows.next()) {
+          matches.add(new GuildDao.Applicant(
+              rows.getLong(1), rows.getString(2), rows.getString(4),
+              rows.getInt(3), GuildTextPolicy.clampForWire(rows.getString(5), maxMemo),
+              rows.getLong(6)));
+        }
+      }
+      return matches;
+    }
+  }
+
+  public ApplicantSnapshot readApplicantsForReviewer(long characterId, String expectedGuildId) {
+    try (Connection connection = db.open()) {
+      connection.setAutoCommit(false);
+      try {
+        GuildDao.Guild guild = GuildDirectory.current(connection, characterId);
+        if (guild == null || guild.novice() || !guild.id().equals(expectedGuildId)) {
+          connection.commit();
+          return new ApplicantSnapshot(false, List.of());
+        }
+        String grade = reviewerGrade(connection, guild.oid(), characterId);
+        if (grade == null
+            || !hasAuthority(connection, guild.oid(), grade, AUTH_KEY_RECRUIT, true)) {
+          connection.commit();
+          return new ApplicantSnapshot(false, List.of());
+        }
+        List<Applicant> rows = List.copyOf(applicants(connection, guild.oid()));
+        connection.commit();
+        return new ApplicantSnapshot(true, rows);
+      } catch (Exception failure) {
+        rollbackQuietly(connection, failure);
+        throw failure;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Guild applicants snapshot read failed", failure);
+    }
+  }
+
+  public ApplicantNotificationSnapshot readApplicantNotificationSnapshot(long guildId) {
+    if (guildId <= 0L) {
+      return new ApplicantNotificationSnapshot(Set.of(), List.of());
+    }
+    try (Connection connection = db.open()) {
+      connection.setAutoCommit(false);
+      try {
+        Set<Long> reviewers = recruitReviewers(connection, guildId);
+        if (reviewers.isEmpty()) {
+          connection.commit();
+          return new ApplicantNotificationSnapshot(Set.of(), List.of());
+        }
+        List<Applicant> rows = List.copyOf(applicants(connection, guildId));
+        connection.commit();
+        return new ApplicantNotificationSnapshot(Set.copyOf(reviewers), rows);
+      } catch (Exception failure) {
+        rollbackQuietly(connection, failure);
+        throw failure;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Guild applicant notification snapshot failed", failure);
+    }
+  }
+
+  private String reviewerGrade(Connection connection, long guildId, long characterId)
+      throws SQLException {
+    String sql = "SELECT m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+        + " WHERE m.guild_id=? AND m.character_id=? AND " + alivePredicate(db, connection, "ch")
+        + " LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      query.setLong(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private Set<Long> recruitReviewers(Connection connection, long guildId) throws SQLException {
+    boolean managerAllowed = hasAuthority(connection, guildId, "MANAGER", AUTH_KEY_RECRUIT, true);
+    boolean normalAllowed = hasAuthority(connection, guildId, "NORMAL", AUTH_KEY_RECRUIT, true);
+    String sql =
+        "SELECT m.character_id, m.grade FROM guild_member m"
+            + " JOIN game_character ch ON ch.id=m.character_id"
+            + " WHERE m.guild_id=? AND " + alivePredicate(db, connection, "ch");
+    var reviewers = new HashSet<Long>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          if (isRecruitGradeAllowed(rows.getString(2), managerAllowed, normalAllowed)) {
+            reviewers.add(rows.getLong(1));
+          }
+        }
+      }
+    }
+    return reviewers;
+  }
+
+  private static boolean isRecruitGradeAllowed(
+      String grade, boolean managerAllowed, boolean normalAllowed) {
+    if ("MASTER".equalsIgnoreCase(grade)) {
+      return true;
+    }
+    if ("MANAGER".equalsIgnoreCase(grade)) {
+      return managerAllowed;
+    }
+    return "NORMAL".equalsIgnoreCase(grade) && normalAllowed;
+  }
+
+  private static void rollbackQuietly(Connection connection, Exception primary) {
+    try {
+      connection.rollback();
+    } catch (SQLException rollbackFailure) {
+      primary.addSuppressed(rollbackFailure);
     }
   }
 
@@ -475,76 +587,14 @@ public final class GuildDao {
 
   public GuildDao.Change invite(
       long inviteId, String inviteKey, String inputInviteKey, String localInviteKey) {
-    GuildDao.Change denied = precheckInviteAuthority(inviteId, inviteKey);
-    if (denied != null) {
-      return denied;
-    }
     return GuildInvitations.invite(this, inviteId, inviteKey, inputInviteKey, localInviteKey);
   }
 
   public GuildDao.Change acceptInvite(long acceptInviteId, String acceptInviteKey,
       long inputAcceptInviteId, String inputAcceptInviteKey, long localAcceptInviteId,
       String localAcceptInviteKey, boolean enabled) {
-    GuildDao.Change denied =
-        precheckAcceptInviteAuthority(acceptInviteId, acceptInviteKey, inputAcceptInviteId);
-    if (denied != null) {
-      return denied;
-    }
     return GuildInvitations.acceptInvite(this, acceptInviteId, acceptInviteKey, inputAcceptInviteId,
         inputAcceptInviteKey, localAcceptInviteId, localAcceptInviteKey, enabled);
-  }
-
-  private GuildDao.Change precheckInviteAuthority(long inviteId, String inviteKey) {
-    try (Connection connection = db.open()) {
-      GuildDao.Guild guild = GuildDirectory.current(connection, inviteId);
-      if (guild == null || guild.novice() || !guild.id().equals(inviteKey)) {
-        return null;
-      }
-      String grade = GuildMembership.grade(connection, inviteId, guild.oid());
-      if (!hasAuthority(connection, guild.oid(), grade, AUTH_KEY_RECRUIT, true)) {
-        return new GuildDao.Change(5, guild, 0L, false);
-      }
-      return null;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Guild invite authority check failed", failure);
-    }
-  }
-
-  private GuildDao.Change precheckAcceptInviteAuthority(
-      long acceptInviteId, String acceptInviteKey, long inputAcceptInviteId) {
-    return transaction(connection -> {
-      GuildDao.Guild guild = GuildDirectory.find(connection, inputAcceptInviteId, acceptInviteKey);
-      if (guild == null || guild.novice() || !guild.id().equals(acceptInviteKey)) {
-        return null;
-      }
-      long inviterId = lookupInvitationInviter(connection, guild.oid(), acceptInviteId);
-      if (inviterId <= 0L) {
-        return null;
-      }
-      String inviterGrade = GuildMembership.grade(connection, inviterId, guild.oid());
-      if (hasAuthority(connection, guild.oid(), inviterGrade, AUTH_KEY_RECRUIT, true)) {
-        return null;
-      }
-      try (PreparedStatement delete = connection.prepareStatement(
-          "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-        delete.setLong(1, guild.oid());
-        delete.setLong(2, acceptInviteId);
-        delete.executeUpdate();
-      }
-      return new GuildDao.Change(5, guild, acceptInviteId, false);
-    });
-  }
-
-  private static long lookupInvitationInviter(
-      Connection connection, long guildId, long inviteeId) throws SQLException {
-    try (PreparedStatement query = connection.prepareStatement(
-        "SELECT inviter_id FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-      query.setLong(1, guildId);
-      query.setLong(2, inviteeId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
   }
 
   public boolean hasAuthority(long guildId, String grade, String authorityKey) {
@@ -900,6 +950,11 @@ public final class GuildDao {
 
   public static record Applicant(
       long character, String name, String classCode, int level, String memo, long oidPlayer) {}
+
+  public static record ApplicantSnapshot(boolean authorized, List<Applicant> applicants) {}
+
+  public static record ApplicantNotificationSnapshot(
+      Set<Long> reviewers, List<Applicant> applicants) {}
 
   public static record Change(int result, GuildDao.Guild guild, long target, boolean changed) {}
 
