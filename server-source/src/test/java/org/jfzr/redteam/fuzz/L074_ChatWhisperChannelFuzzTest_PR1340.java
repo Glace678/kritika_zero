@@ -376,7 +376,8 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1340 {
               + " gold INTEGER, dia INTEGER, part_head INTEGER, part_upper INTEGER,"
               + " part_lower INTEGER, part_hand INTEGER, part_foot INTEGER, part_face INTEGER,"
               + " part_eye INTEGER, color_head INTEGER, color_upper INTEGER, color_lower INTEGER,"
-              + " color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER)");
+              + " color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER,"
+              + " delete_at TEXT)");
     }
   }
 
@@ -388,7 +389,7 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1340 {
                 "INSERT INTO account(id,login,password_hash,publisher) VALUES(?,?,'h','t')");
         PreparedStatement ch =
             conn.prepareStatement(
-                "INSERT INTO game_character VALUES(?,?,0,?,1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)")) {
+                "INSERT INTO game_character VALUES(?,?,0,?,1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)")) {
       acc.setInt(1, id);
       acc.setString(2, login);
       acc.executeUpdate();
