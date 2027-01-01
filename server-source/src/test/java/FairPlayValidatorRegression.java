@@ -294,6 +294,7 @@ public final class FairPlayValidatorRegression {
     verifyCadenceWindowCap();
     verifyMonotonicEpochAndJournal();
     verifyV1MigrationAndTamperDetection();
+    verifyMissingTableIdGapAndConsoleData();
     verifyAdversarialBypassesAndCooldownJitter();
 
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
@@ -1124,6 +1125,148 @@ public final class FairPlayValidatorRegression {
     check(
         maxGrade.ordinal() >= Grade.QUARANTINE.ordinal(),
         "INV-6 maxGrade reaches at least QUARANTINE");
+  }
+
+  private static void verifyMissingTableIdGapAndConsoleData() throws Exception {
+    Path dir = Files.createTempDirectory("p9-v2-console-verify-");
+    // 1. Missing-table read-only safety: verifyJournal returns true without throwing
+    try (var db = new Database(dir.resolve("missing-table.sqlite").toString());
+        var conn = db.open()) {
+      check(verifyJournal(conn), "missing p9_fairplay_evidence table verifies read-only as true");
+    }
+
+    // 2. ID-gap tamper interception: id=1 and id=3 with valid digest must return false
+    try (var db = new Database(dir.resolve("id-gap.sqlite").toString());
+        var conn = db.open()) {
+      createJournal(conn);
+      journal(conn, fresh().assess(1L, 4_000_000L, damage(50_000, 1_000)));
+      String prev =
+          String.valueOf(
+              AdminSupport.rows(conn, "SELECT digest FROM p9_fairplay_evidence WHERE id=1")
+                  .getFirst()
+                  .get("digest"));
+      String detail = AdminSupport.json(List.of(50000.0, 1000.0, true));
+      String gapDigest =
+          AdminSupport.sha(
+              AdminSupport.json(
+                  List.of(
+                      2, 4_001_000L, 2L, "DAMAGE", 100.0, "AUTO_SUSPEND", detail, "", "", 0L,
+                      prev)));
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_fairplay_evidence(id,at,owner,category,score,verdict,detail,previous,"
+              + "digest,account,ip,ban_id,digest_ver) VALUES(3,?,?,?,?,?,?,?,?,?,?,?,2)",
+          4_001_000L,
+          2L,
+          "DAMAGE",
+          100.0,
+          "AUTO_SUSPEND",
+          detail,
+          prev,
+          gapDigest,
+          "",
+          "",
+          0L);
+      check(!verifyJournal(conn), "non-contiguous id=1,3 evidence chain rejected");
+    }
+
+    // 3. 06d63620a upgrade fail-fast startup + ConsoleData event() & fairPlayView() projection
+    Path upgradePath = dir.resolve("v2-upgrade.sqlite");
+    String prevFailFast = System.getProperty("jfzr.p9.integrityFailFast");
+    try (var db = new Database(upgradePath.toString())) {
+      db.applySchema();
+      try (var conn = db.open()) {
+        createJournal(conn);
+        var decision = fresh().assess(55L, 5_000_000L, damage(50_000, 1_000));
+        journal(conn, decision, "v2_upgrade_acct", "10.20.30.40", 77L);
+        check(verifyJournal(conn), "06d63620a v2 columnar row verifies");
+      }
+      var sessions = new org.jfzr.session.SessionManager();
+      var sql = new org.jfzr.admin.SqliteWriteBatchEngine(db, 10, 2);
+      System.setProperty("jfzr.p9.integrityFailFast", "true");
+      org.jfzr.admin.LiveGmOperator gm = new org.jfzr.admin.LiveGmOperator(db, sessions, sql);
+      try {
+        var lastEvMethod =
+            org.jfzr.admin.LiveGmOperator.class.getDeclaredMethod("lastEvidenceChainOk");
+        var lastAuditMethod =
+            org.jfzr.admin.LiveGmOperator.class.getDeclaredMethod("lastAuditChainOk");
+        lastEvMethod.setAccessible(true);
+        lastAuditMethod.setAccessible(true);
+        check(
+            Boolean.TRUE.equals(lastEvMethod.invoke(gm)),
+            "LiveGmOperator fail-fast startup reports lastEvidenceChainOk=true");
+        check(
+            Boolean.TRUE.equals(lastAuditMethod.invoke(gm)),
+            "LiveGmOperator fail-fast startup reports lastAuditChainOk=true");
+
+        Class<?> consoleClass = Class.forName("org.jfzr.admin.ConsoleData");
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object gmRole = Enum.valueOf((Class<Enum>) roleClass, "GM_OPERATOR");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object superRole = Enum.valueOf((Class<Enum>) roleClass, "SUPER_ADMIN");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object viewerRole = Enum.valueOf((Class<Enum>) roleClass, "VIEWER");
+        var ctor =
+            consoleClass.getDeclaredConstructor(
+                Database.class,
+                org.jfzr.session.SessionManager.class,
+                org.jfzr.admin.SqliteWriteBatchEngine.class,
+                org.jfzr.admin.SqliteWriteBatchEngine.class,
+                org.jfzr.admin.LiveGmOperator.class);
+        ctor.setAccessible(true);
+        var eventMethod = consoleClass.getDeclaredMethod("event", roleClass);
+        eventMethod.setAccessible(true);
+        var viewMethod = consoleClass.getDeclaredMethod("view", String.class, Map.class, roleClass);
+        viewMethod.setAccessible(true);
+
+        // Verify with gm != null and with gm == null (read-only 30s TTL cache path)
+        for (Object console :
+            List.of(
+                ctor.newInstance(db, sessions, sql, null, gm),
+                ctor.newInstance(db, sessions, sql, null, null))) {
+          @SuppressWarnings("unchecked")
+          Map<String, Object> gmEvt = (Map<String, Object>) eventMethod.invoke(console, gmRole);
+          @SuppressWarnings("unchecked")
+          Map<String, Object> saEvt = (Map<String, Object>) eventMethod.invoke(console, superRole);
+          @SuppressWarnings("unchecked")
+          Map<String, Object> viewerEvt =
+              (Map<String, Object>) eventMethod.invoke(console, viewerRole);
+          check(
+              Boolean.TRUE.equals(gmEvt.get("evidenceChainOk"))
+                  && Boolean.TRUE.equals(gmEvt.get("auditChainOk")),
+              "ConsoleData.event(GM_OPERATOR) reports both chains ok");
+          check(
+              Boolean.TRUE.equals(saEvt.get("evidenceChainOk"))
+                  && Boolean.TRUE.equals(saEvt.get("auditChainOk")),
+              "ConsoleData.event(SUPER_ADMIN) reports both chains ok");
+          check(
+              !viewerEvt.containsKey("evidenceChainOk") && !viewerEvt.containsKey("auditChainOk"),
+              "ConsoleData.event(VIEWER) omits chain status fields");
+        }
+
+        // Verify fairPlayView() DB fallback returns account, ip, ban_id
+        Object consoleWithGm = ctor.newInstance(db, sessions, sql, null, gm);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> fpRows =
+            (List<Map<String, Object>>)
+                viewMethod.invoke(consoleWithGm, "fairplay", Map.of(), superRole);
+        check(fpRows.size() == 1, "fairPlayView DB fallback returns persisted row");
+        Map<String, Object> fpRow = fpRows.getFirst();
+        check("v2_upgrade_acct".equals(fpRow.get("account")), "fairPlayView includes account");
+        check("10.20.30.40".equals(fpRow.get("ip")), "fairPlayView includes ip");
+        check(((Number) fpRow.get("ban_id")).longValue() == 77L, "fairPlayView includes ban_id");
+      } finally {
+        gm.close();
+        sql.close();
+      }
+    } finally {
+      if (prevFailFast == null) {
+        System.clearProperty("jfzr.p9.integrityFailFast");
+      } else {
+        System.setProperty("jfzr.p9.integrityFailFast", prevFailFast);
+      }
+    }
   }
 
   private static void verifyCooldownJitterTolerance() {
