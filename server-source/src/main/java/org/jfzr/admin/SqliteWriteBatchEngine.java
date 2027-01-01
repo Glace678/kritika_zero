@@ -18,6 +18,7 @@ import org.slf4j.LoggerFactory;
 public final class SqliteWriteBatchEngine implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(SqliteWriteBatchEngine.class);
   private static final long[] BUSY_RETRY_DELAYS_MS = {15L, 30L, 60L, 120L};
+  private static final long[] DRAIN_BUSY_RETRY_DELAYS_MS = {15L, 30L, 60L};
   @FunctionalInterface
   public interface Job<T> {
     T run(Connection connection) throws Exception;
@@ -27,14 +28,16 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     final Job<T> fn;
     final boolean urgent;
     final Consumer<T> onCommit;
+    final Consumer<Throwable> onRollback;
     final CompletableFuture<T> future = new CompletableFuture<>();
     T value;
     Throwable failure;
 
-    Work(Job<T> fn, boolean urgent, Consumer<T> onCommit) {
+    Work(Job<T> fn, boolean urgent, Consumer<T> onCommit, Consumer<Throwable> onRollback) {
       this.fn = fn;
       this.urgent = urgent;
       this.onCommit = onCommit;
+      this.onRollback = onRollback;
     }
 
     void run(Connection connection) throws Exception {
@@ -44,6 +47,12 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     void applyOnCommit() {
       if (failure == null && onCommit != null) {
         onCommit.accept(value);
+      }
+    }
+
+    void applyOnRollback() {
+      if (failure != null && onRollback != null) {
+        onRollback.accept(failure);
       }
     }
 
@@ -64,7 +73,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
-  private final Work<Void> shutdown = new Work<>(connection -> null, true, null);
+  private final Work<Void> shutdown = new Work<>(connection -> null, true, null, null);
   private final BlockingQueue<Work<?>> queue = new ArrayBlockingQueue<>(2048);
   private final ConcurrentLinkedQueue<Connection> readers = new ConcurrentLinkedQueue<>();
   private final Semaphore permits;
@@ -77,6 +86,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   private volatile Connection writer;
   private volatile Throwable workerFailure;
   private final AtomicBoolean stopped = new AtomicBoolean();
+  private final AtomicBoolean cacheRefreshRequired = new AtomicBoolean();
   private final LongAdder commits = new LongAdder(), bad = new LongAdder();
   private final int window;
 
@@ -113,13 +123,26 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     return bad.sum();
   }
 
+  public boolean isCacheRefreshRequired() {
+    return cacheRefreshRequired.get();
+  }
+
+  public boolean consumeCacheRefreshRequired() {
+    return cacheRefreshRequired.getAndSet(false);
+  }
+
   public synchronized <T> CompletableFuture<T> submit(boolean immediate, Job<T> fn) {
-    return submit(immediate, fn, null);
+    return submit(immediate, fn, null, null);
   }
 
   public synchronized <T> CompletableFuture<T> submit(
       boolean immediate, Job<T> fn, Consumer<T> onCommit) {
-    var work = new Work<>(fn, immediate, onCommit);
+    return submit(immediate, fn, onCommit, null);
+  }
+
+  public synchronized <T> CompletableFuture<T> submit(
+      boolean immediate, Job<T> fn, Consumer<T> onCommit, Consumer<Throwable> onRollback) {
+    var work = new Work<>(fn, immediate, onCommit, onRollback);
     if (stopped.get()) {
       bad.increment();
       work.future.completeExceptionally(new RejectedExecutionException("WAL batch engine closed"));
@@ -136,16 +159,22 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   public <T> T write(boolean immediate, Job<T> job) throws Exception {
-    return write(immediate, job, null);
+    return write(immediate, job, null, null);
   }
 
   public <T> T write(boolean immediate, Job<T> job, Consumer<T> onCommit) throws Exception {
+    return write(immediate, job, onCommit, null);
+  }
+
+  public <T> T write(
+      boolean immediate, Job<T> job, Consumer<T> onCommit, Consumer<Throwable> onRollback)
+      throws Exception {
     if (Thread.currentThread() == worker) {
       throw new IllegalStateException("recursive submission");
     }
 
     try {
-      return submit(immediate, job, onCommit).get();
+      return submit(immediate, job, onCommit, onRollback).get();
     } catch (ExecutionException executionException) {
       if (executionException.getCause() instanceof Exception ex) {
         throw ex;
@@ -209,18 +238,54 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   private void returnReader(Connection connection) {
-    if (isReaderUsable(connection)) {
+    if (connection == null) {
+      return;
+    }
+    if (stopped.get()) {
+      retireReader(connection);
+      return;
+    }
+    if (resetReaderForReturn(connection)) {
       readers.add(connection);
       return;
     }
     retireReader(connection);
-    if (stopped.get()) {
-      return;
-    }
+  }
+
+  private static boolean resetReaderForReturn(Connection connection) {
     try {
-      readers.add(openReader());
-    } catch (SQLException failure) {
-      log.warn("Could not rebuild closed SQLite reader connection immediately", failure);
+      if (connection.isClosed()) {
+        return false;
+      }
+      if (!connection.getAutoCommit() && !restoreReaderAutoCommit(connection)) {
+        return false;
+      }
+      return enforceReaderQueryOnly(connection);
+    } catch (Exception failure) {
+      log.warn("SQLite reader reset failed on return; retiring reader connection", failure);
+      return false;
+    }
+  }
+
+  private static boolean restoreReaderAutoCommit(Connection connection) throws SQLException {
+    try {
+      connection.rollback();
+    } catch (SQLException rollbackFailure) {
+      String message = rollbackFailure.getMessage();
+      if (message == null || !message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+        throw rollbackFailure;
+      }
+    }
+    connection.setAutoCommit(true);
+    return connection.getAutoCommit();
+  }
+
+  private static boolean enforceReaderQueryOnly(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      statement.execute("PRAGMA query_only=ON");
+      try (ResultSet row = statement.executeQuery("PRAGMA query_only")) {
+        return row.next() && row.getInt(1) == 1;
+      }
     }
   }
 
@@ -243,7 +308,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       return false;
     }
     try {
-      return !connection.isClosed();
+      return !connection.isClosed() && connection.getAutoCommit();
     } catch (SQLException failure) {
       log.debug("SQLite reader health check failed; replacing reader connection", failure);
       return false;
@@ -364,19 +429,25 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       try {
         return new WriteTxn(ensureWriter());
       } catch (SQLException failure) {
-        if (!shouldRetryBusy(failure, attempt)) {
+        long[] delays = busyRetryDelays();
+        if (!shouldRetryBusy(failure, attempt, delays.length)) {
           throw failure;
         }
-        sleepBeforeRetry(BUSY_RETRY_DELAYS_MS[attempt], failure);
+        sleepBeforeRetry(delays[attempt], failure);
         attempt++;
       }
     }
   }
 
-  private boolean shouldRetryBusy(SQLException failure, int attempt) {
-    if (attempt >= BUSY_RETRY_DELAYS_MS.length
-        || stopped.get()
-        || Thread.currentThread().isInterrupted()) {
+  private long[] busyRetryDelays() {
+    if (stopped.get()) {
+      return DRAIN_BUSY_RETRY_DELAYS_MS;
+    }
+    return BUSY_RETRY_DELAYS_MS;
+  }
+
+  private boolean shouldRetryBusy(SQLException failure, int attempt, int maxAttempts) {
+    if (attempt >= maxAttempts || Thread.currentThread().isInterrupted()) {
       return false;
     }
     return isBusyOrLocked(failure);
@@ -423,7 +494,6 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       tx.commit();
       committed = true;
       commits.increment();
-      committed = true;
     } catch (Throwable problem) {
       if (!committed) {
         rollbackQuietly(tx, problem);
@@ -438,11 +508,12 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     } finally {
       cleanupBatchResources(statement, connection, committed);
     }
-    if (committed) {
-      runCommitCallbacks(items);
-    }
+    Error callbackFatal = committed ? runCommitCallbacks(items) : runRollbackCallbacks(items);
     for (var job : items) {
       job.done();
+    }
+    if (callbackFatal != null) {
+      throw callbackFatal;
     }
   }
 
@@ -484,14 +555,64 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
-  private static void runCommitCallbacks(List<Work<?>> items) {
+  private Error runCommitCallbacks(List<Work<?>> items) {
+    Error firstFatal = null;
     for (var job : items) {
-      try {
-        job.applyOnCommit();
-      } catch (Throwable problem) {
-        job.abortBatch(problem);
+      if (job.failure == null) {
+        firstFatal = invokeCommitCallback(job, firstFatal);
+      } else {
+        firstFatal = invokeRollbackCallback(job, firstFatal);
       }
     }
+    return firstFatal;
+  }
+
+  private Error runRollbackCallbacks(List<Work<?>> items) {
+    Error firstFatal = null;
+    for (var job : items) {
+      firstFatal = invokeRollbackCallback(job, firstFatal);
+    }
+    return firstFatal;
+  }
+
+  private Error invokeCommitCallback(Work<?> job, Error firstFatal) {
+    try {
+      job.applyOnCommit();
+    } catch (Error fatal) {
+      cacheRefreshRequired.set(true);
+      log.error(
+          "Fatal error in SQLite onCommit callback; keeping committed result and flagging cache refresh",
+          fatal);
+      return combineFatal(firstFatal, fatal);
+    } catch (Throwable problem) {
+      cacheRefreshRequired.set(true);
+      log.error(
+          "SQLite onCommit callback failed after COMMIT; keeping committed result and flagging cache refresh",
+          problem);
+    }
+    return firstFatal;
+  }
+
+  private Error invokeRollbackCallback(Work<?> job, Error firstFatal) {
+    try {
+      job.applyOnRollback();
+    } catch (Error fatal) {
+      log.error("Fatal error in SQLite onRollback callback", fatal);
+      return combineFatal(firstFatal, fatal);
+    } catch (Throwable problem) {
+      log.error("SQLite onRollback callback failed", problem);
+    }
+    return firstFatal;
+  }
+
+  private static Error combineFatal(Error firstFatal, Error nextFatal) {
+    if (firstFatal == null) {
+      return nextFatal;
+    }
+    if (firstFatal != nextFatal) {
+      firstFatal.addSuppressed(nextFatal);
+    }
+    return firstFatal;
   }
 
   private void recoverWriterAfterFailure() {
