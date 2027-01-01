@@ -5,20 +5,56 @@
 
 package org.jfzr.protocol;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Base64;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountOptionDao;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class LobbyPreferenceData {
+  private static final Logger log = LoggerFactory.getLogger(LobbyPreferenceData.class);
   static final int MAX_ACCOUNT_OPTION_BYTES = 262_144;
   static final int MAX_ACCOUNT_OPTION_EXPANSION_RATIO = 64;
+  static final RawLzmaCodec.Properties OPTION_LZMA =
+      new RawLzmaCodec.Properties(3, 0, 2, 16384);
   private static final int MIN_RATIO_CHECK_BYTES = 4096;
+  private static final String SANITIZE_OP_SQL =
+      """
+      SELECT
+        CASE WHEN json_valid(?) = 1 AND json_type(?, '$.OP') = 'array' THEN
+          (SELECT group_concat(COALESCE(json_extract(value, '$.Name'), ''), ',')
+           FROM json_each(?, '$.OP')
+           WHERE type = 'object'
+             AND (LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) = 'secondpassword_notuse'
+                  OR LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) LIKE 'secondpassword\\_%' ESCAPE '\\'))
+        END,
+        CASE WHEN json_valid(?) = 1 AND json_type(?, '$.OP') = 'array' THEN
+          json_set(
+            ?,
+            '$.OP',
+            json(COALESCE((
+              SELECT json_group_array(
+                CASE WHEN type IN ('object', 'array') THEN json(value) ELSE value END
+              )
+              FROM json_each(?, '$.OP')
+              WHERE NOT (type = 'object'
+                AND (LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) = 'secondpassword_notuse'
+                     OR LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) LIKE 'secondpassword\\_%' ESCAPE '\\'))
+            ), '[]'))
+          )
+        ELSE ? END
+      """;
 
   private LobbyPreferenceData() {}
 
   record StoredAccountOption(String json, boolean reset) {}
+
+  record SanitizedOptions(String json, String strippedKeys) {}
 
   static StoredAccountOption readStoredAccountOption(Connection connection, long account)
       throws SQLException {
@@ -37,6 +73,22 @@ final class LobbyPreferenceData {
   }
 
   static void save(Database db, long account, PacketReader input) {
+    String decoded = decodeAccountOptionJson(input);
+    try (var connection = db.open()) {
+      SanitizedOptions sanitized = sanitizeSecurityOptions(connection, decoded);
+      if (sanitized.strippedKeys() != null) {
+        log.warn(
+            "[Gateway] Stripped reserved AccountOption keys accountId={} keys={}",
+            account,
+            sanitized.strippedKeys());
+      }
+      AccountOptionDao.update(connection, account, sanitized.json());
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot persist account options", failure);
+    }
+  }
+
+  private static String decodeAccountOptionJson(PacketReader input) {
     int length = input.u16();
     if (length < 2 || length != input.remaining()) {
       throw new IllegalArgumentException("Invalid account option length");
@@ -69,18 +121,32 @@ final class LobbyPreferenceData {
     byte[] json =
         RawLzmaCodec.decompressSized(
             compressed,
-            new RawLzmaCodec.Properties(3, 0, 2, 16384),
+            OPTION_LZMA,
             outputBytes,
             MAX_ACCOUNT_OPTION_BYTES,
             MAX_ACCOUNT_OPTION_EXPANSION_RATIO);
-    try (var connection = db.open()) {
-      String decoded =
-          StandardCharsets.UTF_16LE.newDecoder().decode(java.nio.ByteBuffer.wrap(json)).toString();
-      org.jfzr.data.dao.AccountOptionDao.update(connection, account, decoded);
-    } catch (java.nio.charset.CharacterCodingException failure) {
+    try {
+      return StandardCharsets.UTF_16LE.newDecoder().decode(ByteBuffer.wrap(json)).toString();
+    } catch (CharacterCodingException failure) {
       throw new IllegalArgumentException("Malformed UTF-16 account options", failure);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot persist account options", failure);
+    }
+  }
+
+  static SanitizedOptions sanitizeSecurityOptions(Connection connection, String json)
+      throws SQLException {
+    try (var query = connection.prepareStatement(SANITIZE_OP_SQL)) {
+      for (int i = 1; i <= 8; i++) {
+        query.setString(i, json);
+      }
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return new SanitizedOptions(json, null);
+        }
+        String stripped = rows.getString(1);
+        return stripped == null
+            ? new SanitizedOptions(json, null)
+            : new SanitizedOptions(rows.getString(2), stripped);
+      }
     }
   }
 
