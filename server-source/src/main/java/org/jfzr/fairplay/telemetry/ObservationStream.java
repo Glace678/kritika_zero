@@ -66,6 +66,7 @@ public final class ObservationStream {
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
     } else {
+      syncLastEventOnReanchor(frame);
       droppedFrames++;
     }
     return update;
@@ -83,6 +84,7 @@ public final class ObservationStream {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
+      syncLastEventOnReanchor(frame);
       droppedFrames++;
     }
     return update;
@@ -104,6 +106,7 @@ public final class ObservationStream {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance());
     } else {
+      syncLastEventOnReanchor(frame);
       droppedFrames++;
     }
     return update;
@@ -122,9 +125,16 @@ public final class ObservationStream {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
+      syncLastEventOnReanchor(frame);
       droppedFrames++;
     }
     return update;
+  }
+
+  private void syncLastEventOnReanchor(Frame frame) {
+    if (frame.eventNanos() > lastEventNanos && filter.previousNanos() == frame.eventNanos()) {
+      lastEventNanos = frame.eventNanos();
+    }
   }
 
   public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {

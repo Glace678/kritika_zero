@@ -1,5 +1,8 @@
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -47,6 +50,10 @@ public final class FairPlayTelemetryBridgeRegression {
       verifyInv3ExtremeTeleportClosure();
       verifyObservationStreamAndSnapshotAtomicity();
       verifyConcurrentSamplingAndReview();
+      verifyReconnectFloodSingleSlotAndNoCrossAccountEviction();
+      verifyEvictStaleStatesPreservesReviewedTelemetry();
+      verifyArithmeticExceptionIsolationAndSingleCount();
+      verifyObservationStreamPauseReanchorInterval();
       System.out.println("PASS FairPlayTelemetryBridgeRegression assertions=" + assertions);
     } finally {
       FairPlayReportBridge.clearArchivedTelemetry();
@@ -374,6 +381,251 @@ public final class FairPlayTelemetryBridgeRegression {
         FairPlayReportBridge.clear(s);
       }
       FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyReconnectFloodSingleSlotAndNoCrossAccountEviction() {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session victim = newSession("flood-victim", 6001);
+    Session attacker = null;
+    try {
+      // Trigger review on victim and push past HORIZON so victim is archived in ARCHIVED_REVIEW_MONITORS
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, victim, new float[] {-100_000.0f + i * 2.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, victim, new float[] {100_000.0f, 0.0f, 0.0f}, 96L);
+      long victimMs = 112L;
+      for (int i = 0; i < SequentialMonitor.HORIZON + 2; i++) {
+        victimMs += 16L;
+        FairPlayReportBridge.checkPosition(
+            null, victim, new float[] {100_000.0f, 0.0f, 0.0f}, victimMs);
+      }
+      FairPlayReportBridge.clear(victim);
+
+      // Trigger review on attacker, then reconnect/clear 5 times and 2000 times with same account+charId
+      attacker = new Session("flood-att-init", null, null);
+      attacker.characterId(6002);
+      attacker.account("acc_flood_attacker");
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, attacker, new float[] {-100_000.0f + i * 2.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, attacker, new float[] {100_000.0f, 0.0f, 0.0f}, 96L);
+      FairPlayReportBridge.clear(attacker);
+
+      for (int cycle = 1; cycle <= 2000; cycle++) {
+        attacker = new Session("flood-att-" + cycle, null, null);
+        attacker.characterId(6002);
+        attacker.account("acc_flood_attacker");
+        FairPlayReportBridge.checkPosition(
+            null, attacker, new float[] {100_000.0f + (cycle % 5), 0.0f, 0.0f}, cycle * 16L);
+        FairPlayReportBridge.clear(attacker);
+        if (cycle == 5 || cycle == 2000) {
+          ReviewFamily.Report rep = FairPlayReportBridge.reviewActiveTelemetry();
+          check(
+              rep.streams() == 2 && rep.reviewStreams() == 2,
+              "Reconnect flood cycle="
+                  + cycle
+                  + " keeps 1 slot per account and preserves victim archive: "
+                  + rep);
+        }
+      }
+    } finally {
+      FairPlayReportBridge.clear(victim);
+      if (attacker != null) {
+        FairPlayReportBridge.clear(attacker);
+      }
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyEvictStaleStatesPreservesReviewedTelemetry() throws Exception {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session idleReviewed = newSession("evict-idle-rev", 7001);
+    Session capReviewed = newSession("evict-cap-rev", 7002);
+    try {
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, idleReviewed, new float[] {-100_000.0f + i * 2.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, idleReviewed, new float[] {100_000.0f, 0.0f, 0.0f}, 96L);
+      ReviewFamily.Report beforeIdle = FairPlayReportBridge.reviewActiveTelemetry();
+      check(beforeIdle.reviewStreams() == 1, "Pre-eviction idle reviewed stream active: " + beforeIdle);
+
+      Method touchMethod =
+          FairPlayReportBridge.class.getDeclaredMethod("touchStateForTest", Session.class, long.class);
+      touchMethod.setAccessible(true);
+      Method evictMethod =
+          FairPlayReportBridge.class.getDeclaredMethod(
+              "evictStaleStates", long.class, long.class, int.class);
+      evictMethod.setAccessible(true);
+
+      long now = System.currentTimeMillis();
+      touchMethod.invoke(null, idleReviewed, now - FairPlayReportBridge.STATE_IDLE_TTL_MS - 5_000L);
+      evictMethod.invoke(null, now, FairPlayReportBridge.STATE_IDLE_TTL_MS, FairPlayReportBridge.MAX_STATES);
+
+      ReviewFamily.Report afterIdle = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterIdle.reviewStreams() == 1,
+          "evictStaleStates TTL eviction preserves reviewed stream in archive: " + afterIdle);
+
+      // Also verify capacity eviction preserves reviewed telemetry
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, capReviewed, new float[] {-100_000.0f + i * 2.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, capReviewed, new float[] {100_000.0f, 0.0f, 0.0f}, 96L);
+      evictMethod.invoke(null, now, FairPlayReportBridge.STATE_IDLE_TTL_MS, 0);
+      check(FairPlayReportBridge.activeStateCount() == 0, "Capacity eviction cleared STATES");
+      ReviewFamily.Report afterCap = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterCap.reviewStreams() == 2,
+          "evictStaleStates capacity eviction preserves all reviewed streams: " + afterCap);
+    } finally {
+      FairPlayReportBridge.clear(idleReviewed);
+      FairPlayReportBridge.clear(capReviewed);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyArithmeticExceptionIsolationAndSingleCount() throws Exception {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session posSession = newSession("arith-pos", 8001);
+    Session sampleSession = newSession("arith-sample", 8002);
+    try {
+      // (a) samplePositionTelemetry ArithmeticException: DPS/YIELD untouched, review==true, re-anchored
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, posSession, new float[] {i * 2.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, posSession, new float[] {100_000_000.0f, 0.0f, 0.0f}, 96L);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(posSession) == 1L,
+          "samplePositionTelemetry ArithmeticException recorded anomaly");
+
+      Field statesField = FairPlayReportBridge.class.getDeclaredField("STATES");
+      statesField.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      Map<String, Object> states = (Map<String, Object>) statesField.get(null);
+      Object posState = states.get(posSession.id());
+      Field telemetryField = posState.getClass().getDeclaredField("telemetry");
+      telemetryField.setAccessible(true);
+      ObservationStream posStream = (ObservationStream) telemetryField.get(posState);
+      check(posStream.monitor().review(), "samplePositionTelemetry ArithmeticException triggers review");
+      for (SequentialMonitor.Trace trace : posStream.monitor().traces()) {
+        if (trace.metric() == SplitCalibration.Metric.DPS
+            || trace.metric() == SplitCalibration.Metric.YIELD) {
+          check(
+              trace.wald() == 0,
+              "samplePositionTelemetry ArithmeticException must not pollute " + trace);
+        }
+      }
+      // Subsequent normal frame near re-anchored position succeeds without new anomaly
+      FairPlayReportBridge.checkPosition(
+          null, posSession, new float[] {100_000_002.0f, 0.0f, 0.0f}, 112L);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(posSession) == 1L,
+          "samplePositionTelemetry re-anchored cleanly after ArithmeticException");
+
+      // (b) recordTelemetrySample ArithmeticException: observations incremented by exactly 1
+      ObservationStream.Window win = new ObservationStream.Window(0.5, 500.0, 100.0);
+      long baseNanos = 1_000_000_000L;
+      for (int i = 1; i <= 6; i++) {
+        long t = baseNanos + i * 16_666_667L;
+        MotionFilter.Frame f =
+            new MotionFilter.Frame(i, t, t, 20.0, new Vec(-100_000.0 + i, 0.0, 0.0), Vec.ZERO);
+        FairPlayReportBridge.recordTelemetrySample(sampleSession, f, win);
+      }
+      int obsBefore = FairPlayReportBridge.telemetryObservations(sampleSession);
+      check(obsBefore == 6, "recordTelemetrySample seeded 6 observations, got " + obsBefore);
+      long jumpT = baseNanos + 7 * 16_666_667L;
+      MotionFilter.Frame jump =
+          new MotionFilter.Frame(7, jumpT, jumpT, 20.0, new Vec(100_000.0, 0.0, 0.0), Vec.ZERO);
+      Optional<MotionFilter.Innovation> jumpRes =
+          FairPlayReportBridge.recordTelemetrySample(sampleSession, jump, win);
+      check(jumpRes.isEmpty(), "recordTelemetrySample rejected extreme jump");
+      int obsAfter = FairPlayReportBridge.telemetryObservations(sampleSession);
+      check(
+          obsAfter == obsBefore + 1,
+          "recordTelemetrySample ArithmeticException increments observations by exactly 1: before="
+              + obsBefore
+              + " after="
+              + obsAfter);
+    } finally {
+      FairPlayReportBridge.clear(posSession);
+      FairPlayReportBridge.clear(sampleSession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyObservationStreamPauseReanchorInterval() {
+    SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("pause-reanchor");
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    for (int i = 0; i < SplitCalibration.SIZE; i++) {
+      double interval;
+      if (i < lowIndex) {
+        interval = 0.001 + (i / (double) lowIndex) * 0.015;
+      } else if (i <= highIndex) {
+        interval = 0.016 + ((i - lowIndex) / (double) (highIndex - lowIndex)) * (2.0 - 0.016);
+      } else {
+        interval = 2.0 + ((i - highIndex) / (double) (SplitCalibration.SIZE - 1 - highIndex)) * 0.5;
+      }
+      trainer.add(new SplitCalibration.Reading(i <= lowIndex ? 0.0 : 1.0, interval, 100.0, 50.0));
+    }
+    SplitCalibration cal = trainer.freeze();
+    ObservationStream stream =
+        new ObservationStream(cal, new MotionFilter.Dynamics(32.0, 0.0, 1.0), Vec.ZERO, Vec.ZERO, 0L);
+
+    long step = 16_666_667L;
+    check(
+        stream
+            .addMotion(new MotionFilter.Frame(1, step, step, 20.0, Vec.ZERO, Vec.ZERO))
+            .isPresent(),
+        "pause-reanchor frame 1 accepted");
+    long t2 = 2 * step;
+    check(
+        stream
+            .addMotion(new MotionFilter.Frame(2, t2, t2, 20.0, Vec.ZERO, Vec.ZERO))
+            .isPresent(),
+        "pause-reanchor frame 2 accepted");
+
+    // >10s pause triggers MotionFilter re-anchor and returns Optional.empty()
+    long tPause = t2 + 15_000_000_000L;
+    check(
+        stream
+            .addMotion(new MotionFilter.Frame(3, tPause, tPause, 20.0, Vec.ZERO, Vec.ZERO))
+            .isEmpty(),
+        "pause-reanchor >10s frame re-anchored");
+
+    // Out-of-order stale-sequence frame after re-anchor must not shift lastEventNanos
+    long tBadSeq = tPause + 20_000_000_000L;
+    check(
+        stream
+            .addMotion(new MotionFilter.Frame(2, tBadSeq, tBadSeq, 20.0, Vec.ZERO, Vec.ZERO))
+            .isEmpty(),
+        "pause-reanchor stale sequence dropped");
+
+    // Normal 16.67ms frame right after re-anchor
+    long tNext = tPause + step;
+    check(
+        stream
+            .addMotion(new MotionFilter.Frame(4, tNext, tNext, 20.0, Vec.ZERO, Vec.ZERO))
+            .isPresent(),
+        "pause-reanchor normal 16.67ms frame after re-anchor accepted");
+
+    for (SequentialMonitor.Trace trace : stream.monitor().traces()) {
+      if (trace.metric() == SplitCalibration.Metric.INTERVAL && trace.upper()) {
+        check(
+            trace.wald() <= 0,
+            "pause-reanchor INTERVAL upper-tail wald stays normal (<=0), got " + trace);
+      }
     }
   }
 }
