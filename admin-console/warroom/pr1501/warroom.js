@@ -162,13 +162,18 @@ async function loadBundle(rawBundle) {
     els.chain.className = "pill err";
     return;
   }
-  const verify = await verifyEvidenceHashChain(check.bundle.evidenceChain);
-  if (verify.valid) {
-    els.chain.textContent = `证据链验真通过 (${verify.checkedCount} 条)`;
-    els.chain.className = "pill ok";
+  if (!check.bundle.chainVerifiable) {
+    els.chain.textContent = `契约 ${check.bundle.contractLabel || check.bundle.sourceSchemaVersion} 无逐行哈希链（跳过链验真）`;
+    els.chain.className = "pill warn";
   } else {
-    els.chain.textContent = `证据链篡改 @${verify.brokenIndex}`;
-    els.chain.className = "pill err";
+    const verify = await verifyEvidenceHashChain(check.bundle.evidenceChain);
+    if (verify.valid) {
+      els.chain.textContent = `证据链验真通过 (${verify.checkedCount} 条)`;
+      els.chain.className = "pill ok";
+    } else {
+      els.chain.textContent = `证据链篡改 @${verify.brokenIndex}`;
+      els.chain.className = "pill err";
+    }
   }
 
   if (mounted) {
@@ -181,7 +186,7 @@ async function loadBundle(rawBundle) {
   window.__WARROOM__ = mounted.engine;
   renderDrawer(null);
   syncFilters();
-  els.statusNote.textContent = `已加载 ${check.bundle.source.kind} (${check.bundle.fundTopologyEdges.length} 边)`;
+  els.statusNote.textContent = `已加载 ${check.bundle.contractLabel || check.bundle.source.kind} (${check.bundle.fundTopologyEdges.length} 边 · ${check.bundle.signals.length} 信号)`;
 }
 
 async function loadMockBaseline() {
