@@ -106,6 +106,13 @@
         <div class="subcard">
           <h3>发起人 (Maker) 生成锁定工单</h3>
           <label>发起人 GM 身份 <input type="text" id="makerId" value="GM-Alpha"></label>
+          <label>发起人角色
+            <select id="makerRole">
+              <option value="GM_OPERATOR" selected>GM_OPERATOR</option>
+              <option value="SUPER_ADMIN">SUPER_ADMIN</option>
+              <option value="VIEWER">VIEWER (只读)</option>
+            </select>
+          </label>
           <label>应急处置说明 <input type="text" id="makerReason" value="拍卖行扫货黑金应急预演，申请冻结污点批次并赔付善意卖家"></label>
           <button type="button" id="btnCreateTicket" class="btn-primary">生成 SHA-256 锁定工单</button>
           <div class="fingerprint-box">
@@ -117,6 +124,13 @@
         <div class="subcard">
           <h3>复核人 (Checker) 二次签核</h3>
           <label>复核人 GM 身份 (不可与发起人相同) <input type="text" id="checkerId" value="GM-Bravo"></label>
+          <label>复核人角色
+            <select id="checkerRole">
+              <option value="SUPER_ADMIN" selected>SUPER_ADMIN</option>
+              <option value="GM_OPERATOR">GM_OPERATOR</option>
+              <option value="VIEWER">VIEWER (只读)</option>
+            </select>
+          </label>
           <label>复核意见 <input type="text" id="checkerReason" value="已核对影响面与善意第三方赔付清单，同意导出离线执行包"></label>
           <label>手动确认工单 SHA-256 指纹 <input type="text" id="confirmFp" placeholder="粘贴左侧工单 SHA-256 指纹"></label>
           <div class="actions">
@@ -134,13 +148,20 @@
           <div class="caps">STEP 04 / TAMPER-EVIDENT AUDIT CHAIN</div>
           <h2 id="auditHeading">本地 SHA-256 防篡改审计链</h2>
         </div>
-        <button type="button" id="btnVerifyAudit" class="btn-secondary">立即校验哈希链完整性</button>
+        <div class="actions">
+          <button type="button" id="btnVerifyAudit" class="btn-secondary">立即校验哈希链完整性</button>
+          <button type="button" id="btnExportAudit" class="btn-secondary">导出审计链 JSON</button>
+          <label class="btn-secondary file-label">
+            导入复验审计链 JSON
+            <input type="file" id="fileImportAudit" accept=".json,application/json" hidden>
+          </label>
+        </div>
       </div>
       <div id="auditVerifyMessage" class="audit-note">等待操作记录...</div>
       <div class="table-scroll">
         <table>
           <thead>
-            <tr><th>#</th><th>时间</th><th>操作人</th><th>动作</th><th>工单号</th><th>前驱哈希</th><th>条目哈希</th></tr>
+            <tr><th>#</th><th>时间 (UTC)</th><th>操作人</th><th>复核人</th><th>动作</th><th>工单号</th><th>前驱哈希</th><th>条目哈希</th></tr>
           </thead>
           <tbody id="auditTableBody"></tbody>
         </table>
