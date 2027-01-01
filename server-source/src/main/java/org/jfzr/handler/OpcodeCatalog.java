@@ -6,13 +6,13 @@ package org.jfzr.handler;
 
 import org.jfzr.protocol.P12BinaryWireCodec;
 
-final class OpcodeCatalog {
-  enum ScenePolicy {
+public final class OpcodeCatalog {
+  public enum ScenePolicy {
     ANY,
     TOWN_ONLY,
     DUNGEON_ONLY;
 
-    boolean allows(boolean inTown) {
+    public boolean allows(boolean inTown) {
       return switch (this) {
         case ANY -> true;
         case TOWN_ONLY -> inTown;
@@ -223,7 +223,7 @@ final class OpcodeCatalog {
     };
   }
 
-  static ScenePolicy scenePolicyFor(int opcode, String routeName) {
+  public static ScenePolicy scenePolicyFor(int opcode, String routeName) {
     if (opcode == OP_STAGE_ENTER_MID
         || opcode == OP_RETURN_VILLAGE
         || opcode == OP_TOWN_SERVICE
@@ -249,7 +249,23 @@ final class OpcodeCatalog {
   private static ScenePolicy scenePolicyByOpcode(int opcode) {
     return switch (opcode) {
       case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
-      case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+      case 0x1089,
+          0x2D1E,
+          0xD823,
+          0xDE4F,
+          0x1C9A,
+          0x54C1,
+          0xCCEF,
+          0xDF8A,
+          0x3096,
+          0x28F6,
+          0x410E,
+          0x5005,
+          0x7FAB,
+          0xA631,
+          0xD57C,
+          0xFDC8 -> ScenePolicy.TOWN_ONLY;
+      case 0x140C, 0x17F1, 0x1825, 0x23BE, 0x5C02, 0xC50F -> ScenePolicy.ANY;
       default -> null;
     };
   }

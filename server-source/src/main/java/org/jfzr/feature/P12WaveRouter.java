@@ -21,6 +21,7 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.handler.OpcodeCatalog;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -555,26 +556,8 @@ public final class P12WaveRouter {
 
   private static boolean isSceneAllowed(
       P12BinaryWireCodec.RouteSchema schema, Session clientSession) {
-    if (schema.wave() == 1) {
-      return !clientSession.villageEntry();
-    }
-    if (schema.wave() == 2 && isTownOnlyWave2System(schema.systemName())) {
-      return clientSession.villageEntry();
-    }
-    return true;
-  }
-
-  private static boolean isTownOnlyWave2System(String systemName) {
-    return switch (systemName) {
-      case "BankSystem",
-          "BettingSystem",
-          "CashExchangeSystem",
-          "CashShopSystem",
-          "ItemTransformSystem",
-          "LuckyNumbersSystem",
-          "ShopSystem" -> true;
-      default -> false;
-    };
+    return OpcodeCatalog.scenePolicyFor(schema.c2sOpcode(), "binary")
+        .allows(clientSession.villageEntry());
   }
 
   private static void rejectWrongScene(
