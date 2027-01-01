@@ -454,7 +454,7 @@ public final class P12EventSessionService {
     handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet);
   }
 
-  private static boolean isPreCharacterSessionOpcode(int opcode) {
+  public static boolean isPreCharacterSessionOpcode(int opcode) {
     return isSecondPasswordOpcode(opcode) || opcode == OP_CREATE_SECURITY_KB;
   }
 
