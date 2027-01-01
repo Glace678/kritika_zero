@@ -52,7 +52,10 @@ def load_dump_bytes(dump_hex: Optional[str], dump_bin: Optional[str]) -> Optiona
 
 def _build_summary(catalog: Any, findings_count: int, heatmap: Dict[str, Any], elapsed: float) -> Dict[str, Any]:
     return {
+        "raw_row_count": catalog.raw_row_count,
         "catalog_count": len(catalog.schemas),
+        "unique_opcode_count": len(catalog.schemas),
+        "duplicate_opcode_count": len(catalog.duplicate_opcodes),
         "parse_error_count": len(catalog.parse_errors),
         "empty_count": catalog.empty_count,
         "field_count": catalog.field_count,
@@ -101,6 +104,7 @@ def audit_repository(
             "java_protocol_files_scanned": java_count,
         },
         "parse_errors": list(catalog.parse_errors),
+        "duplicate_opcodes": [dup.to_dict() for dup in catalog.duplicate_opcodes],
         "heatmap": heatmap,
         "findings": [item.to_dict() for item in findings],
         "binary_diff": binary_diff,
@@ -135,6 +139,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-root", default=".", help="Path to kritika_zero repository root.")
     parser.add_argument(
         "--report-out",
+        "--output",
+        dest="report_out",
         default="s2c_wire_diff_report.json",
         help="Destination path for JSON audit report.",
     )
@@ -145,6 +151,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--framed",
         action="store_true",
         help="Treat binary dump as 6-byte FrameCodec framed packet ([u16 len][u16 hash][u16 op][body]).",
+    )
+    parser.add_argument(
+        "--fail-on-duplicate-opcode",
+        action="store_true",
+        help="Exit with non-zero status when duplicate opcodes are present in p12_s2c_catalog.tsv.",
     )
     parser.add_argument(
         "--quiet",
@@ -158,7 +169,8 @@ def format_heatmap_summary(report: Dict[str, Any]) -> str:
     """Format a concise console summary of audit metrics and heatmap."""
     summary = report["summary"]
     lines = [
-        f"[L104 S2C Auditor] catalog={summary['catalog_count']} parse_errors={summary['parse_error_count']} "
+        f"[L104 S2C Auditor] raw_rows={summary['raw_row_count']} catalog={summary['catalog_count']} "
+        f"duplicates={summary['duplicate_opcode_count']} parse_errors={summary['parse_error_count']} "
         f"fields={summary['field_count']} struct_hdr={summary['struct_hdr_count']} "
         f"findings={summary['total_findings']} elapsed={summary['elapsed_seconds']}s",
         "Heatmap by category:",
@@ -191,6 +203,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if not args.quiet:
         print(format_heatmap_summary(report))
+    duplicates = report.get("duplicate_opcodes", [])
+    if args.fail_on_duplicate_opcode and duplicates:
+        for dup in duplicates:
+            print(
+                f"[ERROR] Duplicate opcode {dup['opcode']} ({dup['message_name']}) at "
+                f"L{dup['first_line']} and L{dup['duplicate_line']} "
+                f"(onpacket_va: {dup['first_onpacket_va']} vs {dup['duplicate_onpacket_va']}, "
+                f"retained L{dup['retained_line']}={dup['retained_onpacket_va']})",
+                file=sys.stderr,
+            )
+        return 2
     return 0
 
 

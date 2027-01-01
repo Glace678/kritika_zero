@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
 ARRAY_TYPE_TAG = 14652
@@ -84,6 +84,41 @@ class S2cSchema:
 
 
 @dataclass(frozen=True)
+class DuplicateOpcodeRecord:
+    opcode: int
+    message_name: str
+    first_line: int
+    duplicate_line: int
+    first_onpacket_va: str
+    duplicate_onpacket_va: str
+    retained_line: int
+    retained_onpacket_va: str
+    field_spec_match: bool
+    first_field_spec: str
+    duplicate_field_spec: str
+    severity: str
+    category: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "opcode": self.opcode,
+            "opcode_hex": f"0x{self.opcode:04X}",
+            "message_name": self.message_name,
+            "first_line": self.first_line,
+            "duplicate_line": self.duplicate_line,
+            "lines": [self.first_line, self.duplicate_line],
+            "first_onpacket_va": self.first_onpacket_va,
+            "duplicate_onpacket_va": self.duplicate_onpacket_va,
+            "retained_line": self.retained_line,
+            "retained_onpacket_va": self.retained_onpacket_va,
+            "onpacket_va": self.retained_onpacket_va,
+            "field_spec_match": self.field_spec_match,
+            "severity": self.severity,
+            "category": self.category,
+        }
+
+
+@dataclass(frozen=True)
 class CatalogLoadResult:
     schemas: Dict[int, S2cSchema]
     parse_errors: Tuple[str, ...]
@@ -94,6 +129,8 @@ class CatalogLoadResult:
     array_count: int
     date_time_count: int
     tag_mismatch_count: int
+    raw_row_count: int = 0
+    duplicate_opcodes: Tuple[DuplicateOpcodeRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -161,40 +198,96 @@ def _parse_field_tokens(raw_spec: str, line_no: int) -> Tuple[List[FieldSpec], L
     return fields, errors
 
 
+def _has_valid_onpacket_va(va: str) -> bool:
+    normalized = va.strip().lower()
+    return bool(normalized) and normalized != "none"
+
+
+def _merge_duplicate_schema(
+    existing: S2cSchema,
+    existing_spec: str,
+    candidate: S2cSchema,
+    candidate_spec: str,
+) -> Tuple[S2cSchema, str, DuplicateOpcodeRecord]:
+    field_spec_match = existing_spec == candidate_spec
+    severity = "HIGH" if field_spec_match else "CRITICAL"
+    category = "CATALOG_DUPLICATE_OPCODE" if field_spec_match else "CATALOG_DUPLICATE_SCHEMA_CONFLICT"
+    prefer_candidate = (not _has_valid_onpacket_va(existing.onpacket_va)) and _has_valid_onpacket_va(
+        candidate.onpacket_va
+    )
+    retained = candidate if prefer_candidate else existing
+    retained_spec = candidate_spec if prefer_candidate else existing_spec
+    record = DuplicateOpcodeRecord(
+        opcode=candidate.opcode,
+        message_name=retained.message_name,
+        first_line=existing.line_number,
+        duplicate_line=candidate.line_number,
+        first_onpacket_va=existing.onpacket_va,
+        duplicate_onpacket_va=candidate.onpacket_va,
+        retained_line=retained.line_number,
+        retained_onpacket_va=retained.onpacket_va,
+        field_spec_match=field_spec_match,
+        first_field_spec=existing_spec,
+        duplicate_field_spec=candidate_spec,
+        severity=severity,
+        category=category,
+    )
+    return retained, retained_spec, record
+
+
+def _parse_catalog_row(
+    raw_line: str, line_no: int
+) -> Tuple[Optional[S2cSchema], Optional[str], List[str]]:
+    cols = raw_line.rstrip("\r\n").split("\t")
+    if len(cols) != EXPECTED_S2C_COLUMNS:
+        return None, None, [f"line {line_no}: expected {EXPECTED_S2C_COLUMNS} cols, got {len(cols)}"]
+    try:
+        opcode = int(cols[0])
+        wave = int(cols[1])
+    except ValueError:
+        return None, None, [f"line {line_no}: invalid opcode/wave"]
+    fields, token_errors = _parse_field_tokens(cols[7], line_no)
+    schema = S2cSchema(
+        opcode=opcode,
+        wave=wave,
+        system=cols[2],
+        message_name=cols[3],
+        trigger_kind=cols[4],
+        serialize_va=cols[5],
+        onpacket_va=cols[6],
+        fields=tuple(fields),
+        line_number=line_no,
+    )
+    return schema, cols[7], token_errors
+
+
 def parse_s2c_catalog(catalog_path: Path) -> CatalogLoadResult:
     """Parse p12_s2c_catalog.tsv into indexed S2cSchema records."""
     schemas: Dict[int, S2cSchema] = {}
+    raw_specs: Dict[int, str] = {}
+    duplicates: List[DuplicateOpcodeRecord] = []
     errors: List[str] = []
-    counts = {"empty": 0, "fields": 0, "struct_hdr": 0, "map": 0, "array": 0, "date_time": 0, "tag_err": 0}
-    text = catalog_path.read_text(encoding="utf-8")
-    for line_no, raw_line in enumerate(text.splitlines(), 1):
+    raw_row_count = 0
+    for line_no, raw_line in enumerate(catalog_path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        cols = raw_line.rstrip("\r\n").split("\t")
-        if len(cols) != EXPECTED_S2C_COLUMNS:
-            errors.append(f"line {line_no}: expected {EXPECTED_S2C_COLUMNS} cols, got {len(cols)}")
+        candidate, raw_spec, row_errors = _parse_catalog_row(raw_line, line_no)
+        errors.extend(row_errors)
+        if candidate is None or raw_spec is None:
             continue
-        try:
-            opcode = int(cols[0])
-            wave = int(cols[1])
-        except ValueError:
-            errors.append(f"line {line_no}: invalid opcode/wave")
-            continue
-        fields, token_errors = _parse_field_tokens(cols[7], line_no)
-        errors.extend(token_errors)
-        _accumulate_field_stats(fields, counts)
-        schemas[opcode] = S2cSchema(
-            opcode=opcode,
-            wave=wave,
-            system=cols[2],
-            message_name=cols[3],
-            trigger_kind=cols[4],
-            serialize_va=cols[5],
-            onpacket_va=cols[6],
-            fields=tuple(fields),
-            line_number=line_no,
-        )
+        raw_row_count += 1
+        if candidate.opcode in schemas:
+            retained, retained_spec, dup_rec = _merge_duplicate_schema(
+                schemas[candidate.opcode], raw_specs[candidate.opcode], candidate, raw_spec
+            )
+            schemas[candidate.opcode] = retained
+            raw_specs[candidate.opcode] = retained_spec
+            duplicates.append(dup_rec)
+        else:
+            schemas[candidate.opcode] = candidate
+            raw_specs[candidate.opcode] = raw_spec
+    counts = _collect_catalog_stats(schemas)
     return CatalogLoadResult(
         schemas=schemas,
         parse_errors=tuple(errors),
@@ -205,10 +298,19 @@ def parse_s2c_catalog(catalog_path: Path) -> CatalogLoadResult:
         array_count=counts["array"],
         date_time_count=counts["date_time"],
         tag_mismatch_count=counts["tag_err"],
+        raw_row_count=raw_row_count,
+        duplicate_opcodes=tuple(duplicates),
     )
 
 
-def _accumulate_field_stats(fields: List[FieldSpec], counts: Dict[str, int]) -> None:
+def _collect_catalog_stats(schemas: Dict[int, S2cSchema]) -> Dict[str, int]:
+    counts = {"empty": 0, "fields": 0, "struct_hdr": 0, "map": 0, "array": 0, "date_time": 0, "tag_err": 0}
+    for schema in schemas.values():
+        _accumulate_field_stats(schema.fields, counts)
+    return counts
+
+
+def _accumulate_field_stats(fields: Sequence[FieldSpec], counts: Dict[str, int]) -> None:
     if not fields:
         counts["empty"] += 1
         return
