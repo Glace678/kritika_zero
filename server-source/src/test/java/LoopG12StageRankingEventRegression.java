@@ -741,16 +741,29 @@ public final class LoopG12StageRankingEventRegression {
         check(asInt(instantOnlineEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
             "online instant EndType=0 without combat stage/duration rejected");
 
-        // Valid EndType=0 closes active session on online connection once in combat stage & >= min duration
+        // Online EndType=0 without combat instance after >= min duration must be rejected
         onlineOwner.currentStage("Event_Hardening");
         StageEventLimitStore.useClock(
             Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS), ZoneOffset.UTC));
-        Map<String, Object> validEnd = dispatchAndDecode(
+        Map<String, Object> noCombatEnd = dispatchAndDecode(
             db,
             onlineOwner,
             P12CombatStageService.OP_NPC_HUNTING_END,
             wrapNativeEnvelope(
                 P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 4));
+        check(asInt(noCombatEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online EndType=0 without combat instance rejected");
+
+        // Valid EndType=0 closes active session on online connection once in combat stage, >= min duration, and with combat proof
+        onlineOwner.dungeonRunId("hunt-run-410");
+        onlineOwner.clearedSectors().add("Sector01");
+        onlineOwner.combatHits(5);
+        Map<String, Object> validEnd = dispatchAndDecode(
+            db,
+            onlineOwner,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 5));
         check(asInt(validEnd, "EndType") == 0 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
             "online valid EndType=0 closes active session and increments clears");
 
@@ -760,7 +773,7 @@ public final class LoopG12StageRankingEventRegression {
             onlineOwner,
             P12CombatStageService.OP_NPC_HUNTING_END,
             wrapNativeEnvelope(
-                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 5));
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 6));
         check(asInt(noActiveOnline, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
             "online 0xEB76 without active session emits explicit EndType=1 reply");
 
@@ -776,7 +789,7 @@ public final class LoopG12StageRankingEventRegression {
                     db,
                     onlineOwner,
                     P12CombatStageService.OP_START_EVENT_STAGE,
-                    wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody, 6))
+                    wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody, 7))
                 .get("IsValidationPass")),
             "char 410 can re-enter after closing previous active session");
       } finally {
@@ -2012,6 +2025,9 @@ public final class LoopG12StageRankingEventRegression {
           "online 0xEB76(0) from town rejected");
 
       onlineHero.currentStage("Event_RewardTrial");
+      onlineHero.dungeonRunId("hunt-reward-run-801");
+      onlineHero.clearedSectors().add("Sector01");
+      onlineHero.combatHits(8);
       Map<String, Object> validClear = dispatchAndDecode(
           huntDb,
           onlineHero,
@@ -2086,6 +2102,10 @@ public final class LoopG12StageRankingEventRegression {
           dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
               .get("IsValidationPass")),
           "returning to town auto-expires orphaned ACTIVE session on next 0x81A0");
+
+      // 5. Online !hasCombatInstance() rejected, watchable room preserved on reject & closed on EndType=0,
+      //    and gold near Integer.MAX_VALUE saturated with matching ledger
+      verifyHuntingCombatGateGoldCapWatchRoomAndDbIsolation(huntDb, huntDao, baseTime);
     } finally {
       StageEventLimitStore.resetClock();
       StageLobbyStateStore.forgetSession(801);
@@ -2096,6 +2116,190 @@ public final class LoopG12StageRankingEventRegression {
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyHuntingCombatGateGoldCapWatchRoomAndDbIsolation(
+      Database huntDb, P12WaveStateDao huntDao, Instant baseTime) throws Exception {
+    try (Connection conn = huntDb.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id, account_id, level, exp, gold) VALUES "
+              + "(803, 9803, 60, 100, 2147483147), "
+              + "(804, 9804, 60, 100, 1000)");
+    }
+    byte[] rewardBody = RoleListBuilder.wstr("Event_RewardTrial");
+    EmbeddedChannel capChannel = new EmbeddedChannel();
+    EmbeddedChannel emptyRoomChannel = new EmbeddedChannel();
+    Path isoDir = Files.createTempDirectory("jfzr-loop-g12-iso-");
+    Path isoDbPath = isoDir.resolve("iso.db");
+    Database isoDb = new Database(isoDbPath.toString());
+    try {
+      // A. Online empty room (!hasCombatInstance()) after >= 5000ms must be rejected and keep watchable room OPEN
+      Session emptyRoomHero = new Session("g12-hunt-804", emptyRoomChannel, null);
+      emptyRoomHero.characterId(804);
+      emptyRoomHero.accountId(9804L);
+      emptyRoomHero.playerSerial(8040);
+      emptyRoomHero.account("EmptyRoomHero");
+      emptyRoomHero.currentStage("Event_RewardTrial");
+
+      Instant tStart = baseTime.plusSeconds(4000);
+      StageEventLimitStore.useClock(Clock.fixed(tStart, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  huntDb,
+                  emptyRoomHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, 1))
+              .get("IsValidationPass")),
+          "emptyRoomHero starts Event_RewardTrial");
+
+      long watchRoomNo = StageG12LifecycleBridge.resolveWatchableRoomNumber(emptyRoomHero, 804);
+      StageLobbyStateStore.registerWatchableRoom(
+          huntDao, watchRoomNo, 804, 0x55BB, "Sector01", 1, 0, false);
+
+      StageEventLimitStore.useClock(Clock.fixed(tStart.plusSeconds(10), ZoneOffset.UTC));
+      for (int attempt = 1; attempt <= StageEventLimitStore.MAX_ONLINE_SOFT_REJECTS; attempt++) {
+        Map<String, Object> noCombatReject = dispatchAndDecode(
+            huntDb,
+            emptyRoomHero,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 1 + attempt));
+        check(asInt(noCombatReject, "EndType") == 1
+            && huntDao.loadProgressionLevel(804, "npc_hunting_clears", 0) == 0
+            && countHuntingRewardLedgerRows(huntDb, 804) == 0
+            && "ACTIVE".equals(readHuntingSessionState(huntDb, 804))
+            && "ACTIVE".equals(readWatchRoomState(huntDb, watchRoomNo)),
+            "online !hasCombatInstance() soft reject #" + attempt + " denies reward and preserves ACTIVE watch room");
+      }
+
+      // Per-Database isolation: same characterId=804 in a separate Database must not inherit soft-reject count
+      P12WaveStateDao isoDao = new P12WaveStateDao(isoDb);
+      try (Connection conn = isoDb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, level INTEGER, "
+                + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "INSERT OR REPLACE INTO game_character(id, account_id, level, exp, gold) VALUES (804, 9804, 60, 0, 0)");
+      }
+      StageEventLimitStore.configureStageLimitRule(isoDao, "Event_RewardTrial", 5, 10, true, 25);
+      StageEventLimitStore.useClock(Clock.fixed(tStart, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  isoDb,
+                  emptyRoomHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, 10))
+              .get("IsValidationPass")),
+          "isoDb starts Event_RewardTrial for same characterId 804");
+      StageEventLimitStore.useClock(Clock.fixed(tStart.plusSeconds(10), ZoneOffset.UTC));
+      Map<String, Object> isoReject = dispatchAndDecode(
+          isoDb,
+          emptyRoomHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 11));
+      check(asInt(isoReject, "EndType") == 1 && "ACTIVE".equals(readHuntingSessionState(isoDb, 804)),
+          "separate Database isolates HUNTING_SOFT_REJECTS for same characterId");
+
+      // 3rd soft reject on huntDb exceeds MAX_ONLINE_SOFT_REJECTS -> FAILED, watch room still ACTIVE
+      Map<String, Object> thirdReject = dispatchAndDecode(
+          huntDb,
+          emptyRoomHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 12));
+      check(asInt(thirdReject, "EndType") == 1
+          && "FAILED".equals(readHuntingSessionState(huntDb, 804))
+          && "ACTIVE".equals(readWatchRoomState(huntDb, watchRoomNo)),
+          "exceeding MAX_ONLINE_SOFT_REJECTS archives FAILED without closing watch room");
+
+      // B. Gold near Integer.MAX_VALUE (2147483647 - 500) saturates to +500 and writes matching ledger=500;
+      //    accepted EndType=0 closes watchable room
+      Session capHero = new Session("g12-hunt-803", capChannel, null);
+      capHero.characterId(803);
+      capHero.accountId(9803L);
+      capHero.playerSerial(8030);
+      capHero.account("CapHero");
+      capHero.currentStage("Event_RewardTrial");
+
+      Instant tCap1 = tStart.plusSeconds(60);
+      StageEventLimitStore.useClock(Clock.fixed(tCap1, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  huntDb,
+                  capHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, 20))
+              .get("IsValidationPass")),
+          "capHero starts Event_RewardTrial #1");
+      long capRoomNo = StageG12LifecycleBridge.resolveWatchableRoomNumber(capHero, 803);
+      StageLobbyStateStore.registerWatchableRoom(
+          huntDao, capRoomNo, 803, 0x55CC, "Sector01", 1, 0, false);
+
+      StageEventLimitStore.useClock(Clock.fixed(tCap1.plusSeconds(10), ZoneOffset.UTC));
+      capHero.dungeonRunId("hunt-cap-run-1");
+      capHero.clearedSectors().add("Sector01");
+      capHero.combatHits(4);
+      Map<String, Object> capClear1 = dispatchAndDecode(
+          huntDb,
+          capHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 21));
+      check(asInt(capClear1, "EndType") == 0
+          && huntDao.loadProgressionLevel(803, "npc_hunting_clears", 0) == 1
+          && readCharacterLongColumn(huntDb, 803, "gold") == Integer.MAX_VALUE
+          && readHuntingRewardLedgerGold(huntDb, 803, tCap1.toEpochMilli()) == 500L
+          && "CLOSED".equals(readWatchRoomState(huntDb, capRoomNo)),
+          "gold near Integer.MAX_VALUE saturates to +500 with matching ledger and closes watch room on EndType=0");
+
+      // C. Already at Integer.MAX_VALUE -> grants 0 gold and writes gold_granted=0 in ledger
+      Instant tCap2 = tCap1.plusSeconds(60);
+      StageEventLimitStore.useClock(Clock.fixed(tCap2, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  huntDb,
+                  capHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, 22))
+              .get("IsValidationPass")),
+          "capHero starts Event_RewardTrial #2 at gold cap");
+      StageEventLimitStore.useClock(Clock.fixed(tCap2.plusSeconds(10), ZoneOffset.UTC));
+      Map<String, Object> capClear2 = dispatchAndDecode(
+          huntDb,
+          capHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 23));
+      check(asInt(capClear2, "EndType") == 0
+          && huntDao.loadProgressionLevel(803, "npc_hunting_clears", 0) == 2
+          && readCharacterLongColumn(huntDb, 803, "gold") == Integer.MAX_VALUE
+          && readHuntingRewardLedgerGold(huntDb, 803, tCap2.toEpochMilli()) == 0L,
+          "gold already at Integer.MAX_VALUE writes gold_granted=0 in ledger");
+    } finally {
+      capChannel.finishAndReleaseAll();
+      emptyRoomChannel.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(isoDb);
+      isoDb.close();
+      Files.deleteIfExists(isoDbPath);
+      Files.deleteIfExists(Path.of(isoDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(isoDbPath + "-shm"));
+      Files.deleteIfExists(isoDir);
+    }
+  }
+
+  private static long readHuntingRewardLedgerGold(Database db, int characterId, long startedAt)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT gold_granted FROM g12_npc_hunting_reward_ledger WHERE character_id = ? AND started_at = ?")) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, startedAt);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
     }
   }
 
