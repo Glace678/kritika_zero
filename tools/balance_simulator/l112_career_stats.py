@@ -7,7 +7,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
+import sys
 from typing import Any
+
+_SIM_DIR = Path(__file__).resolve().parent
+if str(_SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(_SIM_DIR))
+
+from l112_cliff_detector import (  # noqa: E402
+    DEFAULT_CLIFF_THRESHOLD,
+    MAX_LEVEL,
+    MIN_LEVEL,
+    merge_cliff_intervals,
+)
 
 
 class WelfordStats:
@@ -171,6 +184,22 @@ class ShardAggregate:
     cap_day_counts: list[int]
     daily_level_counts: list[list[int]]
     max_observed_day: int
+    unclipped_balance_stats: WelfordStats
+    unclipped_min_balance_stats: WelfordStats
+    unclipped_balance_hist: FixedHistogram
+    unclipped_bankruptcies: int
+    elective_gap_careers: int
+    band_unclipped_balance: list[WelfordStats]
+    band_unclipped_bankrupt_count: list[int]
+    band_elective_gap_count: list[int]
+    cliff_samples: int
+    cliff_deadlock_runs: int
+    cliff_bankrupt_runs: int
+    cliff_global_min_balance: float
+    level_deadlock_counts: list[int]
+    level_bankrupt_counts: list[int]
+    level_gold_deficit_sum: list[float]
+    level_cp_deficit_sum: list[float]
     worker_rss_mb: float = 0.0
 
     def merge(self, other: ShardAggregate) -> None:
@@ -188,8 +217,14 @@ class ShardAggregate:
         self.inflow_hist.merge(other.inflow_hist)
         self.sink_hist.merge(other.sink_hist)
         self.net_balance_hist.merge(other.net_balance_hist)
+        self.unclipped_balance_stats.merge(other.unclipped_balance_stats)
+        self.unclipped_min_balance_stats.merge(other.unclipped_min_balance_stats)
+        self.unclipped_balance_hist.merge(other.unclipped_balance_hist)
+        self.unclipped_bankruptcies += other.unclipped_bankruptcies
+        self.elective_gap_careers += other.elective_gap_careers
         self._merge_bands(other)
         self._merge_days(other)
+        self._merge_cliff(other)
         if other.worker_rss_mb > self.worker_rss_mb:
             self.worker_rss_mb = other.worker_rss_mb
 
@@ -202,6 +237,21 @@ class ShardAggregate:
             self.band_elective_gap[idx].merge(other.band_elective_gap[idx])
             self.band_stones[idx].merge(other.band_stones[idx])
             self.band_loot_wait[idx].merge(other.band_loot_wait[idx])
+            self.band_unclipped_balance[idx].merge(other.band_unclipped_balance[idx])
+            self.band_unclipped_bankrupt_count[idx] += other.band_unclipped_bankrupt_count[idx]
+            self.band_elective_gap_count[idx] += other.band_elective_gap_count[idx]
+
+    def _merge_cliff(self, other: ShardAggregate) -> None:
+        self.cliff_samples += other.cliff_samples
+        self.cliff_deadlock_runs += other.cliff_deadlock_runs
+        self.cliff_bankrupt_runs += other.cliff_bankrupt_runs
+        if other.cliff_global_min_balance < self.cliff_global_min_balance:
+            self.cliff_global_min_balance = other.cliff_global_min_balance
+        for idx in range(len(self.level_deadlock_counts)):
+            self.level_deadlock_counts[idx] += other.level_deadlock_counts[idx]
+            self.level_bankrupt_counts[idx] += other.level_bankrupt_counts[idx]
+            self.level_gold_deficit_sum[idx] += other.level_gold_deficit_sum[idx]
+            self.level_cp_deficit_sum[idx] += other.level_cp_deficit_sum[idx]
 
     def _merge_days(self, other: ShardAggregate) -> None:
         if other.max_observed_day > self.max_observed_day:
@@ -255,6 +305,8 @@ class ShardAggregate:
             mean_in = self.band_inflow[idx].mean
             mean_out = self.band_sink[idx].mean
             net_share = (mean_in - mean_out) / mean_in if mean_in > 0 else 0.0
+            band_n = max(1, self.band_elective_gap[idx].count)
+            ubal = self.band_unclipped_balance[idx]
             rows.append(
                 {
                     "band": idx,
@@ -265,6 +317,12 @@ class ShardAggregate:
                     "meanWallet": self.band_wallet[idx].mean,
                     "netShare": net_share,
                     "meanElectiveGap": self.band_elective_gap[idx].mean,
+                    "electiveGapCount": self.band_elective_gap_count[idx],
+                    "electiveGapRate": self.band_elective_gap_count[idx] / band_n,
+                    "meanUnclippedBalance": ubal.mean,
+                    "minUnclippedBalance": 0.0 if ubal.count == 0 else ubal.min_val,
+                    "unclippedBankruptCount": self.band_unclipped_bankrupt_count[idx],
+                    "unclippedBankruptcyRate": self.band_unclipped_bankrupt_count[idx] / band_n,
                     "meanStonesRemaining": self.band_stones[idx].mean,
                     "meanLootWait": self.band_loot_wait[idx].mean,
                 }
@@ -272,44 +330,150 @@ class ShardAggregate:
             prev_lvl = milestone + 1
         return rows
 
+    def unclipped_ledger_summary(self, milestones: tuple[int, ...]) -> dict[str, Any]:
+        total = max(1, self.careers)
+        min_st, fin_st = self.unclipped_min_balance_stats, self.unclipped_balance_stats
+        by_band = [
+            {
+                "band": row["band"],
+                "levelRange": row["levelRange"],
+                "meanUnclippedBalance": row["meanUnclippedBalance"],
+                "minUnclippedBalance": row["minUnclippedBalance"],
+                "unclippedBankruptCount": row["unclippedBankruptCount"],
+                "unclippedBankruptcyRate": row["unclippedBankruptcyRate"],
+                "electiveGapCount": row["electiveGapCount"],
+                "electiveGapRate": row["electiveGapRate"],
+                "meanElectiveGap": row["meanElectiveGap"],
+            }
+            for row in self.band_reports(milestones)
+        ]
+        return {
+            "meanFinalBalance": fin_st.mean,
+            "stdFinalBalance": fin_st.std(),
+            "minFinalBalance": 0.0 if fin_st.count == 0 else fin_st.min_val,
+            "maxFinalBalance": 0.0 if fin_st.count == 0 else fin_st.max_val,
+            "minBalance": 0.0 if min_st.count == 0 else min_st.min_val,
+            "meanMinBalance": min_st.mean,
+            "quantiles": self.unclipped_balance_hist.quantiles_dict(),
+            "bankruptCareers": self.unclipped_bankruptcies,
+            "bankruptcyRate": self.unclipped_bankruptcies / total,
+            "electiveGapCareers": self.elective_gap_careers,
+            "electiveGapCareerRate": self.elective_gap_careers / total,
+            "byBand": by_band,
+        }
+
+    def cliff_report(
+        self, threshold: float = DEFAULT_CLIFF_THRESHOLD
+    ) -> tuple[list[dict[str, float | int]], dict[str, Any]]:
+        samples = self.cliff_samples
+        if samples <= 0:
+            return [], {
+                "samples": 0, "threshold": threshold, "deadlockRuns": 0,
+                "deadlockRunRate": 0.0, "bankruptRuns": 0, "bankruptRunRate": 0.0,
+                "maxLevelDeadlockRate": 0.0, "globalMinBalance": 0.0, "cliffIntervalCount": 0,
+            }
+        level_rows: list[dict[str, float | int]] = []
+        max_dl_rate = 0.0
+        for idx, dl_cnt in enumerate(self.level_deadlock_counts):
+            rate = dl_cnt / samples
+            if rate > max_dl_rate:
+                max_dl_rate = rate
+            mean_g = self.level_gold_deficit_sum[idx] / dl_cnt if dl_cnt > 0 else 0.0
+            mean_c = self.level_cp_deficit_sum[idx] / dl_cnt if dl_cnt > 0 else 0.0
+            level_rows.append({
+                "level": MIN_LEVEL + idx,
+                "deadlock_count": dl_cnt,
+                "deadlock_rate": round(rate, 6),
+                "bankruptcy_count": self.level_bankrupt_counts[idx],
+                "bankruptcy_rate": round(self.level_bankrupt_counts[idx] / samples, 6),
+                "mean_gold_deficit": round(mean_g, 2),
+                "mean_cp_deficit": round(mean_c, 2),
+            })
+        intervals = merge_cliff_intervals(level_rows, threshold=threshold)
+        global_min = 0.0 if math.isinf(self.cliff_global_min_balance) else self.cliff_global_min_balance
+        summary = {
+            "samples": samples,
+            "threshold": threshold,
+            "deadlockRuns": self.cliff_deadlock_runs,
+            "deadlockRunRate": round(self.cliff_deadlock_runs / samples, 6),
+            "bankruptRuns": self.cliff_bankrupt_runs,
+            "bankruptRunRate": round(self.cliff_bankrupt_runs / samples, 6),
+            "maxLevelDeadlockRate": round(max_dl_rate, 6),
+            "globalMinBalance": round(global_min, 2),
+            "cliffIntervalCount": len(intervals),
+        }
+        return intervals, summary
+
+
+def _model_snapshot(rep: dict[str, Any]) -> dict[str, Any]:
+    sm, uncl = rep["summary"], rep["unclippedLedgerSummary"]
+    return {
+        "meanInflow": sm["meanInflow"],
+        "meanSink": sm["meanSink"],
+        "meanRemainingStones": sm["meanRemainingStones"],
+        "insolvencies": sm["insolvencies"],
+        "unclippedMinBalance": uncl["minBalance"],
+        "unclippedBankruptcyRate": uncl["bankruptcyRate"],
+        "band3ElectiveGapRate": uncl["byBand"][-1]["electiveGapRate"],
+    }
+
+
+def build_empirical_divergence(
+    legacy_report: dict[str, Any], zenith_report: dict[str, Any]
+) -> dict[str, Any]:
+    """Compare simulated legacy_chain vs zenith_prd career outcomes side-by-side."""
+    leg, zen = _model_snapshot(legacy_report), _model_snapshot(zenith_report)
+    return {
+        "legacyChain": leg,
+        "zenithPrd": zen,
+        "deltas": {
+            "meanSinkDelta": zen["meanSink"] - leg["meanSink"],
+            "meanRemainingStonesDelta": zen["meanRemainingStones"] - leg["meanRemainingStones"],
+            "unclippedMinBalanceDelta": zen["unclippedMinBalance"] - leg["unclippedMinBalance"],
+            "unclippedBankruptcyRateDelta": zen["unclippedBankruptcyRate"] - leg["unclippedBankruptcyRate"],
+            "band3ElectiveGapRateDelta": zen["band3ElectiveGapRate"] - leg["band3ElectiveGapRate"],
+        },
+    }
+
 
 def create_empty_aggregate(
     shard_id: int, class_name: str, hist_cfg: dict[str, Any], max_days: int
 ) -> ShardAggregate:
-    num_bands = 4
+    nb, nl = 4, MAX_LEVEL - MIN_LEVEL + 1
+    in_h = FixedHistogram(0.0, float(hist_cfg["inflowMaxValue"]), float(hist_cfg["inflowBinWidth"]))
+    sk_h = FixedHistogram(0.0, float(hist_cfg["sinkMaxValue"]), float(hist_cfg["sinkBinWidth"]))
+    nb_h = FixedHistogram(
+        float(hist_cfg["netBalanceMinValue"]),
+        float(hist_cfg["netBalanceMaxValue"]),
+        float(hist_cfg["netBalanceBinWidth"]),
+    )
+    ub_h = FixedHistogram(
+        float(hist_cfg.get("unclippedBalanceMinValue", -60000.0)),
+        float(hist_cfg.get("unclippedBalanceMaxValue", 50000.0)),
+        float(hist_cfg.get("unclippedBalanceBinWidth", 250.0)),
+    )
     return ShardAggregate(
-        shard_id=shard_id,
-        class_name=class_name,
-        careers=0,
-        completed=0,
-        insolvencies=0,
-        fatigue_deadlocks=0,
-        level_stalls=0,
-        combat_power_stalls=0,
-        inflow_stats=WelfordStats(),
-        sink_stats=WelfordStats(),
-        net_balance_stats=WelfordStats(),
-        stones_stats=WelfordStats(),
-        cap_days_stats=WelfordStats(),
-        inflow_hist=FixedHistogram(
-            0.0, float(hist_cfg["inflowMaxValue"]), float(hist_cfg["inflowBinWidth"])
-        ),
-        sink_hist=FixedHistogram(
-            0.0, float(hist_cfg["sinkMaxValue"]), float(hist_cfg["sinkBinWidth"])
-        ),
-        net_balance_hist=FixedHistogram(
-            float(hist_cfg["netBalanceMinValue"]),
-            float(hist_cfg["netBalanceMaxValue"]),
-            float(hist_cfg["netBalanceBinWidth"]),
-        ),
-        band_inflow=[WelfordStats() for _ in range(num_bands)],
-        band_sink=[WelfordStats() for _ in range(num_bands)],
-        band_net_balance=[WelfordStats() for _ in range(num_bands)],
-        band_wallet=[WelfordStats() for _ in range(num_bands)],
-        band_elective_gap=[WelfordStats() for _ in range(num_bands)],
-        band_stones=[WelfordStats() for _ in range(num_bands)],
-        band_loot_wait=[WelfordStats() for _ in range(num_bands)],
+        shard_id=shard_id, class_name=class_name, careers=0, completed=0, insolvencies=0,
+        fatigue_deadlocks=0, level_stalls=0, combat_power_stalls=0,
+        inflow_stats=WelfordStats(), sink_stats=WelfordStats(), net_balance_stats=WelfordStats(),
+        stones_stats=WelfordStats(), cap_days_stats=WelfordStats(),
+        inflow_hist=in_h, sink_hist=sk_h, net_balance_hist=nb_h,
+        band_inflow=[WelfordStats() for _ in range(nb)],
+        band_sink=[WelfordStats() for _ in range(nb)],
+        band_net_balance=[WelfordStats() for _ in range(nb)],
+        band_wallet=[WelfordStats() for _ in range(nb)],
+        band_elective_gap=[WelfordStats() for _ in range(nb)],
+        band_stones=[WelfordStats() for _ in range(nb)],
+        band_loot_wait=[WelfordStats() for _ in range(nb)],
         cap_day_counts=[0] * (max_days + 1),
         daily_level_counts=[[0] * 71 for _ in range(max_days + 1)],
         max_observed_day=1,
+        unclipped_balance_stats=WelfordStats(), unclipped_min_balance_stats=WelfordStats(),
+        unclipped_balance_hist=ub_h, unclipped_bankruptcies=0, elective_gap_careers=0,
+        band_unclipped_balance=[WelfordStats() for _ in range(nb)],
+        band_unclipped_bankrupt_count=[0] * nb, band_elective_gap_count=[0] * nb,
+        cliff_samples=0, cliff_deadlock_runs=0, cliff_bankrupt_runs=0,
+        cliff_global_min_balance=math.inf,
+        level_deadlock_counts=[0] * nl, level_bankrupt_counts=[0] * nl,
+        level_gold_deficit_sum=[0.0] * nl, level_cp_deficit_sum=[0.0] * nl,
     )
