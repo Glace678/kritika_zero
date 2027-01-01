@@ -260,7 +260,14 @@ public final class LoopG06HomesteadLifecycleRegression {
     game.harvest(0);
     rejects(() -> game.harvest(0), "duplicate harvest rejected");
     check(game.activeGardenSlots().isEmpty(), "slot cleared after harvest");
-    check(game.count("Plant_Harvest_Plant_Low_Herb") == 1, "harvest reward in p9_goods");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == 0, "harvest reward not double-written to p9_goods");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == 1,
+        "harvest reward persisted in character_inventory");
     check(
         "LOW".equals(textScalar(db, "SELECT grade FROM character_inventory WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")),
         "harvest reward grade mapped accurately");
@@ -1010,7 +1017,11 @@ public final class LoopG06HomesteadLifecycleRegression {
     // 5. Concurrent multi-threaded harvest: strictly idempotent (1 of 8 succeeds)
     long goldBeforeConc = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long essenceBeforeConc = game.count("P9_Essence");
-    long rewardBeforeConc = game.count("Plant_Harvest_Plant_Low_Herb");
+    long rewardBeforeConc =
+        scalar(
+            db,
+            "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'");
     long traitsBeforeConc =
         scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'");
     int threads = 8;
@@ -1041,7 +1052,14 @@ public final class LoopG06HomesteadLifecycleRegression {
     check(okCount.get() == 1 && rejectCount.get() == threads - 1, "concurrent harvest strictly idempotent");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeConc + 20, "concurrent harvest gold once");
     check(game.count("P9_Essence") == essenceBeforeConc + 1, "concurrent harvest essence once");
-    check(game.count("Plant_Harvest_Plant_Low_Herb") == rewardBeforeConc + 1, "concurrent harvest reward once");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == rewardBeforeConc + 1,
+        "concurrent harvest reward once in character_inventory");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == 0, "concurrent harvest not written to p9_goods");
     check(
         scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'")
             == traitsBeforeConc + 1,
@@ -1072,12 +1090,23 @@ public final class LoopG06HomesteadLifecycleRegression {
               && statuses.getFirst().stage() == Phase9Plants.GrowthStage.MATURE
               && statuses.getFirst().remainingSeconds() == 0L,
           "plant matured offline across DB reopen");
-      long rewardBefore = game.count("Plant_Harvest_Plant_Low_Herb");
+      long rewardBefore =
+          scalar(
+              reopened,
+              "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                  + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'");
       game.harvest(1);
       rejects(() -> game.harvest(1), "offline mature plant cannot be harvested twice");
       check(
-          game.count("Plant_Harvest_Plant_Low_Herb") == rewardBefore + 1,
-          "offline harvest granted reward once");
+          scalar(
+                  reopened,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+              == rewardBefore + 1,
+          "offline harvest granted reward once in character_inventory");
+      check(
+          game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+          "offline harvest not written to p9_goods");
       check(game.activeGardenSlots().isEmpty(), "garden empty after offline harvest");
     }
   }
