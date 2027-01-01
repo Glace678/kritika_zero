@@ -251,7 +251,7 @@ public final class ZenithSocialRegression {
     Session alt = actor(104, FIRST, "Alice");
     expect(alice, 0xD2A3, target("Bob", SECOND), true);
     expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
-    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(alice, 0xD2A3, target("Bob", SECOND), false);
     expect(alt, 0xD2A3, target("Bob", SECOND), false);
     expect(alt, 0xD2A3, target("Casey", 1030L), false);
     String bestCountSql = "SELECT count(*) FROM p12_best_friend_relation rel "
@@ -664,7 +664,9 @@ public final class ZenithSocialRegression {
       P12FriendMentorService.OP_APPLY_MENTOR, P12FriendMentorService.OP_REPLY_MENTOR,
       P12FriendMentorService.OP_BREAK_MENTOR, P12FriendMentorService.OP_MENTOR_APPLY_LIST
     }) {
-      expect(unselected, op, EMPTY, false);
+      List<Packet> frames = new ArrayList<>();
+      check(!P12WaveRouter.dispatch(db, unselected, new Packet(op, EMPTY), frames::add) && frames.isEmpty(),
+          "unselected session rejected at router for 0x" + Integer.toHexString(op));
     }
 
     // Real EmbeddedChannel rejects bare mentor payload
