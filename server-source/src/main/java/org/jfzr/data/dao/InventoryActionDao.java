@@ -17,6 +17,7 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.InventoryActionCodec;
@@ -456,9 +457,16 @@ public final class InventoryActionDao {
         || !TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("Invalid inventory consumption state");
     }
+    validateConsumableSlotInTx(connection, characterId, tab, slot);
+    String expireGuard =
+        TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))"
+            : "";
     String sql =
         "SELECT id, item_id, stack_count FROM character_inventory "
-            + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
+            + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0"
+            + expireGuard
+            + " LIMIT 2";
     long rowId;
     String itemId;
     int currentCount;
@@ -495,6 +503,37 @@ public final class InventoryActionDao {
           rowId, characterId);
     }
     return new ConsumedItem(rowId, itemId, tab, slot, remaining);
+  }
+
+  private static void validateConsumableSlotInTx(
+      Connection connection, int characterId, int tab, int slot) throws SQLException {
+    try {
+      boolean hasTabMap = TradeModels.tableExists(connection, "inventory_tab_map");
+      if (hasTabMap) {
+        requireTab(connection, tab);
+      }
+      int capacity = resolveConsumableCapacity(connection, characterId, tab, hasTabMap);
+      checkSlot(slot, capacity);
+    } catch (IllegalArgumentException invalid) {
+      throw new BusinessRejectionException(invalid.getMessage());
+    }
+  }
+
+  private static int resolveConsumableCapacity(
+      Connection connection, int characterId, int tab, boolean hasTabMap) throws SQLException {
+    if (!hasTabMap
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.tableExists(connection, "character_inventory_expansion")
+        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")) {
+      return FeatureConfig.INVENTORY_CAP;
+    }
+    try {
+      return InventoryCapacityDao.capacity(connection, characterId, tab);
+    } catch (SQLException | IllegalArgumentException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new SQLException("Failed to resolve inventory capacity", failure);
+    }
   }
 
   private static void cleanupInventoryAuxTablesInTx(
