@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.jfzr.economy.TradeModels;
 
 public final class L025ParallelMazeStore {
   public static final int DEFAULT_NIGHTMARE_FLOOR = -1;
@@ -256,11 +257,16 @@ public final class L025ParallelMazeStore {
   /**
    * Outputs dynamic role overrides strictly matching RoleDynamicNativeCodec.java:L233-L237
    * (NightmareStageSpecificInfo) and L324-L334 (ParallelMazeInfos).
+   *
+   * <p>Strictly read-only: checks table existence via {@link TradeModels#tableExists} and never
+   * executes DDL on the login path.
    */
   public static Map<String, Object> buildRoleDynamicOverrides(Connection conn, int characterId)
       throws SQLException {
-    ensureSchema(conn);
-    List<MazeProgress> mazeRows = loadAllMazeProgress(conn, characterId);
+    List<MazeProgress> mazeRows =
+        conn != null && characterId > 0 && TradeModels.tableExists(conn, "l025_parallel_maze_progress")
+            ? loadAllMazeProgress(conn, characterId)
+            : List.of();
     List<Map<String, Object>> parallelMazeInfos = new ArrayList<>(mazeRows.size());
     for (MazeProgress row : mazeRows) {
       Map<String, Object> valueObj = new LinkedHashMap<>();
@@ -273,7 +279,10 @@ public final class L025ParallelMazeStore {
       parallelMazeInfos.add(entry);
     }
 
-    NightmareProgress nightmare = loadNightmareProgress(conn, characterId);
+    NightmareProgress nightmare =
+        conn != null && characterId > 0 && TradeModels.tableExists(conn, "l025_nightmare_progress")
+            ? loadNightmareProgress(conn, characterId)
+            : new NightmareProgress(characterId, DEFAULT_NIGHTMARE_FLOOR, DEFAULT_NIGHTMARE_RETRY, 0L);
     Map<String, Object> nightmareInfo = new LinkedHashMap<>();
     nightmareInfo.put("ClearFloorNumber", (long) nightmare.clearFloorNumber());
     nightmareInfo.put("RetryCount", (long) nightmare.retryCount());

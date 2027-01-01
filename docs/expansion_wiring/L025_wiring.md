@@ -654,3 +654,82 @@ lookup2.putAll(l025Store.buildRoleDynamicOverrides(connection, (int) inputCharac
 ```
 
 输出结构严格对齐 `RoleDynamicNativeCodec.java:L233-L237`（`NightmareStageSpecificInfo`）与 `L324-L334`（`ParallelMazeInfos`）。
+
+---
+
+# L025 统一动态投影适配器与真实层数回填接线指南
+
+本章节记录 `org.jfzr.expansion.l025.L025DynamicPlayerInfoProjection` 在次日合并窗口的最小接线方案（基于 `main@c76e293b7c44`）。本适配器统一收敛 `ParallelMazeInfos`、`NightmareStageSpecificInfo` 与 `ArenaStageSpecificInfo`，保证登录 `0x3D6C` 与主动查询 `0x282D` 输出口径完全一致，且登录热路径全程只读不触发建表或写锁。
+
+## 1. 启动期建表时机（必须在写事务外幂等调用）
+
+在服务端启动完成数据库初始化后（**严禁**置于 `RoleSaveProjection.dynamicValues` 登录只读热路径或业务回滚事务内），幂等调用一次：
+
+```java
+L025DynamicPlayerInfoProjection.ensureSchema(connection);
+```
+
+独立持久化表结构：
+- `l025_arena_floor_progress(character_id PRIMARY KEY, started_floor, cleared_floor, last_sector_clear_time_sec, last_play_time_micros, last_penalty_time_micros, sector_change_type, updated_at)`。
+
+## 2. 登录投影挂载点（`0x3D6C`）
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/protocol/RoleSaveProjection.java:L219`（`dynamicValues(...)` 方法 `return lookup2;` 之前）
+- **现状问题**：`dynamicValues`（`L147-L220`）从未回填 `ParallelMazeInfos`、`NightmareStageSpecificInfo` 与 `ArenaStageSpecificInfo`，导致重登恒收到空列表与 `-1` 占位值。
+- **最小单行接线**：
+
+```java
+lookup2.putAll(
+    org.jfzr.expansion.l025.L025DynamicPlayerInfoProjection.buildRoleDynamicOverrides(
+        connection, (int) inputCharacter.id(), activeChaosDifficulty, lookup2));
+```
+
+> 说明：该方法全程只读（内部经 `TradeModels.tableExists` 判表），保留 `lookup2` 中既有 `LastPenaltyTime`/`LastPlayTime` 基准，并按 `NativeWireCodec.bool8` 契约输出 `NeedNewArenaInfo`（`0L`/`1L`），严格匹配 `RoleDynamicNativeCodec.java:L233-L237`、`L268-L284`、`L324-L334`。
+
+## 3. 主动查询挂载点（`0x282D`）与真实层数结算入库点
+
+### 3.1 主动查询委派（`OP_REQUEST_ARENA_INFO` / `0x282D`）
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/feature/StageRankingStore.java:L391-L404`（`handleArenaInfo` 方法内）
+- **现状问题**：`handleArenaInfo` 硬编码 `StartedFloorNumber = clearedFloor > 0 ? 1L : 0L`，并直接读取由难度名反推的失真 `arena.clearSectorCount()`。
+- **最小单行接线**：
+
+```java
+overrides.putAll(
+    org.jfzr.expansion.l025.L025DynamicPlayerInfoProjection.buildArenaInfoOverrides(
+        dao, characterId, activeChaosDifficulty));
+```
+
+> 说明：输出的 `LastSectorClearTime`、`ClearFloorNumber`、`StartedFloorNumber`、`OneTimeRewardSectorWhenStarted`、`OneTimeRewardSector`（`Long`）及 `NeedNewArenaInfo`（`Boolean`）与 `StageRankingStore.java:L398-L403` 消费契约 100% 对齐，且与登录 `0x3D6C` 共用同一真实层数与连续首通领奖计算逻辑。
+
+### 3.2 结算入库点（取代难度名反推）
+
+- **替代目标**：`server-source/src/main/java/org/jfzr/feature/StageG12LifecycleBridge.java:L379-L399`（`deriveClearedSectors` 按 `MASTER`/`HELL` 等难度字符串反推伪造层数）。
+- **入库接线**：在竞技场/混沌之塔结算单事务提交点（如 `TowerSettlement` 或 `StageSettlementSync` 事务内），直接写入副本真实 `startedFloor` 与 `clearedFloor`：
+
+```java
+org.jfzr.expansion.l025.L025DynamicPlayerInfoProjection.recordFloorProgressInTx(
+    connection,
+    characterId,
+    actualStartedFloor,
+    actualClearedFloor,
+    lastSectorClearTimeSec,
+    lastPlayTimeMicros,
+    lastPenaltyTimeMicros,
+    sectorChangeType,
+    System.currentTimeMillis());
+```
+
+> 说明：`recordFloorProgressInTx` 显式校验 `characterId > 0`、`0 <= startedFloor <= clearedFloor <= StageRankingStore.MAX_CLEAR_SECTORS`，并以单调不降 upsert 防止重复包或低层结算回退真实最高通关层与起始层。
+
+## 4. 次日验证命令
+
+```bash
+cd server-source
+JAVA_TOOL_OPTIONS=-Xmx2g python3 build.py
+javac --release 21 -encoding UTF-8 -cp build/server.jar -d build/test-classes \
+  src/test/java/org/jfzr/expansion/L025DynamicPlayerInfoProjectionTest.java
+java -Xmx256m -cp "build/test-classes:build/server.jar:../app/lib/*" \
+  org.jfzr.expansion.L025DynamicPlayerInfoProjectionTest
+```
+
