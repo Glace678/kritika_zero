@@ -68,12 +68,44 @@ final class Phase9WirePetGarden {
     return Math.max(0L, accountId);
   }
 
-  private static List<String> listAvailablePets(Connection connection, long owner) throws SQLException {
-    String one = pickAvailablePet(connection, owner);
-    return one == null || one.isBlank() ? List.of() : List.of(one);
+  private static void appendLiveInventoryFilter(
+      Connection connection,
+      long owner,
+      long nowEpochSeconds,
+      StringBuilder sql,
+      List<Object> params)
+      throws SQLException {
+    if (!tableExists(connection, "character_inventory")) {
+      return;
+    }
+    List<Object> liveParams = new ArrayList<>();
+    String livePredicate = liveInventoryPredicate(connection, "ci_live", nowEpochSeconds, liveParams);
+    sql.append(
+        " AND (EXISTS("
+            + "SELECT 1 FROM character_inventory ci_live"
+            + " WHERE ci_live.character_id=? AND ci_live.item_id=c.collection_id")
+        .append(livePredicate)
+        .append(
+            ") OR (NOT EXISTS("
+                + "SELECT 1 FROM character_inventory ci_any"
+                + " WHERE ci_any.character_id=? AND ci_any.item_id=c.collection_id)");
+    params.add(owner);
+    params.addAll(liveParams);
+    params.add(owner);
+    if (tableExists(connection, "p19_pet_instance")
+        && tableExists(connection, "p19_pet_inventory_link")) {
+      sql.append(
+          " AND NOT EXISTS("
+              + "SELECT 1 FROM p19_pet_instance pi"
+              + " JOIN p19_pet_inventory_link pl ON pl.pet_serial=pi.pet_serial"
+              + " WHERE pi.character_id=? AND pi.pet_id=c.collection_id)");
+      params.add(owner);
+    }
+    sql.append("))");
   }
 
-  private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
+  static List<String> listAvailablePets(
+      Connection connection, long owner, long nowEpochSeconds) throws SQLException {
     StringBuilder sql =
         new StringBuilder(
             "SELECT c.collection_id FROM p4_account_collection c"
@@ -100,6 +132,7 @@ final class Phase9WirePetGarden {
               + " WHERE r.character_id=? AND r.servant_id=c.collection_id AND r.riding=1)");
       params.add(owner);
     }
+    appendLiveInventoryFilter(connection, owner, nowEpochSeconds, sql, params);
     sql.append(" ORDER BY c.collection_id");
     List<String> pets = new ArrayList<>();
     try (var statement = connection.prepareStatement(sql.toString())) {
@@ -115,24 +148,30 @@ final class Phase9WirePetGarden {
         }
       }
     }
+    return pets;
+  }
+
+  static String pickAvailablePet(Connection connection, long owner, long nowEpochSeconds)
+      throws SQLException {
+    List<String> pets = listAvailablePets(connection, owner, nowEpochSeconds);
     return pets.isEmpty() ? null : pets.getFirst();
   }
 
   private static PetCandidate selectPetForArea(
-      Connection connection, long owner, int tier, StockPetExpeditions.Catalog catalog)
+      Connection connection, long owner, long now, int tier, StockPetExpeditions.Catalog catalog)
       throws SQLException {
-    List<String> available = listAvailablePets(connection, owner);
+    List<String> available = listAvailablePets(connection, owner, now);
     require(!available.isEmpty());
     if (catalog == null) {
       String petId = available.getFirst();
-      long serial = resolvePetSerial(connection, owner, petId);
+      long serial = resolvePetSerial(connection, owner, petId, now);
       int petLevel = resolvePetLevel(connection, owner, petId, serial);
       return new PetCandidate(petId, serial, petLevel, 0);
     }
     PetCandidate best = null;
     for (String petId : available) {
-      long serial = resolvePetSerial(connection, owner, petId);
-      int charm = resolvePetCharm(connection, owner, petId, serial);
+      long serial = resolvePetSerial(connection, owner, petId, now);
+      int charm = resolvePetCharm(connection, owner, petId, serial, now);
       if (catalog.meetsCharm(tier, charm) && (best == null || charm < best.charm())) {
         best = new PetCandidate(petId, serial, 0, charm);
       }
@@ -183,7 +222,7 @@ final class Phase9WirePetGarden {
     require(one(connection, "SELECT level FROM game_character WHERE id=?", owner) >= tier * 5);
     ensureBindingTable(connection);
     StockPetExpeditions.Catalog catalog = StockPetExpeditions.selected(game.root);
-    PetCandidate selected = selectPetForArea(connection, owner, tier, catalog);
+    PetCandidate selected = selectPetForArea(connection, owner, now, tier, catalog);
     String petId = selected.petId();
     long serial = selected.serial();
     int petLevel = selected.level();
