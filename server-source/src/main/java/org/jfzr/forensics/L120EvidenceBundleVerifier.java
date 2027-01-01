@@ -58,7 +58,7 @@ public final class L120EvidenceBundleVerifier {
     return verifyAndReplay(bundleJson, null, baselinePolicy);
   }
 
-  /** 完整离线核验入口：支持可选 HMAC 密钥与对照基线策略。 */
+  /** 完整离线核验入口：支持可选 HMAC 密钥与对照基线策略（兼容 WT6 与统一 7 节格式）。 */
   public static VerificationReport verifyAndReplay(
       String bundleJson, byte[] hmacKey, Policy baselinePolicy) {
     long startNanos = System.nanoTime();
@@ -66,6 +66,10 @@ public final class L120EvidenceBundleVerifier {
     Map<String, Object> root = parseRootObject(bundleJson);
     if (root == null) {
       return failedIntegrityReport(List.of("bundle"), false, startNanos);
+    }
+
+    if (root.containsKey("meta") && root.containsKey("forensicsExtensions")) {
+      return verifyAndReplayUnified(bundleJson, root, hmacKey, effectiveBaseline, startNanos);
     }
 
     IntegrityOutcome integrity = verifyIntegrity(root, hmacKey);
@@ -80,6 +84,25 @@ public final class L120EvidenceBundleVerifier {
     }
     return executeReplayAndDiagnostics(
         bundle, integrity.hmacVerified(), effectiveBaseline, startNanos);
+  }
+
+  private static VerificationReport verifyAndReplayUnified(
+      String bundleJson,
+      Map<String, Object> root,
+      byte[] hmacKey,
+      Policy baselinePolicy,
+      long startNanos) {
+    L120BundleIntegrity.VerificationResult vr =
+        L120BundleIntegrity.verifyBundle(bundleJson, hmacKey);
+    if (!vr.valid()) {
+      return failedIntegrityReport(vr.tamperedSections(), vr.hmacVerified(), startNanos);
+    }
+    EvidenceBundle bundle =
+        L120ForensicsExtensionAdapters.parseUnifiedBundleForReplay(root, vr);
+    if (bundle == null) {
+      return failedIntegrityReport(List.of("schema"), vr.hmacVerified(), startNanos);
+    }
+    return executeReplayAndDiagnostics(bundle, vr.hmacVerified(), baselinePolicy, startNanos);
   }
 
   private static Map<String, Object> parseRootObject(String bundleJson) {

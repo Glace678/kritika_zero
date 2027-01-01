@@ -6,15 +6,32 @@ package org.jfzr.forensics;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.fairplay.FairPlayEnforcementEngine;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.forensics.L120BundleIntegrity.SealedBundle;
 import org.jfzr.forensics.L120BundleIntegrity.SectionDiff;
 import org.jfzr.forensics.L120BundleIntegrity.VerificationResult;
 import org.jfzr.forensics.L120CanonicalJson.JsonSyntaxException;
+import org.jfzr.forensics.L120EvidenceBundleExporter.UnifiedExportResult;
+import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.CaseRequest;
+import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.ExportInputs;
+import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.ExtensionSlice;
+import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.ForensicsExtensionsInput;
+import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.RedactionMode;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.CrossEvidenceItem;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.ReplayConfidence;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.VerificationReport;
 
 /** Verification suite for L120CanonicalJson and L120BundleIntegrity. */
 public final class L120EvidenceBundleExporterTest {
@@ -23,13 +40,14 @@ public final class L120EvidenceBundleExporterTest {
 
   private L120EvidenceBundleExporterTest() {}
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     testDeterminismAcrossInsertionOrders();
     testSingleCharTamperPinpointing();
     testHmacKeyVerificationAndOptionalMode();
     testNumericNormalizationAndEscaping();
     testMalformedJsonAndGuardrails();
     testLatencyBudget();
+    testUnifiedEndToEndPipeline();
     System.out.println("L120_FORENSICS_ALL_PASSED");
   }
 
@@ -174,6 +192,249 @@ public final class L120EvidenceBundleExporterTest {
     double avgMs = (System.nanoTime() - startNanos) / 1_000_000.0 / iterations;
     System.out.printf("L120_LATENCY avg=%.3fms (budget=50ms)%n", avgMs);
     check(avgMs < 50.0, "average seal+verify latency exceeded 50ms: " + avgMs);
+  }
+
+  private static void testUnifiedEndToEndPipeline() throws Exception {
+    Class.forName("org.sqlite.JDBC");
+    long baseSec = 1_735_560_000L;
+    long baseMs = baseSec * 1000L;
+    long owner = 42001L;
+    String subjectAcc = "subject_player_01";
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+
+    L116ForensicsModels.ForensicsReport l116 = buildSampleL116Report(subjectAcc);
+    L117ForensicReport l117 = buildSampleL117Report(baseMs);
+    List<L118OutlierVerdict> l118 = buildSampleL118Verdicts(owner);
+    List<L119ForensicsModels.BotClusterReport> l119 = buildSampleL119Reports(subjectAcc);
+
+    List<CrossEvidenceItem> crossItems =
+        L120ForensicsExtensionAdapters.buildCrossEvidenceItems(l116, l117, l118, l119, baseMs + 5000L);
+    check(crossItems.size() == 4, "all 4 L116-L119 cross evidence items must be adapted");
+
+    UnifiedExportResult internalFull;
+    UnifiedExportResult appealRedacted;
+    UnifiedExportResult appealRedactedRepeat;
+    UnifiedExportResult shuffledMetricsExport;
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+      seedUnifiedSqliteCase(conn, policy, owner, subjectAcc, baseSec, baseMs);
+      try (Statement stmt = conn.createStatement()) {
+        stmt.execute("PRAGMA query_only = ON");
+      }
+
+      CaseRequest req =
+          new CaseRequest(
+              "CASE-L120-UNIFIED-001",
+              subjectAcc,
+              owner,
+              baseMs,
+              baseMs + 60_000L,
+              RedactionMode.NONE,
+              TEST_HMAC_KEY);
+      ForensicsExtensionsInput extInput =
+          L120ForensicsExtensionAdapters.buildExtensionsInput(l116, l117, l118, l119, baseMs + 5000L);
+      ExportInputs inputs = new ExportInputs(null, policy, List.of(), extInput);
+
+      internalFull =
+          L120EvidenceBundleExporter.exportUnified(
+              conn, req, inputs, baseMs + 10_000L, L120PiiRedactor.RedactionMode.INTERNAL_FULL);
+      appealRedacted =
+          L120EvidenceBundleExporter.exportUnified(
+              conn, req, inputs, baseMs + 10_000L, L120PiiRedactor.RedactionMode.APPEAL_REDACTED);
+      appealRedactedRepeat =
+          L120EvidenceBundleExporter.exportUnified(
+              conn, req, inputs, baseMs + 10_000L, L120PiiRedactor.RedactionMode.APPEAL_REDACTED);
+
+      // Shuffle ExtensionSlice.metrics insertion order and verify byte-identical Canonical JSON & rootChainHash
+      ForensicsExtensionsInput shuffledExt = buildShuffledMetricsInput(extInput);
+      ExportInputs shuffledInputs = new ExportInputs(null, policy, List.of(), shuffledExt);
+      shuffledMetricsExport =
+          L120EvidenceBundleExporter.exportUnified(
+              conn, req, shuffledInputs, baseMs + 10_000L, L120PiiRedactor.RedactionMode.INTERNAL_FULL);
+    }
+
+    // 1. Determinism across unordered ExtensionSlice.metrics insertion orders & repeat redacted export
+    check(
+        Arrays.equals(internalFull.canonicalBytes(), shuffledMetricsExport.canonicalBytes()),
+        "shuffled ExtensionSlice.metrics must produce byte-identical Canonical JSON");
+    check(
+        L120EvidenceBundleCodec_PR1444.toJson(internalFull.sourceBundle())
+            .equals(L120EvidenceBundleCodec_PR1444.toJson(shuffledMetricsExport.sourceBundle())),
+        "L120EvidenceBundleCodec_PR1444.toJson must be deterministic for unordered metrics");
+    check(
+        internalFull.rootChainHash().equals(shuffledMetricsExport.rootChainHash()),
+        "shuffled ExtensionSlice.metrics must produce identical rootChainHash");
+    check(
+        Arrays.equals(appealRedacted.canonicalBytes(), appealRedactedRepeat.canonicalBytes()),
+        "repeated APPEAL_REDACTED export must be byte-identical");
+
+    // 2. APPEAL_REDACTED hides IP & third-party accounts while leaving signals & policySnapshot untouched
+    String redactedJson = appealRedacted.canonicalJson();
+    check(appealRedacted.redactedFieldCount() > 0, "APPEAL_REDACTED must redact PII fields");
+    check(!redactedJson.contains("198.51.100.44"), "IPv4 in ban reason must be redacted");
+    check(!redactedJson.contains("mule_third_party_99"), "third-party account in L116/ban must be redacted");
+    check(!redactedJson.contains("studio_peer_bot_02"), "third-party studio member in L119 must be redacted");
+    check(redactedJson.contains(subjectAcc), "subject account preserved when redactSubject=false");
+    check(
+        internalFull.sectionHashes().get("signals").equals(appealRedacted.sectionHashes().get("signals")),
+        "signals section must remain byte-identical after PII redaction");
+    check(
+        internalFull.sectionHashes().get("policySnapshot").equals(appealRedacted.sectionHashes().get("policySnapshot")),
+        "policySnapshot section must remain byte-identical after PII redaction");
+
+    // 3. Per-section SHA-256, rootChainHash, HMAC verification and single-section tamper pinpointing
+    check(internalFull.sectionHashes().size() == 7, "must hash all 7 standard sections");
+    check(internalFull.hmacSha256() != null && !internalFull.hmacSha256().isEmpty(), "HMAC must be present");
+    check(!internalFull.canonicalJson().contains(TEST_HMAC_KEY), "HMAC key must never leak into JSON");
+
+    VerificationResult fullVerify = L120BundleIntegrity.verifyBundle(internalFull.canonicalJson(), TEST_HMAC_KEY);
+    check(fullVerify.valid() && fullVerify.hmacVerified(), "INTERNAL_FULL bundle must verify valid with HMAC");
+    assertSingleSectionTamper(
+        replaceOnce(internalFull.canonicalJson(), "L116 RMT graph:", "L116 RMT grapX:"),
+        "forensicsExtensions",
+        "unified forensicsExtensions tamper");
+    assertSingleSectionTamper(
+        replaceOnce(internalFull.canonicalJson(), "198.51.100.44", "198.51.100.45"),
+        "bans",
+        "unified bans tamper");
+
+    // 4. Offline verifyAndReplay with zero database connection for both INTERNAL_FULL and APPEAL_REDACTED
+    byte[] hmacBytes = TEST_HMAC_KEY.getBytes(StandardCharsets.UTF_8);
+    VerificationReport fullReplay =
+        L120EvidenceBundleVerifier.verifyAndReplay(internalFull.canonicalJson(), hmacBytes, policy);
+    check(fullReplay.integrityValid() && fullReplay.hmacVerified(), "offline full integrity + HMAC must pass");
+    check(fullReplay.replayMatched(), "offline full replay must match recorded verdict");
+    check(fullReplay.replayConfidence() == ReplayConfidence.EXACT, "offline full replay must be EXACT");
+    check(fullReplay.maxScoreDelta() <= 1e-9, "offline full replay score delta <= 1e-9");
+    check(fullReplay.replayedFinalGrade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND, "expected AUTO_SUSPEND");
+    check(!fullReplay.singleEvidenceIsolationRisk(), "L116-L119 cross-corroboration must clear isolation risk");
+
+    VerificationReport redactedReplay =
+        L120EvidenceBundleExporter.verifyAndReplay(redactedJson, TEST_HMAC_KEY, policy);
+    check(redactedReplay.integrityValid() && redactedReplay.hmacVerified(), "offline redacted integrity + HMAC must pass");
+    check(redactedReplay.replayMatched(), "offline redacted replay must match recorded verdict");
+    check(redactedReplay.replayedFinalGrade() == fullReplay.replayedFinalGrade(), "redacted replay grade must match");
+  }
+
+  private static void seedUnifiedSqliteCase(
+      Connection conn,
+      FairPlayEnforcementEngine.Policy policy,
+      long owner,
+      String subjectAcc,
+      long baseSec,
+      long baseMs)
+      throws Exception {
+    FairPlayBanStore.ensureSchema(conn);
+    FairPlayEnforcementEngine engine = new FairPlayEnforcementEngine(policy);
+    FairPlayEnforcementEngine.journal(
+        conn, engine.assessMonotonic(owner, baseMs + 1000L, new Signal(Signal.Kind.SPEED, 34, 18.0, 10.0, false)));
+    FairPlayEnforcementEngine.journal(
+        conn, engine.assessMonotonic(owner, baseMs + 3000L, new Signal(Signal.Kind.DAMAGE, 100, 99000.0, 4000.0, true)));
+    String banSql =
+        "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active,unbanned_at,unbanned_by)"
+            + " VALUES(?,?,?,?,?,?,?,?,?)";
+    try (PreparedStatement stmt = conn.prepareStatement(banSql)) {
+      stmt.setLong(1, baseSec + 4L);
+      stmt.setLong(2, 0L);
+      stmt.setString(3, "ACCOUNT");
+      stmt.setString(4, subjectAcc);
+      stmt.setString(5, "linked exit ip 198.51.100.44 and mule_third_party_99");
+      stmt.setString(6, "fairplay-engine");
+      stmt.setInt(7, 1);
+      stmt.setNull(8, java.sql.Types.INTEGER);
+      stmt.setString(9, null);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static L116ForensicsModels.ForensicsReport buildSampleL116Report(String subjectAcc) {
+    return new L116ForensicsModels.ForensicsReport(
+        42,
+        5,
+        8,
+        1,
+        List.of(
+            new L116ForensicsModels.StarHubHit(
+                "mule_third_party_99", 18, 2, 9.0, 0.85, 0.25, 5_000_000L, 400_000L, 0.92, List.of(subjectAcc))),
+        List.of(
+            new L116ForensicsModels.WashCycleHit(
+                List.of(subjectAcc, "mule_third_party_99"), List.of(9001L, 9002L), 2, 120_000L, 500_000L, 520_000L, 0.96, 0.88)),
+        List.of(
+            new L116ForensicsModels.AuctionOutlierHit(
+                9003L, 1_735_560_002_000L, subjectAcc, "mule_third_party_99", "junk_item_01", 77L, 2_000_000L, 1000.0, 100.0, 2000.0, 19.0, true, 0.95)),
+        List.of(
+            new L116ForensicsModels.AccountTaintResult(
+                subjectAcc, 0.78, 2_000_000.0, 2_560_000.0, 1, List.of("AUCTION_OUTLIER"))),
+        new L116ForensicsModels.EvidenceSubgraph(List.of(), List.of()));
+  }
+
+  private static L117ForensicReport buildSampleL117Report(long baseMs) {
+    return new L117ForensicReport(
+        120,
+        118,
+        2,
+        1.002,
+        0.999,
+        1.005,
+        3.4,
+        List.of(
+            new L117ForensicReport.AnomalySegment(
+                L117ForensicReport.AnomalyType.MICRO_SPEED_HACK,
+                baseMs + 500L,
+                baseMs + 2500L,
+                10,
+                25,
+                1.85,
+                1.72,
+                1.98,
+                3.4,
+                0.96,
+                List.of(10, 11, 12))));
+  }
+
+  private static List<L118OutlierVerdict> buildSampleL118Verdicts(long owner) {
+    return List.of(
+        new L118OutlierVerdict(
+            "run-l118-01",
+            owner,
+            new L118StageClearSample_PR1487.BucketKey("stage_401", "MYTHIC", "WARRIOR", 8),
+            9200L,
+            15000L,
+            -4.8,
+            5.1,
+            -2.1,
+            0.0002,
+            1.45,
+            1.32,
+            true,
+            true,
+            Set.of(
+                L118OutlierVerdict.FlagReason.PHYSICAL_TRAVERSAL_BREACH,
+                L118OutlierVerdict.FlagReason.ROBUST_DPS_OUTLIER)));
+  }
+
+  private static List<L119ForensicsModels.BotClusterReport> buildSampleL119Reports(String subjectAcc) {
+    return List.of(
+        new L119ForensicsModels.BotClusterReport(
+            "CLUSTER-L119-01",
+            List.of(subjectAcc, "studio_peer_bot_02", "studio_peer_bot_03"),
+            0.94,
+            List.of(new L119ForensicsModels.SyncEvidencePair(subjectAcc, "studio_peer_bot_02", 14, 18.5, 0.96, 0.91)),
+            Map.of("syncRatio", 0.91, "avgBotLikelihood", 0.89)));
+  }
+
+  private static ForensicsExtensionsInput buildShuffledMetricsInput(ForensicsExtensionsInput orig) {
+    ExtensionSlice s116 = orig.l116RmtGraph();
+    Map<String, Object> reversedMetrics = new LinkedHashMap<>();
+    List<String> keys = new java.util.ArrayList<>(s116.metrics().keySet());
+    java.util.Collections.reverse(keys);
+    for (String k : keys) {
+      reversedMetrics.put(k, s116.metrics().get(k));
+    }
+    ExtensionSlice shuffled116 =
+        ExtensionSlice.present(
+            s116.engineId(), s116.capturedAtMs(), s116.summary(), reversedMetrics, s116.findings());
+    return new ForensicsExtensionsInput(
+        shuffled116, orig.l117Kinematics(), orig.l118DungeonStats(), orig.l119StudioCluster());
   }
 
   private static Map<String, Object> buildSampleSections(boolean reverseOrder) {
