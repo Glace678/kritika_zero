@@ -20,8 +20,11 @@ import org.jfzr.physics.Vec;
  * sealed doors. Always active regardless of global P9 physics flags.
  */
 public final class L016SecretRoomBarrierRegistry {
-  /** Player collision hull half-extents aligned with {@code ServerPhysicsWorld.HULL}. */
-  public static final Vec HULL = new Vec(0.2, 0.35, 0.2);
+  /**
+   * Player collision hull half-extents unified with {@link
+   * L016SecretRoomEngine#DEFAULT_PLAYER_HALF_EXTENT} and {@code ServerPhysicsWorld.HULL}.
+   */
+  public static final Vec HULL = L016SecretRoomEngine.DEFAULT_PLAYER_HALF_EXTENT;
 
   public static final String DEFAULT_STAGE_ID = "L016_SecretVault";
   public static final String DEFAULT_SECTOR_ID = "Sector_Secret_01";

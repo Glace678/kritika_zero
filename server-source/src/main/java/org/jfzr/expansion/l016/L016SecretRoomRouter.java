@@ -18,7 +18,13 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
-/** Route registration and lifecycle binding entrypoint for the L016 secret-room expansion. */
+/**
+ * Route registration and lifecycle binding entrypoint for the L016 secret-room expansion.
+ *
+ * @deprecated Uses non-native prototype opcodes {@code 0xF971}/{@code 0xF972} and UTF-8 framing.
+ *     Use {@link L016ExpansionModule} and {@link L016SecretRoomEngine} instead.
+ */
+@Deprecated(forRemoval = true)
 public final class L016SecretRoomRouter {
   public static final int OP_C2S_TRIGGER_SECRET_DOOR = 0xF971;
   public static final int OP_C2S_OPEN_SECRET_CHEST = 0xF972;

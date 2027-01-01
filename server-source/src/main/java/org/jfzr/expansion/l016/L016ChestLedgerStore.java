@@ -13,7 +13,13 @@ import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
-/** SQLite idempotent ledger store backing secret-room chest claims across process restarts. */
+/**
+ * SQLite idempotent ledger store backing secret-room chest claims across process restarts.
+ *
+ * @deprecated Table {@code l016_secret_chest_ledger} is retired from production wiring. Use {@link
+ *     L016ChestLootLedger} ({@code l016_secret_egg_claims}, {@code l016_chest_drop_items}) instead.
+ */
+@Deprecated(forRemoval = true)
 public final class L016ChestLedgerStore {
   public static final String TABLE_NAME = "l016_secret_chest_ledger";
 

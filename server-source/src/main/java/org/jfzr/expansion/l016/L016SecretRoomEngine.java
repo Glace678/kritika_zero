@@ -25,7 +25,14 @@ import org.jfzr.session.Session;
 
 /** Unified coordinator for the 4 L016 secret room and easter egg gameplay loops. */
 public final class L016SecretRoomEngine {
-  private static final Vec PLAYER_HALF_EXTENT = new Vec(12.0, 40.0, 12.0);
+  /**
+   * Unified player collision hull half-extents (world units, aligned with {@code
+   * ServerPhysicsWorld.HULL} and {@link L016SecretRoomBarrierRegistry#HULL}). Can be overridden per
+   * engine instance via constructor or system property {@code jfzr.l016.playerHalfExtent}
+   * ({@code x,y,z}).
+   */
+  public static final Vec DEFAULT_PLAYER_HALF_EXTENT = new Vec(0.2, 0.35, 0.2);
+
   private static final String EVENT_PLATE = "PLATE_DOOR";
   private static final String EVENT_STATUE = "STATUE_GATE";
   private static final String EVENT_INTRUSION = "INTRUSION_SPAWN";
@@ -54,14 +61,24 @@ public final class L016SecretRoomEngine {
   private final L016StageEasterEggCatalog catalog;
   private final L016SharedRunState runState;
   private final L016ChestLootLedger ledger;
+  private final Vec playerHalfExtent;
 
   public L016SecretRoomEngine(
       L016StageEasterEggCatalog catalog,
       L016SharedRunState runState,
       L016ChestLootLedger ledger) {
+    this(catalog, runState, ledger, configuredPlayerHalfExtent());
+  }
+
+  public L016SecretRoomEngine(
+      L016StageEasterEggCatalog catalog,
+      L016SharedRunState runState,
+      L016ChestLootLedger ledger,
+      Vec playerHalfExtent) {
     this.catalog = Objects.requireNonNull(catalog, "catalog");
     this.runState = Objects.requireNonNull(runState, "runState");
     this.ledger = Objects.requireNonNull(ledger, "ledger");
+    this.playerHalfExtent = validateHalfExtent(playerHalfExtent);
   }
 
   public static L016SecretRoomEngine createOffline() {
@@ -77,6 +94,52 @@ public final class L016SecretRoomEngine {
 
   public L016SharedRunState runState() {
     return runState;
+  }
+
+  public Vec playerHalfExtent() {
+    return playerHalfExtent;
+  }
+
+  public boolean isPressurePlateEvent(String stageId, String sectorId, String eventId) {
+    return catalog.hasPressurePlateEvent(stageId, sectorId, eventId);
+  }
+
+  private static Vec configuredPlayerHalfExtent() {
+    String raw = System.getProperty("jfzr.l016.playerHalfExtent");
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_PLAYER_HALF_EXTENT;
+    }
+    String[] parts = raw.trim().split(",");
+    if (parts.length != 3) {
+      return DEFAULT_PLAYER_HALF_EXTENT;
+    }
+    try {
+      Vec parsed =
+          new Vec(
+              Double.parseDouble(parts[0].trim()),
+              Double.parseDouble(parts[1].trim()),
+              Double.parseDouble(parts[2].trim()));
+      return isValidHalfExtent(parsed) ? parsed : DEFAULT_PLAYER_HALF_EXTENT;
+    } catch (NumberFormatException ignored) {
+      return DEFAULT_PLAYER_HALF_EXTENT;
+    }
+  }
+
+  private static Vec validateHalfExtent(Vec extent) {
+    Objects.requireNonNull(extent, "playerHalfExtent");
+    if (!isValidHalfExtent(extent)) {
+      throw new IllegalArgumentException("playerHalfExtent components must be finite and positive");
+    }
+    return extent;
+  }
+
+  private static boolean isValidHalfExtent(Vec extent) {
+    return Double.isFinite(extent.x())
+        && Double.isFinite(extent.y())
+        && Double.isFinite(extent.z())
+        && extent.x() > 0.0
+        && extent.y() > 0.0
+        && extent.z() > 0.0;
   }
 
   public EngineResult onVerifiedPosition(
@@ -380,7 +443,7 @@ public final class L016SecretRoomEngine {
     }
     Vec origin = new Vec(fromX, fromY, fromZ);
     Vec delta = new Vec((double) toX - fromX, (double) toY - fromY, (double) toZ - fromZ);
-    return SweptColliderCCD.first(origin, delta, PLAYER_HALF_EXTENT, activeBlockers) != null;
+    return SweptColliderCCD.first(origin, delta, playerHalfExtent, activeBlockers) != null;
   }
 
   private void recordEventIfDbPresent(
