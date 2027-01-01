@@ -64,8 +64,8 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1337 {
         // Attacker soft-deletes TrollMain and switches to TrollAlt
         st.execute("UPDATE game_character SET delete_at = '2026-12-31T00:00:00' WHERE id = 20");
         check(
-            !FriendLedger.isBlockedBetweenAccounts(conn, 100L, 200L),
-            "repro VULN-C03: legacy FriendLedger is bypassed after soft delete");
+            FriendLedger.isBlockedBetweenAccounts(conn, 100L, 200L),
+            "fixed VULN-C03: FriendLedger still blocks account after soft delete");
         check(
             L074_IdentityLifecycleGuard.isBlockedBetweenAccountsIgnoreSoftDelete(db, 100L, 200L),
             "guard VULN-C03: account block still holds for alt after blocked char soft delete");
@@ -90,6 +90,7 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1337 {
         // Case B: oldName=FRIEND collides with newName=BLOCKED -> must stay BLOCKED
         // Case C: bidirectional conflict (char 10 blocks oldName while char 20 blocks Victim)
         // Case D: non-colliding rename preserves original relation_type
+        // Case E: BEST_FRIEND rows are never downgraded or renamed
         st.execute(
             "INSERT INTO p12_friend_relation(character_id, target_name, relation_type, memo, updated_at) VALUES "
                 + "(10, 'TrollOld', 'BLOCKED', 'blocked-note', 1000), "
@@ -97,6 +98,9 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1337 {
                 + "(11, 'TrollOld', 'FRIEND', 'friend-note', 1000), "
                 + "(11, 'FriendlyAlias', 'BLOCKED', 'blocked-note', 1000), "
                 + "(12, 'TrollOld', 'BLOCKED', 'solo-block', 1000), "
+                + "(13, 'TrollOld', 'BEST_FRIEND', 'login-ref', 1000), "
+                + "(14, 'TrollOld', 'BLOCKED', 'blocked-note', 1000), "
+                + "(14, 'FriendlyAlias', 'BEST_FRIEND', 'best-ref', 1000), "
                 + "(20, 'VictimMain', 'BLOCKED', 'reverse-block', 1000)");
 
         int merged =
@@ -119,6 +123,12 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1337 {
         check(
             "BLOCKED".equals(queryRelationType(conn, 12, "FriendlyAlias")),
             "guard VULN-C04 Case D: non-colliding BLOCKED row must rename cleanly");
+        check(
+            "BEST_FRIEND".equals(queryRelationType(conn, 13, "TrollOld")),
+            "guard VULN-C04 Case E: non-colliding BEST_FRIEND row must remain untouched");
+        check(
+            "BEST_FRIEND".equals(queryRelationType(conn, 14, "FriendlyAlias")),
+            "guard VULN-C04 Case E: colliding BEST_FRIEND target must not be downgraded");
         check(
             "BLOCKED".equals(queryRelationType(conn, 20, "VictimMain")),
             "guard VULN-C04 Case C: reverse-direction BLOCKED row must remain intact");
@@ -170,6 +180,9 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1337 {
         check(
             L074_IdentityLifecycleGuard.isBlockedBetweenAccountsIgnoreSoftDelete(db, 100L, 200L),
             "guard VULN-C05: block must continue on TrollAlt after 72h purge");
+        check(
+            FriendLedger.isBlockedBetweenAccounts(conn, 100L, 200L),
+            "wired VULN-C05: FriendLedger must read block anchor after 72h purge");
 
         // 3) Even with 0 remaining active characters on account 200, mute & block still hold
         st.execute("DELETE FROM game_character WHERE id = 21");

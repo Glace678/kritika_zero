@@ -21,6 +21,7 @@ import org.jfzr.data.Database;
 import org.jfzr.economy.EscrowGuard;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.redteam.guards.L074_IdentityLifecycleGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -664,9 +665,10 @@ public final class CharacterDao {
       if (TradeModels.tableExists(connection, "track2_mail")) {
         MailService.returnUnclaimedPlayerMailForCharacter(connection, row.id());
       }
+      L074_IdentityLifecycleGuard.snapshotBeforePurge(connection, row.id(), row.accountId());
       delete.setLong(1, row.id());
       delete.setLong(2, row.accountId());
-      delete.setString(3, nowText);
+      delete.setString(3, row.deleteAt());
       int removed = delete.executeUpdate();
       tx.execute("RELEASE SAVEPOINT sp_purge_char");
       return removed;

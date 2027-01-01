@@ -17,6 +17,7 @@ import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.redteam.guards.L074_IdentityLifecycleGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -371,28 +372,32 @@ final class ChatAudience {
     if (ServerTuning.silenced(db, ownerCharId)) {
       return true;
     }
-    if (db == null) {
+    if (db == null || ownerCharId <= 0) {
       return false;
     }
-    String sql =
-        "SELECT 1 FROM game_character owner_ch "
-            + "JOIN game_character sibling ON sibling.account_id = owner_ch.account_id "
-            + "JOIN p9_character_mutes m ON m.character_id = sibling.id "
-            + "WHERE owner_ch.id = ? AND m.mute_until > ? LIMIT 1";
     try (Connection conn = db.open()) {
-      if (!tableExists(conn, "p9_character_mutes")) {
+      if (!tableExists(conn, "game_character")) {
         return false;
       }
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, ownerCharId);
-        ps.setLong(2, AdminSupport.now());
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next();
-        }
+      long accountId = resolveAccountId(conn, ownerCharId);
+      if (accountId <= 0L) {
+        return false;
       }
+      return L074_IdentityLifecycleGuard.isAccountSilencedWithAnchors(
+          conn, accountId, AdminSupport.now());
     } catch (SQLException ex) {
       log.warn("[Chat] Mute lookup failed for char={}: {}", ownerCharId, ex.getMessage());
       return true;
+    }
+  }
+
+  private static long resolveAccountId(Connection conn, int charId) throws SQLException {
+    String sql = "SELECT account_id FROM game_character WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
