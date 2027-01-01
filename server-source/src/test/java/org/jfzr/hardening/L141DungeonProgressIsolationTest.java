@@ -21,6 +21,7 @@ import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.redteam.guards.L084_SessionEntryLockGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.StageRoom;
@@ -229,8 +230,86 @@ public final class L141DungeonProgressIsolationTest {
     check(overflowRejected, "next() at Integer.MAX_VALUE must throw IllegalStateException");
   }
 
+  private static void seedRunState(Session session, String sector, int loadRound) {
+    session.clearedSectors().add("Stage_Test/" + sector);
+    session.waveAckCount(0, 3);
+    session.pendingLoadEndBody(new byte[] {1, 2, 3});
+    session.pendingReopenGate("GateA");
+    session.pendingSectorName(sector);
+    session.pendingSectorTail(new int[] {7, 8});
+    session.pendingSpawnBodies(List.of(new byte[] {9}));
+    session.monsterDeathOpenedDoor(true);
+    session.changeSectorLoadEndSent(true);
+    session.availableAllScanned(true);
+    session.loadRound(loadRound);
+    session.gate().open("seed-" + sector);
+    session.gate().intercept(0xF704, new byte[] {4, 5});
+  }
+
+  private static void assertRunStateCleared(Session session, String label) {
+    check(session.clearedSectors().isEmpty(), label + ": clearedSectors must be cleared");
+    check(session.waveAckCount(0) == 0, label + ": waveAckCounts must be cleared");
+    check(session.pendingLoadEndBody() == null, label + ": pendingLoadEndBody must be cleared");
+    check(session.pendingReopenGate() == null, label + ": pendingReopenGate must be cleared");
+    check(session.pendingSectorName() == null, label + ": pendingSectorName must be cleared");
+    check(session.pendingSectorTail() == null, label + ": pendingSectorTail must be cleared");
+    check(session.pendingSpawnBodies() == null, label + ": pendingSpawnBodies must be cleared");
+    check(!session.monsterDeathOpenedDoor(), label + ": monsterDeathOpenedDoor must be cleared");
+    check(!session.changeSectorLoadEndSent(), label + ": changeSectorLoadEndSent must be cleared");
+    check(!session.availableAllScanned(), label + ": availableAllScanned must be cleared");
+    check(session.loadRound() == 0, label + ": loadRound must be reset to 0");
+    check(!session.gate().isOpen(), label + ": gate must be discarded");
+    check(session.gate().bufferedFrames() == 0, label + ": gate buffers must be cleared");
+  }
+
+  private static void testNullInitPreservesStateWhileChangeAndClearReset() {
+    Session session = new Session("l141-null-init", null, Stage.GAME);
+    seedRunState(session, "Sector02", 4);
+
+    session.dungeonRunId(null);
+    session.dungeonRunId("run-1");
+    check("run-1".equals(session.dungeonRunId()), "null->run-1: dungeonRunId must update");
+    check("Sector02".equals(session.pendingSectorName()), "null->run-1: pendingSectorName must be preserved");
+    check(session.clearedSectors().contains("Stage_Test/Sector02"), "null->run-1: clearedSectors must be preserved");
+    check(session.loadRound() == 4, "null->run-1: loadRound must be preserved");
+    check(session.waveAckCount(0) == 3, "null->run-1: waveAckCount must be preserved");
+    check(session.gate().isOpen() && session.gate().bufferedFrames() == 1, "null->run-1: gate must be preserved");
+
+    session.dungeonRunId("run-2");
+    check("run-2".equals(session.dungeonRunId()), "run-1->run-2: dungeonRunId must update");
+    assertRunStateCleared(session, "run-1->run-2");
+
+    seedRunState(session, "Sector03", 5);
+    session.dungeonRunId(null);
+    check(session.dungeonRunId() == null, "run-2->null: dungeonRunId must be cleared");
+    assertRunStateCleared(session, "run-2->null");
+  }
+
+  private static void testL084SnapshotRestoreFromNullPreservesLoadRound() {
+    Session source = new Session("l141-l084-src", null, Stage.GAME);
+    source.characterId(42);
+    source.dungeonRunId("run-restored");
+    source.loadRound(6);
+    source.pendingSectorName("Sector04");
+    source.clearedSectors().add("Stage_Test/Sector01");
+    L084_SessionEntryLockGuard.SessionSnapshot snapshot =
+        L084_SessionEntryLockGuard.SessionSnapshot.capture(source);
+
+    Session target = new Session("l141-l084-dst", null, Stage.GAME);
+    target.characterId(42);
+    check(target.dungeonRunId() == null, "target should start with null dungeonRunId");
+    snapshot.restore(target);
+
+    check("run-restored".equals(target.dungeonRunId()), "restore: dungeonRunId mismatch");
+    check(target.loadRound() == 6, "restore from null dungeonRunId must preserve loadRound");
+    check("Sector04".equals(target.pendingSectorName()), "restore: pendingSectorName mismatch");
+    check(target.clearedSectors().contains("Stage_Test/Sector01"), "restore: clearedSectors mismatch");
+  }
+
   public static void main(String[] args) throws Exception {
     testDungeonRunIdSwitchResetsRunState();
+    testNullInitPreservesStateWhileChangeAndClearReset();
+    testL084SnapshotRestoreFromNullPreservesLoadRound();
     testVolatileFieldsOnSessionDungeonProgress();
     testEntryStateSnapshotRestoreOrderCompatibility();
     testStageInstanceIdMonotonicAndWaveSerialsRetireOffline();
