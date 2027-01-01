@@ -77,40 +77,60 @@ final class TradeSettlements {
     }
     boolean legacyUnversioned = expectedVersion == VERSION_LEGACY;
     TradeEscrowState[] locked = new TradeEscrowState[1];
-    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      boolean confirmable = "OPEN".equals(existing.status()) || "ESCROW".equals(existing.status());
-      if (!isParticipant(existing, partyId) || !confirmable || existing.partnerId() < 1) {
-        overrides.put("Result", 1);
-        return existing;
-      }
-      if (!legacyUnversioned && TradeEscrowBook.currentVersion(id) != expectedVersion) {
-        overrides.put("Result", 1);
-        return existing;
-      }
-      long remainingMs = remainingCooldownMs(id, legacyUnversioned);
-      if (remainingMs > 0L) {
-        overrides.put("Result", 1);
-        overrides.put("CooldownMs", remainingMs);
-        return existing;
-      }
-      TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
-      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
-      String snapshotHash = computeSnapshotHashForLock(stateDao, existing, QUANTITIES.get(id));
-      if (snapshotHash == null) {
-        overrides.put("Result", 1);
-        return existing;
-      }
-      LOCKED_SNAPSHOT_HASH.put(id, snapshotHash);
-      FIRST_APPROVER.put(id, partyId);
-      TradeEscrowBook.bumpVersion(id);
-      locked[0] = nextLocked;
-      return nextLocked;
-    });
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> tryLockForFirstConfirm(
+        stateDao, id, existing, partyId, expectedVersion, legacyUnversioned, overrides, locked));
     if (locked[0] == null) {
       overrides.putIfAbsent("Result", 1);
       return;
     }
     overrides.put("Confirmer", actorName);
+  }
+
+  private static TradeEscrowState tryLockForFirstConfirm(P12WaveStateDao stateDao, String id,
+      TradeEscrowState existing, int partyId, int expectedVersion, boolean legacyUnversioned,
+      Map<String, Object> overrides, TradeEscrowState[] locked) {
+    boolean confirmable = "OPEN".equals(existing.status()) || "ESCROW".equals(existing.status());
+    if (!isParticipant(existing, partyId) || !confirmable || existing.partnerId() < 1) {
+      overrides.put("Result", 1);
+      return existing;
+    }
+    if (!legacyUnversioned && TradeEscrowBook.currentVersion(id) != expectedVersion) {
+      overrides.put("Result", 1);
+      return existing;
+    }
+    long remainingMs = remainingCooldownMs(id, legacyUnversioned);
+    if (remainingMs > 0L) {
+      overrides.put("Result", 1);
+      overrides.put("CooldownMs", remainingMs);
+      return existing;
+    }
+    String snapshotHash = computeSnapshotHashForLock(stateDao, existing, QUANTITIES.get(id));
+    if (snapshotHash == null || snapshotHash.isBlank()) {
+      overrides.put("Result", 1);
+      return existing;
+    }
+    TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
+    if (!persistLockedEscrow(stateDao, nextLocked)) {
+      overrides.put("Result", 1);
+      return existing;
+    }
+    LOCKED_SNAPSHOT_HASH.put(id, snapshotHash);
+    FIRST_APPROVER.put(id, partyId);
+    TradeEscrowBook.bumpVersion(id);
+    locked[0] = nextLocked;
+    return nextLocked;
+  }
+
+  private static boolean persistLockedEscrow(
+      P12WaveStateDao stateDao, TradeEscrowState nextLocked) {
+    try {
+      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
+      return true;
+    } catch (RuntimeException failure) {
+      log.warn("[trade] failed to persist LOCKED escrow trade={}: {}",
+          nextLocked.tradeId(), failure.getMessage());
+      return false;
+    }
   }
 
   private static void handleCancel(P12WaveStateDao stateDao, String tradeId,
