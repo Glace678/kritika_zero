@@ -76,3 +76,6 @@ PetInstance 的出生、成长、外形、天赋、状态百分比和召唤标�
 
 ### 旧背包首次启动即能按槽位查询
 EquipmentMigration 在槽位字段齐全时安装四列索引；旧存档的 tab 要到 FeatureStorageLayout 才补上，因此后者从同一次列检查得到完整字段后也调用同一索引定义。不要提前虚构页签，也不应让玩家重启两遍才出现索引。LegacySaveMigrationMatrixTest 统一覆盖十代存档与两个独立背包夹具；L124LegacySchemaCompatMatrixTest 保留装备耐久缺列的独立契约。
+
+### 消耗品来源与旧存档回归入口
+当前保留原有生产解析器，不以孤立组件耗时替代同机整机数据。已有定义也不等于来源可不做完整校验。 有管理员覆盖且后半段损坏的 UTF-8 BOM / UTF-16LE XML 不能写下迁移完成标记。python server-source/test.py --suite legacy-saves --resource-root [资源根] 在隔离 SQLite 中跑装备耐久、十代存档、背包两次启动；默认 recovery 及其网络选项不变。

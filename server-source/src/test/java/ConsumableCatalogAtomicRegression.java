@@ -24,6 +24,12 @@ public final class ConsumableCatalogAtomicRegression {
     try (var connection = DriverManager.getConnection("jdbc:sqlite::memory:");
         var sql = connection.createStatement()) {
       prepare(sql);
+      if (mode.equals("covered-xml")) {
+        require(importAndCommit(connection, sql, root), "initial seed failed");
+        checkCoveredSources(connection, sql, root);
+        System.out.println("PASS populated consumables: two encodings, late XML errors, retry");
+        return;
+      }
       if (!mode.equals("normal")) {
         String trigger = failureTrigger(mode);
         sql.execute(trigger);
@@ -38,6 +44,30 @@ public final class ConsumableCatalogAtomicRegression {
       require(importAndCommit(connection, sql, root), "normal import or retry failed");
       verifyComplete(sql);
       System.out.println("PASS ordinary consumable catalog atomic " + mode);
+    } finally {
+      for (String name : List.of("items.xml", "other.xml", "pack.xml")) {
+        Files.deleteIfExists(root.resolve(name));
+      }
+      Files.deleteIfExists(root);
+    }
+  }
+
+  private static void checkCoveredSources(Connection connection, Statement sql, Path root) throws Exception {
+    for (String name : List.of("items.xml", "pack.xml")) {
+      Path file = root.resolve(name);
+      String original = Files.readString(file);
+      var charset = name.equals("items.xml") ? java.nio.charset.StandardCharsets.UTF_8
+          : java.nio.charset.StandardCharsets.UTF_16LE;
+      sql.execute("DELETE FROM gameplay_import_state");
+      Files.writeString(file, "\ufeff" + original + "<unfinished>", charset);
+      require(!importAndCommit(connection, sql, root, org.xml.sax.SAXParseException.class),
+          "fully populated catalog accepted an unfinished XML tail: " + name);
+      require(count(sql, "gameplay_import_state") == 0, "failed XML issued an import receipt");
+      require(count(sql, "consumable_item_definition") == 2
+          && count(sql, "consumable_package_definition") == 2, "a failed covered source changed rows");
+      Files.writeString(file, "\ufeff" + original, charset);
+      require(importAndCommit(connection, sql, root), "valid covered source did not recover: " + name);
+      verifyComplete(sql);
     }
   }
 
@@ -97,6 +127,11 @@ public final class ConsumableCatalogAtomicRegression {
   }
 
   private static boolean importAndCommit(Connection connection, Statement sql, Path root) throws Exception {
+    return importAndCommit(connection, sql, root, SQLException.class);
+  }
+
+  private static boolean importAndCommit(Connection connection, Statement sql, Path root,
+      Class<? extends Exception> expected) throws Exception {
     var entry = org.jfzr.data.ConsumableMigration.class.getDeclaredMethod(
         "importCanonicalConsumables", Connection.class, Statement.class, Path.class);
     entry.setAccessible(true);
@@ -107,7 +142,7 @@ public final class ConsumableCatalogAtomicRegression {
       return true;
     } catch (InvocationTargetException failure) {
       connection.rollback();
-      require(failure.getCause() instanceof SQLException, "unexpected ordinary static failure");
+      require(expected.isInstance(failure.getCause()), "unexpected static failure: " + failure.getCause());
       return false;
     } finally {
       connection.setAutoCommit(true);

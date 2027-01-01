@@ -27,7 +27,13 @@ def resolve_resource_root(cli_root):
     raise SystemExit("Cannot find Common/Script/Formula; set JFZR_RESOURCE_ROOT or pass --resource-root")
 
 
-def compile_recovery_test(build_dir):
+RECOVERY = ("RecoveryRegression",)
+LEGACY_SAVES = (
+    "org.jfzr.contract.L124LegacySchemaCompatMatrixTest",
+    "org.jfzr.contract.LegacySaveMigrationMatrixTest",
+)
+
+def compile_tests(build_dir, names):
     java = build_mod.find_java()
     if not java:
         raise SystemExit("Java 21+ runtime is required")
@@ -40,39 +46,22 @@ def compile_recovery_test(build_dir):
     out.mkdir(parents=True, exist_ok=True)
     server_jar = build_dir / "server.jar"
     cp = os.pathsep.join([str(server_jar), build_mod.lib_classpath()])
-    test_src = str(ROOT / "src/test/java/RecoveryRegression.java")
+    test_root = ROOT / "src/test/java"
+    sources = [str(test_root / (name.replace(".", "/") + ".java")) for name in names]
     if javac:
-        subprocess.run(
-            [javac, "--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", str(out), test_src],
-            check=True,
-        )
+        compiler = [javac]
     else:
-        subprocess.run(
-            [
-                java,
-                "-Xmx512m",
-                "-Dfile.encoding=UTF-8",
-                "-jar",
-                ecj,
-                "--release",
-                "21",
-                "-encoding",
-                "UTF-8",
-                "-nowarn",
-                "-cp",
-                cp,
-                "-d",
-                str(out),
-                test_src,
-            ],
-            check=True,
-        )
+        compiler = [java, "-Xmx512m", "-Dfile.encoding=UTF-8", "-jar", ecj, "-nowarn"]
+    arguments = ["--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", str(out)]
+    subprocess.run([*compiler, *arguments, *sources], check=True)
 
     return java, out, server_jar, cp
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--suite", choices=("recovery", "legacy-saves"), default="recovery",
+                    help="Run the normal recovery smoke or isolated, two-start SQLite save migrations")
     ap.add_argument("--build-dir", default=str(ROOT / "build"))
     ap.add_argument("--resource-root", default=None)
     ap.add_argument("--skip-probes", action="store_true")
@@ -83,13 +72,20 @@ def main():
     build_dir = Path(args.build_dir).resolve()
     subprocess.run([sys.executable, "build.py", "--build-dir", str(build_dir)], check=True)
 
-    java, out, server_jar, cp = compile_recovery_test(build_dir)
+    names = LEGACY_SAVES if args.suite == "legacy-saves" else RECOVERY
+    java, out, server_jar, cp = compile_tests(build_dir, names)
     res_root = resolve_resource_root(args.resource_root)
-    subprocess.run(
-        [java, "-Xmx256m", "-cp", os.pathsep.join([str(out), cp]), "RecoveryRegression", str(res_root)],
-        check=True,
-        timeout=20,
-    )
+    paths = [str(out), cp]
+    if args.suite == "legacy-saves":
+        paths.append(str(ROOT / "src/test/resources"))
+    java_args = [java, "-Xmx256m", "-cp", os.pathsep.join(paths)]
+    if args.suite == "legacy-saves":
+        # The durability fixture accepts an optional work directory, not a resource directory.
+        subprocess.run([*java_args, LEGACY_SAVES[0]], check=True, timeout=30)
+        subprocess.run([*java_args, LEGACY_SAVES[1], str(res_root)], check=True, timeout=45)
+        print("Legacy SQLite saves passed; expected missing-input diagnoses are listed above.")
+        return
+    subprocess.run([*java_args, RECOVERY[0], str(res_root)], check=True, timeout=20)
 
     (ROOT / "test-run").mkdir(exist_ok=True)
     has_db = (ROOT / "test-run/data/jfzr.db").is_file() or (ROOT.parent / "data/jfzr.db").is_file()
