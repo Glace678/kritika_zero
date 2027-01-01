@@ -45,26 +45,30 @@ public final class L120PiiRedactor {
         throw new IllegalArgumentException("caseId must not be blank");
       }
       caseId = caseId.trim();
-      salt = (salt == null || salt.isBlank()) ? caseId : salt.trim();
-      subjectAccountId = subjectAccountId == null ? "" : subjectAccountId.trim();
       mode = Objects.requireNonNull(mode, "mode");
+      String trimmedSalt = salt == null ? "" : salt.trim();
+      if (mode == RedactionMode.APPEAL_REDACTED) {
+        if (trimmedSalt.isEmpty()) {
+          throw new IllegalArgumentException("salt must not be blank in APPEAL_REDACTED mode");
+        }
+        if (trimmedSalt.equals(caseId)) {
+          throw new IllegalArgumentException(
+              "salt must not equal public caseId in APPEAL_REDACTED mode");
+        }
+      }
+      salt = trimmedSalt;
+      subjectAccountId = subjectAccountId == null ? "" : subjectAccountId.trim();
     }
 
     public static RedactionContext internalFull(
         String caseId, String subjectAccountId, long subjectCharacterId) {
       return new RedactionContext(
-          caseId, caseId, subjectAccountId, subjectCharacterId, RedactionMode.INTERNAL_FULL, false);
+          caseId, "", subjectAccountId, subjectCharacterId, RedactionMode.INTERNAL_FULL, false);
     }
 
     public static RedactionContext appealRedacted(
-        String caseId, String subjectAccountId, long subjectCharacterId) {
-      return new RedactionContext(
-          caseId,
-          caseId,
-          subjectAccountId,
-          subjectCharacterId,
-          RedactionMode.APPEAL_REDACTED,
-          false);
+        String caseId, String salt, String subjectAccountId, long subjectCharacterId) {
+      return appealRedacted(caseId, salt, subjectAccountId, subjectCharacterId, false);
     }
 
     public static RedactionContext appealRedacted(
@@ -127,6 +131,10 @@ public final class L120PiiRedactor {
           "memberCharacterIds",
           "counterpartyCharacterIds");
 
+  private static final Set<String> ACTOR_FIELD_KEYS = Set.of("actor");
+
+  private static final Set<String> SYSTEM_ACTOR_IDS = Set.of("system");
+
   private L120PiiRedactor() {}
 
   public static RedactionResult redact(
@@ -166,6 +174,19 @@ public final class L120PiiRedactor {
     return "redacted_player_" + hash.substring(0, 16);
   }
 
+  public static String pseudonymizeActor(String caseSalt, String rawActor) {
+    String normalized = rawActor == null ? "" : rawActor.trim().toLowerCase(Locale.ROOT);
+    String hash = sha256Hex("l120-actor:" + caseSalt + ":" + normalized);
+    return "redacted_actor_" + hash.substring(0, 16);
+  }
+
+  public static String pseudonymizeTarget(String caseSalt, String targetType, String rawTarget) {
+    String normType = targetType == null ? "" : targetType.trim().toLowerCase(Locale.ROOT);
+    String normVal = rawTarget == null ? "" : rawTarget.trim().toLowerCase(Locale.ROOT);
+    String hash = sha256Hex("l120-target:" + normType + ":" + caseSalt + ":" + normVal);
+    return "redacted_target_" + hash.substring(0, 16);
+  }
+
   public static String normalizeIp(String raw) {
     return L120IpNormalizer.normalizeIp(raw);
   }
@@ -193,6 +214,9 @@ public final class L120PiiRedactor {
     }
     if (CHARACTER_FIELD_KEYS.contains(key)) {
       return redactCharacterScalar(value, ctx, counter);
+    }
+    if (ACTOR_FIELD_KEYS.contains(key)) {
+      return redactActorScalar(value, ctx, counter);
     }
     if (value instanceof String text) {
       return redactFreeText(text, ctx, unrelatedIds, counter);
@@ -243,8 +267,27 @@ public final class L120PiiRedactor {
       case "IP" -> redactIpScalar(val, ctx, counter);
       case "ACCOUNT" -> redactAccountScalar(val, ctx, counter);
       case "CHARACTER" -> redactCharacterScalar(val, ctx, counter);
-      default -> val;
+      default -> redactUnknownTargetScalar(targetType, val, ctx, counter);
     };
+  }
+
+  private static Object redactActorScalar(Object value, RedactionContext ctx, int[] counter) {
+    String text = String.valueOf(value).trim();
+    if (text.isEmpty() || SYSTEM_ACTOR_IDS.contains(text.toLowerCase(Locale.ROOT))) {
+      return value;
+    }
+    counter[0]++;
+    return pseudonymizeActor(ctx.salt(), text);
+  }
+
+  private static Object redactUnknownTargetScalar(
+      String targetType, Object value, RedactionContext ctx, int[] counter) {
+    String text = String.valueOf(value).trim();
+    if (text.isEmpty()) {
+      return text;
+    }
+    counter[0]++;
+    return pseudonymizeTarget(ctx.salt(), targetType, text);
   }
 
   private static Object redactIpScalar(Object value, RedactionContext ctx, int[] counter) {

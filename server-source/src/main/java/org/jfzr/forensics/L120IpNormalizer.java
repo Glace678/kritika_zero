@@ -34,11 +34,11 @@ public final class L120IpNormalizer {
     if (lower.startsWith("::ffff:")) {
       String suffix = lower.substring(7);
       if (isIpv4Literal(suffix)) {
-        return suffix;
+        return canonicalizeIpv4(suffix);
       }
     }
     if (isIpv4Literal(lower)) {
-      return lower;
+      return canonicalizeIpv4(lower);
     }
     if (isIpv6Literal(lower)) {
       return canonicalizeIpv6(lower);
@@ -95,9 +95,13 @@ public final class L120IpNormalizer {
     StringBuilder out = new StringBuilder();
     while (matcher.find()) {
       String token = matcher.group();
-      String stripped = stripBracketsAndZone(token);
+      int bodyEnd = trimTrailingPunctuationIndex(token);
+      String body = token.substring(0, bodyEnd);
+      String trailing = token.substring(bodyEnd);
+      String stripped = stripBracketsAndZone(body);
       if (isIpv6Literal(stripped)) {
-        matcher.appendReplacement(out, Matcher.quoteReplacement(replacer.apply(token)));
+        matcher.appendReplacement(
+            out, Matcher.quoteReplacement(replacer.apply(body) + trailing));
         changed[0] = true;
       } else {
         matcher.appendReplacement(out, Matcher.quoteReplacement(token));
@@ -105,6 +109,27 @@ public final class L120IpNormalizer {
     }
     matcher.appendTail(out);
     return out.toString();
+  }
+
+  private static int trimTrailingPunctuationIndex(String token) {
+    int end = token.length();
+    while (end > 0) {
+      char last = token.charAt(end - 1);
+      if (last == '.') {
+        end--;
+      } else if (last == ':') {
+        boolean isDoubleColon = end >= 2 && token.charAt(end - 2) == ':';
+        boolean isTripleColon = end >= 3 && token.charAt(end - 3) == ':';
+        if (!isDoubleColon || isTripleColon) {
+          end--;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    return end;
   }
 
   private static String replaceIpv4InText(
@@ -139,15 +164,36 @@ public final class L120IpNormalizer {
     return result;
   }
 
+  private static String canonicalizeIpv4(String ipv4) {
+    String[] parts = ipv4.split("\\.", -1);
+    return Integer.parseInt(parts[0])
+        + "."
+        + Integer.parseInt(parts[1])
+        + "."
+        + Integer.parseInt(parts[2])
+        + "."
+        + Integer.parseInt(parts[3]);
+  }
+
   private static String canonicalizeIpv6(String ipv6) {
+    String normalizedInput = ipv6;
+    if (normalizedInput.contains(".")) {
+      int lastColon = normalizedInput.lastIndexOf(':');
+      if (lastColon >= 0) {
+        String ipv4Part = normalizedInput.substring(lastColon + 1);
+        if (isIpv4Literal(ipv4Part)) {
+          normalizedInput = normalizedInput.substring(0, lastColon + 1) + canonicalizeIpv4(ipv4Part);
+        }
+      }
+    }
     try {
-      InetAddress addr = InetAddress.getByName(ipv6);
+      InetAddress addr = InetAddress.getByName(normalizedInput);
       if (addr instanceof Inet6Address) {
         return addr.getHostAddress().toLowerCase(Locale.ROOT);
       }
       return addr.getHostAddress().toLowerCase(Locale.ROOT);
     } catch (Exception ex) {
-      return ipv6;
+      return normalizedInput;
     }
   }
 
@@ -167,6 +213,9 @@ public final class L120IpNormalizer {
   }
 
   private static boolean isIpv4MappedIpv6(String text, boolean hasDoubleColon) {
+    if (text.startsWith(":") && !text.startsWith("::")) {
+      return false;
+    }
     int lastColon = text.lastIndexOf(':');
     if (lastColon < 0) {
       return false;

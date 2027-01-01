@@ -94,14 +94,24 @@ public final class L120EvidenceBundleExporter {
     return export(evidenceCase, mode).canonicalJson();
   }
 
+  public static String exportJson(
+      EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode, String redactionSalt) {
+    return export(evidenceCase, mode, redactionSalt).canonicalJson();
+  }
+
   public static ExportedBundle export(
       EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode) {
+    return export(evidenceCase, mode, "");
+  }
+
+  public static ExportedBundle export(
+      EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode, String redactionSalt) {
     Objects.requireNonNull(evidenceCase, "evidenceCase");
     Objects.requireNonNull(mode, "mode");
     L120PiiRedactor.RedactionContext ctx =
         new L120PiiRedactor.RedactionContext(
             evidenceCase.caseId(),
-            evidenceCase.caseId(),
+            redactionSalt,
             evidenceCase.subjectAccountId(),
             evidenceCase.subjectCharacterId(),
             mode,
