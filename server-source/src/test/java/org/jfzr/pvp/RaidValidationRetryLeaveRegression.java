@@ -492,11 +492,11 @@ public final class RaidValidationRetryLeaveRegression {
         partyOv);
     check(Integer.valueOf(1).equals(partyOv.get("Result")), "SetRaidParty rejected in IN_PROGRESS");
 
-    // 3) FAILED retry cleans raid_stage_state, raid_kick_vote, is_delayed, logout_time_ms
+    // 3) FAILED retry cleans raid_stage_state & raid_kick_vote, resets online members, preserves delayed flags
     check(RaidInstanceService.advancePhase(dao, guardRaid, 1, 50, "S1") == 2, "guardRaid advanced to phase 2");
     try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
-      st.execute("UPDATE raid_member SET is_delayed=1, logout_time_ms=98765 WHERE raid_serial="
-          + guardRaid + " AND character_id=402");
+      st.execute("UPDATE raid_member SET is_delayed=1, logout_time_ms=98765, member_state=0, damage_dealt=1234 "
+          + "WHERE raid_serial=" + guardRaid + " AND character_id=402");
       st.execute("INSERT OR REPLACE INTO raid_kick_vote("
           + "raid_serial,initiator_id,target_id,yes_voters,no_voters,started_at,expires_at) "
           + "VALUES(" + guardRaid + ",401,402,'401','',1000,999999)");
@@ -516,9 +516,15 @@ public final class RaidValidationRetryLeaveRegression {
         "retry cleared raid_stage_state");
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 0,
         "retry cleared raid_kick_vote");
+    check(queryInt(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + guardRaid
+        + " AND character_id=402") == 1, "retry preserved delayed member is_delayed=1");
+    check(queryInt(dao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + guardRaid
+        + " AND character_id=402") == 98765, "retry preserved delayed member logout_time_ms");
+    check(queryInt(dao, "SELECT damage_dealt FROM raid_member WHERE raid_serial=" + guardRaid
+        + " AND character_id=402") == 0, "retry zeroed delayed member damage_dealt");
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + guardRaid
-        + " AND (is_delayed<>0 OR logout_time_ms<>0)") == 0,
-        "retry cleared is_delayed and logout_time_ms");
+        + " AND character_id=401 AND (is_delayed<>0 OR logout_time_ms<>0 OR member_state<>1 OR damage_dealt<>0)") == 0,
+        "retry reset online leader flags cleanly");
   }
 
   private static Map<String, Object> sendCreateRaid(
