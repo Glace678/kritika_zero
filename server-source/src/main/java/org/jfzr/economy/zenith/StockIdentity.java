@@ -44,6 +44,8 @@ public final class StockIdentity {
       + " FROM character_inventory WHERE id=? AND character_id=?";
   private static final String CHECK_ROW = "SELECT count(*) FROM character_inventory "
       + "WHERE character_id=? AND " + SERIAL + "=? AND stack_count=? AND item_id=?";
+  private static final String CHECK_ABSENT = "SELECT count(*) FROM character_inventory "
+      + "WHERE " + SERIAL + "=?";
 
   private StockIdentity() {}
 
@@ -93,9 +95,23 @@ public final class StockIdentity {
 
   public static void assertStack(
       Connection connection, long owner, long uid, String item, int remaining) throws SQLException {
-    int expected = remaining > 0 ? 1 : 0;
-    verify(connection, uid, expected);
-    if (remaining < 0 || scalar(connection, CHECK_ROW, owner, uid, remaining, item) != expected) {
+    assertStack(connection, owner, uid, item, remaining, remaining > 0 ? 1 : 0);
+  }
+
+  public static void assertStack(
+      Connection connection, long owner, long uid, String item, int remaining, int expectedCustody)
+      throws SQLException {
+    int bagExpected = remaining > 0 ? 1 : 0;
+    if (remaining < 0
+        || expectedCustody < bagExpected
+        || (remaining > 0 && expectedCustody != 1)) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+    verify(connection, uid, expectedCustody);
+    long bagMatches = remaining > 0
+        ? scalar(connection, CHECK_ROW, owner, uid, remaining, item)
+        : scalar(connection, CHECK_ABSENT, uid);
+    if (bagMatches != bagExpected) {
       throw new BusinessRejectionException("Stock count or owner diverged");
     }
   }
