@@ -685,11 +685,7 @@ public final class PvpMatchService {
     if (roomSerial <= 0) {
       return CombatEventResult.rejected();
     }
-    CombatEventResult result = recordCombatKill(dao, roomSerial, killerId, victimId, assistIds, nowMs);
-    if (result.accepted() && result.scoreChangedPacket() != null) {
-      broadcastScorePacket(dao, roomSerial, result.scoreChangedPacket());
-    }
-    return result;
+    return recordCombatKill(dao, roomSerial, killerId, victimId, assistIds, nowMs);
   }
 
   public static CombatEventResult onOnlineCombatDamage(
@@ -707,11 +703,7 @@ public final class PvpMatchService {
     if (roomSerial <= 0) {
       return CombatEventResult.rejected();
     }
-    CombatEventResult result = recordAuthoritativeSubstageWin(dao, roomSerial, winnerCharacterId, nowMs);
-    if (result.accepted() && result.scoreChangedPacket() != null) {
-      broadcastScorePacket(dao, roomSerial, result.scoreChangedPacket());
-    }
-    return result;
+    return recordAuthoritativeSubstageWin(dao, roomSerial, winnerCharacterId, nowMs);
   }
 
   private static int findPlayingRoomForCharacter(P12WaveStateDao dao, int characterId) {
@@ -730,35 +722,6 @@ public final class PvpMatchService {
       return meta != null && "PLAYING".equals(meta.state()) ? room : 0;
     });
   }
-
-  private static void broadcastScorePacket(P12WaveStateDao dao, int roomSerial, Packet packet) {
-    Collection<Session> sessions = onlineSessions();
-    if (dao == null || roomSerial <= 0 || packet == null || sessions.isEmpty()) {
-      return;
-    }
-    Set<Integer> memberIds = dao.runAtomic(false, conn -> {
-      if (!hasTable(conn, "pvp_room_member")) {
-        return Set.of();
-      }
-      java.util.HashSet<Integer> ids = new java.util.HashSet<>();
-      try (PreparedStatement ps = conn.prepareStatement(
-          "SELECT character_id FROM pvp_room_member WHERE room_serial=?")) {
-        ps.setInt(1, roomSerial);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            ids.add(rs.getInt(1));
-          }
-        }
-      }
-      return ids;
-    });
-    for (Session session : sessions) {
-      if (session != null && !session.isRevoked() && memberIds.contains(session.characterId())) {
-        PvpPacketHandler.pushS2c(session, packet);
-      }
-    }
-  }
-
 
   private static CombatEventResult emitCombatBroadcast(CombatBroadcast outcome) {
     CombatEventResult res = outcome.result();
