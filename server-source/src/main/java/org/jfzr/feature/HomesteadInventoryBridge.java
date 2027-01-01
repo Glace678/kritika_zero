@@ -20,6 +20,7 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.expansion.l014.L014PetStorageService;
 import org.jfzr.util.InventoryTabIndex;
 import org.jfzr.util.SlotKey;
 
@@ -58,18 +59,63 @@ final class HomesteadInventoryBridge {
     RewardMailMeta rewardMeta = resolveAuthoritativeRewardMeta(connection, itemId);
     if (rewardMeta != null) {
       grantViaRewardInventoryOrMail(
-          connection, owner, itemId, count, rewardMeta, mailSourceKey, mailTitle, mailContent);
+          connection, game, owner, itemId, count, rewardMeta, mailSourceKey, mailTitle, mailContent);
       return;
     }
     if (hasTable(connection, "character_inventory")) {
-      grantItem(connection, owner, itemId, fallbackTabCode, fallbackGrade, count);
+      grantMinimalOrPetStorage(
+          connection, game, owner, itemId, fallbackTabCode, fallbackGrade, count, mailSourceKey);
       return;
     }
     game.credit(connection, itemId, count);
   }
 
+  private static boolean isPetExploreKey(String mailSourceKey) {
+    return mailSourceKey != null && mailSourceKey.startsWith("pet_explore:");
+  }
+
+  private static void enqueuePetStorage(
+      Connection connection, Phase9Endgame game, long owner, String itemId, int count)
+      throws SQLException {
+    var result =
+        L014PetStorageService.enqueueStorageReward(connection, owner, itemId, count, game.root);
+    Phase9Endgame.require(result.status() == L014PetStorageService.StorageStatus.OK);
+  }
+
+  private static void grantMinimalOrPetStorage(
+      Connection connection,
+      Phase9Endgame game,
+      long owner,
+      String itemId,
+      String tabCode,
+      String grade,
+      int count,
+      String mailSourceKey)
+      throws Exception {
+    if (!isPetExploreKey(mailSourceKey) || !hasTable(connection, "p9_pet_storage")) {
+      grantItem(connection, owner, itemId, tabCode, grade, count);
+      return;
+    }
+    execSavepoint(connection, "SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
+    try {
+      grantItem(connection, owner, itemId, tabCode, grade, count);
+      execSavepoint(connection, "RELEASE SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
+    } catch (IllegalArgumentException full) {
+      rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
+      if (full.getMessage() != null && full.getMessage().startsWith("INVENTORY_FULL:")) {
+        enqueuePetStorage(connection, game, owner, itemId, count);
+        return;
+      }
+      throw full;
+    } catch (Exception ex) {
+      rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
+      throw ex;
+    }
+  }
+
   private static void grantViaRewardInventoryOrMail(
       Connection connection,
+      Phase9Endgame game,
       long owner,
       String itemId,
       int count,
@@ -85,7 +131,7 @@ final class HomesteadInventoryBridge {
     } catch (RewardInventory.Full full) {
       rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
       deliverFallbackMail(
-          connection, owner, itemId, count, meta, mailSourceKey, mailTitle, mailContent, full);
+          connection, game, owner, itemId, count, meta, mailSourceKey, mailTitle, mailContent, full);
     } catch (Exception ex) {
       rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
       throw ex;
@@ -94,6 +140,7 @@ final class HomesteadInventoryBridge {
 
   private static void deliverFallbackMail(
       Connection connection,
+      Phase9Endgame game,
       long owner,
       String itemId,
       int count,
@@ -104,6 +151,10 @@ final class HomesteadInventoryBridge {
       RewardInventory.Full full)
       throws Exception {
     if (!hasTable(connection, "track2_mail")) {
+      if (isPetExploreKey(mailSourceKey) && hasTable(connection, "p9_pet_storage")) {
+        enqueuePetStorage(connection, game, owner, itemId, count);
+        return;
+      }
       throw full;
     }
     Phase9Endgame.require(mailSourceKey != null && !mailSourceKey.isBlank());
@@ -627,7 +678,10 @@ final class HomesteadInventoryBridge {
     addOptional(cols, names, values, "slot_key", SlotKey.of(slot));
     addColumn(names, values, "slot_index", slot);
     if (cols.contains("item_serial")) {
-      long serial = InventorySerialAllocator.nextLowSerial(connection);
+      long serial =
+          cols.contains("item_serial_hi")
+              ? InventorySerialAllocator.nextLowSerial(connection)
+              : nextMinimalSerial(connection);
       addColumn(names, values, "item_serial", serial);
     }
     addOptional(cols, names, values, "item_serial_hi", 0);
@@ -646,6 +700,11 @@ final class HomesteadInventoryBridge {
             + placeholders
             + ")";
     Phase9Endgame.require(Phase9Endgame.exec(connection, sql, values.toArray()) == 1);
+  }
+
+  private static long nextMinimalSerial(Connection connection) throws SQLException {
+    return Phase9Endgame.one(
+        connection, "SELECT COALESCE(MAX(item_serial), 0) + 1 FROM character_inventory");
   }
 
   private static void addColumn(List<String> names, List<Object> values, String col, Object val) {
