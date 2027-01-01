@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.runtime.p18.ArenaPacketPool;
 import org.jfzr.runtime.p18.RuntimeTelemetry;
@@ -40,7 +41,10 @@ public final class L049P18ArenaPoolSafetyTest {
     testLeaseTimeoutScanAndDeduplication();
     testRuntimeTelemetryBoundedKeysAndCounters();
     testZeroAllocationTokenHotPath();
-    System.out.println("L049P18ArenaPoolSafetyTest PASS (6/6)");
+    testNullRowRecoveryWithoutSlotLeak();
+    testNanoClockFailureRollsBackSlotWithoutExhaustion();
+    testLeaseDoubleReleaseRecordsTelemetryWhileCloseStaysIdempotent();
+    System.out.println("L049P18ArenaPoolSafetyTest PASS (9/9)");
   }
 
   private static void testAbaDelayedDoubleReleaseRejected() {
@@ -278,6 +282,105 @@ public final class L049P18ArenaPoolSafetyTest {
     assertTrue(
         sum == 499_500L && allocated == 0L,
         "token hot path must allocate 0 bytes; sum=" + sum + " allocated=" + allocated);
+  }
+
+  private static void testNullRowRecoveryWithoutSlotLeak() {
+    var pool = new ArenaPacketPool(1, 3, 11);
+    long token1 = pool.tryBorrowToken();
+    assertTrue(token1 >= 0L, "initial borrow must succeed");
+    int[][] buf1 = pool.bufferOf(token1);
+    buf1[0] = null;
+    buf1[1][5] = 4242;
+    buf1[2][10] = 9999;
+
+    assertTrue(pool.releaseToken(token1), "release with null row must succeed without NPE");
+    assertTrue(pool.activeLeases() == 0, "activeLeases must return to 0 after null-row release");
+
+    long token2 = pool.tryBorrowToken();
+    assertTrue(token2 >= 0L, "slot must remain borrowable after null-row release");
+    try {
+      int[][] buf2 = pool.bufferOf(token2);
+      assertTrue(buf2.length == 3, "track count must be preserved");
+      for (int i = 0; i < buf2.length; i++) {
+        assertTrue(buf2[i] != null && buf2[i].length == 11, "rebuilt row must have 11 fields");
+      }
+      assertAllZero(buf2, "re-borrowed buffer after null-row recovery must be all zero");
+    } finally {
+      assertTrue(pool.releaseToken(token2), "re-borrowed slot must release cleanly");
+    }
+    assertTrue(pool.activeLeases() == 0, "activeLeases must be 0 after cleanup");
+  }
+
+  private static void testNanoClockFailureRollsBackSlotWithoutExhaustion() {
+    var failClock = new AtomicBoolean(true);
+    var tick = new AtomicLong(1_000L);
+    var pool =
+        new ArenaPacketPool(
+            2,
+            2,
+            11,
+            () -> {
+              if (failClock.get()) {
+                throw new IllegalStateException("clock unavailable");
+              }
+              return tick.addAndGet(10L);
+            });
+
+    for (int i = 0; i < 4; i++) {
+      expectThrows(IllegalStateException.class, pool::tryBorrowToken);
+      expectThrows(IllegalStateException.class, pool::tryBorrow);
+      expectThrows(IllegalStateException.class, pool::tryBorrowLease);
+    }
+    assertTrue(pool.activeLeases() == 0, "activeLeases must stay 0 after clock failures");
+
+    failClock.set(false);
+    long token = pool.tryBorrowToken();
+    ArenaPacketPool.Lease lease = pool.tryBorrowLease();
+    assertTrue(token >= 0L && lease != null, "full pool capacity must remain available");
+    assertTrue(pool.activeLeases() == 2, "both slots must be active after recovery");
+    try {
+      assertTrue(pool.tryBorrowToken() == -1L, "pool should now be at full capacity");
+    } finally {
+      pool.releaseToken(token);
+      pool.release(lease);
+    }
+    assertTrue(pool.activeLeases() == 0, "activeLeases must return to 0 after release");
+  }
+
+  private static void testLeaseDoubleReleaseRecordsTelemetryWhileCloseStaysIdempotent() {
+    var pool = new ArenaPacketPool(1, 2, 11);
+    long globalBefore = ArenaPacketPool.doubleReleaseRejected();
+    long telemetryBefore =
+        ((Number) RuntimeTelemetry.snapshot().get("pool_double_release_rejected")).longValue();
+
+    ArenaPacketPool.Lease lease = pool.tryBorrowLease();
+    assertTrue(lease != null, "lease borrow must succeed");
+    pool.release(lease);
+    expectThrows(IllegalStateException.class, () -> pool.release(lease));
+
+    long telemetryAfterRelease =
+        ((Number) RuntimeTelemetry.snapshot().get("pool_double_release_rejected")).longValue();
+    assertTrue(pool.rejectedDoubleReleases() == 1L, "instance rejected count must be 1");
+    assertTrue(
+        ArenaPacketPool.doubleReleaseRejected() == globalBefore + 1L,
+        "global rejected count must increment by 1");
+    assertTrue(
+        telemetryAfterRelease == telemetryBefore + 1L,
+        "telemetry pool_double_release_rejected must increment by 1");
+
+    ArenaPacketPool.Lease closeable = pool.tryBorrowLease();
+    assertTrue(closeable != null, "second lease borrow must succeed");
+    closeable.close();
+    closeable.close();
+
+    long telemetryAfterClose =
+        ((Number) RuntimeTelemetry.snapshot().get("pool_double_release_rejected")).longValue();
+    assertTrue(
+        pool.rejectedDoubleReleases() == 1L
+            && ArenaPacketPool.doubleReleaseRejected() == globalBefore + 1L
+            && telemetryAfterClose == telemetryBefore + 1L,
+        "repeated Lease.close() must remain idempotent without incrementing rejection counters");
+    assertTrue(pool.activeLeases() == 0, "activeLeases must be 0 after idempotent close");
   }
 
   private static long recycleTokens(ArenaPacketPool pool, int frames) {
