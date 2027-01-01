@@ -12,11 +12,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 
 public final class CharacterDeletionDeadlineRegression {
   private CharacterDeletionDeadlineRegression() {}
@@ -31,22 +33,29 @@ public final class CharacterDeletionDeadlineRegression {
     Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
     Path boundaryFixture = workDir.resolve("character-deletion-boundary.fixture.db");
     Path shadowingFixture = workDir.resolve("character-deletion-shadowing.fixture.db");
+    Path mailPurgeFixture = workDir.resolve("character-deletion-mail-purge.fixture.db");
+    Path zeroRowRollbackFixture = workDir.resolve("character-deletion-zero-row-rollback.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
       checkLifecycleTransitionsAndPurge(lifecycleFixture);
       checkBoundaryAndConcurrentRace(boundaryFixture);
       checkSameAccountCooldownAndShadowingDisambiguation(shadowingFixture);
+      checkUnclaimedPlayerMailPurgeAndAssetConservation(mailPurgeFixture);
+      checkZeroRowDeleteRollsBackSavepoint(zeroRowRollbackFixture);
       System.out.println(
           "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, "
               + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race, "
-              + "same-account-cooldown, shadowing-disambiguation");
+              + "same-account-cooldown, shadowing-disambiguation, mail-return-conservation, "
+              + "zero-row-savepoint-rollback");
     } finally {
       deleteDbFiles(fixture);
       deleteDbFiles(missingTableFixture);
       deleteDbFiles(lifecycleFixture);
       deleteDbFiles(boundaryFixture);
       deleteDbFiles(shadowingFixture);
+      deleteDbFiles(mailPurgeFixture);
+      deleteDbFiles(zeroRowRollbackFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -431,6 +440,139 @@ public final class CharacterDeletionDeadlineRegression {
         require(rs.next(), "insertRawActiveRow failed");
         return rs.getLong(1);
       }
+    }
+  }
+
+  private static void checkUnclaimedPlayerMailPurgeAndAssetConservation(Path fixture)
+      throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      ensureMailDeliverySchema(db);
+      AccountDao accounts = new AccountDao(db);
+      long senderAccId = accounts.findOrCreate("mail_sender_acc", "").id();
+      long victimAccId = accounts.findOrCreate("mail_victim_acc", "").id();
+      CharacterDao dao = new CharacterDao(db);
+      CharacterDao.Character sender = dao.create(senderAccId, 0, "mail_sender", 1);
+      CharacterDao.Character victim = dao.create(victimAccId, 0, "mail_victim", 1);
+      require(sender != null && victim != null, "seed mail purge characters failed");
+
+      setCharGold(db, sender.id(), 10_000L);
+      setCharGold(db, victim.id(), 0L);
+      MailService mailService = new MailService(db);
+      MailService.SendResult sent =
+          mailService.sendMail(sender.id(), "mail_victim", "gift", "gold gift", 1_000L, 0L, 0L, List.of());
+      String victimEscrow = "escrow:mail:" + victim.id() + ":" + sent.mailId();
+      require(charGold(db, sender.id()) == 9_000L, "sender gold after send must be 9000");
+      require(charGold(db, victim.id()) == 0L, "victim gold before purge must be 0");
+      require(netEscrowBalance(db, victimEscrow) == 1_000L, "victim mail escrow must be 1000");
+
+      // Use omitted-seconds ISO_LOCAL_DATE_TIME format to verify verbatim row.deleteAt() binding
+      setDeleteAt(db, victim.id(), LocalDateTime.of(2026, 1, 1, 11, 0).toString());
+      require(dao.purgeExpiredByLogin("mail_victim_acc") == 1, "purge must delete expired victim");
+      require(dao.findByName("mail_victim_acc", "mail_victim") == null, "victim must be deleted");
+      require(!dao.nameExistsForAccount(victimAccId, "mail_victim"), "victim name must be freed");
+      require(dao.nextFreeSlot("mail_victim_acc") == 0, "victim slot 0 must be reclaimed");
+      require(netEscrowBalance(db, victimEscrow) == 0L, "victim mail escrow must be cleared to 0");
+
+      List<MailService.MailDetail> returned = mailService.listDetailed(sender.id());
+      require(returned.size() == 1 && "MAIL_RETURN".equals(returned.getFirst().mailKind()),
+          "sender must receive exactly 1 MAIL_RETURN mail");
+      long returnMailId = returned.getFirst().message().id();
+      String returnEscrow = "escrow:mail:" + sender.id() + ":" + returnMailId;
+      require(netEscrowBalance(db, returnEscrow) == 1_000L, "return mail escrow must hold 1000");
+
+      mailService.claimDetailed(sender.id(), returnMailId);
+      require(charGold(db, sender.id()) == 10_000L, "sender gold after claim must return to 10000");
+      require(netEscrowBalance(db, returnEscrow) == 0L, "return mail escrow must be 0 after claim");
+      require(dao.purgeExpiredByLogin("mail_victim_acc") == 0, "second purge must be idempotent 0");
+    }
+  }
+
+  private static void checkZeroRowDeleteRollsBackSavepoint(Path fixture) throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      ensureMailDeliverySchema(db);
+      AccountDao accounts = new AccountDao(db);
+      long senderAccId = accounts.findOrCreate("rb_sender_acc", "").id();
+      long victimAccId = accounts.findOrCreate("rb_victim_acc", "").id();
+      CharacterDao dao = new CharacterDao(db);
+      CharacterDao.Character sender = dao.create(senderAccId, 0, "rb_sender", 1);
+      CharacterDao.Character victim = dao.create(victimAccId, 0, "rb_victim", 1);
+      require(sender != null && victim != null, "seed rollback characters failed");
+
+      setCharGold(db, sender.id(), 10_000L);
+      MailService mailService = new MailService(db);
+      MailService.SendResult sent =
+          mailService.sendMail(sender.id(), "rb_victim", "escrow", "keep safe", 1_000L, 0L, 0L, List.of());
+      String victimEscrow = "escrow:mail:" + victim.id() + ":" + sent.mailId();
+      setDeleteAt(db, victim.id(), LocalDateTime.now().minusHours(2).toString());
+
+      execSql(db, "CREATE TRIGGER tr_test_ignore_delete BEFORE DELETE ON game_character "
+          + "BEGIN SELECT RAISE(IGNORE); END");
+      require(dao.purgeExpiredByLogin("rb_victim_acc") == 0, "ignored delete must return 0");
+      require(dao.findByName("rb_victim_acc", "rb_victim") != null, "victim row must remain");
+      require(mailService.list(victim.id()).size() == 1, "victim unclaimed mail must be rolled back");
+      require(mailService.listDetailed(sender.id()).isEmpty(), "sender must not get MAIL_RETURN");
+      require(netEscrowBalance(db, victimEscrow) == 1_000L, "victim escrow must remain 1000");
+
+      execSql(db, "DROP TRIGGER tr_test_ignore_delete");
+      require(dao.purgeExpiredByLogin("rb_victim_acc") == 1, "purge must succeed once delete runs");
+      require(dao.findByName("rb_victim_acc", "rb_victim") == null, "victim must now be deleted");
+      require(mailService.listDetailed(sender.id()).size() == 1, "sender must now get MAIL_RETURN");
+    }
+  }
+
+  private static void ensureMailDeliverySchema(Database db) throws SQLException {
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+            + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+            + "source_key TEXT NOT NULL,"
+            + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+            + "PRIMARY KEY(owner,source_key))");
+  }
+
+  private static void setCharGold(Database db, long charId, long gold) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("UPDATE game_character SET gold = ? WHERE id = ?")) {
+      ps.setLong(1, gold);
+      ps.setLong(2, charId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long charGold(Database db, long charId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id = ?")) {
+      ps.setLong(1, charId);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "character gold row missing for id=" + charId);
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static long netEscrowBalance(Database db, String account) throws SQLException {
+    String sql =
+        "SELECT coalesce(sum(CASE "
+            + "WHEN sink_account = ? AND side = 1 THEN delta_amount "
+            + "WHEN source_account = ? AND side = -1 THEN delta_amount "
+            + "ELSE 0 END), 0) "
+            + "FROM economy_double_entry_journal WHERE sink_account = ? OR source_account = ?";
+    try (var conn = db.open(); var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, account);
+      ps.setString(2, account);
+      ps.setString(3, account);
+      ps.setString(4, account);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void execSql(Database db, String sql) throws SQLException {
+    try (var conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
     }
   }
 
