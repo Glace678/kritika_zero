@@ -13,12 +13,16 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -273,9 +277,11 @@ public final class P12LuckyWave2E2ERegression {
             + " WHERE character_id=101 AND opcode=17099 AND grant_mode='REWARD_INVENTORY'") == 1L,
             "0x42CB granted real lantern reward via RewardInventory");
 
-        // 4. 0xC15E FixAffixBoard: lock slots 0,2 (mask=0b0101=5) + verify microsecond UpdateTime
+        // 4. 0xC15E FixAffixBoard: lock slots 0,2 (mask=0b0101=5) + verify 1400-epoch microsecond UpdateTime
+        long secBeforeFix = System.currentTimeMillis() / 1000L;
         Packet fixReply = dispatchReply(
             db, alice, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(0b0101).toByteArray());
+        long secAfterFix = System.currentTimeMillis() / 1000L;
         PacketReader fr = new PacketReader(fixReply.body());
         check(fr.u32() == 0L, "0xC15E Result=0");
         check(fr.u16() == TAG_BOARD_INFO && fr.u16() == TYPE_BOARD_INFO, "0xC15E BoardInfo struct_hdr");
@@ -287,7 +293,11 @@ public final class P12LuckyWave2E2ERegression {
         check(fr.u32() == 0L, "0xC15E RewardRerollCount=0");
         check(fr.u16() == TAG_UPDATE_TIME && fr.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
             "0xC15E UpdateTime date_time header");
-        check(fr.u64() >= 1_000_000_000_000_000L, "0xC15E UpdateTime in microseconds");
+        long fixUpdateTime = fr.u64();
+        check(fixUpdateTime >= 19_000_000_000_000_000L
+            && fixUpdateTime >= expectedAppleMicros(secBeforeFix)
+            && fixUpdateTime <= expectedAppleMicros(secAfterFix),
+            "0xC15E UpdateTime matches 1400-epoch appleMicroseconds");
         check(fr.remaining() == 0, "0xC15E 0 unread bytes");
 
         // 5. 0xCD42 RerollAffixBoard x5: locked slots 0,2 preserved 100%, IsFixed stays true, unlocked slots refresh
@@ -295,7 +305,9 @@ public final class P12LuckyWave2E2ERegression {
         int lockedSlot2 = -1;
         boolean firstRerollStageJackpot = false;
         for (int iter = 1; iter <= 5; iter++) {
+          long secBeforeReroll = System.currentTimeMillis() / 1000L;
           Packet rerollReply = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+          long secAfterReroll = System.currentTimeMillis() / 1000L;
           PacketReader rr = new PacketReader(rerollReply.body());
           check(rr.u32() == 0L, "0xCD42 iter " + iter + " Result=0");
           check(rr.u32() == 1L, "0xCD42 iter " + iter + " Type=1");
@@ -322,7 +334,11 @@ public final class P12LuckyWave2E2ERegression {
           check(rr.u32() == (long) iter, "0xCD42 RewardRerollCount=" + iter);
           check(rr.u16() == TAG_UPDATE_TIME && rr.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
               "0xCD42 UpdateTime header");
-          check(rr.u64() >= 1_000_000_000_000_000L, "0xCD42 UpdateTime in microseconds");
+          long rerollUpdateTime = rr.u64();
+          check(rerollUpdateTime >= 19_000_000_000_000_000L
+              && rerollUpdateTime >= expectedAppleMicros(secBeforeReroll)
+              && rerollUpdateTime <= expectedAppleMicros(secAfterReroll),
+              "0xCD42 UpdateTime matches 1400-epoch appleMicroseconds");
           check(readU32Map(rr, TAG_REWARD_DATA) == 1, "0xCD42 RewardData non-empty");
           check(rr.remaining() == 0, "0xCD42 0 unread bytes");
         }
@@ -480,6 +496,25 @@ public final class P12LuckyWave2E2ERegression {
       exec(rdb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
           + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
           + " delete_at TEXT, updated_at TEXT)");
+      exec(rdb, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT,"
+          + " code TEXT UNIQUE, name_cn TEXT, evidence TEXT)");
+      exec(rdb, "INSERT INTO inventory_tab_map VALUES(1, 'CHAR', 'CONSUME_TAB', '消耗品', 'test')");
+      exec(rdb, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL,"
+          + " InventoryTab TEXT NOT NULL, MaxStackCount INTEGER NOT NULL DEFAULT 99,"
+          + " MaxPossessionLimit INTEGER NOT NULL DEFAULT 0, Grade TEXT NOT NULL DEFAULT 'RARE',"
+          + " EquipInfo_MaxDurability REAL NOT NULL DEFAULT 0)");
+      exec(rdb, "INSERT INTO ItemInfo VALUES"
+          + "(9001, 'Lucky_Draw_Coin', 'CONSUME_TAB', 99, 0, 'NORMAL', 0),"
+          + "(9002, 'Lucky_Draw_Rare_Stone', 'CONSUME_TAB', 99, 0, 'RARE', 0),"
+          + "(9003, 'Lucky_Draw_Jackpot_Box', 'CONSUME_TAB', 99, 0, 'EPIC', 0)");
+      exec(rdb, "CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT NOT NULL DEFAULT 'RARE', durability REAL NOT NULL DEFAULT 0,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL DEFAULT 1, option_choice TEXT)");
       exec(rdb, "INSERT INTO game_character VALUES(301, 1, 'PoorHero', 0, 0, NULL, 'now'),"
           + "(302, 2, 'DailyHero', 10000, 0, NULL, 'now')");
       exec(rdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
@@ -512,6 +547,11 @@ public final class P12LuckyWave2E2ERegression {
       check(queryLong(rdb, "SELECT gold FROM game_character WHERE id=302") == goldAtLimit - 100L,
           "06:00 CST draw deducts 100 gold");
     }
+  }
+
+  private static long expectedAppleMicros(long epochSec) {
+    return LoginProtocolCodec.appleMicroseconds(
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(epochSec * 1000L), ZoneOffset.UTC));
   }
 
   private static void verifySingleEngineParity(Database db, Session alice) throws Exception {
