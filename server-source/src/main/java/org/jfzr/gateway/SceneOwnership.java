@@ -6,8 +6,8 @@ package org.jfzr.gateway;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import org.jfzr.session.Session;
 import org.jfzr.protocol.LoadingGate;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,6 +36,7 @@ public final class SceneOwnership {
   public enum ScenePolicy {
     DENY_ALL(0),
     PRE_AUTH_ONLY(ScenePhase.PRE_AUTH.bit()),
+    LOBBY_ONLY(ScenePhase.LOBBY.bit()),
     LOBBY_OR_PRE_AUTH(ScenePhase.PRE_AUTH.bit() | ScenePhase.LOBBY.bit()),
     TOWN_ONLY(ScenePhase.TOWN.bit()),
     DUNGEON_ONLY(ScenePhase.DUNGEON.bit()),
@@ -145,6 +146,9 @@ public final class SceneOwnership {
     if (routeName == null || routeName.isBlank()) {
       return ScenePolicy.DENY_ALL;
     }
+    if ("town.service".equals(routeName)) {
+      return ScenePolicy.IN_GAME_ANY;
+    }
     if (routeName.startsWith("town.")) {
       return ScenePolicy.TOWN_ONLY;
     }
@@ -160,13 +164,65 @@ public final class SceneOwnership {
     return domainPolicy(routeName, requiresCharacter, allowDuringLoading);
   }
 
+  public static ScenePolicy defaultPolicyForOpcode(
+      int opcode, String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
+    if ("progression.gameplay".equals(routeName)) {
+      return progressionGameplayPolicy(opcode);
+    }
+    if ("binary".equals(routeName)) {
+      return binaryOpcodePolicy(opcode, requiresCharacter);
+    }
+    return defaultPolicyForDomain(routeName, requiresCharacter, allowDuringLoading);
+  }
+
+  private static ScenePolicy progressionGameplayPolicy(int opcode) {
+    return switch (opcode) {
+      case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+      case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+      default -> ScenePolicy.IN_GAME_ANY;
+    };
+  }
+
+  private static ScenePolicy binaryOpcodePolicy(int opcode, boolean requiresCharacter) {
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    if (schema != null) {
+      if (schema.wave() == 1) {
+        return ScenePolicy.DUNGEON_ONLY;
+      }
+      if (schema.wave() == 2 && isTownOnlyP12Wave2System(schema.systemName())) {
+        return ScenePolicy.TOWN_ONLY;
+      }
+    }
+    return requiresCharacter ? ScenePolicy.IN_GAME_ANY : ScenePolicy.ANY_AUTHENTICATED;
+  }
+
+  private static boolean isTownOnlyP12Wave2System(String systemName) {
+    if (systemName == null) {
+      return false;
+    }
+    return switch (systemName) {
+      case "BankSystem",
+          "BettingSystem",
+          "CashExchangeSystem",
+          "CashShopSystem",
+          "ItemTransformSystem",
+          "LuckyNumbersSystem",
+          "ShopSystem" -> true;
+      default -> false;
+    };
+  }
+
   private static ScenePolicy gatewayPolicy(
       String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
     return switch (routeName) {
-      case "gateway.list", "gateway.enter" ->
+      case "gateway.enter" ->
           allowDuringLoading ? ScenePolicy.LOADING_ALLOWED : ScenePolicy.LOBBY_OR_PRE_AUTH;
-      case "gateway.create", "gateway.select", "gateway.delete", "gateway.restore" ->
-          ScenePolicy.LOBBY_OR_PRE_AUTH;
+      case "gateway.list",
+          "gateway.create",
+          "gateway.select",
+          "gateway.delete",
+          "gateway.restore" ->
+          ScenePolicy.LOBBY_ONLY;
       case "gateway.switch",
           "gateway.selection",
           "gateway.clock",

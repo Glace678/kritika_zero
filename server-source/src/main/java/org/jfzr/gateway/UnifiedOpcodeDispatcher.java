@@ -91,6 +91,25 @@ public final class UnifiedOpcodeDispatcher<T> {
       }
       return new Target<>(name, preparation, action, required, allowLoading, nextPolicy);
     }
+
+    Target<T> withGate(int opcode, boolean required, boolean allowLoading) {
+      SceneOwnership.ScenePolicy nextPolicy = this.scenePolicy;
+      if (this.preparation == Preparation.ISOLATED
+          || this.preparation == Preparation.UNREGISTERED) {
+        nextPolicy = SceneOwnership.ScenePolicy.DENY_ALL;
+      } else if (this.scenePolicy
+          == SceneOwnership.defaultPolicyForDomain(
+              this.name, this.requiresCharacter, this.allowDuringLoading)) {
+        nextPolicy =
+            SceneOwnership.defaultPolicyForOpcode(opcode, this.name, required, allowLoading);
+      }
+      if (this.requiresCharacter == required
+          && this.allowDuringLoading == allowLoading
+          && this.scenePolicy == nextPolicy) {
+        return this;
+      }
+      return new Target<>(name, preparation, action, required, allowLoading, nextPolicy);
+    }
   }
 
   private record Slot<T>(Target<T> vanilla, Target<T> solo, Target<T> endgame) {
@@ -238,31 +257,41 @@ public final class UnifiedOpcodeDispatcher<T> {
         boolean requiresCharacter,
         boolean allowDuringLoading) {
       boolean scoped = vanilla[op] != null || solo[op] != null || endgame[op] != null;
-      if (!scoped && requiresCharacter && !allowDuringLoading) {
-        return fallback;
+      if (!scoped) {
+        if (fallback == vacant && requiresCharacter && !allowDuringLoading) {
+          return fallback;
+        }
+        Target<T> resolved =
+            applyGate(op, fallback.vanilla(), requiresCharacter, allowDuringLoading);
+        if (resolved == fallback.vanilla()) {
+          return fallback;
+        }
+        return new Slot<>(resolved, resolved, resolved);
       }
-      Slot<T> emptySlot = scoped ? vacant : fallback;
       return new Slot<>(
           applyGate(
-              Objects.requireNonNullElse(vanilla[op], emptySlot.vanilla()),
+              op,
+              Objects.requireNonNullElse(vanilla[op], vacant.vanilla()),
               requiresCharacter,
               allowDuringLoading),
           applyGate(
-              Objects.requireNonNullElse(solo[op], emptySlot.solo()),
+              op,
+              Objects.requireNonNullElse(solo[op], vacant.solo()),
               requiresCharacter,
               allowDuringLoading),
           applyGate(
-              Objects.requireNonNullElse(endgame[op], emptySlot.endgame()),
+              op,
+              Objects.requireNonNullElse(endgame[op], vacant.endgame()),
               requiresCharacter,
               allowDuringLoading));
     }
 
     private Target<T> applyGate(
-        Target<T> target, boolean requiresCharacter, boolean allowDuringLoading) {
+        int op, Target<T> target, boolean requiresCharacter, boolean allowDuringLoading) {
       if (target.preparation() == Preparation.ISOLATED) {
         return target.withGate(true, false);
       }
-      return target.withGate(requiresCharacter, allowDuringLoading);
+      return target.withGate(op, requiresCharacter, allowDuringLoading);
     }
   }
 }
