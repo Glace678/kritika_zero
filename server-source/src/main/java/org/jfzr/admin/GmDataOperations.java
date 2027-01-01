@@ -14,7 +14,6 @@ import org.jfzr.fairplay.FairPlayBanStore;
 final class GmDataOperations {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GmDataOperations.class);
   private final GmOperationServices services;
-  private final Object backupMutex = new Object();
 
   GmDataOperations(GmOperationServices services) { this.services = services; }
 
@@ -620,10 +619,14 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
-    int keep = Integer.getInteger("jfzr.p9.keep", 5);
     SaveGuardianService shared = services.sharedGuardian();
     String mode = shared != null ? "shared" : "ephemeral";
     String requestId = UUID.randomUUID().toString();
+    Map<String, Object> requestDetails =
+        shared != null
+            ? Map.of("requestId", requestId, "mode", mode)
+            : Map.of(
+                "requestId", requestId, "mode", mode, "keep", GmManualBackupStore.clampedKeep());
     long startAuditId =
         services.sql().write(
             true,
@@ -635,7 +638,7 @@ final class GmDataOperations {
                   "backup_requested",
                   "guardian:" + mode,
                   Map.of(),
-                  Map.of("requestId", requestId, "mode", mode, "keep", keep),
+                  requestDetails,
                   null);
             });
     String manifest;
@@ -672,17 +675,6 @@ final class GmDataOperations {
                   null);
             });
     return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
-  }
-
-  private String executeBackupSnapshot(SaveGuardianService shared, int keep) throws Exception {
-    if (shared != null) {
-      return shared.snapshot().getFileName().toString();
-    }
-    synchronized (backupMutex) {
-      try (var guard = new SaveGuardianService(services.db().file(), keep)) {
-        return guard.snapshot().getFileName().toString();
-      }
-    }
   }
 
   private void recordBackupFailedAudit(
