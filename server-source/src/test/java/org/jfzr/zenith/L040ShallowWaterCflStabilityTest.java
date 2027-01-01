@@ -27,6 +27,8 @@ public final class L040ShallowWaterCflStabilityTest {
         testThinWaterFluxOverflowRegularized();
         testLargeMomentumEnergyAndDissipate();
         testLargeDtAndSteepSlopeBoundaries();
+        testSafeDepthAndLakeBounds();
+        testExtremeGradientNormalFallback();
         testLiveWaterPatchCflExceptionIsolation();
         System.out.println("L040ShallowWaterCflStabilityTest PASS assertions=" + assertions);
     }
@@ -68,7 +70,11 @@ public final class L040ShallowWaterCflStabilityTest {
                 "setCell rejects kinetic overflow for depth=1.0 qx=1e200");
 
         ShallowWater deep = new ShallowWater(2, 2, 0.5, 0.5, new double[4]);
-        deep.setCell(0, 0, 1e100, 1e200, 0.0);
+        expectIllegalArgument(
+                () -> deep.setCell(0, 0, 1e100, 1e200, 0.0),
+                "Depth or surface elevation exceeds safe limit",
+                "setCell rejects depth=1e100 above MAX_SAFE_DEPTH");
+        injectCellState(deep, 0, 1e100, 1e200, 0.0);
         double deepEnergy = deep.energy(0.0);
         check(Double.isFinite(deepEnergy) && deepEnergy > 0.0,
                 "energy finite when qx=1e200 depth=1e100 without intermediate qx*qx overflow");
@@ -114,6 +120,58 @@ public final class L040ShallowWaterCflStabilityTest {
         }
     }
 
+    private static void testSafeDepthAndLakeBounds() {
+        ShallowWater extreme = new ShallowWater(2, 2, 0.5, 0.5, new double[] {Double.MAX_VALUE, 0.0, 0.0, 0.0});
+        expectIllegalArgument(
+                () -> extreme.setCell(1, 0, 1e160, 0.0, 0.0),
+                "Depth or surface elevation exceeds safe limit",
+                "setCell rejects 1e160 pressure-overflow depth");
+        expectIllegalArgument(
+                () -> extreme.setCell(0, 0, 1e300, 0.0, 0.0),
+                "Depth or surface elevation exceeds safe limit",
+                "setCell rejects bed+depth overflow");
+        expectIllegalArgument(
+                () -> extreme.setCell(1, 0, 1e6 + 1.0, 0.0, 0.0),
+                "Depth or surface elevation exceeds safe limit",
+                "setCell rejects depth above MAX_SAFE_DEPTH");
+        check(extreme.cell(0, 0).depth() == 0.0 && extreme.cell(1, 0).depth() == 0.0,
+                "rejected setCell calls leave grid state intact");
+
+        ShallowWater lake = new ShallowWater(2, 2, 0.5, 0.5, new double[] {0.0, -1e308, 0.0, 0.0});
+        lake.setCell(0, 0, 1.25, 0.5, -0.25);
+        expectIllegalArgument(
+                () -> lake.initializeLake(1e308),
+                "Lake depth exceeds safe limit",
+                "initializeLake(1e308) with bed=-1e308 rejects Infinity depth");
+        check(lake.cell(0, 0).depth() == 1.25 && lake.cell(0, 0).qx() == 0.5 && lake.cell(0, 0).qy() == -0.25,
+                "failed initializeLake preserves pre-existing cell depth and momentum");
+        check(lake.cell(1, 0).depth() == 0.0 && lake.cell(0, 1).depth() == 0.0,
+                "failed initializeLake does not partially write other cells");
+    }
+
+    private static void testExtremeGradientNormalFallback() {
+        double[] overflowBed = new double[] {-1e308, 1e308, 0.0, 0.0};
+        ShallowWater overflowPatch = new ShallowWater(2, 2, 1e-3, 1e-3, overflowBed);
+        WaterInteraction.Normal fallback = WaterInteraction.normal(overflowPatch, 0, 0);
+        check(fallback.equals(new WaterInteraction.Normal(0.0, 1.0, 0.0)),
+                "non-finite gradient falls back to vertical unit normal");
+
+        ShallowWater steepPatch = new ShallowWater(2, 2, 1e-3, 1e-3, new double[] {0.0, 50.0, 0.0, 0.0});
+        steepPatch.initializeLake(60.0);
+        WaterInteraction.Normal steepNormal = WaterInteraction.normal(steepPatch, 0, 0);
+        double norm = Math.hypot(steepNormal.x(), Math.hypot(steepNormal.vertical(), steepNormal.y()));
+        check(Double.isFinite(steepNormal.x()) && Double.isFinite(steepNormal.vertical())
+                && Double.isFinite(steepNormal.y()) && Math.abs(norm - 1.0) < 1e-9,
+                "steep finite gradient at dx=1e-3 produces finite unit normal");
+
+        ShallowWater solidPatch = new ShallowWater(2, 2, 0.5, 0.5, new double[4],
+                new boolean[] {false, true, true, true});
+        expectIllegalArgument(
+                () -> WaterInteraction.normal(solidPatch, 0, 0),
+                "A solid cell has no water normal",
+                "solid cell still throws IllegalArgumentException");
+    }
+
     private static void testLiveWaterPatchCflExceptionIsolation() throws Exception {
         List<Zone> zones = new ArrayList<>();
         for (int start : new int[] {0, 64}) {
@@ -148,6 +206,8 @@ public final class L040ShallowWaterCflStabilityTest {
                 "failed patch remaining time accounted in discardedSeconds");
         check(after.totalSubsteps() > beforeSubsteps,
                 "healthy sibling patch still advances when another patch fails CFL");
+        check(after.residentPatches() == 1 && after.evictions() == 1,
+                "failed patch is evicted immediately while healthy sibling remains resident");
         assertAllMomentumZero(brokenWater);
     }
 

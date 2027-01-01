@@ -18,6 +18,7 @@ public final class ShallowWater {
     public static final double GRAVITY = 9.81;
     static final double DRY_TOLERANCE = 1e-10;
     static final double MIN_CELL_SPACING = 1e-3;
+    static final double MAX_SAFE_DEPTH = 1e6;
     // Symmetric HLL cancels a donor cell's two opposite velocity terms (see PROOF.md).
     private static final double SYMMETRIC_CFL = 0.45;
     private static final double ASYMMETRIC_CFL = 0.225;
@@ -99,6 +100,11 @@ public final class ShallowWater {
         if (depth < 0.0 || (depth <= DRY_TOLERANCE && (qx != 0.0 || qy != 0.0))) {
             throw new IllegalArgumentException("Negative depth or nonzero momentum in a numerically dry cell");
         }
+        if (depth > MAX_SAFE_DEPTH
+                || !Double.isFinite(bed[index] + depth)
+                || !Double.isFinite(0.5 * GRAVITY * depth * depth)) {
+            throw new IllegalArgumentException("Depth or surface elevation exceeds safe limit");
+        }
         if (depth > DRY_TOLERANCE
                 && (!Double.isFinite(qx / depth) || !Double.isFinite(qy / depth)
                         || !Double.isFinite(kinetic(depth, qx, qy)))) {
@@ -112,10 +118,16 @@ public final class ShallowWater {
     public void initializeLake(double level) {
         requireFinite(level);
         for (int index = 0; index < bed.length; index++) {
-            current.depth[index] = 0.0;
             if (activeAt(index)) {
-                current.depth[index] = Math.max(0.0, level - bed[index]);
+                double depth = Math.max(0.0, level - bed[index]);
+                if (!Double.isFinite(depth) || depth > MAX_SAFE_DEPTH
+                        || !Double.isFinite(bed[index] + depth)) {
+                    throw new IllegalArgumentException("Lake depth exceeds safe limit");
+                }
             }
+        }
+        for (int index = 0; index < bed.length; index++) {
+            current.depth[index] = activeAt(index) ? Math.max(0.0, level - bed[index]) : 0.0;
         }
         Arrays.fill(current.qx, 0.0);
         Arrays.fill(current.qy, 0.0);
