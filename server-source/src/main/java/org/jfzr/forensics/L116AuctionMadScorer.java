@@ -170,7 +170,11 @@ public final class L116AuctionMadScorer {
 
   public static List<AuctionDeal> loadDealsReadOnly(Connection conn, long sinceSettledAt)
       throws SQLException {
-    if (conn == null || !tableExistsReadOnly(conn, "p12_market_deal_history")) {
+    if (conn == null) {
+      return List.of();
+    }
+    L116LedgerReadOnlyAdapter.assertReadOnly(conn);
+    if (!tableExistsReadOnly(conn, "p12_market_deal_history")) {
       return List.of();
     }
     String sql =

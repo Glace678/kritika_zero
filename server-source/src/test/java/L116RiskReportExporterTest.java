@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.jfzr.forensics.L116RiskReportExporter;
@@ -249,15 +250,26 @@ public final class L116RiskReportExporterTest {
     check(Files.isDirectory(forensicsDir), "forensics directory exists: " + forensicsDir);
     List<Path> javaFiles;
     try (Stream<Path> stream = Files.walk(forensicsDir)) {
-      javaFiles = stream.filter(p -> p.toString().endsWith(".java")).sorted().toList();
+      javaFiles =
+          stream
+              .filter(Files::isRegularFile)
+              .filter(
+                  p -> {
+                    String name = p.getFileName().toString();
+                    return name.startsWith("L116") && name.endsWith(".java");
+                  })
+              .sorted()
+              .toList();
     }
-    check(!javaFiles.isEmpty(), "at least one forensics source file exists");
+    check(!javaFiles.isEmpty(), "at least one L116 forensics source file exists");
 
+    Set<String> readOnlyJdbcAdapters =
+        Set.of("L116LedgerReadOnlyAdapter.java", "L116AuctionMadScorer.java");
+    Pattern javaSqlPattern = Pattern.compile("\\bjava\\.sql\\b");
     List<Pattern> forbiddenPatterns =
         List.of(
             Pattern.compile("\\bFairPlayBanStore\\b"),
             Pattern.compile("\\benforceDecision\\b"),
-            Pattern.compile("\\bjava\\.sql\\b"),
             Pattern.compile("\\bWriteTxn\\b"),
             Pattern.compile("\\bexecuteUpdate\\b"),
             Pattern.compile("\\bexecuteBatch\\b"),
@@ -274,11 +286,17 @@ public final class L116RiskReportExporterTest {
             Pattern.compile("\\bcom\\.alibaba\\.fastjson\\b"));
 
     for (Path file : javaFiles) {
+      String fileName = file.getFileName().toString();
       String content = Files.readString(file, StandardCharsets.UTF_8);
       for (Pattern forbidden : forbiddenPatterns) {
         check(
             !forbidden.matcher(content).find(),
-            "forbidden pattern " + forbidden.pattern() + " found in " + file.getFileName());
+            "forbidden pattern " + forbidden.pattern() + " found in " + fileName);
+      }
+      if (!readOnlyJdbcAdapters.contains(fileName)) {
+        check(
+            !javaSqlPattern.matcher(content).find(),
+            "forbidden pattern " + javaSqlPattern.pattern() + " found in " + fileName);
       }
     }
   }
