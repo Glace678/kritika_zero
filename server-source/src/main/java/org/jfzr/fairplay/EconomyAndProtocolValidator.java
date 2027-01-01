@@ -18,12 +18,16 @@ import static org.jfzr.fairplay.Signal.Kind.*;
  */
 public final class EconomyAndProtocolValidator {
   private static final Logger log = LoggerFactory.getLogger(EconomyAndProtocolValidator.class);
+  private static final int SERIAL_BATCH_SIZE = 400;
   private static final String CHARACTER_INVENTORY_SCOPED_SQL =
       "SELECT id, character_id, item_serial, item_serial_hi FROM character_inventory "
           + "WHERE item_serial IN ("
           + "SELECT DISTINCT item_serial FROM character_inventory "
           + "WHERE character_id = ? AND (item_serial != 0 OR COALESCE(item_serial_hi, 0) != 0)"
           + ")";
+  private static final String CHARACTER_INVENTORY_BY_SERIAL_PREFIX =
+      "SELECT id, character_id, item_serial, item_serial_hi FROM character_inventory "
+          + "WHERE item_serial IN (";
   public enum Source {
     LOOT,
     QUEST,
@@ -80,14 +84,14 @@ public final class EconomyAndProtocolValidator {
         var rows =
             statement.executeQuery(
                 "SELECT id,character_id,item_serial,item_serial_hi FROM character_inventory")) {
-      collectInventoryRows(rows, entries, "global");
+      collectInventoryRows(rows, entries, "global", null);
     }
     return consistency(entries);
   }
 
   /**
    * Read-only inventory collision check scoped to a single character and any cross-character rows
-   * sharing its non-zero item serials.
+   * sharing its non-zero item serials (across BAG, MAIL, and ESCROW containers).
    */
   public static List<Collision> inventoryForCharacter(
       Connection connection, long characterId, Collection<Entry> other) throws SQLException {
@@ -95,11 +99,17 @@ public final class EconomyAndProtocolValidator {
       return List.of();
     }
     var entries = new ArrayList<Entry>(other == null ? List.of() : other);
+    Set<Long> seenRowIds = new HashSet<>();
+    String scope = "characterId=" + characterId;
     try (var statement = connection.prepareStatement(CHARACTER_INVENTORY_SCOPED_SQL)) {
       statement.setLong(1, characterId);
       try (var rows = statement.executeQuery()) {
-        collectInventoryRows(rows, entries, "characterId=" + characterId);
+        collectInventoryRows(rows, entries, scope, seenRowIds);
       }
+    }
+    List<Long> externalSerials = collectExternalSerials(characterId, other);
+    if (!externalSerials.isEmpty()) {
+      collectInventoryBySerials(connection, externalSerials, entries, scope, seenRowIds);
     }
     List<Collision> collisions = consistency(entries);
     if (collisions.isEmpty()) {
@@ -114,10 +124,71 @@ public final class EconomyAndProtocolValidator {
     return List.copyOf(matched);
   }
 
-  private static void collectInventoryRows(ResultSet rows, List<Entry> entries, String scope)
+  private static List<Long> collectExternalSerials(long characterId, Collection<Entry> other) {
+    if (other == null || other.isEmpty()) {
+      return List.of();
+    }
+    Set<Long> serials = new LinkedHashSet<>();
+    for (Entry entry : other) {
+      if (entry == null
+          || entry.held() == null
+          || entry.held().owner() != characterId
+          || entry.oid() == 0L) {
+        continue;
+      }
+      int signedLow = (int) entry.oid();
+      serials.add((long) signedLow);
+      if (signedLow < 0) {
+        serials.add(Integer.toUnsignedLong(signedLow));
+      }
+    }
+    return serials.isEmpty() ? List.of() : new ArrayList<>(serials);
+  }
+
+  private static void collectInventoryBySerials(
+      Connection connection,
+      List<Long> serials,
+      List<Entry> entries,
+      String scope,
+      Set<Long> seenRowIds)
+      throws SQLException {
+    for (int offset = 0; offset < serials.size(); offset += SERIAL_BATCH_SIZE) {
+      int end = Math.min(serials.size(), offset + SERIAL_BATCH_SIZE);
+      String sql = buildInClauseSql(end - offset);
+      try (var statement = connection.prepareStatement(sql)) {
+        for (int i = offset; i < end; i++) {
+          statement.setLong(i - offset + 1, serials.get(i));
+        }
+        try (var rows = statement.executeQuery()) {
+          collectInventoryRows(rows, entries, scope, seenRowIds);
+        }
+      }
+    }
+  }
+
+  private static String buildInClauseSql(int count) {
+    StringBuilder sb =
+        new StringBuilder(CHARACTER_INVENTORY_BY_SERIAL_PREFIX.length() + count * 2 + 1);
+    sb.append(CHARACTER_INVENTORY_BY_SERIAL_PREFIX);
+    for (int i = 0; i < count; i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      sb.append('?');
+    }
+    sb.append(')');
+    return sb.toString();
+  }
+
+  private static void collectInventoryRows(
+      ResultSet rows, List<Entry> entries, String scope, Set<Long> seenRowIds)
       throws SQLException {
     int skippedDirtyRows = 0;
     while (rows.next()) {
+      long rowId = rows.getLong(1);
+      if (seenRowIds != null && !seenRowIds.add(rowId)) {
+        continue;
+      }
       long owner = rows.getLong(2);
       if (owner <= 0) {
         skippedDirtyRows++;
@@ -125,7 +196,7 @@ public final class EconomyAndProtocolValidator {
       }
       long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
       if (oid != 0) {
-        entries.add(new Entry(oid, new Position(owner, Container.BAG, rows.getLong(1))));
+        entries.add(new Entry(oid, new Position(owner, Container.BAG, rowId)));
       }
     }
     if (skippedDirtyRows > 0) {
@@ -158,7 +229,7 @@ public final class EconomyAndProtocolValidator {
     }
     if (source == Source.MARKET || source == Source.SHOP) {
       if (lastBusiness >= 0) {
-        business = Math.min(30, business + (at - lastBusiness) * .008);
+        business = replenish(business, saturatingDiff(at, lastBusiness), 0.008, 30.0);
       }
 
       lastBusiness = at;
@@ -179,6 +250,7 @@ public final class EconomyAndProtocolValidator {
         || actual == Scene.ANY
         || required == null
         || required != Scene.ANY && required != actual
+        || maximum < 0
         || value < 0
         || value > maximum) {
       return issue(PHASE, 60, value, maximum);
@@ -189,7 +261,7 @@ public final class EconomyAndProtocolValidator {
     }
 
     if (last >= 0) {
-      credits = Math.min(80, credits + (at - last) * .05);
+      credits = replenish(credits, saturatingDiff(at, last), 0.05, 80.0);
     }
 
     last = at;
@@ -200,5 +272,25 @@ public final class EconomyAndProtocolValidator {
     credits--;
     sequence = serial;
     return Signal.OK;
+  }
+
+  private static long saturatingDiff(long current, long previous) {
+    if (current <= previous) {
+      return 0L;
+    }
+    long diff = current - previous;
+    return diff < 0L ? Long.MAX_VALUE : diff;
+  }
+
+  private static double replenish(double current, long elapsedMs, double rate, double cap) {
+    if (elapsedMs <= 0L) {
+      return Double.isFinite(current) ? Math.min(cap, current) : cap;
+    }
+    double gain = elapsedMs * rate;
+    if (!Double.isFinite(gain)) {
+      return cap;
+    }
+    double next = current + gain;
+    return Double.isFinite(next) ? Math.min(cap, next) : cap;
   }
 }

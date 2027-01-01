@@ -135,7 +135,7 @@ public final class FairPlayEnforcementEngine {
   }
 
   synchronized boolean isLowRisk() {
-    return score <= 0.0 && violationWindow.isEmpty();
+    return score <= 0.0 && violationWindow.isEmpty() && longViolationWindow.isEmpty();
   }
 
   synchronized void resetState() {
@@ -146,6 +146,7 @@ public final class FairPlayEnforcementEngine {
     at = -1;
     score = 0.0;
     violationWindow.clear();
+    longViolationWindow.clear();
   }
 
   synchronized void restore(long restoredAt, double restoredScore, List<Long> violationTimestamps) {
@@ -210,9 +211,23 @@ public final class FairPlayEnforcementEngine {
     return score * Math.pow(0.5, elapsed / policy.halfLifeMs);
   }
 
+  synchronized double longWindowWeight(long nowMs) {
+    double sum = 0.0;
+    for (WeightedViolation entry : longViolationWindow) {
+      if (nowMs - entry.atMs() <= LONG_WINDOW_MS) {
+        sum += entry.weight();
+      }
+    }
+    return sum;
+  }
+
   synchronized boolean hasActiveViolations(long nowMs) {
     Long latest = violationWindow.peekLast();
-    return latest != null && nowMs - latest <= policy.windowMs;
+    if (latest != null && nowMs - latest <= policy.windowMs) {
+      return true;
+    }
+    WeightedViolation latestLong = longViolationWindow.peekLast();
+    return latestLong != null && nowMs - latestLong.atMs() <= LONG_WINDOW_MS;
   }
 
   private Decision evaluateValidated(long owner, long now, Signal inputSignal) {
@@ -443,9 +458,7 @@ public final class FairPlayEnforcementEngine {
   }
 
   synchronized boolean hasActiveRisk(long nowMs) {
-    Policy currentPolicy = policy;
-    if (!violationWindow.isEmpty()
-        && nowMs - violationWindow.peekLast() <= currentPolicy.windowMs) {
+    if (hasActiveViolations(nowMs)) {
       return true;
     }
     return currentRiskScore(nowMs) >= 1.0;
