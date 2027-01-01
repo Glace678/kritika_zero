@@ -85,17 +85,13 @@ public final class CashExchangeExpiryIsolationRegression {
     if (opcode == P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST) {
       return decodeGoldListReply(sink.get(0).body());
     }
+    if (opcode == P12EconomyService.OP_CASH_EXCHANGE_MY_LIST) {
+      return decodeMyGoldListReply(sink.get(0).body());
+    }
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
   }
 
-  private static Map<String, Object> decodeGoldListReply(byte[] body) {
-    PacketReader reader = new PacketReader(body);
-    Map<String, Object> out = new LinkedHashMap<>();
-    out.put("Result", (int) reader.u32());
-    out.put("TotalPage", (int) reader.u32());
-    out.put("MaxRate", Float.intBitsToFloat((int) reader.u32()));
-    out.put("MinRate", Float.intBitsToFloat((int) reader.u32()));
-    out.put("TotalGoldCount", (int) reader.u32());
+  private static int readGoldListArrayCount(PacketReader reader) {
     check(reader.u16() == 20800 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "GoldList header");
     int count = (int) reader.u32();
     for (int i = 0; i < count; i++) {
@@ -111,7 +107,29 @@ public final class CashExchangeExpiryIsolationRegression {
       reader.u32();
     }
     check(reader.remaining() == 0, "GoldList reply fully consumed");
-    out.put("GoldListCount", count);
+    return count;
+  }
+
+  private static Map<String, Object> decodeGoldListReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", (int) reader.u32());
+    out.put("TotalPage", (int) reader.u32());
+    out.put("MaxRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("MinRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("TotalGoldCount", (int) reader.u32());
+    out.put("GoldListCount", readGoldListArrayCount(reader));
+    return out;
+  }
+
+  private static Map<String, Object> decodeMyGoldListReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", (int) reader.u32());
+    out.put("MaxRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("MinRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("AvgRate", Float.intBitsToFloat((int) reader.u32()));
+    out.put("GoldListCount", readGoldListArrayCount(reader));
     return out;
   }
 
@@ -210,14 +228,25 @@ public final class CashExchangeExpiryIsolationRegression {
             + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
     check(orphanAfter - orphanBefore == 1200L, "orphan escrow credited 1200 gold to system:orphan_escrow");
 
-    // 5. Player read-only list & buy-info queries succeed without uncaught RuntimeException.
+    // 5. Player read-only list & buy-info queries succeed and never leak the expired bad order.
     Session viewer = makeSession(205, 5L, "Buyer");
+    Session badSeller = makeSession(201, 1L, "BadSeller");
     Map<String, Object> listReply =
         dispatch(db, viewer, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]);
-    check(listReply.containsKey("TotalGoldCount"), "read-only gold list succeeds despite bad order");
+    check(((Number) listReply.get("TotalGoldCount")).intValue() == 0
+        && ((Number) listReply.get("GoldListCount")).intValue() == 0,
+        "0xE583 excludes poisoned expired order in failure cooldown");
+    Map<String, Object> myListReply =
+        dispatch(db, badSeller, P12EconomyService.OP_CASH_EXCHANGE_MY_LIST, new byte[0]);
+    check(((Number) myListReply.get("GoldListCount")).intValue() == 0
+        && ((Number) myListReply.get("MaxRate")).floatValue() == 0.0F,
+        "0xB13B excludes poisoned expired order in failure cooldown");
     Map<String, Object> buyInfoReply =
         dispatch(db, viewer, P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO, new byte[0]);
-    check(buyInfoReply.containsKey("SalePrice"), "read-only buy info succeeds despite bad order");
+    check(((Number) buyInfoReply.get("SalePrice")).longValue() == 0L
+        && ((Number) buyInfoReply.get("Gold")).longValue() == 0L
+        && ((Number) buyInfoReply.get("Rate")).floatValue() == 0.0F,
+        "0xC843 excludes poisoned expired order in failure cooldown");
 
     // 6. Cooldown prevents immediate retry storm, then recovers once cooldown elapses.
     exec(db, "DROP TRIGGER poison_bad_cash_order");
@@ -292,6 +321,112 @@ public final class CashExchangeExpiryIsolationRegression {
         "periodic sweep runs again after 5s interval elapses");
   }
 
+  private static void verifyOver64ExpiredOrdersNeverLeak(Database db, P12WaveStateDao dao)
+      throws Exception {
+    exec(db, "UPDATE game_character SET gold = 500000 WHERE id = 202");
+    long expiredAt = System.currentTimeMillis() - 60_000L;
+    for (int i = 0; i < 66; i++) {
+      var reg = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 100L, 10L, expiredAt + i);
+      check(reg.applied(), "expired order #" + i + " registered");
+    }
+    Session seller = makeSession(202, 2L, "NormalSeller");
+    Session buyer = makeSession(205, 5L, "Buyer");
+
+    // First read only sweeps up to 64 orders; remaining 2 LISTED expired orders must never leak.
+    Map<String, Object> goldList =
+        dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]);
+    check(((Number) goldList.get("TotalGoldCount")).intValue() == 0
+        && ((Number) goldList.get("GoldListCount")).intValue() == 0
+        && ((Number) goldList.get("MaxRate")).floatValue() == 0.0F
+        && ((Number) goldList.get("MinRate")).floatValue() == 0.0F,
+        "first 0xE583 after 66 expired orders returns TotalGoldCount=0 and count=0");
+
+    // Re-seed 66 more expired orders so 0xB13B and 0xC843 each hit the >64-expired boundary first.
+    for (int i = 0; i < 66; i++) {
+      var reg = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 100L, 10L, expiredAt + i);
+      check(reg.applied(), "batch-2 expired order #" + i + " registered");
+    }
+    Map<String, Object> myList =
+        dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_MY_LIST, new byte[0]);
+    check(((Number) myList.get("GoldListCount")).intValue() == 0
+        && ((Number) myList.get("MaxRate")).floatValue() == 0.0F
+        && ((Number) myList.get("AvgRate")).floatValue() == 0.0F,
+        "first 0xB13B after 66 expired orders returns count=0 and zero rates");
+
+    for (int i = 0; i < 66; i++) {
+      var reg = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 100L, 10L, expiredAt + i);
+      check(reg.applied(), "batch-3 expired order #" + i + " registered");
+    }
+    Map<String, Object> buyInfo =
+        dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO, new byte[0]);
+    check(((Number) buyInfo.get("Gold")).longValue() == 0L
+        && ((Number) buyInfo.get("SalePrice")).longValue() == 0L
+        && ((Number) buyInfo.get("Rate")).floatValue() == 0.0F
+        && ((Number) buyInfo.get("AverageRate")).floatValue() == 0.0F,
+        "first 0xC843 after 66 expired orders returns zero totals and zero rates");
+
+    check(P12EconomyService.listActiveCashExchangeOrders(dao, 202, true).isEmpty(),
+        "listActiveCashExchangeOrders(all=true) excludes residual expired orders");
+    check(P12EconomyService.listActiveCashExchangeOrders(dao, 202, false).isEmpty(),
+        "listActiveCashExchangeOrders(all=false) excludes residual expired orders");
+
+    while (P12EconomyService.expireCashExchangeOrders(dao, System.currentTimeMillis()) > 0) {
+      // Drain remaining expired orders so subsequent tests start with a clean book.
+    }
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L,
+        "all 66x3 expired orders drained cleanly");
+  }
+
+  private static void verifyBuyInfoBestRateAndMixedExpirySnapshot(Database db, P12WaveStateDao dao)
+      throws Exception {
+    exec(db, "UPDATE game_character SET gold = 500000 WHERE id = 202");
+    long now = System.currentTimeMillis();
+    long future = now + 3_600_000L;
+    long expiredAt = now - 60_000L;
+
+    // 3 active orders with rates 10.0, 25.0, 40.0 (avg = 25.0, total gold = 7500, total dia = 300).
+    var low = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 1000L, 100L, future);
+    var mid = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 2500L, 100L, future);
+    var high = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 4000L, 100L, future);
+    check(low.applied() && mid.applied() && high.applied(), "3 multi-rate active orders registered");
+
+    // 66 expired orders including a 90.0 rate order that must NOT influence MAX(exchange_rate).
+    for (int i = 0; i < 66; i++) {
+      long gold = i == 65 ? 9000L : 100L;
+      long dia = i == 65 ? 100L : 10L;
+      var reg = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, gold, dia, expiredAt + i);
+      check(reg.applied(), "mixed expired order #" + i + " registered");
+    }
+
+    Session seller = makeSession(202, 2L, "NormalSeller");
+    Session buyer = makeSession(205, 5L, "Buyer");
+    Map<String, Object> buyInfo =
+        dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO, new byte[0]);
+    check(((Number) buyInfo.get("Gold")).longValue() == 7500L
+        && ((Number) buyInfo.get("SalePrice")).longValue() == 300L,
+        "0xC843 sums only active unexpired orders");
+    check(Math.abs(((Number) buyInfo.get("Rate")).floatValue() - 40.0F) < 0.001F,
+        "0xC843 Rate returns MAX(exchange_rate)=40.0 for buyers");
+    check(Math.abs(((Number) buyInfo.get("AverageRate")).floatValue() - 25.0F) < 0.001F,
+        "0xC843 AverageRate returns 25.0 across active orders");
+
+    Map<String, Object> goldList =
+        dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_GOLD_LIST, new byte[0]);
+    check(((Number) goldList.get("TotalGoldCount")).intValue() == 7500
+        && ((Number) goldList.get("GoldListCount")).intValue() == 3
+        && Math.abs(((Number) goldList.get("MaxRate")).floatValue() - 40.0F) < 0.001F
+        && Math.abs(((Number) goldList.get("MinRate")).floatValue() - 10.0F) < 0.001F,
+        "0xE583 list and summary match single consistent snapshot of 3 active orders");
+
+    Map<String, Object> myList =
+        dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_MY_LIST, new byte[0]);
+    check(((Number) myList.get("GoldListCount")).intValue() == 3
+        && Math.abs(((Number) myList.get("MaxRate")).floatValue() - 40.0F) < 0.001F
+        && Math.abs(((Number) myList.get("MinRate")).floatValue() - 10.0F) < 0.001F
+        && Math.abs(((Number) myList.get("AvgRate")).floatValue() - 25.0F) < 0.001F,
+        "0xB13B returns only 3 active orders with matching rates");
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -304,6 +439,8 @@ public final class CashExchangeExpiryIsolationRegression {
       verifyMixedBatchIsolationAndDefenses(db, dao);
       verifyTerminalBridgeOrdersExcludedWithoutWriteTx(db, dao);
       verifyPeriodicAuctionTickDriver(db, dao);
+      verifyOver64ExpiredOrdersNeverLeak(db, dao);
+      verifyBuyInfoBestRateAndMixedExpirySnapshot(db, dao);
       System.out.printf("{\"cashExchangeExpiryIsolationAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {
