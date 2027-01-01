@@ -627,7 +627,16 @@ final class HomesteadInventoryBridge {
     addOptional(cols, names, values, "slot_key", SlotKey.of(slot));
     addColumn(names, values, "slot_index", slot);
     if (cols.contains("item_serial")) {
-      long serial = InventorySerialAllocator.nextLowSerial(connection);
+      long serial;
+      if (cols.contains("item_serial_hi")) {
+        serial = InventorySerialAllocator.nextLowSerial(connection);
+      } else {
+        serial =
+            Math.max(
+                1L,
+                Phase9Endgame.one(
+                    connection, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
+      }
       addColumn(names, values, "item_serial", serial);
     }
     addOptional(cols, names, values, "item_serial_hi", 0);

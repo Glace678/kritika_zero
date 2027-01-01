@@ -852,6 +852,29 @@ public final class LoopG06HomesteadLifecycleRegression {
             "grantMinimal splits count=8 into 2 unequipped rows under MaxStackCount=5");
       }
     }
+
+    // 7. Slim slotted character_inventory (has item_serial, omits item_serial_hi) falls back safely
+    try (Database slimDb =
+        new Database(subDir.resolve("slim-no-serial-hi.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = slimDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory("
+                + "character_id INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+                + "item_serial INTEGER NOT NULL,item_id TEXT NOT NULL,"
+                + "stack_count INTEGER NOT NULL,equipped INTEGER DEFAULT 0,"
+                + "tab INTEGER NOT NULL DEFAULT 0)");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Slim_Herb_A", "MATERIAL_TAB", "LOW", 1);
+        HomesteadInventoryBridge.grantItem(conn, 1, "Slim_Herb_B", "MATERIAL_TAB", "HIGH", 2);
+        long serialA =
+            scalar(slimDb, "SELECT item_serial FROM character_inventory WHERE character_id=1 AND item_id='Slim_Herb_A'");
+        long serialB =
+            scalar(slimDb, "SELECT item_serial FROM character_inventory WHERE character_id=1 AND item_id='Slim_Herb_B'");
+        check(
+            serialA == 1L && serialB > serialA,
+            "slim character_inventory without item_serial_hi allocates strictly increasing item_serial");
+      }
+    }
   }
 
   private static void deleteTree(Path root) throws Exception {
