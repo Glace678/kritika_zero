@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP044",
+  "checkpoint": "CP045",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-01T10:30:24.436384+00:00",
+  "utc": "2027-01-01T10:48:49.713612+00:00",
   "parents": {
-    "kritika_zero": "a89d1a579864fb77c7fe77ae9b4b8f22dcc4ba4d",
-    "kritika123": "593a14e9045566f83c4d467e252262a65e822196"
+    "kritika_zero": "c0679040d881b4341a57a5fe2e5039230bc72a47",
+    "kritika123": "8234e290b11b35cfd54db9f88774f634209cb610"
   },
   "previous_index": {
-    "server_commit": "a89d1a579864fb77c7fe77ae9b4b8f22dcc4ba4d",
+    "server_commit": "c0679040d881b4341a57a5fe2e5039230bc72a47",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "77691eb5dd265bf4408378bd9bf16e7b9c61d51d710b2cac4e965a02ccb05fd7"
+    "sha256": "a0052050d42d42e17a08acff730621a72ac2f6a8cd722b42a43ad8fe9da9e0d9"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,302 +19,441 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Ordinary owned world-boss play, SQLite rewards, complete strict XML readback and component-only optimization. No third-party executable, blanket acceptance or final completion.",
+  "scope": "Equipment projection, normal authenticated world-boss query, genuine formulas and XML failure inventory. No third-party executable or final acceptance.",
   "current": {
-    "world_boss_domain_and_positive_regressions": {
-      "source": "cp044-boss-rewards/release-verified.json",
-      "full_normal_build": "cp044-boss-rewards/claims-full-build.log",
-      "jar_sha256": "feef26535cd792db3f259a1c48f69039276ecc297b8184303c03765d0dd660f8",
-      "production_and_test_files": [
-        10,
-        6
+    "M14_equipment_material_transactions": {
+      "source": "cp045-enhance-metadata/verified.json",
+      "normal_full_jar": "e1f7c7831b2290784b5a46451803069120356b0f09e1382114c0fae51a8a6a3a",
+      "verified_source": "32 genuine static material, box, protection and rune rows; row-id-first and id-first paths across three ordinary public catalog operations.",
+      "comparisons": 3,
+      "calls": 192,
+      "exact_result_sha": "5d63fb7bfd75392d5db5403aa64e646b43bba6d0c4a65101e820528704ed29d5",
+      "untimed_metadata_statements": [
+        1536,
+        192
       ],
-      "ordinary_windows_logic": "Reward panel checks an existing eligible open reward before falling back to the active, next or last completed window. Ranking/latest resolution is separate and still prefers current then last completed. No spectator reward grant.",
-      "claim_response": "An old, earned, unclaimed reward after a new active window yields the established superseded result 7, not premature result 3. HP in the claim response uses shared basis points, not an absolute clamped HP value. Foreign recipients, ownership, transactions, rank tiers and eligibility were not changed.",
-      "test_unit_correction": "Five stale raw-HP expectations in the old lifecycle test corrected to the existing 0..10000 wire units without weakening the test. The corrected test still genuinely fails on stock and passes on candidate in all three rounds.",
-      "scope": "37 native Java compiler/isolated process receipts; only three expected failures are the stock lifecycle bug. Not an end-to-end network sign-in or M23.",
-      "exact_payout_matrix_per_arm_per_round": {
-        "catalog_sha": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64",
-        "records_sha": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39",
-        "records": 18144,
-        "granted": 62640,
-        "receipt_bytes": 2386656
+      "unwrapped_component_medians_ns": {
+        "A": 210329600,
+        "B": 167072500
       },
-      "same_machine_rounds": 3,
-      "normal_high_hp_0x7C2B": {
-        "scope": "Separate existing positive 1e15-max-HP 0xB010/0x7C2B/0x9ED3 decoded-frame fixture, one normal user, isolated SQLite, no live third-party client or network. All unselected methods not run.",
-        "rows": [
-          {
-            "round": 1,
-            "arm": "A",
-            "exit": 1,
-            "sha": "62b196e765003b845b06f411f0d10a7aa42463b6bc8878c66b5095de277cefb3",
-            "failure": "Exception in thread \"main\" java.lang.Exception: java.lang.AssertionError: FAIL: 0x7C2B assembly must return Result=0 and Hp=5000, got {Result=0, Hp=4294967295}"
-          },
-          {
-            "round": 1,
-            "arm": "B",
-            "exit": 0,
-            "sha": "53201ef9c5d0f8797675b7fc45af89847f5894e1e3a243554d390f508516daa8",
-            "failure": ""
-          },
-          {
-            "round": 2,
-            "arm": "B",
-            "exit": 0,
-            "sha": "b7881db9258b027a991f27082b1dc4db895abb5bb32c7b07818dcdf752c96124",
-            "failure": ""
-          },
-          {
-            "round": 2,
-            "arm": "A",
-            "exit": 1,
-            "sha": "4ccb7b50b2ad4cdc0a1819ddce906cd2f80d7a44d809b78a9259bc3dfa203b35",
-            "failure": "Exception in thread \"main\" java.lang.Exception: java.lang.AssertionError: FAIL: 0x7C2B assembly must return Result=0 and Hp=5000, got {Result=0, Hp=4294967295}"
-          },
-          {
-            "round": 3,
-            "arm": "A",
-            "exit": 1,
-            "sha": "5303c5779070930ea03a4feea43b3e072aab328de19faac9e5e023b8a39433d6",
-            "failure": "Exception in thread \"main\" java.lang.Exception: java.lang.AssertionError: FAIL: 0x7C2B assembly must return Result=0 and Hp=5000, got {Result=0, Hp=4294967295}"
-          },
-          {
-            "round": 3,
-            "arm": "B",
-            "exit": 0,
-            "sha": "a8ff330442f3c154f7f6e37129b8739de184ff09a10bebade10ecd8547f6798a",
-            "failure": ""
-          }
-        ],
-        "complete": true
-      },
-      "owners_and_reachability": {
-        "old_assembly_ref_files": [
-          "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossRankAssembly.java"
-        ],
-        "zero_external_references_dead_private_rank_group": [
-          "populateResultRankings",
-          "queryGuildRankSummary",
-          "resolvePlayerGuildId",
-          "countContributors",
-          "countContributingGuilds",
-          "hasTable"
-        ],
-        "retained_active_routes": [
-          "individual page",
-          "guild page",
-          "own rank",
-          "reward claim (unified)",
-          "contribution",
-          "result"
-        ],
-        "claim_wire": "same error codes as published constants, one shared percent scale; readiness, normal account entitlements and transactions untouched"
-      },
-      "changed_production_sources": {
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossRewards.java": {
-          "before_sha": "3e17ff159fe5870c35704e5fcaba138dd402d3ae9d97a4602200f4452c6adc2a",
-          "new_lf_sha": "7eb4dbd0e47690b84380b7674df1020b2aed79c111f2ba0f1003088d79749b6c",
-          "old_lines": 337,
-          "new_lines": 348
-        },
-        "server-source/src/main/java/org/jfzr/expansion/l017/L017GatedRewardClaimService.java": {
-          "before_sha": "a303301977a504dfbac0c49e0694e5d4ef7cc79c2ccaf87328508a99e8bdb10b",
-          "new_lf_sha": "131e068e7e6fe846f3b12a582e7c52a94afcab90141824cea3b35733e63f97d2",
-          "old_lines": 341,
-          "new_lines": 223
-        },
-        "server-source/src/main/java/org/jfzr/expansion/l017/L017IdempotentRewardLedger.java": {
-          "before_sha": "77710aaffdad78358b6591ebd5f03e8a57caaff61af6ca20f01da65e18551b2f",
-          "new_lf_sha": "2b65fbb400f4cf857e6e146befcc09a878917ee6e802a7b41d04a41c655c369a",
-          "old_lines": 378,
-          "new_lines": 300
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossWindows.java": {
-          "before_sha": null,
-          "new_lf_sha": "fa7802e62cd05d9a9dd4ccb9df64781eb544babb7efd4880aa8c6d7f45dec651",
-          "old_lines": 0,
-          "new_lines": 298
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossStandings.java": {
-          "before_sha": null,
-          "new_lf_sha": "414d72d2837c28231b362ac4fc78f1269dc034ff158aa6822b4b7412f5081d13",
-          "old_lines": 0,
-          "new_lines": 262
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossDamageStore.java": {
-          "before_sha": null,
-          "new_lf_sha": "8d59075e8fbe5b35188d61de4aafd8946a8c799dd3fce97f4dab274f820e6a19",
-          "old_lines": 0,
-          "new_lines": 169
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossService.java": {
-          "before_sha": "800130d779c17c45ebfeba2639bef8148dd6f77853101207109f5de9a592d823",
-          "new_lf_sha": "ed332818994c4aa4d9290f8845af5b927b5989d4e545c33dab335218b0d06dc5",
-          "old_lines": 984,
-          "new_lines": 432
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossQueries.java": {
-          "before_sha": "f3c3e44795f9d0d8129547dea80d1d809e2d3f5f541e9896b2fc965623b5f4c9",
-          "new_lf_sha": "de100a03a0ae1d9d7b4a2795eb015d1aeb0e69b080c1d445024fdb8db99f3394",
-          "old_lines": 356,
-          "new_lines": 356
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossRankRoutes.java": {
-          "before_sha": "3fef3c3f1381b5deebf2d8800b02c955b3c6aaa2e77e86c1a229e6405bcbed84",
-          "new_lf_sha": "0b0d49e3874c110ef192599d51676c75e142dc57f6dd3a506c9dd731211a7a96",
-          "old_lines": 579,
-          "new_lines": 382
-        },
-        "server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossRankAssembly.java": {
-          "before_sha": "9a4c6af108087e2f1eff7bc43e506fe0a07362648eca676fbcda2a3af61ef5aa",
-          "new_lf_sha": "f2f540e1cd9fbd6ee643fb0f6189bdc9efd1d4932f98c1f5110d6bbe1b48dff9",
-          "old_lines": 246,
-          "new_lines": 118
-        }
-      },
-      "tests": {
-        "server-source/src/test/java/org/jfzr/world/zenithboss/WorldBossLifecycleRegression.java": {
-          "before_sha": "ac8c6d217df3022ae9ddd2ca0b67f0f40671d42c5919cebbbb6f3bdc8f87eab7",
-          "new_lf_sha": "3db4fb5dbf396605268181ecc83070af742f627c4aad215ead93f30263d9ffc7",
-          "old_lines": 556,
-          "new_lines": 449
-        },
-        "server-source/src/test/java/org/jfzr/world/zenithboss/WorldBossRewardInventoryRegression.java": {
-          "before_sha": "abbb1babbb84f01619cc0eb6cc5473d3e08f1394acef6226f9f1de3589bed759",
-          "new_lf_sha": "284ef53dd9a83a600893360df1aa22c22f0585755a2489a2ab75bd29d563cc92",
-          "old_lines": 471,
-          "new_lines": 448
-        },
-        "server-source/src/test/java/org/jfzr/world/zenithboss/WorldBossGuildAndClaimRegression.java": {
-          "before_sha": "d8b4ffea11fd9b4d5bc863acfc8cbb2db927daf7da84c52f3f8f940e271a86e7",
-          "new_lf_sha": "58465844bbb36d7cc62a8379a727be956ee2b0a3597226575d2840327d3f050d",
-          "old_lines": 407,
-          "new_lines": 416
-        },
-        "server-source/src/test/java/org/jfzr/world/zenithboss/WorldBossCatalogRegression.java": {
-          "before_sha": "a987f4469db082456f4512c4674fa5ccdf4705d3649c43a288a8758b9c28562e",
-          "new_lf_sha": "0bbd3463fa51c89c789d467902bfb6c282b3c8e6d27113f62981ffc01e08316d",
-          "old_lines": 202,
-          "new_lines": 246
-        },
-        "server-source/src/test/java/org/jfzr/world/zenithboss/WorldBossWireRegression.java": {
-          "before_sha": "855385d111b704781fb6fdd0b8214153f58d243f9e6af49407f28623d3b49bc9",
-          "new_lf_sha": "ee48d868940308046b70b5f45166177e13975bed3e88721b913cfb0ee26b3320",
-          "old_lines": 134,
-          "new_lines": 150
-        },
-        "server-source/src/test/java/org/jfzr/testing/SqliteFixture.java": {
-          "before_sha": "7d8891f824b9544ca3f297dcd5b4dce52b7d0e1a71ee13f66b8ef38cfba59774",
-          "new_lf_sha": "d10591e712cf027dc2fefbc47f2dafb6f4665bf74eaaf38dc73323e0ba35651a",
-          "old_lines": 57,
-          "new_lines": 79
-        }
-      }
+      "wins": 3,
+      "other_native_jdbc": "Normal full equipment transaction with item/gold, partial schema, static fallback, view-as-missing and within-transaction DDL rollback.",
+      "gate": "M14 not zero: one combined transaction-local shape query per catalog call, down from eight. No global cache or SQL fault interception; component time is not whole transaction."
     },
-    "M17_strict_full_sbf4": {
-      "entry": [
-        "-X",
-        "utf8",
-        "D:\\KritikaWork\\p23-validation\\cp044-verify-hotpath\\candidate\\kritika_test\\tools\\compile_sbf4.py",
-        "--batch",
-        "--all-xml",
-        "--jobs",
-        "2",
-        "--receipt",
-        "D:\\KritikaWork\\p23-validation\\cp044-all-xml\\file-receipt.json",
-        "D:\\KritikaWork\\runtime_data\\Resource\\Common\\Database",
-        "D:\\KritikaWork\\p23-validation\\cp044-all-xml\\separate-overlay"
+    "M23_ordinary_boss_TCP": {
+      "source": "cp045-boss-tcp-r2/normal-tcp.json",
+      "scope": "A normal owned registered TCP spectator, normal role created and selected. Read the published boss reward/info panels without granting any items or elevating an account. Two ordinary event windows created from authorized genuine catalogue levels on this stopped test-only snapshot using the public domain service: one expired, one future; no damage, no grants, no active event. App credentials remain in RAM only. No original executable; not full M23.",
+      "source_rows": {
+        "windows": [
+          [
+            1,
+            "EXPIRED",
+            110000000000000,
+            110000000000000
+          ],
+          [
+            20,
+            "ACTIVE",
+            1000000000000000,
+            1000000000000000
+          ]
+        ],
+        "personal_contributions": 0
+      },
+      "snapshot_sha": "a5bff6d4ccc2f1884f7f615ed067c5ae117b6bf6b149bfd176b14c605b347a8e",
+      "first_stage": [
+        true,
+        "Ep01Stage01"
       ],
-      "source_root": "D:\\KritikaWork\\runtime_data\\Resource\\Common\\Database",
-      "input_files": 4653,
-      "source_bytes": 2186356632,
-      "actual_per_file_status": {
-        "persisted_readback": 4125,
-        "failed": 522,
-        "keep_plain_xml": 6
-      },
-      "manifest_sha": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
-      "manifest_same_as": "cp026-sbf4-all-real/file-receipt.json",
-      "normal_exit": 1,
-      "published_complete_overlay": false,
-      "full_corpus_wall_s_descriptive_not_paired": 214.401674,
-      "real_five_file_verifier": {
-        "scope": "Natural proof() loads real XML and independently opens persisted NTFS outputs. Three rotated stationary pairs; each JVM-free Python process executes three passes over the five genuine inputs. Public verifier also exercised separately. No full-corpus M17 substitute.",
-        "clock_medians_ns": {
-          "stock": 1223962700,
-          "candidate": 1138179700
-        },
-        "wins": 3,
-        "repeated_real_cli": {
-          "stock": {
-            "QuizInfo_CN.xml": {
-              "source_bytes": 251828,
-              "output_bytes": 114034,
-              "source_sha256": "650f263db2a49668b53136cb64b6ffcb4244a4a0df40f4c1a9fb939678b5082b",
-              "output_sha256": "1d7fe5a1014c52c5e64c6b018deb8f837bc46017f2d130f4984bbc0a1f00ed68",
-              "source_type_normalizations": {
-                "native_quiz_example_name_utf16": 372
-              }
-            },
-            "SubMissionInfo.xml": {
-              "source_bytes": 318218,
-              "output_bytes": 135312,
-              "source_sha256": "7dfc4010216fdb539e9f9d2589fb7b75fd6af33d113f9963f2f26669fa6618da",
-              "output_sha256": "c14915766937accb50a535801a0d8586e187c0a052c1f5dcbb8445cb45bc6a8a",
-              "source_type_normalizations": {
-                "native_submission_skill_id_utf16": 12
-              }
-            }
+      "runs": [
+        {
+          "round": 1,
+          "side": "A",
+          "jar_sha": "2d3600bad72aeddeaccddc7b3f8523634f5c47ad44fe24efbd9603929762fdf9",
+          "selected_own_role": true,
+          "reward": {
+            "result": 0,
+            "hp_basis_points": 10000,
+            "level": 1,
+            "points": 0,
+            "is_receivable": 0,
+            "claimed": 0,
+            "sha256": "7eed3fccc8e889f80b8445a5519281268f02af0dd98588c15ea85755fe6a8a96"
           },
-          "candidate": {
-            "QuizInfo_CN.xml": {
-              "source_bytes": 251828,
-              "output_bytes": 114034,
-              "source_sha256": "650f263db2a49668b53136cb64b6ffcb4244a4a0df40f4c1a9fb939678b5082b",
-              "output_sha256": "1d7fe5a1014c52c5e64c6b018deb8f837bc46017f2d130f4984bbc0a1f00ed68",
-              "source_type_normalizations": {
-                "native_quiz_example_name_utf16": 372
-              }
-            },
-            "SubMissionInfo.xml": {
-              "source_bytes": 318218,
-              "output_bytes": 135312,
-              "source_sha256": "7dfc4010216fdb539e9f9d2589fb7b75fd6af33d113f9963f2f26669fa6618da",
-              "output_sha256": "c14915766937accb50a535801a0d8586e187c0a052c1f5dcbb8445cb45bc6a8a",
-              "source_type_normalizations": {
-                "native_submission_skill_id_utf16": 12
-              }
-            }
-          }
+          "info": {
+            "bytes": 77,
+            "level": 1,
+            "sha256": "181052a9776a5de90edfb9fdeff1b937bc4fb479ffab3fa97ca0b1df709101a0"
+          },
+          "state_after_stop_matches": true
         },
-        "cases": "Typed binary materialization, late mapped readback error and two real schemas with recorded normalization."
-      },
-      "status": "Unchanged all-file classification and per-file hashes on the real source tree: strict failures are not passes. No absolute or comparative full-corpus performance gate claimed."
+        {
+          "round": 1,
+          "side": "B",
+          "jar_sha": "feef26535cd792db3f259a1c48f69039276ecc297b8184303c03765d0dd660f8",
+          "selected_own_role": true,
+          "reward": {
+            "result": 0,
+            "hp_basis_points": 10000,
+            "level": 20,
+            "points": 0,
+            "is_receivable": 0,
+            "claimed": 0,
+            "sha256": "4fac6723124daa4f2d977e025a0014d2f096f216c77726a001bdd7d6abac3b16"
+          },
+          "info": {
+            "bytes": 77,
+            "level": 1,
+            "sha256": "181052a9776a5de90edfb9fdeff1b937bc4fb479ffab3fa97ca0b1df709101a0"
+          },
+          "state_after_stop_matches": true
+        },
+        {
+          "round": 2,
+          "side": "B",
+          "jar_sha": "feef26535cd792db3f259a1c48f69039276ecc297b8184303c03765d0dd660f8",
+          "selected_own_role": true,
+          "reward": {
+            "result": 0,
+            "hp_basis_points": 10000,
+            "level": 20,
+            "points": 0,
+            "is_receivable": 0,
+            "claimed": 0,
+            "sha256": "4fac6723124daa4f2d977e025a0014d2f096f216c77726a001bdd7d6abac3b16"
+          },
+          "info": {
+            "bytes": 77,
+            "level": 1,
+            "sha256": "181052a9776a5de90edfb9fdeff1b937bc4fb479ffab3fa97ca0b1df709101a0"
+          },
+          "state_after_stop_matches": true
+        },
+        {
+          "round": 2,
+          "side": "A",
+          "jar_sha": "2d3600bad72aeddeaccddc7b3f8523634f5c47ad44fe24efbd9603929762fdf9",
+          "selected_own_role": true,
+          "reward": {
+            "result": 0,
+            "hp_basis_points": 10000,
+            "level": 1,
+            "points": 0,
+            "is_receivable": 0,
+            "claimed": 0,
+            "sha256": "7eed3fccc8e889f80b8445a5519281268f02af0dd98588c15ea85755fe6a8a96"
+          },
+          "info": {
+            "bytes": 77,
+            "level": 1,
+            "sha256": "181052a9776a5de90edfb9fdeff1b937bc4fb479ffab3fa97ca0b1df709101a0"
+          },
+          "state_after_stop_matches": true
+        },
+        {
+          "round": 3,
+          "side": "A",
+          "jar_sha": "2d3600bad72aeddeaccddc7b3f8523634f5c47ad44fe24efbd9603929762fdf9",
+          "selected_own_role": true,
+          "reward": {
+            "result": 0,
+            "hp_basis_points": 10000,
+            "level": 1,
+            "points": 0,
+            "is_receivable": 0,
+            "claimed": 0,
+            "sha256": "7eed3fccc8e889f80b8445a5519281268f02af0dd98588c15ea85755fe6a8a96"
+          },
+          "info": {
+            "bytes": 77,
+            "level": 1,
+            "sha256": "181052a9776a5de90edfb9fdeff1b937bc4fb479ffab3fa97ca0b1df709101a0"
+          },
+          "state_after_stop_matches": true
+        },
+        {
+          "round": 3,
+          "side": "B",
+          "jar_sha": "feef26535cd792db3f259a1c48f69039276ecc297b8184303c03765d0dd660f8",
+          "selected_own_role": true,
+          "reward": {
+            "result": 0,
+            "hp_basis_points": 10000,
+            "level": 20,
+            "points": 0,
+            "is_receivable": 0,
+            "claimed": 0,
+            "sha256": "4fac6723124daa4f2d977e025a0014d2f096f216c77726a001bdd7d6abac3b16"
+          },
+          "info": {
+            "bytes": 77,
+            "level": 1,
+            "sha256": "181052a9776a5de90edfb9fdeff1b937bc4fb479ffab3fa97ca0b1df709101a0"
+          },
+          "state_after_stop_matches": true
+        }
+      ],
+      "observed": "Normal own-account registration/login/role selection, then three restored stock/candidate pairs. Old reward panel shows expired level 1; candidate shows scheduled level 20. Unrelated main information panel held level 1, zero reward/points and the same bytes. Six orderly post-stop DB readbacks matched.",
+      "initial_attempt_limitation": "First setup registered normally; scratch cleanup refused a legitimate empty WAL sidecar before any comparative panel runs. New independent fixture kept these files.",
+      "boundary": "One actual authenticated domain, not all M23 and not third-party game."
     },
-    "equipment_frontier_not_selected": {
-      "source": "cp044-equipment-frontier/pilot.json",
-      "scope": "Read-only ordinary static catalogue on fresh private file copy per arm, same physical path, OS caches not flushed. Each arm first and separate second read-only connection. No server timings, no new index, no DDL on source. Same SELECT semantics and three paired medians before proposing Java.",
-      "real_station_sha": "f9514898d5990255ea26bcb925e49bc6a0ee300616fd29ba1da47af84f8baf62",
-      "first_and_second_connection_medians_ns": {
-        "stock": {
-          "first": 81208800,
-          "second": 75546900
+    "ordinary_economy_catalog": {
+      "source": "cp045-economy-root/validation.json",
+      "chosen": "Existing lxml reader on the actual Database/Item registry; compatible flat five-file subset. Current Quest SHA and parse read the same buffer. A bad canonical table never falls back to a flat copy.",
+      "cli_runs": 24,
+      "medians_ns": {
+        "stock": 1233606000,
+        "candidate": 1329721400,
+        "lxml": 1230561900
+      },
+      "native_formula_runtime": {
+        "engine": "preinstalled original Lua 5.4 DLL, small native command driver",
+        "formula_files": 8,
+        "sha256_quest": "d517e5aeceb218a14835cc1dc20c60c5a83c480e14e23421bb09ee5de358ad0a",
+        "real_database_rule_layout": "D:\\KritikaWork\\p23-validation\\cp014-frozen-data\\Resource\\Common\\Database",
+        "flat_reference": "D:\\KritikaWork\\p23-validation\\cp045-economy-root\\flat"
+      },
+      "730d_bake": {
+        "native_rows": 4500,
+        "functions": 9,
+        "native_columns": 10,
+        "quest_entries": 6,
+        "enhancement_registration": {
+          "groups": 23,
+          "point_rules": 102,
+          "failure_rewards": 634,
+          "base_rows": 418,
+          "without_explicit_target": 74
         },
-        "sorted_frontier": {
-          "first": 97636000,
-          "second": 83891600
+        "scenarios": 2,
+        "simulated_days_each": 730,
+        "database_sha256": "2692e532df474c62e4a86d6903b76ba4df6f567cd0dc06557dea7d246039425b",
+        "scope": "只读原版普通公式；不是真实玩家经济、实际账号、原版 RNG 或 18 项全通过"
+      },
+      "730d_table_hashes": {
+        "daily": {
+          "rows": 1460,
+          "sha": "c6f1bf577edd9314e281c63017e17eb39af10ac19c77f8151e8529f6c9dbf5bf"
         },
-        "batched_frontier": {
-          "first": 76110700,
-          "second": 73138900
+        "daily_good": {
+          "rows": 4380,
+          "sha": "a4c152199322f23048bbb41237a99e6848f15daeddd336eb2c93d5c24fa61ba5"
+        },
+        "initial_wallet": {
+          "rows": 24,
+          "sha": "7380a6b622b197ab2ca936c63b3fba34c3853b04a8f95eba32bd6fc1521dfb65"
+        },
+        "native": {
+          "rows": 4500,
+          "sha": "53b758866f4f0a986e911b0f193eb544fdd48ef65706d10042e68abda8d2fca4"
+        },
+        "quest_gold": {
+          "rows": 6,
+          "sha": "34dd7ecdcc1246d58364a83f4572c4237a24aac3bb694b3bf5ee692e421dba9d"
+        },
+        "rule": {
+          "rows": 418,
+          "sha": "ad89a18ff732c421d59f09016ec299329881e6838d541dc39479f5b8d1fec0da"
+        },
+        "source": {
+          "rows": 14,
+          "sha": "1c545ab2b2cff7880b0ea9cc43efebce678fef3ea93d11ac3e046b1ba91e2a1e"
+        },
+        "study": {
+          "rows": 1,
+          "sha": "259fc265b722e66d59d21f872fb560c411c201ba8549dfff6a64a383beb38bb8"
         }
       },
-      "eligible": [],
-      "decision": "Do not change the production startup query. No candidate reached the preregistered 25% component improvement; whole-server M10/M11 not measured here."
+      "365d_table_hashes": {
+        "daily": {
+          "rows": 730,
+          "sha": "64502d43849fbbcfda225fcb63cddb0615b27a7107b5822f9e8349aeaf0c6119"
+        },
+        "daily_good": {
+          "rows": 2190,
+          "sha": "01c1b780f400c9511e310d4a8d3b93e619b346b4b68fd40162f78ec4652bafe0"
+        },
+        "initial_wallet": {
+          "rows": 24,
+          "sha": "7380a6b622b197ab2ca936c63b3fba34c3853b04a8f95eba32bd6fc1521dfb65"
+        },
+        "native": {
+          "rows": 4500,
+          "sha": "53b758866f4f0a986e911b0f193eb544fdd48ef65706d10042e68abda8d2fca4"
+        },
+        "quest_gold": {
+          "rows": 6,
+          "sha": "34dd7ecdcc1246d58364a83f4572c4237a24aac3bb694b3bf5ee692e421dba9d"
+        },
+        "rule": {
+          "rows": 418,
+          "sha": "ad89a18ff732c421d59f09016ec299329881e6838d541dc39479f5b8d1fec0da"
+        },
+        "source": {
+          "rows": 14,
+          "sha": "1c545ab2b2cff7880b0ea9cc43efebce678fef3ea93d11ac3e046b1ba91e2a1e"
+        },
+        "study": {
+          "rows": 1,
+          "sha": "20a192720b0abbb1eca4d9b37a4262274671efd8614a6479dd3b6291c1f0bbb7"
+        }
+      },
+      "730d_sample_view": {
+        "days": 730,
+        "scenario": "reference",
+        "cpi_low": 94.9960808751576,
+        "cpi_high": 156.6165051143362,
+        "outside_12pct_days": 703,
+        "base_rule": {
+          "group_id": "EQUIPMENT",
+          "ordinal": 7,
+          "target_level": 7,
+          "success": 0.454,
+          "destroy": 0.0,
+          "level_on_failure": 7
+        },
+        "scope": "纯合成市场；无原版经济改动"
+      },
+      "G24": "24 simulated actors, 2 scenarios on genuine sources. CPI exceeds ±12%; not full economic ledger acceptance."
+    },
+    "M17_first_failure_inventory": {
+      "source": "cp045-sbf4-reject-families/groups.json",
+      "full_manifest_sha": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
+      "files": 522,
+      "distinct_families": 79,
+      "producers": {
+        "independent on-disk validation": 490,
+        "source compiler": 32
+      },
+      "largest": [
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_empty_number",
+          "owner": "Apple::Sdb::StageInfo",
+          "field": "ExperiencedDifficulty",
+          "declared_type": "int",
+          "files": 158
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "integer_truncated_or_wrapped",
+          "owner": "Apple::Sdb::StageInfo",
+          "field": "MinimumPlayerLimit",
+          "declared_type": "uint32",
+          "files": 154
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_empty_number",
+          "owner": "Apple::Sdb::StageInfo",
+          "field": "ClearExp",
+          "declared_type": "uint32",
+          "files": 58
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "scalar_with_multiple_components",
+          "owner": "Apple::Sdb::CameraMove",
+          "field": "SkipEnableTime",
+          "declared_type": "float",
+          "files": 13
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_vector_components",
+          "owner": "Apple::Sdb::SectorInfo::WarpGate",
+          "field": "Radius",
+          "declared_type": "float3",
+          "files": 11
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_empty_number",
+          "owner": "Apple::Sdb::StageInfo",
+          "field": "ClearGold",
+          "declared_type": "uint32",
+          "files": 6
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "integer_truncated_or_wrapped",
+          "owner": "Apple::Sdb::ActionInfo",
+          "field": "ExpectedHitCount",
+          "declared_type": "int",
+          "files": 6
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_empty_number",
+          "owner": "Apple::Sdb::ShopInfo::SellItem::PriceInfo",
+          "field": "Gold",
+          "declared_type": "int",
+          "files": 5
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "numeric_text_not_fully_consumed",
+          "owner": "Apple::Sdb::StageInfo::AmbientSoundEvent",
+          "field": "Position",
+          "declared_type": "float3",
+          "files": 5
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_boolean",
+          "owner": "Apple::Sdb::ActionInfo",
+          "field": "EnableAnimationBlending",
+          "declared_type": "bool",
+          "files": 4
+        },
+        {
+          "producer": "independent on-disk validation",
+          "first_reason": "implicit_or_discarded_vector_components",
+          "owner": "Apple::Sdb::StageInfo::ReturnVillageStartingPoint",
+          "field": "Position",
+          "declared_type": "float2",
+          "files": 4
+        },
+        {
+          "producer": "source compiler",
+          "first_reason": "Unrecognized float3 vector spelling",
+          "owner": "Apple::Sdb::Projectile",
+          "field": "Scale",
+          "declared_type": "float3",
+          "files": 4
+        }
+      ],
+      "stage_native_limit": {
+        "stage_native_db_sha": "17cc9b873a66e3b077032dbc8ec0ee1be299949599923b95e8e2afc29889826e",
+        "rows_confirmed": 181,
+        "historical_engineering_note": "docs\\ENGINEERING_NOTES_THROUGH_P23_CP017.md",
+        "note_sha": "c21bd85ec5e788d416180956c5b8e4623019953455fb3432c8888664ca6d8fbe",
+        "section": "CP332 普通生产展示去防御重构、真实SBF4路径边界和原生字段诊断",
+        "native_owners_unique": 74,
+        "ambiguous": 2,
+        "no_matching_id": 105,
+        "established": "Typed header structure and owner IDs confirmed; no uniquely validated mapping for the five Stage fields. Empty, signed sentinel and saturated values remain prohibited for conversion absent stronger independent evidence."
+      },
+      "status": "Same 4125/6/522; exact first recorded issue per file, not every error. No broad recompile or lossy conversion."
     },
     "M03_M04_M05_M08": {
       "current_java": {
+        "main": {
+          "files": 1937,
+          "sloc": 477781,
+          "physical_lines": 539647,
+          "over_450_sloc": 134,
+          "ordered_count_list_sha256": "cd530a01eb1a324d921605fe68df1d9f75e52d822343c3684e84ed6c0a966971"
+        },
+        "test": {
+          "files": 1432,
+          "sloc": 513458,
+          "physical_lines": 576561,
+          "over_450_sloc": 251,
+          "ordered_count_list_sha256": "9e03ea8b27e20e81b3fdf614acdf23b820c2ea973866e58c7a4860679059a1d3"
+        }
+      },
+      "previous_java": {
         "main": {
           "files": 1937,
           "sloc": 477767,
@@ -330,46 +469,29 @@
           "ordered_count_list_sha256": "9e03ea8b27e20e81b3fdf614acdf23b820c2ea973866e58c7a4860679059a1d3"
         }
       },
-      "previous_java": {
-        "main": {
-          "files": 1934,
-          "sloc": 478116,
-          "physical_lines": 539964,
-          "over_450_sloc": 136,
-          "ordered_count_list_sha256": "081b165d917490a822e25652b4a9b1cef539caf3d83e074030c8aa0914e77352"
-        },
-        "test": {
-          "files": 1432,
-          "sloc": 513496,
-          "physical_lines": 576600,
-          "over_450_sloc": 252,
-          "ordered_count_list_sha256": "29e9d3f3331a65fbfe58dc183643bb2e265be2be6282b250052061e324f12e16"
-        }
-      },
-      "baseline": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
       "M04_max": 357265,
       "M05_max_sloc": 201320,
       "M05_max_files": 180,
-      "status": "Not accepted. Line counts use the original unmodified Java counter and same source roots. Split real owners and removed unused duplicate queries; did not introduce filename exclusions."
+      "status": "Not accepted."
     },
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "a89d1a579864fb77c7fe77ae9b4b8f22dcc4ba4d",
+          "sha": "c0679040d881b4341a57a5fe2e5039230bc72a47",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP043.bundle",
-          "bundle_sha256": "c9e46e48405a54d76959831028b4a852394ad60a65ff267a2fe8f266943aa6da",
-          "remote_readback_at": "2027-01-01T10:08:25.131323+00:00"
+          "bundle": "kritika_zero-CP044.bundle",
+          "bundle_sha256": "28cbdc6b8b309fb2d86bde9187d27122318062e789a6bad796dd0278c937fddc",
+          "remote_readback_at": "2027-01-01T10:30:35.754252+00:00"
         },
         "kritika123": {
-          "sha": "593a14e9045566f83c4d467e252262a65e822196",
+          "sha": "8234e290b11b35cfd54db9f88774f634209cb610",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP043.bundle",
-          "bundle_sha256": "a3775471c1d68a89659d67a400f06b93ab97a3f1c90696e60bc0ef49ebe28df9",
-          "remote_readback_at": "2027-01-01T10:08:34.829979+00:00"
+          "bundle": "kritika123-CP044.bundle",
+          "bundle_sha256": "575d17510fbc11d88153f2147fa1fd4d2304962dd8911be9c029ac87add67587",
+          "remote_readback_at": "2027-01-01T10:30:44.007304+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP044\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP045\\recovery.json",
       "documented_recovery_gap": {
         "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
         "to_client_remote_readback": "2027-01-01T06:48:23.461771+00:00",
@@ -389,393 +511,269 @@
     }
   },
   "receipts": {
-    "cp044-all-xml/compiler.log": {
-      "bytes": 87961,
-      "sha256": "be345eb9bf2e3bda5e3d4bee975207013e2ce693f8fd3b966db310a2c329d436"
-    },
-    "cp044-all-xml/file-receipt.json": {
-      "bytes": 1916764,
-      "sha256": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add"
-    },
-    "cp044-all-xml/run.json": {
-      "bytes": 2348,
-      "sha256": "a6b86623834b0623ad5131478579bca33fdc1a626d99657b981737ea9fedb01b"
-    },
-    "cp044-boss-rewards/applied.json": {
-      "bytes": 2485,
-      "sha256": "d44ca5a4920bbf0a6c5715dd591c4d182d2d6586520409e5e21ae49489524783"
-    },
-    "cp044-boss-rewards/claims-full-build.log": {
-      "bytes": 136,
-      "sha256": "9203a5006d97e86b21bccc61de597770e7ff891c68d1491c1e220c02faf49bd6"
-    },
-    "cp044-boss-rewards/claims.json": {
-      "bytes": 5508,
-      "sha256": "1cfb8287d53f0d4fd98b96722f298634c523fd1aa3a8070a28778640144b5b8c"
-    },
-    "cp044-boss-rewards/final-verify.json": {
-      "bytes": 5002,
-      "sha256": "28d9f0c2b5f6e6836c40c305990e4ebcd039f909b6950217e5fa137032e04768"
-    },
-    "cp044-boss-rewards/high-hp.json": {
-      "bytes": 1772,
-      "sha256": "1d427df3fefa78ce6d6a9b2a2cff4d560694a04dba9dc84c1786b0ed199dc83c"
-    },
-    "cp044-boss-rewards/hp-1-A.log": {
-      "bytes": 964,
-      "sha256": "62b196e765003b845b06f411f0d10a7aa42463b6bc8878c66b5095de277cefb3"
-    },
-    "cp044-boss-rewards/hp-1-B.log": {
-      "bytes": 244,
-      "sha256": "53201ef9c5d0f8797675b7fc45af89847f5894e1e3a243554d390f508516daa8"
-    },
-    "cp044-boss-rewards/hp-2-A.log": {
-      "bytes": 964,
-      "sha256": "4ccb7b50b2ad4cdc0a1819ddce906cd2f80d7a44d809b78a9259bc3dfa203b35"
-    },
-    "cp044-boss-rewards/hp-2-B.log": {
-      "bytes": 244,
-      "sha256": "b7881db9258b027a991f27082b1dc4db895abb5bb32c7b07818dcdf752c96124"
-    },
-    "cp044-boss-rewards/hp-3-A.log": {
-      "bytes": 964,
-      "sha256": "5303c5779070930ea03a4feea43b3e072aab328de19faac9e5e023b8a39433d6"
-    },
-    "cp044-boss-rewards/hp-3-B.log": {
-      "bytes": 245,
-      "sha256": "a8ff330442f3c154f7f6e37129b8739de184ff09a10bebade10ecd8547f6798a"
-    },
-    "cp044-boss-rewards/plan.json": {
-      "bytes": 1464,
-      "sha256": "3259973b8170376f54bd3885d15cac67ff47528a65dfef4fba49977715ba7e5f"
-    },
-    "cp044-boss-rewards/qa-plan.json": {
-      "bytes": 1906,
-      "sha256": "3a471a9fdc5529b091c64f35176058e65cefafea7647b60f31dcd2e6e79d1911"
-    },
-    "cp044-boss-rewards/release-1-A-WorldBossGuildAndClaimRegression.log": {
-      "bytes": 1176,
-      "sha256": "09e99cf735a685ca8cba98dbaf9095a5b25032c352bce887a13b456551cfae01"
-    },
-    "cp044-boss-rewards/release-1-A-WorldBossLifecycleRegression.log": {
-      "bytes": 1752,
-      "sha256": "be52529354b40b06bebbda30b93436804d9cb94711b9ec555c2b7cbbceeea1b2"
-    },
-    "cp044-boss-rewards/release-1-A-WorldBossRewardInventoryRegression.log": {
-      "bytes": 1403,
-      "sha256": "9d23dda884a4fa6364bc6ed687ddeda962364c8e72083e7674643cca02191942"
-    },
-    "cp044-boss-rewards/release-1-A-catalog.digest-input": {
-      "bytes": 12978,
-      "sha256": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64"
-    },
-    "cp044-boss-rewards/release-1-A-local-ledger.log": {
-      "bytes": 1111,
-      "sha256": "70f413c1768ab07c3cd9888c783acdf8f5979d1fcecad567f7dda8c3d4eac499"
-    },
-    "cp044-boss-rewards/release-1-A-payouts.log": {
-      "bytes": 124,
-      "sha256": "03346f46f3e9f0feeec47ef78a7c84f170657321d088263c4a30ab6a097d1ecc"
-    },
-    "cp044-boss-rewards/release-1-A-realcatalog.log": {
-      "bytes": 82,
-      "sha256": "dc65ee62d10e26f1081b0bc23d99927ea7ebc2e0ec62ce687a7e22b6644ab376"
-    },
-    "cp044-boss-rewards/release-1-A-records.txt": {
-      "bytes": 2386656,
-      "sha256": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39"
-    },
-    "cp044-boss-rewards/release-1-B-WorldBossGuildAndClaimRegression.log": {
-      "bytes": 1178,
-      "sha256": "22e4d35b269b1d36d183813f5e7d8d2716bb83e4eaf2a7f93e28a2b9644d9bb7"
-    },
-    "cp044-boss-rewards/release-1-B-WorldBossLifecycleRegression.log": {
-      "bytes": 2081,
-      "sha256": "feba8bf27477426459756badcdfee02fd0583367e233610de5e99d5aa2ad1fce"
-    },
-    "cp044-boss-rewards/release-1-B-WorldBossRewardInventoryRegression.log": {
-      "bytes": 1402,
-      "sha256": "2f00ba01f8fccaf29cda0863a107de35032a5835c18207063191cb8210cc7f62"
-    },
-    "cp044-boss-rewards/release-1-B-catalog.digest-input": {
-      "bytes": 12978,
-      "sha256": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64"
-    },
-    "cp044-boss-rewards/release-1-B-local-ledger.log": {
-      "bytes": 1109,
-      "sha256": "91b94ca9c3334a9f6b49d940b26df4cbd4179cf671e1884cbb46cac9c943eaf6"
-    },
-    "cp044-boss-rewards/release-1-B-payouts.log": {
-      "bytes": 124,
-      "sha256": "03346f46f3e9f0feeec47ef78a7c84f170657321d088263c4a30ab6a097d1ecc"
-    },
-    "cp044-boss-rewards/release-1-B-realcatalog.log": {
-      "bytes": 82,
-      "sha256": "0f062c5c775f7fbcf2b8d0f85341e78f6be434d9750157b786546856fea84670"
-    },
-    "cp044-boss-rewards/release-1-B-records.txt": {
-      "bytes": 2386656,
-      "sha256": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39"
-    },
-    "cp044-boss-rewards/release-2-A-WorldBossGuildAndClaimRegression.log": {
-      "bytes": 1177,
-      "sha256": "5d52dff03f957104eccff07d1b1d0bb1a6812aa2bc3f925f9c02f1dba5218674"
-    },
-    "cp044-boss-rewards/release-2-A-WorldBossLifecycleRegression.log": {
-      "bytes": 1752,
-      "sha256": "c4c4335be5bbf4645c579292046f01a1cdfeca7f495475af3ba90c3641602e21"
-    },
-    "cp044-boss-rewards/release-2-A-WorldBossRewardInventoryRegression.log": {
-      "bytes": 1405,
-      "sha256": "f940a796cd5ba6edbc0a1620d32bbbe1b69600f9103c14244e2b65c2a79c695c"
-    },
-    "cp044-boss-rewards/release-2-A-catalog.digest-input": {
-      "bytes": 12978,
-      "sha256": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64"
-    },
-    "cp044-boss-rewards/release-2-A-local-ledger.log": {
-      "bytes": 1111,
-      "sha256": "49a57a2e9a574ec4f42fc0d0a9e0842da6f96878d4f871b92ed34baee4160de6"
-    },
-    "cp044-boss-rewards/release-2-A-payouts.log": {
-      "bytes": 124,
-      "sha256": "03346f46f3e9f0feeec47ef78a7c84f170657321d088263c4a30ab6a097d1ecc"
-    },
-    "cp044-boss-rewards/release-2-A-realcatalog.log": {
-      "bytes": 82,
-      "sha256": "e554f2dd82b5dddc36ffda7e03dbcab4f5b7f4321d2a061822710a6fa9e87ac5"
-    },
-    "cp044-boss-rewards/release-2-A-records.txt": {
-      "bytes": 2386656,
-      "sha256": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39"
-    },
-    "cp044-boss-rewards/release-2-B-WorldBossGuildAndClaimRegression.log": {
-      "bytes": 1179,
-      "sha256": "83fafd1e2b689730d673dec4d5004574a627349d929ebd2ef3a86c3b8c9a9abe"
-    },
-    "cp044-boss-rewards/release-2-B-WorldBossLifecycleRegression.log": {
-      "bytes": 2084,
-      "sha256": "2acb26ad583ff7b8ae4363db8ddd1c0dda58a6bd1150cf17daa2f8aa9a55a932"
-    },
-    "cp044-boss-rewards/release-2-B-WorldBossRewardInventoryRegression.log": {
-      "bytes": 1403,
-      "sha256": "79ef7121fa2cf61ef77f0783f8b95c0e1c76ca7342baa44e505874390584c903"
-    },
-    "cp044-boss-rewards/release-2-B-catalog.digest-input": {
-      "bytes": 12978,
-      "sha256": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64"
-    },
-    "cp044-boss-rewards/release-2-B-local-ledger.log": {
-      "bytes": 1108,
-      "sha256": "14a15ba77f8c41fef5328b0ab8d895b4e14f0b477c00689c2a8a996a2667d429"
-    },
-    "cp044-boss-rewards/release-2-B-payouts.log": {
-      "bytes": 124,
-      "sha256": "03346f46f3e9f0feeec47ef78a7c84f170657321d088263c4a30ab6a097d1ecc"
-    },
-    "cp044-boss-rewards/release-2-B-realcatalog.log": {
-      "bytes": 82,
-      "sha256": "a073a719c0c32d0e1995e8a322a423efd45121ce984f2dedc76de9e76c7b5bb0"
-    },
-    "cp044-boss-rewards/release-2-B-records.txt": {
-      "bytes": 2386656,
-      "sha256": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39"
-    },
-    "cp044-boss-rewards/release-3-A-WorldBossGuildAndClaimRegression.log": {
-      "bytes": 1180,
-      "sha256": "9594efd449a7080f4031cf282f52d1e1fd8729d7137d8bdf150fdb6c5eadff89"
-    },
-    "cp044-boss-rewards/release-3-A-WorldBossLifecycleRegression.log": {
-      "bytes": 1755,
-      "sha256": "7a515ed0904a03b8a68f2172ea743373f7c64d7414144591560f091da4b03a30"
-    },
-    "cp044-boss-rewards/release-3-A-WorldBossRewardInventoryRegression.log": {
-      "bytes": 1403,
-      "sha256": "7d968b9b83ba4cccafee0f7e0f7c048eb1b58e6c1f416ed80fb3a7133289d50c"
-    },
-    "cp044-boss-rewards/release-3-A-catalog.digest-input": {
-      "bytes": 12978,
-      "sha256": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64"
-    },
-    "cp044-boss-rewards/release-3-A-local-ledger.log": {
-      "bytes": 1112,
-      "sha256": "1386b2c365488c04c988e52b9f48ea8c3443183e771115c9db301d28130df198"
-    },
-    "cp044-boss-rewards/release-3-A-payouts.log": {
-      "bytes": 124,
-      "sha256": "03346f46f3e9f0feeec47ef78a7c84f170657321d088263c4a30ab6a097d1ecc"
-    },
-    "cp044-boss-rewards/release-3-A-realcatalog.log": {
-      "bytes": 82,
-      "sha256": "f7692aab7c37bba8edb1049e07a6ce283c33ed720d09d9bba9a7320bf4c1f464"
-    },
-    "cp044-boss-rewards/release-3-A-records.txt": {
-      "bytes": 2386656,
-      "sha256": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39"
-    },
-    "cp044-boss-rewards/release-3-B-WorldBossGuildAndClaimRegression.log": {
-      "bytes": 1176,
-      "sha256": "0f8bf411b5ef0fd094946808abc0f29e3e265f512e71faa063f4206009cd1e88"
-    },
-    "cp044-boss-rewards/release-3-B-WorldBossLifecycleRegression.log": {
-      "bytes": 2081,
-      "sha256": "b95c1f11ad974b9ea070a568882fc1d82e10c5e8d221eb42e9032dc9d7e3ab7c"
-    },
-    "cp044-boss-rewards/release-3-B-WorldBossRewardInventoryRegression.log": {
-      "bytes": 1404,
-      "sha256": "23c136e57380a08bc8197550c32e6c71f640a56d620c638c3cb03cfa4b61c3a9"
-    },
-    "cp044-boss-rewards/release-3-B-catalog.digest-input": {
-      "bytes": 12978,
-      "sha256": "53b8e2a907948eefca5f45b3cfa2184efa823c07b685ede59cf01bfbde8d4e64"
-    },
-    "cp044-boss-rewards/release-3-B-local-ledger.log": {
-      "bytes": 1111,
-      "sha256": "c2d07f9c1ee1a2eeafa37ea65b9de1882e0cda9cd49e3544dfa7e144f6b8aa5f"
-    },
-    "cp044-boss-rewards/release-3-B-payouts.log": {
-      "bytes": 124,
-      "sha256": "03346f46f3e9f0feeec47ef78a7c84f170657321d088263c4a30ab6a097d1ecc"
-    },
-    "cp044-boss-rewards/release-3-B-realcatalog.log": {
-      "bytes": 82,
-      "sha256": "16f803028b60fca9da6a7aca04b1550aa4eaad2405ac3d072cda0f33bb154eab"
-    },
-    "cp044-boss-rewards/release-3-B-records.txt": {
-      "bytes": 2386656,
-      "sha256": "762b289f655947679f1eb90d714bc9d27fa10949fdb1448b2696314699e47f39"
-    },
-    "cp044-boss-rewards/release-javac.log": {
+    "cp045-boss-tcp-r2/javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp044-boss-rewards/release-verified.json": {
-      "bytes": 8526,
-      "sha256": "8560384aca47799f960af34f62278b07ff76a1df2812c7577abd0b0bf853fc8a"
+    "cp045-boss-tcp-r2/normal-tcp.json": {
+      "bytes": 4911,
+      "sha256": "fab912d94849f0b0af6ac8635e3b9e86b3f2d1ab78139d7206bc46d467162b28"
     },
-    "cp044-boss-rewards/verified-catalog-and-panel.json": {
-      "bytes": 5040,
-      "sha256": "5236219efdd84ac027b00c8c45902714e7de0fe70eb0956bb9a0e0fb7df71142"
+    "cp045-boss-tcp-r2/windows.log": {
+      "bytes": 178,
+      "sha256": "937770568a626f545b557d6368d1d30e45c427092eb3ac0d36439b8fba6e7513"
     },
-    "cp044-boss-rewards/verify.json": {
-      "bytes": 3661,
-      "sha256": "63149a502e6cb995fbd02cce1c94ad8707b89b00d0ab25161cd82ee75942eaae"
+    "cp045-boss-tcp/normal-tcp.json": {
+      "bytes": 1334,
+      "sha256": "c1cec7c0e542d0f6ed497ef6aefd934d381c0d23b4845ca92a2f270a3b9d318a"
     },
-    "cp044-boss-rewards/windows.json": {
-      "bytes": 3722,
-      "sha256": "da9097799b380a6ef9f7fce18e30efaee6dba9cafd7f14721c9607136eb86925"
+    "cp045-boss-tcp/windows.log": {
+      "bytes": 175,
+      "sha256": "abc41d3fe53b7712645c63f1d1248ad6bd2863275b6327bef11266d573c7e1e3"
     },
-    "cp044-equipment-frontier/pilot.json": {
-      "bytes": 5320,
-      "sha256": "afb835672660e08850a8aeaee524be0981767ee0af0b9d1861c17437ba227031"
+    "cp045-economy-root/1-candidate-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
     },
-    "cp044-owned-sloc/current.json": {
+    "cp045-economy-root/1-candidate.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/1-lxml-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/1-lxml.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/1-stock-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/1-stock.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/2-candidate-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/2-candidate.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/2-lxml-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/2-lxml.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/2-stock-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/2-stock.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/3-candidate-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/3-candidate.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/3-lxml-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/3-lxml.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/3-stock-query.log": {
+      "bytes": 2023,
+      "sha256": "2e679f995deafbf546e6767925fcd4c9214751828c4e08708fa115f8a5e57081"
+    },
+    "cp045-economy-root/3-stock.log": {
+      "bytes": 521,
+      "sha256": "cb160f4dae1d1a557c82c0b00bd33f7508efa6f7ed2c3dad398ed607f7f7aa9b"
+    },
+    "cp045-economy-root/applied.json": {
+      "bytes": 217,
+      "sha256": "2eadc046f86929bf41578413cf2fe6b7fc46f7b1486b0d88da39f8d1a1001162"
+    },
+    "cp045-economy-root/bad-shadow.log": {
+      "bytes": 130,
+      "sha256": "21d9ef7e43a58d1d1f745239bad1260a554768ddf0f8dafb6cc6a343e679b2c8"
+    },
+    "cp045-economy-root/changed-canonical.log": {
+      "bytes": 60,
+      "sha256": "0e24c15bed290dfe21bd3dce32ca60c01b9954f2ef451d683c5782fd62f367a5"
+    },
+    "cp045-economy-root/lua-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp045-economy-root/old-native-root.log": {
+      "bytes": 155,
+      "sha256": "0ebfae10f8b1130ef16c196535a8881250407b32c14d280c71a7cc53bd1ad784"
+    },
+    "cp045-economy-root/plan.json": {
+      "bytes": 982,
+      "sha256": "4f1bf47995de7198a3e180a2656e9569cb3b59eff2a61ec196969f8f45f48259"
+    },
+    "cp045-economy-root/retained-flat.log": {
+      "bytes": 521,
+      "sha256": "82d68006574b0e0ff71e233003d128a77da5fcb726bbadaca120c260ef8e7a34"
+    },
+    "cp045-economy-root/short-selected.log": {
+      "bytes": 521,
+      "sha256": "82d68006574b0e0ff71e233003d128a77da5fcb726bbadaca120c260ef8e7a34"
+    },
+    "cp045-economy-root/short-stock.log": {
+      "bytes": 521,
+      "sha256": "82d68006574b0e0ff71e233003d128a77da5fcb726bbadaca120c260ef8e7a34"
+    },
+    "cp045-economy-root/validation.json": {
+      "bytes": 29581,
+      "sha256": "f1cb2b780554d1a1f8a81801ed00c034f310ddeea2f267d4c2e7344814a84375"
+    },
+    "cp045-economy-root/wheel-proof.json": {
+      "bytes": 435,
+      "sha256": "61a87259b9957adb59b16d3376390a5377af99b4815ede8b8ba9dc67afd15d48"
+    },
+    "cp045-enhance-metadata/1-A-clock.log": {
+      "bytes": 113,
+      "sha256": "21934bd5319233a35da13f9ec836c5fb6a130e9f3506c4455fc015318cf97083"
+    },
+    "cp045-enhance-metadata/1-A-count.log": {
+      "bytes": 116,
+      "sha256": "0eeef85d3603519edb05094821faf5fe74c0c99cd454eab8caa3812471ddec73"
+    },
+    "cp045-enhance-metadata/1-A-layout.log": {
+      "bytes": 80,
+      "sha256": "59b047dc1ae43039ccd215cbd4684ef08865e2db506bd5de8276bce08f380137"
+    },
+    "cp045-enhance-metadata/1-A-ordinary.log": {
+      "bytes": 617,
+      "sha256": "2fc1f6afeee3a3522646b33144802d012b8402bb6322cc59ab2c1205df0674f9"
+    },
+    "cp045-enhance-metadata/1-B-clock.log": {
+      "bytes": 113,
+      "sha256": "0ebb71d6bb812dd4210a98018a1bc9a400f89d59faf0bea8893341ddd1b1fb93"
+    },
+    "cp045-enhance-metadata/1-B-count.log": {
+      "bytes": 115,
+      "sha256": "0afcdc6e4b47c13d5a2e340af5fa3c270d6e2199a909c125187d36a6673ad375"
+    },
+    "cp045-enhance-metadata/1-B-layout.log": {
+      "bytes": 80,
+      "sha256": "59b047dc1ae43039ccd215cbd4684ef08865e2db506bd5de8276bce08f380137"
+    },
+    "cp045-enhance-metadata/1-B-ordinary.log": {
+      "bytes": 617,
+      "sha256": "0e380183cd3164b082908e5efb7c2d5c829a71cf076db13cf17f4f699aafe9b2"
+    },
+    "cp045-enhance-metadata/2-A-clock.log": {
+      "bytes": 113,
+      "sha256": "ec91949c0db145ffd31850da27c0dc427176a9084fafdb994648aa7b2ce90cfe"
+    },
+    "cp045-enhance-metadata/2-A-count.log": {
+      "bytes": 116,
+      "sha256": "b39a865cf6c0e3b2cc14d0a923d4727c8f4ffbb4e8b5e3005c42cb541bb6d5ee"
+    },
+    "cp045-enhance-metadata/2-A-layout.log": {
+      "bytes": 80,
+      "sha256": "59b047dc1ae43039ccd215cbd4684ef08865e2db506bd5de8276bce08f380137"
+    },
+    "cp045-enhance-metadata/2-A-ordinary.log": {
+      "bytes": 617,
+      "sha256": "a3e59401babd7eca0171d98b50b59755dda2f83bcb9370b6e768d78e54129c51"
+    },
+    "cp045-enhance-metadata/2-B-clock.log": {
+      "bytes": 113,
+      "sha256": "046eba2094d15a717fbefbc686742c41293f9a9216ef6e938df6c137070b43d3"
+    },
+    "cp045-enhance-metadata/2-B-count.log": {
+      "bytes": 115,
+      "sha256": "4b9c575133ed5e3dc43586921e7dc38060be2724f04a94b535f461a2f5595e55"
+    },
+    "cp045-enhance-metadata/2-B-layout.log": {
+      "bytes": 80,
+      "sha256": "59b047dc1ae43039ccd215cbd4684ef08865e2db506bd5de8276bce08f380137"
+    },
+    "cp045-enhance-metadata/2-B-ordinary.log": {
+      "bytes": 617,
+      "sha256": "58cd5c418daeabe0412ec3b9134161ec02ad077d97132d2e913b3f1c143212c1"
+    },
+    "cp045-enhance-metadata/3-A-clock.log": {
+      "bytes": 113,
+      "sha256": "ea50bd8f4ecb7f0857bfe9ceca8bfa961baebf293caca1c667a4ad9f375bf321"
+    },
+    "cp045-enhance-metadata/3-A-count.log": {
+      "bytes": 116,
+      "sha256": "f23d6090fe4e224e3a31d62ef49b222128b880b77134e902febb4d109f68201e"
+    },
+    "cp045-enhance-metadata/3-A-layout.log": {
+      "bytes": 80,
+      "sha256": "59b047dc1ae43039ccd215cbd4684ef08865e2db506bd5de8276bce08f380137"
+    },
+    "cp045-enhance-metadata/3-A-ordinary.log": {
+      "bytes": 617,
+      "sha256": "38d07ff95053ac7b6a3344007375d4a1ac4b50360ee71179c30ed483ba42d01f"
+    },
+    "cp045-enhance-metadata/3-B-clock.log": {
+      "bytes": 113,
+      "sha256": "6c3aa8b4dc2faf192fbc42eeeecd2064bb4fb0fb14eb2530d2215fa172bdf4ec"
+    },
+    "cp045-enhance-metadata/3-B-count.log": {
+      "bytes": 115,
+      "sha256": "a25d0e24e3aa99a823b9f53ae342c0a288d4f3c65467a516d441c2c1d8511cf9"
+    },
+    "cp045-enhance-metadata/3-B-layout.log": {
+      "bytes": 80,
+      "sha256": "59b047dc1ae43039ccd215cbd4684ef08865e2db506bd5de8276bce08f380137"
+    },
+    "cp045-enhance-metadata/3-B-ordinary.log": {
+      "bytes": 617,
+      "sha256": "3e6d3dcdc92f2599234e18829fba707aa725dc915d833704bbed7b6867d8f682"
+    },
+    "cp045-enhance-metadata/applied.json": {
+      "bytes": 433,
+      "sha256": "4158469964fbfe1ffab1e2659069a34cc0bd76a5256243e6b4847321f166c652"
+    },
+    "cp045-enhance-metadata/build.log": {
+      "bytes": 133,
+      "sha256": "414dbd28c8971ad460df58a900b89d05416f81fe1fa0d2c1c36096cdcf788b7e"
+    },
+    "cp045-enhance-metadata/items.tsv": {
+      "bytes": 1144,
+      "sha256": "0a5996101589a752e53893b801f341f9e0dc3575e62f270f823e8e1f1dde9c3b"
+    },
+    "cp045-enhance-metadata/javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp045-enhance-metadata/plan.json": {
+      "bytes": 1696,
+      "sha256": "bafd0a7e014e2930cb9dc26e44100021207011e26883e49373b78e0dd586bbc3"
+    },
+    "cp045-enhance-metadata/verified.json": {
+      "bytes": 7713,
+      "sha256": "4443a9e77c4f8497a6256247e20f77492d0f97eb6c6eb5355a25d38625ffc1d5"
+    },
+    "cp045-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "c405a50f6a43059caf7e7337855e0909d3791d1909f6d1b1c8658090eafeed33"
+      "sha256": "8a134cdd00fa1425dd03ade4601374e76511f47dda5764feeb0972501aa2a9dc"
     },
-    "cp044-verify-hotpath/1-candidate.log": {
-      "bytes": 1344,
-      "sha256": "72e2a210201f7dcc7486272bce965e561403ae43a2a855cbe49a6230ea9648d0"
-    },
-    "cp044-verify-hotpath/1-stock.log": {
-      "bytes": 1344,
-      "sha256": "8dfbf210943354aa15ad0dedfe78ea3d2230a6c52638d71c69954ac629618d9a"
-    },
-    "cp044-verify-hotpath/2-candidate.log": {
-      "bytes": 1344,
-      "sha256": "2f6774e3eeb7ca3fbe5785226882ce01b2d4d515c6e9dcf7d4ceba5bede5d52d"
-    },
-    "cp044-verify-hotpath/2-stock.log": {
-      "bytes": 1344,
-      "sha256": "cf60950fde9c3189c1f4e559cfeb64b0c89dc6a7bc7f39c540221562d703dbcf"
-    },
-    "cp044-verify-hotpath/3-candidate.log": {
-      "bytes": 1344,
-      "sha256": "3d699fd961bb0934f38e6a8fb04e1ffffebdc31cdd658b15d7b0b3093aca2fbb"
-    },
-    "cp044-verify-hotpath/3-stock.log": {
-      "bytes": 1344,
-      "sha256": "0e89ba97ecdfb7f5f9b9804f43a80c91712d2af9419f620848db53f414e6e7b4"
-    },
-    "cp044-verify-hotpath/applied.json": {
-      "bytes": 229,
-      "sha256": "b3e7b7680f730116b1de9afdde7217b6d79f01c8b8b2ecd9c4ea05be612e6f97"
-    },
-    "cp044-verify-hotpath/bench.log": {
-      "bytes": 14,
-      "sha256": "75356f94178bc47f75ab36b131127b7c4201a0bb93668d96d3b7689d35481e01"
-    },
-    "cp044-verify-hotpath/candidate-QuizInfo_CN-proof.json": {
-      "bytes": 319,
-      "sha256": "2868b74cc388922c20a2182c67751fc1b883eab4f5455514f9f8863411883315"
-    },
-    "cp044-verify-hotpath/candidate-SubMissionInfo-proof.json": {
-      "bytes": 320,
-      "sha256": "634e800efac9b54dc94a29fc2c9791abae54a37f0291c4de20902686de694e97"
-    },
-    "cp044-verify-hotpath/candidate-cli-QuizInfo_CN.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/candidate-cli-SubMissionInfo.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/candidate-mapped-error.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/candidate-typed.log": {
-      "bytes": 214,
-      "sha256": "62e1705fc20ac92581201008e802c8d30c1e1755f404b185a915f2e4878a1697"
-    },
-    "cp044-verify-hotpath/eval.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/evaluate.json": {
-      "bytes": 13642,
-      "sha256": "5b1aa92a46dd58bd2f6eea532f20ab7f52db94052d3a16217edc438e9d5932ce"
-    },
-    "cp044-verify-hotpath/plan.json": {
-      "bytes": 957,
-      "sha256": "269d9a0bc2c5e7b7fb02297309376b761db871fa6bf0ad161628f55c431795eb"
-    },
-    "cp044-verify-hotpath/profile.json": {
-      "bytes": 12121,
-      "sha256": "315e149f277d9964010840bcc0f9ddb2142b61444f7f4ce852eca8375056f136"
-    },
-    "cp044-verify-hotpath/seed-3.log": {
-      "bytes": 52,
-      "sha256": "a906b2c3655fce303e188763718f1d780dd81c3b5ab11d5fb8dcef55ca301a78"
-    },
-    "cp044-verify-hotpath/seed-4.log": {
-      "bytes": 55,
-      "sha256": "cb7ed20cc9e2a436170285b6cf2444ec61c59210356390c81aa4df7b85294668"
-    },
-    "cp044-verify-hotpath/stock-QuizInfo_CN-proof.json": {
-      "bytes": 319,
-      "sha256": "2868b74cc388922c20a2182c67751fc1b883eab4f5455514f9f8863411883315"
-    },
-    "cp044-verify-hotpath/stock-SubMissionInfo-proof.json": {
-      "bytes": 320,
-      "sha256": "634e800efac9b54dc94a29fc2c9791abae54a37f0291c4de20902686de694e97"
-    },
-    "cp044-verify-hotpath/stock-cli-QuizInfo_CN.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/stock-cli-SubMissionInfo.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/stock-mapped-error.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp044-verify-hotpath/stock-typed.log": {
-      "bytes": 214,
-      "sha256": "19b17d782964890644ce4ec736f660719cb07a7adf8552544908050b13f2658d"
+    "cp045-sbf4-reject-families/groups.json": {
+      "bytes": 479898,
+      "sha256": "074fe6d3e5d78e3dea265c6e499e0a434a7114bfc63b3b4c39b9d9c3ed0a43de"
     }
   }
 }

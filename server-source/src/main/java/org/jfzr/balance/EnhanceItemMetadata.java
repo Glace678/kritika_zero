@@ -1,4 +1,7 @@
-// 只读物品表：优先精确行，只有调用方允许时才按物品 ID 取首行。缺表不编造物品数据。
+// 【职责】读取强化材料的目录元数据；每次调用只查询一次当前事务中的 ItemInfo 布局。
+// 【上下游】强化石、保护材料与符文共用同一套真实列映射；缺表仍走原基础规则。
+// 【不变量】有表却缺行不等于缺表；优先行号与物品 ID 复核，SQL 故障原样上报。
+// 【修改指南】同测完整静态库、精简列、无表、只有视图及事务内 DDL 回滚。
 package org.jfzr.balance;
 
 import java.sql.Connection;
@@ -8,7 +11,8 @@ import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import org.jfzr.economy.TradeModels;
+import java.util.HashSet;
+import java.util.Set;
 
 final class EnhanceItemMetadata {
   private EnhanceItemMetadata() {}
@@ -16,31 +20,38 @@ final class EnhanceItemMetadata {
   record ItemMeta(
       String tab, String equipPart, String effect, Map<String, String> params, String levelRange) {}
 
-  static boolean hasItemInfoTable(Connection conn) throws SQLException {
-    return conn != null && TradeModels.tableExists(conn, "ItemInfo");
-  }
-
-  static ItemMeta readExisting(Connection conn, long row, String itemId) throws SQLException {
-    boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
-    String columns = buildMetaColumns(conn);
-    if (row > 0) {
-      return queryItemMetaByRow(conn, columns, row, itemId, hasId);
+  record Layout(String columns, boolean hasId) {
+    ItemMeta read(Connection conn, long row, String itemId) throws SQLException {
+      if (row > 0) {
+        return queryItemMetaByRow(conn, columns, row, itemId, hasId);
+      }
+      return hasId ? queryItemMetaById(conn, columns, itemId) : null;
     }
-    return hasId ? queryItemMetaById(conn, columns, itemId) : null;
   }
 
-  private static String buildMetaColumns(Connection conn) throws SQLException {
-    String tabCol = colOrEmpty(conn, "InventoryTab");
-    String partCol = colOrEmpty(conn, "EquipInfo_EquipPart");
-    String effectCol = colOrEmpty(conn, "UsableInfo_UseEffect");
-    String keyCol = colOrEmpty(conn, "UsableInfo_Params_key");
-    String valCol = colOrEmpty(conn, "UsableInfo_Params_value");
-    String lvlCol = colOrEmpty(conn, "UsableInfo_TargetLimitItemLevel");
-    return tabCol + "," + partCol + "," + effectCol + "," + keyCol + "," + valCol + "," + lvlCol;
+  static Layout layout(Connection conn) throws SQLException {
+    if (conn == null) {
+      return null;
+    }
+    String sql = "SELECT p.name FROM sqlite_master t JOIN pragma_table_info(t.name) p"
+        + " WHERE t.type='table' AND t.name='ItemInfo'";
+    Set<String> present = new HashSet<>();
+    try (var ps = conn.prepareStatement(sql); var rs = ps.executeQuery()) {
+      while (rs.next()) {
+        present.add(rs.getString(1));
+      }
+    }
+    if (present.isEmpty()) {
+      return null;
+    }
+    String columns = String.join(",", column(present, "InventoryTab"), column(present, "EquipInfo_EquipPart"),
+        column(present, "UsableInfo_UseEffect"), column(present, "UsableInfo_Params_key"),
+        column(present, "UsableInfo_Params_value"), column(present, "UsableInfo_TargetLimitItemLevel"));
+    return new Layout(columns, present.contains("Id"));
   }
 
-  private static String colOrEmpty(Connection conn, String column) throws SQLException {
-    return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
+  private static String column(Set<String> present, String name) {
+    return present.contains(name) ? "COALESCE(" + name + ",'')" : "''";
   }
 
   private static ItemMeta queryItemMetaByRow(

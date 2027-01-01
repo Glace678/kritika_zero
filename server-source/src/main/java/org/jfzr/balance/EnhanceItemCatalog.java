@@ -6,7 +6,6 @@
 package org.jfzr.balance;
 
 import org.jfzr.balance.EnhanceItemMetadata.ItemMeta;
-import static org.jfzr.balance.EnhanceItemMetadata.hasItemInfoTable;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -76,10 +75,11 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    if (!hasItemInfoTable(conn)) {
+    var layout = EnhanceItemMetadata.layout(conn);
+    if (layout == null) {
       return isOfficialEnhanceStoneId(itemId);
     }
-    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    ItemMeta meta = layout.read(conn, itemRowId, itemId);
     if (meta == null) {
       return false;
     }
@@ -129,10 +129,11 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return 0;
     }
-    if (!hasItemInfoTable(conn)) {
+    var layout = EnhanceItemMetadata.layout(conn);
+    if (layout == null) {
       return runeBonusBps(itemId);
     }
-    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    ItemMeta meta = layout.read(conn, itemRowId, itemId);
     if (meta == null) {
       return 0;
     }
@@ -172,10 +173,11 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    if (!hasItemInfoTable(conn)) {
+    var layout = EnhanceItemMetadata.layout(conn);
+    if (layout == null) {
       return isProtectionItem(itemId);
     }
-    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    ItemMeta meta = layout.read(conn, itemRowId, itemId);
     if (meta == null) {
       return false;
     }

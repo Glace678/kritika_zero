@@ -16,10 +16,11 @@ final class EnhanceConsumables {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return false;
     }
-    if (!EnhanceItemMetadata.hasItemInfoTable(conn)) {
+    var layout = EnhanceItemMetadata.layout(conn);
+    if (layout == null) {
       return EnhanceItemCatalog.isOfficialEnhanceStoneId(itemId);
     }
-    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    ItemMeta meta = layout.read(conn, itemRowId, itemId);
     return meta != null && passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
         && EnhanceItemCatalog.isEnhanceStone(meta, itemId, targetItemLevel, targetEquipPart);
   }
@@ -35,10 +36,11 @@ final class EnhanceConsumables {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return 0;
     }
-    if (!EnhanceItemMetadata.hasItemInfoTable(conn)) {
+    var layout = EnhanceItemMetadata.layout(conn);
+    if (layout == null) {
       return EnhanceItemCatalog.runeBonusBps(itemId);
     }
-    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    ItemMeta meta = layout.read(conn, itemRowId, itemId);
     if (meta == null) {
       return 0;
     }
@@ -74,10 +76,11 @@ final class EnhanceConsumables {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return false;
     }
-    if (!EnhanceItemMetadata.hasItemInfoTable(conn)) {
+    var layout = EnhanceItemMetadata.layout(conn);
+    if (layout == null) {
       return EnhanceItemCatalog.isProtectionItem(itemId);
     }
-    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    ItemMeta meta = layout.read(conn, itemRowId, itemId);
     if (meta == null) {
       return false;
     }
