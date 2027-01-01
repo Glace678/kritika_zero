@@ -6,6 +6,7 @@ package org.jfzr.expansion.l005;
 
 import java.math.BigInteger;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -14,6 +15,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.pvp.GuildExpeditionService;
@@ -23,6 +25,9 @@ import org.jfzr.pvp.RaidInstanceService;
 
 public final class L005ExpeditionAntiFarmGuard {
   public static final long DAMAGE_PER_CLEAR_POINT = 100L;
+  private static final int MAX_ALIVE_CACHE_ENTRIES = 128;
+  private static final ConcurrentHashMap<String, Boolean> ALIVE_GUARD_CACHE =
+      new ConcurrentHashMap<>();
 
   private static final String IDX_SETTLED_WEEK =
       "CREATE INDEX IF NOT EXISTS idx_l005_expedition_run_settled_week "
@@ -47,7 +52,8 @@ public final class L005ExpeditionAntiFarmGuard {
       SettlementScoreResult scoreResult) {}
 
   private record RunState(
-      int guildId, int stageHash, String state, long remainingHp, int settled, long startedAt) {}
+      int guildId, int stageHash, String weekKey, String state, long remainingHp, int settled,
+      long startedAt) {}
 
   private record ContribRow(int characterId, String playerName, long damageDealt) {}
 
@@ -106,7 +112,7 @@ public final class L005ExpeditionAntiFarmGuard {
   public static boolean hasWeeklyStageLock(
       Connection conn, int characterId, int stageHash, String weekKey, long excludeRunId)
       throws SQLException {
-    if (characterId <= 0 || stageHash <= 0 || weekKey == null || weekKey.isBlank()) {
+    if (characterId <= 0 || stageHash == 0 || weekKey == null || weekKey.isBlank()) {
       return false;
     }
     if (existsClaimLock(conn, characterId, stageHash, weekKey, excludeRunId)) {
@@ -165,16 +171,34 @@ public final class L005ExpeditionAntiFarmGuard {
     if (run.settled() != 0 || !"ACTIVE".equals(run.state()) || run.remainingHp() <= 0L) {
       throw new BusinessRejectionException("Expedition not active for damage: " + runId);
     }
+    long now = System.currentTimeMillis();
+    String currentWeek = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
+    if (!currentWeek.equals(resolveEffectiveRunWeek(run))) {
+      throw new BusinessRejectionException("Expedition run week expired: " + runId);
+    }
     if (!isGuildMember(conn, run.guildId(), characterId)) {
       throw new BusinessRejectionException(
           "Character " + characterId + " is not a member of guild " + run.guildId());
     }
+    if (hasWeeklyStageLock(conn, characterId, run.stageHash(), currentWeek, runId)) {
+      throw new BusinessRejectionException(
+          "Weekly expedition lock active for character " + characterId + " stage " + run.stageHash());
+    }
     long effective = Math.min(damage, run.remainingHp());
     long nextHp = run.remainingHp() - effective;
-    long now = System.currentTimeMillis();
     upsertDamageOnly(conn, runId, characterId, playerName, effective, now);
     updateRunAfterDamage(conn, runId, nextHp, run.startedAt(), now);
     return nextHp;
+  }
+
+  private static String resolveEffectiveRunWeek(RunState run) {
+    if (run.weekKey() != null && !run.weekKey().isBlank()) {
+      return run.weekKey();
+    }
+    if (run.startedAt() > 0L) {
+      return RaidInstanceService.weekKey(Instant.ofEpochMilli(run.startedAt()));
+    }
+    return "";
   }
 
   private static AntiFarmSettlementOutcome settleAtomic(
@@ -193,22 +217,27 @@ public final class L005ExpeditionAntiFarmGuard {
     List<MemberShare> eligible = loadEligibleDiamondContribs(
         conn, runId, run.guildId(), run.stageHash(), weekKey);
     long totalDamage = eligible.stream().mapToLong(MemberShare::damageDealt).sum();
-    List<MemberShare> shares = List.of();
-    if (!eligible.isEmpty() && totalDamage > 0L) {
-      shares = computeHamiltonSplit(eligible, totalDamage, diamondPool);
-      for (MemberShare share : shares) {
-        awardMemberDiamonds(conn, runId, run.guildId(), run.stageHash(), weekKey, share, nowMs);
+    if (eligible.isEmpty() || totalDamage <= 0L) {
+      if (loadHistoricalDamage(conn, runId) <= 0L) {
+        throw new BusinessRejectionException("No damage contributors to split diamonds");
       }
-    } else if (diamondPool > 0L) {
-      throw new BusinessRejectionException("No unlocked damage contributors to split diamonds");
+      clearRunClearPoints(conn, runId, nowMs);
+      markRunCleared(conn, runId, 0L, weekKey, nowMs);
+      SettlementScoreResult zeroScore = new SettlementScoreResult(
+          runId, run.guildId(), run.stageHash(), weekKey, 0L, 0, scoreResult.blockedByWeeklyLock());
+      return new AntiFarmSettlementOutcome(new DiamondSplitResult(runId, 0L, 0L, List.of()), zeroScore);
+    }
+    List<MemberShare> shares = allocateDiamondShares(eligible, totalDamage, diamondPool);
+    for (MemberShare share : shares) {
+      awardMemberDiamonds(conn, runId, run.guildId(), run.stageHash(), weekKey, share, nowMs);
     }
     markRunCleared(conn, runId, diamondPool, weekKey, nowMs);
-    DiamondSplitResult split = new DiamondSplitResult(runId, diamondPool, totalDamage, shares);
-    return new AntiFarmSettlementOutcome(split, scoreResult);
+    return new AntiFarmSettlementOutcome(
+        new DiamondSplitResult(runId, diamondPool, totalDamage, shares), scoreResult);
   }
 
   private static RunState loadRunState(Connection conn, long runId) throws SQLException {
-    String sql = "SELECT guild_id, stage_hash, state, boss_remaining_hp, settled, started_at "
+    String sql = "SELECT guild_id, stage_hash, week_key, state, boss_remaining_hp, settled, started_at "
         + "FROM guild_expedition_run WHERE run_id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, runId);
@@ -216,10 +245,31 @@ public final class L005ExpeditionAntiFarmGuard {
         if (!rs.next()) {
           throw new BusinessRejectionException("Expedition not found: " + runId);
         }
+        String runWeekKey = rs.getString(3);
         return new RunState(
-            rs.getInt(1), rs.getInt(2), rs.getString(3),
-            rs.getLong(4), rs.getInt(5), rs.getLong(6));
+            rs.getInt(1), rs.getInt(2), runWeekKey == null ? "" : runWeekKey,
+            rs.getString(4), rs.getLong(5), rs.getInt(6), rs.getLong(7));
       }
+    }
+  }
+
+  private static long loadHistoricalDamage(Connection conn, long runId) throws SQLException {
+    String sql = "SELECT COALESCE(SUM(damage_dealt), 0) FROM guild_expedition_contrib WHERE run_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, runId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void clearRunClearPoints(Connection conn, long runId, long nowMs)
+      throws SQLException {
+    String sql = "UPDATE guild_expedition_contrib SET clear_points = 0, updated_at = ? WHERE run_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowMs);
+      ps.setLong(2, runId);
+      ps.executeUpdate();
     }
   }
 
@@ -341,10 +391,15 @@ public final class L005ExpeditionAntiFarmGuard {
   private static List<MemberShare> loadEligibleDiamondContribs(
       Connection conn, long runId, int guildId, int stageHash, String weekKey)
       throws SQLException {
+    String aliveJoin = hasAliveCharacterGuard(conn)
+        ? "INNER JOIN game_character ch ON ch.id = c.character_id "
+            + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') "
+        : "";
     List<MemberShare> list = new ArrayList<>();
     String sql = "SELECT c.character_id, c.player_name, c.damage_dealt "
         + "FROM guild_expedition_contrib c "
         + "INNER JOIN guild_member gm ON gm.character_id = c.character_id AND gm.guild_id = ? "
+        + aliveJoin
         + "WHERE c.run_id = ? AND c.damage_dealt > 0 "
         + "AND NOT EXISTS (SELECT 1 FROM guild_expedition_claim_lock l "
         + "WHERE l.character_id = c.character_id AND l.stage_hash = ? AND l.week_key = ?) "
@@ -375,10 +430,7 @@ public final class L005ExpeditionAntiFarmGuard {
       up.setInt(4, share.characterId());
       up.executeUpdate();
     }
-    if (share.diamonds() <= 0L) {
-      return;
-    }
-    String lockSql = "INSERT INTO guild_expedition_claim_lock("
+    String lockSql = "INSERT OR IGNORE INTO guild_expedition_claim_lock("
         + "character_id,stage_hash,week_key,run_id,guild_id,claimed_at) VALUES(?,?,?,?,?,?)";
     try (PreparedStatement lock = conn.prepareStatement(lockSql)) {
       lock.setInt(1, share.characterId());
@@ -389,44 +441,102 @@ public final class L005ExpeditionAntiFarmGuard {
       lock.setLong(6, nowMs);
       lock.executeUpdate();
     }
+    if (share.diamonds() <= 0L) {
+      return;
+    }
     String walletSql = "INSERT INTO guild_expedition_wallet(character_id,diamonds,updated_at) "
         + "VALUES(?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
-        + "diamonds = diamonds + excluded.diamonds, updated_at = excluded.updated_at";
+        + "diamonds = CASE WHEN diamonds > 9223372036854775807 - excluded.diamonds "
+        + "THEN 9223372036854775807 ELSE diamonds + excluded.diamonds END, "
+        + "updated_at = excluded.updated_at";
     try (PreparedStatement wallet = conn.prepareStatement(walletSql)) {
       wallet.setInt(1, share.characterId());
       wallet.setLong(2, share.diamonds());
       wallet.setLong(3, nowMs);
       wallet.executeUpdate();
     }
+    creditCharacterDiaIfPresent(conn, share.characterId(), share.diamonds());
   }
 
-  private static List<MemberShare> computeHamiltonSplit(
-      List<MemberShare> raw, long totalDamage, long diamondPool) {
+  // 与 PvpMatchStore.creditWalletIfPresent(conn, characterId, 0L, diamonds) 对齐的角色主钱包双写（含 int32 溢出钳位）。
+  private static void creditCharacterDiaIfPresent(Connection conn, int characterId, long diamonds)
+      throws SQLException {
+    if (diamonds <= 0L
+        || !L005BoundedExpeditionRankQuery.hasTable(conn, "game_character")
+        || !L005BoundedExpeditionRankQuery.hasColumn(conn, "game_character", "dia")) {
+      return;
+    }
+    String sql = "UPDATE game_character SET dia = CASE "
+        + "WHEN dia >= 2147483647 OR ? > 2147483647 - dia THEN 2147483647 "
+        + "ELSE dia + ? END WHERE id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, diamonds);
+      ps.setLong(2, diamonds);
+      ps.setInt(3, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  // Hamilton 最大余数守恒分红契约（与 GuildExpeditionService.computeHamiltonSplit 一致，不改存量私有方法）：
+  // 总和严格等于 diamondPool；余数并列按 damageDealt DESC、characterId ASC 打破平局。
+  private static List<MemberShare> allocateDiamondShares(
+      List<MemberShare> eligible, long totalDamage, long diamondPool) {
+    if (diamondPool <= 0L) {
+      return eligible;
+    }
     record Remainder(int index, long rem, long dmg, int charId) {}
-    long[] floors = new long[raw.size()];
+    long[] floors = new long[eligible.size()];
     long allocated = 0L;
-    List<Remainder> rems = new ArrayList<>(raw.size());
-    for (int i = 0; i < raw.size(); i++) {
-      MemberShare m = raw.get(i);
-      BigInteger prod = BigInteger.valueOf(diamondPool).multiply(BigInteger.valueOf(m.damageDealt()));
-      BigInteger[] qr = prod.divideAndRemainder(BigInteger.valueOf(totalDamage));
+    List<Remainder> rems = new ArrayList<>(eligible.size());
+    BigInteger poolBig = BigInteger.valueOf(diamondPool);
+    BigInteger totalBig = BigInteger.valueOf(totalDamage);
+    for (int i = 0; i < eligible.size(); i++) {
+      MemberShare m = eligible.get(i);
+      BigInteger[] qr = poolBig.multiply(BigInteger.valueOf(m.damageDealt())).divideAndRemainder(totalBig);
       floors[i] = qr[0].longValueExact();
       allocated += floors[i];
       rems.add(new Remainder(i, qr[1].longValueExact(), m.damageDealt(), m.characterId()));
     }
-    long leftover = diamondPool - allocated;
     rems.sort(Comparator.comparingLong(Remainder::rem).reversed()
         .thenComparing(Comparator.comparingLong(Remainder::dmg).reversed())
         .thenComparingInt(Remainder::charId));
-    for (int i = 0; i < leftover; i++) {
+    for (int i = 0; i < diamondPool - allocated; i++) {
       floors[rems.get(i).index()]++;
     }
-    List<MemberShare> result = new ArrayList<>(raw.size());
-    for (int i = 0; i < raw.size(); i++) {
-      MemberShare m = raw.get(i);
+    List<MemberShare> result = new ArrayList<>(eligible.size());
+    for (int i = 0; i < eligible.size(); i++) {
+      MemberShare m = eligible.get(i);
       result.add(new MemberShare(m.characterId(), m.playerName(), m.damageDealt(), floors[i]));
     }
     return result;
+  }
+
+  private static boolean hasAliveCharacterGuard(Connection conn) throws SQLException {
+    String cacheKey = resolveCacheKey(conn);
+    if (cacheKey != null) {
+      Boolean cached = ALIVE_GUARD_CACHE.get(cacheKey);
+      if (cached != null) {
+        return cached;
+      }
+    }
+    boolean present = L005BoundedExpeditionRankQuery.hasTable(conn, "game_character")
+        && L005BoundedExpeditionRankQuery.hasColumn(conn, "game_character", "delete_at");
+    if (cacheKey != null) {
+      if (ALIVE_GUARD_CACHE.size() >= MAX_ALIVE_CACHE_ENTRIES) {
+        ALIVE_GUARD_CACHE.clear();
+      }
+      ALIVE_GUARD_CACHE.put(cacheKey, present);
+    }
+    return present;
+  }
+
+  private static String resolveCacheKey(Connection conn) throws SQLException {
+    DatabaseMetaData meta = conn.getMetaData();
+    String url = meta == null ? null : meta.getURL();
+    if (url == null || url.isBlank() || url.contains(":memory:")) {
+      return null;
+    }
+    return url;
   }
 
   private static boolean isGuildMember(Connection conn, int guildId, int characterId)
@@ -434,8 +544,12 @@ public final class L005ExpeditionAntiFarmGuard {
     if (!L005BoundedExpeditionRankQuery.hasTable(conn, "guild_member")) {
       return false;
     }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT 1 FROM guild_member WHERE character_id = ? AND guild_id = ? LIMIT 1")) {
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT 1 FROM guild_member m LEFT JOIN game_character ch ON ch.id = m.character_id "
+            + "WHERE m.character_id = ? AND m.guild_id = ? "
+            + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1"
+        : "SELECT 1 FROM guild_member WHERE character_id = ? AND guild_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setInt(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -450,13 +564,27 @@ public final class L005ExpeditionAntiFarmGuard {
         || !L005BoundedExpeditionRankQuery.hasColumn(conn, "guild_member", "grade")) {
       throw new BusinessRejectionException("Guild officer authority metadata unavailable");
     }
-    String sql = "SELECT 1 FROM guild_member "
-        + "WHERE character_id = ? AND guild_id = ? AND grade IN ('MASTER', 'MANAGER') LIMIT 1";
+    if (L005BoundedExpeditionRankQuery.hasTable(conn, "game_guild")
+        && L005BoundedExpeditionRankQuery.hasTable(conn, "game_character")) {
+      boolean allowed = L005GuildAuthorityGuard.hasAuthority(
+          conn, guildId, actorCharacterId, L005GuildAuthorityGuard.KEY_SIEGE, true);
+      if (!allowed) {
+        throw new BusinessRejectionException(
+            "Character " + actorCharacterId + " lacks officer authority for guild " + guildId);
+      }
+      return;
+    }
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT m.grade FROM guild_member m LEFT JOIN game_character ch ON ch.id = m.character_id "
+            + "WHERE m.character_id = ? AND m.guild_id = ? "
+            + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1"
+        : "SELECT grade FROM guild_member WHERE character_id = ? AND guild_id = ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, actorCharacterId);
       ps.setInt(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
+        if (!rs.next() || !GuildExpeditionService.hasAuthority(
+            conn, guildId, rs.getString(1), GuildExpeditionService.AUTH_KEY_SIEGE)) {
           throw new BusinessRejectionException(
               "Character " + actorCharacterId + " lacks officer authority for guild " + guildId);
         }

@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,10 +24,12 @@ import org.jfzr.expansion.l005.L005BoundedExpeditionRankQuery.GuildRankRow;
 import org.jfzr.expansion.l005.L005BoundedExpeditionRankQuery.StageRankQueryResult;
 import org.jfzr.expansion.l005.L005ExpeditionAntiFarmGuard;
 import org.jfzr.expansion.l005.L005ExpeditionAntiFarmGuard.AntiFarmSettlementOutcome;
+import org.jfzr.expansion.l005.L005GuildAuthorityGuard;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.pvp.RaidInstanceService;
 
 public final class L005ExpeditionAntiFarmTest {
   private static final int STAGE_ALPHA = 9401;
@@ -53,8 +56,14 @@ public final class L005ExpeditionAntiFarmTest {
       testInvalidStageHashRejectedBeforeSql(dao);
       testHistoricalWeekIsolated(db);
       testMassiveGuildTableLimitTruncation(db, dao);
+      testAllMembersLeftZeroDividendNoDeadlock(db, dao);
+      testSoftDeletedCharacterExcludedFromSplitAndScore(db, dao);
+      testRevokedSiegeAuthorityManagerRejected(db, dao);
+      testDiamondDualWriteToCharacterWallet(db, dao);
+      testNegativeStageHashWeeklyLockBlocked(db, dao);
+      testCrossWeekExpiredRunDamageRejected(db, dao);
 
-      System.out.println("PASS: L005ExpeditionAntiFarmTest (all 7 red-team scenarios passed)");
+      System.out.println("PASS: L005ExpeditionAntiFarmTest (all 13 red-team scenarios passed)");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -113,18 +122,14 @@ public final class L005ExpeditionAntiFarmTest {
     require(reopenRun > 0L, "same guild reopen should start after previous run settled");
     L005ExpeditionAntiFarmGuard.recordBossDamage(dao, reopenRun, charMicro, "MicroSplitter", 1000L);
 
-    boolean diamondRejected = false;
-    try {
-      L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, reopenRun, 50L, charMicro, WEEK_CURRENT, NOW_MS + 1000L);
-    } catch (BusinessRejectionException expected) {
-      diamondRejected = true;
-    }
-    require(diamondRejected, "reopen with locked member and diamondPool>0 must be rejected");
-
     AntiFarmSettlementOutcome zeroDia =
-        L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, reopenRun, 0L, charMicro, WEEK_CURRENT, NOW_MS + 2000L);
+        L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, reopenRun, 50L, charMicro, WEEK_CURRENT, NOW_MS + 1000L);
+    require(zeroDia.split().diamondPool() == 0L && zeroDia.split().shares().isEmpty(),
+        "reopen with all locked contributors must clear with 0 diamond pool instead of deadlocking");
     require(zeroDia.scoreResult().totalAwardedPoints() == 0L, "reopen by locked member must award 0 pts");
     require(zeroDia.scoreResult().blockedByWeeklyLock() == 1, "reopen must report 1 blocked member");
+    require(queryLong(db, "SELECT settled FROM guild_expedition_run WHERE run_id=" + reopenRun) == 1L,
+        "zero-dividend cleared run must be marked settled=1");
 
     try (Connection conn = db.open()) {
       GuildRankRow row = L005BoundedExpeditionRankQuery.queryMyRankInfo(conn, guildMicro, WEEK_CURRENT, 100);
@@ -324,6 +329,220 @@ public final class L005ExpeditionAntiFarmTest {
     ContainerPayload stagePayload = (ContainerPayload) stageTop.get("TopRecordList");
     require(stagePayload != null && stagePayload.arrayItems().size() == 20,
         "0xD65A TopRecordList payload must be bounded to 20 items");
+  }
+
+  private static void testAllMembersLeftZeroDividendNoDeadlock(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int masterId = 3001;
+    int leaverId = 3002;
+    insertCharacter(db, masterId, "ZeroDivMaster");
+    insertCharacter(db, leaverId, "ZeroDivLeaver");
+    int guildId = insertGuild(db, "ZeroDivGuild", masterId, 5);
+    insertMember(db, masterId, guildId, "MASTER");
+    insertMember(db, leaverId, guildId, "NORMAL");
+
+    long runId = GuildExpeditionService.startExpedition(dao, guildId, "ZeroDivGuild", STAGE_ALPHA, 1000L);
+    require(runId > 0L, "run must start");
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runId, leaverId, "ZeroDivLeaver", 1000L);
+    exec(db, "UPDATE guild_expedition_contrib SET clear_points = 99 WHERE run_id = " + runId);
+    exec(db, "DELETE FROM guild_member WHERE character_id = " + leaverId);
+
+    AntiFarmSettlementOutcome outcome =
+        L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runId, 200L, masterId, WEEK_CURRENT, NOW_MS + 5000L);
+    require(outcome.split().diamondPool() == 0L && outcome.split().shares().isEmpty(),
+        "all-left settlement must clear with 0 diamonds");
+    require(outcome.scoreResult().totalAwardedPoints() == 0L, "all-left settlement must award 0 points");
+    require(queryLong(db, "SELECT settled FROM guild_expedition_run WHERE run_id=" + runId) == 1L,
+        "run must be settled=1");
+    require(queryLong(db, "SELECT diamond_pool FROM guild_expedition_run WHERE run_id=" + runId) == 0L,
+        "run diamond_pool must be 0");
+    require(queryLong(db, "SELECT COALESCE(SUM(clear_points),0) FROM guild_expedition_contrib WHERE run_id=" + runId) == 0L,
+        "invalid historical clear_points must be cleared to 0");
+
+    long reopenedRun = GuildExpeditionService.startExpedition(dao, guildId, "ZeroDivGuild", STAGE_ALPHA, 1000L);
+    require(reopenedRun > 0L, "stage must not be deadlocked after zero-dividend clear");
+
+    // A run with zero historical damage must still be rejected
+    exec(db, "UPDATE guild_expedition_run SET boss_remaining_hp = 0, state = 'BOSS_DEFEATED' WHERE run_id = " + reopenedRun);
+    boolean rejectedNoDamage = false;
+    try {
+      L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, reopenedRun, 100L, masterId, WEEK_CURRENT, NOW_MS + 6000L);
+    } catch (BusinessRejectionException expected) {
+      rejectedNoDamage = true;
+    }
+    require(rejectedNoDamage, "settlement with 0 historical damage must throw BusinessRejectionException");
+  }
+
+  private static void testSoftDeletedCharacterExcludedFromSplitAndScore(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int masterId = 3011;
+    int aliveId = 3012;
+    int deletedId = 3013;
+    int deletedOfficerId = 3014;
+    insertCharacter(db, masterId, "SoftDelMaster");
+    insertCharacter(db, aliveId, "SoftDelAlive");
+    insertCharacter(db, deletedId, "SoftDelVictim");
+    insertCharacter(db, deletedOfficerId, "SoftDelOfficer");
+    int guildId = insertGuild(db, "SoftDelGuild", masterId, 5);
+    insertMember(db, masterId, guildId, "MASTER");
+    insertMember(db, aliveId, guildId, "NORMAL");
+    insertMember(db, deletedId, guildId, "NORMAL");
+    insertMember(db, deletedOfficerId, guildId, "MANAGER");
+
+    long runId = GuildExpeditionService.startExpedition(dao, guildId, "SoftDelGuild", STAGE_ALPHA, 1000L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runId, aliveId, "SoftDelAlive", 500L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runId, deletedId, "SoftDelVictim", 500L);
+
+    exec(db, "UPDATE game_character SET delete_at = '2026-12-31T00:00:00Z' WHERE id IN ("
+        + deletedId + "," + deletedOfficerId + ")");
+
+    boolean deletedOfficerRejected = false;
+    try {
+      L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runId, 100L, deletedOfficerId, WEEK_CURRENT, NOW_MS + 7000L);
+    } catch (BusinessRejectionException expected) {
+      deletedOfficerRejected = true;
+    }
+    require(deletedOfficerRejected, "soft-deleted officer must not settle expedition");
+
+    AntiFarmSettlementOutcome outcome =
+        L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runId, 100L, masterId, WEEK_CURRENT, NOW_MS + 7100L);
+    require(outcome.split().shares().size() == 1, "soft-deleted member must not dilute diamond split");
+    require(outcome.split().shares().get(0).characterId() == aliveId
+        && outcome.split().shares().get(0).diamonds() == 100L,
+        "surviving member must receive 100% of diamonds");
+    require(outcome.scoreResult().totalAwardedPoints() == 5L,
+        "only surviving member's 500 damage (5 pts) must be scored");
+
+    long activeRun = GuildExpeditionService.startExpedition(dao, guildId, "SoftDelGuild", STAGE_BETA, 1000L);
+    boolean deletedDamageRejected = false;
+    try {
+      L005ExpeditionAntiFarmGuard.recordBossDamage(dao, activeRun, deletedId, "SoftDelVictim", 100L);
+    } catch (BusinessRejectionException expected) {
+      deletedDamageRejected = true;
+    }
+    require(deletedDamageRejected, "soft-deleted member must be rejected on damage report");
+  }
+
+  private static void testRevokedSiegeAuthorityManagerRejected(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int masterId = 3021;
+    int managerId = 3022;
+    insertCharacter(db, masterId, "AuthMaster");
+    insertCharacter(db, managerId, "AuthManager");
+    int guildId = insertGuild(db, "AuthMatrixGuild", masterId, 5);
+    insertMember(db, masterId, guildId, "MASTER");
+    insertMember(db, managerId, guildId, "MANAGER");
+
+    try (Connection conn = db.open()) {
+      L005GuildAuthorityGuard.UpdateResult update = L005GuildAuthorityGuard.applyAuthorityUpdate(
+          conn, guildId, masterId,
+          Map.of(L005GuildAuthorityGuard.AUTH_KEY_SIEGE, L005GuildAuthorityGuard.AUTH_MASK_MASTER),
+          NOW_MS, null);
+      require(update.accepted(), "master revoking MANAGER SIEGE authority must succeed");
+    }
+
+    long runId = GuildExpeditionService.startExpedition(dao, guildId, "AuthMatrixGuild", STAGE_ALPHA, 1000L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runId, managerId, "AuthManager", 1000L);
+
+    boolean managerRejected = false;
+    try {
+      L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runId, 100L, managerId, WEEK_CURRENT, NOW_MS + 8000L);
+    } catch (BusinessRejectionException expected) {
+      managerRejected = true;
+    }
+    require(managerRejected, "manager with revoked AUTH_KEY_SIEGE must be rejected at settlement");
+
+    AntiFarmSettlementOutcome masterOut =
+        L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runId, 100L, masterId, WEEK_CURRENT, NOW_MS + 8100L);
+    require(masterOut.split().shares().size() == 1 && masterOut.split().shares().get(0).diamonds() == 100L,
+        "master must still be able to settle after revoking manager authority");
+  }
+
+  private static void testDiamondDualWriteToCharacterWallet(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int masterId = 3031;
+    insertCharacter(db, masterId, "DualWriteHero");
+    int guildId = insertGuild(db, "DualWriteGuild", masterId, 5);
+    insertMember(db, masterId, guildId, "MASTER");
+
+    long runId = GuildExpeditionService.startExpedition(dao, guildId, "DualWriteGuild", STAGE_ALPHA, 1000L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runId, masterId, "DualWriteHero", 1000L);
+    L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runId, 250L, masterId, WEEK_CURRENT, NOW_MS + 9000L);
+
+    require(queryLong(db, "SELECT diamonds FROM guild_expedition_wallet WHERE character_id=" + masterId) == 250L,
+        "guild_expedition_wallet must receive 250 diamonds");
+    require(queryLong(db, "SELECT dia FROM game_character WHERE id=" + masterId) == 250L,
+        "game_character.dia must dual-write 250 diamonds");
+
+    // Verify int32 overflow clamp on game_character.dia
+    exec(db, "UPDATE game_character SET dia = 2147483640 WHERE id = " + masterId);
+    long runClamp = GuildExpeditionService.startExpedition(dao, guildId, "DualWriteGuild", STAGE_BETA, 1000L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runClamp, masterId, "DualWriteHero", 1000L);
+    L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runClamp, 100L, masterId, WEEK_CURRENT, NOW_MS + 9100L);
+    require(queryLong(db, "SELECT dia FROM game_character WHERE id=" + masterId) == 2147483647L,
+        "game_character.dia must clamp at Integer.MAX_VALUE on overflow");
+  }
+
+  private static void testNegativeStageHashWeeklyLockBlocked(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int negStage = -12345;
+    int negZeroPoolStage = -12346;
+    int masterId = 3041;
+    int memberId = 3042;
+    insertCharacter(db, masterId, "NegHashMaster");
+    insertCharacter(db, memberId, "NegHashMember");
+    int guildId = insertGuild(db, "NegHashGuild", masterId, 5);
+    insertMember(db, masterId, guildId, "MASTER");
+    insertMember(db, memberId, guildId, "NORMAL");
+
+    long now = System.currentTimeMillis();
+    String liveWeek = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
+
+    long run1 = GuildExpeditionService.startExpedition(dao, guildId, "NegHashGuild", negStage, 1000L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, run1, memberId, "NegHashMember", 1000L);
+    L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, run1, 100L, masterId, liveWeek, now);
+
+    try (Connection conn = db.open()) {
+      require(L005ExpeditionAntiFarmGuard.hasWeeklyStageLock(conn, memberId, negStage, liveWeek, 0L),
+          "hasWeeklyStageLock must return true for negative stageHash=" + negStage);
+    }
+
+    long run2 = GuildExpeditionService.startExpedition(dao, guildId, "NegHashGuild", negStage, 1000L);
+    boolean damageBlocked = false;
+    try {
+      L005ExpeditionAntiFarmGuard.recordBossDamage(dao, run2, memberId, "NegHashMember", 500L);
+    } catch (BusinessRejectionException expected) {
+      damageBlocked = true;
+    }
+    require(damageBlocked, "recordBossDamage must reject locked member on negative stageHash=-12345");
+
+    // Verify diamondPool == 0L writes guild_expedition_claim_lock consistently
+    long runZero = GuildExpeditionService.startExpedition(dao, guildId, "NegHashGuild", negZeroPoolStage, 1000L);
+    L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runZero, memberId, "NegHashMember", 1000L);
+    L005ExpeditionAntiFarmGuard.settleWithAntiFarm(dao, runZero, 0L, masterId, liveWeek, now);
+    long lockCount = queryLong(db,
+        "SELECT COUNT(*) FROM guild_expedition_claim_lock WHERE character_id=" + memberId
+            + " AND stage_hash=" + negZeroPoolStage + " AND week_key='" + liveWeek + "'");
+    require(lockCount == 1L, "diamondPool=0 settlement must persist weekly claim_lock consistently");
+  }
+
+  private static void testCrossWeekExpiredRunDamageRejected(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int masterId = 3051;
+    insertCharacter(db, masterId, "CrossWeekHero");
+    int guildId = insertGuild(db, "CrossWeekGuild", masterId, 5);
+    insertMember(db, masterId, guildId, "MASTER");
+
+    long runId = GuildExpeditionService.startExpedition(dao, guildId, "CrossWeekGuild", STAGE_ALPHA, 1000L);
+    exec(db, "UPDATE guild_expedition_run SET week_key = '" + WEEK_PREVIOUS + "' WHERE run_id = " + runId);
+
+    boolean expiredRejected = false;
+    try {
+      L005ExpeditionAntiFarmGuard.recordBossDamage(dao, runId, masterId, "CrossWeekHero", 500L);
+    } catch (BusinessRejectionException expected) {
+      expiredRejected = true;
+    }
+    require(expiredRejected, "recordBossDamage must reject cross-week expired expedition run");
   }
 
   private static void setupTables(Database db) throws Exception {

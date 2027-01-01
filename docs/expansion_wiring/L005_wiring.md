@@ -328,13 +328,17 @@ if (push.ok()) {
 - **新增扩展模块（零存量改动）**：
   - `server-source/src/main/java/org/jfzr/expansion/l005/L005ExpeditionAntiFarmGuard.java`
   - `server-source/src/main/java/org/jfzr/expansion/l005/L005BoundedExpeditionRankQuery.java`
-- **不变量**：
-  - 不修改 `guild_expedition_claim_lock` 主键 `(character_id, stage_hash, week_key)` 与钻石周锁语义。
+- **不变量与主线 `main@c76e293b7` 安全契约对齐**：
+  - 不修改 `guild_expedition_claim_lock` 主键 `(character_id, stage_hash, week_key)` 与钻石周锁语义；`diamondPool == 0L` 与 `> 0L` 均一致落库 `guild_expedition_claim_lock`。
   - 所有只读榜单查询严格不建表、不改表；写路径 `L005ExpeditionAntiFarmGuard.ensureSchema(conn)` 幂等补充 `guild_expedition_run.week_key` 列与复合索引。
+  - **零分红防死锁闭环**：`settleAtomic` 在 `eligible.isEmpty()` 且存在历史伤害时原子零分红清场（`settled=1, state='CLEARED', diamond_pool=0`）并清空该 run 无效 `clear_points`，仅全无历史伤害时抛出 `BusinessRejectionException`。
+  - **软删过滤与统一权限矩阵**：`isGuildMember`、`loadEligibleDiamondContribs`、`requireGuildOfficer` 均探测并缓存 `game_character.delete_at` 过滤软删角色；官员校验委托 `L005GuildAuthorityGuard`（`KEY_SIEGE` / `AUTH_KEY_SIEGE`），兼容无配置默认规则。
+  - **钻石双写与溢出钳位**：`awardMemberDiamonds` 写入 `guild_expedition_wallet`（64 位防溢出钳位）并同步双写 `game_character.dia`（int32 防溢出钳位，与包私有 `PvpMatchStore.creditWalletIfPresent` 语义对齐）。
+  - **伤害前置风控与全 32 位哈希周锁**：`recordDamageAtomic` 前置校验 `run.week_key` 跨周过期与 `hasWeeklyStageLock`；`hasWeeklyStageLock` 使用 `stageHash == 0` 覆盖负数 32 位哈希。
 
 ## 2. 次日一键替换委派（2 行核心接线）
 
-待窗口开放解锁 `server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java` 后，按以下 2 处委派替换即可生效：
+待窗口开放解锁 `server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java` 后，按以下 2 处委派替换即可生效（解锁后可将 `allocateDiamondShares` 与 `GuildExpeditionService.computeHamiltonSplit` 合并为单一共享工具）：
 
 ### 接线 1：伤害上报去保底通胀 + 结算收口周锁计分
 
@@ -360,7 +364,13 @@ L005BoundedExpeditionRankQuery.fillStageTopRecordOverrides(dao, packet, null, L0
 
 ```bash
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
-java -cp "server-source/build/classes:app/lib/*" org.jfzr.expansion.L005ExpeditionAntiFarmTest
-java -cp "server-source/build/classes:app/lib/*" org.jfzr.game.GuildExpeditionLifecycleRegression
-java -cp "server-source/build/classes:app/lib/*" org.jfzr.handler.GuildExpeditionQueryRegression /tmp/l005-query-check.db
+CP="server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)"
+mkdir -p /tmp/l005-test-classes
+javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java -cp "$CP" -d /tmp/l005-test-classes \
+  server-source/src/test/java/org/jfzr/expansion/L005ExpeditionAntiFarmTest.java \
+  server-source/src/test/java/org/jfzr/game/GuildExpeditionLifecycleRegression.java \
+  server-source/src/test/java/org/jfzr/handler/GuildExpeditionQueryRegression.java
+java -cp "/tmp/l005-test-classes:$CP" org.jfzr.expansion.L005ExpeditionAntiFarmTest
+java -cp "/tmp/l005-test-classes:$CP" org.jfzr.game.GuildExpeditionLifecycleRegression
+java -cp "/tmp/l005-test-classes:$CP" org.jfzr.handler.GuildExpeditionQueryRegression /tmp/l005-q.db
 ```
