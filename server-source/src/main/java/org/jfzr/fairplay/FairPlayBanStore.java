@@ -31,6 +31,8 @@ public final class FairPlayBanStore {
   private static final Set<String> VALID_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
   private static final String TABLE_PRESENCE_SQL =
       "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'";
+  private static final String ACCOUNT_TABLE_PRESENCE_SQL =
+      "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='account'";
   private static final String FAIL_CLOSED_PROP = "jfzr.p9.banCheckFailClosed";
   private static final String LIVE_RECHECK_MS_PROP = "jfzr.p9.liveBanRecheckMs";
   private static final long DEFAULT_LIVE_RECHECK_MS = 30_000L;
@@ -46,6 +48,8 @@ public final class FairPlayBanStore {
   private static final Object SESSIONS_LOCK = new Object();
   private static final Set<Database> INITIALIZED = Collections.newSetFromMap(new WeakHashMap<>());
   private static final Set<Database> TABLE_PRESENT = Collections.newSetFromMap(new WeakHashMap<>());
+  private static final Set<Database> ACCOUNT_TABLE_PRESENT =
+      Collections.newSetFromMap(new WeakHashMap<>());
   private static final Map<Database, Object> WRITE_LOCKS =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, Set<SessionManager>> SESSIONS = new WeakHashMap<>();
@@ -188,6 +192,15 @@ public final class FairPlayBanStore {
     }
   }
 
+  public static List<SessionManager> allBoundSessions(
+      Database db, SessionManager primarySessions) {
+    Set<SessionManager> targets = new LinkedHashSet<>(boundSessions(db));
+    if (primarySessions != null) {
+      targets.add(primarySessions);
+    }
+    return List.copyOf(targets);
+  }
+
   static Session findOnlineSession(Database db, long characterId) {
     if (db == null || characterId <= 0L) {
       return null;
@@ -244,7 +257,7 @@ public final class FairPlayBanStore {
     }
     String remoteIp = extractSessionIp(session);
     LIVE_RECHECK_DB_LOOKUPS.incrementAndGet();
-    Map<String, Object> active = activeBan(db, account, characterId, remoteIp);
+    Map<String, Object> active = queryLiveSessionBan(db, account, characterId, remoteIp);
     state.lastEpoch = currentEpoch;
     state.lastCheckMs = nowMs;
     if (active != null) {
@@ -356,8 +369,62 @@ public final class FairPlayBanStore {
     return true;
   }
 
+  private static boolean hasAccountTable(Database db, Connection connection) throws SQLException {
+    synchronized (INIT_LOCK) {
+      if (ACCOUNT_TABLE_PRESENT.contains(db)) {
+        return true;
+      }
+    }
+    if (scalar(connection, ACCOUNT_TABLE_PRESENCE_SQL) == 0) {
+      return false;
+    }
+    synchronized (INIT_LOCK) {
+      ACCOUNT_TABLE_PRESENT.add(db);
+    }
+    return true;
+  }
+
   private static boolean isFailClosed() {
     return !"false".equalsIgnoreCase(System.getProperty(FAIL_CLOSED_PROP, "true").trim());
+  }
+
+  public static void afterBanCommitted(Database db, String targetType, String targetValue) {
+    notifyAccountBanned(targetType, targetValue);
+    bumpBanEpoch(db);
+  }
+
+  public static long banInTransaction(
+      Connection connection,
+      String targetType,
+      String targetValue,
+      long durationSeconds,
+      String reason,
+      String actor)
+      throws SQLException {
+    ensureSchema(connection);
+    return banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
+  }
+
+  public static long ban(
+      Database db,
+      String targetType,
+      String targetValue,
+      long durationSeconds,
+      String reason,
+      String actor)
+      throws SQLException {
+    Objects.requireNonNull(db, "db");
+    long banId;
+    synchronized (writeLock(db)) {
+      initOnce(db);
+      try (var connection = db.open();
+          var txn = WriteTxn.withFiveSecondWait(connection)) {
+        banId = banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
+        txn.commit();
+      }
+    }
+    afterBanCommitted(db, targetType, targetValue);
+    return banId;
   }
 
   public static long ban(
@@ -368,10 +435,11 @@ public final class FairPlayBanStore {
       String reason,
       String actor)
       throws SQLException {
-    ensureSchema(connection);
-    long banId = banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
-    notifyAccountBanned(targetType, targetValue);
-    bumpBanEpoch(null);
+    long banId =
+        banInTransaction(connection, targetType, targetValue, durationSeconds, reason, actor);
+    if (connection.getAutoCommit()) {
+      afterBanCommitted(databaseFor(connection), targetType, targetValue);
+    }
     return banId;
   }
 
@@ -548,6 +616,55 @@ public final class FairPlayBanStore {
         actor,
         type,
         val.toLowerCase(Locale.ROOT));
+  }
+
+  private static Map<String, Object> queryLiveSessionBan(
+      Database db, String account, long characterId, String ip) {
+    try (var connection = db.open()) {
+      registerDatabase(db, connection);
+      if (hasBanTable(db, connection)) {
+        Map<String, Object> active = queryActiveBan(connection, account, characterId, ip, now());
+        if (active != null) {
+          return active;
+        }
+      }
+      return queryAccountBanned(db, connection, account);
+    } catch (Exception failure) {
+      boolean failClosed = isFailClosed();
+      log.error(
+          "[FairPlay] live session ban lookup failed account={} characterId={} ip={} failClosed={}",
+          account,
+          characterId,
+          ip,
+          failClosed,
+          failure);
+      return failClosed ? STORE_UNAVAILABLE_BAN : null;
+    }
+  }
+
+  private static Map<String, Object> queryAccountBanned(
+      Database db, Connection connection, String account) throws SQLException {
+    if (account == null || account.isBlank() || !hasAccountTable(db, connection)) {
+      return null;
+    }
+    String normalized = account.trim().toLowerCase(Locale.ROOT);
+    var hit =
+        rows(
+            connection,
+            "SELECT id FROM account WHERE LOWER(login)=? AND banned<>0 LIMIT 1",
+            normalized);
+    if (hit.isEmpty()) {
+      return null;
+    }
+    Object id = hit.getFirst().get("id");
+    long accountId = id instanceof Number n ? n.longValue() : -1L;
+    return Map.of(
+        "id", accountId,
+        "target_type", "ACCOUNT",
+        "target_value", normalized,
+        "reason", "account_banned",
+        "expires_at", 0L,
+        "actor", "account");
   }
 
   public static Map<String, Object> activeBan(
@@ -1012,6 +1129,19 @@ public final class FairPlayBanStore {
             + "unbanned_at,unbanned_by FROM p9_fairplay_bans ORDER BY id DESC LIMIT 200");
   }
 
+  public static int kickMatching(Database db, String targetType, String targetValue) {
+    return kickMatching(db, null, targetType, targetValue);
+  }
+
+  public static int kickMatching(
+      Database db, SessionManager primarySessions, String targetType, String targetValue) {
+    int kicked = 0;
+    for (SessionManager activeSessions : allBoundSessions(db, primarySessions)) {
+      kicked += kickMatching(activeSessions, targetType, targetValue);
+    }
+    return kicked;
+  }
+
   public static int kickMatching(SessionManager sessions, String targetType, String targetValue) {
     if (sessions == null || targetType == null || targetValue == null) {
       return 0;
@@ -1101,13 +1231,8 @@ public final class FairPlayBanStore {
 
     SessionObservations.add(db, decision);
     if (shouldBan) {
-      notifyAccountBanned(targetType, targetVal);
-      bumpBanEpoch(db);
-      Set<SessionManager> targets = new LinkedHashSet<>(boundSessions(db));
-      if (sessions != null) {
-        targets.add(sessions);
-      }
-      for (SessionManager activeSessions : targets) {
+      afterBanCommitted(db, targetType, targetVal);
+      for (SessionManager activeSessions : allBoundSessions(db, sessions)) {
         kickMatching(activeSessions, targetType, targetVal);
         if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
           kickMatching(activeSessions, "CHARACTER", Long.toString(decision.owner()));

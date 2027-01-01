@@ -61,11 +61,20 @@ final class GmCommunityOperations {
     if (outcome.denied()) {
       throw new AdminAuth.Denied(403);
     }
-    int kicked =
-        (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType))
-            ? GmEnforcementGuards.kickNonProtectedIpSessions(
-                services.sessions(), finalTarget, outcome.protectedAccounts())
-            : FairPlayBanStore.kickMatching(services.sessions(), targetType, finalTarget);
+    int kicked;
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType)) {
+      kicked = 0;
+      for (org.jfzr.session.SessionManager manager :
+          FairPlayBanStore.allBoundSessions(services.db(), services.sessions())) {
+        kicked +=
+            GmEnforcementGuards.kickNonProtectedIpSessions(
+                manager, finalTarget, outcome.protectedAccounts());
+      }
+    } else {
+      kicked =
+          FairPlayBanStore.kickMatching(
+              services.db(), services.sessions(), targetType, finalTarget);
+    }
     return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", outcome.auditId());
   }
 
