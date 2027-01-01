@@ -116,6 +116,32 @@ public final class L037PhysicsWorldSanitizationTest {
     check(wrapped.position().equals(new Vec(1.0, 1.0, 0.0)), "signed wraparound advances");
   }
 
+  private static void checkClampedEqualAxis(Vec input, String label) {
+    Vec clamped = ServerPhysicsWorld.clampImpulse(input);
+    double expectedAxis = ServerPhysicsWorld.MAX_IMPULSE_SPEED / Math.sqrt(3.0);
+    check(Double.isFinite(clamped.length()), label + " impulse length finite");
+    check(
+        Math.abs(clamped.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
+        label + " impulse clamped to 64 m/s");
+    check(
+        Math.abs(clamped.x() - expectedAxis) < 1e-9
+            && Math.abs(clamped.y() - expectedAxis) < 1e-9
+            && Math.abs(clamped.z() - expectedAxis) < 1e-9,
+        label + " impulse preserves equal-axis direction");
+  }
+
+  private static void checkFiniteAreaContact(
+      ServerPhysicsWorld world, Vec impulse, long now, String label) {
+    var contact = world.areaContact(10, impulse, now);
+    check(contact.isPresent(), label + " areaContact produces finite contact result");
+    var exchange = contact.get().exchange();
+    check(
+        Double.isFinite(exchange.reactionX())
+            && Double.isFinite(exchange.reactionY())
+            && Double.isFinite(exchange.fluidWorkJoules()),
+        label + " areaContact exchange values are finite");
+  }
+
   private static void areaContactImpulseClamping() {
     Vec normal = ServerPhysicsWorld.clampImpulse(new Vec(3.0, 4.0, 0.0));
     check(normal.equals(new Vec(3.0, 4.0, 0.0)), "normal impulse unchanged");
@@ -132,6 +158,10 @@ public final class L037PhysicsWorldSanitizationTest {
         Math.abs(extreme.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
         "1e308 impulse clamped to 64 m/s");
 
+    checkClampedEqualAxis(new Vec(1.5e308, 1.5e308, 1.5e308), "1.5e308");
+    checkClampedEqualAxis(
+        new Vec(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE), "Double.MAX_VALUE");
+
     String previousFluid = System.getProperty("jfzr.p10.fluid");
     System.setProperty("jfzr.p10.fluid", "true");
     try {
@@ -145,14 +175,12 @@ public final class L037PhysicsWorldSanitizationTest {
               ServerPhysicsWorld.DEFAULT_MAX_WORLD_COORD);
       long t0 = 1_000_000_000L;
       world.observe(10, "pool", new Vec(2.0, 1.0, 2.0), t0);
-      var contact = world.areaContact(10, new Vec(1e308, 1e308, 1e308), t0 + 50_000_000L);
-      check(contact.isPresent(), "clamped areaContact produces finite contact result");
-      var exchange = contact.get().exchange();
-      check(
-          Double.isFinite(exchange.reactionX())
-              && Double.isFinite(exchange.reactionY())
-              && Double.isFinite(exchange.fluidWorkJoules()),
-          "clamped areaContact exchange values are finite");
+      checkFiniteAreaContact(world, new Vec(1e308, 1e308, 1e308), t0 + 50_000_000L, "clamped");
+      checkFiniteAreaContact(
+          world,
+          new Vec(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE),
+          t0 + 250_000_000L,
+          "Double.MAX_VALUE");
     } finally {
       if (previousFluid == null) {
         System.clearProperty("jfzr.p10.fluid");

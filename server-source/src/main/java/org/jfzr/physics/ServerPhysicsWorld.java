@@ -158,23 +158,7 @@ public final class ServerPhysicsWorld {
   }
 
   public static Vec clampImpulse(Vec impulse) {
-    requireVector(impulse);
-    double speed = impulse.length();
-    if (Double.isFinite(speed)) {
-      if (speed <= MAX_IMPULSE_SPEED) {
-        return impulse;
-      }
-      double scale = MAX_IMPULSE_SPEED / speed;
-      return new Vec(impulse.x() * scale, impulse.y() * scale, impulse.z() * scale);
-    }
-    double maxAbs =
-        Math.max(Math.abs(impulse.x()), Math.max(Math.abs(impulse.y()), Math.abs(impulse.z())));
-    double nx = impulse.x() / maxAbs;
-    double ny = impulse.y() / maxAbs;
-    double nz = impulse.z() / maxAbs;
-    double normLen = Math.hypot(Math.hypot(nx, ny), nz);
-    double scale = MAX_IMPULSE_SPEED / normLen;
-    return new Vec(nx * scale, ny * scale, nz * scale);
+    return requireVector(impulse).clampMagnitude(MAX_IMPULSE_SPEED);
   }
 
   private static Vec requireVector(Vec value) {
