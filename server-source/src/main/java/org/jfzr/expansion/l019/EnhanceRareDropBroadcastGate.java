@@ -94,6 +94,7 @@ public final class EnhanceRareDropBroadcastGate {
   private final BroadcastRateLimiter limiter;
   private final Set<String> rareDropGrades;
   private final String worldChannel;
+  private final ServerPushEventBroadcaster broadcaster;
 
   public EnhanceRareDropBroadcastGate() {
     this(
@@ -104,7 +105,21 @@ public final class EnhanceRareDropBroadcastGate {
         DEFAULT_MAX_CHAR_BUCKETS,
         DEFAULT_RARE_GRADES,
         DEFAULT_WORLD_CHANNEL,
-        System::nanoTime);
+        System::nanoTime,
+        null);
+  }
+
+  public EnhanceRareDropBroadcastGate(ServerPushEventBroadcaster broadcaster) {
+    this(
+        DEFAULT_CHAR_CAPACITY,
+        DEFAULT_CHAR_REFILL_NANOS,
+        DEFAULT_GLOBAL_CAPACITY,
+        DEFAULT_GLOBAL_REFILL_NANOS,
+        DEFAULT_MAX_CHAR_BUCKETS,
+        DEFAULT_RARE_GRADES,
+        DEFAULT_WORLD_CHANNEL,
+        System::nanoTime,
+        Objects.requireNonNull(broadcaster, "broadcaster"));
   }
 
   public EnhanceRareDropBroadcastGate(LongSupplier nanoClock) {
@@ -116,7 +131,22 @@ public final class EnhanceRareDropBroadcastGate {
         DEFAULT_MAX_CHAR_BUCKETS,
         DEFAULT_RARE_GRADES,
         DEFAULT_WORLD_CHANNEL,
-        nanoClock);
+        nanoClock,
+        null);
+  }
+
+  public EnhanceRareDropBroadcastGate(
+      LongSupplier nanoClock, ServerPushEventBroadcaster broadcaster) {
+    this(
+        DEFAULT_CHAR_CAPACITY,
+        DEFAULT_CHAR_REFILL_NANOS,
+        DEFAULT_GLOBAL_CAPACITY,
+        DEFAULT_GLOBAL_REFILL_NANOS,
+        DEFAULT_MAX_CHAR_BUCKETS,
+        DEFAULT_RARE_GRADES,
+        DEFAULT_WORLD_CHANNEL,
+        nanoClock,
+        Objects.requireNonNull(broadcaster, "broadcaster"));
   }
 
   public EnhanceRareDropBroadcastGate(
@@ -128,12 +158,35 @@ public final class EnhanceRareDropBroadcastGate {
       Set<String> rareDropGrades,
       String worldChannel,
       LongSupplier nanoClock) {
+    this(
+        charCapacity,
+        charRefillNanos,
+        globalCapacity,
+        globalRefillNanos,
+        maxCharacterBuckets,
+        rareDropGrades,
+        worldChannel,
+        nanoClock,
+        null);
+  }
+
+  public EnhanceRareDropBroadcastGate(
+      int charCapacity,
+      long charRefillNanos,
+      int globalCapacity,
+      long globalRefillNanos,
+      int maxCharacterBuckets,
+      Set<String> rareDropGrades,
+      String worldChannel,
+      LongSupplier nanoClock,
+      ServerPushEventBroadcaster broadcaster) {
     this.limiter = new BroadcastRateLimiter(
         charCapacity, charRefillNanos, globalCapacity, globalRefillNanos,
         maxCharacterBuckets, nanoClock);
     this.rareDropGrades = normalizeGradeSet(rareDropGrades);
     String sanitizedChannel = BroadcastWireCodec.sanitizeText(worldChannel, 32);
     this.worldChannel = sanitizedChannel.isEmpty() ? DEFAULT_WORLD_CHANNEL : sanitizedChannel;
+    this.broadcaster = broadcaster;
   }
 
   public static EnhanceRareDropBroadcastGate shared() {
@@ -205,6 +258,20 @@ public final class EnhanceRareDropBroadcastGate {
     return new BroadcastResult(Decision.ALLOWED, packets, 0);
   }
 
+  public BroadcastResult broadcastEnhance(EnhanceEvent event) {
+    return broadcastEnhance(event, this.broadcaster);
+  }
+
+  public BroadcastResult broadcastEnhance(
+      EnhanceEvent event, ServerPushEventBroadcaster targetBroadcaster) {
+    BroadcastResult evaluated = evaluateEnhance(event);
+    if (!evaluated.allowed()) {
+      return evaluated;
+    }
+    int delivered = dispatchViaBroadcaster(targetBroadcaster, evaluated.packets());
+    return new BroadcastResult(Decision.ALLOWED, evaluated.packets(), delivered);
+  }
+
   public BroadcastResult broadcastEnhance(
       EnhanceEvent event, SessionManager sessions, BiConsumer<Session, Packet> packetSink) {
     BroadcastResult evaluated = evaluateEnhance(event);
@@ -212,6 +279,20 @@ public final class EnhanceRareDropBroadcastGate {
       return evaluated;
     }
     int delivered = dispatchPackets(sessions, packetSink, evaluated.packets());
+    return new BroadcastResult(Decision.ALLOWED, evaluated.packets(), delivered);
+  }
+
+  public BroadcastResult broadcastRareDrop(RareDropEvent event) {
+    return broadcastRareDrop(event, this.broadcaster);
+  }
+
+  public BroadcastResult broadcastRareDrop(
+      RareDropEvent event, ServerPushEventBroadcaster targetBroadcaster) {
+    BroadcastResult evaluated = evaluateRareDrop(event);
+    if (!evaluated.allowed()) {
+      return evaluated;
+    }
+    int delivered = dispatchViaBroadcaster(targetBroadcaster, evaluated.packets());
     return new BroadcastResult(Decision.ALLOWED, evaluated.packets(), delivered);
   }
 
@@ -250,7 +331,7 @@ public final class EnhanceRareDropBroadcastGate {
       EnhanceEvent event = new EnhanceEvent(
           charId, playerName, attempt.item(), meta.itemId(), meta.itemName(),
           meta.grade(), attempt.level(), true, gradeOrder);
-      return broadcastEnhance(event, ctx.sessions(), ctx::sendPacket);
+      return broadcastEnhance(event, resolveBroadcaster(ctx.sessions()));
     } catch (RuntimeException ex) {
       log.warn("[L019] Enhance broadcast hook failed safely without affecting commit", ex);
       return rejected(Decision.REJECTED_INVALID_PAYLOAD);
@@ -273,16 +354,42 @@ public final class EnhanceRareDropBroadcastGate {
       String playerName = BroadcastWireCodec.resolvePlayerName(ctx, charId);
       RareDropEvent event = new RareDropEvent(
           charId, playerName, itemSerial, itemId, itemName, grade, gold);
-      return broadcastRareDrop(event, ctx.sessions(), ctx::sendPacket);
+      return broadcastRareDrop(event, resolveBroadcaster(ctx.sessions()));
     } catch (RuntimeException ex) {
       log.warn("[L019] Rare drop broadcast hook failed safely without affecting commit", ex);
       return rejected(Decision.REJECTED_INVALID_PAYLOAD);
     }
   }
 
+  private ServerPushEventBroadcaster resolveBroadcaster(SessionManager sessions) {
+    if (this.broadcaster != null) {
+      return this.broadcaster;
+    }
+    return sessions == null ? null : new ServerPushEventBroadcaster(sessions);
+  }
+
+  private int dispatchViaBroadcaster(
+      ServerPushEventBroadcaster targetBroadcaster, List<Packet> packets) {
+    if (targetBroadcaster == null || packets.isEmpty()) {
+      return 0;
+    }
+    int delivered = Integer.MAX_VALUE;
+    for (Packet packet : packets) {
+      BroadcastReceipt receipt = targetBroadcaster.broadcastToAuthenticatedGame(packet);
+      delivered = Math.min(delivered, receipt.written() + receipt.enqueued());
+    }
+    return delivered == Integer.MAX_VALUE ? 0 : delivered;
+  }
+
   private int dispatchPackets(
       SessionManager sessions, BiConsumer<Session, Packet> packetSink, List<Packet> packets) {
-    if (sessions == null || packetSink == null || packets.isEmpty()) {
+    if (packets.isEmpty()) {
+      return 0;
+    }
+    if (packetSink == null) {
+      return dispatchViaBroadcaster(resolveBroadcaster(sessions), packets);
+    }
+    if (sessions == null) {
       return 0;
     }
     int deliveredSessions = 0;
@@ -309,11 +416,7 @@ public final class EnhanceRareDropBroadcastGate {
   }
 
   private static boolean isActiveGameSession(Session peer) {
-    return peer != null
-        && !peer.isRevoked()
-        && peer.characterId() > 0
-        && peer.channel() != null
-        && peer.channel().isActive();
+    return ServerPushEventBroadcaster.isEligible(peer) && peer.channel().isWritable();
   }
 
   private static boolean meetsEnhanceGradeThreshold(String rawGrade, List<String> gradeOrder) {

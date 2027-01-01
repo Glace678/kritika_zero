@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,6 +66,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
 
   private final Database database;
   private final SessionManager sessionManager;
+  private final ServerPushEventBroadcaster broadcaster;
   private final BiConsumer<Session, Packet> packetSender;
   private final Clock clock;
   private final ZoneId serverZone;
@@ -88,14 +90,48 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
 
   public WorldBossAndEventPushDispatcher(GameContext context) {
     this(
+        Objects.requireNonNull(context, "context"),
+        new ServerPushEventBroadcaster(context.sessions()));
+  }
+
+  public WorldBossAndEventPushDispatcher(
+      GameContext context, ServerPushEventBroadcaster broadcaster) {
+    this(
         Objects.requireNonNull(context, "context").database(),
         context.sessions(),
-        context::sendPacket,
+        Objects.requireNonNull(broadcaster, "broadcaster"),
         Clock.systemUTC(),
         DEFAULT_SERVER_ZONE,
         DEFAULT_POLL_INTERVAL_MS,
         DEFAULT_WARNING_SECONDS,
         null, null, null, null);
+  }
+
+  public WorldBossAndEventPushDispatcher(
+      Database database,
+      SessionManager sessionManager,
+      ServerPushEventBroadcaster broadcaster,
+      Clock clock,
+      ZoneId serverZone,
+      long pollIntervalMillis,
+      long[] warningThresholdsSec,
+      GuildMemberResolver guildMemberResolver,
+      RaidMemberResolver raidMemberResolver,
+      Function<Instant, Optional<WorldBossService.BossInstance>> worldBossProvider,
+      Supplier<List<Map<String, Object>>> eventNoticeProvider) {
+    this(
+        database,
+        sessionManager,
+        Objects.requireNonNull(broadcaster, "broadcaster"),
+        broadcaster.asNoticeBroadcaster(),
+        clock,
+        serverZone,
+        pollIntervalMillis,
+        warningThresholdsSec,
+        guildMemberResolver,
+        raidMemberResolver,
+        worldBossProvider,
+        eventNoticeProvider);
   }
 
   public WorldBossAndEventPushDispatcher(
@@ -110,8 +146,37 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
       RaidMemberResolver raidMemberResolver,
       Function<Instant, Optional<WorldBossService.BossInstance>> worldBossProvider,
       Supplier<List<Map<String, Object>>> eventNoticeProvider) {
+    this(
+        database,
+        sessionManager,
+        null,
+        Objects.requireNonNull(packetSender, "packetSender"),
+        clock,
+        serverZone,
+        pollIntervalMillis,
+        warningThresholdsSec,
+        guildMemberResolver,
+        raidMemberResolver,
+        worldBossProvider,
+        eventNoticeProvider);
+  }
+
+  private WorldBossAndEventPushDispatcher(
+      Database database,
+      SessionManager sessionManager,
+      ServerPushEventBroadcaster broadcaster,
+      BiConsumer<Session, Packet> packetSender,
+      Clock clock,
+      ZoneId serverZone,
+      long pollIntervalMillis,
+      long[] warningThresholdsSec,
+      GuildMemberResolver guildMemberResolver,
+      RaidMemberResolver raidMemberResolver,
+      Function<Instant, Optional<WorldBossService.BossInstance>> worldBossProvider,
+      Supplier<List<Map<String, Object>>> eventNoticeProvider) {
     this.database = database;
     this.sessionManager = Objects.requireNonNull(sessionManager, "sessionManager");
+    this.broadcaster = broadcaster;
     this.packetSender = Objects.requireNonNull(packetSender, "packetSender");
     this.clock = clock == null ? Clock.systemUTC() : clock;
     this.serverZone = serverZone == null ? DEFAULT_SERVER_ZONE : serverZone;
@@ -270,14 +335,16 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if ("KILLED".equals(effective) || "EXPIRED".equals(effective)) {
       return effective;
     }
-    if (!"ACTIVE".equals(effective)) {
-      return null;
-    }
-    long nowSec = now.getEpochSecond();
-    if (nowSec >= inst.windowStartEpoch()) {
+    if ("ACTIVE".equals(effective)) {
       return "ACTIVE";
     }
-    long remaining = inst.windowStartEpoch() - nowSec;
+    if (!"SCHEDULED".equals(effective)) {
+      return null;
+    }
+    long remaining = inst.windowStartEpoch() - now.getEpochSecond();
+    if (remaining <= 0L) {
+      return "ACTIVE";
+    }
     for (long threshold : warningThresholdsSec) {
       if (remaining <= threshold) {
         return "WARN_" + threshold;
@@ -317,6 +384,17 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
 
   private int broadcastToAllGameSessions(Packet... packets) {
     List<Packet> list = List.of(packets);
+    if (list.isEmpty()) {
+      return 0;
+    }
+    if (broadcaster != null) {
+      int delivered = Integer.MAX_VALUE;
+      for (Packet packet : list) {
+        BroadcastReceipt receipt = broadcaster.broadcastToAuthenticatedGame(packet);
+        delivered = Math.min(delivered, receipt.written() + receipt.enqueued());
+      }
+      return delivered == Integer.MAX_VALUE ? 0 : delivered;
+    }
     int delivered = 0;
     for (Session session : sessionManager.byStage(Stage.GAME)) {
       if (isDeliverableGameSession(session) && deliverPacketsToSession(session, list)) {
@@ -327,13 +405,23 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   }
 
   private int sendToCharacters(Set<Integer> memberIds, int excludeCharacterId, Packet packet) {
-    List<Packet> single = List.of(packet);
-    int delivered = 0;
+    List<Session> targets = new ArrayList<>();
     for (Session session : sessionManager.byStage(Stage.GAME)) {
       int cid = session.characterId();
-      if (cid <= 0 || cid == excludeCharacterId || !memberIds.contains(cid)) {
-        continue;
+      if (cid > 0 && cid != excludeCharacterId && memberIds.contains(cid)) {
+        targets.add(session);
       }
+    }
+    if (targets.isEmpty()) {
+      return 0;
+    }
+    if (broadcaster != null) {
+      BroadcastReceipt receipt = broadcaster.broadcastToSessions(targets, packet);
+      return receipt.written() + receipt.enqueued();
+    }
+    List<Packet> single = List.of(packet);
+    int delivered = 0;
+    for (Session session : targets) {
       if (isDeliverableGameSession(session) && deliverPacketsToSession(session, single)) {
         delivered++;
       }
@@ -342,6 +430,19 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   }
 
   private boolean deliverPacketsToSession(Session session, List<Packet> packets) {
+    if (broadcaster != null) {
+      boolean allDelivered = !packets.isEmpty();
+      for (Packet packet : packets) {
+        boolean sent =
+            session.stage() == Stage.GAME
+                ? broadcaster.deliverNotice(session, packet)
+                : broadcaster.deliverAuthenticatedSession(session, packet);
+        if (!sent) {
+          allDelivered = false;
+        }
+      }
+      return allDelivered;
+    }
     try {
       for (Packet packet : packets) {
         packetSender.accept(session, L019S2cFrameCodec_PR897.detachedCopy(packet));
@@ -354,11 +455,12 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   }
 
   private static boolean isDeliverableGameSession(Session session) {
-    return session != null && session.stage() == Stage.GAME && isDeliverableSession(session);
+    return ServerPushEventBroadcaster.isEligible(session) && session.channel().isWritable();
   }
 
   private static boolean isDeliverableSession(Session session) {
-    return session != null && !session.isRevoked() && session.channel() != null && session.channel().isActive();
+    return ServerPushEventBroadcaster.isAuthenticatedActive(session)
+        && session.channel().isWritable();
   }
 
   private void handleRaidEvent(RaidInstanceService.RaidEvent event) {

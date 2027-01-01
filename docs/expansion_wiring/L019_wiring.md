@@ -146,6 +146,9 @@
 ```java
 WorldStatusBroadcastEncoder.verifyWireParity();
 
+org.jfzr.expansion.l019.ServerPushEventBroadcaster l019Broadcaster =
+    new org.jfzr.expansion.l019.ServerPushEventBroadcaster(context.sessions());
+
 ShutdownCountdownCoordinator shutdownCoordinator =
     new ShutdownCountdownCoordinator(
         ShutdownCountdownCoordinator.Config.defaults(),
@@ -160,16 +163,7 @@ ShutdownCountdownCoordinator shutdownCoordinator =
             false,
             "",
             ""),
-        packet -> {
-          int delivered = 0;
-          for (var session : context.sessions().byStage(Stage.GAME)) {
-            if (session.characterId() > 0 && session.channel() != null && session.channel().isActive()) {
-              context.sendPacket(session, packet);
-              delivered++;
-            }
-          }
-          return delivered;
-        },
+        l019Broadcaster::broadcastToAuthenticatedGameSessions,
         flushCtx -> {
           long t0 = System.currentTimeMillis();
           // 在此调用业务冻结与脏数据刷盘（如 SaveGuardian / GameContext flush）
@@ -291,7 +285,7 @@ case "shutdown_schedule", "shutdown_extend", "shutdown_cancel", "shutdown_status
 
 ### 上下文参数与执行顺序说明
 
-- `ctx` (`GameContext`)：提供数据库连接（读取服务端权威品阶 `EnhanceService.gradeColumnExpr`）、角色 DAO（解析权威角色名）及 `sessions()` / `sendPacket`。
+- `ctx` (`GameContext`)：提供数据库连接（读取服务端权威品阶 `EnhanceService.gradeColumnExpr`）、角色 DAO（解析权威角色名）及 `sessions()`（经 `ServerPushEventBroadcaster` 统一背压广播）。
 - `clientSession` (`Session`)：当前已认证发起者会话（提供 `characterId()`）。
 - `attempt` (`EnhanceService.Attempt`)：已提交的强化事务结果（仅当 `attempt.improved() == true` 且 `attempt.level() >= 15` 才触发数据库品阶查验与令牌桶判断；其余情况零 DB 查询、零副作用立即返回）。
 - `inv` (`List<FeatureDb.InvRow>`)：事务提交后的最新背包快照（作为物品 ID 辅助定位）。

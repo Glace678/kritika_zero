@@ -48,7 +48,8 @@ public final class L019ShutdownCountdownTest {
     testExtendShutdownAndGhostTimerPrevention();
     testCancelIdempotencyAndRejectAfterFreeze();
     testFlushHookExceptionIsolationTimeoutAndClose();
-    System.out.println("PASS: L019ShutdownCountdownTest (all 7 suites passed)");
+    testBroadcastExecutesOutsideLock();
+    System.out.println("PASS: L019ShutdownCountdownTest (all 8 suites passed)");
   }
 
   private static void testSetShutdownInfoWireParity() {
@@ -484,6 +485,60 @@ public final class L019ShutdownCountdownTest {
       assertTrue(afterClose.rejected(), "operations after close() must be rejected");
     } finally {
       externalExec.shutdownNow();
+    }
+  }
+
+  private static void testBroadcastExecutesOutsideLock() throws Exception {
+    MutableClock clock = new MutableClock(1_700_000_000_000L);
+    DeterministicScheduler scheduler = new DeterministicScheduler(clock);
+    WorldInfoSnapshot base =
+        WorldInfoSnapshot.defaultCompatible("一区 完美世界", "127.0.0.1:39036", "COMFORTABLE");
+    AtomicReference<ShutdownCountdownCoordinator> coordRef = new AtomicReference<>();
+    AtomicInteger broadcastChecks = new AtomicInteger();
+
+    try (ShutdownCountdownCoordinator coordinator =
+        new ShutdownCountdownCoordinator(
+            Config.defaults(),
+            clock,
+            () -> base,
+            packet -> {
+              // If lock were held during broadcast, another thread calling snapshot() would block.
+              ShutdownCountdownCoordinator current = coordRef.get();
+              AtomicBoolean snapshotCompleted = new AtomicBoolean(false);
+              CountDownLatch done = new CountDownLatch(1);
+              Thread probe =
+                  new Thread(
+                      () -> {
+                        current.snapshot();
+                        snapshotCompleted.set(true);
+                        done.countDown();
+                      },
+                      "l019-lock-probe");
+              probe.start();
+              try {
+                assertTrue(
+                    done.await(2, TimeUnit.SECONDS) && snapshotCompleted.get(),
+                    "snapshot() from another thread must not block during broadcast");
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted during lock probe", interrupted);
+              }
+              broadcastChecks.incrementAndGet();
+              return 1;
+            },
+            ctx -> FlushResult.ok(0L, "ok"),
+            () -> {},
+            scheduler)) {
+      coordRef.set(coordinator);
+      // 1) scheduleShutdown (2 packets)
+      coordinator.scheduleShutdown(600, "lock-check", "admin");
+      // 2) onMilestoneTick at 300s (1 packet)
+      scheduler.advanceTo(clock.millis() + 300_000L);
+      // 3) extendShutdown (1 packet)
+      coordinator.extendShutdown(400, "lock-check-extend", "admin");
+      // 4) cancelShutdown (2 packets)
+      coordinator.cancelShutdown("lock-check-cancel", "admin");
+      assertEquals(6, broadcastChecks.get(), "all 6 broadcasts verified lock-free");
     }
   }
 

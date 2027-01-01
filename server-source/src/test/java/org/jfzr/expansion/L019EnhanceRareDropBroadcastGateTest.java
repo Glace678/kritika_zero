@@ -5,6 +5,9 @@
 
 package org.jfzr.expansion;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -13,11 +16,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.expansion.l019.BroadcastMetricsSnapshot;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.BroadcastResult;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.Decision;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.EnhanceEvent;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.RareDropEvent;
+import org.jfzr.expansion.l019.ServerPushEventBroadcaster;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -50,6 +55,7 @@ public final class L019EnhanceRareDropBroadcastGateTest {
     testDualLayerTokenBucketAndLruBounds();
     testWireRoundTripAndSanitization();
     testBroadcastDispatchAndExceptionIsolation();
+    testBroadcasterUnifiedGateAndBackpressure();
     System.out.println("L019EnhanceRareDropBroadcastGateTest PASSED (" + passed + " checks)");
   }
 
@@ -293,6 +299,104 @@ public final class L019EnhanceRareDropBroadcastGateTest {
     }
   }
 
+  private static void testBroadcasterUnifiedGateAndBackpressure() {
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    SessionManager sessions = new SessionManager();
+    ServerPushEventBroadcaster broadcaster = new ServerPushEventBroadcaster(sessions);
+    var gate = new EnhanceRareDropBroadcastGate(clock::get, broadcaster);
+
+    EmbeddedChannel validCh = new EmbeddedChannel();
+    EmbeddedChannel slowCh = new EmbeddedChannel();
+    slowCh.config().setWriteBufferWaterMark(new WriteBufferWaterMark(1, 2));
+    slowCh.write(Unpooled.wrappedBuffer(new byte[16]));
+    EmbeddedChannel noHsCh = new EmbeddedChannel();
+    EmbeddedChannel noAccCh = new EmbeddedChannel();
+    EmbeddedChannel noCharCh = new EmbeddedChannel();
+
+    Session valid = new Session("u-valid", validCh, Stage.GAME);
+    valid.handshakeDone(true);
+    valid.account("acc_valid");
+    valid.characterId(101);
+
+    Session slow = new Session("u-slow", slowCh, Stage.GAME);
+    slow.handshakeDone(true);
+    slow.account("acc_slow");
+    slow.characterId(102);
+
+    Session noHs = new Session("u-nohs", noHsCh, Stage.GAME);
+    noHs.handshakeDone(false);
+    noHs.account("acc_nohs");
+    noHs.characterId(103);
+
+    Session noAcc = new Session("u-noacc", noAccCh, Stage.GAME);
+    noAcc.handshakeDone(true);
+    noAcc.account("");
+    noAcc.characterId(104);
+
+    Session noChar = new Session("u-nochar", noCharCh, Stage.GAME);
+    noChar.handshakeDone(true);
+    noChar.account("acc_nochar");
+
+    for (Session s : List.of(valid, slow, noHs, noAcc, noChar)) {
+      sessions.add(s);
+    }
+
+    try {
+      check(!slowCh.isWritable(), "slow channel must be unwritable");
+      EnhanceEvent event = new EnhanceEvent(
+          101, "Champion", 999001L, "EQ_01", "StarBlade", "LEGEND", 15, true, STANDARD_GRADES);
+      BroadcastResult enhanceRes = gate.broadcastEnhance(event);
+      checkEquals(Decision.ALLOWED, enhanceRes.decision(), "broadcaster enhance ALLOWED");
+      checkEquals(1, enhanceRes.recipientsDelivered(), "only 1 valid writable session delivered");
+
+      // Valid session receives 2 frames (0x2DBC + 0x4E4A) with zero ByteBuf leaks
+      for (int i = 0; i < 2; i++) {
+        ByteBuf frame = validCh.readOutbound();
+        check(frame != null && frame.readableBytes() > 0, "valid received frame #" + i);
+        frame.release();
+        checkEquals(0, frame.refCnt(), "valid frame refCnt == 0 after release");
+      }
+      checkEquals(null, validCh.readOutbound(), "valid received exactly 2 frames");
+
+      // Unauthenticated / unready sessions receive 0 frames
+      checkEquals(null, noHsCh.readOutbound(), "noHandshake received 0 frames");
+      checkEquals(null, noAccCh.readOutbound(), "noAccount received 0 frames");
+      checkEquals(null, noCharCh.readOutbound(), "noChar received 0 frames");
+
+      // Slow channel skipped without emitting broadcast frames
+      slowCh.flush();
+      ByteBuf filler = slowCh.readOutbound();
+      check(filler != null && filler.readableBytes() == 16, "slow filler drained");
+      filler.release();
+      checkEquals(0, filler.refCnt(), "filler refCnt == 0");
+      checkEquals(null, slowCh.readOutbound(), "slow channel received 0 enhance frames");
+
+      BroadcastMetricsSnapshot snap = broadcaster.metricsSnapshot();
+      checkEquals(2L, snap.written(), "2 frames written to valid session");
+      checkEquals(2L, snap.droppedUnwritable(), "2 frames dropped on unwritable slow session");
+      checkEquals(6L, snap.skippedIneligible(), "3 ineligible sessions x 2 frames skipped");
+
+      // Also verify legacy BiConsumer overload enforces isWritable + 6-point auth gate
+      slowCh.write(Unpooled.wrappedBuffer(new byte[16]));
+      Map<String, List<Packet>> sinkReceived = new HashMap<>();
+      RareDropEvent dropEvent = new RareDropEvent(
+          101, "Champion", 888001L, "DROP_01", "MythRing", "MYTH", 5000L);
+      BroadcastResult dropRes = gate.broadcastRareDrop(
+          dropEvent,
+          sessions,
+          (peer, pkt) -> sinkReceived.computeIfAbsent(peer.id(), k -> new ArrayList<>()).add(pkt));
+      checkEquals(Decision.ALLOWED, dropRes.decision(), "legacy sink rare drop ALLOWED");
+      checkEquals(1, dropRes.recipientsDelivered(), "legacy sink delivered only to valid session");
+      checkEquals(2, sinkReceived.getOrDefault("u-valid", List.of()).size(), "valid got 2 drop packets");
+      checkEquals(0, sinkReceived.getOrDefault("u-slow", List.of()).size(), "slow skipped by legacy sink");
+      checkEquals(0, sinkReceived.getOrDefault("u-nohs", List.of()).size(), "noHs skipped by legacy sink");
+      checkEquals(0, sinkReceived.getOrDefault("u-noacc", List.of()).size(), "noAcc skipped by legacy sink");
+      checkEquals(0, sinkReceived.getOrDefault("u-nochar", List.of()).size(), "noChar skipped by legacy sink");
+    } finally {
+      closeChannels(valid, slow, noHs, noAcc, noChar);
+    }
+  }
+
   private static Session makeSession(
       SessionManager sessions, String id, int charId, Stage stage, boolean active) {
     EmbeddedChannel ch = new EmbeddedChannel();
@@ -300,6 +404,8 @@ public final class L019EnhanceRareDropBroadcastGateTest {
       ch.close().syncUninterruptibly();
     }
     Session session = new Session(id, ch, stage);
+    session.handshakeDone(true);
+    session.account("acc_" + id);
     session.characterId(charId);
     sessions.add(session);
     return session;
