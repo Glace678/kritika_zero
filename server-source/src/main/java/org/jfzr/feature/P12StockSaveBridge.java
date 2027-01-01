@@ -288,6 +288,7 @@ public final class P12StockSaveBridge {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)
+        || optionId <= 0
         || stake <= 0L
         || stake > Integer.MAX_VALUE) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
@@ -320,7 +321,13 @@ public final class P12StockSaveBridge {
     }
   }
 
-  /** Atomically marks one PLACED betting ticket CLAIMED and credits bounded non-arbitrage payout. */
+  /**
+   * Legacy unvalidated betting refund entry point.
+   *
+   * @deprecated Production routes must settle and claim via {@link P12EconomyService}
+   *     ({@code OP_BETTING_REWARD = 0xAB57}) instead of refunding unsettled tickets directly.
+   */
+  @Deprecated(forRemoval = true)
   public static StockActionResult claimBettingRewardAtomic(
       P12WaveStateDao stateDao, int characterId) {
     if (!explicitStockSync() || stateDao == null || characterId <= 0) {
