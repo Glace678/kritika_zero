@@ -119,11 +119,27 @@ public final class StageGoldJournal {
       long after,
       long expected)
       throws SQLException {
-    long actual = Math.subtractExact(after, before);
-    if (actual != expected || actual <= 0) {
+    if (accountId <= 0L || owner <= 0L || run == null || run.isBlank() || before < 0L || after < 0L) {
+      throw new SQLException("Invalid unified stage " + asset + " parameters");
+    }
+    long actual;
+    try {
+      actual = Math.subtractExact(after, before);
+    } catch (ArithmeticException overflow) {
+      throw new SQLException("Stage " + asset + " delta overflow", overflow);
+    }
+    if (actual != expected || actual <= 0L) {
       throw new SQLException("Unbalanced unified stage " + asset);
     }
-    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
+    String requestKey = keyPrefix + owner + ":" + run;
+    if (StockIdentity.table(connection, "economy_ledger_tx")
+        && UnifiedGameLedgerRepository.scalar(
+            connection, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?", requestKey)
+            != 0L) {
+      throw new BusinessRejectionException("Duplicate settlement");
+    }
+    assertAccountBalance(connection, accountId, asset, after);
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     ledger.grantAccount(accountId, "stage_clear", asset, actual, after);
   }
 
@@ -132,23 +148,51 @@ public final class StageGoldJournal {
     long realGold;
     try (var statement = connection.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
       statement.setLong(1, owner);
-      realGold = readRequiredGold(statement);
+      realGold = readRequiredBalance(
+          statement, "Stage gold character missing", "Stage gold wallet value is null");
     }
     if (realGold != expectedGold) {
       throw new SQLException("Stage gold wallet postcondition mismatch");
     }
   }
 
-  private static long readRequiredGold(PreparedStatement statement) throws SQLException {
+  private static void assertAccountBalance(
+      Connection connection, long accountId, String asset, long expectedBalance)
+      throws SQLException {
+    long realBalance;
+    try (var statement = connection.prepareStatement(accountBalanceQuery(asset))) {
+      statement.setLong(1, accountId);
+      realBalance = readRequiredBalance(
+          statement,
+          "Stage " + asset + " account missing",
+          "Stage " + asset + " wallet value is null");
+    }
+    if (realBalance != expectedBalance) {
+      throw new SQLException("Stage " + asset + " wallet postcondition mismatch");
+    }
+  }
+
+  private static String accountBalanceQuery(String asset) throws SQLException {
+    if ("CASH_POINT".equals(asset)) {
+      return "SELECT cash_point FROM account WHERE id=?";
+    }
+    if ("BOUND_CASH".equals(asset)) {
+      return "SELECT bound_cash_point FROM account WHERE id=?";
+    }
+    throw new SQLException("Unsupported unified stage account asset: " + asset);
+  }
+
+  private static long readRequiredBalance(
+      PreparedStatement statement, String missingMessage, String nullMessage) throws SQLException {
     try (var rows = statement.executeQuery()) {
       if (!rows.next()) {
-        throw new SQLException("Stage gold character missing");
+        throw new SQLException(missingMessage);
       }
-      long realGold = rows.getLong(1);
+      long realBalance = rows.getLong(1);
       if (rows.wasNull()) {
-        throw new SQLException("Stage gold wallet value is null");
+        throw new SQLException(nullMessage);
       }
-      return realGold;
+      return realBalance;
     }
   }
 }
