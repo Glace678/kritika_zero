@@ -9,14 +9,13 @@ package org.jfzr.redteam.guards;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.util.Locale;
+import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.feature.WriteTxn;
-import org.sqlite.SQLiteErrorCode;
 
 public final class L099_AtomicInventorySlotGuard {
   public static final int DEFAULT_MAX_ATTEMPTS = 8;
@@ -187,31 +186,25 @@ public final class L099_AtomicInventorySlotGuard {
   }
 
   static boolean isSqliteBusy(SQLException failure) {
-    SQLException current = failure;
-    while (current != null) {
-      if (matchesBusyCodeOrMessage(current)) {
-        return true;
-      }
-      current = current.getNextException();
-    }
-    return false;
-  }
-
-  private static boolean matchesBusyCodeOrMessage(SQLException failure) {
-    int baseCode = failure.getErrorCode() & 0xFF;
-    if (baseCode == SQLiteErrorCode.SQLITE_BUSY.code
-        || baseCode == SQLiteErrorCode.SQLITE_LOCKED.code) {
-      return true;
-    }
-    String message = failure.getMessage();
-    if (message == null) {
+    if (failure == null) {
       return false;
     }
-    String upper = message.toUpperCase(Locale.ROOT);
-    return upper.contains("SQLITE_BUSY")
-        || upper.contains("SQLITE_LOCKED")
-        || upper.contains("DATABASE IS LOCKED")
-        || upper.contains("DATABASE TABLE IS LOCKED");
+    if (L099_SqliteRetryTxGuard.isBusyOrLocked(failure)) {
+      return true;
+    }
+    IdentityHashMap<SQLException, Boolean> visited = new IdentityHashMap<>();
+    visited.put(failure, Boolean.TRUE);
+    for (SQLException current = failure.getNextException();
+        current != null;
+        current = current.getNextException()) {
+      if (visited.put(current, Boolean.TRUE) != null) {
+        return false;
+      }
+      if (L099_SqliteRetryTxGuard.isBusyOrLocked(current)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void sleepBackoff(int attempt, long baseBackoffMs) {
