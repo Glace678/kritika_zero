@@ -525,16 +525,21 @@ final class RoomSql {
     if (baseGold <= 0) {
       return 0;
     }
-    String recentSql = "SELECT COALESCE(MAX(settled_at),0) FROM p14_auto_battle_log"
-        + " WHERE (winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0)";
-    List<Long> last = read(recentSql, rs -> rs.getLong(1), characterId, characterId);
-    if (!last.isEmpty() && last.getFirst() > 0 && now - last.getFirst() < GOLD_COOLDOWN_MS) {
+    long accountId = loadAccountId(connection, characterId);
+    boolean byAccount = accountId > 0L;
+    String ownerFilter = byAccount
+        ? "(l.winner_reward_gold>0 AND EXISTS (SELECT 1 FROM game_character c WHERE c.id=l.winner_id AND c.account_id=?))"
+            + " OR (l.loser_reward_gold>0 AND EXISTS (SELECT 1 FROM game_character c WHERE c.id=l.loser_id AND c.account_id=?))"
+        : "(l.winner_id=? AND l.winner_reward_gold>0) OR (l.loser_id=? AND l.loser_reward_gold>0)";
+    long scopeId = byAccount ? accountId : characterId;
+    String recentSql = "SELECT COALESCE(MAX(l.settled_at),0) FROM p14_auto_battle_log l WHERE " + ownerFilter;
+    List<Long> last = read(recentSql, rs -> rs.getLong(1), scopeId, scopeId);
+    if (!last.isEmpty() && last.getFirst() > 0L && now - last.getFirst() < GOLD_COOLDOWN_MS) {
       return 0;
     }
     long dayStart = now - Math.floorMod(now, DAY_MS);
-    String dailySql = "SELECT count(*) FROM p14_auto_battle_log WHERE settled_at>=?"
-        + " AND ((winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0))";
-    if (scalar(dailySql, dayStart, characterId, characterId) >= DAILY_GOLD_MATCH_LIMIT) {
+    String dailySql = "SELECT count(*) FROM p14_auto_battle_log l WHERE l.settled_at>=? AND (" + ownerFilter + ")";
+    if (scalar(dailySql, dayStart, scopeId, scopeId) >= DAILY_GOLD_MATCH_LIMIT) {
       return 0;
     }
     return baseGold;
