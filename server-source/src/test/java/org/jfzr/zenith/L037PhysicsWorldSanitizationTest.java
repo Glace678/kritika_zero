@@ -116,6 +116,20 @@ public final class L037PhysicsWorldSanitizationTest {
     check(wrapped.position().equals(new Vec(1.0, 1.0, 0.0)), "signed wraparound advances");
   }
 
+  private static void checkClampedExtreme(
+      Vec input, double expectedX, double expectedY, double expectedZ, String label) {
+    Vec clamped = ServerPhysicsWorld.clampImpulse(input);
+    check(Double.isFinite(clamped.length()), label + " impulse length finite");
+    check(
+        Math.abs(clamped.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
+        label + " impulse clamped to 64 m/s");
+    check(
+        Math.abs(clamped.x() - expectedX) < 1e-9
+            && Math.abs(clamped.y() - expectedY) < 1e-9
+            && Math.abs(clamped.z() - expectedZ) < 1e-9,
+        label + " impulse preserves normalized direction");
+  }
+
   private static void areaContactImpulseClamping() {
     Vec normal = ServerPhysicsWorld.clampImpulse(new Vec(3.0, 4.0, 0.0));
     check(normal.equals(new Vec(3.0, 4.0, 0.0)), "normal impulse unchanged");
@@ -131,6 +145,22 @@ public final class L037PhysicsWorldSanitizationTest {
     check(
         Math.abs(extreme.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
         "1e308 impulse clamped to 64 m/s");
+
+    double diag3 = ServerPhysicsWorld.MAX_IMPULSE_SPEED / Math.sqrt(3.0);
+    double diag2 = ServerPhysicsWorld.MAX_IMPULSE_SPEED / Math.sqrt(2.0);
+    checkClampedExtreme(new Vec(1.5e308, 1.5e308, 1.5e308), diag3, diag3, diag3, "1.5e308");
+    checkClampedExtreme(
+        new Vec(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE),
+        diag3,
+        diag3,
+        diag3,
+        "MAX_VALUE 3-axis");
+    checkClampedExtreme(
+        new Vec(Double.MAX_VALUE, Double.MAX_VALUE, 0.0),
+        diag2,
+        diag2,
+        0.0,
+        "MAX_VALUE 2-axis");
 
     String previousFluid = System.getProperty("jfzr.p10.fluid");
     System.setProperty("jfzr.p10.fluid", "true");
