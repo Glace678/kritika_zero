@@ -17,8 +17,12 @@ public final class ParallelMazeRouteSessionRegression {
 
   public static void main(String[] args) {
     verifyBuffPoolValidation();
+    verifyDuplicateRouteChoiceRejected();
     verifyUnvisitedPriorityAndNonReentrant();
+    verifyTwoSectorExhaustionBlocksPingPong();
     verifySingleSectorNonReentrant();
+    verifyPointsMonotonicity();
+    verifyExplicitBranchChoice();
     verifyBossSingleEntryLock();
     verifyInputValidationAndStatelessCompat();
     System.out.println("PARALLEL_MAZE_ROUTE_SESSION_REGRESSION OK");
@@ -46,6 +50,24 @@ public final class ParallelMazeRouteSessionRegression {
     require(!draws.isEmpty(), "valid rules must draw monster groups");
   }
 
+  private static void verifyDuplicateRouteChoiceRejected() {
+    expectIllegalArgument(
+        () -> createRoute(List.of(sector("S1", false), sector("S1", false))),
+        "exact duplicate route choice must fail");
+    expectIllegalArgument(
+        () -> createRoute(List.of(sector("S1", false), sector("s1", false))),
+        "case-insensitive duplicate route choice must fail");
+    expectIllegalArgument(
+        () -> createRoute(List.of(sector("S1", false), sector(" S1 ", false))),
+        "whitespace-padded duplicate route choice must fail");
+    expectIllegalArgument(
+        () -> createRoute(List.of(sector("S1", false), sector("sectorboss", false))),
+        "case-insensitive boss collision in route choices must fail");
+    expectIllegalArgument(
+        () -> createRoute(List.of(sector("   ", false))),
+        "blank sector id in route choices must fail");
+  }
+
   private static void verifyUnvisitedPriorityAndNonReentrant() {
     var route = createRoute(List.of(sector("S1", false), sector("S2", false), sector("S3", false)));
     var session = route.openSession();
@@ -53,15 +75,15 @@ public final class ParallelMazeRouteSessionRegression {
 
     require(session.currentSector() == null, "initial currentSector must be null");
     require(session.visitedSectorIds().isEmpty(), "initial visitedSectorIds must be empty");
+    require(session.lastConfirmedPoints() == 0, "initial lastConfirmedPoints must be 0");
     require(!session.bossEntered(), "initial bossEntered must be false");
 
     var firstThree = new HashSet<String>();
-    StageGraph.Sector previous = null;
     for (int i = 0; i < 3; i++) {
-      var next = session.next(0, rng);
+      var next = session.next(i * 20, rng);
       require(firstThree.add(next.id()), "first 3 draws must cover 3 unique sectors");
       require(session.currentSector().equals(next), "currentSector must track latest draw");
-      previous = next;
+      require(session.lastConfirmedPoints() == i * 20, "lastConfirmedPoints must advance");
     }
     require(firstThree.equals(Set.of("S1", "S2", "S3")), "first 3 draws must visit all normal sectors");
     require(session.visitedSectorIds().equals(Set.of("S1", "S2", "S3")), "visitedSectorIds mismatch");
@@ -70,12 +92,103 @@ public final class ParallelMazeRouteSessionRegression {
         () -> session.visitedSectorIds().add("S_NEW"),
         "visitedSectorIds must return an immutable copy");
 
-    for (int i = 0; i < 20; i++) {
-      var next = session.next(50, rng);
-      require(!next.id().equals(previous.id()), "consecutive sector re-entry detected: " + next.id());
-      require(!next.boss(), "must not enter boss before openingPoints");
-      previous = next;
-    }
+    expectIllegalState(
+        () -> session.next(50, rng),
+        "normal draw after all 3 normal sectors visited must throw IllegalStateException");
+    require(session.lastConfirmedPoints() == 40, "failed draw must not advance lastConfirmedPoints");
+
+    var boss = session.next(100, rng);
+    require("SectorBoss".equals(boss.id()), "boss must still be reachable after normal exhaustion");
+    require(session.bossEntered(), "bossEntered must be true after reaching boss");
+  }
+
+  private static void verifyTwoSectorExhaustionBlocksPingPong() {
+    var route = createRoute(List.of(sector("S1", false), sector("S2", false)));
+    var session = route.openSession();
+    var rng = new Random(77);
+
+    var first = session.next(10, rng);
+    var second = session.next(20, rng);
+    require(!first.id().equals(second.id()), "two draws must visit both normal sectors");
+    require(session.visitedSectorIds().equals(Set.of("S1", "S2")), "both sectors must be recorded");
+
+    expectIllegalState(
+        () -> session.next(30, rng),
+        "3rd normal draw on 2-sector route must block S1 <-> S2 ping-pong");
+    expectIllegalState(
+        () -> session.next(99, rng),
+        "repeated normal draw below openingPoints must remain blocked");
+
+    var boss = session.next(100, rng);
+    require("SectorBoss".equals(boss.id()), "boss entry at openingPoints must succeed");
+  }
+
+  private static void verifyPointsMonotonicity() {
+    var route = createRoute(List.of(sector("S1", false), sector("S2", false), sector("S3", false)));
+    var session = route.openSession();
+    var rng = new Random(123);
+
+    session.next(10, rng);
+    require(session.lastConfirmedPoints() == 10, "lastConfirmedPoints must be 10");
+
+    expectIllegalArgument(
+        () -> session.next(0, rng),
+        "points regression 10 -> 0 must throw IllegalArgumentException");
+    expectIllegalArgument(
+        () -> session.next(9, rng),
+        "points regression 10 -> 9 must throw IllegalArgumentException");
+
+    session.next(10, rng);
+    require(session.lastConfirmedPoints() == 10, "equal points must be accepted");
+
+    var third = session.next(25, rng);
+    require(!third.boss(), "increasing points below threshold must pick normal sector");
+    require(session.lastConfirmedPoints() == 25, "lastConfirmedPoints must advance to 25");
+  }
+
+  private static void verifyExplicitBranchChoice() {
+    var route = createRoute(List.of(sector("S1", false), sector("S2", false)));
+    var session = route.openSession();
+    var rng = new Random(55);
+
+    var okNormal = session.verifyChoice("S1", 10);
+    require(okNormal.allowed() && "S1".equals(okNormal.sector().id()), "unvisited normal sector allowed");
+    var okCaseInsensitive = session.verifyNextSector("s2", 10);
+    require(okCaseInsensitive.allowed() && "S2".equals(okCaseInsensitive.sector().id()),
+        "verifyNextSector must match sector id case-insensitively");
+
+    require(!session.verifyChoice("SectorBoss", 99).allowed(),
+        "boss jump before openingPoints must be rejected");
+    require(!session.verifyNextSector("SectorHidden", 10).allowed(),
+        "forged hidden sector must be rejected");
+    require(!session.verifyChoice("  ", 10).allowed(), "blank sector must be rejected");
+    require(!session.verifyChoice(null, 10).allowed(), "null sector must be rejected");
+    require(!session.verifyChoice("S1", -1).allowed(), "negative points must be rejected");
+
+    require(session.currentSector() == null && session.visitedSectorIds().isEmpty()
+        && session.lastConfirmedPoints() == 0 && !session.bossEntered(),
+        "verifyChoice must be strictly read-only");
+
+    var first = session.next(10, rng);
+    String otherId = "S1".equals(first.id()) ? "S2" : "S1";
+    require(!session.verifyChoice(first.id(), 10).allowed(),
+        "re-entering already visited normal sector must be rejected");
+    require(!session.verifyChoice(otherId, 0).allowed(),
+        "points regression 10 -> 0 in verifyChoice must be rejected");
+    require(session.verifyChoice(otherId, 10).allowed(),
+        "unvisited normal sector with non-regressing points must be allowed");
+
+    var okBoss = session.verifyChoice("SectorBoss", 100);
+    require(okBoss.allowed() && "SectorBoss".equals(okBoss.sector().id()),
+        "boss sector at openingPoints must be allowed");
+    require(!session.verifyChoice(otherId, 100).allowed(),
+        "normal sector at or above openingPoints must be rejected in favor of boss");
+
+    session.next(100, rng);
+    require(!session.verifyChoice("SectorBoss", 100).allowed(),
+        "all branch choices must be rejected after boss entered");
+    require(!session.verifyNextSector(otherId, 100).allowed(),
+        "normal sector choice must be rejected after boss entered");
   }
 
   private static void verifySingleSectorNonReentrant() {
