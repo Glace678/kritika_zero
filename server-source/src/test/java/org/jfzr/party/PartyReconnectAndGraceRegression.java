@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.feature.room.RoomInviteLobbyService;
+import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.Status;
 import org.jfzr.protocol.Packet;
@@ -45,6 +46,14 @@ public final class PartyReconnectAndGraceRegression {
     s.sceneIdentity(new RoleBusinessFrames.Scene(
         playerSerial, 1, 1, "town", 0f, 0f, 0f, 0f, 0f, 1f, 1f, 1f, 1f, charId, false, true));
     sm.add(s);
+    return s;
+  }
+
+  private static Session makeDungeonSession(
+      SessionManager sm, int charId, int playerSerial, String name, String stage, String runId) {
+    Session s = makeSession(sm, charId, playerSerial, name, stage);
+    s.dungeonRunId(runId);
+    s.villageEntry(false);
     return s;
   }
 
@@ -113,14 +122,15 @@ public final class PartyReconnectAndGraceRegression {
 
   private static void testOnlineReconnectSurvivesPastGracePeriod() {
     Fixture f = makeActiveTwoMemberRun();
+    var runSnap = f.parties.dungeonSync().snapshot(f.partySerial);
     dropSession(f.sessions, f.bob);
     f.parties.onDisconnect(f.bob);
     check(f.parties.dungeonSync().disconnectedMembers(f.partySerial).containsKey(2),
         "Bob recorded in disconnectedMembers");
 
-    // t=30s: Bob reconnects with new session (playerSerial=202) WITHOUT calling tryRejoinActiveRun.
+    // t=30s: Bob reconnects inside the active dungeon run (playerSerial=202) WITHOUT calling tryRejoinActiveRun.
     advanceSeconds(f, 30);
-    makeSession(f.sessions, 2, 202, "Bob", "Dungeon_Stage_B");
+    makeDungeonSession(f.sessions, 2, 202, "Bob", runSnap.stageId(), runSnap.runId());
 
     // t=125s (>120s grace): getPartyInfo & getMyPartyInfo self-heal Bob instead of kicking him.
     advanceSeconds(f, 95);
@@ -130,8 +140,8 @@ public final class PartyReconnectAndGraceRegression {
     MemberSnapshot bobSnap = findMember(partyInfo, 2);
     check(bobSnap != null && bobSnap.actorSerial() == 202,
         "Bob actorSerial updated to 202 via self-healing");
-    check("Dungeon_Stage_B".equals(bobSnap.villageId()),
-        "Bob villageId updated to Dungeon_Stage_B");
+    check(runSnap.stageId().equals(bobSnap.villageId()),
+        "Bob villageId updated to active run stageId");
     check(f.parties.dungeonSync().disconnectedMembers(f.partySerial).isEmpty(),
         "PartyDungeonSync disconnectedMembers cleared after self-heal");
 
@@ -142,18 +152,21 @@ public final class PartyReconnectAndGraceRegression {
 
   private static void testTryRejoinRefreshesActorSerialAndRejectsExpired() {
     Fixture f = makeActiveTwoMemberRun();
+    var runSnap = f.parties.dungeonSync().snapshot(f.partySerial);
     dropSession(f.sessions, f.bob);
     f.parties.onDisconnect(f.bob);
 
-    // Within grace period: tryRejoinActiveRun succeeds and refreshes actorSerial to 999.
+    // Within grace period: genuine in-dungeon tryRejoinActiveRun succeeds and refreshes actorSerial to 999.
     advanceSeconds(f, 30);
-    Session bobReconnected = makeSession(f.sessions, 2, 999, "Bob", "Dungeon_Stage_C");
+    Session bobReconnected = makeDungeonSession(
+        f.sessions, 2, 999, "Bob", runSnap.stageId(), runSnap.runId());
     var rejoin = f.parties.tryRejoinActiveRun(bobReconnected);
-    check(rejoin.rejoined() && rejoin.party() != null, "Bob rejoined within grace");
+    check(rejoin.rejoined() && rejoin.party() != null && rejoin.run() != null,
+        "Bob rejoined active run within grace");
     MemberSnapshot bobSnap = findMember(rejoin.party(), 2);
     check(bobSnap != null && bobSnap.actorSerial() == 999,
         "tryRejoinActiveRun refreshed Bob actorSerial to 999");
-    check("Dungeon_Stage_C".equals(bobSnap.villageId()),
+    check(runSnap.stageId().equals(bobSnap.villageId()),
         "tryRejoinActiveRun refreshed Bob villageId");
     check(f.parties.dungeonSync().disconnectedMembers(f.partySerial).isEmpty(),
         "disconnectedMembers cleared after tryRejoinActiveRun");
@@ -172,12 +185,14 @@ public final class PartyReconnectAndGraceRegression {
 
   private static void testUpstreamPacketAutoRejoinsActiveRun() {
     Fixture f = makeActiveTwoMemberRun();
+    var runSnap = f.parties.dungeonSync().snapshot(f.partySerial);
     dropSession(f.sessions, f.bob);
     f.parties.onDisconnect(f.bob);
     f.rxOps.values().forEach(List::clear);
 
     advanceSeconds(f, 30);
-    Session bobNew = makeSession(f.sessions, 2, 303, "Bob", "Dungeon_Stage_D");
+    Session bobNew = makeDungeonSession(
+        f.sessions, 2, 303, "Bob", runSnap.stageId(), runSnap.runId());
     Packet myInfoPkt = new Packet(PartyModels.OP_C2S_REQUEST_MY_PARTY_INFO, new byte[0]);
     boolean handled = f.parties.handle(bobNew, myInfoPkt);
     check(handled, "handle processed OP_C2S_REQUEST_MY_PARTY_INFO");
@@ -275,6 +290,131 @@ public final class PartyReconnectAndGraceRegression {
         "onRunAborted fired once with ALL_MEMBERS_DISCONNECTED on leader reconcile");
   }
 
+  private static void testTownReconnectViaTryRejoinRemovesFromActiveRunAndUnlocksNextRun() {
+    Fixture f = makeActiveTwoMemberRun();
+    var runSnap = f.parties.dungeonSync().snapshot(f.partySerial);
+    f.alice.dungeonRunId(runSnap.runId());
+    f.alice.villageEntry(false);
+
+    dropSession(f.sessions, f.bob);
+    f.parties.onDisconnect(f.bob);
+    check(f.parties.dungeonSync().disconnectedMembers(f.partySerial).containsKey(2),
+        "Bob recorded in disconnectedMembers");
+
+    // Within grace period: Bob reconnects in town (no dungeonRunId) and triggers tryRejoinActiveRun.
+    advanceSeconds(f, 30);
+    Session bobTown = makeSession(f.sessions, 2, 404, "Bob", "TownA");
+    var rejoin = f.parties.tryRejoinActiveRun(bobTown);
+    check(!rejoin.rejoined() && "RECONNECTED_IN_TOWN".equals(rejoin.message()),
+        "town reconnect must not report rejoined active run");
+    check(rejoin.run() == null && rejoin.party() != null && rejoin.party().members().size() == 2,
+        "Bob stays in party but receives null run snapshot");
+    MemberSnapshot bobSnap = findMember(rejoin.party(), 2);
+    check(bobSnap != null && bobSnap.actorSerial() == 404 && !bobSnap.ready() && !bobSnap.inWarpGate(),
+        "Bob actorSerial updated and ready/inWarpGate reset on town reconnect");
+    check(f.parties.dungeonSync().disconnectedMembers(f.partySerial).isEmpty(),
+        "disconnectedMembers cleared after town convergence");
+    check(f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "active run still running while Alice remains in dungeon");
+
+    // Alice finishes and returns to town -> active run ends immediately, next run can start right away.
+    f.alice.dungeonRunId(null);
+    f.alice.villageEntry(true);
+    f.parties.dungeonSync().markMemberReturnedToVillage(f.partySerial, 1);
+    check(!f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "hasActiveRun immediately becomes false once Alice returns to town");
+    check(f.parties.setReady(f.alice, true).status() == Status.OK, "Alice ready for next run");
+    check(f.parties.setReady(bobTown, true).status() == Status.OK, "Bob ready for next run");
+    check(f.parties.startEnterWaiting(f.alice, 1).status() == Status.OK,
+        "party can immediately start next run without RUN_IN_PROGRESS lock");
+    check(f.parties.dungeonSync().hasActiveRun(f.partySerial), "next active run started");
+  }
+
+  private static void testTownReconnectViaTickMaintenanceCompletesLastMemberOutsideLock() {
+    Fixture f = makeActiveTwoMemberRun();
+    List<String> completedRuns = new ArrayList<>();
+    AtomicBoolean lockFreeVerified = new AtomicBoolean(false);
+    f.parties.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override
+      public void onRunCompleted(PartyDungeonSync.RunSnapshot run) {
+        completedRuns.add(run.runId());
+        try {
+          var snap = CompletableFuture
+              .supplyAsync(() -> f.parties.getPartyInfo(f.partySerial))
+              .get(2, TimeUnit.SECONDS);
+          check(snap != null && snap.members().size() == 2,
+              "party intact and readable cross-thread during onRunCompleted");
+          lockFreeVerified.set(true);
+        } catch (Exception e) {
+          throw new AssertionError("PartyState lock held during onRunCompleted callback", e);
+        }
+      }
+    });
+
+    // Bob disconnects during run; Alice clears and returns to town while Bob is in grace period.
+    dropSession(f.sessions, f.bob);
+    f.parties.onDisconnect(f.bob);
+    f.alice.dungeonRunId(null);
+    f.alice.villageEntry(true);
+    f.parties.dungeonSync().markMemberReturnedToVillage(f.partySerial, 1);
+    check(f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "run still active while disconnected Bob is in grace period");
+
+    // Bob reconnects in town silently (no party packet), then tickMaintenance converges him out.
+    advanceSeconds(f, 30);
+    makeSession(f.sessions, 2, 505, "Bob", "TownA");
+    f.parties.tickMaintenance();
+
+    check(!f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "tickMaintenance removed town-reconnected Bob and ended active run");
+    check(completedRuns.size() == 1, "onRunCompleted fired once");
+    check(lockFreeVerified.get(), "cross-thread read inside onRunCompleted proved lock-free");
+    var partyInfo = f.parties.getPartyInfo(f.partySerial);
+    check(partyInfo != null && partyInfo.members().size() == 2,
+        "Bob remains in party after tickMaintenance convergence");
+    MemberSnapshot bobSnap = findMember(partyInfo, 2);
+    check(bobSnap != null && bobSnap.actorSerial() == 505 && !bobSnap.ready() && !bobSnap.inWarpGate(),
+        "Bob actorSerial updated and ready/inWarpGate reset by tickMaintenance");
+    check(f.parties.dungeonSync().disconnectedMembers(f.partySerial).isEmpty(),
+        "disconnectedMembers empty after tickMaintenance");
+  }
+
+  private static void testResolveDropOwnerExcludesTownMembers() {
+    // 1) Bob returns to village normally while Alice stays in dungeon (Bob still in memberOrder).
+    Fixture f1 = makeActiveTwoMemberRun();
+    f1.parties.dungeonSync().endRun(f1.partySerial);
+    check(f1.parties.setLootRule(f1.alice, LootRule.ROUND_ROBIN).status() == Status.OK,
+        "set ROUND_ROBIN loot rule");
+    check(f1.parties.setReady(f1.alice, true).status() == Status.OK, "Alice ready");
+    check(f1.parties.setReady(f1.bob, true).status() == Status.OK, "Bob ready");
+    check(f1.parties.startEnterWaiting(f1.alice, 1).status() == Status.OK, "start ROUND_ROBIN run");
+    f1.parties.dungeonSync().markMemberReturnedToVillage(f1.partySerial, 2);
+    for (int i = 0; i < 4; i++) {
+      var drop = f1.parties.dungeonSync().assignDrop(f1.partySerial, "drop-v-" + i, "item_1", 1, 1);
+      check(drop != null && drop.ownerCharId() == 1,
+          "drop must go to Alice in dungeon, never to Bob who returned to town");
+    }
+
+    // 2) Bob disconnects and reconnects in town via tryRejoinActiveRun -> never receives drops.
+    Fixture f2 = makeActiveTwoMemberRun();
+    f2.parties.dungeonSync().endRun(f2.partySerial);
+    check(f2.parties.setLootRule(f2.alice, LootRule.ROUND_ROBIN).status() == Status.OK,
+        "set ROUND_ROBIN loot rule for reconnect case");
+    check(f2.parties.setReady(f2.alice, true).status() == Status.OK, "Alice ready");
+    check(f2.parties.setReady(f2.bob, true).status() == Status.OK, "Bob ready");
+    check(f2.parties.startEnterWaiting(f2.alice, 1).status() == Status.OK, "start ROUND_ROBIN run");
+    dropSession(f2.sessions, f2.bob);
+    f2.parties.onDisconnect(f2.bob);
+    advanceSeconds(f2, 15);
+    Session bobTown = makeSession(f2.sessions, 2, 606, "Bob", "TownA");
+    f2.parties.tryRejoinActiveRun(bobTown);
+    for (int i = 0; i < 4; i++) {
+      var drop = f2.parties.dungeonSync().assignDrop(f2.partySerial, "drop-r-" + i, "item_2", 1, 1);
+      check(drop != null && drop.ownerCharId() == 1,
+          "drop must go to Alice in dungeon, never to town-reconnected Bob");
+    }
+  }
+
   public static void main(String[] args) {
     testOnlineReconnectSurvivesPastGracePeriod();
     testTryRejoinRefreshesActorSerialAndRejectsExpired();
@@ -282,6 +422,9 @@ public final class PartyReconnectAndGraceRegression {
     testLastOnlineMemberLeaveDisbandsAllDisconnectedParty();
     testAllMembersDisconnectTriggersOnRunAbortedOutsideLock();
     testOfflineLeaderReconcileDisbandsAllDisconnectedParty();
-    System.out.println("PASS: PartyReconnectAndGraceRegression (all 6 cases)");
+    testTownReconnectViaTryRejoinRemovesFromActiveRunAndUnlocksNextRun();
+    testTownReconnectViaTickMaintenanceCompletesLastMemberOutsideLock();
+    testResolveDropOwnerExcludesTownMembers();
+    System.out.println("PASS: PartyReconnectAndGraceRegression (all 9 cases)");
   }
 }
