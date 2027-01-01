@@ -395,11 +395,18 @@ public final class DailyMissionService {
         && (rule.days().isEmpty() || rule.days().contains(day.getDayOfWeek()));
   }
 
-  static boolean isEligible(
+  boolean isEligible(
       Connection connection, long owner, DailyMissionRules.Rule rule, int level, LocalDate day)
       throws SQLException {
-    return matchesLevelAndDay(rule, level, day)
-        && (rule.prerequisite().isBlank() || completionExists(connection, owner, rule.prerequisite()));
+    if (!matchesLevelAndDay(rule, level, day)) {
+      return false;
+    }
+    if (rule.prerequisite().isBlank()) {
+      return true;
+    }
+    var prereqRule = rules.rules().get(rule.prerequisite());
+    return prereqRule != null
+        && isClaimed(connection, owner, prereqRule.id(), key(day, prereqRule));
   }
 
   private static int insertActive(
@@ -483,15 +490,6 @@ public final class DailyMissionService {
         return row.getInt(1);
       }
     }
-  }
-
-  private static boolean completionExists(Connection connection, long owner, String id)
-      throws SQLException {
-    return exists(
-        connection,
-        "SELECT 1 FROM p4_daily_mission WHERE owner=? AND mission=? AND claimed_at IS NOT NULL",
-        owner,
-        id);
   }
 
   private static boolean unclaimed(Connection connection, long owner, String id, String key)
