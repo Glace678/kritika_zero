@@ -7,6 +7,7 @@ import org.jfzr.physics.navigation.NavigationMesh.Edge;
 import org.jfzr.physics.navigation.NavigationMesh.Triangle;
 import org.jfzr.physics.navigation.PathSafety;
 import org.jfzr.physics.navigation.Point2;
+import org.jfzr.physics.navigation.TerrainNavigation;
 import org.jfzr.physics.navigation.WaterNavigation;
 import org.jfzr.physics.navigation.WaterNavigation.Policy;
 import org.jfzr.physics.navigation.WaterNavigation.Route;
@@ -25,7 +26,10 @@ public final class Phase10NavigationWaterBudgetRegression {
         verifyCustomBudgetDeterminism();
         verifyZeroLengthHighDragShortCircuit();
         verifyPositiveLengthOverflowStillThrows();
-        System.out.println("WaterNavigation Pareto budget, determinism, and zero-length checks passed");
+        verifyOutOfDomainFinishFastFails();
+        verifyDeepWaterFinishFastFails();
+        verifyBoundaryAndCoincidentEndpoints();
+        System.out.println("WaterNavigation Pareto budget, determinism, finish-guard, and zero-length checks passed");
     }
 
     private static void verifyBoundedAlternatingGrid() {
@@ -102,6 +106,104 @@ public final class Phase10NavigationWaterBudgetRegression {
             return;
         }
         throw new AssertionError("Expected IllegalArgumentException for positive-length overflow");
+    }
+
+    private static void verifyOutOfDomainFinishFastFails() {
+        TerrainNavigation terrain = buildGridTerrain(16, 16, false);
+        Point2 start = point(0.5, 0.5);
+        Point2 outsideZeroRadius = point(100.0, 100.0);
+        Point2 outsidePositiveRadius = point(200.0, 200.0);
+        Policy zeroRadius = new Policy(4.0, 0.1, 2.0, 0.0);
+        Policy positiveRadius = new Policy(4.0, 0.1, 2.0, 0.25);
+
+        // Warm up both radius=0 and radius>0 paths before timing on the 16x16 grid (512 triangles).
+        WaterNavigation.pareto(terrain.mesh(), start, outsideZeroRadius, zeroRadius, unused -> 0.0);
+        WaterNavigation.pareto(terrain.mesh(), start, outsidePositiveRadius, positiveRadius, unused -> 0.0);
+
+        long started = System.nanoTime();
+        for (int i = 0; i < 5; i++) {
+            require(WaterNavigation.pareto(terrain.mesh(), start, outsideZeroRadius, zeroRadius, unused -> 0.0).isEmpty(),
+                "Expected empty routes for radius=0 out-of-domain finish");
+            require(WaterNavigation.pareto(terrain.mesh(), start, outsidePositiveRadius, positiveRadius, unused -> 0.0)
+                .isEmpty(), "Expected empty routes for radius>0 far out-of-domain finish");
+            require(terrain.route(start, outsideZeroRadius, 4.0, 2.0, 0.0).isEmpty(),
+                "Expected empty routes from TerrainNavigation.route for out-of-domain finish");
+        }
+        long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+        require(elapsedMs < 150, "Out-of-domain finish fast-fail exceeded 150ms for 15 calls: " + elapsedMs + "ms");
+        System.out.printf(java.util.Locale.ROOT,
+            "Out-of-domain finish guard (15 calls on 16x16 grid): %d ms%n", elapsedMs);
+
+        // Deterministic proof that Search.run() is skipped: extreme drag throws on any positive transition.
+        Surface extreme = new Surface(1e200, 1e200, 1e200);
+        Policy extremePolicy = new Policy(4.0, 1e200, 1e200, 0.0);
+        require(WaterNavigation.paretoWithSurfaces(terrain.mesh(), start, outsideZeroRadius, extremePolicy,
+            unused -> extreme).isEmpty(),
+            "Expected out-of-domain finish to short-circuit before Search.run() transitions");
+    }
+
+    private static void verifyDeepWaterFinishFastFails() {
+        TerrainNavigation terrain = buildGridTerrain(16, 16, true);
+        Point2 start = point(0.5, 0.5);
+        // Deep-water region occupies [12, 16] x [12, 16]; (14.5, 14.5) is far (> 0.25) from allowed boundaries.
+        Point2 deepFinish = point(14.5, 14.5);
+
+        // Warm up before timing.
+        terrain.route(start, deepFinish, 4.0, 2.0, 0.0);
+        terrain.route(start, deepFinish, 4.0, 2.0, 0.25);
+
+        long started = System.nanoTime();
+        for (int i = 0; i < 5; i++) {
+            require(terrain.route(start, deepFinish, 4.0, 2.0, 0.0).isEmpty(),
+                "Expected empty routes for radius=0 deep-water finish");
+            require(terrain.route(start, deepFinish, 4.0, 2.0, 0.25).isEmpty(),
+                "Expected empty routes for radius>0 deep-water finish");
+        }
+        long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+        require(elapsedMs < 150, "Deep-water finish fast-fail exceeded 150ms for 10 calls: " + elapsedMs + "ms");
+        System.out.printf(java.util.Locale.ROOT,
+            "Deep-water finish guard (10 calls on 16x16 grid): %d ms%n", elapsedMs);
+    }
+
+    private static void verifyBoundaryAndCoincidentEndpoints() {
+        TerrainNavigation terrain = buildGridTerrain(4, 4, true);
+        Point2 start = point(0.5, 0.5);
+        Point2 boundaryEdgeFinish = point(2.0, 0.0);
+        Point2 boundaryVertexFinish = point(0.0, 4.0);
+        Point2 interiorFinish = point(1.5, 1.5);
+
+        List<Route> edgeRoutes = terrain.route(start, boundaryEdgeFinish, 4.0, 2.0, 0.0);
+        require(!edgeRoutes.isEmpty(), "Expected valid route to boundary-edge finish");
+        require(edgeRoutes.getFirst().path().getLast().equals(boundaryEdgeFinish),
+            "Expected boundary-edge route to end at finish");
+
+        List<Route> vertexRoutes = terrain.route(start, boundaryVertexFinish, 4.0, 2.0, 0.0);
+        require(!vertexRoutes.isEmpty(), "Expected valid route to boundary-vertex finish");
+        require(vertexRoutes.getFirst().path().getLast().equals(boundaryVertexFinish),
+            "Expected boundary-vertex route to end at finish");
+
+        List<Route> samePoint = terrain.route(interiorFinish, interiorFinish, 4.0, 2.0, 0.0);
+        require(samePoint.size() == 1 && samePoint.getFirst().path().equals(List.of(interiorFinish)),
+            "Expected single-point route when start equals valid finish");
+
+        Point2 outside = point(50.0, 50.0);
+        require(terrain.route(outside, outside, 4.0, 2.0, 0.0).isEmpty(),
+            "Expected empty routes when coincident start/finish are out-of-domain");
+    }
+
+    private static TerrainNavigation buildGridTerrain(int cols, int rows, boolean withDeepCorner) {
+        List<TerrainNavigation.Cell> cells = new ArrayList<>(cols * rows);
+        int deepStartX = Math.max(2, cols - 4);
+        int deepStartY = Math.max(2, rows - 4);
+        for (int x = 0; x < cols; x++) {
+            for (int y = 0; y < rows; y++) {
+                TerrainNavigation.Tile tile = new TerrainNavigation.Tile(point(x, y), point(x + 1, y + 1));
+                boolean deep = withDeepCorner && x >= deepStartX && y >= deepStartY;
+                Surface surface = deep ? new Surface(5.0, 0.2, 2.0) : new Surface(0.25, 0.1, 2.0);
+                cells.add(new TerrainNavigation.Cell(tile, surface));
+            }
+        }
+        return TerrainNavigation.fromCells(cells);
     }
 
     private static void verifyParetoFrontInvariants(NavigationMesh mesh, List<Route> routes) {

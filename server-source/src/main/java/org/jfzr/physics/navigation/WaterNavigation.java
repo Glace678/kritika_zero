@@ -102,7 +102,7 @@ public final class WaterNavigation {
             return List.of();
         }
         List<Triangle> startTriangles = allowed.locate(start);
-        if (startTriangles.isEmpty()) {
+        if (startTriangles.isEmpty() || allowed.locate(finish).isEmpty()) {
             return List.of();
         }
         if (start.equals(finish)) {
