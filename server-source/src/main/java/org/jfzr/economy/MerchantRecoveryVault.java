@@ -52,6 +52,10 @@ public final class MerchantRecoveryVault {
     if (!enabled(db) || sale.quantity() != 1 || !singleton(connection, sale)) {
       return null;
     }
+    if (!SalvageVaultSnapshot.hasCapacity(connection, sale.owner(), 1)
+        || SalvageVaultSnapshot.hasUnsupportedRelations(connection, sale.instance())) {
+      return null;
+    }
     SalvageRecoveryVault.prepare(connection, sale.owner(), 1);
     makeTable(connection);
     var ledger = new UnifiedGameLedgerRepository(connection, SELL, null);

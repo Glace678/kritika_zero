@@ -342,7 +342,6 @@ public final class MerchantRecoveryTrial {
   private static void verifyCapacityRefusal(Database database, DisassembleService salvage, long wallet)
       throws Exception {
     long before = number(database, LEDGER);
-    expect(() -> TownShopSync.sell(database, OWNER, FIRST, 0, PENDING_SLOT, 1), "Full salvage recovery vault");
     expect(() -> salvage.execute(OWNER, List.of(new DisassembleService.Slot(0, PENDING_SLOT))),
         "Full salvage recovery vault");
     need(number(database, LEDGER) == before && wallet(database) == wallet && number(database, VAULT_ENTRIES) == 64,

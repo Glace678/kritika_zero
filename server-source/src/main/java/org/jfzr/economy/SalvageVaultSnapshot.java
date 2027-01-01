@@ -42,6 +42,7 @@ final class SalvageVaultSnapshot {
   private static final Set<String> LEGACY_COLUMNS = Set.of(LEGACY_FIELDS.split(","));
   private static final Set<String> KNOWN_CASCADE =
       Set.of("solo_enhance_blessing", "economy_enhance_pity", "p3_worn", "p3_dye");
+  private static final List<String> UNSUPPORTED_RELATED_TABLES = List.of("p3_worn", "p3_dye");
   private static final List<TableRef> UNSUPPORTED_EXTENSION_TABLES = List.of(
       new TableRef("p12_item_star_engrave", "item_row_id"),
       new TableRef("p12_item_star_engrave_pieces", "item_row_id"),
@@ -157,11 +158,25 @@ final class SalvageVaultSnapshot {
     }
   }
 
-  static void ensureCapacity(Connection connection, long owner, int next) throws SQLException {
+  static boolean hasCapacity(Connection connection, long owner, int next) throws SQLException {
+    if (next <= 0) {
+      return false;
+    }
+    if (!StockIdentity.table(connection, "p14_salvage_recovery")) {
+      return next <= CAPACITY;
+    }
     long existing = count(connection, "SELECT count(*) FROM p14_salvage_recovery WHERE character_id=?", owner);
-    if (next <= 0 || existing + next > CAPACITY) {
+    return existing + next <= CAPACITY;
+  }
+
+  static void ensureCapacity(Connection connection, long owner, int next) throws SQLException {
+    if (!hasCapacity(connection, owner, next)) {
       throw new IllegalArgumentException("Full salvage recovery vault");
     }
+  }
+
+  static boolean hasUnsupportedRelations(Connection connection, long id) throws SQLException {
+    return hasDyeOrWearRelation(connection, id) || firstUnsupportedExtensionTable(connection, id) != null;
   }
 
   static long capture(Connection connection, long owner, long instance, int fee) throws SQLException {
@@ -185,19 +200,34 @@ final class SalvageVaultSnapshot {
         || inMerchantEscrow(connection, uid)) {
       throw new IllegalArgumentException("Item is not available for a single-owner recovery snapshot");
     }
-    for (String related : List.of("p3_worn", "p3_dye")) {
+    if (hasDyeOrWearRelation(connection, id)) {
+      throw new IllegalArgumentException("Dye or wear relations are not recoverable yet");
+    }
+    String unsupported = firstUnsupportedExtensionTable(connection, id);
+    if (unsupported != null) {
+      throw new IllegalArgumentException(
+          "Extended progression state (" + unsupported + ") is not recoverable yet");
+    }
+  }
+
+  private static boolean hasDyeOrWearRelation(Connection connection, long id) throws SQLException {
+    for (String related : UNSUPPORTED_RELATED_TABLES) {
       String reference = "SELECT count(*) FROM " + related + " WHERE instance=?";
       if (StockIdentity.table(connection, related) && count(connection, reference, id) != 0) {
-        throw new IllegalArgumentException("Dye or wear relations are not recoverable yet");
+        return true;
       }
     }
+    return false;
+  }
+
+  private static String firstUnsupportedExtensionTable(Connection connection, long id) throws SQLException {
     for (TableRef ref : UNSUPPORTED_EXTENSION_TABLES) {
       String reference = "SELECT count(*) FROM " + ref.table() + " WHERE " + ref.idColumn() + "=?";
       if (StockIdentity.table(connection, ref.table()) && count(connection, reference, id) != 0) {
-        throw new IllegalArgumentException(
-            "Extended progression state (" + ref.table() + ") is not recoverable yet");
+        return ref.table();
       }
     }
+    return null;
   }
 
   private static boolean inMerchantEscrow(Connection connection, long uid) throws SQLException {
