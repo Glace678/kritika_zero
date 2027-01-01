@@ -114,9 +114,15 @@ public final class EquipSlotUnlockService {
   }
 
   private static boolean isAuthoritativeEntryAllowed(int characterId, Session clientSession) {
-    return P12StockSaveBridge.isEnabled()
-        && clientSession != null
-        && clientSession.characterId() == characterId;
+    if (!P12StockSaveBridge.isEnabled()
+        || clientSession == null
+        || clientSession.characterId() != characterId) {
+      return false;
+    }
+    if (clientSession.channel() != null) {
+      return clientSession.villageEntry() && clientSession.combatPlayerHp() > 0.0;
+    }
+    return true;
   }
 
   private static void executeAuthoritativeUnlock(
