@@ -4,6 +4,7 @@
 // 【安全修改指南】新增纹章星级、词条或协议字段时须同步扩展本用例并保持全部断言通过。
 package org.jfzr.expansion;
 
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +16,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -51,6 +53,7 @@ import org.jfzr.protocol.Phase9Wire;
 public final class L013CrestAdvancementTest {
   private static final Clock FIXED_CLOCK =
       Clock.fixed(Instant.ofEpochSecond(1_760_000_000L), ZoneOffset.UTC);
+  private static final Method PHASE9_VERIFY = resolvePhase9Verifier();
   private static int assertions;
 
   private static void check(boolean condition, String message) {
@@ -105,6 +108,11 @@ public final class L013CrestAdvancementTest {
               FIXED_CLOCK,
               "unowned-1");
       check(unowned.status() == L013CrestAdvancementHandler.STATUS_NOT_OWNED, "unowned crest rejected");
+      verifyEnhanceReply(
+          unowned.reply(),
+          L013CrestAdvancementHandler.STATUS_NOT_OWNED,
+          "Crest_Star3_Unowned",
+          0);
       check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldStart, "unowned 0 gold spent");
       check(revision(db, 1L) == revStart, "unowned 0 rev bump");
       check(signals.isEmpty(), "unowned 0 sync signals");
@@ -135,7 +143,7 @@ public final class L013CrestAdvancementTest {
         check(res.succeeded(), "enhance Lv " + lv + " -> " + cost.toLevel() + " succeeded");
         check(res.enhanceLevel() == cost.toLevel(), "new enhance level matches");
         check(res.statusRevision() == revBefore + 1, "revision monotonically incremented");
-        verifyEnhanceReply(res.reply(), 0, "Crest_Star1", cost.toLevel());
+        verifyEnhanceReply(res.reply(), 0, "Crest_Star1", cost.toLevel() - lv);
         check(
             scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - cost.goldCost(),
             "exact gold deducted at Lv " + cost.toLevel());
@@ -206,19 +214,48 @@ public final class L013CrestAdvancementTest {
     ProjectedStatus preGrowth =
         L013CrestPassiveAggregator.projectPlayerStatus(db, root, statusCalc, "WARRIOR", 60, snap);
 
-    // Invalid slot / negative steps / overflow rejected cleanly
+    // Invalid slot / negative steps / overflow / insufficient resources rejected with empty 0x1AA4 array
     DispatchResult badSlot =
         L013CrestAdvancementHandler.dispatch(
             db, root, 1L, buildGrowthPacket("Crest_Star1", 4, 1), FIXED_CLOCK, "bad-slot");
     check(badSlot.status() == L013CrestAdvancementHandler.STATUS_INVALID_REQUEST, "slot=4 rejected");
+    verifyGrowthReply(
+        badSlot.reply(),
+        L013CrestAdvancementHandler.STATUS_INVALID_REQUEST,
+        "Crest_Star1",
+        new int[0]);
 
     DispatchResult negSteps =
         L013CrestAdvancementHandler.dispatch(
             db, root, 1L, buildGrowthPacket("Crest_Star1", 0, -1), FIXED_CLOCK, "neg-steps");
     check(negSteps.status() == L013CrestAdvancementHandler.STATUS_INVALID_REQUEST, "steps=-1 rejected");
+    verifyGrowthReply(
+        negSteps.reply(),
+        L013CrestAdvancementHandler.STATUS_INVALID_REQUEST,
+        "Crest_Star1",
+        new int[0]);
 
-    // Grow slots 0 (+6), 1 (+4), 2 (+8), 3 (+5) on 1-star crest (maxSlotGrowth = 10)
-    int[] targetSlots = {6, 4, 8, 5};
+    long savedEssence = scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'");
+    long savedGoldForEss = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    execSql(db, "UPDATE p9_goods SET n=0 WHERE owner=1 AND item='P9_Essence'");
+    DispatchResult poorGrowth =
+        L013CrestAdvancementHandler.dispatch(
+            db, root, 1L, buildGrowthPacket("Crest_Star1", 0, 2), FIXED_CLOCK, "grow-poor-ess");
+    check(
+        poorGrowth.status() == L013CrestAdvancementHandler.STATUS_INSUFFICIENT_RESOURCES,
+        "insufficient essence growth rejected with status=4");
+    verifyGrowthReply(
+        poorGrowth.reply(),
+        L013CrestAdvancementHandler.STATUS_INSUFFICIENT_RESOURCES,
+        "Crest_Star1",
+        new int[0]);
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=1") == savedGoldForEss,
+        "poor growth 0 gold spent");
+    execSql(db, "UPDATE p9_goods SET n=" + savedEssence + " WHERE owner=1 AND item='P9_Essence'");
+
+    // Grow slots 0 (+5), 1 (+4), 2 (+8), 3 (+5) on 1-star crest (maxSlotGrowth = 10)
+    int[] targetSlots = {5, 4, 8, 5};
     for (int slot = 0; slot < 4; slot++) {
       GrowthCost cost = L013CrestCurveTable.growthCost(1, slot, 0, targetSlots[slot]);
       long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
@@ -235,6 +272,7 @@ public final class L013CrestAdvancementTest {
               "grow-s" + slot);
       check(res.succeeded(), "growth slot " + slot + " succeeded");
       check(res.statusRevision() == revBefore + 1, "growth bumped revision");
+      verifyGrowthReply(res.reply(), 0, "Crest_Star1", ones(targetSlots[slot]));
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - cost.goldCost(),
           "growth exact gold deducted");
@@ -244,19 +282,32 @@ public final class L013CrestAdvancementTest {
           "growth exact essence deducted");
     }
 
-    // Verify 0x1AA4 DetailGrowthRate contains exact 4-slot values on next valid increment (+2 on slot 0 -> 8)
+    // Verify 1-step 0xAA10 (+1 on slot 0 -> 6) and multi-step 0xAA10 (+2 on slot 0 -> 8)
+    DispatchResult growOne =
+        L013CrestAdvancementHandler.dispatch(
+            db, root, 1L, buildGrowthPacket("Crest_Star1", 0, 1), FIXED_CLOCK, "grow-s0-one");
+    check(growOne.succeeded(), "slot 0 single-step growth succeeded");
+    check(Arrays.equals(growOne.slotGrowths(), new int[] {6, 4, 8, 5}), "slotGrowths cumulative after +1");
+    verifyGrowthReply(growOne.reply(), 0, "Crest_Star1", new int[] {1});
+
     DispatchResult growMore =
         L013CrestAdvancementHandler.dispatch(
             db, root, 1L, buildGrowthPacket("Crest_Star1", 0, 2), FIXED_CLOCK, "grow-s0-more");
-    check(growMore.succeeded(), "slot 0 second growth succeeded");
-    verifyGrowthReply(growMore.reply(), 0, "Crest_Star1", new int[] {8, 4, 8, 5});
+    check(growMore.succeeded(), "slot 0 multi-step growth succeeded");
+    check(Arrays.equals(growMore.slotGrowths(), new int[] {8, 4, 8, 5}), "slotGrowths cumulative after +2");
+    verifyGrowthReply(growMore.reply(), 0, "Crest_Star1", new int[] {1, 1});
 
-    // Overflow slot 0 (+3 -> 11 > 10) rejected with 0 deduction
+    // Overflow slot 0 (+3 -> 11 > 10) rejected with 0 deduction and empty 0x1AA4 array
     long essBeforeOverflow = scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'");
     DispatchResult overflow =
         L013CrestAdvancementHandler.dispatch(
             db, root, 1L, buildGrowthPacket("Crest_Star1", 0, 3), FIXED_CLOCK, "grow-overflow");
     check(overflow.status() == L013CrestAdvancementHandler.STATUS_CAP_REACHED, "growth cap enforced");
+    verifyGrowthReply(
+        overflow.reply(),
+        L013CrestAdvancementHandler.STATUS_CAP_REACHED,
+        "Crest_Star1",
+        new int[0]);
     check(
         scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == essBeforeOverflow,
         "overflow 0 essence deducted");
@@ -373,8 +424,11 @@ public final class L013CrestAdvancementTest {
         DispatchResult r = f.get(20, TimeUnit.SECONDS);
         if (r.succeeded()) {
           okCount++;
+          verifyEnhanceReply(r.reply(), 0, "Crest_Star2", 1);
         } else if (r.status() == L013CrestAdvancementHandler.STATUS_CAP_REACHED) {
           capCount++;
+          verifyEnhanceReply(
+              r.reply(), L013CrestAdvancementHandler.STATUS_CAP_REACHED, "Crest_Star2", 0);
         }
       }
       check(okCount == 1 && capCount == threads - 1, "concurrent enhance replay: exactly 1 succeeds");
@@ -419,8 +473,12 @@ public final class L013CrestAdvancementTest {
       }
       int okCount = 0;
       for (Future<DispatchResult> f : futures) {
-        if (f.get(20, TimeUnit.SECONDS).succeeded()) {
+        DispatchResult r = f.get(20, TimeUnit.SECONDS);
+        if (r.succeeded()) {
           okCount++;
+          verifyGrowthReply(r.reply(), 0, "Crest_Star2", new int[] {1});
+        } else {
+          verifyGrowthReply(r.reply(), r.status(), "Crest_Star2", new int[0]);
         }
       }
       check(okCount == 1, "concurrent growth replay: exactly 1 succeeds");
@@ -465,42 +523,89 @@ public final class L013CrestAdvancementTest {
   }
 
   private static void verifyEnhanceReply(
-      Packet reply, int expectedStatus, String expectedCrest, int expectedLevel) {
+      Packet reply, int expectedStatus, String expectedCrest, int expectedDelta) {
     check(reply != null && reply.opcode() == 0x6AE5, "0x6AE5 reply opcode");
+    if (expectedStatus == 0) {
+      verifyWithPhase9BinaryVerifier(L013CrestAdvancementHandler.OP_ENHANCE_CREST, reply.body());
+    }
     ByteBuffer buf = ByteBuffer.wrap(reply.body()).order(ByteOrder.LITTLE_ENDIAN);
     check(buf.getInt() == expectedStatus, "0x6AE5 status");
     check(expectedCrest.equals(readWide(buf)), "0x6AE5 crestId");
-    check(buf.getInt() == expectedLevel, "0x6AE5 level");
+    check(buf.getInt() == expectedDelta, "0x6AE5 AddEnhanceLevel delta");
     check(!buf.hasRemaining(), "0x6AE5 no trailing bytes");
   }
 
   private static void verifyGrowthReply(
-      Packet reply, int expectedStatus, String expectedCrest, int[] expectedSlots) {
+      Packet reply, int expectedStatus, String expectedCrest, int[] expectedStepDeltas) {
     check(reply != null && reply.opcode() == 0x1AA4, "0x1AA4 reply opcode");
+    if (expectedStatus == 0) {
+      verifyWithPhase9BinaryVerifier(L013CrestAdvancementHandler.OP_GROWTH_CREST, reply.body());
+    }
     ByteBuffer buf = ByteBuffer.wrap(reply.body()).order(ByteOrder.LITTLE_ENDIAN);
     check(buf.getInt() == expectedStatus, "0x1AA4 status");
     check(expectedCrest.equals(readWide(buf)), "0x1AA4 crestId");
-    int expectedTotal = 0;
-    for (int v : expectedSlots) {
-      expectedTotal += v;
+    int addGrowthRate = buf.getInt();
+    int addGrowthCount = buf.getInt();
+    check(addGrowthCount == expectedStepDeltas.length, "0x1AA4 AddGrowthCount");
+    check(
+        Short.toUnsignedInt(buf.getShort()) == OpcodeHash.hash16("DetailGrowthRate"),
+        "DetailGrowthRate tag");
+    check(
+        Short.toUnsignedInt(buf.getShort()) == Phase8EconomyCodec.ARRAY_TAG,
+        "DetailGrowthRate array tag");
+    check(buf.getInt() == expectedStepDeltas.length, "DetailGrowthRate array length");
+    int detailSum = 0;
+    for (int expected : expectedStepDeltas) {
+      int actual = buf.getInt();
+      check(actual == expected, "DetailGrowthRate step delta");
+      detailSum += actual;
     }
-    check(buf.getInt() == expectedTotal, "0x1AA4 totalGrowthRate");
-    check(buf.getInt() == expectedSlots.length, "0x1AA4 detail count");
-    check(Short.toUnsignedInt(buf.getShort()) == OpcodeHash.hash16("DetailGrowthRate"), "DetailGrowthRate tag");
-    check(Short.toUnsignedInt(buf.getShort()) == Phase8EconomyCodec.ARRAY_TAG, "DetailGrowthRate array tag");
-    check(buf.getInt() == expectedSlots.length, "DetailGrowthRate array length");
-    for (int expected : expectedSlots) {
-      check(buf.getInt() == expected, "DetailGrowthRate slot value");
-    }
+    check(addGrowthRate == detailSum, "0x1AA4 AddGrowthRate equals sum(DetailGrowthRate)");
     check(!buf.hasRemaining(), "0x1AA4 no trailing bytes");
   }
 
   private static void verifyResetReply(Packet reply, int expectedStatus, String expectedCrest) {
     check(reply != null && reply.opcode() == 0xAD16, "0xAD16 reply opcode");
+    if (expectedStatus == 0) {
+      verifyWithPhase9BinaryVerifier(
+          L013CrestAdvancementHandler.OP_GROWTH_RESET_CREST, reply.body());
+    }
     ByteBuffer buf = ByteBuffer.wrap(reply.body()).order(ByteOrder.LITTLE_ENDIAN);
     check(buf.getInt() == expectedStatus, "0xAD16 status");
     check(expectedCrest.equals(readWide(buf)), "0xAD16 crestId");
     check(!buf.hasRemaining(), "0xAD16 no trailing bytes");
+  }
+
+  private static int[] ones(int count) {
+    int[] arr = new int[count];
+    Arrays.fill(arr, 1);
+    return arr;
+  }
+
+  private static Method resolvePhase9Verifier() {
+    try {
+      Class<?> cls = Class.forName("Phase9BinaryVerifier");
+      Method method = cls.getDeclaredMethod("verify", int.class, byte[].class);
+      method.setAccessible(true);
+      return method;
+    } catch (ClassNotFoundException notOnClasspath) {
+      return null;
+    } catch (ReflectiveOperationException ex) {
+      throw new AssertionError("Failed binding Phase9BinaryVerifier.verify", ex);
+    }
+  }
+
+  private static void verifyWithPhase9BinaryVerifier(int requestOpcode, byte[] replyBody) {
+    if (PHASE9_VERIFY == null) {
+      return;
+    }
+    try {
+      boolean ok = (Boolean) PHASE9_VERIFY.invoke(null, requestOpcode, replyBody);
+      check(ok, "Phase9BinaryVerifier passed for 0x" + Integer.toHexString(requestOpcode));
+    } catch (ReflectiveOperationException ex) {
+      throw new AssertionError(
+          "Phase9BinaryVerifier failed for 0x" + Integer.toHexString(requestOpcode), ex);
+    }
   }
 
   private static String readWide(ByteBuffer buf) {
