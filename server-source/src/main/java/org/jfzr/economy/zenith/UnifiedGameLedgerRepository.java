@@ -59,15 +59,10 @@ public final class UnifiedGameLedgerRepository {
     this.connection = connection;
     this.opcode = opcode;
     this.timestamp = System.currentTimeMillis();
-    LedgerSchema.install(connection);
-    String sql = """
-        INSERT INTO economy_ledger_tx(timestamp_ms,reason_opcode,request_key)
-        VALUES(?,?,?) RETURNING tx_id
-        """;
-    if (key != null && scalar(connection, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?", key) != 0) {
-      throw new BusinessRejectionException("Duplicate settlement");
-    }
-    txId = scalar(connection, sql, timestamp, opcode, key);
+    org.jfzr.redteam.guards.L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(connection);
+    this.txId =
+        org.jfzr.redteam.guards.L099_SqliteRetryTxGuard.insertLedgerTxIdempotent(
+            connection, timestamp, opcode, key);
   }
 
   public void transfer(
