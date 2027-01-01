@@ -117,12 +117,15 @@ public final class PartyDungeonSync {
 
   private static final class MazeRunState {
     final ParallelMazeRules.Route route;
+    final ParallelMazeRules.RouteSession routeSession;
     final long startedAtMs;
     int currentStageIndex;
     String currentSectorId;
     int stageHashByParallelMaze;
     int confirmedPoints;
     final List<String> selectedBuffs = new ArrayList<>();
+    final Set<String> observedSectors = new LinkedHashSet<>();
+    final Set<String> accountedClearedSectors = new LinkedHashSet<>();
     boolean bossClearedObserved;
     boolean cleared;
     double rewardRate = 1.0;
@@ -134,9 +137,13 @@ public final class PartyDungeonSync {
         List<String> initialBuffs,
         long startedAtMs) {
       this.route = route;
+      this.routeSession = route.openSession();
       this.stageHashByParallelMaze = initialStageHash;
       this.currentSectorId = initialSectorId;
       this.startedAtMs = startedAtMs;
+      if (initialSectorId != null && !initialSectorId.isBlank()) {
+        this.observedSectors.add(initialSectorId);
+      }
       if (initialBuffs != null) {
         this.selectedBuffs.addAll(initialBuffs);
       }
@@ -414,13 +421,14 @@ public final class PartyDungeonSync {
       MazeRunState ms = run.mazeState;
       ParallelMazeRules rules = ms.route.maze().rules();
       int nextPoints = Math.min(rules.maximumPoints(), ms.confirmedPoints + gainedPoints);
-      StageGraph.Sector nextSector = selectNextMazeSector(ms.route, chosenGroupOrOptionId, nextPoints);
+      StageGraph.Sector nextSector = selectNextMazeSector(ms, chosenGroupOrOptionId, nextPoints);
       if (nextSector == null) {
         return null;
       }
       ms.confirmedPoints = nextPoints;
       ms.currentStageIndex++;
       ms.currentSectorId = nextSector.id();
+      ms.observedSectors.add(nextSector.id());
       run.lastActivityAtNs = nowNs();
       ms.stageHashByParallelMaze = resolveStageHash(ms.route.stage(), ms.route.maze().id());
       List<String> drawnBuffs = collectDrawnBuffs(rules.drawGroup(random));
@@ -442,24 +450,61 @@ public final class PartyDungeonSync {
   }
 
   private StageGraph.Sector selectNextMazeSector(
-      ParallelMazeRules.Route route, String chosenOption, int nextPoints) {
+      MazeRunState ms, String chosenOption, int nextPoints) {
+    ParallelMazeRules.Route route = ms.route;
     if (chosenOption == null || chosenOption.isBlank()) {
-      return route.next(nextPoints, random);
+      return nextFromRouteSession(ms.routeSession, nextPoints);
     }
     boolean bossUnlocked = nextPoints >= route.maze().openingPoints();
     if (route.boss().id().equals(chosenOption)) {
-      return bossUnlocked ? route.boss() : null;
+      if (!bossUnlocked || ms.routeSession.bossEntered()) {
+        return null;
+      }
+      return nextFromRouteSession(ms.routeSession, nextPoints);
     }
     for (StageGraph.Sector candidate : route.choices()) {
       if (candidate.id().equals(chosenOption)) {
+        if (ms.routeSession.bossEntered() || ms.observedSectors.contains(candidate.id())) {
+          return null;
+        }
         return candidate;
       }
     }
     ParallelMazeRules rules = route.maze().rules();
     if (rules.ranks().containsKey(chosenOption) || rules.buffs().contains(chosenOption)) {
-      return route.next(nextPoints, random);
+      return nextFromRouteSession(ms.routeSession, nextPoints);
     }
     return null;
+  }
+
+  private StageGraph.Sector nextFromRouteSession(
+      ParallelMazeRules.RouteSession routeSession, int nextPoints) {
+    try {
+      return routeSession.next(nextPoints, random);
+    } catch (IllegalStateException exhausted) {
+      return null;
+    }
+  }
+
+  static boolean matchesClearedSector(
+      Set<String> cleared, String expectedStage, String sectorId) {
+    if (cleared == null || cleared.isEmpty() || sectorId == null || sectorId.isBlank()) {
+      return false;
+    }
+    if (expectedStage != null && !expectedStage.isBlank()
+        && cleared.contains(expectedStage + "/" + sectorId)) {
+      return true;
+    }
+    if (cleared.contains(sectorId)) {
+      return true;
+    }
+    String suffix = "/" + sectorId;
+    for (String entry : cleared) {
+      if (entry != null && entry.endsWith(suffix)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   synchronized String launchVillage(int partySerial) {
@@ -515,6 +560,58 @@ public final class PartyDungeonSync {
       return null;
     }
     return run.mazeState.route.boss().id();
+  }
+
+  synchronized String mazeBranchStage(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed || run.mazeState == null) {
+      return null;
+    }
+    return run.mazeState.route.stage();
+  }
+
+  synchronized boolean isUnvisitedMazeSector(int partySerial, String sectorId) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed || run.mazeState == null
+        || sectorId == null || sectorId.isBlank()) {
+      return false;
+    }
+    MazeRunState ms = run.mazeState;
+    if (ms.routeSession.bossEntered() || ms.observedSectors.contains(sectorId)) {
+      return false;
+    }
+    if (ms.route.boss().id().equals(sectorId)) {
+      return true;
+    }
+    for (StageGraph.Sector choice : ms.route.choices()) {
+      if (choice.id().equals(sectorId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  synchronized int collectNewlyClearedMazePoints(
+      int partySerial, Set<String> cleared, String expectedStage, long nowMs) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed || run.mazeState == null
+        || cleared == null || cleared.isEmpty()) {
+      return 0;
+    }
+    MazeRunState ms = run.mazeState;
+    long elapsedNanos = Math.max(0L, nowMs - ms.startedAtMs) * 1_000_000L;
+    ParallelMazeRules rules = ms.route.maze().rules();
+    int perSectorPoints = ms.route.timedOut(elapsedNanos) ? rules.latePoints() : rules.clearPoints();
+    int gained = 0;
+    for (StageGraph.Sector choice : ms.route.choices()) {
+      String id = choice.id();
+      if (!ms.accountedClearedSectors.contains(id)
+          && matchesClearedSector(cleared, expectedStage, id)) {
+        ms.accountedClearedSectors.add(id);
+        gained += perSectorPoints;
+      }
+    }
+    return gained;
   }
 
   synchronized void markMazeBossClearedObserved(int partySerial) {
