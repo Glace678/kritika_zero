@@ -48,6 +48,7 @@ public final class EnhanceSdbChanceGuardsRegression {
       testExplicitZeroRateAndRuneBonusClamping(tempDir);
       testInvalidValuesFailFastAndRollback(tempDir);
       testMissingRowAndSqlNullFallback(tempDir);
+      testGuardMetaFailClosedAndNonFiniteMaterialRune(tempDir);
       System.out.println("ALL ENHANCE SDB CHANCE GUARDS REGRESSION CHECKS PASSED");
     } finally {
       try (var walk = Files.walk(tempDir)) {
@@ -199,7 +200,83 @@ public final class EnhanceSdbChanceGuardsRegression {
             "缺失行应回退内置 VANILLA_CHANCE_BPS[5]=7000");
       }
     }
-    System.out.println("PASS [4/4]: missing row and SQL NULL fall back to built-in VANILLA_CHANCE_BPS");
+    System.out.println("PASS [4/5]: missing row and SQL NULL fall back to built-in VANILLA_CHANCE_BPS");
+  }
+
+  private static void testGuardMetaFailClosedAndNonFiniteMaterialRune(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("guard-fail-closed.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      exec(
+          db,
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+              + " EquipInfo_EquipPart TEXT, UsableInfo_UseEffect TEXT,"
+              + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT,"
+              + " UsableInfo_TargetLimitItemLevel TEXT)");
+      exec(
+          db,
+          "INSERT INTO ItemInfo VALUES"
+              + "(101,'Mat_Rune_Inf','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','Infinity','(0, 0)'),"
+              + "(102,'Mat_Rune_NegInf','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','-Infinity','(0, 0)'),"
+              + "(103,'Mat_Rune_NaN','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','NaN','(0, 0)'),"
+              + "(104,'Mat_Rune_Neg','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','-10','(0, 0)'),"
+              + "(105,'Mat_Rune_Valid','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','0.15','(0, 0)'),"
+              + "(201,'Event_Bind_EnhanceStone','CONSUME_TAB','','ENHANCE','','','(0, 0)'),"
+              + "(202,'RubyRune','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','10.0','(0, 0)'),"
+              + "(203,'Event_Bind_ProtectScroll','CONSUME_TAB','','ENHANCE_PROTECT','','','(0, 0)')");
+      try (Connection conn = db.open()) {
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 101, "Mat_Rune_Inf", 60, 10, "MAIN_WEAPON") == 0,
+            "MATERIAL_TAB SuccessRate=Infinity 必须返回 0 bps");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 102, "Mat_Rune_NegInf", 60, 10, "MAIN_WEAPON") == 0,
+            "MATERIAL_TAB SuccessRate=-Infinity 必须返回 0 bps");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 103, "Mat_Rune_NaN", 60, 10, "MAIN_WEAPON") == 0,
+            "MATERIAL_TAB SuccessRate=NaN 必须返回 0 bps");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 104, "Mat_Rune_Neg", 60, 10, "MAIN_WEAPON") == 0,
+            "MATERIAL_TAB SuccessRate=-10 必须返回 0 bps");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 105, "Mat_Rune_Valid", 60, 10, "MAIN_WEAPON") == 1500,
+            "MATERIAL_TAB 合法小数 0.15 应换算为 1500 bps");
+
+        check(
+            !EnhanceService.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 60, "MAIN_WEAPON"),
+            "ItemInfo 存在时错配 row_id=9999 的强化石必须 fail-closed 拒绝");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 9999, "RubyRune", 60, 10, "MAIN_WEAPON") == 0,
+            "ItemInfo 存在时错配 row_id=9999 的符文必须 fail-closed 返回 0");
+        check(
+            !EnhanceService.resolveProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 60, 10, "MAIN_WEAPON"),
+            "ItemInfo 存在时错配 row_id=9999 的保护卷必须 fail-closed 拒绝");
+
+        check(
+            !EnhanceService.isEnhanceStone(conn, -1, "Event_Bind_EnhanceStone", 60, "MAIN_WEAPON"),
+            "负 rowId 的强化石必须 fail-closed 拒绝且不得错绑 Id 列");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, -1, "RubyRune", 60, 10, "MAIN_WEAPON") == 0,
+            "负 rowId 的符文必须 fail-closed 返回 0 且不得错绑 Id 列");
+        check(
+            !EnhanceService.resolveProtectionItem(conn, -1, "Event_Bind_ProtectScroll", 60, 10, "MAIN_WEAPON"),
+            "负 rowId 的保护卷必须 fail-closed 拒绝且不得错绑 Id 列");
+      }
+    }
+
+    Path minimalDbPath = tempDir.resolve("minimal-no-iteminfo.db");
+    try (Database db = new Database(minimalDbPath.toString(), SoloBalance.VANILLA)) {
+      try (Connection conn = db.open()) {
+        check(
+            EnhanceService.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 60, "MAIN_WEAPON"),
+            "无 ItemInfo 表的最小测试库应回退静态强化石名表");
+        check(
+            EnhanceService.resolveRuneBonusBps(conn, 9999, "Event_Bind_GoldRune", 60, 10, "MAIN_WEAPON") == 2500,
+            "无 ItemInfo 表的最小测试库应回退静态符文名表");
+        check(
+            EnhanceService.resolveProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 60, 10, "MAIN_WEAPON"),
+            "无 ItemInfo 表的最小测试库应回退静态保护卷名表");
+      }
+    }
+    System.out.println("PASS [5/5]: MATERIAL_TAB Infinity blocked, row_id mismatch & negative rowId fail-closed");
   }
 
   private static void seedVanillaEnhanceDb(Database db, int initialEnh) throws Exception {

@@ -155,7 +155,7 @@ public final class EnhanceService {
       throws SQLException {
     int bonus = Math.max(0, runeBonusBps);
     if (!soloEnabled) {
-      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 1L, 10000L);
+      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 0L, 10000L);
       return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
     }
     int chanceBps = resolveSoloEnhanceChanceBps(curEnh, misses, bonus, usePrd);
@@ -297,8 +297,8 @@ public final class EnhanceService {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             double raw = rs.getDouble(1);
-            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
+            if (!rs.wasNull()) {
+              return parseSdbEnhanceChanceBps(raw, level);
             }
           }
         }
@@ -700,8 +700,11 @@ public final class EnhanceService {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return false;
     }
+    if (!hasItemInfoTable(conn)) {
+      return EnhanceItemCatalog.isOfficialEnhanceStoneId(itemId);
+    }
     GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, false);
-    if (meta != null && !passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)) {
+    if (meta == null || !passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)) {
       return false;
     }
     return EnhanceItemCatalog.isEnhanceStone(
@@ -721,11 +724,12 @@ public final class EnhanceService {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return 0;
     }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return EnhanceItemCatalog.runeBonusBps(itemId);
     }
-    if (!passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
+    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, false);
+    if (meta == null
+        || !passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
         || !matchesStrictEnhanceRange(meta.params(), curEnh)) {
       return 0;
     }
@@ -760,11 +764,12 @@ public final class EnhanceService {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return false;
     }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return EnhanceItemCatalog.isProtectionItem(itemId);
     }
-    if (!passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
+    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, false);
+    if (meta == null
+        || !passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
         || !matchesStrictEnhanceRange(meta.params(), curEnh)) {
       return false;
     }
@@ -887,9 +892,13 @@ public final class EnhanceService {
     return false;
   }
 
+  private static boolean hasItemInfoTable(Connection conn) throws SQLException {
+    return conn != null && TradeModels.tableExists(conn, "ItemInfo");
+  }
+
   private static GuardItemMeta readGuardItemMeta(
       Connection conn, long itemRowId, String itemId, boolean fallbackById) throws SQLException {
-    if (conn == null || !TradeModels.tableExists(conn, "ItemInfo")) {
+    if (!hasItemInfoTable(conn)) {
       return null;
     }
     boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
@@ -900,41 +909,53 @@ public final class EnhanceService {
             + "," + colOrEmpty(conn, "UsableInfo_Params_key")
             + "," + colOrEmpty(conn, "UsableInfo_Params_value")
             + "," + colOrEmpty(conn, "UsableInfo_TargetLimitItemLevel");
-    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
     GuardItemMeta byRow =
-        queryGuardItemMeta(conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, itemRowId, hasId ? itemId : null);
+        itemRowId >= 0 ? queryGuardItemMetaByRow(conn, cols, itemRowId, itemId, hasId) : null;
     if (byRow != null || !fallbackById || !hasId) {
       return byRow;
     }
-    return queryGuardItemMeta(
-        conn, "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", -1L, itemId);
+    return queryGuardItemMetaById(conn, cols, itemId);
   }
 
   private static String colOrEmpty(Connection conn, String column) throws SQLException {
     return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
   }
 
-  private static GuardItemMeta queryGuardItemMeta(
-      Connection conn, String sql, long rowId, String itemId) throws SQLException {
+  private static GuardItemMeta queryGuardItemMetaByRow(
+      Connection conn, String cols, long rowId, String itemId, boolean hasId) throws SQLException {
+    if (rowId < 0) {
+      return null;
+    }
+    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement("SELECT " + cols + " FROM ItemInfo WHERE " + where)) {
+      ps.setLong(1, rowId);
+      if (hasId) {
+        ps.setString(2, itemId);
+      }
+      return readGuardMetaRow(ps);
+    }
+  }
+
+  private static GuardItemMeta queryGuardItemMetaById(
+      Connection conn, String cols, String itemId) throws SQLException {
+    String sql = "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = 1;
-      if (rowId >= 0) {
-        ps.setLong(idx++, rowId);
+      ps.setString(1, itemId);
+      return readGuardMetaRow(ps);
+    }
+  }
+
+  private static GuardItemMeta readGuardMetaRow(PreparedStatement ps) throws SQLException {
+    try (ResultSet rs = ps.executeQuery()) {
+      if (!rs.next()) {
+        return null;
       }
-      if (itemId != null) {
-        ps.setString(idx, itemId);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new GuardItemMeta(
-            rs.getString(1).trim().toUpperCase(Locale.ROOT),
-            rs.getString(2).trim(),
-            rs.getString(3).trim().toUpperCase(Locale.ROOT),
-            parseGuardParams(rs.getString(4), rs.getString(5)),
-            rs.getString(6).trim());
-      }
+      return new GuardItemMeta(
+          rs.getString(1).trim().toUpperCase(Locale.ROOT),
+          rs.getString(2).trim(),
+          rs.getString(3).trim().toUpperCase(Locale.ROOT),
+          parseGuardParams(rs.getString(4), rs.getString(5)),
+          rs.getString(6).trim());
     }
   }
 
@@ -964,6 +985,12 @@ public final class EnhanceService {
     return false;
   }
 
+  /**
+   * Parses MATERIAL_TAB rune bonus parameters in basis points with fail-closed non-finite checks.
+   * C01 unit convention: *bps keys or values > 100 are raw bps; (0, 1] is decimal ratio; (1, 100]
+   * is percentage. TODO(post-C01 / L127): align 1.0 decimal-vs-percentage arbitration with
+   * CONSUME_TAB (EnhanceItemCatalog.rateToBps) once outside C01 boundary.
+   */
   private static int parseGuardBonusBps(Map<String, String> params) {
     for (String key : BONUS_RATE_KEYS) {
       String raw = params.get(key);
@@ -972,7 +999,7 @@ public final class EnhanceService {
       }
       try {
         double val = Double.parseDouble(raw);
-        if (val <= 0.0) {
+        if (!Double.isFinite(val) || val <= 0.0) {
           return 0;
         }
         if (key.endsWith("bps") || val > 100.0) {
