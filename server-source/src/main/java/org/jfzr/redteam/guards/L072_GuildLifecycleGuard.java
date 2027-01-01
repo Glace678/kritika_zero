@@ -8,9 +8,12 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
 import java.util.List;
 
 public final class L072_GuildLifecycleGuard {
+  private static final String GRACE_PERIOD_ISO_GLOB =
+      "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*";
   private static final List<String> EXTENDED_GUILD_TABLES =
       List.of(
           "guild_management_authority",
@@ -24,7 +27,11 @@ public final class L072_GuildLifecycleGuard {
 
   public static boolean hasAliveMaster(Connection connection, long guildId, long masterId)
       throws SQLException {
-    if (connection == null || guildId <= 0L || masterId <= 0L) {
+    if (connection == null
+        || guildId <= 0L
+        || masterId <= 0L
+        || !tableExists(connection, "guild_member")
+        || !tableExists(connection, "game_character")) {
       return false;
     }
     String sql =
@@ -42,48 +49,120 @@ public final class L072_GuildLifecycleGuard {
     }
   }
 
+  public static boolean hasAnyAliveMember(Connection connection, long guildId)
+      throws SQLException {
+    if (connection == null || guildId <= 0L || !tableExists(connection, "guild_member")) {
+      return false;
+    }
+    if (!tableExists(connection, "game_character")) {
+      try (PreparedStatement query =
+          connection.prepareStatement("SELECT 1 FROM guild_member WHERE guild_id = ? LIMIT 1")) {
+        query.setLong(1, guildId);
+        try (ResultSet rows = query.executeQuery()) {
+          return rows.next();
+        }
+      }
+    }
+    String sql =
+        "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id = m.character_id"
+            + " WHERE m.guild_id = ? AND "
+            + alivePredicate(connection, "ch")
+            + " LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   public static void pruneDeadOrphanRows(Connection connection, long guildId)
+      throws SQLException {
+    pruneDeadOrphanRows(connection, guildId, false);
+  }
+
+  public static void pruneDeadOrphanRows(
+      Connection connection, long guildId, boolean preserveGracePeriodMembers)
       throws SQLException {
     if (connection == null || guildId <= 0L || !tableExists(connection, "game_character")) {
       return;
     }
     String aliveSubquery = aliveCharacterIdSubquery(connection);
-    String[][] statements = {
-      {
-        "guild_member",
+    pruneMemberOrphanRows(connection, guildId, aliveSubquery, preserveGracePeriodMembers);
+    if (tableExists(connection, "guild_application")) {
+      executeGuildDelete(
+          connection,
+          "DELETE FROM guild_application WHERE guild_id = ? AND character_id NOT IN ("
+              + aliveSubquery
+              + ")",
+          guildId);
+    }
+    if (tableExists(connection, "guild_invitation")
+        && hasColumn(connection, "guild_invitation", "guild_id")) {
+      String inviteSql =
+          hasColumn(connection, "guild_invitation", "inviter_id")
+              ? "DELETE FROM guild_invitation WHERE guild_id = ? AND (character_id NOT IN ("
+                  + aliveSubquery
+                  + ") OR inviter_id NOT IN ("
+                  + aliveSubquery
+                  + "))"
+              : "DELETE FROM guild_invitation WHERE guild_id = ? AND character_id NOT IN ("
+                  + aliveSubquery
+                  + ")";
+      executeGuildDelete(connection, inviteSql, guildId);
+    }
+  }
+
+  private static void pruneMemberOrphanRows(
+      Connection connection,
+      long guildId,
+      String aliveSubquery,
+      boolean preserveGracePeriodMembers)
+      throws SQLException {
+    if (!tableExists(connection, "guild_member")) {
+      return;
+    }
+    if (!preserveGracePeriodMembers || !hasColumn(connection, "game_character", "delete_at")) {
+      executeGuildDelete(
+          connection,
+          "DELETE FROM guild_member WHERE guild_id = ? AND character_id NOT IN ("
+              + aliveSubquery
+              + ")",
+          guildId);
+      return;
+    }
+    String keepSubquery =
+        "SELECT id FROM game_character WHERE id IS NOT NULL AND ("
+            + alivePredicate(connection, "")
+            + " OR (delete_at GLOB '"
+            + GRACE_PERIOD_ISO_GLOB
+            + "' AND delete_at > ?))";
+    String sql =
         "DELETE FROM guild_member WHERE guild_id = ? AND character_id NOT IN ("
-            + aliveSubquery
-            + ")"
-      },
-      {
-        "guild_application",
-        "DELETE FROM guild_application WHERE guild_id = ? AND character_id NOT IN ("
-            + aliveSubquery
-            + ")"
-      },
-      {
-        "guild_invitation",
-        "DELETE FROM guild_invitation WHERE guild_id = ? AND (character_id NOT IN ("
-            + aliveSubquery
-            + ") OR inviter_id NOT IN ("
-            + aliveSubquery
-            + "))"
-      }
-    };
-    for (String[] entry : statements) {
-      if (!tableExists(connection, entry[0])) {
-        continue;
-      }
-      try (PreparedStatement delete = connection.prepareStatement(entry[1])) {
-        delete.setLong(1, guildId);
-        delete.executeUpdate();
-      }
+            + keepSubquery
+            + ")";
+    try (PreparedStatement delete = connection.prepareStatement(sql)) {
+      delete.setLong(1, guildId);
+      delete.setString(2, LocalDateTime.now().toString());
+      delete.executeUpdate();
+    }
+  }
+
+  private static void executeGuildDelete(Connection connection, String sql, long guildId)
+      throws SQLException {
+    try (PreparedStatement delete = connection.prepareStatement(sql)) {
+      delete.setLong(1, guildId);
+      delete.executeUpdate();
     }
   }
 
   public static boolean isAliveGuildMember(Connection conn, int guildId, int targetCharacterId)
       throws SQLException {
-    if (conn == null || guildId <= 0 || targetCharacterId <= 0) {
+    if (conn == null
+        || guildId <= 0
+        || targetCharacterId <= 0
+        || !tableExists(conn, "guild_member")
+        || !tableExists(conn, "game_character")) {
       return false;
     }
     String sql =

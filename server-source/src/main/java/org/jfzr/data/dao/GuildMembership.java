@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Objects;
 import org.jfzr.economy.zenith.GuildGoldJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.redteam.guards.L072_GuildLifecycleGuard;
 
 final class GuildMembership {
   static long now() {
@@ -80,33 +81,7 @@ final class GuildMembership {
   }
 
   static void pruneOrphanRows(Connection connection, long guildId) throws SQLException {
-    if (guildId <= 0L || !GuildDao.hasTable(connection, "game_character")) {
-      return;
-    }
-    for (String table : List.of("guild_member", "guild_application")) {
-      if (!GuildDao.hasTable(connection, table)) {
-        continue;
-      }
-      String sql = "DELETE FROM " + table + " WHERE guild_id=?"
-          + " AND character_id NOT IN (SELECT id FROM game_character)";
-      executeGuildDelete(connection, sql, guildId);
-    }
-    if (GuildDao.hasTable(connection, "guild_invitation")
-        && GuildDao.hasColumn(connection, "guild_invitation", "guild_id")) {
-      String inviteSql = GuildDao.hasColumn(connection, "guild_invitation", "inviter_id")
-          ? "DELETE FROM guild_invitation WHERE guild_id=? AND (character_id NOT IN (SELECT id FROM game_character)"
-              + " OR inviter_id NOT IN (SELECT id FROM game_character))"
-          : "DELETE FROM guild_invitation WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)";
-      executeGuildDelete(connection, inviteSql, guildId);
-    }
-  }
-
-  private static void executeGuildDelete(Connection connection, String sql, long guildId)
-      throws SQLException {
-    try (PreparedStatement delete = connection.prepareStatement(sql)) {
-      delete.setLong(1, guildId);
-      delete.executeUpdate();
-    }
+    L072_GuildLifecycleGuard.pruneDeadOrphanRows(connection, guildId, true);
   }
 
   static GuildDao.Transition reconcile(GuildDao owner, long role) {
