@@ -10,9 +10,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
@@ -48,7 +54,11 @@ public final class L017AntiOneShotTest {
       verifyFailClosedInvalidInputs(engine);
       verifyLegitimateHighBurstComboAndKill(engine);
       verifyReadOnlyStatsSnapshotAndAudit(engine);
-      System.out.println("PASS L017AntiOneShotTest: all 7 cases verified");
+      verifyNegativeNanoTimeAndRollbackRejected(engine);
+      verifyNanoTimeWrapAroundSlidingWindow(engine);
+      verifyInstanceIsolationEvictionAndNoPrealloc(engine);
+      verifyRecordDamageFailureRollsBackBudget(engine);
+      System.out.println("PASS L017AntiOneShotTest: all 11 cases verified");
     } finally {
       deleteTree(resourceDir);
     }
@@ -345,6 +355,230 @@ public final class L017AntiOneShotTest {
     }
     check(immutable, "snapshot collections must be unmodifiable");
     System.out.println("Case 7 (read-only risk stats snapshot & audit events): PASS");
+  }
+
+  private static void verifyNegativeNanoTimeAndRollbackRejected(DamageFormulaEngine engine) {
+    var tracker = new L017DpsWindowTracker();
+    var guard = new L017WorldBossDamageGuard(engine, 0.25, tracker);
+    Actor attacker = maxLevelPlayer(20_000.0);
+    Actor bossActor = worldBossActor(70);
+    long baseNs = -10_000_000_000L;
+
+    GuardResult first = guard.evaluate(new AttackContext(
+        1L, 8001L, "NegClockPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 10_000L, T0, baseNs, HitIdentity.skillHit(1L, 0, BOSS_TARGET_ID)),
+        BOSS_MAX_HP);
+    check(first.allowed() && first.code() == DecisionCode.ALLOWED,
+        "negative nanoTime -10s first hit must be allowed");
+
+    GuardResult second = guard.evaluate(new AttackContext(
+        1L, 8001L, "NegClockPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 12_000L, T0.plusSeconds(1), baseNs + 500_000_000L,
+        HitIdentity.skillHit(2L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(second.allowed() && second.code() == DecisionCode.ALLOWED,
+        "negative nanoTime advancing hit must be allowed");
+    check(tracker.currentWindowDamage(1L, 8001L, baseNs + 500_000_000L) == 22_000L,
+        "negative nanoTime window damage must accumulate to 22,000");
+
+    GuardResult rollback = guard.evaluate(new AttackContext(
+        1L, 8001L, "NegClockPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 10_000L, T0.plusSeconds(1), baseNs - 1L,
+        HitIdentity.skillHit(3L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(!rollback.allowed() && rollback.code() == DecisionCode.REJECTED_INVALID_INPUT,
+        "clock rollback to -10_000_000_001L must be rejected with REJECTED_INVALID_INPUT");
+    check(tracker.currentWindowDamage(1L, 8001L, baseNs + 500_000_000L) == 22_000L,
+        "rejected rollback must not alter window damage");
+    System.out.println("Case 8 (negative nanoTime allowed & clock rollback rejected): PASS");
+  }
+
+  private static void verifyNanoTimeWrapAroundSlidingWindow(DamageFormulaEngine engine) {
+    var tracker = new L017DpsWindowTracker();
+    var guard = new L017WorldBossDamageGuard(engine, 0.25, tracker);
+    Actor attacker = maxLevelPlayer(50_000.0);
+    Actor bossActor = worldBossActor(70);
+    double maxDps = 20_000.0; // 5s budget = 100,000
+    long beforeWrap = Long.MAX_VALUE - 1_000_000L;
+    long afterWrap = Long.MIN_VALUE + 1_000_000L;
+
+    GuardResult h1 = guard.evaluate(new AttackContext(
+        1L, 8101L, "WrapPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, maxDps, 60_000L, T0, beforeWrap, HitIdentity.skillHit(1L, 0, BOSS_TARGET_ID)),
+        BOSS_MAX_HP);
+    check(h1.allowed(), "hit before Long.MAX_VALUE wrap must be allowed");
+
+    GuardResult h2 = guard.evaluate(new AttackContext(
+        1L, 8101L, "WrapPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, maxDps, 40_000L, T0, afterWrap, HitIdentity.skillHit(2L, 0, BOSS_TARGET_ID)),
+        BOSS_MAX_HP);
+    check(h2.allowed(), "hit immediately after Long.MIN_VALUE wrap must be allowed");
+    check(tracker.currentWindowDamage(1L, 8101L, afterWrap) == 100_000L,
+        "window damage across wrap must equal 100,000");
+
+    GuardResult overCap = guard.evaluate(new AttackContext(
+        1L, 8101L, "WrapPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, maxDps, 1L, T0, afterWrap + 100_000_000L,
+        HitIdentity.skillHit(3L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(!overCap.allowed() && overCap.code() == DecisionCode.REJECTED_DPS_WINDOW_CAP,
+        "exceeding DPS cap across wrap must still be rejected");
+
+    long afterSlide = beforeWrap + L017DpsWindowTracker.DEFAULT_WINDOW_NANOS;
+    GuardResult slid = guard.evaluate(new AttackContext(
+        1L, 8101L, "WrapPlayer", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, maxDps, 60_000L, T0.plusSeconds(5), afterSlide,
+        HitIdentity.skillHit(4L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(slid.allowed(), "sliding window across Long.MAX_VALUE wrap must evict first hit");
+    check(tracker.currentWindowDamage(1L, 8101L, afterSlide) == 100_000L,
+        "window damage after wrap slide must equal 100,000");
+    System.out.println("Case 9 (Long.MAX_VALUE -> Long.MIN_VALUE wrap-around sliding window): PASS");
+  }
+
+  private static void verifyInstanceIsolationEvictionAndNoPrealloc(DamageFormulaEngine engine) {
+    var tracker = new L017DpsWindowTracker(
+        L017DpsWindowTracker.DEFAULT_WINDOW_NANOS, 10_000_000_000L, 4);
+    var guard = new L017WorldBossDamageGuard(engine, 0.25, tracker, 10_000_000_000L, 4);
+    Actor attacker = maxLevelPlayer(20_000.0);
+    Actor bossActor = worldBossActor(70);
+    long tBase = 1_000_000_000L;
+
+    // 预算超限失败前不预分配窗口 Map 条目。
+    var preallocCheck = tracker.tryConsume(99L, 8299L, 50_000L, 1_000.0, tBase);
+    check(!preallocCheck.allowed() && tracker.trackedWindowCount() == 0,
+        "budget failure on unseen key must not pre-allocate tracker map entry");
+
+    // 实例 #1 推进 castId=5000 并越过 8s 保留期使 retired[0]=5000。
+    GuardResult inst1Hit1 = guard.evaluate(new AttackContext(
+        1L, 8201L, "MultiBossHero", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 10_000L, T0, tBase, HitIdentity.skillHit(5000L, 0, BOSS_TARGET_ID)),
+        BOSS_MAX_HP);
+    GuardResult inst1Hit2 = guard.evaluate(new AttackContext(
+        1L, 8201L, "MultiBossHero", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 10_000L, T0.plusSeconds(9), tBase + 9_000_000_000L,
+        HitIdentity.skillHit(5001L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(inst1Hit1.allowed() && inst1Hit2.allowed(), "instance #1 hits must be allowed");
+
+    // 进入实例 #2 使用房间级 castId=1 必须放行，不受实例 #1 淘汰水位影响。
+    GuardResult inst2Hit = guard.evaluate(new AttackContext(
+        2L, 8201L, "MultiBossHero", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 15_000L, T0.plusSeconds(10), tBase + 10_000_000_000L,
+        HitIdentity.skillHit(1L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(inst2Hit.allowed(), "instance #2 castId=1 must be allowed despite instance #1 castId=5000");
+    check(guard.trackedValidatorCount() == 2 && tracker.trackedWindowCount() == 2,
+        "both instances should be tracked before eviction");
+
+    guard.evictInstance(1L);
+    check(guard.trackedValidatorCount() == 1 && tracker.trackedWindowCount() == 1,
+        "evictInstance(1) must clear instance #1 validator and DPS window");
+    check(tracker.currentWindowDamage(1L, 8201L, tBase + 10_000_000_000L) == 0L,
+        "instance #1 window damage must be 0 after eviction");
+    check(tracker.currentWindowDamage(2L, 8201L, tBase + 10_000_000_000L) == 15_000L,
+        "instance #2 window damage must remain intact");
+
+    // 超过最大容量上限（4）时触发有界淘汰，且空闲超 TTL（10s）后自动清理旧场次条目。
+    for (long inst = 3L; inst <= 7L; inst++) {
+      GuardResult res = guard.evaluate(new AttackContext(
+          inst, 8201L, "MultiBossHero", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+          1.0, 200_000.0, 10_000L, T0.plusSeconds(11), tBase + 11_000_000_000L + inst,
+          HitIdentity.skillHit(1L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+      check(res.allowed(), "instance #" + inst + " hit must be allowed");
+    }
+    check(guard.trackedValidatorCount() <= 4 && tracker.trackedWindowCount() <= 4,
+        "tracked validator and DPS window counts must stay bounded at maxTracked=4");
+
+    GuardResult afterIdleTtl = guard.evaluate(new AttackContext(
+        8L, 8201L, "MultiBossHero", 0L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 10_000L, T0.plusSeconds(30), tBase + 30_000_000_000L,
+        HitIdentity.skillHit(1L, 0, BOSS_TARGET_ID)), BOSS_MAX_HP);
+    check(afterIdleTtl.allowed(), "instance #8 hit after idle TTL must be allowed");
+    check(guard.trackedValidatorCount() == 1 && tracker.trackedWindowCount() == 1,
+        "idle entries older than TTL must be pruned on new instance insert");
+    System.out.println("Case 10 (per-instance isolation, evictInstance & no pre-allocation): PASS");
+  }
+
+  private static void verifyRecordDamageFailureRollsBackBudget(DamageFormulaEngine engine)
+      throws Exception {
+    Path tmp = Files.createTempDirectory("l017-rollback-");
+    try (Database db = openTempDb(tmp)) {
+      verifyAppliedFalseRollsBack(engine, db);
+      verifyWriteExceptionRollsBack(engine, db);
+      System.out.println("Case 11 (recordDamage applied=false & exception rollback): PASS");
+    } finally {
+      deleteTree(tmp);
+    }
+  }
+
+  private static void verifyAppliedFalseRollsBack(DamageFormulaEngine engine, Database db)
+      throws Exception {
+    var boss = spawnBoss(db, BOSS_MAX_HP);
+    var tracker = new L017DpsWindowTracker();
+    var guard = new L017WorldBossDamageGuard(engine, 0.25, tracker);
+    Actor attacker = maxLevelPlayer(20_000.0);
+    Actor bossActor = worldBossActor(70);
+    long nowNs = 3_000_000_000L;
+    AttackContext ctx = new AttackContext(
+        boss.instanceId(), 8301L, "RacePlayer", 10L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 20_000L, T0.plusSeconds(15), nowNs,
+        HitIdentity.skillHit(10L, 0, BOSS_TARGET_ID));
+
+    ExecutorService exec = Executors.newSingleThreadExecutor();
+    try (Connection lockConn = db.open(); Statement st = lockConn.createStatement()) {
+      lockConn.setAutoCommit(false);
+      st.executeUpdate("UPDATE wb_instances SET status='KILLED', current_hp=0 "
+          + "WHERE instance_id=" + boss.instanceId());
+
+      CountDownLatch started = new CountDownLatch(1);
+      Future<GuardResult> future = exec.submit(() -> {
+        started.countDown();
+        return guard.guardAndRecordDamage(db, ctx);
+      });
+      check(started.await(2, TimeUnit.SECONDS), "worker must start");
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+      while (tracker.currentWindowDamage(boss.instanceId(), 8301L, nowNs) == 0L
+          && System.nanoTime() < deadline) {
+        Thread.sleep(5);
+      }
+      lockConn.commit();
+
+      GuardResult res = future.get(5, TimeUnit.SECONDS);
+      check(!res.allowed() && res.code() == DecisionCode.REJECTED_BOSS_UNAVAILABLE,
+          "applied=false must return allowed=false and REJECTED_BOSS_UNAVAILABLE, got " + res.code());
+      check(res.damageResult() != null && !res.damageResult().applied(),
+          "damageResult should preserve applied=false");
+      check(tracker.currentWindowDamage(boss.instanceId(), 8301L, nowNs) == 0L,
+          "DPS window damage must be rolled back to 0 when applied=false");
+      GuardStatsSnapshot snap = guard.snapshot();
+      check(snap.totalAllowed() == 0L && snap.totalRejected() == 1L,
+          "totalAllowed must stay 0 and totalRejected must be 1");
+    } finally {
+      exec.shutdownNow();
+    }
+  }
+
+  private static void verifyWriteExceptionRollsBack(DamageFormulaEngine engine, Database db)
+      throws Exception {
+    var boss = WorldBossService.spawnInstance(
+        db, 1, 70, "StageWB2", "NpcWB2", BOSS_MAX_HP, T0, T0.plusSeconds(1800), T0);
+    var tracker = new L017DpsWindowTracker();
+    var guard = new L017WorldBossDamageGuard(engine, 0.25, tracker);
+    Actor attacker = maxLevelPlayer(20_000.0);
+    Actor bossActor = worldBossActor(70);
+    long nowNs = 4_000_000_000L;
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TRIGGER trg_fail_wb_update BEFORE UPDATE ON wb_instances "
+          + "WHEN NEW.instance_id=" + boss.instanceId()
+          + " BEGIN SELECT RAISE(ABORT, 'simulated_write_error'); END");
+    }
+    GuardResult res = guard.guardAndRecordDamage(db, new AttackContext(
+        boss.instanceId(), 8302L, "BusyPlayer", 10L, 1, attacker, bossActor, Attack.ORDINARY,
+        1.0, 200_000.0, 20_000L, T0.plusSeconds(16), nowNs,
+        HitIdentity.skillHit(11L, 0, BOSS_TARGET_ID)));
+    check(!res.allowed() && res.code() == DecisionCode.REJECTED_BOSS_UNAVAILABLE,
+        "SQLException during recordDamage must return REJECTED_BOSS_UNAVAILABLE");
+    check(tracker.currentWindowDamage(boss.instanceId(), 8302L, nowNs) == 0L,
+        "DPS window damage must be rolled back to 0 on recordDamage exception");
+    GuardStatsSnapshot snap = guard.snapshot();
+    check(snap.totalAllowed() == 0L && snap.totalRejected() == 1L,
+        "totalAllowed must stay 0 when recordDamage throws");
   }
 
   private static void checkInvalid(
