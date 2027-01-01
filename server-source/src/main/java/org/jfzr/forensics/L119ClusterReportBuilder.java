@@ -20,19 +20,41 @@ import org.jfzr.forensics.L119AccountProfileExtractor.AccountProfile;
 import org.jfzr.forensics.L119ForensicsModels.BotClusterReport;
 import org.jfzr.forensics.L119ForensicsModels.SyncEvidencePair;
 import org.jfzr.forensics.L119ForensicsModels.TransferEdge;
+import org.jfzr.forensics.L119LouvainClusterer.WeightedEdge;
 
 final class L119ClusterReportBuilder {
+  private static final Comparator<SyncEvidencePair> PAIR_ORDER =
+      Comparator.comparingDouble(SyncEvidencePair::edgeWeight)
+          .reversed()
+          .thenComparing(Comparator.comparingInt(SyncEvidencePair::alignedBursts).reversed())
+          .thenComparing(SyncEvidencePair::accountA)
+          .thenComparing(SyncEvidencePair::accountB);
+
   private L119ClusterReportBuilder() {}
 
   static List<BotClusterReport> buildReports(
       List<AccountProfile> profiles,
+      List<List<WeightedEdge>> adjacency,
       Map<Long, SyncEvidencePair> evidenceMap,
       List<TransferEdge> transfers,
       List<List<Integer>> communities,
-      int topEvidenceLimit) {
+      int topEvidenceLimit,
+      int broadcastBucketCap,
+      int sparsePairsPerNode) {
+    boolean[] inCommunity = new boolean[profiles.size()];
     List<ClusterDraft> drafts = new ArrayList<>(communities.size());
     for (List<Integer> community : communities) {
-      drafts.add(summarizeCluster(profiles, evidenceMap, transfers, community, topEvidenceLimit));
+      drafts.add(
+          summarizeCluster(
+              profiles,
+              adjacency,
+              evidenceMap,
+              transfers,
+              community,
+              topEvidenceLimit,
+              broadcastBucketCap,
+              sparsePairsPerNode,
+              inCommunity));
     }
     drafts.sort(
         Comparator.comparingDouble(ClusterDraft::confidence)
@@ -51,10 +73,14 @@ final class L119ClusterReportBuilder {
 
   private static ClusterDraft summarizeCluster(
       List<AccountProfile> profiles,
+      List<List<WeightedEdge>> adjacency,
       Map<Long, SyncEvidencePair> evidenceMap,
       List<TransferEdge> transfers,
       List<Integer> community,
-      int topEvidenceLimit) {
+      int topEvidenceLimit,
+      int broadcastBucketCap,
+      int sparsePairsPerNode,
+      boolean[] inCommunity) {
     List<String> members = new ArrayList<>(community.size());
     Set<String> memberSet = new HashSet<>(community.size() * 2);
     double sumEntropy = 0.0;
@@ -70,8 +96,11 @@ final class L119ClusterReportBuilder {
       sumHours += p.activeHours24();
       sumBot += p.botLikelihood();
     }
-    List<SyncEvidencePair> intraPairs = collectIntraPairs(community, evidenceMap);
-    double density = computeEdgeDensity(community.size(), intraPairs.size());
+    List<SyncEvidencePair> intraPairs =
+        collectIntraPairs(community, adjacency, evidenceMap, inCommunity);
+    double density =
+        computeEdgeDensity(
+            community.size(), intraPairs.size(), broadcastBucketCap, sparsePairsPerNode);
     double avgWeight = computeMeanEdgeWeight(intraPairs);
     double medianDelta = computeMedianOfPairs(intraPairs);
     double goldAggregation = computeGoldAggregation(memberSet, transfers);
@@ -116,32 +145,53 @@ final class L119ClusterReportBuilder {
   }
 
   private static List<SyncEvidencePair> collectIntraPairs(
-      List<Integer> community, Map<Long, SyncEvidencePair> evidenceMap) {
-    List<SyncEvidencePair> pairs = new ArrayList<>();
-    for (int i = 0; i < community.size(); i++) {
-      for (int j = i + 1; j < community.size(); j++) {
-        SyncEvidencePair pair =
-            evidenceMap.get(L119BotClusterCorrelator.pairKey(community.get(i), community.get(j)));
-        if (pair != null) {
-          pairs.add(pair);
-        }
-      }
+      List<Integer> community,
+      List<List<WeightedEdge>> adjacency,
+      Map<Long, SyncEvidencePair> evidenceMap,
+      boolean[] inCommunity) {
+    for (int idx : community) {
+      inCommunity[idx] = true;
     }
-    pairs.sort(
-        Comparator.comparingDouble(SyncEvidencePair::edgeWeight)
-            .reversed()
-            .thenComparing(Comparator.comparingInt(SyncEvidencePair::alignedBursts).reversed())
-            .thenComparing(SyncEvidencePair::accountA)
-            .thenComparing(SyncEvidencePair::accountB));
+    List<SyncEvidencePair> pairs = new ArrayList<>();
+    for (int u : community) {
+      collectNodeIntraPairs(u, adjacency.get(u), evidenceMap, inCommunity, pairs);
+    }
+    for (int idx : community) {
+      inCommunity[idx] = false;
+    }
+    pairs.sort(PAIR_ORDER);
     return pairs;
   }
 
-  private static double computeEdgeDensity(int nodeCount, int edgeCount) {
+  private static void collectNodeIntraPairs(
+      int u,
+      List<WeightedEdge> edges,
+      Map<Long, SyncEvidencePair> evidenceMap,
+      boolean[] inCommunity,
+      List<SyncEvidencePair> pairs) {
+    for (WeightedEdge edge : edges) {
+      int v = edge.target();
+      if (v <= u || !inCommunity[v]) {
+        continue;
+      }
+      SyncEvidencePair pair = evidenceMap.get(L119BotClusterCorrelator.pairKey(u, v));
+      if (pair != null) {
+        pairs.add(pair);
+      }
+    }
+  }
+
+  private static double computeEdgeDensity(
+      int nodeCount, int edgeCount, int broadcastBucketCap, int sparsePairsPerNode) {
     if (nodeCount < 2) {
       return 0.0;
     }
-    double maxEdges = (double) nodeCount * (nodeCount - 1) / 2.0;
-    return L119AccountProfileExtractor.clamp01(edgeCount / maxEdges);
+    double fullMaxEdges = (double) nodeCount * (nodeCount - 1) / 2.0;
+    double effectiveMaxEdges =
+        nodeCount <= broadcastBucketCap
+            ? fullMaxEdges
+            : Math.min(fullMaxEdges, (double) nodeCount * sparsePairsPerNode);
+    return L119AccountProfileExtractor.clamp01(edgeCount / effectiveMaxEdges);
   }
 
   private static double computeMeanEdgeWeight(List<SyncEvidencePair> pairs) {
