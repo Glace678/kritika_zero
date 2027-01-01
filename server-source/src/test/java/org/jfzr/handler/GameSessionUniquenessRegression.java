@@ -35,6 +35,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Future;
@@ -47,6 +49,7 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.SessionSelectionSync;
+import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.FrameCodec;
@@ -99,6 +102,9 @@ public final class GameSessionUniquenessRegression {
       testRevokedSessionSkipsCheckEquipment(ctx, handler);
       testNormalSwitchDisconnectKeepsTicketValid(ctx, handler);
       testTakeoverRevokesPreIssuedSwitchTicket(dir);
+      testCrossEventLoopPipelinedPacketBufferedAndReplayedInOrder(ctx, handler);
+      testAsyncHandoverObserveReturneeLoginFailureRollsBackOwnership(ctx, handler);
+      testThirdConnectionWaitsForDrainAfterOldChannelBecomesInactive(ctx, handler);
       System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -1250,6 +1256,373 @@ public final class GameSessionUniquenessRegression {
         db.close();
       }
       deleteTempDb(subDir);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Session pendingHandover(GameHandler handler, String account) {
+    try {
+      Field field = GameHandler.class.getDeclaredField("pendingHandovers");
+      field.setAccessible(true);
+      Map<String, Session> map = (Map<String, Session>) field.get(handler);
+      return map.get(account);
+    } catch (ReflectiveOperationException ex) {
+      throw new AssertionError("failed to inspect GameHandler.pendingHandovers", ex);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int pendingHandoverPacketsCount(GameHandler handler, Session session) {
+    try {
+      Field field = GameHandler.class.getDeclaredField("pendingHandoverPackets");
+      field.setAccessible(true);
+      Map<Session, Queue<Packet>> map = (Map<Session, Queue<Packet>>) field.get(handler);
+      Queue<Packet> queue = map.get(session);
+      return queue == null ? 0 : queue.size();
+    } catch (ReflectiveOperationException ex) {
+      throw new AssertionError("failed to inspect GameHandler.pendingHandoverPackets", ex);
+    }
+  }
+
+  private static ChannelOutboundHandlerAdapter outboundOpcodeObserver(
+      FrameCodec codec,
+      List<Integer> opcodes,
+      AtomicInteger counter,
+      int clockOpcode,
+      CountDownLatch clockReplyLatch) {
+    return new ChannelOutboundHandlerAdapter() {
+      @Override
+      public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+          throws Exception {
+        counter.incrementAndGet();
+        if (msg instanceof ByteBuf buf) {
+          ByteBuf dup = buf.duplicate();
+          byte[] raw = new byte[dup.readableBytes()];
+          dup.readBytes(raw);
+          Packet decoded = FrameCodec.unwrapContainer(raw);
+          if (decoded == null) {
+            FrameCodec.Decoded frame = codec.tryDecode(raw, raw.length);
+            decoded = frame == null ? null : frame.frame();
+          }
+          if (decoded != null) {
+            opcodes.add(decoded.opcode());
+            if (decoded.opcode() == clockOpcode) {
+              clockReplyLatch.countDown();
+            }
+          }
+        }
+        super.write(ctx, msg, promise);
+      }
+    };
+  }
+
+  private static void testCrossEventLoopPipelinedPacketBufferedAndReplayedInOrder(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String account = "acct_xloop_pipelined";
+    int clockOpcode = new StageBusinessFrames(ctx).clock().opcode();
+    var worker1 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var worker2 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("takeover-xloop-pipelined");
+    Channel listener = null;
+    Channel ch1 = null;
+    Channel ch2 = null;
+    Channel chOverflow = null;
+    Session s1 = null;
+    Session s2 = null;
+    Session sOverflow = null;
+    try {
+      listener = bindLocalServer(accepting, addr);
+      ch1 = connectLocal(worker1, addr);
+      ch2 = connectLocal(worker2, addr);
+
+      var s2OutboundCount = new AtomicInteger();
+      var s2Opcodes = new CopyOnWriteArrayList<Integer>();
+      var clockReplyLatch = new CountDownLatch(2);
+      ch2.pipeline()
+          .addFirst(
+              outboundOpcodeObserver(
+                  ctx.frameCodec(), s2Opcodes, s2OutboundCount, clockOpcode, clockReplyLatch));
+
+      s1 = new Session("pipe-old", ch1, Stage.GAME);
+      s2 = new Session("pipe-new", ch2, Stage.GAME);
+      ctx.sessions().add(s1);
+      ctx.sessions().add(s2);
+
+      final Session oldSess = s1;
+      final Session newSess = s2;
+      final Packet switch1 = issueSwitchPacket(ctx, account);
+      ch1.eventLoop().submit(() -> handler.onPacket(oldSess, switch1)).syncUninterruptibly();
+
+      var inFlightStarted = new CountDownLatch(1);
+      var releaseInFlight = new CountDownLatch(1);
+      ch1.eventLoop().execute(() -> {
+        inFlightStarted.countDown();
+        try {
+          releaseInFlight.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      check(inFlightStarted.await(5, TimeUnit.SECONDS), "管线帧测试旧 EventLoop 进入在途任务");
+
+      final Packet switch2 = issueSwitchPacket(ctx, account);
+      ch2.eventLoop().submit(() -> {
+        handler.onPacket(newSess, switch2);
+        // 模拟 ConnectionHandler.pump 在同一读缓冲迭代内紧随 OP_SWITCH_CHANNEL 派发常规业务包。
+        handler.onPacket(newSess, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+        handler.onPacket(newSess, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      }).syncUninterruptibly();
+
+      check(!ch2.config().isAutoRead(), "跨线程交接等待期间必须关闭新通道 autoRead");
+      check(!newSess.isRevoked() && ch2.isOpen(), "交接期紧随管线业务包不得触发新会话自杀");
+      check(s2OutboundCount.get() == 0, "旧 EventLoop 排空完成前不得提前写出交接或业务响应");
+      check(pendingHandoverPacketsCount(handler, newSess) == 2, "交接期暂存队列应保留 2 个待回放业务包");
+
+      releaseInFlight.countDown();
+      check(ch1.closeFuture().await(5, TimeUnit.SECONDS), "旧通道在旧 EventLoop 完成排空并关闭");
+      check(clockReplyLatch.await(5, TimeUnit.SECONDS), "交接完成后应按序回放暂存的 2 个时钟业务包");
+      ch2.eventLoop().submit(() -> {}).syncUninterruptibly();
+
+      check(ch2.config().isAutoRead(), "交接完成且回放结束后应恢复新通道 autoRead");
+      check(!newSess.isRevoked() && ch2.isOpen(), "交接完成后新会话保持活跃");
+      check(ctx.sessions().isActiveAccountOwner(newSess), "SessionManager 所有权归属新会话");
+      check(activeGameSession(handler, account) == newSess, "activeGameSessions 指向新会话");
+      check(pendingHandoverPacketsCount(handler, newSess) == 0, "回放完成后暂存队列应清空");
+      int firstClockIdx = s2Opcodes.indexOf(clockOpcode);
+      int lastClockIdx = s2Opcodes.lastIndexOf(clockOpcode);
+      check(firstClockIdx > 0 && lastClockIdx > firstClockIdx,
+          "暂存业务包响应必须排在切频切换响应之后且按 FIFO 全部回放");
+
+      // 验证暂存队列超过上限（16 帧）时按协议保护吊销关闭连接。
+      var overflowStarted = new CountDownLatch(1);
+      var releaseOverflow = new CountDownLatch(1);
+      ch2.eventLoop().execute(() -> {
+        overflowStarted.countDown();
+        try {
+          releaseOverflow.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      check(overflowStarted.await(5, TimeUnit.SECONDS), "超限测试阻塞 s2 所在 EventLoop");
+
+      chOverflow = connectLocal(worker1, addr);
+      sOverflow = new Session("pipe-overflow", chOverflow, Stage.GAME);
+      ctx.sessions().add(sOverflow);
+      final Session ovSess = sOverflow;
+      final Packet switchOv = issueSwitchPacket(ctx, account);
+      chOverflow.eventLoop().submit(() -> {
+        handler.onPacket(ovSess, switchOv);
+        for (int i = 0; i < 17; i++) {
+          handler.onPacket(ovSess, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+        }
+      }).syncUninterruptibly();
+      check(ovSess.isRevoked(), "交接期暂存帧超过上限必须吊销会话");
+      check(chOverflow.closeFuture().await(5, TimeUnit.SECONDS), "交接期暂存帧超限必须关闭通道");
+      check(pendingHandoverPacketsCount(handler, ovSess) == 0, "超限中止后暂存队列必须清空");
+      releaseOverflow.countDown();
+      check(ch2.closeFuture().await(5, TimeUnit.SECONDS), "s2 在排空完成后关闭");
+    } finally {
+      for (Session s : new Session[] {s1, s2, sOverflow}) {
+        if (s != null) {
+          ctx.sessions().remove(s);
+          handler.onDisconnect(s);
+        }
+      }
+      closeQuietly(ch1, ch2, chOverflow, listener);
+      worker1.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      worker2.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void testAsyncHandoverObserveReturneeLoginFailureRollsBackOwnership(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String account = "acct_xloop_returnee_fail";
+    var worker1 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var worker2 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("takeover-xloop-returnee-fail");
+    Channel listener = null;
+    Channel ch1 = null;
+    Channel ch2 = null;
+    Session s1 = null;
+    Session s2 = null;
+    try {
+      listener = bindLocalServer(accepting, addr);
+      ch1 = connectLocal(worker1, addr);
+      ch2 = connectLocal(worker2, addr);
+
+      var s2OutboundCount = new AtomicInteger();
+      ch2.pipeline()
+          .addFirst(outboundObserver(s2OutboundCount, new AtomicLong(), new CountDownLatch(1)));
+
+      s1 = new Session("retfail-old", ch1, Stage.GAME);
+      s2 = new Session("retfail-new", ch2, Stage.GAME);
+      ctx.sessions().add(s1);
+      ctx.sessions().add(s2);
+
+      final Session oldSess = s1;
+      final Session newSess = s2;
+      final Packet switch1 = issueSwitchPacket(ctx, account);
+      ch1.eventLoop().submit(() -> handler.onPacket(oldSess, switch1)).syncUninterruptibly();
+
+      var inFlightStarted = new CountDownLatch(1);
+      var releaseInFlight = new CountDownLatch(1);
+      ch1.eventLoop().execute(() -> {
+        inFlightStarted.countDown();
+        try {
+          releaseInFlight.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      check(inFlightStarted.await(5, TimeUnit.SECONDS), "回滚测试旧 EventLoop 进入在途任务");
+
+      handler.setReturneeLoginObserverForTest(session -> {
+        if (session == newSess) {
+          throw new IllegalStateException("simulated observeReturneeLogin failure");
+        }
+        ctx.observeReturneeLogin(session);
+      });
+
+      final Packet switch2 = issueSwitchPacket(ctx, account);
+      ch2.eventLoop().submit(() -> {
+        handler.onPacket(newSess, switch2);
+        handler.onPacket(newSess, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      }).syncUninterruptibly();
+      check(pendingHandoverPacketsCount(handler, newSess) == 1, "异常回滚前新会话已暂存 1 帧");
+
+      releaseInFlight.countDown();
+      check(ch1.closeFuture().await(5, TimeUnit.SECONDS), "回滚测试旧通道完成排空关闭");
+      check(ch2.closeFuture().await(5, TimeUnit.SECONDS), "observeReturneeLogin 抛异常后新通道必须关闭");
+      ch2.eventLoop().submit(() -> {}).syncUninterruptibly();
+
+      check(newSess.isRevoked(), "observeReturneeLogin 异常后新会话必须被吊销");
+      check(!ch2.config().isAutoRead(), "异常回滚路径不得恢复 autoRead");
+      check(activeGameSession(handler, account) == null, "异常回滚后 activeGameSessions 必须彻底释放");
+      check(pendingHandover(handler, account) == null, "异常回滚后 pendingHandovers 必须清空");
+      check(!ctx.sessions().isActiveAccountOwner(newSess)
+              && ctx.sessions().activeAccountOwner(account) == null,
+          "异常回滚后 SessionManager 所有权必须彻底释放");
+      check(pendingHandoverPacketsCount(handler, newSess) == 0, "异常回滚后暂存队列必须清空");
+      check(s2OutboundCount.get() == 0, "异常回滚后不得向失败会话写出任何响应帧");
+    } finally {
+      handler.setReturneeLoginObserverForTest(null);
+      for (Session s : new Session[] {s1, s2}) {
+        if (s != null) {
+          ctx.sessions().remove(s);
+          handler.onDisconnect(s);
+        }
+      }
+      closeQuietly(ch1, ch2, listener);
+      worker1.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      worker2.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void testThirdConnectionWaitsForDrainAfterOldChannelBecomesInactive(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String account = "acct_xloop_inactive_drain";
+    var worker1 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var worker2 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("takeover-xloop-inactive-drain");
+    Channel listener = null;
+    Channel ch1 = null;
+    Channel ch2 = null;
+    Channel ch3 = null;
+    Session s1 = null;
+    Session s2 = null;
+    Session s3 = null;
+    try {
+      listener = bindLocalServer(accepting, addr);
+      ch1 = connectLocal(worker1, addr);
+      ch2 = connectLocal(worker2, addr);
+      ch3 = connectLocal(worker2, addr);
+
+      var s3OutboundCount = new AtomicInteger();
+      var s3FirstWriteNs = new AtomicLong();
+      var s3ReplyLatch = new CountDownLatch(1);
+      ch3.pipeline().addFirst(outboundObserver(s3OutboundCount, s3FirstWriteNs, s3ReplyLatch));
+
+      s1 = new Session("inact-1", ch1, Stage.GAME);
+      s2 = new Session("inact-2", ch2, Stage.GAME);
+      s3 = new Session("inact-3", ch3, Stage.GAME);
+      ctx.sessions().add(s1);
+      ctx.sessions().add(s2);
+      ctx.sessions().add(s3);
+
+      final Session f1 = s1;
+      final Session f2 = s2;
+      final Session f3 = s3;
+      final Channel oldCh = ch1;
+      final Packet p1 = issueSwitchPacket(ctx, account);
+      ch1.eventLoop().submit(() -> handler.onPacket(f1, p1)).syncUninterruptibly();
+
+      var inFlightStarted = new CountDownLatch(1);
+      var closeOldChannelNow = new CountDownLatch(1);
+      var oldChannelInactive = new CountDownLatch(1);
+      var releaseInFlight = new CountDownLatch(1);
+      var inFlightFinishedNs = new AtomicLong();
+      ch1.eventLoop().execute(() -> {
+        inFlightStarted.countDown();
+        try {
+          closeOldChannelNow.await(5, TimeUnit.SECONDS);
+          // 模拟旧通道在排空途中先行失活，但旧 EventLoop 尚未执行完在途任务与 drainTask。
+          oldCh.close();
+          oldChannelInactive.countDown();
+          releaseInFlight.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+        inFlightFinishedNs.set(System.nanoTime());
+      });
+      check(inFlightStarted.await(5, TimeUnit.SECONDS), "失活排空测试旧 EventLoop 进入在途任务");
+
+      final Packet p2 = issueSwitchPacket(ctx, account);
+      ch2.eventLoop().submit(() -> handler.onPacket(f2, p2)).syncUninterruptibly();
+      check(f1.isRevoked(), "s2 顶号后 s1 被标记撤销并进入 drainingByAccount");
+
+      closeOldChannelNow.countDown();
+      check(oldChannelInactive.await(5, TimeUnit.SECONDS), "旧通道在排空途中先行失活");
+      check(!oldCh.isActive(), "旧通道已处于非活跃状态");
+      check(!f1.isSharedStateCleaned(), "旧 EventLoop 尚未执行排空清理");
+
+      final Packet p3 = issueSwitchPacket(ctx, account);
+      ch3.eventLoop().submit(() -> handler.onPacket(f3, p3)).syncUninterruptibly();
+
+      check(f2.isRevoked(), "s3 顶号后原 pending s2 被吊销");
+      check(!ch3.config().isAutoRead(), "s3 等待旧会话排空期间应暂停 autoRead");
+      check(!ctx.sessions().isActiveAccountOwner(f3),
+          "旧通道提前失活时，s3 不得绕过排空同步抢占所有权");
+      check(activeGameSession(handler, account) == null,
+          "旧 EventLoop 排空完成前 activeGameSessions 仍应为空");
+      check(s3OutboundCount.get() == 0, "旧 EventLoop 排空完成前 s3 不得提前写出切频响应");
+
+      releaseInFlight.countDown();
+      check(s3ReplyLatch.await(5, TimeUnit.SECONDS), "旧 EventLoop 排空完成后 s3 才完成接管并写出响应");
+      ch3.eventLoop().submit(() -> {}).syncUninterruptibly();
+
+      check(f1.isSharedStateCleaned(), "旧会话共享状态已在旧 EventLoop 清理完成");
+      check(ctx.sessions().isActiveAccountOwner(f3), "排空完成后 s3 成为唯一活跃所有者");
+      check(activeGameSession(handler, account) == f3, "activeGameSessions 指向 s3");
+      check(ch3.config().isAutoRead(), "s3 接管完成后应恢复 autoRead");
+      check(s3FirstWriteNs.get() >= inFlightFinishedNs.get(),
+          "s3 接管响应时间严格晚于旧 EventLoop 在途任务完成时间");
+    } finally {
+      for (Session s : new Session[] {s1, s2, s3}) {
+        if (s != null) {
+          ctx.sessions().remove(s);
+          handler.onDisconnect(s);
+        }
+      }
+      closeQuietly(ch1, ch2, ch3, listener);
+      worker1.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      worker2.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
     }
   }
 }
