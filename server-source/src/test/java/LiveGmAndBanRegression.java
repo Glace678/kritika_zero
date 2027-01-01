@@ -4711,10 +4711,15 @@ public final class LiveGmAndBanRegression {
           conflictOwner.statusCode() == 400 && conflictOwner.body().contains("invalid_request"),
           "idempotency conflict on owner rejected 400 got=" + conflictOwner.statusCode());
 
-      var conflictActor = post(opClient, base + "/api/gm", opCookie, opCsrf, firstBody);
+      var otherActorSameKey = post(opClient, base + "/api/gm", opCookie, opCsrf, firstBody);
       ok(
-          conflictActor.statusCode() == 400 && conflictActor.body().contains("invalid_request"),
-          "idempotency conflict on different actor rejected 400 got=" + conflictActor.statusCode());
+          otherActorSameKey.statusCode() == 200
+              && !otherActorSameKey.body().contains("\"idempotentReplay\":true")
+              && !batchId1.equals(extractJsonString(otherActorSameKey.body(), "batchId")),
+          "different actor using same idempotency_key succeeds in isolated namespace got="
+              + otherActorSameKey.statusCode()
+              + " body="
+              + otherActorSameKey.body());
 
       // Invalid idempotency_key formats rejected 400
       for (String badKey : List.of("bad key", "k".repeat(65), "bad\nkey")) {
@@ -4732,8 +4737,8 @@ public final class LiveGmAndBanRegression {
         ok(badKeyRes.statusCode() == 400, "invalid idempotency_key rejected 400");
       }
       ok(
-          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1,
-          "conflicts and invalid keys write zero track2_mail rows");
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 2,
+          "conflicts and invalid keys write zero extra track2_mail rows");
 
       // Quota non-consumption on replay & quota failure does not occupy key
       String opFirstBody =
@@ -4756,7 +4761,7 @@ public final class LiveGmAndBanRegression {
       ok(
           countRowsIfTableExists(db, "track2_mail") == mailAfterOpFirst,
           "11 operator replays write zero extra mail rows");
-      for (int i = 2; i <= 10; i++) {
+      for (int i = 2; i <= 9; i++) {
         var opNext =
             post(
                 opClient,
