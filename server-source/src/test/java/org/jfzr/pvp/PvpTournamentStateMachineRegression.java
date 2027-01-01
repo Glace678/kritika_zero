@@ -409,13 +409,49 @@ public final class PvpTournamentStateMachineRegression {
     var q1 = PvpMatchService.enqueue(dao, 1101, "RankedA", "RANKED_1V1");
     var q2 = PvpMatchService.enqueue(dao, 1102, "RankedB", "RANKED_1V1");
     check(!q1.matched() && q2.matched() && q2.roomSerial() > 0, "ranked room matched");
-    assertGenericJoinRejected(dao, q2.roomSerial(), 1199, "RankedIntruder", "playing ranked");
+    assertRankedGenericJoinPolicy(dao, q2.roomSerial(), 1199, "RankedIntruder");
 
+    seedSiegeHostGuild(dao, 9001L, 1201);
     byte[] siegeBody = new PacketWriter().u32(1).u64(9001L).u8(0).toByteArray();
     Map<String, Object> siegeJoin = sendBody(dao, 1201, "SiegeHost", PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeBody);
     int siegeRoom = ((Number) siegeJoin.get("RoomNumber")).intValue();
     check(Integer.valueOf(0).equals(siegeJoin.get("Result")) && siegeRoom > 0, "siege room created: " + siegeJoin);
     assertGenericJoinRejected(dao, siegeRoom, 1299, "SiegeIntruder", "GUILD_SIEGE");
+  }
+
+  private static void seedSiegeHostGuild(P12WaveStateDao dao, long guildId, int characterId)
+      throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_guild ("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 1, novice INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS guild_member ("
+          + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
+          + "grade TEXT NOT NULL, joined_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR REPLACE INTO game_guild(id,level,novice) VALUES(" + guildId + ",10,0)");
+      st.execute("INSERT OR REPLACE INTO guild_member(character_id,guild_id,grade) VALUES("
+          + characterId + "," + guildId + ",'MASTER')");
+    }
+  }
+
+  private static void assertRankedGenericJoinPolicy(
+      P12WaveStateDao dao, int roomSerial, int visitorId, String visitorName) throws Exception {
+    byte[] playBody = new PacketWriter().u32(roomSerial).u16(0).u8(0).toByteArray();
+    Map<String, Object> playReply = sendBody(dao, visitorId, visitorName, PvpMatchService.OP_JOIN_ROOM, playBody);
+    check("FAIL".equals(playReply.get("Result")),
+        "playing ranked OP_JOIN_ROOM(watch=false) must return FAIL: " + playReply);
+    check(memberCount(dao, roomSerial, visitorId) == 0,
+        "playing ranked intruder must not be inserted into pvp_room_member (watch=false)");
+
+    byte[] watchBody = new PacketWriter().u32(roomSerial).u16(0).u8(1).toByteArray();
+    Map<String, Object> watchReply = sendBody(dao, visitorId, visitorName, PvpMatchService.OP_JOIN_ROOM, watchBody);
+    check("OK".equals(watchReply.get("Result")),
+        "playing ranked OP_JOIN_ROOM(watch=true) must return OK: " + watchReply);
+    check(Boolean.TRUE.equals(watchReply.get("IsWatchPlayingRoom")),
+        "playing ranked OP_JOIN_ROOM(watch=true) must set IsWatchPlayingRoom=true: " + watchReply);
+    check(memberCountByListType(dao, roomSerial, visitorId, 1) == 1,
+        "playing ranked spectator must be inserted with list_type=1");
+    check(memberCountByListType(dao, roomSerial, visitorId, 0) == 0,
+        "playing ranked spectator must not occupy list_type=0 combatant seat");
   }
 
   private static void assertGenericJoinRejected(
@@ -440,6 +476,20 @@ public final class PvpTournamentStateMachineRegression {
             "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?")) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static int memberCountByListType(
+      P12WaveStateDao dao, int roomSerial, int characterId, int listType) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=? AND list_type=?")) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      ps.setInt(3, listType);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : -1;
       }
