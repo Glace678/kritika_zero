@@ -63,6 +63,7 @@ public final class P12PuzzleEventRegression {
       verifyConcurrencyIdempotency(dbPath);
       verifyExpiredWindowRejection(dbPath);
       verifyCrossNamespaceIsolation();
+      verifyAttendanceRollbackWhenInventoryMissing();
       verifyExpiredPuzzleItemFiltering(tempDir.resolve("puzzle-expiry.db"));
       verifyAtomicRollbacks(dbPath);
       verifyMalformedRejection(dbPath);
@@ -551,12 +552,20 @@ public final class P12PuzzleEventRegression {
             dispatchSingle(database, session, P12EventSessionService.OP_EVENT_PUZZLE_INFO, new byte[0]);
         DecodedPuzzleInfo probeInfo = decodePuzzleEventInfo(emptyProbe.body());
         check(probeInfo.result() == 0 && probeInfo.boards().isEmpty(), "bare default empty probe empty");
-        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 5, "cross-ns never consumes puzzle item");
+        Map<String, Object> emptyAttendanceReply =
+            decodeAttendanceReply(
+                dispatchSingle(
+                    database, session, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, new byte[0]));
+        check(asInt(emptyAttendanceReply.get("Result")) == 1, "bare default empty 0xA5C7 rejected");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 5, "cross-ns never consumes or grants puzzle item");
         check(
             itemCount(database, actorId, P12PuzzleEventService.PIECE_REWARD_ITEM_ID) == 0,
             "cross-ns never grants piece reward");
         try (Connection conn = database.open()) {
           check(!TradeModels.tableExists(conn, "p12_puzzle_board"), "cross-ns never creates board table");
+          check(
+              !TradeModels.tableExists(conn, "p12_puzzle_attendance"),
+              "cross-ns never creates attendance table");
         }
         verifyZeroBatchErrors(database);
       } finally {
@@ -601,6 +610,87 @@ public final class P12PuzzleEventRegression {
     check(useRejected, "direct handleUsePuzzleItem throws BusinessRejectionException for " + key);
     Map<String, Object> useReply = usePuzzle(database, session, key, 1, PUZZLE_ITEM_ID);
     check(asInt(useReply.get("Result")) == 1, "0xFC22 rejected for " + key);
+
+    boolean attendanceRejected = false;
+    try {
+      P12PuzzleEventService.handleActivePuzzleAttendance(
+          dao,
+          actorId,
+          new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, infoBody),
+          new HashMap<>());
+    } catch (BusinessRejectionException expected) {
+      attendanceRejected = true;
+    }
+    check(
+        attendanceRejected,
+        "direct handleActivePuzzleAttendance throws BusinessRejectionException for " + key);
+    Packet attendancePacket =
+        dispatchSingle(database, session, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, infoBody);
+    Map<String, Object> attendanceReply = decodeAttendanceReply(attendancePacket);
+    check(asInt(attendanceReply.get("Result")) == 1, "0xA5C7 rejected for " + key);
+  }
+
+  private static void verifyAttendanceRollbackWhenInventoryMissing() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-puzzle-noinv-");
+    Path dbPath = tempDir.resolve("puzzle-noinv.db");
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        int actorId = 9201;
+        Session session = makeSession(actorId, 6001, "NoInvTester");
+        P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12PuzzleEventService.configureEventWindow(dao, EVENT_ID, true, 0L, 0L);
+        byte[] body = RoleListBuilder.wstr(EVENT_ID);
+
+        boolean rejected = false;
+        try {
+          P12PuzzleEventService.handleActivePuzzleAttendance(
+              dao,
+              actorId,
+              new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+              new HashMap<>());
+        } catch (BusinessRejectionException expected) {
+          rejected = true;
+        }
+        check(rejected, "direct 0xA5C7 throws BusinessRejectionException when character_inventory missing");
+
+        Packet reply =
+            dispatchSingle(database, session, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body);
+        check(
+            asInt(decodeAttendanceReply(reply).get("Result")) == 1,
+            "0xA5C7 route returns Result=1 when character_inventory missing");
+        check(
+            readAttendanceRowCount(database, actorId) == 0,
+            "p12_puzzle_attendance rolled back to 0 rows when character_inventory missing");
+        verifyZeroBatchErrors(database);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static Map<String, Object> decodeAttendanceReply(Packet reply) {
+    return P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE), reply.body());
+  }
+
+  private static int readAttendanceRowCount(Database database, int characterId) throws Exception {
+    try (Connection conn = database.open()) {
+      if (!TradeModels.tableExists(conn, "p12_puzzle_attendance")) {
+        return 0;
+      }
+      String sql = "SELECT COUNT(*) FROM p12_puzzle_attendance WHERE character_id = ?";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+        stmt.setInt(1, characterId);
+        try (ResultSet rows = stmt.executeQuery()) {
+          return rows.next() ? rows.getInt(1) : 0;
+        }
+      }
+    }
   }
 
   private static void verifyAtomicRollbacks(Path dbPath) throws Exception {
