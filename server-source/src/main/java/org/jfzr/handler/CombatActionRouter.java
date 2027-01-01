@@ -90,6 +90,10 @@ public final class CombatActionRouter {
     if (ctx == null || clientSession == null) {
       return;
     }
+    org.jfzr.feature.VehicleValidationService.dismountIfMountedInCombat(
+        ctx,
+        clientSession,
+        (sender, reply) -> org.jfzr.feature.Phase8GameplayRouter.broadcastToSameStage(ctx, sender, reply));
     double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),

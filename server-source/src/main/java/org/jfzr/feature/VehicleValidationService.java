@@ -5,14 +5,19 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.Channel;
+import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -42,7 +47,19 @@ public final class VehicleValidationService {
 
   private record RideExecution(RideOutcome outcome, boolean stateChanged) {}
 
+  private record MountedState(
+      WeakReference<Database> dbRef,
+      WeakReference<GameContext> ctxRef,
+      BiConsumer<Session, Packet> broadcaster) {}
+
+  private static final ConcurrentHashMap<Long, MountedState> MOUNTED_STATES =
+      new ConcurrentHashMap<>();
+
   private VehicleValidationService() {}
+
+  public static boolean isMountedInMemory(long characterId) {
+    return characterId > 0 && MOUNTED_STATES.containsKey(characterId);
+  }
 
   public static void ensureSchema(Connection connection) throws SQLException {
     VehicleRideStore.ensureSchema(connection);
@@ -159,6 +176,7 @@ public final class VehicleValidationService {
         VehicleRideStore.saveRideState(
             connection, characterId, vehicleHash, ownedVehicleId.get(), true, now);
         txn.commit();
+        MOUNTED_STATES.put(characterId, new MountedState(new WeakReference<>(db), null, null));
         return new RideExecution(mountedOutcome(playerSerial, vehicleHash), true);
       }
     } catch (SQLException ex) {
@@ -182,11 +200,13 @@ public final class VehicleValidationService {
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
       if (state == null || !state.mounted() || state.vehicleHash() == 0) {
         txn.commit();
+        MOUNTED_STATES.remove(characterId);
         return dismountedOutcome(playerSerial);
       }
       if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
         VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
         txn.commit();
+        MOUNTED_STATES.remove(characterId);
         return dismountedOutcome(playerSerial);
       }
       Optional<String> owned =
@@ -194,10 +214,12 @@ public final class VehicleValidationService {
               connection, characterId, state.vehicleHash(), now, true);
       if (owned.isPresent()) {
         txn.commit();
+        MOUNTED_STATES.put(characterId, new MountedState(new WeakReference<>(db), null, null));
         return mountedOutcome(playerSerial, state.vehicleHash());
       }
       VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
       txn.commit();
+      MOUNTED_STATES.remove(characterId);
       return dismountedOutcome(playerSerial);
     } catch (SQLException ex) {
       throw new IllegalStateException("Failed to restore vehicle ride state", ex);
@@ -225,11 +247,13 @@ public final class VehicleValidationService {
       Database db, long characterId, long now, String errorMessage) {
     try (Connection connection = db.open()) {
       if (!VehicleRideStore.hasTable(connection, "p14_vehicle_ride_state")) {
+        MOUNTED_STATES.remove(characterId);
         return false;
       }
       VehicleRideStore.RideStateRow current =
           VehicleRideStore.loadRideState(connection, characterId);
       if (current == null || !current.mounted()) {
+        MOUNTED_STATES.remove(characterId);
         return false;
       }
       try (WriteTxn txn = new WriteTxn(connection)) {
@@ -237,10 +261,12 @@ public final class VehicleValidationService {
             VehicleRideStore.loadRideState(connection, characterId);
         if (latest == null || !latest.mounted()) {
           txn.commit();
+          MOUNTED_STATES.remove(characterId);
           return false;
         }
         VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
         txn.commit();
+        MOUNTED_STATES.remove(characterId);
         return true;
       }
     } catch (SQLException ex) {
@@ -256,20 +282,83 @@ public final class VehicleValidationService {
     if (ctx == null || session == null || targetTownScene) {
       return false;
     }
-    if (!clearRideStateOnSceneChange(ctx.database(), session.characterId(), false)) {
+    BiConsumer<Session, Packet> sender =
+        session.villageEntry() && townBroadcaster != null ? townBroadcaster : ctx::sendPacket;
+    return dismountOnSceneChange(ctx.database(), session, false, sender);
+  }
+
+  public static boolean dismountOnSceneChange(
+      Database db,
+      Session session,
+      boolean targetTownScene,
+      BiConsumer<Session, Packet> packetBroadcaster) {
+    if (db == null || session == null || targetTownScene) {
+      return false;
+    }
+    if (!clearRideStateOnSceneChange(db, session.characterId(), false)) {
       return false;
     }
     int serial = session.playerSerial();
-    if (serial <= 0) {
+    if (serial <= 0 || packetBroadcaster == null) {
       return true;
     }
-    Packet dismountPacket = buildRidePacket(RESULT_OK, serial, 0);
-    if (session.villageEntry() && townBroadcaster != null) {
-      townBroadcaster.accept(session, dismountPacket);
-    } else {
-      ctx.sendPacket(session, dismountPacket);
-    }
+    packetBroadcaster.accept(session, buildRidePacket(RESULT_OK, serial, 0));
     return true;
+  }
+
+  public static boolean dismountIfMountedInCombat(Session session) {
+    if (session == null || session.characterId() <= 0) {
+      return false;
+    }
+    long characterId = session.characterId();
+    MountedState state = MOUNTED_STATES.get(characterId);
+    if (state == null) {
+      return false;
+    }
+    GameContext ctx = state.ctxRef() == null ? null : state.ctxRef().get();
+    Database db = ctx != null ? ctx.database() : (state.dbRef() == null ? null : state.dbRef().get());
+    if (db == null) {
+      MOUNTED_STATES.remove(characterId);
+      return false;
+    }
+    BiConsumer<Session, Packet> broadcaster = state.broadcaster();
+    if (broadcaster == null && ctx != null) {
+      broadcaster = ctx::sendPacket;
+    }
+    if (broadcaster == null) {
+      broadcaster = VehicleValidationService::sendPacketDirect;
+    }
+    return dismountOnSceneChange(db, session, false, broadcaster);
+  }
+
+  public static boolean dismountIfMountedInCombat(
+      GameContext ctx, Session session, BiConsumer<Session, Packet> stageBroadcaster) {
+    if (ctx == null || session == null || session.characterId() <= 0) {
+      return false;
+    }
+    if (!MOUNTED_STATES.containsKey((long) session.characterId())) {
+      return false;
+    }
+    BiConsumer<Session, Packet> broadcaster =
+        stageBroadcaster != null ? stageBroadcaster : ctx::sendPacket;
+    return dismountOnSceneChange(ctx.database(), session, false, broadcaster);
+  }
+
+  private static void sendPacketDirect(Session session, Packet packet) {
+    if (session == null || packet == null || session.isRevoked()) {
+      return;
+    }
+    Channel ch = session.channel();
+    if (ch == null || !ch.isActive()) {
+      return;
+    }
+    byte[] frame =
+        FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, packet.opcode(), packet.body());
+    if (session.cryptEnabled()) {
+      session.enc().encodeInPlace(
+          frame, FrameCodec.CRYPT_OFFSET, frame.length - FrameCodec.CRYPT_OFFSET);
+    }
+    WriteBatchScope.write(ch, frame);
   }
 
   public static float queryMoveSpeedMultiplier(Database db, long characterId) {
@@ -379,6 +468,12 @@ public final class VehicleValidationService {
             alive,
             Clock.systemUTC());
     RideOutcome outcome = execution.outcome();
+    if (outcome.allowed() && outcome.vehicleHash() != 0) {
+      MOUNTED_STATES.put(
+          (long) clientSession.characterId(),
+          new MountedState(
+              new WeakReference<>(ctx.database()), new WeakReference<>(ctx), townBroadcaster));
+    }
     if (outcome.allowed() && execution.stateChanged() && townBroadcaster != null) {
       townBroadcaster.accept(clientSession, outcome.replyPacket());
     } else {
