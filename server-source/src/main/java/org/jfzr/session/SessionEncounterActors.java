@@ -229,15 +229,14 @@ final class SessionEncounterActors {
 
   /** Drop our reference; retire departing room unconditionally and clear encounter queues. */
   void leaveStageRoom() {
-    var departing = stageRoom;
-    departing.retireDeparting();
+    StageRoom departing;
     synchronized (actorLock) {
-      if (this.stageRoom == departing) {
-        this.stageRoom = new StageRoom(owner);
-      }
+      departing = this.stageRoom;
+      this.stageRoom = new StageRoom(owner);
       clearEncounterCollectionsLocked();
       this.lastServiceNpcKey = null;
     }
+    departing.retireDeparting();
   }
 
   String lastServiceNpcKey() {

@@ -32,11 +32,13 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.StageRoom;
 import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageTransferHistory;
 import org.jfzr.world.stage.StageWaveRuntime;
 
 public final class L141GhostLifecycleTest {
   private static final int STRESS_ROUNDS = 1000;
   private static final Field PENDING_WAVES = resolvePendingField();
+  private static final Field ENTRY_TAIL = resolveEntryTailField();
 
   private L141GhostLifecycleTest() {}
 
@@ -47,6 +49,24 @@ public final class L141GhostLifecycleTest {
       return field;
     } catch (ReflectiveOperationException failure) {
       throw new ExceptionInInitializerError(failure);
+    }
+  }
+
+  private static Field resolveEntryTailField() {
+    try {
+      Field field = StageTransferHistory.class.getDeclaredField("entryTail");
+      field.setAccessible(true);
+      return field;
+    } catch (ReflectiveOperationException failure) {
+      throw new ExceptionInInitializerError(failure);
+    }
+  }
+
+  private static ScheduledFuture<?> readEntryTail(StageTransferHistory transfers) {
+    try {
+      return (ScheduledFuture<?>) ENTRY_TAIL.get(transfers);
+    } catch (IllegalAccessException failure) {
+      throw new AssertionError("无法读取 StageTransferHistory.entryTail", failure);
     }
   }
 
@@ -192,6 +212,7 @@ public final class L141GhostLifecycleTest {
         runCrossThreadRound(session, ownerCh, kickerCh, round, leaks);
       }
       verifyRetiredRoomGuards(ownerCh, kickerCh, session);
+      verifyCrossThreadEntryTailCancelled(ownerCh, kickerCh, session);
     } finally {
       closeQuietly(ownerCh, kickerCh, server);
       ownerGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
@@ -226,9 +247,15 @@ public final class L141GhostLifecycleTest {
             () -> {
               StageRoom room = session.stageRoom();
               departingRef.set(room);
+              room.transfers().deferEntryTail(session, 60_000L, () -> {});
+              ScheduledFuture<?> entryTail = readEntryTail(room.transfers());
+              check(entryTail != null && !entryTail.isCancelled(), "未成功调度 StageTransferHistory.entryTail 定时器");
               session.combatMonsterHp(800001, 250.0);
               room.waveSerials().emitted(800001);
               session.leaveStageRoom();
+              check(
+                  entryTail.isCancelled() && readEntryTail(room.transfers()) == null,
+                  "owner 线程 leaveStageRoom 未立即取消 StageTransferHistory.entryTail 定时器");
               room.retireDeparting();
               assertIllegalState(() -> room.combat().monsterHp(800001, 100.0), "owner 线程写入已退役房间血量未被拦截");
               assertIllegalState(() -> room.waveSerials().clearSector(), "owner 线程清空已退役房间序号未被拦截");
@@ -247,6 +274,30 @@ public final class L141GhostLifecycleTest {
             })
         .syncUninterruptibly();
     check(retiredRoom.combat().monsterHp(800001) == -1.0, "已退役房间怪物血量未保持归零");
+  }
+
+  private static void verifyCrossThreadEntryTailCancelled(
+      Channel ownerCh, Channel kickerCh, Session session) {
+    var departingRef = new AtomicReference<StageRoom>();
+    var entryTailRef = new AtomicReference<ScheduledFuture<?>>();
+    ownerCh
+        .eventLoop()
+        .submit(
+            () -> {
+              StageRoom room = session.stageRoom();
+              departingRef.set(room);
+              room.transfers().deferEntryTail(session, 60_000L, () -> {});
+              ScheduledFuture<?> entryTail = readEntryTail(room.transfers());
+              check(entryTail != null && !entryTail.isCancelled(), "跨线程测试前未成功调度 entryTail 定时器");
+              entryTailRef.set(entryTail);
+            })
+        .syncUninterruptibly();
+    kickerCh.eventLoop().submit(session::leaveStageRoom).syncUninterruptibly();
+    ownerCh.eventLoop().submit(() -> {}).syncUninterruptibly();
+    StageRoom departing = departingRef.get();
+    check(
+        entryTailRef.get().isCancelled() && readEntryTail(departing.transfers()) == null,
+        "跨线程 leaveStageRoom 未立即取消 StageTransferHistory.entryTail 定时器");
   }
 
   private static void assertIllegalState(Runnable action, String reason) {
@@ -270,10 +321,19 @@ public final class L141GhostLifecycleTest {
       Session session = new Session("l141-shutdown", ownerCh, Stage.GAME);
       var departingRef = new AtomicReference<StageRoom>();
       var timerRef = new AtomicReference<ScheduledFuture<?>>();
+      var entryTailRef = new AtomicReference<ScheduledFuture<?>>();
       Channel finalOwnerCh = ownerCh;
       ownerCh
           .eventLoop()
-          .submit(() -> seedRoundState(session, finalOwnerCh, 9999, departingRef, timerRef))
+          .submit(
+              () -> {
+                seedRoundState(session, finalOwnerCh, 9999, departingRef, timerRef);
+                StageRoom room = departingRef.get();
+                room.transfers().deferEntryTail(session, 60_000L, () -> {});
+                ScheduledFuture<?> entryTail = readEntryTail(room.transfers());
+                check(entryTail != null && !entryTail.isCancelled(), "停机兜底前未成功调度 entryTail 定时器");
+                entryTailRef.set(entryTail);
+              })
           .syncUninterruptibly();
 
       ownerCh.close().syncUninterruptibly();
@@ -283,6 +343,9 @@ public final class L141GhostLifecycleTest {
       StageRoom departing = departingRef.get();
       int serial = 609999;
       check(timerRef.get().isCancelled(), "EventLoop 停机兜底未取消波次定时器");
+      check(
+          entryTailRef.get().isCancelled() && readEntryTail(departing.transfers()) == null,
+          "EventLoop 停机兜底未取消 StageTransferHistory.entryTail 定时器");
       check(departing.combat().monsterHp(serial) == -1.0, "EventLoop 停机兜底未清空离场房间怪物血量");
       check(departing.waveSerials().publishedCount() == 0, "EventLoop 停机兜底未清空离场房间波次序号");
       check(session.questNpcId(serial) == null, "EventLoop 停机兜底未清空 questNpcs");

@@ -86,10 +86,10 @@ public final class StageWaveSerials {
   }
 
   public void clearSector() {
-    if (retired) {
-      return;
-    }
     requireOwner.run();
+    if (retired) {
+      throw new IllegalStateException("Wave serials retired");
+    }
     synchronized (spawned) {
       spawned.clear();
       publishedCount = 0;
