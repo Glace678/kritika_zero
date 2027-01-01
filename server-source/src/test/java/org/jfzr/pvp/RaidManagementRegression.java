@@ -939,6 +939,113 @@ public final class RaidManagementRegression {
       RaidInstanceService.onDisconnect(testDao, 8301);
       RaidInstanceService.onDisconnect(testDao, 8303);
       RaidInstanceService.onDisconnect(testDao, 8304);
+
+      // 4) Active kick vote against B blocks OP_CHANGE_LEADER(B), allows OP_CHANGE_LEADER(C),
+      //    and kicked B cannot remotely OP_RAID_FAIL
+      int guardRaid = RaidInstanceService.createRaid(testDao, 8401, 84010L, "LeadA", "GuardRaid", "RgRd01", 2);
+      check(RaidInstanceService.joinRaid(testDao, guardRaid, 8402, 84020L, "MemB", 2, wk), "8402 joined");
+      check(RaidInstanceService.joinRaid(testDao, guardRaid, 8403, 84030L, "MemC", 3, wk), "8403 joined");
+      check(RaidInstanceService.startRaid(testDao, guardRaid, 8401, wk), "guardRaid started");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8401, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8402L)).get("Result")),
+          "A initiated kick vote against B");
+      Map<String, Object> badTransfer =
+          dispatch(testDao, 8401, RaidInstanceService.OP_CHANGE_LEADER, u64Bytes(8402L));
+      check(Integer.valueOf(1).equals(badTransfer.get("Result"))
+          && Integer.valueOf(0).equals(badTransfer.get("RaidSerial"))
+          && Long.valueOf(0L).equals(badTransfer.get("ChangeLeaderOidAccount")),
+          "OP_CHANGE_LEADER(B) rejected while B has active kick vote");
+      check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + guardRaid) == 8401L,
+          "leader remains A after rejected transfer to kick target B");
+
+      Map<String, Object> cPass = dispatch(testDao, 8403, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1});
+      check(Integer.valueOf(0).equals(cPass.get("Result")) && Integer.valueOf(1).equals(cPass.get("VoteResult")),
+          "C approval passes kick vote against B");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + guardRaid
+          + " AND character_id=8402") == 0L, "B removed from raid_member");
+      check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + guardRaid) == 8401L,
+          "leader remains A after B kicked");
+      check(Boolean.FALSE.equals(
+          dispatch(testDao, 8402, RaidInstanceService.OP_RAID_FAIL, intBytes(guardRaid)).get("IsSuccess")),
+          "kicked B cannot remotely OP_RAID_FAIL");
+      check("IN_PROGRESS".equals(
+          scalarString(testDao, "SELECT state FROM raid_instance WHERE raid_serial=" + guardRaid)),
+          "guardRaid stays IN_PROGRESS after kicked B OP_RAID_FAIL");
+
+      // 5) Transfer leader to non-target C succeeds during active vote against B; expired vote cleaned on transfer
+      int transferRaid = RaidInstanceService.createRaid(testDao, 8501, 85010L, "LeadA2", "TransferRaid", "RgRd01", 2);
+      check(RaidInstanceService.joinRaid(testDao, transferRaid, 8502, 85020L, "MemB2", 2, wk), "8502 joined");
+      check(RaidInstanceService.joinRaid(testDao, transferRaid, 8503, 85030L, "MemC2", 3, wk), "8503 joined");
+      check(RaidInstanceService.startRaid(testDao, transferRaid, 8501, wk), "transferRaid started");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8501, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8502L)).get("Result")),
+          "A2 initiated kick vote against B2");
+      Map<String, Object> okTransferC =
+          dispatch(testDao, 8501, RaidInstanceService.OP_CHANGE_LEADER, u64Bytes(8503L));
+      check(Integer.valueOf(0).equals(okTransferC.get("Result")),
+          "OP_CHANGE_LEADER(C2) succeeds during active kick vote against B2");
+      check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + transferRaid) == 8503L,
+          "leader updated to C2");
+
+      // Expire the kick vote against B2 and confirm C2 can transfer leader to B2 after cleanup
+      try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_kick_vote SET expires_at=? WHERE raid_serial=?")) {
+        ps.setLong(1, System.currentTimeMillis() - 1_000L);
+        ps.setInt(2, transferRaid);
+        ps.executeUpdate();
+      }
+      Map<String, Object> expiredTransferB =
+          dispatch(testDao, 8503, RaidInstanceService.OP_CHANGE_LEADER, u64Bytes(8502L));
+      check(Integer.valueOf(0).equals(expiredTransferB.get("Result")),
+          "OP_CHANGE_LEADER(B2) succeeds when kick vote against B2 is expired");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + transferRaid) == 0L,
+          "expired kick vote cleaned on OP_CHANGE_LEADER");
+      check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + transferRaid) == 8502L,
+          "leader updated to B2 after expired vote cleanup");
+
+      // 6) Dirty kick vote targeting current leader_id is invalidated & cleaned on OP_ANSWER_KICK(1)
+      long nowMs = System.currentTimeMillis();
+      try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO raid_kick_vote(raid_serial,initiator_id,target_id,yes_voters,no_voters,started_at,expires_at) "
+              + "VALUES(?,?,?,?,?,?,?)")) {
+        ps.setInt(1, transferRaid);
+        ps.setInt(2, 8501);
+        ps.setInt(3, 8502);
+        ps.setString(4, "8501");
+        ps.setString(5, "");
+        ps.setLong(6, nowMs);
+        ps.setLong(7, nowMs + 60_000L);
+        ps.executeUpdate();
+      }
+      Map<String, Object> dirtyAnswer =
+          dispatch(testDao, 8503, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1});
+      check(Integer.valueOf(1).equals(dirtyAnswer.get("Result")),
+          "dirty kick vote targeting current leader returns Result=1");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + transferRaid) == 0L,
+          "dirty kick vote targeting current leader deleted");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + transferRaid
+          + " AND character_id=8502") == 1L, "current leader B2 not removed by dirty kick vote");
+
+      // 7) Defense-in-depth: ghost leader outside raid_member cannot fail raid via OP_RAID_FAIL
+      try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_instance SET leader_id=8999, leader_account_id=89990 WHERE raid_serial=?")) {
+        ps.setInt(1, guardRaid);
+        ps.executeUpdate();
+      }
+      check(Boolean.FALSE.equals(
+          dispatch(testDao, 8999, RaidInstanceService.OP_RAID_FAIL, intBytes(guardRaid)).get("IsSuccess")),
+          "ghost leader outside raid_member rejected by OP_RAID_FAIL");
+      check("IN_PROGRESS".equals(
+          scalarString(testDao, "SELECT state FROM raid_instance WHERE raid_serial=" + guardRaid)),
+          "guardRaid remains IN_PROGRESS after ghost leader OP_RAID_FAIL");
+
+      RaidInstanceService.onDisconnect(testDao, 8401);
+      RaidInstanceService.onDisconnect(testDao, 8403);
+      RaidInstanceService.onDisconnect(testDao, 8501);
+      RaidInstanceService.onDisconnect(testDao, 8502);
+      RaidInstanceService.onDisconnect(testDao, 8503);
     } finally {
       Files.deleteIfExists(dbPath);
     }

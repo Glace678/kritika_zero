@@ -1508,9 +1508,17 @@ public final class RaidInstanceService {
       if (target == null || target.isDelayed()) {
         return null;
       }
+      long now = System.currentTimeMillis();
+      RaidInstanceStore.KickVoteRecord vote = RaidInstanceStore.loadKickVote(conn, active);
+      if (vote != null && vote.expiresAt() > now && vote.targetId() == targetId) {
+        return null;
+      }
+      if (vote != null && vote.expiresAt() <= now) {
+        RaidInstanceStore.deleteKickVote(conn, active);
+      }
       RaidInstanceStore.transferLeader(
           conn, active, new RaidInstanceStore.NextLeader(target.characterId(), target.accountId()),
-          System.currentTimeMillis());
+          now);
       out[0] = active;
       out[1] = target.accountId();
       return null;
@@ -1653,6 +1661,7 @@ public final class RaidInstanceService {
       }
       if (vote.expiresAt() <= now
           || detail == null || !"IN_PROGRESS".equals(detail.state())
+          || vote.targetId() == detail.leaderId()
           || !RaidInstanceStore.isMember(conn, active, vote.targetId())) {
         RaidInstanceStore.deleteKickVote(conn, active);
         return null;
@@ -1687,6 +1696,7 @@ public final class RaidInstanceService {
         targetAccountOut[0] = targetProfile != null && targetProfile.playerName() != null
             ? targetProfile.playerName() : "";
         RaidInstanceStore.removeMember(conn, active, vote.targetId());
+        ensureValidLeaderAfterKick(conn, active, detail, now);
         RaidInstanceStore.deleteKickVote(conn, active);
         res[1] = 1;
       } else if (no.size() * 2 >= eligible) {
@@ -1715,6 +1725,25 @@ public final class RaidInstanceService {
     overrides.put("Result", res[0] == 1 ? 0 : 1);
     overrides.put("VoteResult", res[1]);
     overrides.put("OidPlayer", (long) res[2]);
+  }
+
+  private static void ensureValidLeaderAfterKick(
+      Connection conn, int active, RaidInstanceStore.RaidDetail detail, long now)
+      throws SQLException {
+    if (RaidInstanceStore.isMember(conn, active, detail.leaderId())) {
+      return;
+    }
+    RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextOnlineMember(conn, active);
+    if (next == null) {
+      next = RaidInstanceStore.findNextMember(conn, active);
+    }
+    if (next != null) {
+      RaidInstanceStore.transferLeader(conn, active, next, now);
+    } else if ("IN_PROGRESS".equals(detail.state())) {
+      RaidInstanceStore.failRaidInTx(conn, active, now);
+    } else {
+      RaidInstanceStore.disbandRaid(conn, active, now);
+    }
   }
 
   private static void handleCancelKick(
