@@ -8,15 +8,21 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.handler.GatewayHandler;
+import org.jfzr.redteam.guards.L053_GatewayInflightQuotaGuard;
 import org.jfzr.redteam.guards.L053_LoginThrottleAndPoolGuard;
 import org.jfzr.redteam.guards.L053_LoginThrottleAndPoolGuard.Config;
 import org.jfzr.redteam.guards.L053_LoginThrottleAndPoolGuard.Decision;
@@ -35,7 +41,8 @@ public final class L053_LoginBruteforceFuzzTest {
     testSourceIpSprayAndRegisterFlood();
     testLauncherPoolExhaustionBaselineAndGuard();
     testHighCardinalityConcurrencyMemoryBound();
-    System.out.println("=== L053 红队靶场全部断言通过 (5/5) ===");
+    testGateway260BurstInflightQuotaGuard();
+    System.out.println("=== L053 红队靶场全部断言通过 (6/6) ===");
   }
 
   private static void testGatewayBruteforceBaselineAndGuard() throws Exception {
@@ -97,7 +104,7 @@ public final class L053_LoginBruteforceFuzzTest {
     assertTrue(afterReset.allowed(), "登录成功清零后单次误输不应立即锁定");
 
     System.out.printf(
-        "[PASS] 1/5 网关爆破基线与守卫: baseline=%d/%d穿透(%dms), guarded=%d次PBKDF2 + %d次O(1)拦截(%dms)%n",
+        "[PASS] 1/6 网关爆破基线与守卫: baseline=%d/%d穿透(%dms), guarded=%d次PBKDF2 + %d次O(1)拦截(%dms)%n",
         baselinePenetrated, baselineRounds, baselineElapsedMs, pbkdf2Calls, blockedCalls, guardedElapsedMs);
   }
 
@@ -117,7 +124,7 @@ public final class L053_LoginBruteforceFuzzTest {
       assertEquals("account_locked", decision.reason(), "拦截原因应为 account_locked");
     }
     assertEquals(1, guard.trackedAccountCount(), "5 种大小写变体应归并为 1 条账号桶");
-    System.out.println("[PASS] 2/5 跨大小写账号变体绕过拦截: 5 种变体归并为 1 桶并同步锁定");
+    System.out.println("[PASS] 2/6 跨大小写账号变体绕过拦截: 5 种变体归并为 1 桶并同步锁定");
   }
 
   private static void testSourceIpSprayAndRegisterFlood() {
@@ -155,7 +162,7 @@ public final class L053_LoginBruteforceFuzzTest {
     clock.addAndGet(600_001L);
     assertTrue(guard.checkAndRecordRegister("127.0.0.1").allowed(), "注册窗口过期后应恢复放行");
 
-    System.out.println("[PASS] 3/5 同源 IP 密码喷洒与 /api/register 洪泛阻断及窗口恢复验证通过");
+    System.out.println("[PASS] 3/6 同源 IP 密码喷洒与 /api/register 洪泛阻断及窗口恢复验证通过");
   }
 
   private static void testLauncherPoolExhaustionBaselineAndGuard() {
@@ -214,7 +221,7 @@ public final class L053_LoginBruteforceFuzzTest {
     assertTrue(guardedSessions.containsKey(legitToken), "正常玩家令牌必须仍然有效");
 
     System.out.println(
-        "[PASS] 4/5 LauncherApi 4097 池耗尽基线复现与守卫配额(<=4)/注销回收验证通过");
+        "[PASS] 4/6 LauncherApi 4097 池耗尽基线复现与守卫配额(<=4)/注销回收验证通过");
   }
 
   private static void testHighCardinalityConcurrencyMemoryBound() throws Exception {
@@ -289,13 +296,230 @@ public final class L053_LoginBruteforceFuzzTest {
             + guard.trackedRegisterIpCount());
 
     System.out.printf(
-        "[PASS] 5/5 高基数并发内存界压测: accounts=%d/%d, ips=%d/%d, registerIps=%d/%d, errors=0%n",
+        "[PASS] 5/6 高基数并发内存界压测: accounts=%d/%d, ips=%d/%d, registerIps=%d/%d, errors=0%n",
         guard.trackedAccountCount(),
         maxTracked,
         guard.trackedIpCount(),
         maxTracked,
         guard.trackedRegisterIpCount(),
         maxTracked);
+  }
+
+  private static void testGateway260BurstInflightQuotaGuard() throws Exception {
+    int burstSize = 260;
+    String attackerIp = "203.0.113.66";
+    int baselineLegitRejected = runBaseline260Burst(burstSize, attackerIp);
+    assertEquals(8, baselineLegitRejected, "无配额基线在单 IP 260 并发突发时应导致正常 IP 100% 拒载");
+
+    ThreadPoolExecutor guardedPool = createGatewayAuthPool();
+    L053_GatewayInflightQuotaGuard guard = new L053_GatewayInflightQuotaGuard();
+    CountDownLatch releaseWorkers = new CountDownLatch(1);
+    CountDownLatch allFinished = new CountDownLatch(28);
+    AtomicInteger admittedAttacker = new AtomicInteger();
+    AtomicInteger quotaRejectedAttacker = new AtomicInteger();
+    AtomicInteger executorRejectedAttacker = new AtomicInteger();
+
+    try {
+      runConcurrentAttackerBurst(
+          burstSize,
+          attackerIp,
+          guard,
+          guardedPool,
+          releaseWorkers,
+          allFinished,
+          admittedAttacker,
+          quotaRejectedAttacker,
+          executorRejectedAttacker);
+      assertEquals(4, admittedAttacker.get(), "受守卫保护时单 IP 最多仅 4 个任务进入计算队列");
+      assertEquals(256, quotaRejectedAttacker.get(), "其余 256 个同源突发必须在 EventLoop O(1) 拒载");
+      assertEquals(0, executorRejectedAttacker.get(), "全局 256 队列不得因单 IP 突发触发 AbortPolicy");
+      assertEquals(4, guard.inFlightForIp(attackerIp), "攻击 IP 当前在途计数应精确为 4");
+
+      verifyThirdPartyAndNatLogins(guard, guardedPool, releaseWorkers, allFinished);
+      releaseWorkers.countDown();
+      assertTrue(allFinished.await(10, TimeUnit.SECONDS), "全部 28 个受保护登录任务应在 10s 内完成并归还配额");
+    } finally {
+      releaseWorkers.countDown();
+      guardedPool.shutdownNow();
+    }
+
+    assertEquals(0, guard.trackedAccountCount(), "任务结束后账号在途映射表必须归零清理，无内存泄漏");
+    assertEquals(0, guard.trackedIpCount(), "任务结束后 IP 在途映射表必须归零清理，无内存泄漏");
+    assertEquals(0, guard.inFlightForIp(attackerIp), "攻击 IP 计数必须归零");
+    assertEquals(0, guard.inFlightForIp("192.0.2.50"), "NAT IP 计数必须归零");
+    verifyInflightMapCapacityBound();
+
+    System.out.printf(
+        "[PASS] 6/6 网关 260 并发突发配额守卫: baselineLegitRejected=%d/8, guardedAdmitted=%d/260, "
+            + "quotaRejected=%d, legitPass=20/20, natPass=4/4, leakedKeys=%d/%d%n",
+        baselineLegitRejected,
+        admittedAttacker.get(),
+        quotaRejectedAttacker.get(),
+        guard.trackedAccountCount(),
+        guard.trackedIpCount());
+  }
+
+  private static int runBaseline260Burst(int burstSize, String attackerIp) throws Exception {
+    ThreadPoolExecutor baselinePool = createGatewayAuthPool();
+    CountDownLatch workersBusy = new CountDownLatch(2);
+    CountDownLatch releaseWorkers = new CountDownLatch(1);
+    int attackerRejected = 0;
+    int legitRejected = 0;
+    try {
+      for (int i = 0; i < burstSize; i++) {
+        try {
+          baselinePool.execute(
+              () -> {
+                workersBusy.countDown();
+                awaitQuietly(releaseWorkers);
+              });
+        } catch (RejectedExecutionException rejected) {
+          attackerRejected++;
+        }
+      }
+      assertTrue(workersBusy.await(5, TimeUnit.SECONDS), "基线 2 个认证工作线程应全部被占用");
+      assertTrue(attackerRejected >= 2, "基线 2 线程+256 队列被单 IP " + attackerIp + " 260 突发打满");
+      for (int i = 0; i < 8; i++) {
+        try {
+          baselinePool.execute(() -> awaitQuietly(releaseWorkers));
+        } catch (RejectedExecutionException rejected) {
+          legitRejected++;
+        }
+      }
+    } finally {
+      releaseWorkers.countDown();
+      baselinePool.shutdownNow();
+    }
+    return legitRejected;
+  }
+
+  private static void runConcurrentAttackerBurst(
+      int burstSize,
+      String attackerIp,
+      L053_GatewayInflightQuotaGuard guard,
+      ThreadPoolExecutor pool,
+      CountDownLatch releaseWorkers,
+      CountDownLatch allFinished,
+      AtomicInteger admitted,
+      AtomicInteger quotaRejected,
+      AtomicInteger executorRejected)
+      throws Exception {
+    ExecutorService callers = Executors.newFixedThreadPool(8);
+    CountDownLatch startGate = new CountDownLatch(1);
+    List<Future<?>> futures = new ArrayList<>(burstSize);
+    try {
+      for (int i = 0; i < burstSize; i++) {
+        final String acc = "burst_acc_" + i;
+        futures.add(
+            callers.submit(
+                () -> {
+                  awaitQuietly(startGate);
+                  L053_GatewayInflightQuotaGuard.Permit permit =
+                      guard.tryAcquireInFlight(acc, attackerIp);
+                  if (permit == null) {
+                    quotaRejected.incrementAndGet();
+                    return;
+                  }
+                  try {
+                    pool.execute(
+                        () -> {
+                          try {
+                            awaitQuietly(releaseWorkers);
+                          } finally {
+                            L053_GatewayInflightQuotaGuard.releaseInFlight(permit);
+                            permit.release();
+                            allFinished.countDown();
+                          }
+                        });
+                    admitted.incrementAndGet();
+                  } catch (RejectedExecutionException rejected) {
+                    L053_GatewayInflightQuotaGuard.releaseInFlight(permit);
+                    executorRejected.incrementAndGet();
+                  }
+                }));
+      }
+      startGate.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      callers.shutdownNow();
+    }
+  }
+
+  private static void verifyThirdPartyAndNatLogins(
+      L053_GatewayInflightQuotaGuard guard,
+      ThreadPoolExecutor pool,
+      CountDownLatch releaseWorkers,
+      CountDownLatch allFinished) {
+    for (int i = 0; i < 20; i++) {
+      String legitAcc = "legit_player_" + i;
+      String legitIp = "198.51.100." + (i + 1);
+      L053_GatewayInflightQuotaGuard.Permit permit = guard.tryAcquireInFlight(legitAcc, legitIp);
+      assertTrue(permit != null, "第三方正常 IP " + legitIp + " 不应受攻击 IP 牵连");
+      pool.execute(
+          () -> {
+            try {
+              awaitQuietly(releaseWorkers);
+            } finally {
+              L053_GatewayInflightQuotaGuard.releaseInFlight(permit);
+              allFinished.countDown();
+            }
+          });
+    }
+    String natIp = "192.0.2.50";
+    for (int i = 0; i < 4; i++) {
+      L053_GatewayInflightQuotaGuard.Permit permit = guard.tryAcquireInFlight("nat_user_" + i, natIp);
+      assertTrue(permit != null, "同 NAT IP 下前 4 名不同账号玩家应全部放行");
+      pool.execute(
+          () -> {
+            try {
+              awaitQuietly(releaseWorkers);
+            } finally {
+              L053_GatewayInflightQuotaGuard.releaseInFlight(permit);
+              allFinished.countDown();
+            }
+          });
+    }
+    L053_GatewayInflightQuotaGuard.Decision natFifth =
+        guard.tryAcquireWithReason("nat_user_4", natIp);
+    assertTrue(!natFifth.allowed(), "同 NAT IP 第 5 条并发必须被单 IP 上限拦截");
+    assertEquals("ip_inflight_limit", natFifth.reason(), "拦截原因应为 ip_inflight_limit");
+    L053_GatewayInflightQuotaGuard.Decision dupAccount =
+        guard.tryAcquireWithReason("NAT_USER_0", "192.0.2.99");
+    assertTrue(!dupAccount.allowed(), "同账号大小写变体跨 IP 并发必须被单账号上限 1 拦截");
+    assertEquals("account_inflight_limit", dupAccount.reason(), "拦截原因应为 account_inflight_limit");
+  }
+
+  private static void verifyInflightMapCapacityBound() {
+    L053_GatewayInflightQuotaGuard tiny =
+        new L053_GatewayInflightQuotaGuard(new L053_GatewayInflightQuotaGuard.Config(1, 4, 2));
+    L053_GatewayInflightQuotaGuard.Permit p1 = tiny.tryAcquireInFlight("cap_a", "198.51.100.201");
+    L053_GatewayInflightQuotaGuard.Permit p2 = tiny.tryAcquireInFlight("cap_b", "198.51.100.202");
+    assertTrue(p1 != null && p2 != null, "容量上限内的前 2 个键应成功获取配额");
+    L053_GatewayInflightQuotaGuard.Decision capHit =
+        tiny.tryAcquireWithReason("cap_c", "198.51.100.203");
+    assertTrue(!capHit.allowed(), "超过 maxTrackedKeys(2) 时应拒绝新键防止 OOM");
+    assertEquals("account_map_capacity_exceeded", capHit.reason(), "超限时应返回容量受限原因");
+    assertEquals(2, tiny.trackedAccountCount(), "账号键数不得超过 maxTrackedKeys");
+    assertEquals(2, tiny.trackedIpCount(), "IP 键数不得超过 maxTrackedKeys");
+    L053_GatewayInflightQuotaGuard.releaseInFlight(p1);
+    L053_GatewayInflightQuotaGuard.releaseInFlight(p2);
+    assertEquals(0, tiny.trackedAccountCount(), "释放后容量测试账号键应全部回收");
+    assertEquals(0, tiny.trackedIpCount(), "释放后容量测试 IP 键应全部回收");
+  }
+
+  private static ThreadPoolExecutor createGatewayAuthPool() {
+    return new ThreadPoolExecutor(
+        2, 2, 60L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(256), new ThreadPoolExecutor.AbortPolicy());
+  }
+
+  private static void awaitQuietly(CountDownLatch latch) {
+    try {
+      latch.await(10, TimeUnit.SECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   private static String simulateNativeIssue(
