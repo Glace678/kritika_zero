@@ -179,8 +179,12 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
-    if (session != null && session.playerSerial() > 0) {
-      defaultBuffScheduler.removeActor(session.playerSerial());
+    if (session != null) {
+      org.jfzr.redteam.guards.L096_BuffPartitionGuard.defaultInstance()
+          .onRoomDestroyed(session.stageRoom(), session);
+      if (session.playerSerial() > 0) {
+        defaultBuffScheduler.removeActor(session.playerSerial());
+      }
     }
   }
 
@@ -330,7 +334,19 @@ public final class P12CombatReports {
           context == null || session == null
               ? null
               : (op, body) -> context.sendPacket(session, new Packet(op, body));
-      handle(db, session, packet, defaultBuffScheduler, emitter);
+      BuffTickScheduler roomBuffs =
+          session == null
+              ? defaultBuffScheduler
+              : org.jfzr.redteam.guards.L096_BuffPartitionGuard.defaultInstance()
+                  .partitionFor(
+                      session.stageRoom(),
+                      session,
+                      pkt -> {
+                        if (context != null) {
+                          context.sendPacket(session, pkt);
+                        }
+                      });
+      handle(db, session, packet, roomBuffs, emitter);
     } catch (RuntimeException ex) {
       log.warn("[combat] P12CombatReports.handle failed: {}", ex.getMessage());
     }
@@ -455,7 +471,7 @@ public final class P12CombatReports {
     return true;
   }
 
-  static void clearSessionBuffsAndFloors(Session session, long nowMs) {
+  public static void clearSessionBuffsAndFloors(Session session, long nowMs) {
     if (session == null || session.playerSerial() <= 0) {
       return;
     }

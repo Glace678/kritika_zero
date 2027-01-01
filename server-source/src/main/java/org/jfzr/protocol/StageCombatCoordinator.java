@@ -10,7 +10,6 @@ import org.jfzr.combat.SkillCast;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.WeakHashMap;
 import org.jfzr.combat.EncounterGeometry;
 import org.jfzr.data.Database;
 import org.jfzr.session.Session;
@@ -19,8 +18,6 @@ public final class StageCombatCoordinator {
   public static final long COMBO_DECAY_NANOS = 4_000_000_000L;
   private static final int OP_REBIRTH_POS = 0x0968;
   private static final double NPC_FACING_THRESHOLD = 0.5;
-  private static final WeakHashMap<StageCombatState, RoomFeedbackState> FEEDBACK_STATES =
-      new WeakHashMap<>();
 
   public record ComboSnapshot(int comboCount, int maxCombo, long lastHitNanos) {}
 
@@ -58,7 +55,7 @@ public final class StageCombatCoordinator {
       this.entryGeneration = entryGeneration;
     }
 
-    void resetSector(long nextGeneration) {
+    synchronized void resetSector(long nextGeneration) {
       entryGeneration = nextGeneration;
       npcPoses.clear();
       counterWindows.clear();
@@ -70,21 +67,8 @@ public final class StageCombatCoordinator {
   }
 
   private static RoomFeedbackState feedbackState(StageCombatState room) {
-    if (room == null) {
-      return null;
-    }
-    RoomFeedbackState state;
-    synchronized (FEEDBACK_STATES) {
-      state = FEEDBACK_STATES.computeIfAbsent(
-          room, r -> new RoomFeedbackState(r.sectors.entryGeneration));
-    }
-    synchronized (state) {
-      long generation = room.sectors.entryGeneration;
-      if (state.entryGeneration != generation) {
-        state.resetSector(generation);
-      }
-    }
-    return state;
+    return org.jfzr.redteam.guards.L096_CombatLockFreeGuard.feedbackState(
+        room, r -> new RoomFeedbackState(r.sectors.entryGeneration), RoomFeedbackState::resetSector);
   }
 
   static void registerNpcPose(

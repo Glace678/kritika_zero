@@ -121,6 +121,8 @@ public final class ToughnessEngine {
   private final Map<Integer, Target> targets = new LinkedHashMap<>();
   private final LinkedHashMap<Integer, Snapshot> dirty = new LinkedHashMap<>();
   private final HitFeedbackValidator validator = new HitFeedbackValidator();
+  private final org.jfzr.redteam.guards.L096_CombatHotpathCacheGuard.AdvanceGate advanceGate =
+      new org.jfzr.redteam.guards.L096_CombatHotpathCacheGuard.AdvanceGate();
   private ToughnessCatalog catalog;
   private Database database;
   private Policy policy = Policy.configured();
@@ -153,6 +155,7 @@ public final class ToughnessEngine {
     targets.clear();
     dirty.clear();
     validator.reset();
+    advanceGate.invalidate();
     generation++;
     scheduled = false;
   }
@@ -277,6 +280,7 @@ public final class ToughnessEngine {
     currentTarget.resetNanos = resetNanos;
     currentTarget.immunity = immunityNanos;
     targets.put(serial, currentTarget);
+    advanceGate.invalidate();
     mark(currentTarget);
   }
 
@@ -337,13 +341,8 @@ public final class ToughnessEngine {
 
   private static HitType trustedType(String skill) {
     // Overrides are operator-controlled verified skill IDs, not client flags or name heuristics.
-    String value =
-        System.getProperty("jfzr.toughness.skillType." + skill, P6SkillTags.forSkill(skill));
-    try {
-      return HitType.valueOf(value);
-    } catch (IllegalArgumentException invalid) {
-      return HitType.SKILL;
-    }
+    return org.jfzr.redteam.guards.L096_CombatLockFreeGuard.resolveSkillType(
+        skill, P6SkillTags::forSkill);
   }
 
   public synchronized boolean hit(int serial, Hit hit, long now) {
@@ -394,6 +393,9 @@ public final class ToughnessEngine {
   }
 
   public synchronized void advance(long now) {
+    if (!advanceGate.shouldAdvance(now)) {
+      return;
+    }
     for (Target currentTarget : targets.values()) {
       if (currentTarget.broken && now - currentTarget.breakUntil >= 0L) {
         restore(currentTarget, currentTarget.breakUntil);
@@ -410,12 +412,14 @@ public final class ToughnessEngine {
       return;
     }
 
+    advanceGate.invalidate();
     restore(currentTarget, now);
   }
 
   public synchronized void remove(int serial) {
     targets.remove(serial);
     dirty.remove(serial);
+    advanceGate.invalidate();
   }
 
   public synchronized List<Snapshot> drain(long now) {
