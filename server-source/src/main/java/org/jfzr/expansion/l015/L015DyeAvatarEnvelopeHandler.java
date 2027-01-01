@@ -1,7 +1,7 @@
-// 【模块职责】接收 0xB566 染色上行请求，校验并剥离 3 字节原生 CRC-16 尾帧后复用原版解包与扣点提交链。
-// 【上游入口与下游输出】供路由替换 DyePointService::apply 接入；调用 NativeRequestEnvelope、PlayerEquipInfoBuilder、DyePointService、DyePointCodec 与 WearSync。
-// 【线程模型与不变量】无状态静态入口，先完成会话归属与 CRC-16 验签再写库；失败统一回执 0xE237 Result=1 且不扣点。
-// 【安全修改指南（供人类与轻量 AI 阅读）】修改验签、尾帧边界或回执顺序后运行 L015DyeAvatarEnvelopeTest（含默认与 legacyUplinks 模式）。
+// 【模块职责】接收 0xB566 染色上行请求，校验会话未撤销/存活态与 3 字节原生 CRC-16 尾帧后提交扣点并同步本人与 AOI 邻居外观。
+// 【上游入口与下游输出】供路由替换 DyePointService::apply 接入；调用 NativeRequestEnvelope、PlayerEquipInfoBuilder、DyePointService、DyePointCodec、WearSync 与 L015AppearanceBroadcastCoordinator_PR1028。
+// 【线程模型与不变量】无状态静态入口，先完成撤销/存活态、会话归属与 CRC-16 验签再写库；失败统一回执 0xE237 Result=1 且不扣点，广播异常不回滚提交亦不阻断 Result=0。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改验签、守卫、尾帧边界或广播顺序后须以默认及 -Djfzr.test.legacyUplinks=true 模式运行 L015DyeAvatarEnvelopeTest。
 
 package org.jfzr.expansion.l015;
 
@@ -11,6 +11,7 @@ import org.jfzr.feature.AvatarDyes;
 import org.jfzr.feature.DyePointService;
 import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.aoi.SpatialAoiGrid;
 import org.jfzr.protocol.DyePointCodec;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
@@ -33,6 +34,14 @@ public final class L015DyeAvatarEnvelopeHandler {
   private L015DyeAvatarEnvelopeHandler() {}
 
   public static void apply(GameContext ctx, Session clientSession, Packet packet) {
+    apply(ctx, null, clientSession, packet);
+  }
+
+  public static void apply(
+      GameContext ctx,
+      SpatialAoiGrid.Scenes aoiScenes,
+      Session clientSession,
+      Packet packet) {
     if (ctx == null || clientSession == null) {
       return;
     }
@@ -48,7 +57,7 @@ public final class L015DyeAvatarEnvelopeHandler {
       reply(ctx, clientSession, 1);
       return;
     }
-    publishAfterCommit(ctx, clientSession, receipt);
+    publishAfterCommit(ctx, aoiScenes, clientSession, receipt);
     reply(ctx, clientSession, 0);
   }
 
@@ -57,12 +66,22 @@ public final class L015DyeAvatarEnvelopeHandler {
     if (packet == null || packet.opcode() != OP_DYE_AVATAR) {
       throw new IllegalArgumentException("Wrong dye avatar opcode");
     }
+    if (clientSession.isRevoked()) {
+      throw new IllegalArgumentException("Session has been revoked");
+    }
+    if (!isLivingHp(clientSession.combatPlayerHp())) {
+      throw new IllegalArgumentException("Character is not alive");
+    }
     if (!WearSync.selected(ctx, clientSession)) {
       throw new IllegalArgumentException("No selected role");
     }
     byte[] payload = NativeRequestEnvelope.payload(packet, MIN_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES);
     byte[] decodable = shieldLegacySentinel(payload);
     return PlayerEquipInfoBuilder.dyes(decodable);
+  }
+
+  private static boolean isLivingHp(double hp) {
+    return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0);
   }
 
   /**
@@ -94,7 +113,10 @@ public final class L015DyeAvatarEnvelopeHandler {
   }
 
   private static void publishAfterCommit(
-      GameContext ctx, Session clientSession, DyePointService.DyeReceipt receipt) {
+      GameContext ctx,
+      SpatialAoiGrid.Scenes aoiScenes,
+      Session clientSession,
+      DyePointService.DyeReceipt receipt) {
     try {
       if (receipt.cost() > 0) {
         ctx.sendRaw(
@@ -105,6 +127,17 @@ public final class L015DyeAvatarEnvelopeHandler {
       WearSync.publish(ctx, clientSession);
     } catch (RuntimeException unavailable) {
       LOG.warn("Dye committed; selection will restore the saved appearance", unavailable);
+    }
+    if (aoiScenes != null) {
+      try {
+        L015AppearanceBroadcastCoordinator_PR1028.broadcastEquipment(
+            ctx, aoiScenes, clientSession);
+      } catch (RuntimeException broadcastFailure) {
+        LOG.warn(
+            "Dye committed; failed to broadcast 0xA68F to AOI neighbors for role {}",
+            clientSession.characterId(),
+            broadcastFailure);
+      }
     }
   }
 

@@ -241,14 +241,27 @@ if (opcode == OP_EQUIP_AVATAR_QUICKSLOT) {
 
 - **问题根因**：真实客户端发送 `0xB566`（`46438`）染色上行包时会在末尾附加 3 字节 `[seq][crc16]` 尾帧，`FrameCodec.tryDecode` 原样保留在 `Packet.body()` 中；存量 `DyePointService.apply` 直接将裸 `packet.body()` 传入 `PlayerEquipInfoBuilder.dyes(byte[])`，后者仅在末尾两字节等于测试魔数 `0xAA 0x55` 时剥离 3 字节，导致真实 CRC-16 尾帧残留在流中并触发 `IllegalArgumentException: Unread quest bytes`，使线上染色请求返回 `0xE237 Result=1`。
 - **新增处理器**：`server-source/src/main/java/org/jfzr/expansion/l015/L015DyeAvatarEnvelopeHandler.java`
-- **入口方法**：`L015DyeAvatarEnvelopeHandler.apply(GameContext ctx, Session clientSession, Packet packet)`
-- **当前状态**：本变更**零修改任何存量 `.java` 文件**，仅新增独立模块、回归测试与本挂载清单；需在次日发布窗口执行下方 2 行挂载生效。
+- **入口方法**：
+  - 推荐（含同场景安全 AOI `0xA68F` 广播）：`L015DyeAvatarEnvelopeHandler.apply(GameContext ctx, SpatialAoiGrid.Scenes aoiScenes, Session clientSession, Packet packet)`
+  - 兼容（仅单播本人，`aoiScenes = null`）：`L015DyeAvatarEnvelopeHandler.apply(GameContext ctx, Session clientSession, Packet packet)`
+- **当前状态**：本变更**零修改任何存量 `.java` 文件**，仅维护独立模块、回归测试与本挂载清单；需在次日发布窗口执行下方挂载生效。
 
 ## 2. 次日两行挂载步骤
 
 主路由链路为 `TownServiceRouter.bindInventory`（`server-source/src/main/java/org/jfzr/handler/TownServiceRouter.java:L49-L50`）将 `OP_CHARACTER_EQUIPMENT_B566`（`0xB566` / `46438`）分派至 `EquipmentActions.onPacket`。
 
-### 推荐方式（2 行修改 `EquipmentActions.java`）
+### 推荐方式（直接在 `TownServiceRouter.java` 挂载四参数入口，一步补齐验签、撤销/存活守卫与 `0xA68F` AOI 广播）
+
+在 `TownServiceRouter.java:L49-L50` 将 `OP_CHARACTER_EQUIPMENT_B566` 拆出并直接传入 `aoiScenes`：
+
+```java
+index.positioned(
+    "character.dye",
+    (h, s, p) -> L015DyeAvatarEnvelopeHandler.apply(h.ctx, h.aoi, s, p),
+    OP_CHARACTER_EQUIPMENT_B566);
+```
+
+### 备选方式（2 行修改 `EquipmentActions.java`，按需传入 `aoiScenes`）
 
 目标文件：`server-source/src/main/java/org/jfzr/feature/EquipmentActions.java`
 
@@ -256,20 +269,13 @@ if (opcode == OP_EQUIP_AVATAR_QUICKSLOT) {
    ```java
    import org.jfzr.expansion.l015.L015DyeAvatarEnvelopeHandler;
    ```
-2. 将第 72-75 行的 `DyePointService.apply` 替换为 `L015DyeAvatarEnvelopeHandler.apply`：
+2. 将第 72-75 行的 `DyePointService.apply` 替换为 `L015DyeAvatarEnvelopeHandler.apply`（若可访问 `aoiScenes` 则传四参数，否则暂用三参数兼容重载）：
    ```java
    if (packet.opcode() == 0xB566) {
-     L015DyeAvatarEnvelopeHandler.apply(ctx, clientSession, packet);
+     L015DyeAvatarEnvelopeHandler.apply(ctx, aoiScenes, clientSession, packet);
      return true;
    }
    ```
-
-### 备选方式（直接在 `TownServiceRouter.java` 独立路由）
-
-若需绕过 `EquipmentActions.onPacket` 直接在主路由器绑定，可在 `TownServiceRouter.java:L49-L50` 将 `OP_CHARACTER_EQUIPMENT_B566` 拆出并绑定：
-```java
-index.positioned("character.dye", (h, s, p) -> L015DyeAvatarEnvelopeHandler.apply(h.ctx, s, p), OP_CHARACTER_EQUIPMENT_B566);
-```
 
 ## 3. 一键回滚步骤
 
@@ -286,7 +292,8 @@ if (packet.opcode() == 0xB566) {
 
 ## 4. 兼容性与注意事项
 
-- **测试夹具兼容**：`NativeRequestEnvelope.payload` 在启用 `-Djfzr.test.legacyUplinks=true` 时自动兼容 `0xAA55` 假尾帧；存量直接调用 `DyePointService.apply` 的单元测试（如 `WardrobeCommitRegression`）在挂载前完全不受影响，切换主路由后若经路由器调用 `0xB566`，需确保夹具携带合法 CRC-16 尾帧或开启 `-Djfzr.test.legacyUplinks=true`。
+- **严格 CRC-16 验签与会话守卫**：`NativeRequestEnvelope.payload` 始终强制执行真实 CRC-16 校验（即使传入 `-Djfzr.test.legacyUplinks=true` 亦拒收 `0xAA55` 假尾帧）；`L015DyeAvatarEnvelopeHandler.decodeAndValidate` 同时拒绝已撤销会话（`clientSession.isRevoked()`）与死亡角色（`combatPlayerHp() <= 0` 且非未初始化哨兵 `-1.0`），统一返回 `0xE237 Result=1` 且不扣点。
+- **AOI 广播与异常隔离**：传入非空 `aoiScenes` 时，染色提交成功后在独立异常隔离块内调用 `L015AppearanceBroadcastCoordinator_PR1028.broadcastEquipment` 向同场景安全 AOI 邻居推送 `0xA68F`（操作者自身不接收 `0xA68F`）；广播失败绝不回滚已提交扣点，亦不阻断 `0xE237 Result=0`。
 - **`0xAA55` 净荷尾字节边界**：若剥离 3 字节真实尾帧后的净荷本身恰好以 `0xAA 0x55` 结尾，`L015DyeAvatarEnvelopeHandler.shieldLegacySentinel` 会显式检测并在长度允许（`<= 2045` 字节）时附加 3 字节保护尾 `[0x00, 0xAA, 0x55]`，抵消 `PlayerEquipInfoBuilder.payload` 的误截断；若超过长度上限则 fail-closed 返回 `0xE237 Result=1`。
 
 ## 5. 挂载前后验收命令
@@ -301,12 +308,12 @@ javac --release 21 -encoding UTF-8 \
   -d /tmp/tc \
   server-source/src/test/java/org/jfzr/expansion/L015DyeAvatarEnvelopeTest.java
 
-# 3. 运行原生 CRC-16 回归（默认模式，拒绝假 0xAA55 尾帧）
+# 3. 运行默认模式回归（含严格 CRC-16、AOI 0xA68F 广播、撤销/死亡拦截）
 LC_ALL=C.UTF-8 java -Xmx512m \
   -cp "/tmp/tc:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')" \
   org.jfzr.expansion.L015DyeAvatarEnvelopeTest
 
-# 4. 运行 legacyUplinks 兼容回归（允许 0xAA55 夹具）
+# 4. 运行 legacyUplinks=true 模式回归（验证仍严格拒收 0xAA55 假尾帧）
 LC_ALL=C.UTF-8 java -Xmx512m -Djfzr.test.legacyUplinks=true \
   -cp "/tmp/tc:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')" \
   org.jfzr.expansion.L015DyeAvatarEnvelopeTest
@@ -453,11 +460,18 @@ org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
     ctx, aoiScenes, clientSession);
 ```
 
-### 3.3 `0xB566` 时装染色 — `DyePointService.apply`
-挂载位置：`server-source/src/main/java/org/jfzr/feature/DyePointService.java`（紧接 `WearSync.publish(ctx, clientSession);` 之后，位于 `reply(ctx, clientSession, 0);` 之前）
+### 3.3 `0xB566` 时装染色 — 推荐直接挂载 `L015DyeAvatarEnvelopeHandler.apply`
+推荐挂载位置：`TownServiceRouter.java` 或 `EquipmentActions.java`（直接替换为四参数入口，一步完成 CRC-16 验签、撤销/存活守卫、扣点落盘、本人 `WearSync` 与安全 AOI `0xA68F` 广播）：
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastEquipment(
+org.jfzr.expansion.l015.L015DyeAvatarEnvelopeHandler.apply(
+    ctx, aoiScenes, clientSession, packet);
+```
+
+若仍沿用存量 `DyePointService.apply`，则可在 `WearSync.publish(ctx, clientSession);` 之后、`reply(ctx, clientSession, 0);` 之前追加：
+
+```java
+org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator_PR1028.broadcastEquipment(
     ctx, aoiScenes, clientSession);
 ```
 
