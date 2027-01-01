@@ -8,7 +8,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -28,7 +30,7 @@ import static org.jfzr.feature.ContractAndLuckyService.exec;
 final class ContractStore {
   private static final String CONTRACT_KIND_CLAUSE = "UPPER(kind) <> 'ITEM_PERIOD'";
   private static final String ITEM_PERIOD_KIND_CLAUSE = "UPPER(kind) IN ('ITEM_PERIOD', 'EVENT')";
-  private static final String NOBLE_MEMBERSHIP_CONTRACT_ID = "contract_noble_membership";
+  static final String NOBLE_MEMBERSHIP_CONTRACT_ID = "contract_noble_membership";
   private static final DateTimeFormatter VIP_EXPIRE_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -84,25 +86,87 @@ final class ContractStore {
         + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
         + " kind=excluded.kind,status='ACTIVE',expires_at=excluded.expires_at,updated_at=excluded.updated_at",
         characterId, contractId, safeKind, newExpiresAt, nowEpoch);
+    if (NOBLE_MEMBERSHIP_CONTRACT_ID.equals(contractId)) {
+      syncAccountVipMembershipAfterExtendInTx(conn, characterId, newExpiresAt);
+    }
     return newExpiresAt;
   }
 
   private static long readActiveBaseEpoch(
       Connection conn, long characterId, String contractId, long nowEpoch) throws SQLException {
+    long baseEpoch = nowEpoch;
     String sql = "SELECT status, expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?";
     try (var query = conn.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setString(2, contractId);
       try (var rows = query.executeQuery()) {
         if (rows.next() && "ACTIVE".equals(rows.getString(1))) {
-          long existing = rows.getLong(2);
-          if (existing > nowEpoch) {
-            return existing;
-          }
+          baseEpoch = Math.max(baseEpoch, rows.getLong(2));
         }
       }
     }
-    return nowEpoch;
+    if (NOBLE_MEMBERSHIP_CONTRACT_ID.equals(contractId)) {
+      long accountExpireSec = readAccountVipMembershipExpireSecForCharacter(conn, characterId);
+      baseEpoch = Math.max(baseEpoch, accountExpireSec);
+    }
+    return baseEpoch;
+  }
+
+  private static long readAccountVipMembershipExpireSecForCharacter(
+      Connection conn, long characterId) throws SQLException {
+    if (!hasAccountVipMembershipColumn(conn)) {
+      return 0L;
+    }
+    long accountId = queryAccountIdForCharacter(conn, characterId);
+    return accountId > 0L ? readAccountVipMembershipExpireSec(conn, accountId) : 0L;
+  }
+
+  private static long readAccountVipMembershipExpireSec(
+      Connection conn, long accountId) throws SQLException {
+    String sql = "SELECT membership_expire FROM account_vip WHERE account_id = ?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, accountId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return 0L;
+        }
+        String raw = rows.getString(1);
+        if (raw == null || raw.isBlank()) {
+          return 0L;
+        }
+        try {
+          LocalDateTime parsed = FeaturePackets.parseExpire(raw);
+          return parsed == null ? 0L : parsed.atZone(DailyGrants.ZONE).toEpochSecond();
+        } catch (DateTimeParseException invalid) {
+          return 0L;
+        }
+      }
+    }
+  }
+
+  private static void syncAccountVipMembershipAfterExtendInTx(
+      Connection conn, long characterId, long newExpiresAtSec) throws SQLException {
+    if (!hasAccountVipMembershipColumn(conn)) {
+      return;
+    }
+    long accountId = queryAccountIdForCharacter(conn, characterId);
+    if (accountId <= 0L) {
+      return;
+    }
+    long effectiveSec = Math.max(newExpiresAtSec, readAccountVipMembershipExpireSec(conn, accountId));
+    String formatted = Instant.ofEpochSecond(effectiveSec)
+        .atZone(DailyGrants.ZONE)
+        .toLocalDateTime()
+        .format(VIP_EXPIRE_FMT);
+    exec(conn, "INSERT INTO account_vip(account_id, membership_expire) VALUES(?, ?)"
+        + " ON CONFLICT(account_id) DO UPDATE SET membership_expire = excluded.membership_expire",
+        accountId, formatted);
+  }
+
+  private static boolean hasAccountVipMembershipColumn(Connection conn) throws SQLException {
+    return TradeModels.tableExists(conn, "game_character")
+        && TradeModels.tableExists(conn, "account_vip")
+        && P12EntitlementCatalogGuard.loadColumns(conn, "account_vip").contains("membership_expire");
   }
 
   static ActionResult transition(Database db, long characterId, int opcode, String contractId, long nowEpoch)

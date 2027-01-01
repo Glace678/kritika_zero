@@ -1559,6 +1559,11 @@ final class P12EntitlementTransactions {
     if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
       long accountVipBoostExpMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
       existing = Math.max(existing, accountVipBoostExpMs);
+    } else if (opcode == P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND
+        && ContractStore.NOBLE_MEMBERSHIP_CONTRACT_ID.equals(entitlementKey)) {
+      long accountMembershipExpMs =
+          P12CashShop.readAccountVipMembershipExpireMs(connection, accountId);
+      existing = Math.max(existing, accountMembershipExpMs);
     }
     return Math.max(existing, now) + durationMs;
   }
@@ -1690,6 +1695,9 @@ final class P12EntitlementTransactions {
             durationMs,
             now);
     int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
+    if (opcode == P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT) {
+      quantity = Math.max(quantity, countAccountPlayerSlotsInTx(connection, buyer.accountId()));
+    }
     if (quotaRule != null) {
       int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
       upsertQuotaInTx(
