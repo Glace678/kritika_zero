@@ -30,6 +30,7 @@ public final class L146GuildBonusesStateTest {
       verifyExpiredAndDeactivatedSkillsStopApplying(dir);
       verifyResetSkillsNeverFallbackToStaticSoloPassive(dir);
       verifyMultiSkillNonSoloAndLegacySoloFallback(dir);
+      verifyNoviceGuildAndNonPositiveExpirationRejected(dir);
     } finally {
       deleteTree(dir);
     }
@@ -137,6 +138,35 @@ public final class L146GuildBonusesStateTest {
       seedBaseSchema(nonSoloLegacyDb, 4);
       Map<String, Double> empty = SoloGuildProgress.bonuses(nonSoloLegacyDb, 101L, BASE_NOW_MS);
       check(empty.isEmpty(), "非单机模式且无状态表时应返回空映射");
+    }
+  }
+
+  /** 场景 4：新手公会持有效技能行及正式公会零/负到期时间行均不得返回属性加成。 */
+  private static void verifyNoviceGuildAndNonPositiveExpirationRejected(Path dir) throws Exception {
+    try (Database db = openSoloDb(dir.resolve("scenario4-novice-and-nonpositive-expiry.db"))) {
+      seedBaseSchema(db, 6);
+      attachCatalog(db, "GUILD_ATK_01");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        GuildDao.ensureLifecycleSchema(conn);
+        // 新手公会（guild_id=20, novice=1）写入未过期激活技能行
+        st.execute("INSERT INTO guild_skill_state"
+            + "(guild_id,skill_id,level,sp_cost,expiration_time_ms,buff_active,updated_at) VALUES"
+            + "(20,'GUILD_ATK_01',1,1," + (BASE_NOW_MS + 60_000L) + ",1," + BASE_NOW_MS + ")");
+        // 正式公会（guild_id=10, novice=0）写入零值与负值到期时间且 buff_active=1 的技能行
+        st.execute("INSERT INTO guild_skill_state"
+            + "(guild_id,skill_id,level,sp_cost,expiration_time_ms,buff_active,updated_at) VALUES"
+            + "(10,'GUILD_ATK_01',1,1,0,1," + BASE_NOW_MS + "),"
+            + "(10,'GUILD_DEF_01',1,1,-1000,1," + BASE_NOW_MS + ")");
+      }
+
+      check(SoloGuildProgress.bonuses(db, 104L, BASE_NOW_MS).isEmpty(),
+          "新手公会即使存在未过期激活技能行也不得返回属性加成");
+      check(SoloGuildProgress.bonuses(db, 101L, BASE_NOW_MS).isEmpty(),
+          "正式公会 expiration_time_ms<=0 的技能行在正常时间下不得返回属性加成");
+      check(SoloGuildProgress.bonuses(db, 101L, 0L).isEmpty(),
+          "正式公会 expiration_time_ms<=0 的技能行在 nowMs=0 时不得返回属性加成");
+      check(SoloGuildProgress.bonuses(db, 101L, -5_000L).isEmpty(),
+          "正式公会 expiration_time_ms<=0 的技能行在 nowMs=-5000 时不得返回属性加成");
     }
   }
 
