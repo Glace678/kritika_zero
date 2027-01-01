@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 PartyMiniGameService 匹配或奖励规则后运行本回归与 PhaseEPvpRaidRegression。
 package org.jfzr.pvp;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,14 +17,21 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class PartyMiniGameAntiFarmRegression {
   private static final long UTC_DAY_BASE = 1_735_689_600_000L; // 2025-01-01T00:00:00Z
@@ -51,6 +60,9 @@ public final class PartyMiniGameAntiFarmRegression {
       testMixedManualAndAfkMatch(dao);
       testLobbyReadyTimeoutBroadcastAndCleanup(dao);
       testLegacyRoundLogSchemaUpgrade(tempDir);
+      testManualEndStageRoomInventorySyncAndGameContext(dao, tempDir);
+      testTimeoutSettlementRoomInventorySyncOnlineAndOffline(dao, tempDir);
+      testTileRewardActionOrderNoPrematureAndNoFakeGold(db, dao);
       System.out.println(
           "PASS: PartyMiniGameAntiFarmRegression (" + assertions + " assertions passed)");
     } finally {
@@ -74,7 +86,10 @@ public final class PartyMiniGameAntiFarmRegression {
           + "(601, 6001, 0, 0), (602, 6002, 0, 0), (603, 6003, 0, 0), (604, 6004, 0, 0), "
           + "(605, 6005, 0, 0), (606, 6005, 0, 0), (607, 6007, 0, 0), (608, 6008, 0, 0), "
           + "(609, 6009, 0, 0), (610, 6010, 0, 0), "
-          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0)");
+          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0), "
+          + "(705, 7005, 0, 0), (706, 7006, 0, 0), "
+          + "(801, 8001, 0, 0), (802, 8002, 0, 0), (803, 8003, 0, 0), (804, 8004, 0, 0), "
+          + "(805, 8005, 0, 0), (806, 8006, 0, 0), (807, 8007, 0, 0)");
       st.execute("CREATE TABLE ItemInfo("
           + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
           + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
@@ -638,32 +653,32 @@ public final class PartyMiniGameAntiFarmRegression {
 
   private static void testMixedManualAndAfkMatch(P12WaveStateDao dao) throws Exception {
     long baseMs = UTC_DAY_BASE + 14_000_000L;
-    Session sA = makeSessionWithSerial(605, 6005L, 9605, "MIX605");
-    Session sB = makeSessionWithSerial(606, 6006L, 9606, "MIX606");
+    Session sA = makeSessionWithSerial(705, 7005L, 9705, "MIX705");
+    Session sB = makeSessionWithSerial(706, 7006L, 9706, "MIX706");
     PartyMiniGameService.setClock(() -> baseMs);
     try {
       long matchId = startPacketMatch(dao, sA, sB);
-      PartyMiniGameService.performAction(dao, matchId, 605, 4, baseMs + 1_000L);
-      setBoardPosition(dao, matchId, 606, 23);
+      PartyMiniGameService.performAction(dao, matchId, 705, 4, baseMs + 1_000L);
+      setBoardPosition(dao, matchId, 706, 23);
 
       long bTimeoutMs = baseMs + 1_000L + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
       check(PartyMiniGameService.processTimeouts(dao, bTimeoutMs).turnsAdvanced() == 1,
           "mixed match B turn auto-advanced");
       check(queryLong(dao, "SELECT laps_completed FROM minigame_player WHERE match_id=" + matchId
-          + " AND character_id=606") == 0L, "mixed match AFK B laps_completed stays 0");
+          + " AND character_id=706") == 0L, "mixed match AFK B laps_completed stays 0");
 
       long endMs = baseMs + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
       check(PartyMiniGameService.processTimeouts(dao, endMs).matchesSettled() == 1,
           "mixed match settled on timeout");
       check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
-          + " AND character_id=605 AND is_auto_timeout=0") == 1L, "manual A has is_auto_timeout=0");
+          + " AND character_id=705 AND is_auto_timeout=0") == 1L, "manual A has is_auto_timeout=0");
       check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
-          + " AND character_id=606 AND is_auto_timeout=0") == 0L, "AFK B has 0 manual actions");
+          + " AND character_id=706 AND is_auto_timeout=0") == 0L, "AFK B has 0 manual actions");
       check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
-          + " AND character_id=605") > 0L && goldOf(dao, 605) > 0L, "manual A rewarded normally");
+          + " AND character_id=705") > 0L && goldOf(dao, 705) > 0L, "manual A rewarded normally");
       check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
-          + " AND character_id=606") == 0L && goldOf(dao, 606) == 0L, "AFK B receives 0 gold");
-      check(countActivityRankRows(dao, 605) > 0L && countActivityRankRows(dao, 606) == 0L,
+          + " AND character_id=706") == 0L && goldOf(dao, 706) == 0L, "AFK B receives 0 gold");
+      check(countActivityRankRows(dao, 705) > 0L && countActivityRankRows(dao, 706) == 0L,
           "activity rank written for A and skipped for AFK B");
     } finally {
       PartyMiniGameService.resetClock();
@@ -881,5 +896,416 @@ public final class PartyMiniGameAntiFarmRegression {
     Session session = makeSession(charId, accountId, accountName);
     session.playerSerial(playerSerial);
     return session;
+  }
+
+  private static void testManualEndStageRoomInventorySyncAndGameContext(
+      P12WaveStateDao dao, Path tempDir) throws Exception {
+    long startMs = UTC_DAY_BASE + 20_000_000L;
+    long endMs = startMs + 200_000L;
+    Session sA = makeSessionWithSerial(801, 8001L, 9801, "InvA");
+    Session sB = makeSessionWithSerial(802, 8002L, 9802, "InvB");
+    List<String> invEvents = new ArrayList<>();
+    PartyMiniGameService.setClock(() -> startMs);
+    PartyMiniGameService.setOnlineSessionChecker(cid -> cid == 801 || cid == 802);
+    PartyMiniGameService.setRoomInventorySyncHook(
+        (mid, cid, slots) -> invEvents.add(mid + ":" + cid + ":" + slots.size()));
+    try {
+      long matchId = startPacketMatch(dao, sA, sB);
+      PartyMiniGameService.performAction(dao, matchId, 801, 6, startMs + 1_000L);
+      PartyMiniGameService.performAction(dao, matchId, 802, 6, startMs + 2_000L);
+
+      PartyMiniGameService.setClock(() -> endMs);
+      Map<String, Object> ov = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, 801, sA, new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")),
+          "manual end stage succeeds when both A and B staged stones");
+      Object actorSync = ov.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+      check(actorSync instanceof List<?> list && !list.isEmpty(),
+          "actor A overrides contains STOCK_INVENTORY_SYNC_KEY");
+      check(invEvents.size() == 1 && invEvents.getFirst().startsWith(matchId + ":802:"),
+          "roomInventorySyncHook fires once for teammate B only, actual=" + invEvents);
+      check(stoneCountOf(dao, 801) == 1L && stoneCountOf(dao, 802) == 1L,
+          "both A and B persisted 1 Event_Bind_EnhanceStone");
+    } finally {
+      PartyMiniGameService.setRoomInventorySyncHook(null);
+      PartyMiniGameService.setOnlineSessionChecker(null);
+      PartyMiniGameService.resetClock();
+    }
+
+    // Real GameContext + bindSessionWalletSync(ctx): teammate B receives 60812 backpack frame
+    Path ctxDbPath = tempDir.resolve("manual_inv_sync_ctx.db");
+    Path resRoot = Path.of("resource-minimal").toAbsolutePath().normalize();
+    SoloBalance solo = new SoloBalance(false, 0, 0, 0, 1, 100, 0);
+    EmbeddedChannel chA = new EmbeddedChannel();
+    EmbeddedChannel chB = new EmbeddedChannel();
+    try (Database ctxDb = new Database(ctxDbPath.toString(), solo)) {
+      ctxDb.applySchema();
+      seedGameContextStoneTables(ctxDb, "(901, 9001, 0, 'CtxA', 1, 70, 0, 0),(902, 9002, 0, 'CtxB', 1, 70, 0, 0)",
+          "(9001,'Acc901',''),(9002,'Acc902','')");
+      try (GameContext ctx = openGameContext(ctxDbPath, resRoot, ctxDb, solo)) {
+        PartyMiniGameService.bindSessionWalletSync(ctx);
+        PartyMiniGameService.bindOnlineSessionChecker(ctx);
+        Session ctxA = registerCtxSession(ctx, chA, 901, 9001L, 9901, "CtxA");
+        Session ctxB = registerCtxSession(ctx, chB, 902, 9002L, 9902, "CtxB");
+        P12WaveStateDao ctxDao = new P12WaveStateDao(ctxDb);
+        PartyMiniGameService.setClock(() -> startMs + 500_000L);
+        long ctxMatch = startPacketMatch(ctxDao, ctxA, ctxB);
+        PartyMiniGameService.performAction(ctxDao, ctxMatch, 901, 6, startMs + 501_000L);
+        PartyMiniGameService.performAction(ctxDao, ctxMatch, 902, 6, startMs + 502_000L);
+        drainFrameOpcodes(chA);
+        drainFrameOpcodes(chB);
+
+        PartyMiniGameService.setClock(() -> startMs + 700_000L);
+        Map<String, Object> ctxOv = new LinkedHashMap<>();
+        PartyMiniGameService.handlePacket(
+            ctxDao, 901, ctxA, new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ctxOv);
+        check(Integer.valueOf(0).equals(ctxOv.get("Result")), "ctx manual end stage ok");
+        check(ctxOv.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> l && !l.isEmpty(),
+            "ctx actor A receives STOCK_INVENTORY_SYNC_KEY");
+        List<Integer> mateOps = drainFrameOpcodes(chB);
+        check(mateOps.contains(60812),
+            "ctx teammate B receives 60812 backpack slot sync frame, actual=" + mateOps);
+        check(mateOps.contains(9317),
+            "ctx teammate B receives 9317 gold sync frame, actual=" + mateOps);
+        List<Integer> actorDirectOps = drainFrameOpcodes(chA);
+        check(!actorDirectOps.contains(60812),
+            "ctx actor A does not receive duplicate 60812 from roomInventorySyncHook, actual="
+                + actorDirectOps);
+      } finally {
+        PartyMiniGameService.bindSessionWalletSync(null);
+        PartyMiniGameService.bindOnlineSessionChecker(null);
+        PartyMiniGameService.resetClock();
+      }
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+    }
+  }
+
+  private static void testTimeoutSettlementRoomInventorySyncOnlineAndOffline(
+      P12WaveStateDao dao, Path tempDir) throws Exception {
+    long startMs = UTC_DAY_BASE + 25_000_000L;
+    Session s1 = makeSessionWithSerial(803, 8003L, 9803, "To1");
+    Session s2 = makeSessionWithSerial(804, 8004L, 9804, "To2");
+    Session s3 = makeSessionWithSerial(805, 8005L, 9805, "To3Off");
+    List<Integer> syncedChars = new ArrayList<>();
+    PartyMiniGameService.setClock(() -> startMs);
+    // 803 and 804 online; 805 offline. Simulate 803 throwing to verify per-session isolation.
+    PartyMiniGameService.setOnlineSessionChecker(cid -> cid == 803 || cid == 804);
+    PartyMiniGameService.setRoomInventorySyncHook((mid, cid, slots) -> {
+      syncedChars.add(cid);
+      if (cid == 803) {
+        throw new IllegalStateException("simulated session send failure for 803");
+      }
+    });
+    try {
+      handleOk(dao, s1, PartyMiniGameService.OP_AUTO_MATCHING);
+      handleOk(dao, s2, PartyMiniGameService.OP_AUTO_MATCHING);
+      handleOk(dao, s3, PartyMiniGameService.OP_AUTO_MATCHING);
+      long matchId = queryLong(dao,
+          "SELECT match_id FROM minigame_player WHERE character_id=803 ORDER BY match_id DESC LIMIT 1");
+      handleOk(dao, s1, PartyMiniGameService.OP_READY);
+      handleOk(dao, s2, PartyMiniGameService.OP_READY);
+      handleOk(dao, s3, PartyMiniGameService.OP_READY);
+      handleOk(dao, s1, PartyMiniGameService.OP_START);
+      PartyMiniGameService.performAction(dao, matchId, 803, 6, startMs + 1_000L);
+      PartyMiniGameService.performAction(dao, matchId, 804, 6, startMs + 2_000L);
+      PartyMiniGameService.performAction(dao, matchId, 805, 6, startMs + 3_000L);
+
+      long timeoutMs = startMs + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
+      var sweep = PartyMiniGameService.processTimeouts(dao, timeoutMs);
+      check(sweep.matchesSettled() == 1, "3-player timeout match settled");
+      check(syncedChars.equals(List.of(803, 804)),
+          "timeout settlement syncs online members 803 & 804 despite 803 error and skips offline 805, actual="
+              + syncedChars);
+    } finally {
+      PartyMiniGameService.setRoomInventorySyncHook(null);
+      PartyMiniGameService.setOnlineSessionChecker(null);
+      PartyMiniGameService.resetClock();
+    }
+
+    // Real GameContext + bindSessionWalletSync(ctx) timeout settlement: online receive 60812, offline does not
+    Path ctxDbPath = tempDir.resolve("timeout_inv_sync_ctx.db");
+    Path resRoot = Path.of("resource-minimal").toAbsolutePath().normalize();
+    SoloBalance solo = new SoloBalance(false, 0, 0, 0, 1, 100, 0);
+    EmbeddedChannel ch1 = new EmbeddedChannel();
+    EmbeddedChannel ch2 = new EmbeddedChannel();
+    EmbeddedChannel ch3Off = new EmbeddedChannel();
+    try (Database ctxDb = new Database(ctxDbPath.toString(), solo)) {
+      ctxDb.applySchema();
+      seedGameContextStoneTables(ctxDb,
+          "(911, 9101, 0, 'ToCtx1', 1, 70, 0, 0),(912, 9102, 0, 'ToCtx2', 1, 70, 0, 0),"
+              + "(913, 9103, 0, 'ToCtx3', 1, 70, 0, 0)",
+          "(9101,'Acc911',''),(9102,'Acc912',''),(9103,'Acc913','')");
+      try (GameContext ctx = openGameContext(ctxDbPath, resRoot, ctxDb, solo)) {
+        PartyMiniGameService.bindSessionWalletSync(ctx);
+        PartyMiniGameService.bindOnlineSessionChecker(ctx);
+        Session ctx1 = registerCtxSession(ctx, ch1, 911, 9101L, 9911, "ToCtx1");
+        Session ctx2 = registerCtxSession(ctx, ch2, 912, 9102L, 9912, "ToCtx2");
+        Session ctx3Off = new Session("ctx-913-off", ch3Off, Stage.GAME);
+        ctx3Off.characterId(913);
+        ctx3Off.accountId(9103L);
+        ctx3Off.playerSerial(9913);
+        ctx3Off.account("ToCtx3");
+        // Intentionally NOT added to ctx.sessions() -> treated as offline
+
+        P12WaveStateDao ctxDao = new P12WaveStateDao(ctxDb);
+        long t0 = startMs + 1_000_000L;
+        PartyMiniGameService.setClock(() -> t0);
+        handleOk(ctxDao, ctx1, PartyMiniGameService.OP_AUTO_MATCHING);
+        handleOk(ctxDao, ctx2, PartyMiniGameService.OP_AUTO_MATCHING);
+        handleOk(ctxDao, ctx3Off, PartyMiniGameService.OP_AUTO_MATCHING);
+        long mId = queryLong(ctxDao,
+            "SELECT match_id FROM minigame_player WHERE character_id=911 ORDER BY match_id DESC LIMIT 1");
+        handleOk(ctxDao, ctx1, PartyMiniGameService.OP_READY);
+        handleOk(ctxDao, ctx2, PartyMiniGameService.OP_READY);
+        handleOk(ctxDao, ctx3Off, PartyMiniGameService.OP_READY);
+        handleOk(ctxDao, ctx1, PartyMiniGameService.OP_START);
+        PartyMiniGameService.performAction(ctxDao, mId, 911, 6, t0 + 1_000L);
+        PartyMiniGameService.performAction(ctxDao, mId, 912, 6, t0 + 2_000L);
+        PartyMiniGameService.performAction(ctxDao, mId, 913, 6, t0 + 3_000L);
+        drainFrameOpcodes(ch1);
+        drainFrameOpcodes(ch2);
+        drainFrameOpcodes(ch3Off);
+
+        long tEnd = t0 + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
+        check(PartyMiniGameService.processTimeouts(ctxDao, tEnd).matchesSettled() == 1,
+            "ctx 3-player timeout match settled");
+        List<Integer> ops1 = drainFrameOpcodes(ch1);
+        List<Integer> ops2 = drainFrameOpcodes(ch2);
+        List<Integer> ops3 = drainFrameOpcodes(ch3Off);
+        check(ops1.contains(60812) && ops1.contains(9317),
+            "ctx timeout online player 911 receives 60812 and 9317, actual=" + ops1);
+        check(ops2.contains(60812) && ops2.contains(9317),
+            "ctx timeout online player 912 receives 60812 and 9317, actual=" + ops2);
+        check(!ops3.contains(60812) && !ops3.contains(9317),
+            "ctx timeout offline player 913 receives 0 inventory/gold sync frames, actual=" + ops3);
+      } finally {
+        PartyMiniGameService.bindSessionWalletSync(null);
+        PartyMiniGameService.bindOnlineSessionChecker(null);
+        PartyMiniGameService.resetClock();
+      }
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      ch3Off.finishAndReleaseAll();
+    }
+  }
+
+  private static void testTileRewardActionOrderNoPrematureAndNoFakeGold(
+      Database db, P12WaveStateDao dao) throws Exception {
+    EmbeddedChannel chA = new EmbeddedChannel();
+    EmbeddedChannel chB = new EmbeddedChannel();
+    Session sA = new Session("ord-806", chA, Stage.GAME);
+    sA.characterId(806);
+    sA.accountId(8006L);
+    sA.playerSerial(9806);
+    sA.account("OrdA");
+    Session sB = new Session("ord-807", chB, Stage.GAME);
+    sB.characterId(807);
+    sB.accountId(8007L);
+    sB.playerSerial(9807);
+    sB.account("OrdB");
+
+    Map<String, List<Packet>> peerInbox = new LinkedHashMap<>();
+    AtomicInteger prematureHookCalls = new AtomicInteger();
+    long[] fakeNow = {UTC_DAY_BASE + 30_000_000L};
+    PartyMiniGameService.setClock(() -> fakeNow[0]);
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> peerInbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    PartyMiniGameService.setTileRewardPushHook((mid, cid, grant, pkt) -> prematureHookCalls.incrementAndGet());
+    try {
+      List<Packet> replies = new ArrayList<>();
+      check(P12WaveRouter.dispatch(db, sA,
+          new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), replies::add), "806 match");
+      check(P12WaveRouter.dispatch(db, sB,
+          new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), replies::add), "807 match");
+      check(P12WaveRouter.dispatch(db, sA,
+          new Packet(PartyMiniGameService.OP_READY, new byte[] {1}), replies::add), "806 ready");
+      check(P12WaveRouter.dispatch(db, sB,
+          new Packet(PartyMiniGameService.OP_READY, new byte[] {1}), replies::add), "807 ready");
+      check(P12WaveRouter.dispatch(db, sA,
+          new Packet(PartyMiniGameService.OP_START, new byte[0]), replies::add), "806 start");
+      replies.clear();
+      peerInbox.clear();
+
+      // 1) 806 rolls 6 -> tile 6 (1st stone): strict 55283 -> 30382 (Event_Bind_EnhanceStone) -> 39165
+      fakeNow[0] = findTimestampForDice(fakeNow[0] + 1_000L, 806, 6);
+      check(P12WaveRouter.dispatch(db, sA,
+          new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), replies::add), "806 tile 6 action");
+      check(prematureHookCalls.get() == 0, "no premature direct tileRewardPushHook before S2C_ACTION");
+      verifyTileRewardActionFrames(replies, peerInbox.getOrDefault(sB.id(), List.of()), 9806, 6);
+      replies.clear();
+      peerInbox.clear();
+
+      // 2) 807 rolls 3 -> tile 3 (non-stone %3==0): strictly 55283 -> 39165, NO 30382 / NO Gold
+      fakeNow[0] = findTimestampForDice(fakeNow[0] + 1_000L, 807, 3);
+      check(P12WaveRouter.dispatch(db, sB,
+          new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), replies::add), "807 tile 3 action");
+      verifyNoTileRewardActionFrames(replies, peerInbox.getOrDefault(sA.id(), List.of()), "tile 3");
+      replies.clear();
+      peerInbox.clear();
+
+      // 3) 806 rolls 6 -> tile 12 (2nd stone, reaches MAX_TILE_STONES_PER_MATCH=2): 55283 -> 30382 -> 39165
+      fakeNow[0] = findTimestampForDice(fakeNow[0] + 1_000L, 806, 6);
+      check(P12WaveRouter.dispatch(db, sA,
+          new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), replies::add), "806 tile 12 action");
+      verifyTileRewardActionFrames(replies, peerInbox.getOrDefault(sB.id(), List.of()), 9806, 12);
+      replies.clear();
+      peerInbox.clear();
+
+      // 4) 807 rolls 1 (tile 4), then 806 rolls 6 -> tile 18 (over stone cap): NO 30382
+      fakeNow[0] = findTimestampForDice(fakeNow[0] + 1_000L, 807, 1);
+      check(P12WaveRouter.dispatch(db, sB,
+          new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), replies::add), "807 tile 4 action");
+      replies.clear();
+      peerInbox.clear();
+
+      fakeNow[0] = findTimestampForDice(fakeNow[0] + 1_000L, 806, 6);
+      check(P12WaveRouter.dispatch(db, sA,
+          new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), replies::add), "806 tile 18 action");
+      verifyNoTileRewardActionFrames(replies, peerInbox.getOrDefault(sB.id(), List.of()), "tile 18 over cap");
+      PartyMiniGameService.onDisconnect(dao, 806);
+    } finally {
+      PartyMiniGameService.setTileRewardPushHook(null);
+      PartyMiniGameService.resetPacketSender();
+      PartyMiniGameService.resetClock();
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyTileRewardActionFrames(
+      List<Packet> actorReplies, List<Packet> matePackets, int expectedSerial, int expectedTile) {
+    List<Integer> expectedOps = List.of(
+        PartyMiniGameBroadcaster.S2C_ACTION,
+        PartyMiniGameBroadcaster.S2C_TILE_REWARD,
+        PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT);
+    List<Integer> actorOps = actorReplies.stream().map(Packet::opcode).toList();
+    List<Integer> mateOps = matePackets.stream().map(Packet::opcode).toList();
+    check(actorOps.equals(expectedOps),
+        "actor OP_ACTION order 55283->30382->39165 at tile " + expectedTile + ", actual=" + actorOps);
+    check(mateOps.equals(expectedOps),
+        "mate OP_ACTION order 55283->30382->39165 at tile " + expectedTile + ", actual=" + mateOps);
+    for (Packet rewardPkt : List.of(actorReplies.get(1), matePackets.get(1))) {
+      Map<String, Object> dec =
+          P12BinaryWireCodec.decodeS2c(PartyMiniGameBroadcaster.S2C_TILE_REWARD, rewardPkt.body());
+      check("Event_Bind_EnhanceStone".equals(dec.get("ItemId"))
+          && !"Gold".equals(dec.get("ItemId"))
+          && ((Number) dec.get("ActorSerial")).intValue() == expectedSerial
+          && ((Number) dec.get("Count")).longValue() == 1L
+          && ((Number) dec.get("TilePosition")).longValue() == expectedTile,
+          "30382 carries real Event_Bind_EnhanceStone payload, actual=" + dec);
+    }
+  }
+
+  private static void verifyNoTileRewardActionFrames(
+      List<Packet> actorReplies, List<Packet> matePackets, String label) {
+    List<Integer> expectedOps = List.of(
+        PartyMiniGameBroadcaster.S2C_ACTION,
+        PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT);
+    List<Integer> actorOps = actorReplies.stream().map(Packet::opcode).toList();
+    List<Integer> mateOps = matePackets.stream().map(Packet::opcode).toList();
+    check(actorOps.equals(expectedOps),
+        "actor receives no 30382 on " + label + ", actual=" + actorOps);
+    check(mateOps.equals(expectedOps),
+        "mate receives no 30382 on " + label + ", actual=" + mateOps);
+  }
+
+  private static long findTimestampForDice(long baseMillis, int characterId, int desiredDice) {
+    for (long candidate = baseMillis; candidate < baseMillis + 100L; candidate++) {
+      int dice = 1 + (int) (Math.abs((candidate ^ (characterId * 31L)) % 6L));
+      if (dice == desiredDice) {
+        return candidate;
+      }
+    }
+    throw new AssertionError("Could not find deterministic timestamp for dice=" + desiredDice);
+  }
+
+  private static void seedGameContextStoneTables(
+      Database ctxDb, String characterRowsSql, String accountRowsSql) throws Exception {
+    try (Connection conn = ctxDb.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR IGNORE INTO account(id, login, password_hash) VALUES " + accountRowsSql);
+      st.execute("INSERT OR IGNORE INTO game_character(id, account_id, slot_index, name, class_id, "
+          + "level, gold, dia) VALUES " + characterRowsSql);
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+          + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+          + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL, "
+          + "ItemLevel INTEGER NOT NULL DEFAULT 1, EquipInfo_EquipPart TEXT NOT NULL DEFAULT '', "
+          + "src_file TEXT NOT NULL DEFAULT '', EquipInfo_Status_key TEXT NOT NULL DEFAULT '', "
+          + "EquipInfo_Status_value TEXT NOT NULL DEFAULT '', "
+          + "EquipInfo_BaseStatusId TEXT NOT NULL DEFAULT '')");
+      st.execute("CREATE TABLE IF NOT EXISTS item_detail("
+          + "equip_id INTEGER PRIMARY KEY, attack_power INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+          + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, "
+          + "status_key TEXT NOT NULL, value REAL NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'ACCOUNT')");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+          + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+          + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL, "
+          + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, "
+          + "grade TEXT NOT NULL, durability REAL NOT NULL, "
+          + "stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL, tab INTEGER NOT NULL, "
+          + "enhance_level INTEGER NOT NULL DEFAULT 0, expire_time TEXT NOT NULL DEFAULT '', "
+          + "option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute("INSERT OR IGNORE INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ACCOUNT')");
+      st.execute("INSERT OR IGNORE INTO ItemInfo(row_id, Id, InventoryTab, MaxStackCount, "
+          + "MaxPossessionLimit, Grade, EquipInfo_MaxDurability) "
+          + "VALUES(7001, 'Event_Bind_EnhanceStone', 'CONSUME', 999, 999, 'COMMON', 0.0)");
+    }
+  }
+
+  private static GameContext openGameContext(
+      Path dbPath, Path resRoot, Database ctxDb, SoloBalance solo) throws Exception {
+    ServerConfig cfg = new ServerConfig(
+        "127.0.0.1", 39138, 39136, 39135, dbPath.toString(), resRoot.toString(),
+        ServerConfig.FrameMode.FRAMED, 4096, "test", "COMFORTABLE", "127.0.0.1", "WARN",
+        false, 65389, false, false, "13", false, 1, 1, 1, 60, false, "", solo);
+    var ctor = GameContext.class.getDeclaredConstructor(
+        ServerConfig.class, Database.class, WaveSpawner.View.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(cfg, ctxDb, WaveSpawner.prepareResourceRoot(resRoot.toString()));
+  }
+
+  private static Session registerCtxSession(
+      GameContext ctx, EmbeddedChannel ch, int charId, long accountId, int serial, String name) {
+    Session s = new Session("ctx-" + charId, ch, Stage.GAME);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(serial);
+    s.account(name);
+    ctx.sessions().add(s);
+    return s;
+  }
+
+  private static List<Integer> drainFrameOpcodes(EmbeddedChannel channel) {
+    List<Integer> opcodes = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] bytes = new byte[buf.readableBytes()];
+          buf.readBytes(bytes);
+          int off = 0;
+          while (off + FrameCodec.HEADER_LEN <= bytes.length) {
+            byte[] hdr = new byte[FrameCodec.HEADER_LEN];
+            System.arraycopy(bytes, off, hdr, 0, FrameCodec.HEADER_LEN);
+            int totalLen = FrameCodec.peekTotalLength(hdr);
+            if (totalLen < FrameCodec.HEADER_LEN || off + totalLen > bytes.length) {
+              break;
+            }
+            opcodes.add(FrameCodec.peekOpcode(hdr));
+            off += totalLen;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return opcodes;
   }
 }
