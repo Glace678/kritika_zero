@@ -190,6 +190,7 @@ public final class GatewayDualBanRecheckRegression {
       ctx.sessions().add(gw);
       try {
         gateway.onPacket(gw, buildLogonPacket("DbBanGateway01", "StrongPass#2026"));
+        awaitEmbeddedLogon(ch, gw);
         check(!gw.isRevoked() && ch.isOpen(), "Scenario B: logon succeeds before ban op=" + opcode);
         drainOutbound(ch);
 
@@ -347,6 +348,7 @@ public final class GatewayDualBanRecheckRegression {
     ctx.sessions().add(gameSession);
     try {
       gateway.onPacket(gwSession, buildLogonPacket("NormalPlayer01", "StrongPass#2026"));
+      awaitEmbeddedLogon(gwCh, gwSession);
       check(!gwSession.isRevoked() && gwCh.isOpen(), "Normal flow: logon succeeds");
       drainOutbound(gwCh);
 
@@ -428,6 +430,23 @@ public final class GatewayDualBanRecheckRegression {
     writer.u16(text.length() + 1);
     writer.bytes(raw);
     writer.u16(0);
+  }
+
+  private static void awaitEmbeddedLogon(EmbeddedChannel ch, Session session) {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      ch.runPendingTasks();
+      if (!session.account().isEmpty() || session.isRevoked() || !ch.isOpen()) {
+        return;
+      }
+      try {
+        Thread.sleep(10L);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+    ch.runPendingTasks();
   }
 
   private static int drainOutbound(EmbeddedChannel ch) {
