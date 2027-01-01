@@ -108,6 +108,9 @@ public final class WaterNavigation {
         if (start.equals(finish)) {
             return List.of(new Route(List.of(start), List.of(startTriangles.getFirst()), 0.0, 0.0));
         }
+        if (allowed.locate(finish).isEmpty()) {
+            return List.of();
+        }
         Search search = new Search(allowed, finish, policy, surfaces, budget);
         for (Triangle triangle : startTriangles) {
             search.offer(search.createLabel(new State(triangle, start), 0.0, 0.0, null));

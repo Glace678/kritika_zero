@@ -7,6 +7,9 @@ import org.jfzr.physics.navigation.NavigationMesh.Edge;
 import org.jfzr.physics.navigation.NavigationMesh.Triangle;
 import org.jfzr.physics.navigation.PathSafety;
 import org.jfzr.physics.navigation.Point2;
+import org.jfzr.physics.navigation.TerrainNavigation;
+import org.jfzr.physics.navigation.TerrainNavigation.Cell;
+import org.jfzr.physics.navigation.TerrainNavigation.Tile;
 import org.jfzr.physics.navigation.WaterNavigation;
 import org.jfzr.physics.navigation.WaterNavigation.Policy;
 import org.jfzr.physics.navigation.WaterNavigation.Route;
@@ -25,6 +28,7 @@ public final class Phase10NavigationWaterBudgetRegression {
         verifyCustomBudgetDeterminism();
         verifyZeroLengthHighDragShortCircuit();
         verifyPositiveLengthOverflowStillThrows();
+        verifyUnreachableFinishFastFailAndShoreBoundary();
         System.out.println("WaterNavigation Pareto budget, determinism, and zero-length checks passed");
     }
 
@@ -102,6 +106,92 @@ public final class Phase10NavigationWaterBudgetRegression {
             return;
         }
         throw new AssertionError("Expected IllegalArgumentException for positive-length overflow");
+    }
+
+    private static void verifyUnreachableFinishFastFailAndShoreBoundary() {
+        TerrainNavigation terrain = buildMixedDeepWaterGrid(12);
+        Point2 start = point(0.5, 0.5);
+        Point2 outOfDomainStart = point(-10.0, -10.0);
+        Point2 outOfDomainFinish = point(20.0, 20.0);
+        Point2 deepWaterFinish = point(9.5, 9.5);
+        Policy zeroRadius = new Policy(4.0, 0.0, 1.0, 0.0);
+        Policy positiveRadius = new Policy(4.0, 0.0, 1.0, 0.2);
+
+        // 预热 JIT，避免类加载噪声干扰快失败耗时对比。
+        terrain.route(outOfDomainStart, point(1.5, 1.5), 4.0, 1.0, 0.0);
+        terrain.route(start, outOfDomainFinish, 4.0, 1.0, 0.0);
+        terrain.route(start, deepWaterFinish, 4.0, 1.0, 0.2);
+
+        long startOutMs = measureEmptyRouteMs(() ->
+            terrain.route(outOfDomainStart, point(1.5, 1.5), 4.0, 1.0, 0.0), "out-of-domain start");
+        long finishOutRouteMs = measureEmptyRouteMs(() ->
+            terrain.route(start, outOfDomainFinish, 4.0, 1.0, 0.0), "out-of-domain finish (TerrainNavigation)");
+        long finishOutParetoMs = measureEmptyRouteMs(() ->
+            WaterNavigation.paretoWithSurfaces(terrain.mesh(), start, outOfDomainFinish, zeroRadius,
+                triangle -> surfaceForMixedGrid(triangle)), "out-of-domain finish (WaterNavigation)");
+        long deepFinishRouteMs = measureEmptyRouteMs(() ->
+            terrain.route(start, deepWaterFinish, 4.0, 1.0, 0.2), "deep-water finish (TerrainNavigation)");
+        long deepFinishParetoMs = measureEmptyRouteMs(() ->
+            WaterNavigation.paretoWithSurfaces(terrain.mesh(), start, deepWaterFinish, positiveRadius,
+                triangle -> surfaceForMixedGrid(triangle)), "deep-water finish (WaterNavigation)");
+
+        long maxAllowedMs = Math.max(25L, startOutMs * 5L + 10L);
+        require(finishOutRouteMs <= maxAllowedMs && finishOutParetoMs <= maxAllowedMs,
+            "Out-of-domain finish did not fast-fail: route=" + finishOutRouteMs
+                + "ms, pareto=" + finishOutParetoMs + "ms, baseline=" + startOutMs + "ms");
+        require(deepFinishRouteMs <= maxAllowedMs && deepFinishParetoMs <= maxAllowedMs,
+            "Deep-water finish did not fast-fail: route=" + deepFinishRouteMs
+                + "ms, pareto=" + deepFinishParetoMs + "ms, baseline=" + startOutMs + "ms");
+
+        verifyShoreBoundaryReachable(terrain, start);
+        System.out.printf(java.util.Locale.ROOT,
+            "12x12 mixed grid fast-fail: startOut=%d ms, finishOut=%d/%d ms, deepFinish=%d/%d ms%n",
+            startOutMs, finishOutRouteMs, finishOutParetoMs, deepFinishRouteMs, deepFinishParetoMs);
+    }
+
+    private static void verifyShoreBoundaryReachable(TerrainNavigation terrain, Point2 start) {
+        NavigationMesh traversable = terrain.traversableMesh(1.0);
+        List<Route> shoreEdgeRoutes = terrain.route(start, point(8.0, 8.5), 4.0, 1.0, 0.0);
+        require(!shoreEdgeRoutes.isEmpty(), "Expected feasible route to shore shared edge");
+        verifyParetoFrontInvariants(traversable, shoreEdgeRoutes);
+
+        List<Route> shoreVertexRoutes = terrain.route(start, point(8.0, 8.0), 4.0, 1.0, 0.0);
+        require(!shoreVertexRoutes.isEmpty(), "Expected feasible route to shore shared vertex");
+        verifyParetoFrontInvariants(traversable, shoreVertexRoutes);
+    }
+
+    private static long measureEmptyRouteMs(java.util.function.Supplier<List<Route>> query, String label) {
+        long started = System.nanoTime();
+        List<Route> routes = query.get();
+        long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+        require(routes.isEmpty(), "Expected empty routes for " + label + ", got: " + routes.size());
+        return elapsedMs;
+    }
+
+    private static TerrainNavigation buildMixedDeepWaterGrid(int size) {
+        List<Cell> cells = new ArrayList<>(size * size);
+        for (int x = 0; x < size; x++) {
+            for (int y = 0; y < size; y++) {
+                Tile tile = new Tile(point(x, y), point(x + 1, y + 1));
+                cells.add(new Cell(tile, surfaceForTile(x, y)));
+            }
+        }
+        return TerrainNavigation.fromCells(cells);
+    }
+
+    private static Surface surfaceForMixedGrid(Triangle triangle) {
+        Point2 c = triangle.centroid();
+        return surfaceForTile((int) Math.floor(c.x()), (int) Math.floor(c.y()));
+    }
+
+    private static Surface surfaceForTile(int x, int y) {
+        if (x >= 8 && y >= 8) {
+            return new Surface(3.0, 0.4, 1.0);
+        }
+        if ((x + y) % 2 == 1) {
+            return new Surface(0.5, 0.25, 1.0);
+        }
+        return new Surface(0.0, 0.0, 1.0);
     }
 
     private static void verifyParetoFrontInvariants(NavigationMesh mesh, List<Route> routes) {
