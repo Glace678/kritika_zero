@@ -17,6 +17,10 @@ import java.text.MessageFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -41,6 +45,7 @@ public final class LocalControlHardeningRegression {
       verifyCloseSkipsOversizedStateFileWithoutOom(tempDir);
       verifyCloseSkipsSymlinkStateFileWithoutDeletingTarget(tempDir);
       verifyCloseSkipsFifoStateFileWithoutBlocking(tempDir);
+      verifyConcurrentCloseAndStartupMutualExclusion(tempDir);
       System.out.println("PASS LocalControlHardeningRegression");
     } finally {
       deleteRecursively(tempDir);
@@ -329,6 +334,100 @@ public final class LocalControlHardeningRegression {
     }
     if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
       throw new AssertionError("Lock file should be cleaned up after skipping FIFO state file");
+    }
+  }
+
+  private static void verifyConcurrentCloseAndStartupMutualExclusion(Path root) throws Exception {
+    Path state = root.resolve("concurrent-lock-race").resolve("control.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 40; round++) {
+        runSingleCloseStartupHandoverRound(pool, state, lockPath, round);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void runSingleCloseStartupHandoverRound(
+      ExecutorService pool, Path state, Path lockPath, int round) throws Exception {
+    AutoCloseable instanceA = newLocalControl(state, () -> {});
+    AutoCloseable instanceB = null;
+    try {
+      assertConstructionFailsWithIOException(state, "contending startup while A alive (round " + round + ")");
+      if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("Instance A lock file missing after failed contention in round " + round);
+      }
+      CountDownLatch startGate = new CountDownLatch(1);
+      Future<?> closeTask = pool.submit(() -> closeAfterGate(startGate, instanceA));
+      Future<AutoCloseable> startTask =
+          pool.submit(() -> startLocalControlAfterGate(startGate, state, round));
+      startGate.countDown();
+      closeTask.get(5, TimeUnit.SECONDS);
+      instanceB = startTask.get(5, TimeUnit.SECONDS);
+      assertLiveInstanceHoldsExclusiveLock(state, lockPath, round);
+    } finally {
+      instanceA.close();
+      if (instanceB != null) {
+        instanceB.close();
+      }
+    }
+    if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS) || Files.exists(state, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("Control artifacts remained after B.close() in round " + round);
+    }
+  }
+
+  private static void assertLiveInstanceHoldsExclusiveLock(Path state, Path lockPath, int round)
+      throws Exception {
+    if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("Instance B lock file was deleted after A.close() in round " + round);
+    }
+    assertConstructionFailsWithIOException(state, "instance C while B alive (round " + round + ")");
+    ControlEndpoint endpointB = readEndpoint(state);
+    String reply = send(endpointB.port(), "PING " + endpointB.token() + "\n");
+    if (!endpointB.expectedOk().equals(reply)) {
+      throw new AssertionError("Instance B PING failed in round " + round + ": " + reply);
+    }
+  }
+
+  private static void closeAfterGate(CountDownLatch gate, AutoCloseable instance) {
+    awaitLatchUninterruptibly(gate);
+    try {
+      instance.close();
+    } catch (Exception ex) {
+      throw new RuntimeException(ex);
+    }
+  }
+
+  private static AutoCloseable startLocalControlAfterGate(
+      CountDownLatch gate, Path state, int round) throws Exception {
+    awaitLatchUninterruptibly(gate);
+    return startLocalControlUntilAcquired(state, round);
+  }
+
+  private static AutoCloseable startLocalControlUntilAcquired(Path state, int round)
+      throws Exception {
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+    while (System.nanoTime() < deadlineNanos) {
+      try {
+        return newLocalControl(state, () -> {});
+      } catch (InvocationTargetException ex) {
+        if (ex.getCause() instanceof IOException) {
+          Thread.onSpinWait();
+          continue;
+        }
+        throw ex;
+      }
+    }
+    throw new AssertionError("Timed out acquiring LocalControl for instance B in round " + round);
+  }
+
+  private static void awaitLatchUninterruptibly(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
     }
   }
 
