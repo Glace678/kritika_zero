@@ -30,8 +30,12 @@ final class PracticeGhostStore implements AutoCloseable {
   private static final int RIGHT_ACTOR_OFFSET = 176;
   private static final double ARENA_EDGE = 12.0;
   private static final double MAX_DASH_SPEED = 9.0;
+  private static final double MAX_HORIZONTAL_SPEED = 20.0;
+  private static final double MAX_VERTICAL_SPEED = 20.0;
   private static final double MAX_CONTACT_PUSH = 0.76;
   private static final double STEP_EPSILON = 1e-6;
+  private static final double MAX_STEP_DELTA =
+      MAX_HORIZONTAL_SPEED / 60.0 + MAX_CONTACT_PUSH + STEP_EPSILON;
   private static final String CORRUPT_RECORD = "original local ghost record differs";
   private static final String GALLERY_FULL = "local gallery is full; no existing tapes were replaced";
   private static final String META_DOMAIN = "p18_ghost_meta_v1\0";
@@ -49,7 +53,7 @@ final class PracticeGhostStore implements AutoCloseable {
   private record ProjectionFrame(double lx, double lz, double rx, double rz, int lhp, int rhp) {}
 
   private record DlrAnchor(
-      int warm, ActorSnapshot left, ActorSnapshot right, int firstLeftWord, int firstRightWord) {}
+      int warm, ActorSnapshot left, ActorSnapshot right, boolean[] burstPressed) {}
 
   PracticeGhostStore(Path directory) throws Exception {
     Path dir = directory.toRealPath();
@@ -138,6 +142,10 @@ final class PracticeGhostStore implements AutoCloseable {
     return hp >= 0 && hp <= MAX_HP;
   }
 
+  private static boolean validSpeed(double value, double max) {
+    return Double.isFinite(value) && Math.abs(value) <= max;
+  }
+
   private static DlrAnchor validateDlr1(byte[] dlr, int firstTick, int lastTick)
       throws SQLException {
     if (dlr == null || dlr.length < DLR1_HEADER_BYTES || dlr.length > MAX_DLR_BYTES
@@ -162,8 +170,8 @@ final class PracticeGhostStore implements AutoCloseable {
     verifyDlrCrc(dlr, headerCrc);
     ActorSnapshot[] lastActors = validateDlrFrames(buf, base, history);
     int inputsStart = DLR1_HEADER_BYTES + history * DuelTimeline.BYTES;
-    int[] firstWords = validateDlrInputs(buf, inputsStart, count + warm);
-    return new DlrAnchor(warm, lastActors[0], lastActors[1], firstWords[0], firstWords[1]);
+    boolean[] burstPressed = validateDlrInputs(buf, inputsStart, count + warm);
+    return new DlrAnchor(warm, lastActors[0], lastActors[1], burstPressed);
   }
 
   private static void verifyDlrCrc(byte[] dlr, int headerCrc) throws SQLException {
@@ -198,27 +206,30 @@ final class PracticeGhostStore implements AutoCloseable {
     int hp = buf.getInt(offset + 56);
     if (!validArenaCoord(x) || !validArenaCoord(z)
         || !Double.isFinite(y) || y < 0.0 || y > ARENA_EDGE
-        || !Double.isFinite(vx) || !Double.isFinite(vz) || !Double.isFinite(vy)
+        || !validSpeed(vx, MAX_HORIZONTAL_SPEED)
+        || !validSpeed(vz, MAX_HORIZONTAL_SPEED)
+        || !validSpeed(vy, MAX_VERTICAL_SPEED)
         || !validHp(hp)) {
       throw new SQLException(CORRUPT_RECORD);
     }
     return new ActorSnapshot(x, z, vx, vz, hp);
   }
 
-  private static int[] validateDlrInputs(ByteBuffer buf, int start, int recordCount)
+  private static boolean[] validateDlrInputs(ByteBuffer buf, int start, int recordCount)
       throws SQLException {
-    int firstLeftWord = 0, firstRightWord = 0;
+    boolean[] burstPressed = new boolean[recordCount];
     for (int i = 0; i < recordCount; i++) {
       int offset = start + i * INPUT_RECORD_BYTES;
       if (buf.getLong(offset + 12) < 0) {
         throw new SQLException(CORRUPT_RECORD);
       }
-      if (i == 0) {
-        firstLeftWord = buf.getInt(offset);
-        firstRightWord = buf.getInt(offset + 4);
-      }
+      int leftWord = buf.getInt(offset);
+      int rightWord = buf.getInt(offset + 4);
+      burstPressed[i] =
+          ((leftWord >>> 4) & DuelTimeline.BURST) != 0
+              || ((rightWord >>> 4) & DuelTimeline.BURST) != 0;
     }
-    return new int[] {firstLeftWord, firstRightWord};
+    return burstPressed;
   }
 
   private static void validateProjection(byte[] projection, int frameCount, DlrAnchor anchor)
@@ -228,7 +239,7 @@ final class PracticeGhostStore implements AutoCloseable {
       throw new SQLException(CORRUPT_RECORD);
     }
     var buf = ByteBuffer.wrap(projection).order(ByteOrder.LITTLE_ENDIAN);
-    int prevLeftHp = -1, prevRightHp = -1;
+    ProjectionFrame prev = null;
     for (int i = 0; i < frameCount; i++) {
       var frame =
           new ProjectionFrame(
@@ -241,12 +252,30 @@ final class PracticeGhostStore implements AutoCloseable {
       }
       if (i == 0) {
         validateAnchorConsistency(anchor, frame);
-      } else if (frame.lhp() > prevLeftHp || prevLeftHp - frame.lhp() > MAX_TICK_DAMAGE
-          || frame.rhp() > prevRightHp || prevRightHp - frame.rhp() > MAX_TICK_DAMAGE) {
+      } else {
+        validateStepConsistency(prev, frame, anchor.burstPressed()[anchor.warm() + i]);
+      }
+      prev = frame;
+    }
+  }
+
+  private static void validateStepConsistency(
+      ProjectionFrame prev, ProjectionFrame frame, boolean burstPressed) throws SQLException {
+    if (frame.lhp() > prev.lhp() || prev.lhp() - frame.lhp() > MAX_TICK_DAMAGE
+        || frame.rhp() > prev.rhp() || prev.rhp() - frame.rhp() > MAX_TICK_DAMAGE) {
+      throw new SQLException(CORRUPT_RECORD);
+    }
+    if (prev.lhp() == 0 || prev.rhp() == 0) {
+      if (!sameState(frame, prev.lx(), prev.lz(), prev.rx(), prev.rz(), prev.lhp(), prev.rhp())) {
         throw new SQLException(CORRUPT_RECORD);
       }
-      prevLeftHp = frame.lhp();
-      prevRightHp = frame.rhp();
+      return;
+    }
+    if (isBurstEscapeFrame(burstPressed, frame, prev.lhp(), prev.rhp())) {
+      return;
+    }
+    if (!withinDelta(frame, prev.lx(), prev.lz(), prev.rx(), prev.rz(), MAX_STEP_DELTA)) {
+      throw new SQLException(CORRUPT_RECORD);
     }
   }
 
@@ -257,18 +286,19 @@ final class PracticeGhostStore implements AutoCloseable {
         || f.rhp() > anchor.right().hp() || anchor.right().hp() - f.rhp() > maxLoss) {
       throw new SQLException(CORRUPT_RECORD);
     }
-    if (anchor.warm() != 0) {
-      return;
-    }
     if (anchor.left().hp() == 0 || anchor.right().hp() == 0) {
-      if (f.lx() != anchor.left().x() || f.lz() != anchor.left().z()
-          || f.rx() != anchor.right().x() || f.rz() != anchor.right().z()
-          || f.lhp() != anchor.left().hp() || f.rhp() != anchor.right().hp()) {
+      if (!sameState(
+          f, anchor.left().x(), anchor.left().z(), anchor.right().x(), anchor.right().z(),
+          anchor.left().hp(), anchor.right().hp())) {
         throw new SQLException(CORRUPT_RECORD);
       }
       return;
     }
-    if (isBurstEscapeFrame(anchor, f)) {
+    if (anchor.warm() != 0) {
+      validateWarmAnchorDisplacement(anchor, f);
+      return;
+    }
+    if (isBurstEscapeFrame(anchor.burstPressed()[0], f, anchor.left().hp(), anchor.right().hp())) {
       return;
     }
     if (Math.abs(f.lx() - anchor.left().x()) > maxSingleTickDelta(anchor.left().vx())
@@ -279,12 +309,45 @@ final class PracticeGhostStore implements AutoCloseable {
     }
   }
 
-  private static boolean isBurstEscapeFrame(DlrAnchor anchor, ProjectionFrame f) {
-    boolean burstPressed =
-        ((anchor.firstLeftWord() >>> 4) & DuelTimeline.BURST) != 0
-            || ((anchor.firstRightWord() >>> 4) & DuelTimeline.BURST) != 0;
-    return burstPressed && f.lx() == -2.0 && f.lz() == 0.0 && f.rx() == 2.0 && f.rz() == 0.0
-        && f.lhp() == anchor.left().hp() && f.rhp() == anchor.right().hp();
+  private static void validateWarmAnchorDisplacement(DlrAnchor anchor, ProjectionFrame f)
+      throws SQLException {
+    double anchorLimit = (anchor.warm() + 1) * MAX_STEP_DELTA;
+    if (withinDelta(
+        f, anchor.left().x(), anchor.left().z(), anchor.right().x(), anchor.right().z(),
+        anchorLimit)) {
+      return;
+    }
+    int firstBurst = firstBurstIndex(anchor.burstPressed(), anchor.warm());
+    if (firstBurst < 0
+        || !withinDelta(f, -2.0, 0.0, 2.0, 0.0, (anchor.warm() - firstBurst) * MAX_STEP_DELTA)) {
+      throw new SQLException(CORRUPT_RECORD);
+    }
+  }
+
+  private static int firstBurstIndex(boolean[] burstPressed, int maxIndex) {
+    for (int i = 0; i <= maxIndex; i++) {
+      if (burstPressed[i]) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static boolean sameState(
+      ProjectionFrame f, double lx, double lz, double rx, double rz, int lhp, int rhp) {
+    return f.lx() == lx && f.lz() == lz && f.rx() == rx && f.rz() == rz
+        && f.lhp() == lhp && f.rhp() == rhp;
+  }
+
+  private static boolean withinDelta(
+      ProjectionFrame f, double lx, double lz, double rx, double rz, double limit) {
+    return Math.abs(f.lx() - lx) <= limit && Math.abs(f.lz() - lz) <= limit
+        && Math.abs(f.rx() - rx) <= limit && Math.abs(f.rz() - rz) <= limit;
+  }
+
+  private static boolean isBurstEscapeFrame(
+      boolean burstPressed, ProjectionFrame f, int prevLhp, int prevRhp) {
+    return burstPressed && sameState(f, -2.0, 0.0, 2.0, 0.0, prevLhp, prevRhp);
   }
 
   private static double maxSingleTickDelta(double velocity) {

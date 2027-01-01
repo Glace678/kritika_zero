@@ -368,6 +368,155 @@ public final class Phase18ReplayProof {
     for (String bad : List.of("zero_dlr", "bad_magic", "bad_len", "bad_crc", "nan_proj", "pos_inf_proj", "neg_inf_proj", "neg_hp_proj", "bad_ghost")) {
       expectLoadRejected(store, bad);
     }
+    verifyGhostVelocityAndContinuity(store, multi, one);
+  }
+
+  private static byte[] recomputeDlrCrc(byte[] dlr) {
+    byte[] copy = dlr.clone();
+    var crc = new CRC32();
+    crc.update(copy, 0, 28);
+    crc.update(copy, 32, copy.length - 32);
+    ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).putInt(28, (int) crc.getValue());
+    return copy;
+  }
+
+  private static byte[] patchProjectionFrame(
+      byte[] projection, int frameIndex, double lx, double lz, double rx, double rz, int lhp, int rhp) {
+    byte[] copy = projection.clone();
+    ByteBuffer.wrap(copy, frameIndex * PracticeDlrTape.TRACK_BYTES, PracticeDlrTape.TRACK_BYTES)
+        .order(ByteOrder.LITTLE_ENDIAN)
+        .putDouble(lx)
+        .putDouble(lz)
+        .putDouble(rx)
+        .putDouble(rz)
+        .putInt(lhp)
+        .putInt(rhp);
+    return copy;
+  }
+
+  private static String ghostMetaDigest(
+      String label, int firstTick, int lastTick, String dlrSha, String projSha) throws Exception {
+    var digest = MessageDigest.getInstance("SHA-256");
+    digest.update("p18_ghost_meta_v1\0".getBytes(StandardCharsets.UTF_8));
+    byte[] labelBytes = label.getBytes(StandardCharsets.UTF_8);
+    byte[] dlrShaBytes = dlrSha.getBytes(StandardCharsets.UTF_8);
+    byte[] projShaBytes = projSha.getBytes(StandardCharsets.UTF_8);
+    var intBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+    digest.update(intBuf.clear().putInt(labelBytes.length).array());
+    digest.update(labelBytes);
+    digest.update(intBuf.clear().putInt(firstTick).array());
+    digest.update(intBuf.clear().putInt(lastTick).array());
+    digest.update(intBuf.clear().putInt(dlrShaBytes.length).array());
+    digest.update(dlrShaBytes);
+    digest.update(intBuf.clear().putInt(projShaBytes.length).array());
+    digest.update(projShaBytes);
+    return HexFormat.of().formatHex(digest.digest());
+  }
+
+  private static void assertGhostRejectedBothEnds(
+      PracticeGhostStore store, String label, PracticeDlrTape malformed) throws Exception {
+    expectSaveRejected(store, label, malformed);
+    insertRawGhost(store, label, malformed.first(), malformed.last(), malformed.dlr(), malformed.projection());
+    String metaSha =
+        ghostMetaDigest(
+            label,
+            malformed.first(),
+            malformed.last(),
+            PracticeGhostStore.hash(malformed.dlr()),
+            PracticeGhostStore.hash(malformed.projection()));
+    try (var s =
+        store.db.prepareStatement(
+            "INSERT INTO p18_ghost_meta(label,row_sha256) VALUES(?,?)")) {
+      s.setString(1, label);
+      s.setString(2, metaSha);
+      s.executeUpdate();
+    }
+    expectLoadRejected(store, label);
+  }
+
+  private static void verifyGhostVelocityAndContinuity(
+      PracticeGhostStore store, PracticeDlrTape multi, PracticeDlrTape one) throws Exception {
+    // 1. Frame 1-2 full-arena teleport without burst
+    byte[] teleportProj = patchProjectionFrame(multi.projection(), 1, 12.0, 12.0, -12.0, -12.0, 10000, 10000);
+    teleportProj = patchProjectionFrame(teleportProj, 2, -12.0, -12.0, 12.0, 12.0, 10000, 10000);
+    assertGhostRejectedBothEnds(
+        store, "bad_teleport_f12", new PracticeDlrTape(multi.first(), multi.last(), multi.dlr(), teleportProj));
+
+    // 2. Tamper DLR1 anchor vx = vz = 1e100 with valid CRC32 + first-frame teleport
+    int history = ByteBuffer.wrap(one.dlr()).order(ByteOrder.LITTLE_ENDIAN).getInt(20);
+    int lastLeftActor = 32 + (history - 1) * DuelTimeline.BYTES + 48;
+    byte[] hugeHorizVel = one.dlr().clone();
+    ByteBuffer.wrap(hugeHorizVel).order(ByteOrder.LITTLE_ENDIAN)
+        .putDouble(lastLeftActor + 32, 1e100)
+        .putDouble(lastLeftActor + 40, 1e100);
+    hugeHorizVel = recomputeDlrCrc(hugeHorizVel);
+    byte[] firstFrameTeleport = frameBytes(11.5, 11.5, -11.5, -11.5, 10000, 10000);
+    assertGhostRejectedBothEnds(
+        store, "bad_vel_vx_vz", new PracticeDlrTape(one.first(), one.last(), hugeHorizVel, firstFrameTeleport));
+
+    // 3. Tamper DLR1 anchor vy = 1e100 with valid CRC32
+    byte[] hugeVertVel = one.dlr().clone();
+    ByteBuffer.wrap(hugeVertVel).order(ByteOrder.LITTLE_ENDIAN).putDouble(lastLeftActor + 48, 1e100);
+    hugeVertVel = recomputeDlrCrc(hugeVertVel);
+    assertGhostRejectedBothEnds(
+        store, "bad_vel_vy", new PracticeDlrTape(one.first(), one.last(), hugeVertVel, one.projection()));
+
+    // 4. warm = 1 without burst, first frame teleports to (11.9, 11.9)
+    var warmBox = new PracticeTimebox();
+    for (int i = 0; i < 11; i++) {
+      warmBox.step(DuelTimeline.input(1, 0, 0, 0, 0), 0);
+    }
+    PracticeDlrTape warmOne = warmBox.save(1);
+    int warmCount = ByteBuffer.wrap(warmOne.dlr()).order(ByteOrder.LITTLE_ENDIAN).getInt(24);
+    if (warmCount != 1) {
+      throw new AssertionError("expected warm == 1 fixture, got " + warmCount);
+    }
+    byte[] warmTeleport = frameBytes(11.9, 11.9, -11.9, -11.9, 10000, 10000);
+    assertGhostRejectedBothEnds(
+        store, "bad_warm1_teleport", new PracticeDlrTape(warmOne.first(), warmOne.last(), warmOne.dlr(), warmTeleport));
+
+    // 5. Legitimate BURST escape round-trip must be accepted
+    verifyValidBurstRoundTrip(store);
+  }
+
+  private static void verifyValidBurstRoundTrip(PracticeGhostStore store) throws Exception {
+    var burstBox = new PracticeTimebox();
+    int burstTick = -1;
+    for (int t = 1; t <= 80; t++) {
+      int leftIn = DuelTimeline.input(0, 0, DuelTimeline.SKILL, 0, 0);
+      int rightIn = burstTick < 0 && t >= 60 ? DuelTimeline.input(0, 0, DuelTimeline.BURST, 0, 0) : 0;
+      burstBox.step(leftIn, rightIn);
+      if (burstTick < 0 && rightIn != 0) {
+        burstTick = t;
+      }
+    }
+    PracticeDlrTape burstTape = burstBox.save(80);
+    boolean sawBurstReset = false;
+    for (int i = 1; i < 80; i++) {
+      double[] prev = burstTape.at(i - 1);
+      double[] cur = burstTape.at(i);
+      if (Math.abs(cur[0] - prev[0]) > 1.2 && cur[0] == -2.0 && cur[1] == 0.0
+          && cur[2] == 2.0 && cur[3] == 0.0) {
+        sawBurstReset = true;
+        break;
+      }
+    }
+    if (!sawBurstReset) {
+      throw new AssertionError("burst escape fixture did not trigger a real DuelTimeline.escape jump");
+    }
+    store.save("valid_burst", burstTape);
+    PracticeDlrTape loaded = store.load("valid_burst");
+    if (!Arrays.equals(loaded.dlr(), burstTape.dlr())
+        || !Arrays.equals(loaded.projection(), burstTape.projection())) {
+      throw new AssertionError("valid burst ghost round-trip mismatch");
+    }
+    PracticeDlrTape warmBurstTape = burstBox.save(15);
+    store.save("valid_burst_warm", warmBurstTape);
+    PracticeDlrTape loadedWarm = store.load("valid_burst_warm");
+    if (!Arrays.equals(loadedWarm.dlr(), warmBurstTape.dlr())
+        || !Arrays.equals(loadedWarm.projection(), warmBurstTape.projection())) {
+      throw new AssertionError("valid warm burst ghost round-trip mismatch");
+    }
   }
 
   private static void verifyGhostConsoleRejectsBadRecord(Path dir) throws Exception {
