@@ -19,7 +19,11 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildExpeditionService;
 
-final class L005ExpeditionWireCodec {
+public final class L005ExpeditionWireCodec {
+  /** 显式开关：默认关闭未从实机反编译验证的 ClearPlayers(017cb2d0)/TopRankList(01824600) 元素写入。 */
+  public static final String EXPERIMENTAL_UNVERIFIED_SUBSTRUCTS_PROP =
+      "jfzr.l005.experimentalUnverifiedSubstructs";
+
   static final int CLEAR_STAGE_IDS_TAG = OpcodeHash.hash16("ClearStageIds");
   static final int CLEAR_PLAYERS_TAG = OpcodeHash.hash16("ClearPlayers");
   static final int UPDATE_TIME_TAG = OpcodeHash.hash16("UpdateTime");
@@ -32,17 +36,28 @@ final class L005ExpeditionWireCodec {
 
   private L005ExpeditionWireCodec() {}
 
-  static Packet encodeClearInfo(ClearInfoSnapshot snapshot) {
+  public static boolean isExperimentalSubstructsEnabled() {
+    return Boolean.getBoolean(EXPERIMENTAL_UNVERIFIED_SUBSTRUCTS_PROP);
+  }
+
+  public static Packet encodeClearInfo(ClearInfoSnapshot snapshot) {
+    return encodeClearInfo(snapshot, isExperimentalSubstructsEnabled());
+  }
+
+  public static Packet encodeClearInfo(
+      ClearInfoSnapshot snapshot, boolean includeUnverifiedSubstructs) {
     PacketWriter w = new PacketWriter();
     w.u32(snapshot.result());
     writeStringList(w, CLEAR_STAGE_IDS_TAG, snapshot.clearStageIds());
-    writeClearPlayers(w, snapshot.clearPlayers());
+    List<ClearPlayerRow> players =
+        includeUnverifiedSubstructs ? snapshot.clearPlayers() : List.of();
+    writeClearPlayers(w, players);
     w.u16(UPDATE_TIME_TAG).u16(P12BinaryWireCodec.DATETIME_TYPE_TAG).u64(snapshot.updateTimeMicros());
     w.u8(snapshot.guildClearInfo() ? 1 : 0);
     return new Packet(L005ExpeditionQueryHandler.OP_CLEAR_INFO_RES, w.toByteArray());
   }
 
-  static ClearInfoSnapshot decodeClearInfo(byte[] body) {
+  public static ClearInfoSnapshot decodeClearInfo(byte[] body) {
     PacketReader r = new PacketReader(body);
     long result = r.u32();
     List<String> stageIds = readStringList(r, CLEAR_STAGE_IDS_TAG);
@@ -56,10 +71,16 @@ final class L005ExpeditionWireCodec {
     return new ClearInfoSnapshot(result, stageIds, players, updateTime, scopeFlag == 1);
   }
 
-  static Packet encodeTopRankList(TopRankSnapshot snapshot) {
+  public static Packet encodeTopRankList(TopRankSnapshot snapshot) {
+    return encodeTopRankList(snapshot, isExperimentalSubstructsEnabled());
+  }
+
+  public static Packet encodeTopRankList(
+      TopRankSnapshot snapshot, boolean includeUnverifiedSubstructs) {
     PacketWriter w = new PacketWriter();
     w.u32(snapshot.result());
-    List<RankRow> rows = snapshot.topRankList();
+    List<RankRow> rows =
+        includeUnverifiedSubstructs ? snapshot.topRankList() : List.of();
     w.u16(TOP_RANK_LIST_TAG).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(rows.size());
     for (int i = 0; i < rows.size(); i++) {
       w.u16(P12BinaryWireCodec.itemTag16(i)).u16(RANK_INFO_TYPE16);
@@ -71,7 +92,7 @@ final class L005ExpeditionWireCodec {
     return new Packet(L005ExpeditionQueryHandler.OP_TOP_RANK_LIST_RES, w.toByteArray());
   }
 
-  static TopRankSnapshot decodeTopRankList(byte[] body) {
+  public static TopRankSnapshot decodeTopRankList(byte[] body) {
     PacketReader r = new PacketReader(body);
     long result = r.u32();
     requireTagPair(r, TOP_RANK_LIST_TAG, P12BinaryWireCodec.ARRAY_TYPE_TAG, "TopRankList");

@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.LoginProtocolCodec;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -31,6 +32,8 @@ public final class L005BoundedExpeditionRankQuery {
   public static final int MAX_HARD_LIMIT = 100;
   public static final int RESULT_OK = GuildExpeditionService.RESULT_OK;
   public static final int RESULT_INVALID_STAGE_HASH = GuildExpeditionService.RESULT_INVALID_STATE;
+  private static final int NATIVE_TRAILER_BYTES = 3;
+  private static final int MAX_NATIVE_PAYLOAD_BYTES = 65526;
 
   public static final Set<Integer> DEFAULT_ALLOWED_STAGE_HASHES =
       Set.of(9401, 9402, 9403, 9404, 9405);
@@ -60,12 +63,15 @@ public final class L005BoundedExpeditionRankQuery {
   }
 
   public static boolean isValidStageHash(int stageHash) {
-    return isValidStageHash(stageHash, DEFAULT_ALLOWED_STAGE_HASHES);
+    return isValidStageHash(stageHash, null);
   }
 
   public static boolean isValidStageHash(int stageHash, Set<Integer> allowedStageHashes) {
-    if (stageHash <= 0 || allowedStageHashes == null || allowedStageHashes.isEmpty()) {
+    if (stageHash == 0) {
       return false;
+    }
+    if (allowedStageHashes == null || allowedStageHashes.isEmpty()) {
+      return true;
     }
     return allowedStageHashes.contains(stageHash);
   }
@@ -78,18 +84,30 @@ public final class L005BoundedExpeditionRankQuery {
     return Math.min(requestedLimit, cap);
   }
 
-  public static int readStageHash(Packet packet) {
+  public static byte[] normalizeNativePayload(Packet packet) {
     if (packet == null) {
-      return 0;
+      return null;
     }
     byte[] body = packet.body();
-    if (body == null || body.length < 4) {
+    if (body == null
+        || body.length < NATIVE_TRAILER_BYTES
+        || body.length == 4
+        || body.length > MAX_NATIVE_PAYLOAD_BYTES + NATIVE_TRAILER_BYTES) {
+      return body;
+    }
+    try {
+      return NativeRequestEnvelope.payload(packet, 0, MAX_NATIVE_PAYLOAD_BYTES);
+    } catch (IllegalArgumentException trailerlessOrMalformed) {
+      return body;
+    }
+  }
+
+  public static int readStageHash(Packet packet) {
+    byte[] body = normalizeNativePayload(packet);
+    if (body == null || body.length != 4) {
       return 0;
     }
-    return (body[0] & 0xFF)
-        | ((body[1] & 0xFF) << 8)
-        | ((body[2] & 0xFF) << 16)
-        | ((body[3] & 0xFF) << 24);
+    return readIntLe(body);
   }
 
   public static List<GuildRankRow> queryGlobalRankBoard(
@@ -101,14 +119,15 @@ public final class L005BoundedExpeditionRankQuery {
     int limit = clampLimit(requestedLimit, DEFAULT_GLOBAL_RANK_LIMIT);
     boolean hasCharName = hasTable(conn, "game_character")
         && hasColumn(conn, "game_character", "name");
-    String sql = buildBoundedRankSql(hasCharName, false);
+    boolean hasNovice = hasColumn(conn, "game_guild", "novice");
+    boolean hasLevel = hasColumn(conn, "game_guild", "level");
+    String sql = L005ExpeditionRankSql.buildBoundedRankSql(hasCharName, false, hasNovice, hasLevel);
     return executeRankQuery(conn, sql, safeWeek, null, limit);
   }
 
   public static StageRankQueryResult queryStageTopBoard(
       Connection conn, int stageHash, String weekKey, int requestedLimit) throws SQLException {
-    return queryStageTopBoard(
-        conn, stageHash, weekKey, requestedLimit, DEFAULT_ALLOWED_STAGE_HASHES);
+    return queryStageTopBoard(conn, stageHash, weekKey, requestedLimit, null);
   }
 
   public static StageRankQueryResult queryStageTopBoard(
@@ -125,7 +144,9 @@ public final class L005BoundedExpeditionRankQuery {
     int limit = clampLimit(requestedLimit, DEFAULT_STAGE_RANK_LIMIT);
     boolean hasCharName = hasTable(conn, "game_character")
         && hasColumn(conn, "game_character", "name");
-    String sql = buildBoundedRankSql(hasCharName, true);
+    boolean hasNovice = hasColumn(conn, "game_guild", "novice");
+    boolean hasLevel = hasColumn(conn, "game_guild", "level");
+    String sql = L005ExpeditionRankSql.buildBoundedRankSql(hasCharName, true, hasNovice, hasLevel);
     List<GuildRankRow> rows = executeRankQuery(conn, sql, safeWeek, stageHash, limit);
     return new StageRankQueryResult(RESULT_OK, stageHash, rows, "OK");
   }
@@ -135,13 +156,13 @@ public final class L005BoundedExpeditionRankQuery {
     if (conn == null || guildId <= 0 || !hasRankTables(conn)) {
       return null;
     }
-    List<GuildRankRow> board = queryGlobalRankBoard(conn, weekKey, boardLimit);
-    for (GuildRankRow row : board) {
-      if (row.oidGuild() == guildId) {
-        return row;
-      }
+    int cap = clampLimit(boardLimit, DEFAULT_GLOBAL_RANK_LIMIT);
+    List<GuildRankRow> board = queryGlobalRankBoard(conn, weekKey, cap);
+    GuildRankRow found = findGuildRow(board, guildId);
+    if (found != null || board.size() < cap) {
+      return found;
     }
-    return null;
+    return L005ExpeditionRankSql.querySingleGuildRank(conn, guildId, resolveWeekKey(weekKey));
   }
 
   public static void fillMyRankListOverrides(
@@ -162,6 +183,9 @@ public final class L005BoundedExpeditionRankQuery {
       }
       List<GuildRankRow> topRows = queryGlobalRankBoard(conn, weekKey, DEFAULT_GLOBAL_RANK_LIMIT);
       GuildRankRow mine = findGuildRow(topRows, myGuildId);
+      if (mine == null && topRows.size() == DEFAULT_GLOBAL_RANK_LIMIT) {
+        mine = L005ExpeditionRankSql.querySingleGuildRank(conn, myGuildId, resolveWeekKey(weekKey));
+      }
       if (mine == null) {
         return;
       }
@@ -244,40 +268,7 @@ public final class L005BoundedExpeditionRankQuery {
   }
 
   public static String buildBoundedRankSql(boolean hasCharName, boolean filterStage) {
-    String masterNameExpr = hasCharName ? "COALESCE(ch.name, '')" : "''";
-    String joinChar = hasCharName ? "LEFT JOIN game_character ch ON ch.id = g.master_character_id " : "";
-    String groupByChar = hasCharName ? ", ch.name " : " ";
-    String stageClauseM = filterStage ? "AND r2.stage_hash = ? " : "";
-    String stageClauseR = filterStage ? "AND r.stage_hash = ? " : "";
-    return "SELECT "
-        + "g.id AS guild_id, "
-        + "g.guild_id AS guild_name, "
-        + "COALESCE(g.level, 0) AS guild_level, "
-        + "COALESCE(g.master_character_id, 0) AS master_oid, "
-        + masterNameExpr + " AS master_name, "
-        + "COALESCE(m.join_members, 0) AS join_members, "
-        + "COALESCE(m.total_points, 0) AS total_points, "
-        + "COALESCE(SUM(r.clear_time_sec), 0) AS total_clear_sec, "
-        + "MAX(CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END) AS latest_ts "
-        + "FROM guild_expedition_run r "
-        + "INNER JOIN game_guild g ON g.id = r.guild_id "
-        + "LEFT JOIN ("
-        + "  SELECT r2.guild_id, "
-        + "    COUNT(DISTINCT CASE WHEN c2.clear_points > 0 THEN c2.character_id END) AS join_members, "
-        + "    COALESCE(SUM(c2.clear_points), 0) AS total_points "
-        + "  FROM guild_expedition_run r2 "
-        + "  INNER JOIN guild_expedition_contrib c2 ON c2.run_id = r2.run_id "
-        + "  WHERE r2.settled = 1 AND r2.week_key = ? " + stageClauseM
-        + "  GROUP BY r2.guild_id"
-        + ") m ON m.guild_id = r.guild_id "
-        + joinChar
-        + "WHERE r.settled = 1 AND r.week_key = ? " + stageClauseR
-        + "GROUP BY g.id, g.guild_id, g.level, g.master_character_id" + groupByChar
-        + "HAVING COALESCE(m.total_points, 0) > 0 "
-        + "ORDER BY total_points DESC, "
-        + "CASE WHEN total_clear_sec > 0 THEN total_clear_sec ELSE 2147483647 END ASC, "
-        + "g.id ASC "
-        + "LIMIT ?";
+    return L005ExpeditionRankSql.buildBoundedRankSql(hasCharName, filterStage, true, true);
   }
 
   private static List<GuildRankRow> executeRankQuery(
@@ -305,7 +296,7 @@ public final class L005BoundedExpeditionRankQuery {
     return rows;
   }
 
-  private static GuildRankRow mapRankRow(long rank, ResultSet rs) throws SQLException {
+  static GuildRankRow mapRankRow(long rank, ResultSet rs) throws SQLException {
     String guildName = rs.getString(2);
     String masterName = rs.getString(5);
     return new GuildRankRow(
@@ -323,13 +314,21 @@ public final class L005BoundedExpeditionRankQuery {
 
   private static boolean hasInvalidOptionalStageHash(
       Packet packet, Set<Integer> allowedStageHashes) {
-    if (packet == null || packet.body() == null || packet.body().length == 0) {
+    byte[] body = normalizeNativePayload(packet);
+    if (body == null || body.length == 0) {
       return false;
     }
-    if (packet.body().length < 4) {
+    if (body.length != 4) {
       return true;
     }
-    return !isValidStageHash(readStageHash(packet), allowedStageHashes);
+    return !isValidStageHash(readIntLe(body), allowedStageHashes);
+  }
+
+  private static int readIntLe(byte[] body) {
+    return (body[0] & 0xFF)
+        | ((body[1] & 0xFF) << 8)
+        | ((body[2] & 0xFF) << 16)
+        | ((body[3] & 0xFF) << 24);
   }
 
   private static int resolveActiveCharacterGuildId(Connection conn, int characterId)
@@ -337,9 +336,17 @@ public final class L005BoundedExpeditionRankQuery {
     if (characterId <= 0 || !hasTable(conn, "guild_member") || !hasTable(conn, "game_guild")) {
       return 0;
     }
-    String sql = "SELECT g.id FROM guild_member m "
-        + "INNER JOIN game_guild g ON g.id = m.guild_id "
-        + "WHERE m.character_id = ? LIMIT 1";
+    boolean hasDeleteAt = hasTable(conn, "game_character")
+        && hasColumn(conn, "game_character", "delete_at");
+    String sql = hasDeleteAt
+        ? "SELECT g.id FROM guild_member m "
+            + "INNER JOIN game_guild g ON g.id = m.guild_id "
+            + "LEFT JOIN game_character ch ON ch.id = m.character_id "
+            + "WHERE m.character_id = ? "
+            + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1"
+        : "SELECT g.id FROM guild_member m "
+            + "INNER JOIN game_guild g ON g.id = m.guild_id "
+            + "WHERE m.character_id = ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {

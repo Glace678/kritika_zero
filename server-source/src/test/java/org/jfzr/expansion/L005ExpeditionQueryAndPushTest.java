@@ -20,6 +20,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l005.L005ExpeditionClearPush;
 import org.jfzr.expansion.l005.L005ExpeditionQueryHandler;
 import org.jfzr.expansion.l005.L005ExpeditionRouter;
+import org.jfzr.expansion.l005.L005ExpeditionWireCodec;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -44,6 +45,7 @@ public final class L005ExpeditionQueryAndPushTest {
       verifyInvalidInputsRejected(db);
       verifyClearPointPacketRoundtrip();
       verifySoloAndMultiGuildScenario(db);
+      verifyCrossWeekIsolationAndMinimalGuildTable(dir);
       System.out.println("PASS: L005ExpeditionQueryAndPushTest");
     } finally {
       Files.deleteIfExists(dbPath);
@@ -225,38 +227,72 @@ public final class L005ExpeditionQueryAndPushTest {
       long guildBId,
       long disbandedGuildId) {
     // 0x7C2A guildScope=0 for soloMate -> only STAGE_BETA (not STAGE_ALPHA, not STAGE_UNSETTLED)
+    // Default safe mode: ClearPlayers is empty on wire (passes NativeStructuredCodec), verified top-level fields intact
     List<Packet> mateReplies = new ArrayList<>();
     Packet reqScope0 = withTrailer(L005ExpeditionQueryHandler.OP_CLEAR_INFO_REQ, new byte[] {0});
     require(L005ExpeditionRouter.tryHandle(db, soloMate.id(), reqScope0, mateReplies::add), "route 0x7C2A");
     require(mateReplies.size() == 1 && mateReplies.get(0).opcode() == 0xC2CC, "0xC2CC reply");
-    var mateInfo = L005ExpeditionQueryHandler.decodeClearInfo(mateReplies.get(0).body());
-    require(!mateInfo.guildClearInfo(), "scope=0 flag");
-    require(mateInfo.clearStageIds().equals(List.of(Integer.toString(STAGE_BETA))),
-        "personal scope only lists stages cleared by soloMate");
-    require(mateInfo.clearPlayers().size() == 1
-        && mateInfo.clearPlayers().get(0).characterId() == soloMate.id(), "personal clearPlayers");
-    require(mateInfo.updateTimeMicros() > 0L, "personal updateTime > 0");
+    var mateWireSafe = L005ExpeditionQueryHandler.decodeClearInfo(mateReplies.get(0).body());
+    require(!mateWireSafe.guildClearInfo(), "scope=0 flag");
+    require(mateWireSafe.clearStageIds().equals(List.of(L005ExpeditionQueryHandler.formatStageId(STAGE_BETA))),
+        "personal scope only lists stages cleared by soloMate with explicit prefix");
+    require(mateWireSafe.clearPlayers().isEmpty(),
+        "default safe wire mode must emit empty ClearPlayers to avoid client crash on 017cb2d0");
+    require(mateWireSafe.updateTimeMicros() > 0L, "personal updateTime > 0");
+    var nativeMateSafe = NativeStructuredCodec.decode(0xC2CC, mateReplies.get(0).body());
+    require(Long.valueOf(0L).equals(nativeMateSafe.values().get("IsGuildClearInfo")),
+        "default safe 0xC2CC must pass NativeStructuredCodec.decode");
+
+    // Snapshot & explicit experimental mode roundtrip for personal clear info
+    var mateSnapshot = L005ExpeditionQueryHandler.queryClearInfo(db, soloMate.id(), false);
+    require(mateSnapshot.clearPlayers().size() == 1
+        && mateSnapshot.clearPlayers().get(0).characterId() == soloMate.id(), "personal snapshot clearPlayers");
+    Packet mateExpPkt = L005ExpeditionWireCodec.encodeClearInfo(mateSnapshot, true);
+    var mateExpDecoded = L005ExpeditionQueryHandler.decodeClearInfo(mateExpPkt.body());
+    require(mateExpDecoded.clearPlayers().size() == 1
+        && mateExpDecoded.clearPlayers().get(0).characterId() == soloMate.id(),
+        "experimental 0xC2CC roundtrip preserves clearPlayers");
 
     // 0x7C2A guildScope=1 for soloMate -> both STAGE_ALPHA and STAGE_BETA, both master and mate
     List<Packet> guildReplies = new ArrayList<>();
     Packet reqScope1 = withTrailer(L005ExpeditionQueryHandler.OP_CLEAR_INFO_REQ, new byte[] {1});
     require(L005ExpeditionRouter.tryHandle(db, soloMate.id(), reqScope1, guildReplies::add), "route guild 0x7C2A");
-    var guildInfo = L005ExpeditionQueryHandler.decodeClearInfo(guildReplies.get(0).body());
-    require(guildInfo.guildClearInfo(), "scope=1 flag");
-    require(guildInfo.clearStageIds().equals(
-        List.of(Integer.toString(STAGE_ALPHA), Integer.toString(STAGE_BETA))),
+    var guildWireSafe = L005ExpeditionQueryHandler.decodeClearInfo(guildReplies.get(0).body());
+    require(guildWireSafe.guildClearInfo(), "scope=1 flag");
+    require(guildWireSafe.clearStageIds().equals(List.of(
+        L005ExpeditionQueryHandler.formatStageId(STAGE_ALPHA),
+        L005ExpeditionQueryHandler.formatStageId(STAGE_BETA))),
         "guild scope lists both settled stages and excludes unsettled");
-    require(guildInfo.clearPlayers().size() == 2, "guild scope lists both contributors");
-    require(guildInfo.clearPlayers().get(0).characterId() == soloMaster.id(), "master top contributor");
-    require(guildInfo.updateTimeMicros() > 0L, "guild updateTime > 0");
+    require(guildWireSafe.clearPlayers().isEmpty(), "default safe guild 0xC2CC emits empty ClearPlayers");
+    require(guildWireSafe.updateTimeMicros() > 0L, "guild updateTime > 0");
+    var guildSnapshot = L005ExpeditionQueryHandler.queryClearInfo(db, soloMate.id(), true);
+    require(guildSnapshot.clearPlayers().size() == 2, "guild snapshot lists both contributors");
+    require(guildSnapshot.clearPlayers().get(0).characterId() == soloMaster.id(), "master top contributor");
 
-    // 0xD84B -> ApexVanguard (#1) then DawnSoloGuild (#2); DisbandedLegend excluded
+    // Known stage hash maps to known stage string ID
+    require("GuildExpedition_Stage01".equals(L005ExpeditionQueryHandler.formatStageId(9401)),
+        "known stage hash 9401 maps to GuildExpedition_Stage01");
+    require("stage_hash:9501".equals(L005ExpeditionQueryHandler.formatStageId(9501)),
+        "unknown stage hash uses explicit stage_hash: prefix");
+
+    // 0xD84B -> default safe wire mode emits empty TopRankList with real LastUpdatedTime
     List<Packet> rankReplies = new ArrayList<>();
     Packet reqTop = withTrailer(L005ExpeditionQueryHandler.OP_TOP_RANK_LIST_REQ, new byte[0]);
     require(L005ExpeditionRouter.tryHandle(db, soloMaster.id(), reqTop, rankReplies::add), "route 0xD84B");
     require(rankReplies.size() == 1 && rankReplies.get(0).opcode() == 0xC6F4, "0xC6F4 reply");
-    var topBoard = L005ExpeditionQueryHandler.decodeTopRankList(rankReplies.get(0).body());
-    require(topBoard.result() == 0L && topBoard.lastUpdatedTimeMicros() > 0L, "0xC6F4 header/timestamp");
+    var topWireSafe = L005ExpeditionQueryHandler.decodeTopRankList(rankReplies.get(0).body());
+    require(topWireSafe.result() == 0L && topWireSafe.lastUpdatedTimeMicros() > 0L, "0xC6F4 header/timestamp");
+    require(topWireSafe.topRankList().isEmpty(),
+        "default safe wire mode must emit empty TopRankList to avoid client crash on 01824600");
+    var nativeTopSafe = NativeStructuredCodec.decode(0xC6F4, rankReplies.get(0).body());
+    require(Long.valueOf(topWireSafe.lastUpdatedTimeMicros()).equals(nativeTopSafe.values().get("LastUpdatedTime")),
+        "default safe 0xC6F4 must pass NativeStructuredCodec.decode");
+
+    // Snapshot & explicit experimental mode roundtrip for top rank list
+    var topSnapshot = L005ExpeditionQueryHandler.queryTopRankList(db);
+    Packet topExpPkt = L005ExpeditionWireCodec.encodeTopRankList(topSnapshot, true);
+    var topBoard = L005ExpeditionQueryHandler.decodeTopRankList(topExpPkt.body());
+    require(topBoard.result() == 0L && topBoard.lastUpdatedTimeMicros() > 0L, "exp 0xC6F4 header/timestamp");
     require(topBoard.topRankList().size() == 2, "disbanded guild excluded, 2 active guilds ranked");
     var first = topBoard.topRankList().get(0);
     var second = topBoard.topRankList().get(1);
@@ -267,6 +303,76 @@ public final class L005ExpeditionQueryAndPushTest {
         && second.clearPoint() == 20L, "rank #2 DawnSoloGuild");
     require(topBoard.topRankList().stream().noneMatch(r -> r.oidGuild() == disbandedGuildId),
         "disbanded guild absent");
+  }
+
+  private static void verifyCrossWeekIsolationAndMinimalGuildTable(Path dir) throws Exception {
+    Path minimalDbPath = dir.resolve("l005_minimal.db");
+    try (Database minDb = new Database(minimalDbPath.toString())) {
+      try (Connection conn = minDb.open(); Statement st = conn.createStatement()) {
+        // Minimal game_guild WITHOUT level column
+        st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            + "guild_id TEXT NOT NULL UNIQUE, master_character_id INTEGER, novice INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT NOT NULL, delete_at TEXT)");
+        st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL)");
+        GuildExpeditionService.ensureSchema(conn);
+
+        st.execute("INSERT INTO game_character(id, name, delete_at) VALUES(10, 'ActiveHero', NULL)");
+        st.execute("INSERT INTO game_character(id, name, delete_at) VALUES(11, 'DeletedHero', '2026-12-01T00:00:00Z')");
+        st.execute("INSERT INTO game_guild(id, guild_id, master_character_id, novice) VALUES(1, 'CurrentWeekGuild', 10, 0)");
+        st.execute("INSERT INTO game_guild(id, guild_id, master_character_id, novice) VALUES(2, 'OldWeekOnlyGuild', 10, 0)");
+        st.execute("INSERT INTO guild_member(character_id, guild_id) VALUES(10, 1)");
+        st.execute("INSERT INTO guild_member(character_id, guild_id) VALUES(11, 1)");
+
+        // Current week run (2026-W52) with known stage 9401
+        st.execute("INSERT INTO guild_expedition_run("
+            + "run_id,guild_id,guild_name,stage_hash,week_key,boss_max_hp,boss_remaining_hp,"
+            + "state,clear_time_sec,diamond_pool,settled,started_at,completed_at) "
+            + "VALUES(1,1,'CurrentWeekGuild',9401,'2026-W52',2000,0,'CLEARED',30,0,1,1700000000000,1700000030000)");
+        st.execute("INSERT INTO guild_expedition_contrib("
+            + "run_id,character_id,player_name,damage_dealt,clear_points,diamonds_awarded,updated_at) "
+            + "VALUES(1,10,'ActiveHero',2000,20,0,1700000030000)");
+        st.execute("INSERT INTO guild_expedition_contrib("
+            + "run_id,character_id,player_name,damage_dealt,clear_points,diamonds_awarded,updated_at) "
+            + "VALUES(1,11,'DeletedHero',5000,50,0,1700000030000)");
+
+        // Historical week run (2026-W51) with huge points -> must NOT appear in 2026-W52
+        st.execute("INSERT INTO guild_expedition_run("
+            + "run_id,guild_id,guild_name,stage_hash,week_key,boss_max_hp,boss_remaining_hp,"
+            + "state,clear_time_sec,diamond_pool,settled,started_at,completed_at) "
+            + "VALUES(2,2,'OldWeekOnlyGuild',9402,'2026-W51',90000,0,'CLEARED',10,0,1,1699000000000,1699000010000)");
+        st.execute("INSERT INTO guild_expedition_contrib("
+            + "run_id,character_id,player_name,damage_dealt,clear_points,diamonds_awarded,updated_at) "
+            + "VALUES(2,10,'ActiveHero',90000,900,0,1699000010000)");
+      }
+
+      // Minimal table without game_guild.level must NOT throw SQLException, and isolates historical week
+      var topCurrent = L005ExpeditionQueryHandler.queryTopRankList(minDb, "2026-W52");
+      require(topCurrent.topRankList().size() == 1
+          && topCurrent.topRankList().get(0).oidGuild() == 1L
+          && topCurrent.topRankList().get(0).guildLevel() == 0L,
+          "current week top rank must exclude 2026-W51 and handle missing game_guild.level");
+
+      var topPrev = L005ExpeditionQueryHandler.queryTopRankList(minDb, "2026-W51");
+      require(topPrev.topRankList().size() == 1
+          && topPrev.topRankList().get(0).oidGuild() == 2L,
+          "previous week query returns only 2026-W51 guild");
+
+      // Guild clear info filters out soft-deleted character 11 and maps known stage 9401
+      var guildClear = L005ExpeditionQueryHandler.queryClearInfo(minDb, 10L, true, "2026-W52");
+      require(guildClear.clearStageIds().equals(List.of("GuildExpedition_Stage01")),
+          "known stage 9401 mapped to GuildExpedition_Stage01");
+      require(guildClear.clearPlayers().size() == 1
+          && guildClear.clearPlayers().get(0).characterId() == 10L,
+          "soft-deleted character excluded from guild clearPlayers");
+
+      // Soft-deleted character 11 gets empty clear info for both scopes
+      var deletedGuildClear = L005ExpeditionQueryHandler.queryClearInfo(minDb, 11L, true, "2026-W52");
+      var deletedPersonalClear = L005ExpeditionQueryHandler.queryClearInfo(minDb, 11L, false, "2026-W52");
+      require(deletedGuildClear.clearStageIds().isEmpty() && deletedPersonalClear.clearStageIds().isEmpty(),
+          "soft-deleted character receives empty clear info");
+    } finally {
+      Files.deleteIfExists(minimalDbPath);
+    }
   }
 
   private static Packet withTrailer(int opcode, byte[] payload) {
