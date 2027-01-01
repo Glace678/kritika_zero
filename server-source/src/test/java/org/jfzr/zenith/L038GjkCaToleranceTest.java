@@ -26,6 +26,7 @@ public final class L038GjkCaToleranceTest {
         verifyZeroAngularSpeedInfiniteRadius();
         verifyNonZeroAngularSpeedInfiniteRadius();
         verifyRotatingMicronGraze();
+        verifyMicroScaleRotatingCapsuleAdvancement();
         double elapsedMs = (System.nanoTime() - startNanos) / 1e6;
         if (elapsedMs > 2000.0) {
             throw new AssertionError("regression suite too slow: " + elapsedMs + " ms");
@@ -71,7 +72,7 @@ public final class L038GjkCaToleranceTest {
     }
 
     private static void verifyZeroAngularSpeedInfiniteRadius() {
-        Convex hugeCapsule = new Convex.Capsule(new Vec3(-1e200, 0, 0), Vec3.ZERO, 0.5);
+        Convex hugeCapsule = new Convex.Capsule(new Vec3(-1.5e308, 1.5e308, 0), Vec3.ZERO, 0.5);
         if (!Double.isInfinite(hugeCapsule.radius())) {
             throw new AssertionError("expected overflowing Capsule radius");
         }
@@ -101,7 +102,7 @@ public final class L038GjkCaToleranceTest {
     }
 
     private static void verifyNonZeroAngularSpeedInfiniteRadius() {
-        Convex hugeCapsule = new Convex.Capsule(new Vec3(-1e200, 0, 0), Vec3.ZERO, 0.5);
+        Convex hugeCapsule = new Convex.Capsule(new Vec3(-1.5e308, 1.5e308, 0), Vec3.ZERO, 0.5);
         Convex unitBox = new Convex.Box(new Vec3(1, 1, 1));
         Motion spinningHuge = new Motion(hugeCapsule, Vec3.ZERO, Vec3.ZERO, Z, 0, 1.0);
         Motion separated = Motion.fixed(unitBox, new Vec3(10.0, 0, 0));
@@ -158,6 +159,36 @@ public final class L038GjkCaToleranceTest {
         }
         if (stalled.iterations() >= 160) {
             throw new AssertionError("expected early stagnation guard before 160 iterations: " + stalled);
+        }
+    }
+
+    private static void verifyMicroScaleRotatingCapsuleAdvancement() {
+        double scale = 1e-16;
+        double thickness = 0.25 * scale;
+        double contactAngle = 0.5;
+        double angularSpeed = 1.0;
+        double expectedTime = contactAngle / angularSpeed;
+        double wallY = scale + scale * Math.sin(contactAngle) + thickness;
+
+        Convex capsule = new Convex.Capsule(new Vec3(-scale, 0, 0), new Vec3(scale, 0, 0), thickness);
+        Convex wall = new Convex.Box(new Vec3(4 * scale, scale, 4 * scale));
+        Motion rotatingCapsule = new Motion(capsule, Vec3.ZERO, Vec3.ZERO, Z, 0.0, angularSpeed);
+        Motion staticWall = Motion.fixed(wall, new Vec3(0, wallY, 0));
+
+        double clearance = 1e-19;
+        double distanceTolerance = 1e-21;
+        ConservativeAdvancement.Result hit = ConservativeAdvancement.firstContact(
+                rotatingCapsule, staticWall, 1.0, clearance, distanceTolerance);
+        assertFiniteResult(hit);
+        if (!hit.mayContact()) {
+            throw new AssertionError("micro-scale rotating capsule missed contact: " + hit);
+        }
+        if (hit.time() <= 0.0) {
+            throw new AssertionError("micro-scale rotating capsule falsely stalled at t=0: " + hit);
+        }
+        if (hit.time() > expectedTime + 1e-9 || Math.abs(hit.time() - expectedTime) > 5e-3) {
+            throw new AssertionError("micro-scale rotating capsule time inaccurate: "
+                    + hit + " expected=" + expectedTime);
         }
     }
 
