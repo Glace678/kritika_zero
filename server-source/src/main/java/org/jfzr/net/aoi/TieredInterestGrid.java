@@ -373,6 +373,71 @@ final class TieredInterestGrid {
     return count;
   }
 
+  private static int midQuotaBase(int budget) {
+    if (budget >= 20) {
+      return Math.max(3, budget * 3 / 20);
+    }
+    if (budget >= 8) {
+      return 2;
+    }
+    return budget >= 3 ? 1 : 0;
+  }
+
+  private static int farQuotaBase(int budget) {
+    if (budget >= 20) {
+      return Math.max(1, budget / 20);
+    }
+    return budget >= 4 ? 1 : 0;
+  }
+
+  private int offsetFrom(int base, int peer, int start, int subCount) {
+    return (subPos[base + peer] - start + subCount) % subCount;
+  }
+
+  private int nextDrainCursor(
+      int base, int start, int subCount, int nearTake, int nearCount,
+      int midTake, int midCount, int farTake, int farCount, int[] result, int count) {
+    int bestOffset = Integer.MAX_VALUE;
+    if (nearTake < nearCount) {
+      bestOffset = Math.min(bestOffset, offsetFrom(base, nearBuf[nearTake], start, subCount));
+    }
+    if (midTake < midCount) {
+      bestOffset = Math.min(bestOffset, offsetFrom(base, midBuf[midTake], start, subCount));
+    }
+    if (farTake < farCount) {
+      bestOffset = Math.min(bestOffset, offsetFrom(base, farBuf[farTake], start, subCount));
+    }
+    if (bestOffset < Integer.MAX_VALUE) {
+      return (start + bestOffset) % subCount;
+    }
+    int maxOffset = 0;
+    for (int i = 0; i < count; i++) {
+      maxOffset = Math.max(maxOffset, offsetFrom(base, result[i], start, subCount));
+    }
+    return (start + maxOffset + 1) % subCount;
+  }
+
+  private int packDueTiers(
+      int viewer, long tick, int base, int start, int subCount,
+      int nearCount, int midCount, int farCount, int[] result, int budget) {
+    int midReserve = Math.min(midCount, midQuotaBase(budget));
+    int farReserve = Math.min(farCount, farQuotaBase(budget));
+    int nearTake = Math.min(nearCount, budget - midReserve - farReserve);
+    int midTake = Math.min(midCount, budget - nearTake - farReserve);
+    int farTake = Math.min(farCount, budget - nearTake - midTake);
+    int count = packTier(viewer, tick, nearBuf, nearTake, result, 0, budget);
+    count = packTier(viewer, tick, midBuf, midTake, result, count, budget);
+    count = packTier(viewer, tick, farBuf, farTake, result, count, budget);
+    if (nearCount + midCount + farCount > count) {
+      pending[viewer] = true;
+    }
+    if (count > 0) {
+      drainCursor[viewer] = nextDrainCursor(
+          base, start, subCount, nearTake, nearCount, midTake, midCount, farTake, farCount, result, count);
+    }
+    return count;
+  }
+
   int drain(int viewer, long tick, int[] result, int maxEntries) {
     if (maxEntries < 1 || result.length < Math.min(size, maxEntries) || tick < 0) {
       throw new IllegalArgumentException("invalid output or clock");
@@ -414,15 +479,6 @@ final class TieredInterestGrid {
       }
     }
     int budget = Math.min(maxEntries, result.length);
-    int count = packTier(viewer, tick, nearBuf, nearCount, result, 0, budget);
-    count = packTier(viewer, tick, midBuf, midCount, result, count, budget);
-    count = packTier(viewer, tick, farBuf, farCount, result, count, budget);
-    if (nearCount + midCount + farCount > count) {
-      pending[viewer] = true;
-    }
-    if (count > 0) {
-      drainCursor[viewer] = (start + count) % subCount;
-    }
-    return count;
+    return packDueTiers(viewer, tick, base, start, subCount, nearCount, midCount, farCount, result, budget);
   }
 }

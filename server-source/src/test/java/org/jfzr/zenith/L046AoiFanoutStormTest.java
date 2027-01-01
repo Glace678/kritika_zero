@@ -140,8 +140,7 @@ public final class L046AoiFanoutStormTest {
       require(gridWatching(grid, aliceSlot), "alice must initially be watching at 10m");
 
       // Move bob to 500m (5000 world units at unitsPerMetre = 10.0)
-      bob.scenePosition(new float[] {5000f, 0f, 0f});
-      stream.changed(bob);
+      stream.syncAuthoritativePosition(bob, new float[] {5000f, 0f, 0f});
 
       boolean stillFollowsAt500m = gridFollows(grid, aliceSlot, bobSlot);
       boolean stillWatchingAt500m = gridWatching(grid, aliceSlot);
@@ -388,8 +387,12 @@ public final class L046AoiFanoutStormTest {
       // Finite out-of-bounds (±1e9) set directly on session and pushed through changed()
       Session victim = peers.get(0);
       float[] victimPrev = victim.scenePosition().clone();
-      victim.scenePosition(new float[] {1e9f, 0f, -1e9f});
-      stream.changed(victim);
+      try {
+        victim.scenePosition(new float[] {1e9f, 0f, -1e9f});
+        stream.changed(victim);
+      } catch (IllegalArgumentException expected) {
+        // Session.scenePosition enforces world bounds directly
+      }
       victim.scenePosition(victimPrev);
       stream.changed(victim);
 
@@ -411,8 +414,12 @@ public final class L046AoiFanoutStormTest {
               stream.onMovementUplink(peer, badPos);
               stream.syncAuthoritativePosition(peer, bad);
               if (Float.isFinite(bad[0]) && Float.isFinite(bad[1]) && Float.isFinite(bad[2])) {
-                peer.scenePosition(bad);
-                stream.changed(peer);
+                try {
+                  peer.scenePosition(bad);
+                  stream.changed(peer);
+                } catch (IllegalArgumentException expected) {
+                  // Session.scenePosition enforces world bounds directly
+                }
               }
               sm.remove(peer);
               stream.forget(peer);
@@ -446,11 +453,207 @@ public final class L046AoiFanoutStormTest {
     }
   }
 
+  /**
+   * 5. 25 NEAR + 5 MID + 5 FAR 持续移动 60 tick，验证中远距不被近距饥饿且单 tick 总条数 <= 20。
+   */
+  private static void testMidFarAntiStarvationWith25Near() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (target, pkt) -> ((EmbeddedChannel) target.channel()).writeOutbound(pkt),
+            clock::get,
+            10.0);
+    try {
+      Session viewer = makeVillageSession(sm, 1, 0f, 0f);
+      all.add(viewer);
+      Set<Integer> nearSerials = new HashSet<>();
+      Set<Integer> midSerials = new HashSet<>();
+      Set<Integer> farSerials = new HashSet<>();
+      List<Session> movers = new ArrayList<>();
+      int nextId = 2;
+      for (int i = 0; i < 25; i++) {
+        Session p = makeVillageSession(sm, nextId++, ((i % 5) + 1) * 10f, (i / 5) * 10f);
+        all.add(p);
+        movers.add(p);
+        nearSerials.add(p.playerSerial());
+        introducePair(stream, viewer, p);
+      }
+      for (int i = 0; i < 5; i++) {
+        Session p = makeVillageSession(sm, nextId++, 300f, i * 10f);
+        all.add(p);
+        movers.add(p);
+        midSerials.add(p.playerSerial());
+        introducePair(stream, viewer, p);
+      }
+      for (int i = 0; i < 5; i++) {
+        Session p = makeVillageSession(sm, nextId++, 700f, i * 10f);
+        all.add(p);
+        movers.add(p);
+        farSerials.add(p.playerSerial());
+        introducePair(stream, viewer, p);
+      }
+
+      long oneTickNs = (1_000_000_000L + 59) / 60;
+      EmbeddedChannel ch = (EmbeddedChannel) viewer.channel();
+      int nearDelivered = 0;
+      int midDelivered = 0;
+      int farDelivered = 0;
+      for (int tick = 1; tick <= 60; tick++) {
+        float dz = (tick & 1) == 0 ? -0.5f : 0.5f;
+        for (Session mover : movers) {
+          float[] p = mover.scenePosition();
+          mover.scenePosition(new float[] {p[0], p[1], p[2] + dz});
+          stream.changed(mover);
+        }
+        clock.addAndGet(oneTickNs);
+        ch.advanceTimeBy(oneTickNs, TimeUnit.NANOSECONDS);
+        ch.runScheduledPendingTasks();
+        ch.runPendingTasks();
+        ch.checkException();
+        int tickTotal = 0;
+        Packet pkt;
+        while ((pkt = ch.readOutbound()) != null) {
+          require(pkt.opcode() == 3872, "expected 3872 batch packet");
+          Map<String, Object> decoded = StageLifecycleNativeCodec.decode(3872, pkt.body()).values();
+          List<?> positions = (List<?>) decoded.get("Positions");
+          tickTotal += positions.size();
+          for (Object item : positions) {
+            Map<?, ?> value = (Map<?, ?>) ((Map<?, ?>) item).get("Value");
+            int serial = ((Number) value.get("Serial")).intValue();
+            if (nearSerials.contains(serial)) {
+              nearDelivered++;
+            } else if (midSerials.contains(serial)) {
+              midDelivered++;
+            } else if (farSerials.contains(serial)) {
+              farDelivered++;
+            }
+          }
+        }
+        require(tickTotal <= 20, "per-tick delivered entries exceeded 20 at tick " + tick + ": " + tickTotal);
+      }
+
+      int midFarDelivered = midDelivered + farDelivered;
+      require(nearDelivered > 0, "nearDelivered must be > 0");
+      require(midDelivered > 0, "midDelivered must be > 0 (anti-starvation)");
+      require(farDelivered > 0, "farDelivered must be > 0 (anti-starvation)");
+      require(midFarDelivered > 0, "midFarDelivered must be > 0");
+      System.out.println(
+          "PASS: testMidFarAntiStarvationWith25Near (near="
+              + nearDelivered
+              + ", mid="
+              + midDelivered
+              + ", far="
+              + farDelivered
+              + ")");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  /**
+   * 6. 前置 40 静止 + 两簇各 20 活跃移动 10 tick，验证轮询游标推进公平（差值 <= 20）。
+   */
+  private static void testRoundRobinCursorFairnessWithLeadingStationary() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (target, pkt) -> ((EmbeddedChannel) target.channel()).writeOutbound(pkt),
+            clock::get,
+            10.0);
+    try {
+      Session viewer = makeVillageSession(sm, 1, 0f, 0f);
+      all.add(viewer);
+      List<Session> active = new ArrayList<>(40);
+      Set<Integer> clusterA = new HashSet<>();
+      Set<Integer> clusterB = new HashSet<>();
+      int nextId = 2;
+      for (int i = 0; i < 40; i++) {
+        Session idle = makeVillageSession(sm, nextId++, (i % 10) * 10f, (i / 10) * 10f);
+        all.add(idle);
+        introducePair(stream, viewer, idle);
+      }
+      for (int i = 0; i < 20; i++) {
+        Session a = makeVillageSession(sm, nextId++, (i % 10) * 10f, (4 + i / 10) * 10f);
+        all.add(a);
+        active.add(a);
+        clusterA.add(a.playerSerial());
+        introducePair(stream, viewer, a);
+      }
+      for (int i = 0; i < 20; i++) {
+        Session b = makeVillageSession(sm, nextId++, (i % 10) * 10f, (6 + i / 10) * 10f);
+        all.add(b);
+        active.add(b);
+        clusterB.add(b.playerSerial());
+        introducePair(stream, viewer, b);
+      }
+
+      long oneTickNs = (1_000_000_000L + 59) / 60;
+      EmbeddedChannel ch = (EmbeddedChannel) viewer.channel();
+      int deliveredA = 0;
+      int deliveredB = 0;
+      for (int tick = 1; tick <= 10; tick++) {
+        float dz = (tick & 1) == 0 ? -0.5f : 0.5f;
+        for (Session mover : active) {
+          float[] p = mover.scenePosition();
+          mover.scenePosition(new float[] {p[0], p[1], p[2] + dz});
+          stream.changed(mover);
+        }
+        clock.addAndGet(oneTickNs);
+        ch.advanceTimeBy(oneTickNs, TimeUnit.NANOSECONDS);
+        ch.runScheduledPendingTasks();
+        ch.runPendingTasks();
+        ch.checkException();
+        int tickTotal = 0;
+        Packet pkt;
+        while ((pkt = ch.readOutbound()) != null) {
+          require(pkt.opcode() == 3872, "expected 3872 batch packet");
+          Map<String, Object> decoded = StageLifecycleNativeCodec.decode(3872, pkt.body()).values();
+          List<?> positions = (List<?>) decoded.get("Positions");
+          tickTotal += positions.size();
+          for (Object item : positions) {
+            Map<?, ?> value = (Map<?, ?>) ((Map<?, ?>) item).get("Value");
+            int serial = ((Number) value.get("Serial")).intValue();
+            if (clusterA.contains(serial)) {
+              deliveredA++;
+            } else if (clusterB.contains(serial)) {
+              deliveredB++;
+            }
+          }
+        }
+        require(tickTotal <= 20, "per-tick delivered entries exceeded 20 at tick " + tick + ": " + tickTotal);
+      }
+
+      int diff = Math.abs(deliveredA - deliveredB);
+      require(deliveredA > 0 && deliveredB > 0, "both active clusters must receive updates");
+      require(
+          diff <= 20,
+          "cluster delivery skew exceeded 20: clusterA=" + deliveredA + ", clusterB=" + deliveredB);
+      System.out.println(
+          "PASS: testRoundRobinCursorFairnessWithLeadingStationary (clusterA="
+              + deliveredA
+              + ", clusterB="
+              + deliveredB
+              + ", diff="
+              + diff
+              + ")");
+    } finally {
+      closeAll(all);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testEvictAt500m();
     test100PlayersBoundedDrainIn1Tick();
     test1msInterleavedPosDirActNo3xAmplification();
     testExtremeCoordsAndConcurrentDisconnectZeroGhosts();
-    System.out.println("PASS: L046AoiFanoutStormTest all 4 scenarios verified");
+    testMidFarAntiStarvationWith25Near();
+    testRoundRobinCursorFairnessWithLeadingStationary();
+    System.out.println("PASS: L046AoiFanoutStormTest all 6 scenarios verified");
   }
 }

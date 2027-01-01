@@ -39,7 +39,6 @@ public final class VillagePositionStream {
   private static final long OVERFLOW_LOG_INTERVAL_NANOS = 10_000_000_000L;
   private static final double OUTER_METRES = 90.0;
   private static final double FANOUT_CELL_METRES = 30.0;
-  private static final int FANOUT_CELL_SPAN = (int) Math.ceil(OUTER_METRES / FANOUT_CELL_METRES);
   private static final int DEFAULT_MAX_FANOUT_PEERS = 20;
   private static final int DEFAULT_MAX_DRAIN_ENTRIES = 20;
   private static final long DEFAULT_FANOUT_MIN_INTERVAL_MS = 50L;
@@ -62,6 +61,8 @@ public final class VillagePositionStream {
   private final long pullbackMinIntervalNanos;
   private final TieredInterestGrid grid;
   private final SpatialAoiGrid<Session> movementGrid = new SpatialAoiGrid<>(FANOUT_CELL_METRES);
+  private final int fanoutCellSpan =
+      (int) Math.ceil((OUTER_METRES + 2.0 * movementGrid.hysteresisMargin()) / FANOUT_CELL_METRES);
   private final IdentityHashMap<Session, long[]> fanoutTimestamps = new IdentityHashMap<>();
   private final IdentityHashMap<Session, FanoutThrottle> fanoutThrottles = new IdentityHashMap<>();
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
@@ -1180,7 +1181,7 @@ public final class VillagePositionStream {
     Session[] nearest = new Session[budget];
     double[] nearestDistSq = new double[budget];
     int delivered = 0;
-    for (Session peer : movementGrid.nearby(sender, FANOUT_CELL_SPAN)) {
+    for (Session peer : movementGrid.nearby(sender, fanoutCellSpan)) {
       if (peer == sender) {
         continue;
       }
