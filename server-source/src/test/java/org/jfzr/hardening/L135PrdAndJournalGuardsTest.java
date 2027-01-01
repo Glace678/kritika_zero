@@ -23,6 +23,7 @@ import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StageGoldJournal;
 import org.jfzr.economy.zenith.TradeJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12SocialService.TradeEscrowState;
 
 public final class L135PrdAndJournalGuardsTest {
@@ -43,6 +44,8 @@ public final class L135PrdAndJournalGuardsTest {
       verifyCrossItemEquipRestartIsolation(dbPath);
       verifyPitySelfHealingAndGoldReceipt(dbPath);
       verifyStageGoldJournalGuards(dbPath);
+      verifyAccountLedgerGuards(dbPath);
+      verifyStageAccountJournalGuards(dbPath);
       verifyTradeJournalGuards(dbPath);
       System.out.println("L135_PRD_AND_JOURNAL_GUARDS_OK");
     } finally {
@@ -212,6 +215,97 @@ public final class L135PrdAndJournalGuardsTest {
     }
   }
 
+  private static void verifyAccountLedgerGuards(Path dbPath) throws Exception {
+    try (var db = openSoloDb(dbPath); var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("BEGIN IMMEDIATE");
+      var ledger = new UnifiedGameLedgerRepository(conn, 0xC30D, "acct-guard-invalid");
+      long sysBefore = queryLong(conn, "SELECT count(*) FROM economy_system_account");
+      long jBefore = queryLong(conn, "SELECT count(*) FROM economy_double_entry_journal");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.consumeAccount(11L, "cash_shop", "CASH_POINT", 0L, 100L),
+          "consumeAccount units<=0 must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.consumeAccount(11L, "cash_shop", "CASH_POINT", (long) Integer.MAX_VALUE + 1L, 0L),
+          "consumeAccount units>MAX_INT must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.consumeAccount(0L, "cash_shop", "CASH_POINT", 10L, 90L),
+          "consumeAccount accountId<=0 must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.consumeAccount(11L, "  ", "CASH_POINT", 10L, 90L),
+          "consumeAccount blank sink must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.consumeAccount(11L, "cash_shop", "", 10L, 90L),
+          "consumeAccount blank asset must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.grantAccount(11L, "stage_clear", "BOUND_CASH", Long.MIN_VALUE, 100L),
+          "grantAccount Long.MIN_VALUE must reject without overflow");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.grantAccount(11L, null, "BOUND_CASH", 10L, 110L),
+          "grantAccount null source must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.grantAccount(-1L, "stage_clear", "BOUND_CASH", 10L, 110L),
+          "grantAccount accountId<=0 must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> ledger.grantAccount(11L, "stage_clear", null, 10L, 110L),
+          "grantAccount null asset must reject");
+      check(queryLong(conn, "SELECT count(*) FROM economy_system_account") == sysBefore,
+          "rejected consumeAccount/grantAccount must not dirty economy_system_account");
+      check(queryLong(conn, "SELECT count(*) FROM economy_double_entry_journal") == jBefore,
+          "rejected consumeAccount/grantAccount must not write journal rows");
+      st.execute("ROLLBACK");
+    }
+  }
+
+  private static void verifyStageAccountJournalGuards(Path dbPath) throws Exception {
+    try (var db = openSoloDb(dbPath); var conn = db.open()) {
+      long txBefore = queryLong(conn, "SELECT count(*) FROM economy_ledger_tx");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloCash(conn, 0L, 1L, "solo-bad-acc", 100L, 150L, 50L),
+          "non-positive accountId must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloCash(conn, 11L, 0L, "solo-bad-owner", 100L, 150L, 50L),
+          "non-positive owner must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloCash(conn, 11L, 1L, "  ", 100L, 150L, 50L),
+          "blank run must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloBoundCash(conn, 11L, 1L, "solo-neg-before", -1L, 49L, 50L),
+          "negative before must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloCash(conn, 11L, 1L, "solo-cash-mismatch", 100L, 150L, 50L),
+          "account.cash_point mismatch must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloBoundCash(conn, 11L, 1L, "solo-bound-mismatch", 50L, 80L, 30L),
+          "account.bound_cash_point mismatch must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloCash(conn, 999L, 1L, "solo-missing-acc", 0L, 50L, 50L),
+          "missing account row must reject");
+      expectThrows(SQLException.class,
+          () -> StageGoldJournal.recordSoloBoundCash(conn, 12L, 1L, "solo-null-bound", 0L, 20L, 20L),
+          "null account.bound_cash_point must reject");
+      check(queryLong(conn, "SELECT count(*) FROM economy_ledger_tx") == txBefore,
+          "rejected StageGoldJournal account calls must not leak ledger tx rows");
+
+      try (var st = conn.createStatement()) {
+        st.execute("BEGIN IMMEDIATE");
+        exec(conn, "UPDATE account SET cash_point=150, bound_cash_point=80 WHERE id=11");
+        StageGoldJournal.recordSoloCash(conn, 11L, 1L, "solo-valid-l135", 100L, 150L, 50L);
+        StageGoldJournal.recordSoloBoundCash(conn, 11L, 1L, "solo-valid-l135", 50L, 80L, 30L);
+        st.execute("COMMIT");
+      }
+      long txAfterValid = queryLong(conn, "SELECT count(*) FROM economy_ledger_tx");
+      check(txAfterValid == txBefore + 2L, "valid solo cash and bound cash must persist");
+      expectThrows(BusinessRejectionException.class,
+          () -> StageGoldJournal.recordSoloCash(conn, 11L, 1L, "solo-valid-l135", 100L, 150L, 50L),
+          "duplicate solo cash request_key must reject");
+      expectThrows(BusinessRejectionException.class,
+          () -> StageGoldJournal.recordSoloBoundCash(conn, 11L, 1L, "solo-valid-l135", 50L, 80L, 30L),
+          "duplicate solo bound cash request_key must reject");
+      check(queryLong(conn, "SELECT count(*) FROM economy_ledger_tx") == txAfterValid,
+          "duplicate solo account calls must not leak ledger tx rows");
+    }
+  }
+
   private static void verifyTradeJournalGuards(Path dbPath) throws Exception {
     try (var db = openSoloDb(dbPath); var conn = db.open()) {
       // 1. 负交易金币拒绝
@@ -277,6 +371,7 @@ public final class L135PrdAndJournalGuardsTest {
 
   private static void seedSchema(Database db) throws SQLException {
     try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, cash_point INTEGER, bound_cash_point INTEGER)");
       st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL, dia INTEGER NOT NULL)");
       st.execute("CREATE TABLE character_inventory("
           + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, tab INTEGER NOT NULL, "
@@ -300,6 +395,8 @@ public final class L135PrdAndJournalGuardsTest {
           + "partner_id INTEGER NOT NULL, gold_a INTEGER NOT NULL, gold_b INTEGER NOT NULL, "
           + "dia_a INTEGER NOT NULL, dia_b INTEGER NOT NULL, items_a TEXT NOT NULL, items_b TEXT NOT NULL)");
 
+      st.execute("INSERT INTO account VALUES(11, 100, 50)");
+      st.execute("INSERT INTO account VALUES(12, NULL, NULL)");
       st.execute("INSERT INTO game_character VALUES(1, 5000000, 1000)");
       st.execute("INSERT INTO game_character VALUES(2, 5000000, 1000)");
       st.execute("INSERT INTO equipment_slot_map VALUES('MAIN_WEAPON', 1, 'BASIC', 0, 0)");
