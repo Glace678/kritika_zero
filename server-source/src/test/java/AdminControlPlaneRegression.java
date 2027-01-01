@@ -306,6 +306,7 @@ public final class AdminControlPlaneRegression {
           verifySessionQuotaAndSuperAdminReserve(db, sessions);
           verifyDefaultCookieWithoutSecure(secrets, db, sessions);
           verifyFailClosedConfig(db, sessions);
+          verifyStrictBooleanPropertyParsing(db, sessions);
           verifyNonLoopbackChildProcess();
           verifyStandard443ReverseProxyChildProcess();
           verifySlowPostAndUnauthIpLimits(db, sessions);
@@ -695,6 +696,7 @@ public final class AdminControlPlaneRegression {
             "jfzr.p9.adminBind",
             "jfzr.p9.adminAllow",
             "jfzr.p9.adminHost",
+            "jfzr.p9.adminWrite",
             "jfzr.p9.adminSecureCookie");
     var previous = new HashMap<String, String>();
     for (String key : keys) {
@@ -791,6 +793,99 @@ public final class AdminControlPlaneRegression {
               "jfzr.p9.adminHost",
               badHost),
           "admin_host");
+    }
+  }
+
+  private static void verifyStrictBooleanPropertyParsing(Database db, SessionManager sessions)
+      throws Exception {
+    List<String> invalidValues = List.of("", " ", "1", "yes", "true ", " true", "ture");
+    for (String bad : invalidValues) {
+      expectConfiguredFailure(
+          db,
+          sessions,
+          Map.of("jfzr.p9.adminPort", "18080", "jfzr.p9.adminSecureCookie", bad),
+          "admin_secure_cookie");
+      expectConfiguredFailure(
+          db,
+          sessions,
+          Map.of("jfzr.p9.adminPort", "18080", "jfzr.p9.adminWrite", bad),
+          "admin_write");
+      expectConstructorSecureCookieFailure(db, sessions, bad, false);
+      expectConstructorSecureCookieFailure(db, sessions, bad, true);
+    }
+
+    verifyValidBooleanPropertyValues(db, sessions);
+  }
+
+  private static void expectConstructorSecureCookieFailure(
+      Database db, SessionManager sessions, String rawValue, boolean useWritesOverload)
+      throws Exception {
+    String prev = System.getProperty("jfzr.p9.adminSecureCookie");
+    System.setProperty("jfzr.p9.adminSecureCookie", rawValue);
+    var freshSecrets = new HashMap<String, char[]>();
+    freshSecrets.put("admin", TEST_PASSWORD.toCharArray());
+    try {
+      try (var unused =
+          useWritesOverload
+              ? new AdminControlPlane(db, sessions, 0, freshSecrets, false)
+              : new AdminControlPlane(db, sessions, 0, freshSecrets)) {
+        throw new AssertionError("expected IllegalArgumentException(admin_secure_cookie)");
+      }
+    } catch (IllegalArgumentException expected) {
+      check(
+          "admin_secure_cookie".equals(expected.getMessage()),
+          "expected admin_secure_cookie got " + expected.getMessage());
+    } finally {
+      if (prev == null) {
+        System.clearProperty("jfzr.p9.adminSecureCookie");
+      } else {
+        System.setProperty("jfzr.p9.adminSecureCookie", prev);
+      }
+    }
+  }
+
+  private static void verifyValidBooleanPropertyValues(Database db, SessionManager sessions)
+      throws Exception {
+    Field secureCookieField = AdminControlPlane.class.getDeclaredField("secureCookie");
+    secureCookieField.setAccessible(true);
+    String prevSecure = System.getProperty("jfzr.p9.adminSecureCookie");
+    try {
+      for (String raw : Arrays.asList(null, "false", "FALSE", "true", "TRUE")) {
+        boolean expected = "true".equalsIgnoreCase(raw);
+        if (raw == null) {
+          System.clearProperty("jfzr.p9.adminSecureCookie");
+        } else {
+          System.setProperty("jfzr.p9.adminSecureCookie", raw);
+        }
+        var freshSecrets = new HashMap<String, char[]>();
+        freshSecrets.put("admin", TEST_PASSWORD.toCharArray());
+        try (var plane = new AdminControlPlane(db, sessions, 0, freshSecrets)) {
+          check(
+              secureCookieField.getBoolean(plane) == expected,
+              "adminSecureCookie=" + raw + " expected " + expected);
+        }
+      }
+    } finally {
+      if (prevSecure == null) {
+        System.clearProperty("jfzr.p9.adminSecureCookie");
+      } else {
+        System.setProperty("jfzr.p9.adminSecureCookie", prevSecure);
+      }
+    }
+    for (String valid : List.of("true", "TRUE", "false", "FALSE")) {
+      expectConfiguredFailure(
+          db,
+          sessions,
+          Map.of(
+              "jfzr.p9.adminPort",
+              "18080",
+              "jfzr.p9.adminBind",
+              "0.0.0.0",
+              "jfzr.p9.adminWrite",
+              valid,
+              "jfzr.p9.adminSecureCookie",
+              valid),
+          "allow_cidr_required");
     }
   }
 

@@ -168,8 +168,8 @@ public final class AdminControlPlane implements AutoCloseable {
     }
 
     String bind = System.getProperty("jfzr.p9.adminBind", "127.0.0.1").strip();
-    boolean writes = Boolean.getBoolean("jfzr.p9.adminWrite");
-    boolean secureCookie = Boolean.getBoolean("jfzr.p9.adminSecureCookie");
+    boolean writes = parseBooleanProperty("jfzr.p9.adminWrite", "admin_write");
+    boolean secureCookie = parseBooleanProperty("jfzr.p9.adminSecureCookie", "admin_secure_cookie");
     check(port >= 1024 && port <= 65535, "port_range");
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
@@ -194,6 +194,20 @@ public final class AdminControlPlane implements AutoCloseable {
     return new AdminControlPlane(
         db, sessions, port, secrets, null, observed, writes, bind, allowCidr, adminHost,
         secureCookie, publicOrigin, trustedProxy, sharedGuardian);
+  }
+
+  private static boolean parseBooleanProperty(String propertyName, String errorCode) {
+    String raw = System.getProperty(propertyName);
+    if (raw == null) {
+      return false;
+    }
+    if ("true".equalsIgnoreCase(raw)) {
+      return true;
+    }
+    if ("false".equalsIgnoreCase(raw)) {
+      return false;
+    }
+    throw new IllegalArgumentException(errorCode);
   }
 
   private static Cidr resolveTrustedProxyCidr() {
@@ -262,7 +276,8 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, null, null, writes, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr(), sharedGuardian);
+        parseBooleanProperty("jfzr.p9.adminSecureCookie", "admin_secure_cookie"), null,
+        resolveTrustedProxyCidr(), sharedGuardian);
   }
 
   AdminControlPlane(
@@ -270,7 +285,8 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, lab, null, false, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr(), null);
+        parseBooleanProperty("jfzr.p9.adminSecureCookie", "admin_secure_cookie"), null,
+        resolveTrustedProxyCidr(), null);
   }
 
   private AdminControlPlane(
