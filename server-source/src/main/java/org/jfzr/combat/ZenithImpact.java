@@ -8,13 +8,11 @@ package org.jfzr.combat;
 
 import org.jfzr.game.PlayerStatusCalculator;
 
-import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
 
 final class ZenithImpact {
-  private static final double MIN_DAMAGE_PLUS_RATE = -0.99;
   record Result(
       double power,
       double skill,
@@ -118,31 +116,23 @@ final class ZenithImpact {
     double physical = source.get("PhysicalAttackPower", 0);
     double magical = source.get("MagicAttackPower", 0);
     if (physical > 0 && magical > 0) {
-      base = Math.max(physical, magical) + 0.15 * Math.min(physical, magical);
+      base = finite(Math.max(physical, magical) + 0.15 * Math.min(physical, magical));
     }
-    if (!Double.isFinite(base) || base <= 0) {
+    if (!Double.isFinite(base)) {
+      throw new ArithmeticException("Non-finite Zenith strike");
+    }
+    if (base <= 0) {
       return PlayerStatusCalculator.zenithPower(stats);
     }
     double rate = source.get("DamagePlusRate", 0);
-    double tier = source.get("TierAttackPower", 0) * source.get("TierAdjustmentRate", 1);
+    double scaled = finite(base * (1 + rate));
+    double tier = finite(source.get("TierAttackPower", 0) * source.get("TierAdjustmentRate", 1));
     double plus = source.get("DamagePlus", 0);
-    double effective = base * (1 + rate) + tier + plus;
-    if ((Double.isFinite(effective) && effective > 0)
-        || effective == Double.POSITIVE_INFINITY
-        || Double.isNaN(effective)) {
-      return PlayerStatusCalculator.zenithPower(stats);
+    double effective = finite(scaled + tier + plus);
+    if (effective <= 0.0) {
+      return 0.0;
     }
-    double clampedRate = Math.max(MIN_DAMAGE_PLUS_RATE, rate);
-    double adjusted = base * (1 + clampedRate) + tier + plus;
-    if (Double.isFinite(adjusted) && adjusted > 0) {
-      Map<String, Double> safeStats = new HashMap<>(stats);
-      safeStats.put("DamagePlusRate", clampedRate);
-      return PlayerStatusCalculator.zenithPower(safeStats);
-    }
-    if (adjusted == Double.POSITIVE_INFINITY || Double.isNaN(adjusted)) {
-      return PlayerStatusCalculator.zenithPower(stats);
-    }
-    return Math.max(Double.MIN_NORMAL, base * (1 + MIN_DAMAGE_PLUS_RATE));
+    return PlayerStatusCalculator.zenithPower(stats);
   }
 
   static Result evaluate(FormulaTables tables, Actor source, Actor target, Attack attack, double draw) {
