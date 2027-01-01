@@ -19,6 +19,7 @@ import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -93,11 +94,29 @@ public final class FairPlayReportBridge {
       new LinkedHashMap<>(64, 0.75f, true);
   private static final LinkedHashMap<SequentialMonitor, ArchivedMonitor> ARCHIVED_REVIEW_MONITORS =
       new LinkedHashMap<>(64, 0.75f, false);
+  private static final int RISK_RETENTION_MAX_ENTRIES = MAX_STATES;
+  private static final long HIGH_RISK_RETENTION_TTL_MS = STATE_IDLE_TTL_MS;
+  private static final long MOVEMENT_VIOLATION_RETENTION_TTL_MS = 5L * 60L * 1000L;
+  private static final long CHARACTER_RETENTION_MAX_TTL_MS = STATE_IDLE_TTL_MS;
+  private static final LinkedHashMap<String, RetainedAccountRisk> RETAINED_ACCOUNT_RISK =
+      new LinkedHashMap<>(64, 0.75f, true);
+  private static final LinkedHashMap<Long, RetainedCharacterState> RETAINED_CHARACTER_STATES =
+      new LinkedHashMap<>(64, 0.75f, true);
   private static final Object STATE_EVICT_LOCK = new Object();
 
   private record RetainedStream(ObservationStream stream, long updatedAtMs) {}
 
   private record ArchivedMonitor(SequentialMonitor monitor, long expiresAtMs) {}
+
+  private record RetainedAccountRisk(
+      long highRiskUntilMs, long lastMovementViolationMs, long expiresAtMs) {}
+
+  private record RetainedCharacterState(
+      CombatConsistencyValidator combat,
+      long combatExpiresAtMs,
+      RecoveryWindow healWindow,
+      RecoveryWindow mpWindow,
+      long expiresAtMs) {}
   private static final Object CHAR_ECONOMY_LOCK = new Object();
   private static final Map<Database, ConcurrentHashMap<Long, CharacterEconomyState>>
       CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
@@ -157,6 +176,11 @@ public final class FairPlayReportBridge {
       samples.addLast(new RecoverySample(nowMs, amount));
       longTotal = saturatingAdd(longTotal, amount);
     }
+
+    long expiresAtMs() {
+      RecoverySample last = samples.peekLast();
+      return last == null ? 0L : saturatingAdd(last.atMs(), RECOVERY_LONG_WINDOW_MS);
+    }
   }
 
   private static final class CharacterEconomyState {
@@ -174,8 +198,8 @@ public final class FairPlayReportBridge {
     final EconomyAndProtocolValidator protocolPhaseRate = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
-    final RecoveryWindow healWindow = new RecoveryWindow();
-    final RecoveryWindow mpWindow = new RecoveryWindow();
+    RecoveryWindow healWindow = new RecoveryWindow();
+    RecoveryWindow mpWindow = new RecoveryWindow();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
@@ -194,6 +218,10 @@ public final class FairPlayReportBridge {
     MovementConsistencyValidator.Authority mobilityAuthority;
     long mobilityExpiresAtMs;
     volatile boolean highRisk;
+    volatile long highRiskUntilMs;
+    long combatExpiresAtMs;
+    volatile String boundAccountKey;
+    volatile long boundCharacterId;
     double lastGroundedY = Double.NaN;
     double continuousSlopeGainY;
     volatile Signal lastSignal = Signal.OK;
@@ -320,22 +348,42 @@ public final class FairPlayReportBridge {
     if (removed == null) {
       return;
     }
+    long nowMs = Math.max(0L, System.currentTimeMillis());
     ObservationStream stream;
-    int observations;
-    boolean reviewed;
+    int observations = 0;
+    boolean reviewed = false;
+    String accKey;
+    long highRiskUntilMs;
+    long lastMovementViolationMs;
+    long charId;
+    RetainedCharacterState retainedChar = null;
     synchronized (removed) {
+      accKey = accountRetentionKey(session);
+      if (accKey == null) {
+        accKey = removed.boundAccountKey;
+      }
+      highRiskUntilMs = resolveRetainedHighRiskUntilMs(removed, nowMs);
+      lastMovementViolationMs = removed.lastMovementViolationMs;
+      charId = resolveCharacterId(session, removed);
+      if (charId > 0L) {
+        retainedChar = captureRetainedCharacterStateLocked(removed, nowMs);
+      }
       stream = removed.telemetry;
       removed.telemetry = null;
-      if (stream == null) {
-        return;
+      if (stream != null) {
+        observations = stream.monitor().observations();
+        reviewed = stream.monitor().review();
       }
-      observations = stream.monitor().observations();
-      reviewed = stream.monitor().review();
     }
-    if (observations <= 0) {
+    if (accKey != null) {
+      retainAccountRisk(accKey, highRiskUntilMs, lastMovementViolationMs, nowMs);
+    }
+    if (retainedChar != null) {
+      retainCharacterState(charId, retainedChar, nowMs);
+    }
+    if (stream == null || observations <= 0) {
       return;
     }
-    long nowMs = System.currentTimeMillis();
     if (reviewed) {
       archiveReviewedMonitor(stream.monitor().snapshot(), nowMs);
     }
@@ -365,8 +413,30 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return false;
     }
+    long nowMs = Math.max(0L, System.currentTimeMillis());
     SessionState state = STATES.get(sessionKey(session));
-    return state != null && state.highRisk;
+    if (state != null) {
+      if (!state.highRisk) {
+        return false;
+      }
+      long untilMs = state.highRiskUntilMs;
+      if (untilMs <= 0L || nowMs < untilMs) {
+        return true;
+      }
+      synchronized (state) {
+        if (state.highRisk && state.highRiskUntilMs > 0L && nowMs >= state.highRiskUntilMs) {
+          state.highRisk = false;
+          state.highRiskUntilMs = 0L;
+        }
+      }
+      return false;
+    }
+    String accKey = accountRetentionKey(session);
+    if (accKey == null) {
+      return false;
+    }
+    RetainedAccountRisk retained = peekRetainedAccountRisk(accKey, nowMs);
+    return retained != null && retained.highRiskUntilMs() > nowMs;
   }
 
   public static void clearHighRisk(Session session) {
@@ -375,7 +445,36 @@ public final class FairPlayReportBridge {
     }
     SessionState state = STATES.get(sessionKey(session));
     if (state != null) {
-      state.highRisk = false;
+      synchronized (state) {
+        state.highRisk = false;
+        state.highRiskUntilMs = 0L;
+      }
+    }
+    String accKey = accountRetentionKey(session);
+    if (accKey != null) {
+      clearRetainedHighRiskOnly(accKey);
+    }
+  }
+
+  static void clearAccountHighRisk(String accountKey) {
+    if (accountKey == null || accountKey.isBlank()) {
+      return;
+    }
+    String normalized = accountKey.trim().toLowerCase(Locale.ROOT);
+    clearRetainedHighRiskOnly(normalized);
+    for (SessionState state : STATES.values()) {
+      boolean match = normalized.equals(state.boundAccountKey);
+      if (!match) {
+        WeakReference<Session> ref = state.sessionRef;
+        Session live = ref == null ? null : ref.get();
+        match = normalized.equals(accountRetentionKey(live));
+      }
+      if (match) {
+        synchronized (state) {
+          state.highRisk = false;
+          state.highRiskUntilMs = 0L;
+        }
+      }
     }
   }
 
@@ -394,14 +493,26 @@ public final class FairPlayReportBridge {
       return false;
     }
     SessionState state = STATES.get(sessionKey(session));
-    if (state == null) {
+    if (state != null) {
+      if (isMovementViolationSignal(state.lastMovementSignal)) {
+        return true;
+      }
+      long violatedMs = state.lastMovementViolationMs;
+      return cooldownMs > 0L && violatedMs > 0L && (nowMs - violatedMs) < cooldownMs;
+    }
+    if (cooldownMs <= 0L) {
       return false;
     }
-    if (isMovementViolationSignal(state.lastMovementSignal)) {
-      return true;
+    String accKey = accountRetentionKey(session);
+    if (accKey == null) {
+      return false;
     }
-    long violatedMs = state.lastMovementViolationMs;
-    return cooldownMs > 0L && violatedMs > 0L && (nowMs - violatedMs) < cooldownMs;
+    long clockMs = Math.max(0L, System.currentTimeMillis());
+    RetainedAccountRisk retained = peekRetainedAccountRisk(accKey, clockMs);
+    if (retained == null || retained.lastMovementViolationMs() <= 0L) {
+      return false;
+    }
+    return (nowMs - retained.lastMovementViolationMs()) < cooldownMs;
   }
 
   private static boolean isMovementViolationSignal(Signal signal) {
@@ -528,8 +639,6 @@ public final class FairPlayReportBridge {
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         state.lastGroundedY = vec.y();
         state.continuousSlopeGainY = 0.0;
-        state.healWindow.clear();
-        state.mpWindow.clear();
         validator.observe(
             nowMs,
             state.lastClientMs,
@@ -538,10 +647,10 @@ public final class FairPlayReportBridge {
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
         if (state.telemetry != null) {
-          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+          resyncTelemetryState(
+              state, vec.scale(TELEMETRY_POSITION_SCALE), Math.max(1L, nowMs) * 1_000_000L);
         }
         state.lastMovementSignal = Signal.OK;
-        state.lastMovementViolationMs = 0L;
       }
     } catch (Exception ex) {
       log.warn("[fairplay] warp baseline sync failed: {}", ex.getMessage());
@@ -586,13 +695,13 @@ public final class FairPlayReportBridge {
             updateGroundedY(state, prevAccepted, vec, ground);
           }
         } else {
-          state.highRisk = true;
+          markHighRisk(state, nowMs);
         }
         if (telemetrySamplingEnabled() || state.highRisk) {
           Signal telemetrySignal = samplePositionTelemetry(session, state, vec, nowMs);
           if (!telemetrySignal.allowedEvent() && signal.allowedEvent()) {
             signal = telemetrySignal;
-            state.highRisk = true;
+            markHighRisk(state, nowMs);
           }
         }
         state.lastSignal = signal;
@@ -673,6 +782,10 @@ public final class FairPlayReportBridge {
         }
         long jitterMs = resolveCooldownJitterMs(safeCooldown);
         signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, jitterMs);
+        if (signal.allowedEvent() && safeCooldown > 0L) {
+          long readyUntil = saturatingAdd(nowMs, saturatingAdd(safeCooldown, jitterMs));
+          state.combatExpiresAtMs = Math.max(state.combatExpiresAtMs, readyUntil);
+        }
         state.lastSignal = signal;
       }
       if (!signal.allowedEvent()) {
@@ -728,7 +841,7 @@ public final class FairPlayReportBridge {
         signal = state.protocolPhaseRate.message(atMs, serial, actual, required, value, maximum);
         state.lastSignal = signal;
         if (!signal.allowedEvent()) {
-          state.highRisk = true;
+          markHighRisk(state, atMs);
         }
       }
       if (!signal.allowedEvent()) {
@@ -765,7 +878,7 @@ public final class FairPlayReportBridge {
         signal = state.economy.message(atMs, serial, actual, required, value, maximum);
         state.lastSignal = signal;
         if (!signal.allowedEvent()) {
-          state.highRisk = true;
+          markHighRisk(state, Math.max(0L, System.currentTimeMillis()));
         }
       }
       if (!signal.allowedEvent()) {
@@ -818,7 +931,7 @@ public final class FairPlayReportBridge {
         signal = state.economy.currency(atMs, source, before, delta, after);
         state.lastSignal = signal;
         if (!signal.allowedEvent()) {
-          state.highRisk = true;
+          markHighRisk(state, Math.max(0L, System.currentTimeMillis()));
         }
       }
       if (!signal.allowedEvent()) {
@@ -937,8 +1050,10 @@ public final class FairPlayReportBridge {
         continue;
       }
       Signal signal = collision.signal();
-      state.lastSignal = signal;
-      state.highRisk = true;
+      synchronized (state) {
+        state.lastSignal = signal;
+        markHighRisk(state, Math.max(0L, System.currentTimeMillis()));
+      }
       recordReadOnlyRiskSignal(db, session, state, targetCharId, account, signal);
       matched.add(collision);
     }
@@ -1058,7 +1173,7 @@ public final class FairPlayReportBridge {
           }
         } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
           if (state.telemetry.monitor().review()) {
-            state.highRisk = true;
+            markHighRisk(state, nowMs);
           }
           archiveReviewedMonitor(state.telemetry.monitor().snapshot(), nowMs);
           state.telemetry =
@@ -1295,11 +1410,11 @@ public final class FairPlayReportBridge {
       return;
     }
     try {
-      state.highRisk = true;
       long owner = ownerOf(session);
       long nowMs;
       synchronized (state) {
         nowMs = nextDecisionMs(state);
+        markHighRisk(state, nowMs);
       }
       if (db == null) {
         var decision =
@@ -1466,7 +1581,7 @@ public final class FairPlayReportBridge {
   private static Signal recordTelemetryArithmeticAnomaly(
       SessionState state, ArithmeticException ex) {
     state.telemetryAnomalyCount++;
-    state.highRisk = true;
+    markHighRisk(state, Math.max(0L, System.currentTimeMillis()));
     Signal anomaly =
         Signal.issue(Signal.Kind.DISCONTINUITY, 85, state.telemetryAnomalyCount, 0);
     state.lastSignal = anomaly;
@@ -1495,7 +1610,7 @@ public final class FairPlayReportBridge {
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
       } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
         if (state.telemetry.monitor().review()) {
-          state.highRisk = true;
+          markHighRisk(state, nowMs);
         }
         archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
@@ -1713,7 +1828,7 @@ public final class FairPlayReportBridge {
       double damageRate,
       double goldRate,
       ArithmeticException ex) {
-    state.highRisk = true;
+    markHighRisk(state, Math.max(0L, System.currentTimeMillis()));
     long count = ++state.telemetryExtremeJumps;
     if (state.telemetry != null
         && state.telemetry.monitor().observations() < SequentialMonitor.HORIZON) {
@@ -1919,10 +2034,7 @@ public final class FairPlayReportBridge {
       state.movement = new MovementConsistencyValidator(world, SAFE_BOUNDS);
       if (worldChanged) {
         state.lastMovementSignal = Signal.OK;
-        state.lastMovementViolationMs = 0L;
         state.continuousSlopeGainY = 0.0;
-        state.healWindow.clear();
-        state.mpWindow.clear();
         float[] authPos = session == null ? null : session.scenePosition();
         if (validPosition(authPos)) {
           Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
@@ -1935,8 +2047,15 @@ public final class FairPlayReportBridge {
               baseline.y(),
               DEFAULT_AUTHORITY,
               MovementConsistencyValidator.Transition.STAGE_ENTRY);
+          if (state.telemetry != null) {
+            resyncTelemetryState(
+                state, baseline.scale(TELEMETRY_POSITION_SCALE), Math.max(1L, nowMs) * 1_000_000L);
+          }
         } else {
           state.lastGroundedY = Double.NaN;
+          if (state.telemetry != null) {
+            state.telemetryLastEventNanos = 0L;
+          }
         }
       }
     }
@@ -1977,6 +2096,7 @@ public final class FairPlayReportBridge {
     SessionState existing = STATES.get(key);
     if (existing != null) {
       existing.touch(session, nowMs);
+      restoreRetainedStateIfNeeded(existing, session, nowMs);
       if (STATES.size() > STATE_MAX_ENTRIES) {
         evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
       }
@@ -1985,10 +2105,231 @@ public final class FairPlayReportBridge {
     maybeCleanupStates(nowMs);
     SessionState created = STATES.computeIfAbsent(key, ignored -> new SessionState(session, nowMs));
     created.touch(session, nowMs);
+    restoreRetainedStateIfNeeded(created, session, nowMs);
     if (STATES.size() > STATE_MAX_ENTRIES) {
       evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
     }
     return created;
+  }
+
+  private static void markHighRisk(SessionState state, long nowMs) {
+    state.highRisk = true;
+    state.highRiskUntilMs =
+        Math.max(state.highRiskUntilMs, saturatingAdd(nowMs, HIGH_RISK_RETENTION_TTL_MS));
+  }
+
+  private static String accountRetentionKey(Session session) {
+    if (session == null) {
+      return null;
+    }
+    String account = accountOf(session);
+    long characterId = session.characterId();
+    if (!account.isBlank() || characterId > 0L) {
+      return FairPlayRiskRegistry.identityKey(account, characterId);
+    }
+    return null;
+  }
+
+  private static long resolveCharacterId(Session session, SessionState state) {
+    if (session != null && session.characterId() > 0) {
+      return session.characterId();
+    }
+    return state.boundCharacterId > 0L ? state.boundCharacterId : 0L;
+  }
+
+  private static long resolveRetainedHighRiskUntilMs(SessionState state, long nowMs) {
+    if (!state.highRisk) {
+      return 0L;
+    }
+    long untilMs = state.highRiskUntilMs;
+    if (untilMs <= 0L) {
+      return saturatingAdd(nowMs, HIGH_RISK_RETENTION_TTL_MS);
+    }
+    return untilMs > nowMs ? untilMs : 0L;
+  }
+
+  private static RetainedCharacterState captureRetainedCharacterStateLocked(
+      SessionState state, long nowMs) {
+    state.healWindow.prune(nowMs);
+    state.mpWindow.prune(nowMs);
+    long combatUntil = state.combatExpiresAtMs > nowMs ? state.combatExpiresAtMs : 0L;
+    long recoveryUntil = Math.max(state.healWindow.expiresAtMs(), state.mpWindow.expiresAtMs());
+    long expiresAtMs = Math.max(combatUntil, recoveryUntil);
+    if (expiresAtMs <= nowMs) {
+      return null;
+    }
+    long boundedExpiresAtMs = Math.min(expiresAtMs, saturatingAdd(nowMs, CHARACTER_RETENTION_MAX_TTL_MS));
+    return new RetainedCharacterState(
+        state.combat, combatUntil, state.healWindow, state.mpWindow, boundedExpiresAtMs);
+  }
+
+  private static void restoreRetainedStateIfNeeded(
+      SessionState state, Session session, long nowMs) {
+    if (session == null) {
+      return;
+    }
+    String accKey = accountRetentionKey(session);
+    long charId = session.characterId() > 0 ? session.characterId() : 0L;
+    boolean needAccount = accKey != null && !accKey.equals(state.boundAccountKey);
+    boolean needChar = charId > 0L && charId != state.boundCharacterId;
+    if (!needAccount && !needChar) {
+      return;
+    }
+    long prevCharId = 0L;
+    RetainedCharacterState prevCharToRetain = null;
+    synchronized (state) {
+      if (accKey != null && !accKey.equals(state.boundAccountKey)) {
+        RetainedAccountRisk retainedAcc = peekRetainedAccountRisk(accKey, nowMs);
+        if (retainedAcc != null) {
+          if (retainedAcc.highRiskUntilMs() > nowMs) {
+            state.highRisk = true;
+            state.highRiskUntilMs = Math.max(state.highRiskUntilMs, retainedAcc.highRiskUntilMs());
+          }
+          if (retainedAcc.lastMovementViolationMs() > state.lastMovementViolationMs) {
+            state.lastMovementViolationMs = retainedAcc.lastMovementViolationMs();
+          }
+        }
+        state.boundAccountKey = accKey;
+      }
+      if (charId > 0L && charId != state.boundCharacterId) {
+        if (state.boundCharacterId > 0L) {
+          prevCharId = state.boundCharacterId;
+          prevCharToRetain = captureRetainedCharacterStateLocked(state, nowMs);
+        }
+        RetainedCharacterState retainedChar = takeRetainedCharacterState(charId, nowMs);
+        if (retainedChar != null) {
+          state.combat = retainedChar.combat();
+          state.combatExpiresAtMs = retainedChar.combatExpiresAtMs();
+          state.healWindow = retainedChar.healWindow();
+          state.mpWindow = retainedChar.mpWindow();
+        } else if (state.boundCharacterId > 0L) {
+          state.combat = CombatConsistencyValidator.withJitterBudget(INITIAL_CAST_ENERGY);
+          state.combatExpiresAtMs = 0L;
+          state.healWindow = new RecoveryWindow();
+          state.mpWindow = new RecoveryWindow();
+        }
+        state.boundCharacterId = charId;
+      }
+    }
+    if (prevCharId > 0L && prevCharToRetain != null) {
+      retainCharacterState(prevCharId, prevCharToRetain, nowMs);
+    }
+  }
+
+  private static void retainAccountRisk(
+      String accKey, long highRiskUntilMs, long lastMovementViolationMs, long nowMs) {
+    long boundedHighRiskUntil =
+        highRiskUntilMs > nowMs
+            ? Math.min(highRiskUntilMs, saturatingAdd(nowMs, HIGH_RISK_RETENTION_TTL_MS))
+            : 0L;
+    long movementExpiresAtMs =
+        lastMovementViolationMs > 0L
+            ? saturatingAdd(lastMovementViolationMs, MOVEMENT_VIOLATION_RETENTION_TTL_MS)
+            : 0L;
+    long retainedMovementMs = movementExpiresAtMs > nowMs ? lastMovementViolationMs : 0L;
+    long expiresAtMs =
+        Math.max(boundedHighRiskUntil, retainedMovementMs > 0L ? movementExpiresAtMs : 0L);
+    synchronized (RETAINED_ACCOUNT_RISK) {
+      evictRetainedAccountRiskLocked(nowMs, false);
+      if (expiresAtMs <= nowMs) {
+        RETAINED_ACCOUNT_RISK.remove(accKey);
+        return;
+      }
+      if (!RETAINED_ACCOUNT_RISK.containsKey(accKey)) {
+        evictRetainedAccountRiskLocked(nowMs, true);
+      }
+      RETAINED_ACCOUNT_RISK.put(
+          accKey, new RetainedAccountRisk(boundedHighRiskUntil, retainedMovementMs, expiresAtMs));
+    }
+  }
+
+  private static RetainedAccountRisk peekRetainedAccountRisk(String accKey, long nowMs) {
+    synchronized (RETAINED_ACCOUNT_RISK) {
+      evictRetainedAccountRiskLocked(nowMs, false);
+      RetainedAccountRisk entry = RETAINED_ACCOUNT_RISK.get(accKey);
+      if (entry == null) {
+        return null;
+      }
+      if (entry.expiresAtMs() <= nowMs) {
+        RETAINED_ACCOUNT_RISK.remove(accKey);
+        return null;
+      }
+      return entry;
+    }
+  }
+
+  private static void clearRetainedHighRiskOnly(String accKey) {
+    long nowMs = Math.max(0L, System.currentTimeMillis());
+    synchronized (RETAINED_ACCOUNT_RISK) {
+      RetainedAccountRisk existing = RETAINED_ACCOUNT_RISK.get(accKey);
+      if (existing == null) {
+        return;
+      }
+      long movementMs = existing.lastMovementViolationMs();
+      long movementExpiresAtMs =
+          movementMs > 0L ? saturatingAdd(movementMs, MOVEMENT_VIOLATION_RETENTION_TTL_MS) : 0L;
+      if (movementExpiresAtMs <= nowMs) {
+        RETAINED_ACCOUNT_RISK.remove(accKey);
+      } else {
+        RETAINED_ACCOUNT_RISK.put(
+            accKey, new RetainedAccountRisk(0L, movementMs, movementExpiresAtMs));
+      }
+    }
+  }
+
+  private static void evictRetainedAccountRiskLocked(long nowMs, boolean makeRoom) {
+    var it = RETAINED_ACCOUNT_RISK.entrySet().iterator();
+    while (it.hasNext()) {
+      RetainedAccountRisk entry = it.next().getValue();
+      boolean expired = entry.expiresAtMs() <= nowMs;
+      boolean overflow = makeRoom && RETAINED_ACCOUNT_RISK.size() >= RISK_RETENTION_MAX_ENTRIES;
+      if (expired || overflow) {
+        it.remove();
+      } else {
+        break;
+      }
+    }
+  }
+
+  private static void retainCharacterState(
+      long charId, RetainedCharacterState retained, long nowMs) {
+    synchronized (RETAINED_CHARACTER_STATES) {
+      evictRetainedCharacterStatesLocked(nowMs, false);
+      if (retained.expiresAtMs() <= nowMs) {
+        RETAINED_CHARACTER_STATES.remove(charId);
+        return;
+      }
+      if (!RETAINED_CHARACTER_STATES.containsKey(charId)) {
+        evictRetainedCharacterStatesLocked(nowMs, true);
+      }
+      RETAINED_CHARACTER_STATES.put(charId, retained);
+    }
+  }
+
+  private static RetainedCharacterState takeRetainedCharacterState(long charId, long nowMs) {
+    synchronized (RETAINED_CHARACTER_STATES) {
+      evictRetainedCharacterStatesLocked(nowMs, false);
+      RetainedCharacterState entry = RETAINED_CHARACTER_STATES.remove(charId);
+      if (entry == null || entry.expiresAtMs() <= nowMs) {
+        return null;
+      }
+      return entry;
+    }
+  }
+
+  private static void evictRetainedCharacterStatesLocked(long nowMs, boolean makeRoom) {
+    var it = RETAINED_CHARACTER_STATES.entrySet().iterator();
+    while (it.hasNext()) {
+      RetainedCharacterState entry = it.next().getValue();
+      boolean expired = entry.expiresAtMs() <= nowMs;
+      boolean overflow =
+          makeRoom && RETAINED_CHARACTER_STATES.size() >= RISK_RETENTION_MAX_ENTRIES;
+      if (expired || overflow) {
+        it.remove();
+      } else {
+        break;
+      }
+    }
   }
 
   private static void maybeCleanupStates(long nowMs) {

@@ -39,6 +39,9 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyCrossSessionRiskAndCooldownRetention();
+    verifyWarpPreservesRecoveryWindowAndMovementViolation();
+    verifyFastWorldSwitchResyncsTelemetryWithoutFalsePositive();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -461,6 +464,141 @@ public final class FairPlayHardeningRegression {
           "all idle entries including high-risk are evicted after idleTtlMs");
     } finally {
       deleteTree(dir);
+    }
+  }
+
+  private static void verifyCrossSessionRiskAndCooldownRetention() throws Exception {
+    Path dir = Files.createTempDirectory("fp-poc5a-retention-");
+    Path dbPath = dir.resolve("poc5a.sqlite");
+    Session s1 = newSession("fp-poc5a-s1", 5101, "poc5a_cheater", 5101, null);
+    Session s2 = newSession("fp-poc5a-s2", 5101, "poc5a_cheater", 5102, null);
+    Session sOtherChar = newSession("fp-poc5a-s3", 5102, "poc5a_cheater", 5103, null);
+    Session sAfterUnban = newSession("fp-poc5a-s4", 5101, "poc5a_cheater", 5104, null);
+    try (Database db = new Database(dbPath.toString())) {
+      Signal base = FairPlayReportBridge.checkPosition(db, s1, new float[] {0f, 0f, 0f}, 1000L);
+      check(base == Signal.OK, "5A baseline position OK");
+      Signal disc = FairPlayReportBridge.checkPosition(db, s1, new float[] {5000f, 0f, 0f}, 1050L);
+      check(disc.kind() == Signal.Kind.DISCONTINUITY && disc.weight() == 85, "5A triggers DISCONTINUITY(85)");
+      check(FairPlayReportBridge.isHighRisk(s1), "5A s1 isHighRisk before clear");
+      check(
+          FairPlayReportBridge.hasActiveMovementViolation(s1, System.currentTimeMillis(), 3000L),
+          "5A s1 activeMovementViolation before clear");
+
+      Signal firstCast = FairPlayReportBridge.checkSkillCast(db, s1, 0x5A01, 60_000L, 10L);
+      check(firstCast == Signal.OK, "5A first 60s skill cast OK");
+      Signal secondCast = FairPlayReportBridge.checkSkillCast(db, s1, 0x5A01, 60_000L, 10L);
+      check(secondCast.kind() == Signal.Kind.COOLDOWN, "5A immediate recast before clear triggers COOLDOWN");
+
+      FairPlayReportBridge.clear(s1);
+
+      // Re-login with new session: read-only gates must see retained account risk immediately.
+      check(FairPlayReportBridge.isHighRisk(s2), "5A retained highRisk=true immediately after clear");
+      check(
+          FairPlayReportBridge.hasActiveMovementViolation(s2, System.currentTimeMillis(), 3000L),
+          "5A retained activeMovementViolation=true immediately after clear");
+
+      // Re-casting the 60s skill on the same character must still return COOLDOWN.
+      Signal castAfterRelogin = FairPlayReportBridge.checkSkillCast(db, s2, 0x5A01, 60_000L, 10L);
+      check(
+          castAfterRelogin.kind() == Signal.Kind.COOLDOWN,
+          "5A 60s skill returns COOLDOWN after clear and relogin, got " + castAfterRelogin);
+      check(FairPlayReportBridge.isHighRisk(s2), "5A highRisk remains true after stateOf restore");
+      check(
+          FairPlayReportBridge.hasActiveMovementViolation(s2, System.currentTimeMillis(), 3000L),
+          "5A activeMovementViolation remains true after stateOf restore");
+
+      // Switching to another character on the same account keeps account risk but isolates skill cooldown.
+      check(FairPlayReportBridge.isHighRisk(sOtherChar), "5A alt character inherits account highRisk");
+      Signal altCharCast = FairPlayReportBridge.checkSkillCast(db, sOtherChar, 0x5A01, 60_000L, 10L);
+      check(altCharCast == Signal.OK, "5A alt character skill cooldown is isolated per characterId");
+
+      // GM unban via FairPlayBanStore.unban must clear both active and retained highRisk.
+      long banId;
+      try (var conn = db.open()) {
+        banId = FairPlayBanStore.ban(conn, "ACCOUNT", "poc5a_cheater", 3600L, "test", "gm");
+      }
+      check(FairPlayBanStore.unban(db, banId, "gm"), "GM unban succeeds");
+      check(!FairPlayReportBridge.isHighRisk(s2), "GM unban clears active session highRisk");
+      check(!FairPlayReportBridge.isHighRisk(sOtherChar), "GM unban clears alt session highRisk");
+      FairPlayReportBridge.clear(s2);
+      FairPlayReportBridge.clear(sOtherChar);
+      check(!FairPlayReportBridge.isHighRisk(sAfterUnban), "GM unban clears retained highRisk across relogin");
+    } finally {
+      FairPlayReportBridge.clear(s1);
+      FairPlayReportBridge.clear(s2);
+      FairPlayReportBridge.clear(sOtherChar);
+      FairPlayReportBridge.clear(sAfterUnban);
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyWarpPreservesRecoveryWindowAndMovementViolation() throws Exception {
+    Path dir = Files.createTempDirectory("fp-poc5b-warp-");
+    Path dbPath = dir.resolve("poc5b.sqlite");
+    Session s = newSession("fp-poc5b-s1", 5201, "poc5b_cheater", 5201, null);
+    try (Database db = new Database(dbPath.toString())) {
+      check(
+          FairPlayReportBridge.checkPosition(db, s, new float[] {0f, 0f, 0f}, 1000L) == Signal.OK,
+          "5B baseline position OK");
+      Signal disc = FairPlayReportBridge.checkPosition(db, s, new float[] {5000f, 0f, 0f}, 1050L);
+      check(disc.kind() == Signal.Kind.DISCONTINUITY, "5B triggers movement violation");
+
+      Signal heal1 = FairPlayReportBridge.checkHeal(db, s, 5201L, 450L, false);
+      check(heal1 == Signal.OK, "5B first 45% heal OK");
+      Signal heal2 = FairPlayReportBridge.checkHeal(db, s, 5201L, 450L, false);
+      check(heal2.kind() == Signal.Kind.HP, "5B second 45% heal triggers HP burst violation");
+
+      FairPlayReportBridge.recordWarp(s, new float[] {200f, 0f, 200f});
+
+      check(
+          FairPlayReportBridge.hasActiveMovementViolation(s, System.currentTimeMillis(), 3000L),
+          "5B recordWarp preserves activeMovementViolation");
+      Signal heal3AfterWarp = FairPlayReportBridge.checkHeal(db, s, 5201L, 450L, false);
+      check(
+          heal3AfterWarp.kind() == Signal.Kind.HP,
+          "5B heal3AfterWarp still triggers HP violation, got " + heal3AfterWarp);
+      Signal moveNearWarp =
+          FairPlayReportBridge.checkPosition(db, s, new float[] {202f, 0f, 200f}, 1100L);
+      check(moveNearWarp == Signal.OK, "5B normal move near warp target remains OK");
+    } finally {
+      FairPlayReportBridge.clear(s);
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyFastWorldSwitchResyncsTelemetryWithoutFalsePositive() throws Exception {
+    String prevSampling = System.getProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+    System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, "true");
+    Session s = newSession("fp-world-switch-s1", 5401, "legit_map_switcher", 5401, null);
+    try {
+      s.scenePosition(new float[] {0f, 0f, 0f});
+      for (int i = 0; i < 6; i++) {
+        Signal sig =
+            FairPlayReportBridge.checkPosition(
+                null, s, new float[] {i * 4f, 0f, 0f}, 1000L + i * 20L);
+        check(sig == Signal.OK, "map1 normal move frame " + i + " OK");
+      }
+      check(FairPlayReportBridge.telemetryObservations(s) > 0, "map1 telemetry initialized");
+
+      // Switch to a new StageRoom (new ServerPhysicsWorld) and spawn far away within 0.5s.
+      s.leaveStageRoom();
+      s.scenePosition(new float[] {50_000f, 0f, 50_000f});
+      Thread.sleep(500L);
+
+      Signal afterSwitch =
+          FairPlayReportBridge.checkPosition(null, s, new float[] {50_002f, 0f, 50_000f}, 1600L);
+      check(afterSwitch == Signal.OK, "fast world switch spawn report returns Signal.OK, got " + afterSwitch);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(s) == 0L,
+          "fast world switch produces 0 EKF telemetry anomalies, got "
+              + FairPlayReportBridge.telemetryAnomalyCount(s));
+    } finally {
+      FairPlayReportBridge.clear(s);
+      if (prevSampling == null) {
+        System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, prevSampling);
+      }
     }
   }
 
