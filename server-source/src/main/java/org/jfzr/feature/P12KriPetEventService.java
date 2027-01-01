@@ -222,12 +222,10 @@ public final class P12KriPetEventService {
       rejectCode.set(RESULT_EXP_ALREADY_FULL);
       throw new BusinessRejectionException("kripet exp already at stage cap");
     }
-    List<InventorySlotSync> syncedSlots = List.of();
-    if (TradeModels.tableExists(connection, "character_inventory")) {
-      syncedSlots =
-          consumeExpCardsInTx(
-              connection, characterId, request.itemId(), request.cardCount(), rejectCode);
-    }
+    P12EventRewardBridge.requireFullRewardSchemaInTx(connection);
+    List<InventorySlotSync> syncedSlots =
+        consumeExpCardsInTx(
+            connection, characterId, request.itemId(), request.cardCount(), rejectCode);
     long gain = (long) request.cardCount() * DEFAULT_CARD_EXP;
     int cappedExp = (int) Math.min(current.maxExp(), current.exp() + gain);
     GrowthState next = new GrowthState(current.stage(), cappedExp, current.maxExp());

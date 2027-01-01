@@ -242,10 +242,13 @@ public final class P12PuzzleEventService {
         throw new BusinessRejectionException("puzzle attendance already claimed today");
       }
     }
-    if (TradeModels.tableExists(connection, "character_inventory")) {
-      return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
-    }
-    return List.of();
+    return P12EventRewardBridge.grantRewardItemInTx(
+        connection,
+        characterId,
+        ATTENDANCE_REWARD_ITEM_ID,
+        1,
+        null,
+        "Inventory full for puzzle attendance reward");
   }
 
   private static String parseInfoEventId(Packet packet) {

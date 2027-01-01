@@ -1480,6 +1480,88 @@ public final class P12MinigameEventRegression {
         "0x4B53 allows fresh session after previous timeout and settles 2000");
   }
 
+  private static void verifyGenericAndBuildingRewardFailClosed(Path tempDir) throws Exception {
+    verifyMinigameRewardFailClosedScenario(tempDir, "missing-inventory", false, true);
+    verifyMinigameRewardFailClosedScenario(tempDir, "missing-iteminfo", true, false);
+  }
+
+  private static void verifyMinigameRewardFailClosedScenario(
+      Path tempDir, String scenario, boolean withInventory, boolean withItemInfo)
+      throws Exception {
+    Path dbPath = tempDir.resolve("minigame-fc-" + scenario + ".db");
+    int charId = 9501;
+    long initialGold = 20_000L;
+    long t0 = ZonedDateTime.of(2026, 7, 2, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedFullMinigameRewardSchema(db, charId, initialGold, 99);
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          if (!withInventory) {
+            st.execute("DROP TABLE character_inventory");
+          }
+          if (!withItemInfo) {
+            st.execute("DELETE FROM ItemInfo WHERE Id = '" + P12MinigameEventService.REWARD_ITEM_ID + "'");
+          }
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        P12EventConfigStore.configureWindow(
+            dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, 0L);
+        P12EventConfigStore.configureWindow(
+            dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, 0L, 0L);
+        P12MinigameEventService.handleMiniGamePlay(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+            new LinkedHashMap<>(), t0);
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute(
+              "INSERT INTO p12_minigame_state(character_id, game_type, play_count, current_value, "
+                  + "best_score, active_session, jackpot_count, last_play_date, updated_at) "
+                  + "VALUES (" + charId + ", 'BUILDING', 1, 5, 5, 0, 0, '2026-07-02', " + t0 + ")");
+        }
+        long goldBeforeRewards = readGold(db, charId);
+
+        boolean genericRejected = false;
+        Map<String, Object> genericOv = new LinkedHashMap<>();
+        try {
+          P12MinigameEventService.handleMiniGameReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(500)),
+              genericOv, t0 + 1_000L);
+        } catch (BusinessRejectionException expected) {
+          genericRejected = true;
+        }
+        check(genericRejected, scenario + " 0x3458 throws BusinessRejectionException");
+        check(
+            !genericOv.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
+                && !genericOv.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+            scenario + " 0x3458 writes no sync keys");
+
+        boolean buildingRejected = false;
+        Map<String, Object> buildingOv = new LinkedHashMap<>();
+        try {
+          P12MinigameEventService.handleBuildingEventReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, u32Body(1)),
+              buildingOv, t0 + 2_000L);
+        } catch (BusinessRejectionException expected) {
+          buildingRejected = true;
+        }
+        check(buildingRejected, scenario + " 0xBF01 throws BusinessRejectionException");
+        check(
+            !buildingOv.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
+                && !buildingOv.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+            scenario + " 0xBF01 writes no sync keys");
+        check(readGold(db, charId) == goldBeforeRewards, scenario + " 0x3458/0xBF01 rolls back gold");
+        check(
+            readTableRowCount(db, "p12_minigame_reward_claim") == 0L,
+            scenario + " 0x3458/0xBF01 rolls back p12_minigame_reward_claim");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -1514,6 +1596,7 @@ public final class P12MinigameEventRegression {
       }
       verifyReloginPersistence(dbPath, goldBeforeLogout);
       verifyRealRewardAndSyncMarkers(tempDir);
+      verifyGenericAndBuildingRewardFailClosed(tempDir);
       System.out.println("{\"p12MinigameAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
