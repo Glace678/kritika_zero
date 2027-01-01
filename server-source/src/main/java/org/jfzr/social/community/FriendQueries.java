@@ -11,7 +11,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 public final class FriendQueries {
@@ -56,6 +58,15 @@ public final class FriendQueries {
       List<Integer> friendCharacterIds, List<Long> bestFriendAccountIds) {}
 
   public record RelationMeta(String memo, long updatedAt) {}
+
+  public record CharacterRankSnapshot(long rankValue1, long rankValue2, long updatedAtMillis) {
+    public static final CharacterRankSnapshot EMPTY = new CharacterRankSnapshot(0L, 0L, 0L);
+  }
+
+  public record FriendPresentState(
+      long oidPresentSend, long presentSendAtMillis, long oidPresentReceive) {
+    public static final FriendPresentState EMPTY = new FriendPresentState(0L, 0L, 0L);
+  }
 
   public static List<FriendRecord> listFriends(Connection connection, int characterId)
       throws SQLException {
@@ -319,5 +330,90 @@ public final class FriendQueries {
       }
     }
     return acctValue >= 0 ? acctValue : legacyValue;
+  }
+
+  public static CharacterRankSnapshot readCharacterRankSnapshot(
+      Connection connection, int characterId) throws SQLException {
+    if (characterId <= 0) {
+      return CharacterRankSnapshot.EMPTY;
+    }
+    long rank1 = 0L;
+    long rank2 = 0L;
+    long updatedAt = 0L;
+    if (CommunityIdentity.hasTables(connection, "rank_combat_power")) {
+      String sql = "SELECT combat_power, updated_at FROM rank_combat_power WHERE character_id=? LIMIT 1";
+      try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        ps.setInt(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            rank1 = Math.max(0L, rs.getLong(1));
+            updatedAt = Math.max(updatedAt, rs.getLong(2));
+          }
+        }
+      }
+    }
+    if (CommunityIdentity.hasTables(connection, "rank_dps_record")) {
+      String sql = "SELECT COALESCE(MAX(dps), 0), COALESCE(MAX(updated_at), 0) "
+          + "FROM rank_dps_record WHERE character_id=?";
+      try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        ps.setInt(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            rank2 = Math.max(0L, rs.getLong(1));
+            updatedAt = Math.max(updatedAt, rs.getLong(2));
+          }
+        }
+      }
+    }
+    return new CharacterRankSnapshot(rank1, rank2, updatedAt);
+  }
+
+  public static Map<Integer, CharacterRankSnapshot> readCharacterRankSnapshots(
+      Connection connection, List<FriendRecord> friends) throws SQLException {
+    if (friends == null || friends.isEmpty()) {
+      return Map.of();
+    }
+    Map<Integer, CharacterRankSnapshot> out = new HashMap<>();
+    for (FriendRecord friend : friends) {
+      out.put(friend.characterId(), readCharacterRankSnapshot(connection, friend.characterId()));
+    }
+    return out;
+  }
+
+  public static Map<Integer, FriendPresentState> readFriendPresentStates(
+      Connection connection, int actorCharacterId, List<FriendRecord> friends) throws SQLException {
+    if (actorCharacterId <= 0 || friends == null || friends.isEmpty()
+        || !CommunityIdentity.hasTables(connection, "p12_event_progress")) {
+      return Map.of();
+    }
+    String sentPrefix = "friend_sent_pair:" + FriendLedger.utcDay() + ":";
+    String sql = "SELECT rowid, event_key, updated_at FROM p12_event_progress "
+        + "WHERE character_id=? AND progress_value>0 AND event_key IN (?, ?)";
+    Map<Integer, FriendPresentState> out = new HashMap<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      for (FriendRecord friend : friends) {
+        String sentKey = sentPrefix + friend.characterId();
+        String recvKey = "friend_pending:" + friend.characterId();
+        ps.setInt(1, actorCharacterId);
+        ps.setString(2, sentKey);
+        ps.setString(3, recvKey);
+        long sendOid = 0L;
+        long sendAt = 0L;
+        long recvOid = 0L;
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            long rowId = Math.max(1L, rs.getLong(1));
+            if (sentKey.equals(rs.getString(2))) {
+              sendOid = rowId;
+              sendAt = Math.max(0L, rs.getLong(3));
+            } else {
+              recvOid = rowId;
+            }
+          }
+        }
+        out.put(friend.characterId(), new FriendPresentState(sendOid, sendAt, recvOid));
+      }
+    }
+    return out;
   }
 }

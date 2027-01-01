@@ -742,6 +742,115 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static void testMentorListFiltersAndReadFields(Database db, P12WaveStateDao dao)
+      throws Exception {
+    long nowMs = System.currentTimeMillis();
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS rank_combat_power("
+          + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', "
+          + "class_type INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1, "
+          + "guild_name TEXT NOT NULL DEFAULT '', combat_power INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS rank_dps_record("
+          + "character_id INTEGER NOT NULL, player_name TEXT NOT NULL DEFAULT '', "
+          + "class_type INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1, "
+          + "stage_group_id TEXT NOT NULL DEFAULT 'GLOBAL', guild_name TEXT NOT NULL DEFAULT '', "
+          + "dps INTEGER NOT NULL DEFAULT 0, clear_time_ms INTEGER NOT NULL DEFAULT 0, "
+          + "is_overcome INTEGER NOT NULL DEFAULT 0, season_key TEXT NOT NULL DEFAULT 'CURRENT', "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, stage_group_id, season_key))");
+      st.execute("INSERT OR REPLACE INTO rank_combat_power(character_id,player_name,class_type,level,guild_name,combat_power,updated_at) "
+          + "VALUES(20,'ListMentor',1,70,'',888888," + nowMs + ")");
+      st.execute("INSERT OR REPLACE INTO rank_dps_record(character_id,player_name,class_type,level,stage_group_id,guild_name,dps,clear_time_ms,is_overcome,season_key,updated_at) "
+          + "VALUES(23,'BrokenPupil',1,25,'GLOBAL','',55555,1500,0,'CURRENT'," + nowMs + ")");
+    }
+    Session mentor = makeSession(20, 20L, "list_mentor_acc");
+    Session pupil = makeSession(23, 23L, "list_p3_acc");
+
+    // 0xA2BE: 4-byte legacy request reads real villageDps=888888 and isOverCome=1 (level 70)
+    byte[] page1Req = new PacketWriter().u16(1).u16(10).toByteArray();
+    PacketReader rr =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, page1Req));
+    check(rr.u32() == 0L && rr.u16() == 61792 && rr.u16() == 14652 && rr.u32() >= 1L,
+        "0xA2BE readFields header");
+    check(rr.u16() == P12BinaryWireCodec.itemTag16(0) && rr.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        "0xA2BE readFields item 0");
+    long regId = rr.u64();
+    check(rr.u64() == 20L, "0xA2BE top item is ListMentor");
+    readWireWstring(rr); // classType
+    readWireWstring(rr); // name
+    readWireWstring(rr); // title
+    readWireWstring(rr); // message
+    check(rr.u32() == 70L, "0xA2BE ListMentor level == 70");
+    int regTimeType = rr.u16();
+    check(rr.u64() == 888888L, "0xA2BE villageDps reads rank_combat_power");
+    check(rr.u8() == 1, "0xA2BE isOverCome == 1 for level >= 70");
+
+    // 0xA2BE: optional timeType + keyword filter works
+    byte[] matchRegReq = new PacketWriter()
+        .u16(1).u16(10).u16(regTimeType).bytes(RoleListBuilder.wstr("ListMentor")).toByteArray();
+    PacketReader matchRr =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, matchRegReq));
+    check(matchRr.u32() == 0L && matchRr.u16() == 61792 && matchRr.u16() == 14652 && matchRr.u32() == 1L,
+        "0xA2BE matching filter returns 1 row");
+
+    byte[] missRegReq = new PacketWriter()
+        .u16(1).u16(10).u16(regTimeType + 7).bytes(RoleListBuilder.wstr("ListMentor")).toByteArray();
+    PacketReader missRr =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, missRegReq));
+    check(missRr.u32() == 0L && missRr.u16() == 61792 && missRr.u16() == 14652 && missRr.u32() == 0L,
+        "0xA2BE non-matching timeType filter returns 0 rows");
+
+    // 0xA2BE: extra trailing garbage bytes rejected
+    byte[] badRegReq = new PacketWriter()
+        .u16(1).u16(10).u16(0).bytes(RoleListBuilder.wstr("")).u8(0x7F).toByteArray();
+    check(!accepted(dispatch(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, badRegReq)),
+        "0xA2BE rejects trailing unparsed bytes");
+
+    // 0xB2C2: level 25 applicant with DPS record -> villageDps=55555, isOverCome=0, and filter works
+    byte[] applyBody = new PacketWriter()
+        .u64(regId).u64(20L).u16(5)
+        .bytes(RoleListBuilder.wstr("FilterApplyTitle"))
+        .bytes(RoleListBuilder.wstr("FilterApplyMsg"))
+        .toByteArray();
+    check(accepted(dispatch(db, pupil, P12FriendMentorService.OP_APPLY_MENTOR, applyBody)),
+        "BrokenPupil apply for filter test accepted");
+    byte[] matchApplyReq = new PacketWriter()
+        .u16(1).u16(10).u16(5).bytes(RoleListBuilder.wstr("FilterApply")).toByteArray();
+    PacketReader ar =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, matchApplyReq));
+    check(ar.u32() == 0L && ar.u16() == 16407 && ar.u16() == 14652 && ar.u32() == 1L,
+        "0xB2C2 matching filter returns 1 row");
+    ar.u16();
+    ar.u16();
+    ar.u64(); // applyId
+    check(ar.u64() == 23L, "0xB2C2 applicant id == 23");
+    readWireWstring(ar);
+    readWireWstring(ar);
+    readWireWstring(ar);
+    readWireWstring(ar);
+    check(ar.u32() == 35L && ar.u16() == 5, "0xB2C2 applicant level/timeType");
+    check(ar.u64() == 55555L, "0xB2C2 villageDps falls back to rank_dps_record");
+    check(ar.u8() == 0, "0xB2C2 isOverCome == 0 for level < 70");
+
+    // 0xBF3E: board keyword filter + trailing garbage rejection
+    byte[] matchBoardReq = new PacketWriter()
+        .u16(1).u16(10).bytes(RoleListBuilder.wstr("MainBoardTitle")).toByteArray();
+    PacketReader brMatch =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, matchBoardReq));
+    check(brMatch.u32() == 0L && brMatch.u16() == 34631 && brMatch.u16() == 14652 && brMatch.u32() == 1L,
+        "0xBF3E matching keyword returns 1 row");
+    byte[] missBoardReq = new PacketWriter()
+        .u16(1).u16(10).bytes(RoleListBuilder.wstr("NoSuchKeywordXYZ")).toByteArray();
+    PacketReader brMiss =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, missBoardReq));
+    check(brMiss.u32() == 0L && brMiss.u16() == 34631 && brMiss.u16() == 14652 && brMiss.u32() == 0L,
+        "0xBF3E non-matching keyword returns 0 rows");
+    byte[] badBoardReq = new PacketWriter()
+        .u16(1).u16(10).bytes(RoleListBuilder.wstr("")).u8(1).toByteArray();
+    check(!accepted(dispatch(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, badBoardReq)),
+        "0xBF3E rejects trailing unparsed bytes");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +865,7 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testMentorListFiltersAndReadFields(db, dao);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

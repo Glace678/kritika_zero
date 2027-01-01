@@ -54,6 +54,10 @@ public final class SocialBody {
     }
   }
 
+  public int remaining() {
+    return reader.remaining();
+  }
+
   public void done() {
     require(reader.remaining() == 0, "extra fields");
   }

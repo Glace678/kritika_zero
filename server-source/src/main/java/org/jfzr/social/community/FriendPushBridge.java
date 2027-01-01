@@ -70,6 +70,14 @@ public final class FriendPushBridge {
   private record DisconnectSnapshot(
       CommunityIdentity actor, FriendQueries.OnlineNotifyTargets targets) {}
 
+  private record FriendReadSnapshot(
+      CommunityIdentity actor,
+      List<FriendQueries.FriendRecord> friends,
+      Optional<FriendQueries.BestFriendSnapshot> bestFriend,
+      FriendQueries.CharacterRankSnapshot myRank,
+      Map<Integer, FriendQueries.CharacterRankSnapshot> friendRanks,
+      Map<Integer, FriendQueries.FriendPresentState> presentStates) {}
+
   public static void onCharacterOnline(P12WaveStateDao dao, Session session) {
     if (dao == null || session == null || session.characterId() <= 0) {
       return;
@@ -305,22 +313,31 @@ public final class FriendPushBridge {
       Session session,
       Map<String, Object> overrides,
       SocialPresenceLookup presence) {
-    OnlineSnapshot snap = dao.runRead(conn -> {
+    FriendReadSnapshot snap = dao.runRead(conn -> {
       CommunityIdentity actor = CommunityIdentity.owner(conn, session);
       SocialBody.require(characterId == actor.characterId(), "character changed during operation");
+      FriendQueries.CharacterRankSnapshot myRank =
+          FriendQueries.readCharacterRankSnapshot(conn, actor.characterId());
       if (!CommunityIdentity.hasTables(conn, "p12_friend_relation")) {
-        return new OnlineSnapshot(
-            actor, List.of(), Optional.empty(), new FriendQueries.OnlineNotifyTargets(List.of(), List.of()));
+        return new FriendReadSnapshot(
+            actor, List.of(), Optional.empty(), myRank, Map.of(), Map.of());
       }
       List<FriendQueries.FriendRecord> friends = FriendLedger.listFriends(conn, actor.characterId());
       Optional<FriendQueries.BestFriendSnapshot> best =
           FriendLedger.findBestFriendSnapshot(conn, actor.accountId());
-      return new OnlineSnapshot(actor, friends, best, new FriendQueries.OnlineNotifyTargets(
-          List.of(), List.of()));
+      Map<Integer, FriendQueries.CharacterRankSnapshot> friendRanks =
+          FriendQueries.readCharacterRankSnapshots(conn, friends);
+      Map<Integer, FriendQueries.FriendPresentState> presentStates =
+          FriendQueries.readFriendPresentStates(conn, actor.characterId(), friends);
+      return new FriendReadSnapshot(actor, friends, best, myRank, friendRanks, presentStates);
     });
     overrides.put("Result", 0);
-    overrides.put("Friends", encodeFriendInfos(snap.friends(), presence));
-    snap.bestFriend().ifPresent(best -> overrides.put("BestFriend", best));
+    overrides.put(
+        "Friends",
+        encodeFriendInfos(snap.friends(), snap.friendRanks(), snap.presentStates(), presence));
+    overrides.put("RankValue1", snap.myRank().rankValue1());
+    overrides.put("RankValue2", snap.myRank().rankValue2());
+    overrides.put("LastUpdateDate", toAppleMicrosFromMillis(snap.myRank().updatedAtMillis()));
     pushFriendSnapshots(snap.actor().characterId(), snap.friends(), snap.bestFriend(),
         presence, P12SocialService.socialPacketPusher());
   }
@@ -363,19 +380,31 @@ public final class FriendPushBridge {
   }
 
   private static ContainerPayload encodeFriendInfos(
-      List<FriendQueries.FriendRecord> friends, SocialPresenceLookup presence) {
+      List<FriendQueries.FriendRecord> friends,
+      Map<Integer, FriendQueries.CharacterRankSnapshot> friendRanks,
+      Map<Integer, FriendQueries.FriendPresentState> presentStates,
+      SocialPresenceLookup presence) {
     if (friends == null || friends.isEmpty()) {
       return ContainerPayload.arrayOf(List.of(), FRIEND_INFO_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(friends.size());
     for (FriendQueries.FriendRecord friend : friends) {
-      items.add(encodeFriendInfo(friend, presence.findOnlineCharacter(friend.characterId())));
+      FriendQueries.CharacterRankSnapshot rank = friendRanks.getOrDefault(
+          friend.characterId(), FriendQueries.CharacterRankSnapshot.EMPTY);
+      FriendQueries.FriendPresentState present = presentStates.getOrDefault(
+          friend.characterId(), FriendQueries.FriendPresentState.EMPTY);
+      items.add(encodeFriendInfo(
+          friend, rank, present, presence.findOnlineCharacter(friend.characterId())));
     }
     return ContainerPayload.arrayOf(items, FRIEND_INFO_TYPE16);
   }
 
   private static byte[] encodeFriendInfo(
-      FriendQueries.FriendRecord friend, Optional<OnlineCharacterPresence> live) {
+      FriendQueries.FriendRecord friend,
+      FriendQueries.CharacterRankSnapshot rank,
+      FriendQueries.FriendPresentState present,
+      Optional<OnlineCharacterPresence> live) {
+    long lastUpdateAt = Math.max(friend.updatedAt(), rank.updatedAtMillis());
     return new PacketWriter()
         .u64((long) friend.characterId())
         .bytes(RoleListBuilder.wstr(safeText(friend.characterName())))
@@ -387,18 +416,18 @@ public final class FriendPushBridge {
         .u32(friend.level())
         .u8(live.isPresent() ? 1 : 0)
         .u8(live.map(OnlineCharacterPresence::inParty).orElse(false) ? 1 : 0)
-        .u64(0L)
-        .u64(0L)
+        .u64(rank.rankValue1())
+        .u64(rank.rankValue2())
         .u16(LAST_UPDATE_DATE_TAG16)
         .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-        .u64(toAppleMicrosFromMillis(friend.updatedAt()))
+        .u64(toAppleMicrosFromMillis(lastUpdateAt))
         .u32(live.map(OnlineCharacterPresence::pvpGradeNumber).orElse(0))
-        .u64(0L)
+        .u64(present.oidPresentSend())
         .u16(PRESENT_SEND_DATE_TIME_TAG16)
         .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-        .u64(0L)
-        .u64(0L)
-        .u8(0)
+        .u64(toAppleMicrosFromMillis(present.presentSendAtMillis()))
+        .u64(present.oidPresentReceive())
+        .u8(friend.level() >= 70 ? 1 : 0)
         .toByteArray();
   }
 

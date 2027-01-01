@@ -438,8 +438,44 @@ final class MentorReadModel {
       }
     }
     String classType = resolveClassType(conn, classId);
+    long villageDps = queryCharacterVillageDps(conn, characterId);
     boolean isOvercome = level >= 70;
-    return new CharacterMentorProfile(classType, level, 0L, isOvercome);
+    return new CharacterMentorProfile(classType, level, villageDps, isOvercome);
+  }
+
+  private static long queryCharacterVillageDps(Connection conn, long characterId)
+      throws SQLException {
+    if (characterId <= 0L) {
+      return 0L;
+    }
+    if (tableExists(conn, "rank_combat_power")) {
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "SELECT combat_power FROM rank_combat_power WHERE character_id=? LIMIT 1")) {
+        ps.setLong(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            long cp = rs.getLong(1);
+            if (cp > 0L) {
+              return cp;
+            }
+          }
+        }
+      }
+    }
+    if (tableExists(conn, "rank_dps_record")) {
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "SELECT COALESCE(MAX(dps), 0) FROM rank_dps_record WHERE character_id=?")) {
+        ps.setLong(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            return Math.max(0L, rs.getLong(1));
+          }
+        }
+      }
+    }
+    return 0L;
   }
 
   static String resolveClassType(Connection conn, int classId) throws SQLException {
@@ -532,38 +568,75 @@ final class MentorReadModel {
 
   static PageResult<MentorEnrollmentRow> listRegistrationsPage(
       P12WaveStateDao stateDao, int page, int pageSize) {
+    return listRegistrationsPage(stateDao, page, pageSize, 0, "");
+  }
+
+  static PageResult<MentorEnrollmentRow> listRegistrationsPage(
+      P12WaveStateDao stateDao, int page, int pageSize, int timeType, String keyword) {
+    String cleanKeyword = normalizeKeyword(keyword);
+    List<Object> args = new ArrayList<>();
+    String where = buildRegistFilterWhere(timeType, cleanKeyword, args);
+    String countSql =
+        "SELECT COUNT(*) FROM p12_mentor_registration r "
+            + "LEFT JOIN game_character ch ON ch.id=r.character_id AND ch.delete_at IS NULL "
+            + "WHERE " + where;
     return runPagedQuery(
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_registration WHERE active=1",
-        new Object[0],
-        MentorReadModel::readRegistrationsPage);
+        countSql,
+        args.toArray(),
+        (conn, limit, offset) -> readRegistrationsPage(conn, timeType, cleanKeyword, limit, offset));
   }
 
   static PageResult<MentorApplyRow> listAppliesPage(
       P12WaveStateDao stateDao, long actorId, int page, int pageSize) {
+    return listAppliesPage(stateDao, actorId, page, pageSize, 0, "");
+  }
+
+  static PageResult<MentorApplyRow> listAppliesPage(
+      P12WaveStateDao stateDao, long actorId, int page, int pageSize, int timeType, String keyword) {
     if (stateDao == null || actorId <= 0) {
       throw new BusinessRejectionException("invalid_mentor_actor");
     }
+    String cleanKeyword = normalizeKeyword(keyword);
+    List<Object> args = new ArrayList<>();
+    String where = buildApplyFilterWhere(actorId, timeType, cleanKeyword, args);
+    String countSql =
+        "SELECT COUNT(*) FROM p12_mentor_binding b "
+            + "LEFT JOIN p12_mentor_registration r ON r.id=b.regist_id "
+            + "LEFT JOIN game_character ch ON ch.id=b.apprentice_id AND ch.delete_at IS NULL "
+            + "WHERE " + where;
     return runPagedQuery(
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_binding WHERE status='PENDING' AND (mentor_id=? OR apprentice_id=?)",
-        new Object[] {actorId, actorId},
-        (conn, limit, offset) -> readAppliesPage(conn, actorId, limit, offset));
+        countSql,
+        args.toArray(),
+        (conn, limit, offset) -> readAppliesPage(conn, actorId, timeType, cleanKeyword, limit, offset));
   }
 
   static PageResult<MentorBoardRow> listBoardPage(
       P12WaveStateDao stateDao, int page, int pageSize) {
+    return listBoardPage(stateDao, page, pageSize, "");
+  }
+
+  static PageResult<MentorBoardRow> listBoardPage(
+      P12WaveStateDao stateDao, int page, int pageSize, String keyword) {
+    String cleanKeyword = normalizeKeyword(keyword);
+    List<Object> args = new ArrayList<>();
+    String where = buildBoardFilterWhere(cleanKeyword, args);
+    String countSql =
+        "SELECT COUNT(*) FROM p12_mentor_board b "
+            + "LEFT JOIN game_character ch ON ch.id=b.author_id AND ch.delete_at IS NULL"
+            + where;
     return runPagedQuery(
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_board",
-        new Object[0],
-        MentorReadModel::readBoardPage);
+        countSql,
+        args.toArray(),
+        (conn, limit, offset) -> readBoardPage(conn, cleanKeyword, limit, offset));
   }
 
   private static <T> PageResult<T> runPagedQuery(
@@ -693,46 +766,63 @@ final class MentorReadModel {
   }
 
   private static List<MentorEnrollmentRow> readRegistrationsPage(
-      Connection conn, int pageSize, int offset) throws SQLException {
+      Connection conn, int timeType, String keyword, int pageSize, int offset) throws SQLException {
     boolean hasClassInfo = hasClassInfoTable(conn);
+    boolean hasCombatPower = tableExists(conn, "rank_combat_power");
+    boolean hasDpsRecord = tableExists(conn, "rank_dps_record");
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
     String classJoin =
         hasClassInfo ? "LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id " : "";
+    String powerJoin = buildPowerJoins(hasCombatPower, hasDpsRecord);
+    String powerCol = buildPowerColumn(hasCombatPower, hasDpsRecord);
     String groupBy = hasClassInfo ? "GROUP BY r.id " : "";
+    List<Object> args = new ArrayList<>();
+    String where = buildRegistFilterWhere(timeType, keyword, args);
+    args.add(pageSize);
+    args.add(offset);
     String sql =
         "SELECT r.id,r.character_id," + classCol + ",COALESCE(ch.name,r.actor_name,''),"
-            + "r.title,r.message,COALESCE(ch.level,1),r.time_type,r.updated_at "
+            + "r.title,r.message,COALESCE(ch.level,1),r.time_type," + powerCol + ",r.updated_at "
             + "FROM p12_mentor_registration r "
             + "LEFT JOIN game_character ch ON ch.id=r.character_id AND ch.delete_at IS NULL "
-            + classJoin + "WHERE r.active=1 " + groupBy + "ORDER BY r.id DESC LIMIT ? OFFSET ?";
-    return queryEnrollments(conn, sql, pageSize, offset);
+            + classJoin + powerJoin + "WHERE " + where + " " + groupBy
+            + "ORDER BY r.id DESC LIMIT ? OFFSET ?";
+    return queryEnrollments(conn, sql, args.toArray());
   }
 
   private static List<MentorApplyRow> readAppliesPage(
-      Connection conn, long actorId, int pageSize, int offset) throws SQLException {
+      Connection conn, long actorId, int timeType, String keyword, int pageSize, int offset)
+      throws SQLException {
     boolean hasClassInfo = hasClassInfoTable(conn);
+    boolean hasCombatPower = tableExists(conn, "rank_combat_power");
+    boolean hasDpsRecord = tableExists(conn, "rank_dps_record");
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
     String classJoin =
         hasClassInfo ? "LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id " : "";
+    String powerJoin = buildPowerJoins(hasCombatPower, hasDpsRecord);
+    String powerCol = buildPowerColumn(hasCombatPower, hasDpsRecord);
     String groupBy = hasClassInfo ? "GROUP BY b.id " : "";
+    List<Object> args = new ArrayList<>();
+    String where = buildApplyFilterWhere(actorId, timeType, keyword, args);
+    args.add(pageSize);
+    args.add(offset);
     String sql =
         "SELECT b.id,b.regist_id,b.apprentice_id," + classCol + ",COALESCE(ch.name,''),"
             + "CASE WHEN b.title<>'' THEN b.title ELSE COALESCE(r.title,'') END,"
             + "CASE WHEN b.message<>'' THEN b.message ELSE COALESCE(r.message,'') END,"
             + "COALESCE(ch.level,1),"
             + "CASE WHEN b.time_type<>0 OR b.title<>'' OR b.message<>'' "
-            + "THEN b.time_type ELSE COALESCE(r.time_type,0) END,b.updated_at "
+            + "THEN b.time_type ELSE COALESCE(r.time_type,0) END," + powerCol + ",b.updated_at "
             + "FROM p12_mentor_binding b "
             + "LEFT JOIN p12_mentor_registration r ON r.id=b.regist_id "
             + "LEFT JOIN game_character ch ON ch.id=b.apprentice_id AND ch.delete_at IS NULL "
-            + classJoin + "WHERE b.status='PENDING' AND (b.mentor_id=? OR b.apprentice_id=?) "
+            + classJoin + powerJoin + "WHERE " + where + " "
             + groupBy + "ORDER BY b.id DESC LIMIT ? OFFSET ?";
     List<MentorApplyRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, actorId);
-      ps.setLong(2, actorId);
-      ps.setInt(3, pageSize);
-      ps.setInt(4, offset);
+      for (int i = 0; i < args.size(); i++) {
+        ps.setObject(i + 1, args.get(i));
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           out.add(readApplyRow(rs));
@@ -759,17 +849,23 @@ final class MentorReadModel {
   }
 
   private static List<MentorBoardRow> readBoardPage(
-      Connection conn, int pageSize, int offset) throws SQLException {
+      Connection conn, String keyword, int pageSize, int offset) throws SQLException {
+    List<Object> args = new ArrayList<>();
+    String where = buildBoardFilterWhere(keyword, args);
+    args.add(pageSize);
+    args.add(offset);
     String sql =
         "SELECT b.id,b.parent_id,b.author_id,COALESCE(ch.name,''),b.title,b.content,b.created_at "
             + "FROM p12_mentor_board b "
-            + "LEFT JOIN game_character ch ON ch.id=b.author_id AND ch.delete_at IS NULL "
-            + "ORDER BY CASE WHEN b.parent_id=0 THEN b.id ELSE b.parent_id END DESC, "
+            + "LEFT JOIN game_character ch ON ch.id=b.author_id AND ch.delete_at IS NULL"
+            + where
+            + " ORDER BY CASE WHEN b.parent_id=0 THEN b.id ELSE b.parent_id END DESC, "
             + "CASE WHEN b.parent_id=0 THEN 0 ELSE 1 END ASC, b.id ASC LIMIT ? OFFSET ?";
     List<MentorBoardRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, pageSize);
-      ps.setInt(2, offset);
+      for (int i = 0; i < args.size(); i++) {
+        ps.setObject(i + 1, args.get(i));
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           out.add(
@@ -783,6 +879,7 @@ final class MentorReadModel {
   }
 
   private static MentorEnrollmentRow readEnrollmentRow(ResultSet rs) throws SQLException {
+    int level = rs.getInt(7);
     return new MentorEnrollmentRow(
         rs.getLong(1),
         rs.getLong(2),
@@ -790,14 +887,15 @@ final class MentorReadModel {
         rs.getString(4),
         rs.getString(5),
         rs.getString(6),
-        rs.getInt(7),
+        level,
         rs.getInt(8),
-        0L,
-        false,
-        toExpireAppleMicros(rs.getLong(9), P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS));
+        Math.max(0L, rs.getLong(9)),
+        level >= 70,
+        toExpireAppleMicros(rs.getLong(10), P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS));
   }
 
   private static MentorApplyRow readApplyRow(ResultSet rs) throws SQLException {
+    int level = rs.getInt(8);
     return new MentorApplyRow(
         rs.getLong(1),
         rs.getLong(2),
@@ -806,11 +904,100 @@ final class MentorReadModel {
         rs.getString(5),
         rs.getString(6),
         rs.getString(7),
-        rs.getInt(8),
+        level,
         rs.getInt(9),
-        0L,
-        false,
-        toExpireAppleMicros(rs.getLong(10), P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS));
+        Math.max(0L, rs.getLong(10)),
+        level >= 70,
+        toExpireAppleMicros(rs.getLong(11), P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS));
+  }
+
+  private static String buildPowerJoins(boolean hasCombatPower, boolean hasDpsRecord) {
+    StringBuilder sb = new StringBuilder();
+    if (hasCombatPower) {
+      sb.append("LEFT JOIN rank_combat_power rcp ON rcp.character_id=ch.id ");
+    }
+    if (hasDpsRecord) {
+      sb.append("LEFT JOIN (SELECT character_id, MAX(dps) AS max_dps "
+          + "FROM rank_dps_record GROUP BY character_id) rdp ON rdp.character_id=ch.id ");
+    }
+    return sb.toString();
+  }
+
+  private static String buildPowerColumn(boolean hasCombatPower, boolean hasDpsRecord) {
+    if (hasCombatPower && hasDpsRecord) {
+      return "CASE WHEN COALESCE(rcp.combat_power,0)>0 THEN rcp.combat_power ELSE COALESCE(rdp.max_dps,0) END";
+    }
+    if (hasCombatPower) {
+      return "COALESCE(rcp.combat_power,0)";
+    }
+    if (hasDpsRecord) {
+      return "COALESCE(rdp.max_dps,0)";
+    }
+    return "0";
+  }
+
+  private static String buildRegistFilterWhere(int timeType, String keyword, List<Object> args) {
+    StringBuilder where = new StringBuilder("r.active=1");
+    if (timeType > 0) {
+      where.append(" AND r.time_type=?");
+      args.add(timeType);
+    }
+    if (!keyword.isEmpty()) {
+      String pattern = toLikePattern(keyword);
+      where.append(" AND (LOWER(r.title) LIKE ? ESCAPE '\\' "
+          + "OR LOWER(r.message) LIKE ? ESCAPE '\\' "
+          + "OR LOWER(COALESCE(ch.name,r.actor_name,'')) LIKE ? ESCAPE '\\')");
+      args.add(pattern);
+      args.add(pattern);
+      args.add(pattern);
+    }
+    return where.toString();
+  }
+
+  private static String buildApplyFilterWhere(
+      long actorId, int timeType, String keyword, List<Object> args) {
+    StringBuilder where =
+        new StringBuilder("b.status='PENDING' AND (b.mentor_id=? OR b.apprentice_id=?)");
+    args.add(actorId);
+    args.add(actorId);
+    if (timeType > 0) {
+      where.append(" AND (CASE WHEN b.time_type<>0 OR b.title<>'' OR b.message<>'' "
+          + "THEN b.time_type ELSE COALESCE(r.time_type,0) END)=?");
+      args.add(timeType);
+    }
+    if (!keyword.isEmpty()) {
+      String pattern = toLikePattern(keyword);
+      where.append(" AND (LOWER(CASE WHEN b.title<>'' THEN b.title ELSE COALESCE(r.title,'') END) LIKE ? ESCAPE '\\' "
+          + "OR LOWER(CASE WHEN b.message<>'' THEN b.message ELSE COALESCE(r.message,'') END) LIKE ? ESCAPE '\\' "
+          + "OR LOWER(COALESCE(ch.name,'')) LIKE ? ESCAPE '\\')");
+      args.add(pattern);
+      args.add(pattern);
+      args.add(pattern);
+    }
+    return where.toString();
+  }
+
+  private static String buildBoardFilterWhere(String keyword, List<Object> args) {
+    if (keyword.isEmpty()) {
+      return "";
+    }
+    String pattern = toLikePattern(keyword);
+    args.add(pattern);
+    args.add(pattern);
+    args.add(pattern);
+    return " WHERE (LOWER(b.title) LIKE ? ESCAPE '\\' "
+        + "OR LOWER(b.content) LIKE ? ESCAPE '\\' "
+        + "OR LOWER(COALESCE(ch.name,'')) LIKE ? ESCAPE '\\')";
+  }
+
+  private static String normalizeKeyword(String keyword) {
+    return keyword == null ? "" : keyword.strip().toLowerCase(java.util.Locale.ROOT);
+  }
+
+  private static String toLikePattern(String normalizedKeyword) {
+    return "%"
+        + normalizedKeyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        + "%";
   }
 
   private static long toExpireAppleMicros(long updatedAtEpochSeconds, long durationSeconds) {

@@ -34,6 +34,7 @@ public final class GuildRankingProdTablesRegression {
       verifyBossProdTables(dir.resolve("boss_prod.db"));
       verifyMissingTablesSafety(dir.resolve("missing_tables.db"));
       verifyLegacyFallback(dir.resolve("legacy_fallback.db"));
+      verifyGuildMasterNameAndFallback(dir.resolve("master_name.db"));
       System.out.println("PASS: GuildRankingProdTablesRegression");
     } finally {
       try (var walk = Files.walk(dir)) {
@@ -282,6 +283,79 @@ public final class GuildRankingProdTablesRegression {
             RankingPersistenceService.DEFAULT_SEASON_KEY, 5);
         check("BetaGuild".equals(bossTop.get(0).guildName()) && bossTop.get(0).totalScore() == 2500L,
             "legacy fallback 0xBFF5 reads p12_guild_competition when guild_boss_member_progress absent");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyGuildMasterNameAndFallback(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedBaseGuildTables(db);
+        try (Connection conn = db.open()) {
+          GuildCompetitionStore.ensureSchema(conn);
+          try (Statement st = conn.createStatement()) {
+            // 非会长成员修改公告后，game_guild.notice_writer 变为 AlphaMate，真实会长仍是 AlphaLead
+            st.execute("UPDATE game_guild SET notice_writer='AlphaMate' WHERE id=1");
+            // DeltaGuild 移除 MASTER 行，验证回退到 notice_writer
+            st.execute("DELETE FROM guild_member WHERE guild_id=4");
+            // 新增无 MASTER 且 notice_writer=NULL 的公会，验证优雅回退空串
+            st.execute("INSERT INTO game_guild(id,guild_id,level,novice,notice_writer) "
+                + "VALUES(5,'EmptyWriterGuild',3,0,NULL)");
+            st.execute("INSERT INTO guild_comp_entry("
+                + "season_key,guild_id,applied,rating_point,war_point,updated_at) VALUES"
+                + "('S_MASTER',1,1,1500,400,3000),"
+                + "('S_MASTER',4,1,900,100,3001),"
+                + "('S_MASTER',5,1,100,10,3002)");
+          }
+        }
+        Packet reply = dispatchRaw(
+            db, makeSession(101, "AlphaLead"), RankingPersistenceService.OP_GUILD_COMP_RANK);
+        PacketReader r = new PacketReader(reply.body());
+        check(r.u32() == 0L, "0x5D80 master-check Result == 0");
+        r.u16();
+        r.u16();
+        int count = (int) r.u32();
+        check(count == 5, "0x5D80 master-check Infos count == 5");
+        String alphaMaster = null;
+        String deltaMaster = null;
+        String emptyMaster = null;
+        for (int i = 0; i < count; i++) {
+          r.u16();
+          r.u16();
+          r.u32();
+          r.u32();
+          String gName = readWstr(r);
+          String mName = readWstr(r);
+          r.u32();
+          r.u32();
+          if ("AlphaGuild".equals(gName)) {
+            alphaMaster = mName;
+          } else if ("DeltaGuild".equals(gName)) {
+            deltaMaster = mName;
+          } else if ("EmptyWriterGuild".equals(gName)) {
+            emptyMaster = mName;
+          }
+        }
+        check("AlphaLead".equals(alphaMaster),
+            "0x5D80 AlphaGuild master must stay AlphaLead after non-master notice edit, got=" + alphaMaster);
+        check("DeltaLead".equals(deltaMaster),
+            "0x5D80 DeltaGuild without MASTER member must fall back to notice_writer, got=" + deltaMaster);
+        check("".equals(emptyMaster),
+            "0x5D80 EmptyWriterGuild must fall back to empty string, got=" + emptyMaster);
+        r.u32(); // RankListCount
+        r.u16();
+        r.u16();
+        check(r.u32() == 1L, "0x5D80 MyRank rank == 1");
+        r.u32(); // GuildLevel
+        check("AlphaGuild".equals(readWstr(r)), "0x5D80 MyRank GuildName == AlphaGuild");
+        String myMaster = readWstr(r);
+        check("AlphaLead".equals(myMaster),
+            "0x5D80 MyRank GuildMasterName must be AlphaLead, got=" + myMaster);
+        r.u32();
+        r.u32();
+        check(r.remaining() == 0, "0x5D80 master-check no trailing bytes");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

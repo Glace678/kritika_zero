@@ -335,7 +335,6 @@ public final class P12FriendMentorService {
     long oid = actor.characterId();
     tryLazyAutoGraduation(stateDao, actor, overrides);
     String actorName = actor.name();
-    byte[] body = packet.body() == null ? new byte[0] : packet.body();
     if (opcode == OP_REGIST_MENTOR) {
       handleMentorRegist(stateDao, oid, actorName, packet, overrides);
       return true;
@@ -368,7 +367,7 @@ public final class P12FriendMentorService {
       handleMentorBoardReply(stateDao, oid, packet, overrides);
       return true;
     }
-    return handleMentorList(stateDao, oid, opcode, body, overrides);
+    return handleMentorList(stateDao, oid, opcode, packet, overrides);
   }
 
   private static void handleMentorRegist(
@@ -642,26 +641,41 @@ public final class P12FriendMentorService {
   }
 
   private static boolean handleMentorList(
-      P12WaveStateDao stateDao, long oid, int opcode, byte[] body, Map<String, Object> overrides) {
-    int page = body.length >= 2 ? Math.max(1, (body[0] & 0xFF) | ((body[1] & 0xFF) << 8)) : 1;
-    int pageSize =
-        body.length >= 4 ? Math.max(1, Math.min(50, (body[2] & 0xFF) | ((body[3] & 0xFF) << 8))) : 10;
+      P12WaveStateDao stateDao, long oid, int opcode, Packet packet, Map<String, Object> overrides) {
+    SocialBody body = new SocialBody(packet);
+    int page = body.remaining() > 0 ? Math.max(1, body.u16()) : 1;
+    int pageSize = body.remaining() > 0 ? Math.max(1, Math.min(50, body.u16())) : 10;
     if (opcode == OP_MENTOR_REGIST_LIST) {
-      var res = MentorReadModel.listRegistrationsPage(stateDao, page, pageSize);
+      int timeType = body.remaining() > 0 ? body.u16() : 0;
+      String keyword = readOptionalFilterKeyword(body);
+      body.done();
+      var res = MentorReadModel.listRegistrationsPage(stateDao, page, pageSize, timeType, keyword);
       fillListOverrides(overrides, res, "RegistLists", MentorReadModel.encodeRegistList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_APPLY_LIST) {
-      var res = MentorReadModel.listAppliesPage(stateDao, oid, page, pageSize);
+      int timeType = body.remaining() > 0 ? body.u16() : 0;
+      String keyword = readOptionalFilterKeyword(body);
+      body.done();
+      var res = MentorReadModel.listAppliesPage(stateDao, oid, page, pageSize, timeType, keyword);
       fillListOverrides(overrides, res, "ApplyInfos", MentorReadModel.encodeApplyList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_BOARD_LIST) {
-      var res = MentorReadModel.listBoardPage(stateDao, page, pageSize);
+      String keyword = readOptionalFilterKeyword(body);
+      body.done();
+      var res = MentorReadModel.listBoardPage(stateDao, page, pageSize, keyword);
       fillListOverrides(overrides, res, "BoardList", MentorReadModel.encodeBoardList(res.items()));
       return true;
     }
     return false;
+  }
+
+  private static String readOptionalFilterKeyword(SocialBody body) {
+    if (body.remaining() <= 0) {
+      return "";
+    }
+    return validateText(body.text(), MAX_MENTOR_TITLE_LENGTH, false, "invalid_mentor_filter").strip();
   }
 
   private record ApplyOutcome(long applyId, long registId) {}

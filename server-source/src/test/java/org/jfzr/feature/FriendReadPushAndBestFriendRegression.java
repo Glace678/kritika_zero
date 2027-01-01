@@ -257,6 +257,7 @@ public final class FriendReadPushAndBestFriendRegression {
     P12FriendMentorService.handleFriendSystem(
         dao, 201, alice1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_INFOS, EMPTY), friendOut);
     check(Integer.valueOf(0).equals(friendOut.get("Result")), "42678 Result expected 0");
+    check(!friendOut.containsKey("BestFriend"), "42678 must not emit non-schema BestFriend key");
     ContainerPayload friends = (ContainerPayload) friendOut.get("Friends");
     check(
         friends != null
@@ -527,6 +528,71 @@ public final class FriendReadPushAndBestFriendRegression {
     return new String(raw, 0, raw.length - 2, java.nio.charset.StandardCharsets.UTF_16LE);
   }
 
+  private void testFriendInfosRankPresentAndOvercome() throws Exception {
+    long nowMs = System.currentTimeMillis();
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET level=70 WHERE id=202");
+      st.execute("CREATE TABLE IF NOT EXISTS rank_combat_power("
+          + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', "
+          + "class_type INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1, "
+          + "guild_name TEXT NOT NULL DEFAULT '', combat_power INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS rank_dps_record("
+          + "character_id INTEGER NOT NULL, player_name TEXT NOT NULL DEFAULT '', "
+          + "class_type INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1, "
+          + "stage_group_id TEXT NOT NULL DEFAULT 'GLOBAL', guild_name TEXT NOT NULL DEFAULT '', "
+          + "dps INTEGER NOT NULL DEFAULT 0, clear_time_ms INTEGER NOT NULL DEFAULT 0, "
+          + "is_overcome INTEGER NOT NULL DEFAULT 0, season_key TEXT NOT NULL DEFAULT 'CURRENT', "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, stage_group_id, season_key))");
+      st.execute("INSERT OR REPLACE INTO rank_combat_power(character_id,player_name,class_type,level,guild_name,combat_power,updated_at) "
+          + "VALUES(201,'Wind',10,50,'',123456," + nowMs + "),(202,'Snow',10,70,'',98765," + nowMs + ")");
+      st.execute("INSERT OR REPLACE INTO rank_dps_record(character_id,player_name,class_type,level,stage_group_id,guild_name,dps,clear_time_ms,is_overcome,season_key,updated_at) "
+          + "VALUES(201,'Wind',10,50,'GLOBAL','',654321,1000,0,'CURRENT'," + (nowMs + 500) + "),"
+          + "(202,'Snow',10,70,'GLOBAL','',43210,1200,1,'CURRENT'," + (nowMs + 500) + ")");
+    }
+    callRoute(alice1, P12FriendMentorService.OP_ADD_FRIEND, pair("Snow", "Wind"), true);
+    callRoute(bob1, P12FriendMentorService.OP_RESPONSE_ADD_FRIEND, friendResp(1, "Wind", "Snow"), true);
+    callRoute(alice1, P12FriendMentorService.OP_SEND_PRESENT, pair("Snow", "Wind"), true);
+    callRoute(bob1, P12FriendMentorService.OP_SEND_PRESENT, pair("Wind", "Snow"), true);
+
+    Map<String, Object> out = new LinkedHashMap<>();
+    P12FriendMentorService.handleFriendSystem(
+        dao, 201, alice1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_INFOS, EMPTY), out);
+    check(!out.containsKey("BestFriend"), "0xA6B6 must not contain BestFriend key");
+    Packet wire = P12BinaryWireCodec.encodeS2c(2038, out);
+    PacketReader r = new PacketReader(wire.body());
+    check(r.u32() == 0L, "0x07F6 Result == 0");
+    check(r.u16() == 7383 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x07F6 Friends header");
+    check(r.u32() == 1L, "0x07F6 Friends count == 1");
+    check(r.u16() == P12BinaryWireCodec.itemTag16(0)
+        && r.u16() == FriendPushBridge.FRIEND_INFO_TYPE16, "0x07F6 item 0 header");
+    check(r.u64() == 202L, "0x07F6 friend OidPlayer == 202");
+    check("Snow".equals(readWstr(r)), "0x07F6 friend name == Snow");
+    readWstr(r); // ChannelId
+    readWstr(r); // ChannelName
+    readWstr(r); // CurrentStageID
+    readWstr(r); // ClassName
+    readWstr(r); // Memo
+    check(r.u32() == 70L, "0x07F6 friend level == 70");
+    r.u8(); // OnLine
+    r.u8(); // IsParty
+    check(r.u64() == 98765L && r.u64() == 43210L, "0x07F6 friend RankValue1/2 populated");
+    check(r.u16() == 25232 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 friend date tag");
+    check(r.u64() > 19_000_000_000_000_000L, "0x07F6 friend LastUpdateDate Apple micros");
+    r.u32(); // PvpGradeNumber
+    check(r.u64() > 0L, "0x07F6 OidFriend_Present_Send > 0 after send");
+    check(r.u16() == 26403 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 PresentSendDateTime tag");
+    check(r.u64() > 19_000_000_000_000_000L, "0x07F6 PresentSendDateTime Apple micros");
+    check(r.u64() > 0L, "0x07F6 OidFriend_Present_Receive > 0 when peer sent gift");
+    check(r.u8() == 1, "0x07F6 IsOvercome == 1 for level >= 70");
+    check(r.u16() == 61449 && r.u16() == 30264, "0x07F6 MyRankInfo header");
+    check(r.u64() == 123456L && r.u64() == 654321L, "0x07F6 MyRankInfo RankValue1/2 populated");
+    check(r.u16() == 25232 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 MyRankInfo date tag");
+    check(r.u64() > 19_000_000_000_000_000L, "0x07F6 MyRankInfo LastUpdateDate Apple micros");
+    check(r.remaining() == 0, "0x07F6 no trailing bytes");
+    callRoute(alice1, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Wind"), true);
+  }
+
   private PushedFrame findPush(String scope, long targetId, int opcode) {
     for (PushedFrame frame : pushed) {
       if (scope.equals(frame.scope()) && targetId == frame.targetId() && opcode == frame.opcode()) {
@@ -545,6 +611,7 @@ public final class FriendReadPushAndBestFriendRegression {
       suite.testBestFriendCrossCharacter();
       suite.testDisplayFieldsAndPostCommitPushes();
       suite.testReadListsAndOnlineDisconnectPushes();
+      suite.testFriendInfosRankPresentAndOvercome();
       suite.testMissingClassInfoFallback();
       System.out.println("PASS: FriendReadPushAndBestFriendRegression assertions="
           + suite.checks.get());
