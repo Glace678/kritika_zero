@@ -133,7 +133,7 @@ public final class SpecialTimeAttackCatalog {
   }
 
   public boolean hasLoadedSources() {
-    return xmlRows + binaryRows > 0;
+    return loadStatus != LoadStatus.MISSING_SOURCES;
   }
 
   public void requireLoadedSources() {
@@ -148,7 +148,7 @@ public final class SpecialTimeAttackCatalog {
   }
 
   public boolean loaded() {
-    return loadStatus != LoadStatus.MISSING_SOURCES;
+    return hasLoadedSources();
   }
 
   public List<Rule> eligibleNext(String currentRule, int level) {
@@ -204,11 +204,7 @@ public final class SpecialTimeAttackCatalog {
   }
 
   static SpecialTimeAttackCatalog loadRequired(Path root, Path stageList, StageXml parser) throws Exception {
-    SpecialTimeAttackCatalog catalog = load(root, stageList, parser);
-    if (!catalog.loaded()) {
-      throw new IllegalStateException("Missing SpecialTimeAttackInfo XML and DB sources");
-    }
-    return catalog;
+    return load(root, stageList, parser, true);
   }
 
   private static LoadStatus resolveStatus(int xmlCount, int binaryCount) {

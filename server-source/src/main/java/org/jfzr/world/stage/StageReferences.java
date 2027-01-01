@@ -104,8 +104,13 @@ public final class StageReferences {
   }
 
   void link(Path root, StageXml xml, Map<String, StageGraph> graphs, Path stageList) throws Exception {
+    link(root, xml, graphs, stageList, false);
+  }
+
+  void link(Path root, StageXml xml, Map<String, StageGraph> graphs, Path stageList, boolean strict)
+      throws Exception {
     Path database = root.resolve("Common/Database");
-    missions = SpecialTimeAttackCatalog.load(database, stageList, xml);
+    missions = SpecialTimeAttackCatalog.load(database, stageList, xml, strict);
     actionList = stageList == null
         ? database.resolve("Sdb/ActionList.db") : stageList.resolveSibling("ActionList.db");
     Path clear = database.resolve("StageClearTimeInfo.xml");
@@ -119,7 +124,7 @@ public final class StageReferences {
     }
     if (Files.isRegularFile(parallel)) {
       var info = xml.parse(parallel).root();
-      maze = readMaze(info, graphs, ParallelMazeReader.read(info, database, xml));
+      maze = readMaze(info, graphs, ParallelMazeReader.read(info, database, xml, strict));
     }
     if (stageList != null) {
       readBinary(stageList);
