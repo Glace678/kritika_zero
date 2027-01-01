@@ -34,7 +34,11 @@ public final class GuildCompetitionWire {
   public static final int TYPE_STAGE_CLEAR_RANK_INFO =
       OpcodeHash.hash16("Apple::Guild::StageClearRankInfo");
   public static final int S2C_MEMBER_INFO_CHANGED_BULK_INT = 0xC267;
+  public static final int S2C_COMP_BANNED_SKILL_LIST = 43322;
+  public static final int S2C_START_GUILD_TIME_RECORD = 57948;
+  public static final int S2C_START_STAGE_FAILED = 1293;
   public static final int CHANGE_WEEKLY_CONTRIBUTION_WAR_POINT = 1;
+  public static final long MAX_U32 = 0xFFFF_FFFFL;
 
   private static final int MAX_BAN_SKILLS = 16;
   private static final int MAX_TEXT_CODE_UNITS = 128;
@@ -209,16 +213,90 @@ public final class GuildCompetitionWire {
     return ContainerPayload.mapOf(entries);
   }
 
+  public static long clampU32(long value) {
+    if (value <= 0L) {
+      return 0L;
+    }
+    return Math.min(value, MAX_U32);
+  }
+
+  public static List<String> parseBanSkillsJson(String json) {
+    if (json == null || json.isBlank()) {
+      return List.of();
+    }
+    List<String> skills = new ArrayList<>();
+    StringBuilder current = new StringBuilder();
+    boolean inString = false;
+    boolean escaped = false;
+    for (int i = 0; i < json.length() && skills.size() < MAX_BAN_SKILLS; i++) {
+      char c = json.charAt(i);
+      if (escaped) {
+        current.append(c);
+        escaped = false;
+      } else if (c == '\\' && inString) {
+        escaped = true;
+      } else if (c == '"') {
+        if (inString && !current.isEmpty()) {
+          skills.add(current.toString());
+        }
+        current.setLength(0);
+        inString = !inString;
+      } else if (inString) {
+        current.append(c);
+      }
+    }
+    return List.copyOf(skills);
+  }
+
+  public static ContainerPayload encodeBannedSkillsArray(List<String> skills) {
+    if (skills == null || skills.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(skills.size());
+    for (String skill : skills) {
+      if (skill != null && !skill.isBlank()) {
+        items.add(RoleListBuilder.wstr(skill));
+      }
+    }
+    return ContainerPayload.arrayOf(items, 0);
+  }
+
+  public static ContainerPayload encodePlayerIdsArray(String playerName) {
+    if (playerName == null || playerName.isBlank()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    return ContainerPayload.arrayOf(List.of(RoleListBuilder.wstr(playerName)), 0);
+  }
+
+  public static int resolveActiveRoundNo(List<CompRound> rounds) {
+    int activeRound = 0;
+    for (CompRound round : rounds) {
+      if (round.roundNo() > activeRound) {
+        activeRound = round.roundNo();
+      }
+    }
+    return activeRound;
+  }
+
   public static ContainerPayload encodeStageLimits(List<CompRound> rounds) {
+    return encodeStageLimits(rounds, resolveActiveRoundNo(rounds));
+  }
+
+  public static ContainerPayload encodeStageLimits(List<CompRound> rounds, int activeRoundNo) {
+    if (rounds == null || rounds.isEmpty() || activeRoundNo <= 0) {
+      return ContainerPayload.mapOf(List.of());
+    }
     Map<String, Integer> used = new LinkedHashMap<>();
     for (CompRound round : rounds) {
-      used.merge(round.stageId(), Math.max(1, round.attemptCount()), Integer::sum);
+      if (round.roundNo() == activeRoundNo) {
+        used.merge(round.stageId(), Math.max(1, round.attemptCount()), Integer::sum);
+      }
     }
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(used.size());
     for (var entry : used.entrySet()) {
       int remaining = Math.max(0, GuildCompetitionStore.MAX_STAGE_ATTEMPTS - entry.getValue());
       byte[] key = RoleListBuilder.wstr(entry.getKey());
-      byte[] val = new PacketWriter().u32(remaining).toByteArray();
+      byte[] val = new PacketWriter().u32(clampU32(remaining)).toByteArray();
       entries.add(Map.entry(key, val));
     }
     return ContainerPayload.mapOf(entries);
@@ -369,7 +447,7 @@ public final class GuildCompetitionWire {
           ? row.playerName()
           : String.valueOf(row.characterId());
       byte[] key = RoleListBuilder.wstr(label);
-      byte[] val = new PacketWriter().u32(row.weeklyWarPoint()).toByteArray();
+      byte[] val = new PacketWriter().u32(clampU32(row.weeklyWarPoint())).toByteArray();
       entries.add(Map.entry(key, val));
     }
     return ContainerPayload.mapOf(entries);

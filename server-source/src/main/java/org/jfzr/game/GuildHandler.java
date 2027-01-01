@@ -16,6 +16,7 @@ import org.jfzr.protocol.GuildCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.pvp.GuildPeriodicSettlementDriver;
 import org.jfzr.session.Session;
 
 public final class GuildHandler {
@@ -44,6 +45,8 @@ public final class GuildHandler {
       return true;
     }
     dao.reconcile(characterId);
+    GuildPeriodicSettlementDriver.maybeSweep(
+        new P12WaveStateDao(this.ctx.database()), System.currentTimeMillis());
     dispatchGuildRequest(clientSession, handleIndex, request, characterId, actor);
     return true;
   }
@@ -377,6 +380,23 @@ public final class GuildHandler {
                 .toList()));
   }
 
+  public GuildPeriodicSettlementDriver.PeriodicSettlementSummary runPeriodicSettlements() {
+    return runPeriodicSettlements(System.currentTimeMillis());
+  }
+
+  public GuildPeriodicSettlementDriver.PeriodicSettlementSummary runPeriodicSettlements(long nowMs) {
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    return GuildExpeditionService.sweepDuePeriodicSettlements(p12Dao, nowMs);
+  }
+
+  /**
+   * Stable combat-engine callback contract (cross-module wiring checklist for non-C07 tasks):
+   * 1. Dungeon/Expedition engine -> enterExpeditionStage, reportExpeditionDamage,
+   *    settleExpedition / settleExpeditionCombat.
+   * 2. Guild Boss stage engine -> settleGuildBossBattle.
+   * 3. Siege battle engine -> settleSiegeZoneBattle.
+   * 4. Competition stage engine -> settleCompetitionRound.
+   */
   public GuildExpeditionService.ExpeditionActionResult enterExpeditionStage(
       Session clientSession, int stageHash, long bossMaxHp) {
     long characterId = clientSession == null ? 0L : clientSession.characterId();

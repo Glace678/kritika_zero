@@ -18,6 +18,7 @@ import org.jfzr.pvp.GuildCompetitionStore.CompRound;
 import org.jfzr.pvp.GuildCompetitionStore.GuildActor;
 import org.jfzr.pvp.GuildCompetitionWire.StageRankFilter;
 import org.jfzr.pvp.GuildCompetitionWire.StartStageRequest;
+import org.jfzr.pvp.GuildRankStore.MemberWarRankPage;
 import org.jfzr.pvp.GuildRankStore.MemberWarRankRow;
 import org.jfzr.pvp.GuildRankStore.StageClearRankPage;
 import org.jfzr.pvp.GuildRankStore.StageClearRankRow;
@@ -31,6 +32,9 @@ final class GuildCompetitionService {
   static final int RESULT_NO_AUTHORITY = 3;
   static final int RESULT_THRESHOLD_NOT_MET = 4;
   static final int RESULT_NOT_APPLIED = 5;
+  static final int RESULT_NO_OPPONENT = 6;
+  static final int RESULT_ALREADY_SETTLED = 7;
+  static final int RESULT_ATTEMPT_LIMIT_REACHED = 8;
 
   private GuildCompetitionService() {}
 
@@ -48,7 +52,7 @@ final class GuildCompetitionService {
       case GuildExpeditionService.OP_GUILD_COMP_MATCH_INFO ->
           handleMatchInfo(dao, characterId, overrides);
       case GuildExpeditionService.OP_GUILD_COMP_START_STAGE ->
-          handleStartStage(dao, characterId, packet.body(), overrides);
+          handleStartStage(dao, characterId, session, packet.body(), overrides);
       case GuildExpeditionService.OP_GUILD_COMP_RECORD ->
           handleRecordInfo(dao, characterId, overrides);
       case GuildExpeditionService.OP_GUILD_STAGE_CLEAR_TOPS ->
@@ -127,9 +131,11 @@ final class GuildCompetitionService {
   }
 
   private static void handleStartStage(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, Session session, byte[] body,
+      Map<String, Object> overrides) {
     StartStageRequest req = GuildCompetitionWire.parseStartStageRequest(body);
     long[] syncedGuildId = {0L};
+    String[] banSkillsHolder = {"[]"};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);
       if (actor == null) {
@@ -138,18 +144,88 @@ final class GuildCompetitionService {
       if (actor.novice()) {
         return RESULT_NOVICE_GUILD;
       }
+      CompEntry entry = GuildCompetitionStore.loadEntry(
+          conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId());
+      int stateErr = validateEntryForStart(entry);
+      if (stateErr != RESULT_OK) {
+        return stateErr;
+      }
       boolean started = GuildCompetitionStore.recordStageAttempt(
           conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId(),
           req.roundNo(), req.stageId());
-      if (started) {
-        syncedGuildId[0] = actor.guildId();
+      if (!started) {
+        return RESULT_ATTEMPT_LIMIT_REACHED;
       }
-      return started ? RESULT_OK : RESULT_NOT_APPLIED;
+      syncedGuildId[0] = actor.guildId();
+      banSkillsHolder[0] = resolveStageBanSkillsJson(conn, entry);
+      return RESULT_OK;
     });
     overrides.put("Result", result);
-    if (result == RESULT_OK && syncedGuildId[0] > 0L) {
-      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    overrides.put("StageId", req.stageId());
+    overrides.put("RoundNo", req.roundNo());
+    if (result == RESULT_OK) {
+      List<String> banned = GuildCompetitionWire.parseBanSkillsJson(banSkillsHolder[0]);
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, buildStartStageSuccessPackets(banned));
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
+      return;
     }
+    String playerName = resolveSessionPlayerName(session);
+    overrides.put(
+        WorldBossQueries.PUSH_PACKETS_KEY,
+        List.of(buildStartStageFailedPacket(playerName, result)));
+  }
+
+  private static int validateEntryForStart(CompEntry entry) {
+    if (entry == null || !entry.applied()) {
+      return RESULT_NOT_APPLIED;
+    }
+    if (entry.state() == GuildCompetitionStore.STATE_SETTLED) {
+      return RESULT_ALREADY_SETTLED;
+    }
+    if (entry.isNoOpponent() || entry.opponentGuildId() <= 0L) {
+      return RESULT_NO_OPPONENT;
+    }
+    return RESULT_OK;
+  }
+
+  private static String resolveStageBanSkillsJson(Connection conn, CompEntry entry)
+      throws SQLException {
+    if (entry.opponentGuildId() > 0L) {
+      CompEntry opponent = GuildCompetitionStore.loadEntry(
+          conn, entry.seasonKey(), entry.opponentGuildId());
+      if (opponent != null && opponent.banSkillsJson() != null
+          && !"[]".equals(opponent.banSkillsJson().trim())) {
+        return opponent.banSkillsJson();
+      }
+    }
+    return entry.banSkillsJson() == null ? "[]" : entry.banSkillsJson();
+  }
+
+  private static List<Packet> buildStartStageSuccessPackets(List<String> bannedSkills) {
+    Packet banList = P12BinaryWireCodec.encodeS2c(
+        GuildCompetitionWire.S2C_COMP_BANNED_SKILL_LIST,
+        Map.of("BannedSkills", GuildCompetitionWire.encodeBannedSkillsArray(bannedSkills)));
+    Packet timerStart = P12BinaryWireCodec.encodeS2c(
+        GuildCompetitionWire.S2C_START_GUILD_TIME_RECORD, Map.of());
+    return List.of(banList, timerStart);
+  }
+
+  private static Packet buildStartStageFailedPacket(String playerName, int resultCode) {
+    return P12BinaryWireCodec.encodeS2c(
+        GuildCompetitionWire.S2C_START_STAGE_FAILED,
+        Map.of(
+            "PlayerIds", GuildCompetitionWire.encodePlayerIdsArray(playerName),
+            "BlockExpiration", 0L,
+            "Result", resultCode));
+  }
+
+  private static String resolveSessionPlayerName(Session session) {
+    if (session == null || session.account() == null) {
+      return "";
+    }
+    return session.account();
   }
 
   private static void handleStageInfo(
@@ -321,22 +397,13 @@ final class GuildCompetitionService {
         overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(buildContributionRankPacket(List.of())));
         return;
       }
-      List<MemberWarRankRow> rows = GuildRankStore.loadMemberWeeklyWarRanks(
-          conn, GuildRankStore.currentWeekKey(), actor.guildId());
-      long myRank = 0L;
-      long myPoint = 0L;
-      for (int i = 0; i < rows.size(); i++) {
-        MemberWarRankRow row = rows.get(i);
-        if (row.characterId() == characterId) {
-          myRank = i + 1L;
-          myPoint = row.weeklyWarPoint();
-          break;
-        }
-      }
+      MemberWarRankPage page = GuildRankStore.loadMemberWeeklyWarRankPage(
+          conn, GuildRankStore.currentWeekKey(), actor.guildId(), characterId);
+      List<MemberWarRankRow> rows = page.rowsIncludingSelf();
       overrides.put("Result", RESULT_OK);
       overrides.put("OidGuild", actor.guildId());
-      overrides.put("MyRank", myRank);
-      overrides.put("WeeklyContributionWarPoint", myPoint);
+      overrides.put("MyRank", page.myRank());
+      overrides.put("WeeklyContributionWarPoint", GuildCompetitionWire.clampU32(page.myWeeklyWarPoint()));
       overrides.put("RankCount", rows.size());
       overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(buildContributionRankPacket(rows)));
     } catch (SQLException failure) {

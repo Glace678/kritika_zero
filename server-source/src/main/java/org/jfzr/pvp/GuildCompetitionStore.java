@@ -371,6 +371,25 @@ public final class GuildCompetitionStore {
     }
   }
 
+  public static boolean markEntrySettledAtomic(
+      Connection conn, String seasonKey, long guildId, long nowMs) throws SQLException {
+    if (conn == null || guildId <= 0L) {
+      return false;
+    }
+    String safeSeason = seasonKey == null || seasonKey.isBlank() ? DEFAULT_SEASON_KEY : seasonKey;
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    String sql = "UPDATE guild_comp_entry SET state=?, updated_at=? "
+        + "WHERE season_key=? AND guild_id=? AND state<>?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, STATE_SETTLED);
+      ps.setLong(2, ts);
+      ps.setString(3, safeSeason);
+      ps.setLong(4, guildId);
+      ps.setInt(5, STATE_SETTLED);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
   public static CompEntry loadEntry(Connection conn, String seasonKey, long guildId)
       throws SQLException {
     if (guildId <= 0L || !PvpMatchService.hasTable(conn, TABLE_ENTRY)) {

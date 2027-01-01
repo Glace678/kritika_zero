@@ -899,6 +899,7 @@ public final class GuildExpeditionService {
     if (dao == null || packet == null || overrides == null) {
       return;
     }
+    GuildPeriodicSettlementDriver.maybeSweep(dao, System.currentTimeMillis());
     int op = packet.opcode();
     String account = session != null && session.account() != null ? session.account() : "";
     overrides.put("Result", 0);
@@ -3746,7 +3747,7 @@ public final class GuildExpeditionService {
     return Math.max(0, raw);
   }
 
-  private static boolean tryClaimSettlementId(
+  static boolean tryClaimSettlementId(
       Connection conn, String scopedId, String type, int guildId, int characterId, long nowMs)
       throws SQLException {
     String sql = "INSERT OR IGNORE INTO guild_settlement_idempotency("
@@ -3974,5 +3975,73 @@ public final class GuildExpeditionService {
       return new CombatSettlementReceipt(
           true, false, settlementId, "GUILD_TREASURY", guildId, 0, nextBalance, "DEPOSITED");
     });
+  }
+
+  public static GuildPeriodicSettlementDriver.PeriodicSettlementSummary sweepDuePeriodicSettlements(
+      P12WaveStateDao dao, long nowMs) {
+    return GuildPeriodicSettlementDriver.sweepDueSettlements(dao, nowMs);
+  }
+
+  static boolean settleExpeditionRunForSweep(
+      Connection conn, long runId, int guildId, int stageHash,
+      long diamondPool, long clearTimeSec, long nowMs) throws SQLException {
+    String scopedId = "EXPED_CYCLE:" + runId;
+    if (!tryClaimSettlementId(conn, scopedId, "GUILD_EXPEDITION_CYCLE", guildId, 0, nowMs)) {
+      return false;
+    }
+    DiamondSplitResult split = settleAtomic(conn, runId, Math.max(0L, diamondPool), null);
+    long durationMs = clearTimeSec > 0L ? clearTimeSec * 1000L : 0L;
+    if (guildId > 0 && durationMs > 0L) {
+      GuildRankStore.recordStageClearAtomic(conn, guildId, stageHash, "", durationMs, "", nowMs);
+    }
+    String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMs));
+    for (MemberShare share : split.shares()) {
+      long warPts = Math.max(1L, share.damageDealt() / 100L);
+      GuildRankStore.addMemberWeeklyWarPointAtomic(
+          conn, weekKey, guildId, share.characterId(), warPts, nowMs);
+    }
+    return true;
+  }
+
+  static boolean settleSiegeBidCycleAtomic(
+      Connection conn, String cycleKey, int zoneId, int winnerGuildId, long nowMs)
+      throws SQLException {
+    if (winnerGuildId <= 0 || zoneId <= 0 || cycleKey == null || cycleKey.isBlank()) {
+      return false;
+    }
+    String scopedId = "SIEGE_CYCLE:" + cycleKey + ":" + zoneId;
+    if (!tryClaimSettlementId(conn, scopedId, "GUILD_SIEGE_CYCLE", winnerGuildId, 0, nowMs)) {
+      return false;
+    }
+    long nowSec = nowMs / 1000L;
+    boolean isAttackWin = !isZoneOccupiedByGuild(conn, zoneId, winnerGuildId);
+    occupySiegeZoneAtomic(conn, winnerGuildId, zoneId, isAttackWin, nowSec);
+    List<Integer> members = loadActiveGuildMemberIds(conn, winnerGuildId);
+    for (int charId : members) {
+      recordSiegeAttendanceAtomic(conn, winnerGuildId, charId, zoneId, nowSec);
+    }
+    return true;
+  }
+
+  private static List<Integer> loadActiveGuildMemberIds(Connection conn, int guildId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member")) {
+      return List.of();
+    }
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT m.character_id FROM guild_member m "
+            + "INNER JOIN game_character c ON c.id = m.character_id AND c.delete_at IS NULL "
+            + "WHERE m.guild_id=? ORDER BY m.character_id ASC"
+        : "SELECT character_id FROM guild_member WHERE guild_id=? ORDER BY character_id ASC";
+    List<Integer> ids = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getInt(1));
+        }
+      }
+    }
+    return ids;
   }
 }

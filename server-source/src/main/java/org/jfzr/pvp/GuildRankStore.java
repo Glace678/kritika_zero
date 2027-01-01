@@ -38,6 +38,24 @@ public final class GuildRankStore {
     }
   }
 
+  public record MemberWarRankPage(
+      List<MemberWarRankRow> topRows, long myRank, long myWeeklyWarPoint, MemberWarRankRow selfRow) {
+    public List<MemberWarRankRow> rowsIncludingSelf() {
+      if (selfRow == null) {
+        return topRows;
+      }
+      for (MemberWarRankRow row : topRows) {
+        if (row.characterId() == selfRow.characterId()) {
+          return topRows;
+        }
+      }
+      List<MemberWarRankRow> merged = new ArrayList<>(topRows.size() + 1);
+      merged.addAll(topRows);
+      merged.add(selfRow);
+      return List.copyOf(merged);
+    }
+  }
+
   public static String currentWeekKey() {
     return RaidInstanceService.weekKey(Instant.now());
   }
@@ -300,6 +318,56 @@ public final class GuildRankStore {
       }
     }
     return rows;
+  }
+
+  public static MemberWarRankPage loadMemberWeeklyWarRankPage(
+      Connection conn, String weekKey, long guildId, long myCharacterId) throws SQLException {
+    List<MemberWarRankRow> topRows = loadMemberWeeklyWarRanks(conn, weekKey, guildId);
+    if (myCharacterId <= 0L || topRows.isEmpty()) {
+      return new MemberWarRankPage(topRows, 0L, 0L, null);
+    }
+    for (int i = 0; i < topRows.size(); i++) {
+      MemberWarRankRow row = topRows.get(i);
+      if (row.characterId() == myCharacterId) {
+        return new MemberWarRankPage(topRows, i + 1L, row.weeklyWarPoint(), row);
+      }
+    }
+    return querySelfWeeklyWarRank(conn, weekKey, guildId, myCharacterId, topRows);
+  }
+
+  private static MemberWarRankPage querySelfWeeklyWarRank(
+      Connection conn, String weekKey, long guildId, long myCharacterId,
+      List<MemberWarRankRow> topRows) throws SQLException {
+    boolean hasChar = PvpMatchService.hasTable(conn, "game_character");
+    String nameExpr = hasChar ? "COALESCE(c.name, '')" : "''";
+    String charJoinOuter = hasChar
+        ? "INNER JOIN game_character c ON c.id = w.character_id AND c.delete_at IS NULL " : "";
+    String charJoinInner = hasChar
+        ? "INNER JOIN game_character c2 ON c2.id = w2.character_id AND c2.delete_at IS NULL " : "";
+    String sql = "SELECT w.character_id, w.weekly_contribution_war_point, " + nameExpr + ", "
+        + "(SELECT COUNT(*) + 1 FROM guild_member_weekly_war w2 "
+        + "INNER JOIN guild_member m2 ON m2.guild_id = w2.guild_id AND m2.character_id = w2.character_id "
+        + charJoinInner
+        + "WHERE w2.week_key = w.week_key AND w2.guild_id = w.guild_id "
+        + "AND (w2.weekly_contribution_war_point > w.weekly_contribution_war_point "
+        + "OR (w2.weekly_contribution_war_point = w.weekly_contribution_war_point "
+        + "AND w2.character_id < w.character_id))) "
+        + "FROM guild_member_weekly_war w "
+        + "INNER JOIN guild_member m ON m.guild_id = w.guild_id AND m.character_id = w.character_id "
+        + charJoinOuter
+        + "WHERE w.week_key=? AND w.guild_id=? AND w.character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, weekKey);
+      ps.setLong(2, guildId);
+      ps.setLong(3, myCharacterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new MemberWarRankPage(topRows, 0L, 0L, null);
+        }
+        MemberWarRankRow self = new MemberWarRankRow(rs.getLong(1), rs.getLong(2), rs.getString(3));
+        return new MemberWarRankPage(topRows, rs.getLong(4), self.weeklyWarPoint(), self);
+      }
+    }
   }
 
   public static List<Map<String, Object>> readStageClearRecords(Database db, long guildId) {
