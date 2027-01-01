@@ -1,6 +1,6 @@
-/* 【模块职责】提供好友接收方待审配额、软删幽灵排除、TTL 清理、滑动窗口限流、严格文本/u16 宽串校验与 65,529B 单帧分片守护。
- * 【上游入口与下游输出】供 FriendLedger、SocialBody、RoleTextFields 与 FriendPushBridge 按 L009_wiring.md 挂载；读写 p12_friend_relation 与自举表 l009_friend_apply_rate。
- * 【线程模型与不变量】全部为无状态静态方法，复用调用方 SQLite Connection 事务；单帧预算严格 <= 65,529B，u16 宽串长度严格 <= 65,535 码元。
+/* 【模块职责】提供好友接收方待审配额、软删幽灵排除、TTL 清理、进程内账号级有界滑动窗口限流、严格文本/u16 宽串校验与 65,529B 单帧分片守护。
+ * 【上游入口与下游输出】供 FriendLedger、SocialBody、RoleTextFields 与 FriendPushBridge 按 L009_wiring.md 挂载；只读查 game_character 解析账号，限流计数与业务事务解耦。
+ * 【线程模型与不变量】配额/校验为无状态静态方法，限流基于有界并发 L009BoundedRateLimiter（上限 16,384，免疫事务回滚）；单帧预算严格 <= 65,529B，u16 宽串长度严格 <= 65,535 码元。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改配额、校验或分片规则后运行 org.jfzr.expansion.L009FriendQuotaAndFrameGuardTest。
  */
 
@@ -11,10 +11,10 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.function.ToIntFunction;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
@@ -31,6 +31,10 @@ public final class L009FriendQuotaAndFrameGuard {
   public static final String FEATURE_SWITCH_PROP = "jfzr.l009.friendGuard.enabled";
 
   private static final String KIND_BEST_FRIEND = "BEST_FRIEND";
+  private static final String SQL_ACCOUNT_BY_ACTIVE_CHAR =
+      "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL LIMIT 1";
+  private static final L009BoundedRateLimiter<Long> APPLY_RATE_LIMITER =
+      new L009BoundedRateLimiter<>();
 
   private L009FriendQuotaAndFrameGuard() {}
 
@@ -142,22 +146,7 @@ public final class L009FriendQuotaAndFrameGuard {
 
   public static void ensureRateLimitSchema(Connection conn) throws SQLException {
     Objects.requireNonNull(conn, "connection must not be null");
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute(
-          """
-          CREATE TABLE IF NOT EXISTS l009_friend_apply_rate (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sender_character_id INTEGER NOT NULL,
-            target_name TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-          )
-          """);
-      stmt.execute(
-          """
-          CREATE INDEX IF NOT EXISTS idx_l009_friend_apply_rate_sender_time
-            ON l009_friend_apply_rate (sender_character_id, created_at)
-          """);
-    }
+    // 限流已迁移至进程内账号级有界窗口 L009BoundedRateLimiter，本方法保留为向后兼容空操作。
   }
 
   public static void checkAndRecordApplyRate(
@@ -185,14 +174,59 @@ public final class L009FriendQuotaAndFrameGuard {
     if (maxAppliesInWindow <= 0 || windowMillis <= 0L) {
       throw new IllegalArgumentException("rate window parameters must be positive");
     }
-    ensureRateLimitSchema(conn);
-    long windowStart = nowMillis - windowMillis;
-    pruneSenderRateWindow(conn, senderCharacterId, windowStart);
-    int recentCount = countSenderRateWindow(conn, senderCharacterId, windowStart);
-    if (recentCount >= maxAppliesInWindow) {
+    OptionalLong accountId = resolveActiveAccountId(conn, senderCharacterId);
+    if (accountId.isEmpty()) {
+      long isolationKey = senderCharacterId > 0 ? -((long) senderCharacterId) : Long.MIN_VALUE;
+      if (!APPLY_RATE_LIMITER.tryConsume(
+          isolationKey, nowMillis, maxAppliesInWindow, windowMillis)) {
+        throw new BusinessRejectionException("friend_apply_rate_limited");
+      }
+      throw new BusinessRejectionException("sender_character_not_found");
+    }
+    checkAndRecordApplyRateByAccount(
+        accountId.getAsLong(), targetName, nowMillis, maxAppliesInWindow, windowMillis);
+  }
+
+  public static void checkAndRecordApplyRateByAccount(
+      long senderAccountId, String targetName, long nowMillis) {
+    checkAndRecordApplyRateByAccount(
+        senderAccountId,
+        targetName,
+        nowMillis,
+        DEFAULT_RATE_WINDOW_LIMIT,
+        DEFAULT_RATE_WINDOW_MILLIS);
+  }
+
+  public static void checkAndRecordApplyRateByAccount(
+      long senderAccountId,
+      String targetName,
+      long nowMillis,
+      int maxAppliesInWindow,
+      long windowMillis) {
+    requireValidTarget(targetName);
+    if (maxAppliesInWindow <= 0 || windowMillis <= 0L) {
+      throw new IllegalArgumentException("rate window parameters must be positive");
+    }
+    if (senderAccountId <= 0L) {
+      long isolationKey = senderAccountId < 0L ? senderAccountId : Long.MIN_VALUE;
+      if (!APPLY_RATE_LIMITER.tryConsume(
+          isolationKey, nowMillis, maxAppliesInWindow, windowMillis)) {
+        throw new BusinessRejectionException("friend_apply_rate_limited");
+      }
+      throw new BusinessRejectionException("invalid_sender_account");
+    }
+    if (!APPLY_RATE_LIMITER.tryConsume(
+        senderAccountId, nowMillis, maxAppliesInWindow, windowMillis)) {
       throw new BusinessRejectionException("friend_apply_rate_limited");
     }
-    insertRateRecord(conn, senderCharacterId, targetName, nowMillis);
+  }
+
+  public static void clearRateLimitStateForTest() {
+    APPLY_RATE_LIMITER.clear();
+  }
+
+  public static int activeRateWindowCountForTest() {
+    return APPLY_RATE_LIMITER.size();
   }
 
   public static String validateIdentityText(String raw) {
@@ -341,39 +375,20 @@ public final class L009FriendQuotaAndFrameGuard {
     }
   }
 
-  private static void pruneSenderRateWindow(
-      Connection conn, int senderCharacterId, long windowStart) throws SQLException {
-    String sql = "DELETE FROM l009_friend_apply_rate WHERE sender_character_id = ? AND created_at < ?";
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setInt(1, senderCharacterId);
-      stmt.setLong(2, windowStart);
-      stmt.executeUpdate();
-    }
-  }
-
-  private static int countSenderRateWindow(
-      Connection conn, int senderCharacterId, long windowStart) throws SQLException {
-    String sql =
-        "SELECT COUNT(*) FROM l009_friend_apply_rate WHERE sender_character_id = ? AND created_at >= ?";
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setInt(1, senderCharacterId);
-      stmt.setLong(2, windowStart);
-      try (ResultSet rs = stmt.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
-  }
-
-  private static void insertRateRecord(
-      Connection conn, int senderCharacterId, String targetName, long nowMillis)
+  private static OptionalLong resolveActiveAccountId(Connection conn, int senderCharacterId)
       throws SQLException {
-    String sql =
-        "INSERT INTO l009_friend_apply_rate(sender_character_id, target_name, created_at) VALUES(?, ?, ?)";
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+    if (senderCharacterId <= 0) {
+      return OptionalLong.empty();
+    }
+    try (PreparedStatement stmt = conn.prepareStatement(SQL_ACCOUNT_BY_ACTIVE_CHAR)) {
       stmt.setInt(1, senderCharacterId);
-      stmt.setString(2, targetName);
-      stmt.setLong(3, nowMillis);
-      stmt.executeUpdate();
+      try (ResultSet rs = stmt.executeQuery()) {
+        if (!rs.next()) {
+          return OptionalLong.empty();
+        }
+        long accountId = rs.getLong(1);
+        return accountId > 0L ? OptionalLong.of(accountId) : OptionalLong.empty();
+      }
     }
   }
 }

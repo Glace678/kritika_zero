@@ -228,8 +228,18 @@ public final class L009BlacklistSilentGateTest {
     try (Connection conn = db.open()) {
       GateDecision friendApply = gate.evaluateSocialApply(conn, ACC_B, ACC_A);
       GateDecision reverseApply = gate.evaluateSocialApply(conn, ACC_A, ACC_B);
+      GateDecision blockedByName = gate.evaluateSocialApplyByCharName(conn, BOB_MAIN, "AliceMain");
+      GateDecision unknownByName = gate.evaluateSocialApplyByCharName(conn, BOB_MAIN, "NoSuchCharacterName");
+      GateDecision deletedByName = gate.evaluateSocialApplyByCharName(conn, BOB_MAIN, "BobDeleted");
       assertSilentSwallowOk(friendApply);
       assertSilentSwallowOk(reverseApply);
+      assertSilentSwallowOk(blockedByName);
+      assertSilentSwallowOk(unknownByName);
+      assertSilentSwallowOk(deletedByName);
+      check(unknownByName.equals(blockedByName),
+          "non-existent target name must match blocked SILENT_SWALLOW_OK decision");
+      check(deletedByName.equals(blockedByName),
+          "soft-deleted target name must match blocked SILENT_SWALLOW_OK decision");
       check(friendApply.wireResultCode() == 0, "friend/mentor silent swallow must return Result=0");
       check(countRows(conn, "SELECT COUNT(*) FROM p12_friend_relation WHERE relation_type='FRIEND'") == 0,
           "blocked friend apply must insert 0 pending friend rows");
