@@ -29,6 +29,7 @@ import org.jfzr.pvp.GuildExpeditionService;
 public final class L005ExpeditionQueryAndPushTest {
   private static final int STAGE_ALPHA = 9501;
   private static final int STAGE_BETA = 9502;
+  private static final int STAGE_ROLLBACK = 9503;
   private static final int STAGE_UNSETTLED = 9509;
   private static final int[] CRC_TABLE = buildCrcTable();
 
@@ -138,12 +139,148 @@ public final class L005ExpeditionQueryAndPushTest {
     insertMember(db, guildBMaster.id(), guildBId, "MASTER");
     insertMember(db, disbandedMaster.id(), disbandedGuildId, "MASTER");
 
+    verifyPushBoundaryAndGuardCases(db, soloMaster, soloMate, soloGuildId);
     verifySoloPushBridge(db, soloMaster, lowMaster, noviceMaster);
     seedMultiMemberAndOtherGuilds(db, soloMaster, soloMate, guildBMaster, disbandedMaster, disbandedGuildId);
     verifyPopulatedClearInfoAndTopRank(db, soloMaster, soloMate, soloGuildId, guildBId, disbandedGuildId);
+    verifySoftDeletedRevokedAndRollback(db, acc.id(), soloMaster, soloGuildId);
 
     long compRows = queryLong(db, "SELECT COUNT(*) FROM p12_guild_competition");
     require(compRows == 0L, "read-only queries must never touch p12_guild_competition");
+  }
+
+  private static void verifyPushBoundaryAndGuardCases(
+      Database db,
+      CharacterDao.Character soloMaster,
+      CharacterDao.Character soloMate,
+      long soloGuildId) throws Exception {
+    List<Packet> pushes = new ArrayList<>();
+    var mateOut = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMate.id(), soloMate.name(), STAGE_ALPHA, 1000L, 1000L, 100L, pushes::add);
+    require(mateOut.resultCode() == GuildExpeditionService.RESULT_PERMISSION_DENIED,
+        "normal member must be rejected with RESULT_PERMISSION_DENIED");
+    require(!mateOut.ok() && mateOut.clearTimePoint() == 0L, "normal member gets zero points");
+    require(!tableExists(db, "guild_expedition_run")
+        || queryLong(db, "SELECT COUNT(*) FROM guild_expedition_run") == 0L,
+        "normal member rejection must leave 0 rows in guild_expedition_run");
+
+    long[] badCharIds = {0L, -1L, (long) Integer.MAX_VALUE + 1L, Long.MAX_VALUE};
+    for (long badCharId : badCharIds) {
+      var out = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+          db, badCharId, "OverflowActor", STAGE_ALPHA, 1000L, 1000L, 100L, pushes::add);
+      require(out.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE && !out.ok(),
+          "overflow or non-positive characterId must return RESULT_INVALID_STATE without ArithmeticException");
+    }
+
+    var zeroStage = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), 0, 1000L, 1000L, 100L, pushes::add);
+    require(zeroStage.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "stageHash=0 rejected");
+
+    var badHp = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ALPHA, -100L, 1000L, 100L, pushes::add);
+    require(badHp.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "negative bossMaxHp rejected");
+
+    var hugeHp = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ALPHA, Long.MAX_VALUE, Long.MAX_VALUE, 100L, pushes::add);
+    require(hugeHp.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "overflow bossMaxHp rejected");
+
+    var badDmg = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ALPHA, 1000L, -1L, 100L, pushes::add);
+    require(badDmg.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "negative damageDealt rejected");
+
+    var lowDmg = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ALPHA, 1000L, 999L, 100L, pushes::add);
+    require(lowDmg.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "damageDealt < bossMaxHp rejected");
+
+    var negDia = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ALPHA, 1000L, 1000L, -1L, pushes::add);
+    require(negDia.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "negative diamondPool rejected");
+
+    var hugeDia = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ALPHA, 1000L, 1000L, Long.MAX_VALUE, pushes::add);
+    require(hugeDia.resultCode() == GuildExpeditionService.RESULT_INVALID_STATE, "overflow diamondPool rejected");
+
+    require(!tableExists(db, "guild_expedition_run")
+        || queryLong(db, "SELECT COUNT(*) FROM guild_expedition_run WHERE guild_id = " + soloGuildId) == 0L,
+        "all invalid parameter rejections must leave 0 rows in guild_expedition_run");
+  }
+
+  private static void verifySoftDeletedRevokedAndRollback(
+      Database db, long accountId, CharacterDao.Character soloMaster, long soloGuildId)
+      throws Exception {
+    var characters = new CharacterDao(db);
+    var deletedMaster = characters.create(accountId, 6, "DeletedMaster", 11);
+    long deletedGuildId = insertGuild(db, "DeletedMasterGuild", deletedMaster.id(), 3, 0);
+    insertMember(db, deletedMaster.id(), deletedGuildId, "MASTER");
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE game_character SET delete_at = '2026-12-01T00:00:00Z' WHERE id = ?")) {
+      ps.setLong(1, deletedMaster.id());
+      require(ps.executeUpdate() == 1, "soft delete character");
+    }
+    var deletedOut = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, deletedMaster.id(), deletedMaster.name(), STAGE_ROLLBACK, 1000L, 1000L, 100L, pkt -> {});
+    require(!deletedOut.ok(), "soft-deleted character must be rejected");
+    require(queryLong(db, "SELECT COUNT(*) FROM guild_expedition_run WHERE guild_id = " + deletedGuildId) == 0L,
+        "soft-deleted character must leave 0 rows in guild_expedition_run");
+
+    var revokedMgr = characters.create(accountId, 7, "RevokedManager", 11);
+    insertMember(db, revokedMgr.id(), soloGuildId, "MANAGER");
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO guild_management_authority(guild_id, authority_key, granted_mask, updated_at) "
+                + "VALUES(?, 'SIEGE', ?, 1)")) {
+      ps.setLong(1, soloGuildId);
+      ps.setInt(2, GuildExpeditionService.AUTH_MASK_MASTER);
+      ps.executeUpdate();
+    }
+    var revokedOut = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, revokedMgr.id(), revokedMgr.name(), STAGE_ROLLBACK, 1000L, 1000L, 100L, pkt -> {});
+    require(revokedOut.resultCode() == GuildExpeditionService.RESULT_PERMISSION_DENIED,
+        "manager without AUTH_KEY_SIEGE must be rejected");
+    require(queryLong(db, "SELECT COUNT(*) FROM guild_expedition_run WHERE stage_hash = " + STAGE_ROLLBACK) == 0L,
+        "revoked manager rejection must leave 0 rows");
+
+    List<Packet> rollbackPushes = new ArrayList<>();
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TRIGGER trg_test_fail_clear BEFORE UPDATE OF state ON guild_expedition_run "
+          + "WHEN NEW.state = 'CLEARED' AND NEW.stage_hash = " + STAGE_ROLLBACK + " "
+          + "BEGIN SELECT RAISE(ABORT, 'injected settle failure'); END");
+    }
+    boolean threw = false;
+    try {
+      L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+          db, soloMaster.id(), soloMaster.name(), STAGE_ROLLBACK, 2000L, 2000L, 150L, rollbackPushes::add);
+    } catch (IllegalStateException expected) {
+      threw = true;
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS trg_test_fail_clear");
+      }
+    }
+    require(threw, "injected mid-tx settle error must surface and trigger rollback");
+    require(rollbackPushes.isEmpty(), "failed transaction must not emit 0xAA6D push packet");
+    require(queryLong(db, "SELECT COUNT(*) FROM guild_expedition_run WHERE stage_hash = " + STAGE_ROLLBACK) == 0L,
+        "rolled back transaction must leave 0 rows in guild_expedition_run");
+
+    var recovered = L005ExpeditionClearPush.settleSoloOrSmallGuildAndPush(
+        db, soloMaster.id(), soloMaster.name(), STAGE_ROLLBACK, 2000L, 2000L, 150L, rollbackPushes::add);
+    require(recovered.ok() && rollbackPushes.size() == 1,
+        "stage remains enterable and settles cleanly after rollback");
+    var decoded = L005ExpeditionClearPush.decodeClearPointResult(rollbackPushes.get(0).body());
+    require(decoded.result() == 0 && decoded.clearTimePoint() == recovered.clearTimePoint(),
+        "recovered 0xAA6D payload valid");
+  }
+
+  private static boolean tableExists(Database db, String tableName) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static void verifySoloPushBridge(
