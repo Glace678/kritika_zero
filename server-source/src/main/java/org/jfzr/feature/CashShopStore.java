@@ -417,6 +417,18 @@ final class CashShopStore {
       String id,
       String requestKey)
       throws Exception {
+    return performSoloPurchase(owner, connection, account, character, id, requestKey, null);
+  }
+
+  private static FeatureService.Result performSoloPurchase(
+      FeatureDb owner,
+      Connection connection,
+      long account,
+      long character,
+      String id,
+      String requestKey,
+      int[] paidCashOut)
+      throws Exception {
     var buyer = loadPurchaseOwner(connection, account, character);
     int cash = buyer.cash();
     var offer = CashShopCatalogPolicy.loadOffer(owner, connection, id);
@@ -457,6 +469,9 @@ final class CashShopStore {
         cashAfter,
         boundAfter,
         requestKey);
+    if (paidCashOut != null && paidCashOut.length > 0) {
+      paidCashOut[0] = cashCost;
+    }
     return new FeatureService.Result(true, "OK", "购买成功", cashAfter);
   }
 
@@ -472,16 +487,23 @@ final class CashShopStore {
     }
     ensureOrderBindingSchema(owner.db);
     P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
+    int[] paidCash = new int[1];
+    FeatureService.Result result;
     try (var connection = owner.db.open()) {
-      return SqliteTx.withTransaction(
-          connection,
-          c -> performSoloPurchase(owner, c, account, character, id, requestKey),
-          FeatureService.Result::ok);
+      result =
+          SqliteTx.withTransaction(
+              connection,
+              c -> performSoloPurchase(owner, c, account, character, id, requestKey, paidCash),
+              FeatureService.Result::ok);
     } catch (BusinessRejectionException rejected) {
       throw rejected;
     } catch (Exception failure) {
       throw new IllegalStateException("Local-currency checkout failed", failure);
     }
+    if (result.ok() && paidCash[0] > 0) {
+      CashShopVipRankBridge.recordAfterCommit(owner.db, character, paidCash[0], requestKey);
+    }
+    return result;
   }
 
   static boolean cancelPurchase(
