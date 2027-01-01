@@ -133,15 +133,12 @@ public final class L060_BuffAuthorityGuard {
 
   /**
    * 叠层刷新到期时间计算：统一基于既有 existing.spec.durationMs() 并采用饱和加法，避免 long 溢出回绕。
-   * 当 refreshOnStack 为 false 时返回 -1L，指示调用方保持原有 endTimeMs 不变。
+   * 当 refreshOnStack 为 false 或 existingSpecDurationMs <= 0L 时返回 -1L，拒绝刷新并保持原有 endTimeMs 不变。
    */
   public static long resolveRefreshEndTimeMs(
       long nowMs, long existingSpecDurationMs, boolean refreshOnStack) {
-    if (!refreshOnStack) {
+    if (!refreshOnStack || existingSpecDurationMs <= 0L) {
       return -1L;
-    }
-    if (existingSpecDurationMs <= 0L) {
-      return Long.MAX_VALUE;
     }
     long boundedDuration = Math.min(existingSpecDurationMs, MAX_BUFF_DURATION_MS);
     return saturatingAdd(nowMs, boundedDuration);
@@ -259,8 +256,14 @@ public final class L060_BuffAuthorityGuard {
         resolveRefreshEndTimeMs(Long.MAX_VALUE - 100L, 5_000L, true) == Long.MAX_VALUE,
         "near Long.MAX_VALUE refresh must saturate without overflow");
     check(
-        resolveRefreshEndTimeMs(10_000L, 0L, true) == Long.MAX_VALUE,
-        "permanent existing buff refresh must remain Long.MAX_VALUE");
+        resolveRefreshEndTimeMs(10_000L, 0L, true) == -1L,
+        "zero duration refresh must return -1L and never Long.MAX_VALUE");
+    check(
+        resolveRefreshEndTimeMs(10_000L, -5_000L, true) == -1L,
+        "negative duration refresh must return -1L and never Long.MAX_VALUE");
+    check(
+        resolveRefreshEndTimeMs(10_000L, Long.MIN_VALUE, true) == -1L,
+        "extreme negative duration refresh must return -1L");
   }
 
   private static void check(boolean condition, String message) {

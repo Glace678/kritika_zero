@@ -30,7 +30,8 @@ public final class BuffProjectileSpoofFuzzTest_PR1166 {
     testQuadrupleBypassAttemptsBlocked();
     testAuthorizedCleanseWhitelistAndCrossPlayerRejection();
     testScopedBuffPacketRoomIsolation();
-    System.out.println("[L060] ALL 4 REDTEAM ASSERTION SUITES PASS");
+    testCaseN2BossBroadcastUnregisteredGlobalAndTokenCap();
+    System.out.println("[L060] ALL 5 REDTEAM ASSERTION SUITES PASS");
   }
 
   private static void testC4BossCurseDetachAllBlocked() {
@@ -227,6 +228,162 @@ public final class BuffProjectileSpoofFuzzTest_PR1166 {
       chB3.finishAndReleaseAll();
       L060_BuffDetachAndScopeGuard.resetStateForTests();
     }
+  }
+
+  private static void testCaseN2BossBroadcastUnregisteredGlobalAndTokenCap() {
+    verifyBossNonPlayer0x7E42Delivery();
+    verifyUnregisteredGlobalBossCurseCleanseBlocked();
+    verifyCleanseTokenHighLoadCapAndTtlExpiry();
+  }
+
+  private static void verifyBossNonPlayer0x7E42Delivery() {
+    L060_BuffDetachAndScopeGuard.resetStateForTests();
+    SessionManager sessions = new SessionManager();
+    EmbeddedChannel chA1 = new EmbeddedChannel();
+    EmbeddedChannel chA2 = new EmbeddedChannel();
+    EmbeddedChannel chB3 = new EmbeddedChannel();
+    EmbeddedChannel chTown = new EmbeddedChannel();
+    try {
+      Session roomAMember1 = createOnlineGameSession("n2-roomA-m1", chA1, 401, 4001, "dungeon-boss-A");
+      Session roomAMember2 = createOnlineGameSession("n2-roomA-m2", chA2, 402, 4002, "dungeon-boss-A");
+      Session roomBBystander = createOnlineGameSession("n2-roomB-b3", chB3, 403, 4003, "dungeon-boss-B");
+      Session townPlayer = createOnlineGameSession("n2-town", chTown, 404, 4004, null);
+      townPlayer.villageEntry(true);
+      int trackedBossSerial = 90_001;
+      int untrackedBossSerial = 90_002;
+      roomAMember1.questNpc(trackedBossSerial, "BOSS_OVERLORD");
+      sessions.add(roomAMember1);
+      sessions.add(roomAMember2);
+      sessions.add(roomBBystander);
+      sessions.add(townPlayer);
+
+      Map<String, List<Packet>> delivered = new ConcurrentHashMap<>();
+      var emitter =
+          L060_BuffDetachAndScopeGuard.createScopedEmitter(
+              sessions,
+              (session, pkt) ->
+                  delivered.computeIfAbsent(session.id(), ignored -> new ArrayList<>()).add(pkt));
+
+      Packet trackedBossPkt = encodeSingleBuffPacket(trackedBossSerial, 2001);
+      emitter.accept(trackedBossPkt);
+      int trackedA1 = delivered.getOrDefault(roomAMember1.id(), List.of()).size();
+      int trackedA2 = delivered.getOrDefault(roomAMember2.id(), List.of()).size();
+      int trackedB3 = delivered.getOrDefault(roomBBystander.id(), List.of()).size();
+      int trackedTown = delivered.getOrDefault(townPlayer.id(), List.of()).size();
+      require(trackedA1 == 1 && trackedA2 == 1, "tracked Boss 0x7E42 must reach all Room A members");
+      require(trackedB3 == 0 && trackedTown == 0, "tracked Boss 0x7E42 must not leak to Room B or town");
+
+      delivered.clear();
+      Packet untrackedBossPkt = encodeSingleBuffPacket(untrackedBossSerial, 2002);
+      emitter.accept(untrackedBossPkt);
+      int bossDelivered =
+          delivered.getOrDefault(roomAMember1.id(), List.of()).size()
+              + delivered.getOrDefault(roomAMember2.id(), List.of()).size()
+              + delivered.getOrDefault(roomBBystander.id(), List.of()).size();
+      int townDelivered = delivered.getOrDefault(townPlayer.id(), List.of()).size();
+      require(bossDelivered == 3, "untracked Boss 0x7E42 must deliver to active dungeon sessions");
+      require(townDelivered == 0, "untracked Boss 0x7E42 must not deliver to village bystander");
+      System.out.println(
+          "[L060][CASE-N2-BOSS] boss_0x7E42_delivered=" + bossDelivered
+              + ", tracked_roomA=" + (trackedA1 + trackedA2) + ", town=" + townDelivered + " -> PASS");
+    } finally {
+      chA1.finishAndReleaseAll();
+      chA2.finishAndReleaseAll();
+      chB3.finishAndReleaseAll();
+      chTown.finishAndReleaseAll();
+      L060_BuffDetachAndScopeGuard.resetStateForTests();
+    }
+  }
+
+  private static void verifyUnregisteredGlobalBossCurseCleanseBlocked() {
+    L060_BuffDetachAndScopeGuard.resetStateForTests();
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (BuffTickScheduler scheduler = new BuffTickScheduler(null, null)) {
+      Session owner = createOnlineGameSession("n2-owner", channel, 405, PLAYER_SERIAL, "room-boss");
+      // Intentionally do NOT call registerBuffSpec: GLOBAL_BUFF_IDS stays empty!
+      BuffTickScheduler.BuffSpec unregGlobalCurse =
+          new BuffTickScheduler.BuffSpec(
+              "UNREG_BOSS_CURSE", "CURSE", 1, 1, 30_000L, 1_000L, 300.0, 0.0, Map.of(), true, true);
+      BuffTickScheduler.BuffSpec normalCurse =
+          new BuffTickScheduler.BuffSpec(
+              "NORMAL_MINOR_CURSE", "CURSE", 1, 1, 15_000L, 1_000L, 20.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSnapshot globalSnap =
+          scheduler.applyBuff(PLAYER_SERIAL, 9999, unregGlobalCurse, BASE_NOW_MS);
+      scheduler.applyBuff(PLAYER_SERIAL, 9999, normalCurse, BASE_NOW_MS);
+
+      long t = BASE_NOW_MS + 100L;
+      L060_BuffDetachAndScopeGuard.authorizeCleanseToken(
+          PLAYER_SERIAL, t, L060_BuffDetachAndScopeGuard.CLEANSE_TOKEN_TTL_MS);
+      DetachDecision byId =
+          L060_BuffDetachAndScopeGuard.guardedDetachById(
+              owner, scheduler, PLAYER_SERIAL, "UNREG_BOSS_CURSE", 1, t + 10L);
+      DetachDecision bySerial =
+          L060_BuffDetachAndScopeGuard.guardedDetachBySerial(
+              owner, scheduler, PLAYER_SERIAL, globalSnap.buffSerial(), t + 20L);
+      require(!byId.allowed() && byId.removedCount() == 0, "unregistered global=true must block detachById");
+      require(!bySerial.allowed() && bySerial.removedCount() == 0, "unregistered global=true must block detachBySerial");
+
+      // Token was not wasted by rejected global detach; category cleanse removes ONLY normalCurse.
+      DetachDecision byCat =
+          L060_BuffDetachAndScopeGuard.guardedDetachByCategory(
+              owner, scheduler, PLAYER_SERIAL, "CURSE", t + 30L);
+      require(byCat.allowed() && byCat.removedCount() == 1, "category cleanse should remove only non-global curse");
+      require(
+          scheduler.activeBuffs(PLAYER_SERIAL, t + 30L).size() == 1,
+          "unregistered global=true curse must survive category cleanse");
+
+      // With only global=true curse left, a fresh token must still be denied on guardedDetachByCategory.
+      L060_BuffDetachAndScopeGuard.authorizeCleanseToken(
+          PLAYER_SERIAL, t + 40L, L060_BuffDetachAndScopeGuard.CLEANSE_TOKEN_TTL_MS);
+      DetachDecision byCatOnlyGlobal =
+          L060_BuffDetachAndScopeGuard.guardedDetachByCategory(
+              owner, scheduler, PLAYER_SERIAL, "CURSE", t + 50L);
+      require(!byCatOnlyGlobal.allowed() && byCatOnlyGlobal.removedCount() == 0,
+          "category cleanse with only global=true curse must return allowed=false");
+      System.out.println(
+          "[L060][CASE-N2-GLOBAL] unreg_global_cleanse_allowed=false, remaining=1 -> PASS");
+    } finally {
+      channel.finishAndReleaseAll();
+      L060_BuffDetachAndScopeGuard.resetStateForTests();
+    }
+  }
+
+  private static void verifyCleanseTokenHighLoadCapAndTtlExpiry() {
+    L060_BuffDetachAndScopeGuard.resetStateForTests();
+    try {
+      long base = BASE_NOW_MS;
+      for (int i = 1; i <= 10_000; i++) {
+        L060_BuffDetachAndScopeGuard.authorizeCleanseToken(
+            i, base, L060_BuffDetachAndScopeGuard.CLEANSE_TOKEN_TTL_MS);
+      }
+      int activeCount = L060_BuffDetachAndScopeGuard.cleanseTokenCount();
+      require(
+          activeCount <= L060_BuffDetachAndScopeGuard.MAX_CLEANSE_TOKENS,
+          "10,000 active token injections must stay <= MAX_CLEANSE_TOKENS, got " + activeCount);
+
+      long afterTtl = base + L060_BuffDetachAndScopeGuard.CLEANSE_TOKEN_TTL_MS + 100L;
+      L060_BuffDetachAndScopeGuard.authorizeCleanseToken(
+          20_001, afterTtl, L060_BuffDetachAndScopeGuard.CLEANSE_TOKEN_TTL_MS);
+      int afterPruneCount = L060_BuffDetachAndScopeGuard.cleanseTokenCount();
+      require(
+          afterPruneCount == 1,
+          "expired tokens must be pruned after TTL elapses, got " + afterPruneCount);
+      System.out.println(
+          "[L060][CASE-N2-TOKENS] after_10000_inject=" + activeCount
+              + " (cap=" + L060_BuffDetachAndScopeGuard.MAX_CLEANSE_TOKENS
+              + "), after_ttl_prune=" + afterPruneCount + " -> PASS");
+    } finally {
+      L060_BuffDetachAndScopeGuard.resetStateForTests();
+    }
+  }
+
+  private static Packet encodeSingleBuffPacket(int actorSerial, int buffSerial) {
+    return P12ConditionalS2cCodec.encodeChangeBuffDuration(
+        new P12ConditionalS2cCodec.ChangeBuffDurationData(
+            actorSerial,
+            List.of(
+                new P12ConditionalS2cCodec.BuffDurationEntry(
+                    buffSerial, 0x12345678, 1, 10.0F, 10.0F))));
   }
 
   private static BuffTickScheduler.BuffSpec bossCurseSpec() {
