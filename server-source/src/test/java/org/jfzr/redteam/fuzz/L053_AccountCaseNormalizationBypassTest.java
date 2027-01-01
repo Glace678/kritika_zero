@@ -1,7 +1,7 @@
-// 【模块职责】只读实弹打靶测试，复现账号大小写变体绕过票据限额与双端顶号，并验证归一化防线胶囊生效。
+// 【模块职责】只读实弹回归测试，验证主干 AccountRegistry/SessionManager 原生大小写归一化不变量及防线胶囊边界。
 // 【上游入口与下游输出】独立 main 入口在进程内构造真实 AccountRegistry 与 SessionManager；全部断言通过后退出码为 0。
 // 【线程模型与不变量】单线程确定性时钟执行，不触碰真实数据库与网络端口；Locale 测试结束后在 finally 中恢复默认区域设置。
-// 【安全修改指南（供人类与轻量 AI 阅读）】保持基线复现与防线验证两段对称断言，禁止放宽 perAccount=1 或旧会话失权判据。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保持主干原生不变量与防线胶囊双段对称断言，禁止放宽 perAccount=1 或旧会话失权判据。
 package org.jfzr.redteam.fuzz;
 
 import java.time.Duration;
@@ -29,8 +29,8 @@ public final class L053_AccountCaseNormalizationBypassTest {
   private L053_AccountCaseNormalizationBypassTest() {}
 
   public static void main(String[] args) {
-    verifyBaselineTicketPoolExhaustion();
-    verifyBaselineDualSessionBypass();
+    verifyNativeTicketPoolNormalized();
+    verifyNativeDualSessionEviction();
     verifyGuardedTicketPoolBounded();
     verifyGuardedCrossCaseClaim();
     verifyGuardedSingleSessionEviction();
@@ -39,42 +39,72 @@ public final class L053_AccountCaseNormalizationBypassTest {
         "L053_AccountCaseNormalizationBypassTest PASS: " + assertions + " assertions verified.");
   }
 
-  private static void verifyBaselineTicketPoolExhaustion() {
+  private static void verifyNativeTicketPoolNormalized() {
     AccountRegistry registry = new AccountRegistry(Duration.ofMinutes(2), TEST_POOL_BOUND, () -> 1_000L);
+    List<String> issuedTokens = new ArrayList<>();
     for (String variant : ALICE_VARIANTS) {
       String token = registry.issue(CHANNEL_ID, variant);
-      check(token != null && token.length() == 36, "baseline issue succeeded for variant " + variant);
+      check(token != null && token.length() == 36, "native issue succeeded for variant " + variant);
+      issuedTokens.add(token);
     }
 
-    boolean exhausted = false;
+    // Mainline AccountRegistry enforces Locale.ROOT normalization + perAccount=1, so 16 variants occupy 1 slot.
+    for (int i = 1; i < TEST_POOL_BOUND; i++) {
+      String otherToken = registry.issue(CHANNEL_ID, "victim_player_" + i);
+      check(otherToken != null && otherToken.length() == 36, "other account fits in slot " + (i + 1));
+    }
+
+    boolean exhaustedOn17thDistinct = false;
     try {
-      registry.issue(CHANNEL_ID, "victim_player");
+      registry.issue(CHANNEL_ID, "overflow_distinct_player");
     } catch (IllegalStateException expected) {
-      exhausted = expected.getMessage() != null
+      exhaustedOn17thDistinct = expected.getMessage() != null
           && expected.getMessage().contains("Too many pending channel transfers");
     }
-    check(exhausted, "baseline 17th issue must fail with global pool exhaustion");
+    check(exhaustedOn17thDistinct, "17th distinct account must still respect global pool bound=16");
+
+    for (int i = 0; i < issuedTokens.size() - 1; i++) {
+      check(
+          !registry.claim(CHANNEL_ID, "  AlIcE  ", issuedTokens.get(i)),
+          "native older alice token #" + i + " must be evicted by perAccount=1");
+    }
+    String latestToken = issuedTokens.get(issuedTokens.size() - 1);
+    check(
+        registry.claim(CHANNEL_ID, "  AlIcE  ", latestToken),
+        "native cross-case claim on latest alice token must succeed");
+    check(
+        !registry.claim(CHANNEL_ID, "alice", latestToken),
+        "native replay of consumed token must fail");
     System.out.println(
-        "[BASELINE] Confirmed: 16 case variants of 'alice' bypassed perAccount=1 and exhausted bound="
-            + TEST_POOL_BOUND);
+        "[NATIVE] Verified: 16 case variants of 'alice' occupy strictly 1 slot in AccountRegistry (bound="
+            + TEST_POOL_BOUND + ")");
   }
 
-  private static void verifyBaselineDualSessionBypass() {
+  private static void verifyNativeDualSessionEviction() {
     SessionManager manager = new SessionManager();
-    Session s1 = new Session("base-1", null, Stage.GAME);
-    Session s2 = new Session("base-2", null, Stage.GAME);
+    Session s1 = new Session("native-1", null, Stage.GAME);
+    Session s2 = new Session("native-2", null, Stage.GAME);
+    Session s3 = new Session("native-3", null, Stage.GAME);
     s1.account("alice");
     s2.account("ALICE");
+    s3.account("  aLiCe  ");
 
     Session evicted1 = manager.claimAccountOwnership(s1);
-    Session evicted2 = manager.claimAccountOwnership(s2);
+    check(evicted1 == null, "native s1 initial claim should not evict anything");
+    check(manager.isActiveAccountOwner(s1), "native s1 active after initial claim");
 
-    check(evicted1 == null, "baseline s1 claim should not evict anything");
-    check(evicted2 == null, "baseline s2 ('ALICE') failed to evict s1 ('alice')");
-    check(manager.isActiveAccountOwner(s1), "baseline s1 remains active owner");
-    check(manager.isActiveAccountOwner(s2), "baseline s2 simultaneously becomes active owner");
+    Session evicted2 = manager.claimAccountOwnership(s2);
+    check(evicted2 == s1, "native s2 ('ALICE') must evict s1 ('alice')");
+    check(!manager.isActiveAccountOwner(s1), "native displaced s1 loses active ownership");
+    check(manager.isActiveAccountOwner(s2), "native s2 becomes sole active owner");
+
+    Session evicted3 = manager.claimAccountOwnership(s3);
+    check(evicted3 == s2, "native s3 ('  aLiCe  ') must evict s2 ('ALICE')");
+    check(!manager.isActiveAccountOwner(s2), "native displaced s2 loses active ownership");
+    check(manager.isActiveAccountOwner(s3), "native s3 becomes sole active owner");
+    check(manager.activeAccountOwner("AlIcE") == s3, "native activeAccountOwner normalizes case");
     System.out.println(
-        "[BASELINE] Confirmed: 'alice' and 'ALICE' both hold active Stage.GAME ownership simultaneously");
+        "[NATIVE] Verified: 'alice'/'ALICE'/'  aLiCe  ' strictly evict prior Stage.GAME session ownership");
   }
 
   private static void verifyGuardedTicketPoolBounded() {
