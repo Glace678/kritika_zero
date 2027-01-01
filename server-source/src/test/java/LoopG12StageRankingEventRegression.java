@@ -742,7 +742,8 @@ public final class LoopG12StageRankingEventRegression {
             "online instant EndType=0 without combat stage/duration rejected");
 
         // Valid EndType=0 closes active session on online connection once in combat stage & >= min duration
-        onlineOwner.currentStage("Event_Hardening");
+        bindBossClearAuthority(onlineOwner, "Event_Hardening", "g12-hardening-run-1", 7410);
+        onlineOwner.stageRoom().combat().onMonsterDeath(onlineOwner, 7410);
         StageEventLimitStore.useClock(
             Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS), ZoneOffset.UTC));
         Map<String, Object> validEnd = dispatchAndDecode(
@@ -770,7 +771,12 @@ public final class LoopG12StageRankingEventRegression {
                 .get("IsValidationPass")),
             "online bare 0x81A0 without NativeRequestEnvelope rejected");
 
-        // After closing active session, enveloped char 410 can re-enter Event_Hardening (2/2)
+        // After closing active session and entering a fresh dungeon run, enveloped char 410 can re-enter Event_Hardening (2/2)
+        onlineOwner.stageRoom().combat().resetSectorClear();
+        onlineOwner.clearedSectors().clear();
+        onlineOwner.combatHits(0);
+        onlineOwner.combatBossSector(false);
+        onlineOwner.dungeonRunId("g12-hardening-run-2");
         check(Boolean.TRUE.equals(
             dispatchAndDecode(
                     db,
@@ -1962,6 +1968,8 @@ public final class LoopG12StageRankingEventRegression {
           "StageInfo VILLAGE rejected for event stage admission");
 
       byte[] realStageBody = RoleListBuilder.wstr("Ep04Stage01");
+      onlineHero.currentStage("Ep04Stage01");
+      onlineHero.dungeonRunId("g12-hunt-ep04-run-1");
       check(Boolean.TRUE.equals(
           dispatchAndDecode(
                   huntDb,
@@ -1979,6 +1987,8 @@ public final class LoopG12StageRankingEventRegression {
 
       // 2. Online instant 0xEB76(0) right after 0x81A0 and from town both rejected; legitimate clear grants real rewards
       byte[] rewardBody = RoleListBuilder.wstr("Event_RewardTrial");
+      onlineHero.currentStage("Event_RewardTrial");
+      onlineHero.dungeonRunId("g12-hunt-reward-run-1");
       check(Boolean.TRUE.equals(
           dispatchAndDecode(
                   huntDb,
@@ -1988,7 +1998,6 @@ public final class LoopG12StageRankingEventRegression {
               .get("IsValidationPass")),
           "online hero starts Event_RewardTrial");
 
-      onlineHero.currentStage("Event_RewardTrial");
       Map<String, Object> instantClear = dispatchAndDecode(
           huntDb,
           onlineHero,
@@ -2011,7 +2020,8 @@ public final class LoopG12StageRankingEventRegression {
           && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
           "online 0xEB76(0) from town rejected");
 
-      onlineHero.currentStage("Event_RewardTrial");
+      bindBossClearAuthority(onlineHero, "Event_RewardTrial", "g12-hunt-reward-run-1", 7801);
+      onlineHero.stageRoom().combat().onMonsterDeath(onlineHero, 7801);
       Map<String, Object> validClear = dispatchAndDecode(
           huntDb,
           onlineHero,
