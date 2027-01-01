@@ -610,6 +610,10 @@ public final class StarEngraveServiceRegression {
       Session online = new Session("star-online-1001", channel, Stage.GAME);
       online.characterId(CHAR_A);
       online.account("StarSyncHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      ctx.sessions().add(online);
+      ctx.sessions().claimAccountOwnership(online);
 
       // 1. 0x1BF1 piece 0 spans 2 stacks: slot 0 (1->deleted) and slot 1 (3->2)
       drainPackets(channel);
