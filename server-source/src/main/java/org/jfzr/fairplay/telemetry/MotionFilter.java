@@ -204,4 +204,8 @@ public final class MotionFilter {
     Vec velocity = new Vec(axes[0].speed(), axes[1].speed(), axes[2].speed());
     return Optional.of(new Innovation(distance, smallest, skipped, position, velocity));
   }
+
+  long previousNanos() {
+    return previousNanos;
+  }
 }
