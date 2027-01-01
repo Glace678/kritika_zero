@@ -1365,6 +1365,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s1.account("pupil5");
         s1.characterId(6);
         s1.playerSerial(601);
+        s1.villageEntry(true);
         ctx.sessions().claimAccountOwnership(s1);
         check(
             Phase9GameplayRouter.handle(ctx, s1, wirePacket(0x402B), null, clock),
@@ -1412,6 +1413,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s2.account("pupil5");
         s2.characterId(6);
         s2.playerSerial(602);
+        s2.villageEntry(true);
         ctx.sessions().claimAccountOwnership(s2);
         check(
             Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
@@ -1486,6 +1488,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s3.account("pupil6");
         s3.characterId(7);
         s3.playerSerial(701);
+        s3.villageEntry(true);
         ctx.sessions().claimAccountOwnership(s3);
         check(
             Phase9GameplayRouter.handle(ctx, s3, wirePacket(0x402B), null, clock),
@@ -1759,7 +1762,6 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "single-member party returns 0");
     long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
     check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
-    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
     long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
     long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
     check(
