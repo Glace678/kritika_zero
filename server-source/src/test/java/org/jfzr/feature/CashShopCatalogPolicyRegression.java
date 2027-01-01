@@ -249,6 +249,7 @@ public final class CashShopCatalogPolicyRegression {
     session.account("shop_tester");
     session.accountId(1L);
     session.characterId(7);
+    session.villageEntry(true);
     return session;
   }
 
@@ -1001,11 +1002,11 @@ public final class CashShopCatalogPolicyRegression {
         long freeStorage =
             queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
         require(
-            queryText(
+            queryInt(
                     db,
                     "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + freeStorage)
-                == null,
-            "free storage reward persists purchase_log_id IS NULL");
+                == 0,
+            "free storage reward persists purchase_log_id=0 after ensureOrderBindingSchema");
         int cashBeforeFreeCancel = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
         require(cashBeforeFreeCancel == 9500, "cash balance before free reward cancel is 9500");
         require(
@@ -1022,19 +1023,48 @@ public final class CashShopCatalogPolicyRegression {
                 queryText(db, "SELECT status FROM character_cash_storage WHERE id=" + freeStorage)),
             "rejected free reward remains STORED");
 
-        // 3. Legacy unlinked record fail-closed: STORED row with purchase_log_id IS NULL must fail
+        // 2b. Verify 7-arg grantStorageRewardInTx overload clamps negative purchaseLogId to 0
+        // and persists positive purchaseLogId verbatim after ensureOrderBindingSchema.
+        try (var c = db.open()) {
+          CashShopStore.grantStorageRewardInTx(c, 7L, 101L, "ITEM_TEST", "refund_item_a", 1, -99L);
+        }
+        long clampedStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            queryInt(
+                    db,
+                    "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + clampedStorage)
+                == 0,
+            "negative purchaseLogId in grantStorageRewardInTx overload clamps to 0");
+        require(
+            dispatchCancel0x5706(db, session, clampedStorage) == 1,
+            "0x5706 rejects clamped purchase_log_id=0 storage entry");
+        try (var c = db.open()) {
+          CashShopStore.grantStorageRewardInTx(c, 7L, 101L, "ITEM_TEST", "refund_item_a", 1, 77777L);
+        }
+        long boundOverloadStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            queryInt(
+                    db,
+                    "SELECT purchase_log_id FROM character_cash_storage WHERE id="
+                        + boundOverloadStorage)
+                == 77777,
+            "positive purchaseLogId in grantStorageRewardInTx overload persists verbatim");
+
+        // 3. Unlinked record fail-closed: STORED row with purchase_log_id=0 must fail
         // even when an unrefunded OK purchase log exists for the same product.
         try (var c = db.open(); var s = c.createStatement()) {
           s.execute(
               "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
                   + "status,tab,slot_index,stack_count,purchase_log_id)"
-                  + " VALUES(7,101,'ITEM_TEST','refund_item_a','STORED','PURCHASE',99,1,NULL)");
+                  + " VALUES(7,101,'ITEM_TEST','refund_item_a','STORED','PURCHASE',99,1,0)");
         }
         long legacyStorage =
             queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
         require(
             dispatchCancel0x5706(db, session, legacyStorage) == 1,
-            "legacy purchase_log_id IS NULL entry rejected fail-closed");
+            "unlinked purchase_log_id=0 entry rejected fail-closed");
         require(
             queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
             "rejected legacy cancel leaves cash_point unchanged");
