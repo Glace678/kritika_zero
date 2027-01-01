@@ -20,6 +20,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.redteam.guards.L063_EquipmentIdentificationGuard;
 
 final class EquipmentLoadoutSnapshot {
   private static final Pattern LEVEL_RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
@@ -165,6 +166,12 @@ final class EquipmentLoadoutSnapshot {
     if (!isCompatible(localRows, classInfo)) {
       EquipmentDao.log.warn(
           "Skipping incompatible equipped item: character={} slot={} instance={}",
+          snapshotId, slot, instanceId);
+      return Long.MAX_VALUE;
+    }
+    if (!L063_EquipmentIdentificationGuard.isSnapshotItemIdentified(connection, instanceId)) {
+      EquipmentDao.log.warn(
+          "Skipping unidentified equipped item: character={} slot={} instance={}",
           snapshotId, slot, instanceId);
       return Long.MAX_VALUE;
     }
