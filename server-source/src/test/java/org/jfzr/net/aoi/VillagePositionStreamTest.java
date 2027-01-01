@@ -243,11 +243,117 @@ public final class VillagePositionStreamTest {
     }
   }
 
+  private static Session makeTransitionalVillageSession(
+      SessionManager sm, int charId, String stage, String sector) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    channel.freezeTime();
+    Session session = new Session("vps-trans-" + charId, channel, Stage.GAME);
+    session.characterId(charId);
+    session.playerSerial(2000 + charId);
+    session.villageEntry(true);
+    session.currentStage(stage);
+    session.combatSector(sector);
+    session.identityFrameSent(true);
+    session.villageASent(true);
+    sm.add(session);
+    return session;
+  }
+
+  private static void injectRawScenePosition(Session session, float[] rawPos) throws Exception {
+    Field villageField = Session.class.getDeclaredField("village");
+    villageField.setAccessible(true);
+    Object villagePose = villageField.get(session);
+    Field posField = villagePose.getClass().getDeclaredField("scenePosition");
+    posField.setAccessible(true);
+    posField.set(villagePose, rawPos);
+  }
+
+  private static void testTransitionalNullAndNanPeerDoesNotBreakBroadcastAndPromotes()
+      throws Exception {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    VillagePositionStream stream = new VillagePositionStream(
+        sm, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get, 10.0);
+
+    Session alice = makeVillageSession(sm, 1, "TownA", "Square", 0f, 0f, 0f);
+    Session bob = makeVillageSession(sm, 2, "TownA", "Square", 10f, 0f, 0f);
+    Session joiningNull = makeTransitionalVillageSession(sm, 3, "TownA", "Square");
+    Session corruptedNan = makeTransitionalVillageSession(sm, 4, "TownA", "Square");
+    injectRawScenePosition(corruptedNan, new float[] {Float.NaN, 0f, 0f});
+    try {
+      check(joiningNull.scenePosition() == null, "过渡态会话初始 scenePosition 应为 null");
+
+      Packet step1 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {20f, 0f, 0f}, 100);
+      VillageReturnSync.notePosition(alice, step1);
+      int delivered1 = stream.onMovementUplink(alice, step1);
+      check(delivered1 == 1, "存在空坐标与 NaN 过渡态会话时，正常玩家移动应仅向正常观察者广播 1 次");
+      check(rx.containsKey(2) && rx.get(2).size() == 1, "正常观察者 bob 应收到 1 条移动广播");
+      check(!rx.containsKey(3) && !rx.containsKey(4), "未就绪过渡态会话不应收到移动广播");
+
+      // 过渡态会话写入合法坐标后应自动提升入网格并参与双向广播
+      rx.clear();
+      clock.addAndGet(100_000_000L);
+      joiningNull.sceneIdentity(sceneAt(joiningNull.playerSerial(), "TownA", 15f, 0f, 0f));
+      Packet step2 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {35f, 0f, 0f}, 200);
+      VillageReturnSync.notePosition(alice, step2);
+      check(stream.onMovementUplink(alice, step2) == 2, "过渡态会话补齐合法坐标后应自动提升并收到广播");
+      check(rx.containsKey(2) && rx.containsKey(3), "bob 与就绪后的 joiningNull 均应收到广播");
+
+      rx.clear();
+      clock.addAndGet(100_000_000L);
+      Packet joiningStep = VillagePositionStream.encodePositionSync(
+          joiningNull.playerSerial(), new float[] {25f, 0f, 0f}, 250);
+      VillageReturnSync.notePosition(joiningNull, joiningStep);
+      check(stream.onMovementUplink(joiningNull, joiningStep) == 2, "就绪后的 joiningNull 移动应向同村玩家广播");
+      check(rx.containsKey(1) && rx.containsKey(2), "alice 与 bob 均应收到 joiningNull 的移动广播");
+    } finally {
+      closeSessions(alice, bob, joiningNull, corruptedNan);
+    }
+  }
+
+  private static void testIndexedPeerDegradingToNullPositionIsEvictedSafely() throws Exception {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    VillagePositionStream stream = new VillagePositionStream(
+        sm, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get, 10.0);
+
+    Session alice = makeVillageSession(sm, 1, "TownA", "Square", 0f, 0f, 0f);
+    Session bob = makeVillageSession(sm, 2, "TownA", "Square", 10f, 0f, 0f);
+    Session charlie = makeVillageSession(sm, 3, "TownA", "Square", 15f, 0f, 0f);
+    try {
+      Packet step1 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {20f, 0f, 0f}, 100);
+      VillageReturnSync.notePosition(alice, step1);
+      check(stream.onMovementUplink(alice, step1) == 2, "初始三名正常玩家时应广播给 bob 与 charlie");
+
+      // 已入网会话异常退化为空坐标后，应被安全摘除且不影响同村正常广播
+      rx.clear();
+      clock.addAndGet(100_000_000L);
+      injectRawScenePosition(charlie, null);
+      stream.changed(charlie);
+      Packet step2 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {35f, 0f, 0f}, 200);
+      VillageReturnSync.notePosition(alice, step2);
+      check(stream.onMovementUplink(alice, step2) == 1, "退化为空坐标的会话摘除后应仅向 bob 广播");
+      check(rx.containsKey(2) && !rx.containsKey(3), "bob 应收到广播且退化会话不应再收到广播");
+    } finally {
+      closeSessions(alice, bob, charlie);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testFirstPacketTeleportAfterPreHookPollutionRejectedAndRolledBack();
     testTownSwitchFirstPacketTeleportRejectedAndRolledBack();
     testLegitimateFirstPacketBroadcastsNormally();
     testRefreshRejectsOutOfBoundsAndNanWithoutUpdatingFrame();
+    testTransitionalNullAndNanPeerDoesNotBreakBroadcastAndPromotes();
+    testIndexedPeerDegradingToNullPositionIsEvictedSafely();
     System.out.println("PASS: VillagePositionStreamTest");
   }
 }
