@@ -77,6 +77,48 @@ public final class L143PortalAndGraphGuardTest {
         "未知门必须拒绝");
     check(!StagePortals.withinGateReach(null, "S1", "GateStd", 10.0, 20.0, 1.0),
         "空 StageGraph 必须拒绝");
+
+    // 默认容差 5 参重载边界测试
+    double defaultTol = StagePortals.DEFAULT_GATE_REACH_TOLERANCE;
+    check(Double.isFinite(defaultTol) && defaultTol > 0.0,
+        "DEFAULT_GATE_REACH_TOLERANCE 必须为有限正值");
+    check(StagePortals.hasGateGeometry(stage, "S1", "GateStd"),
+        "有效门几何 hasGateGeometry 应返回 true");
+    check(!StagePortals.hasGateGeometry(stage, "S1", "UnknownGate"),
+        "缺门 hasGateGeometry 应返回 false");
+    check(!StagePortals.hasGateGeometry(null, "S1", "GateStd"),
+        "空图 hasGateGeometry 应返回 false");
+
+    check(StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0, 20.0),
+        "默认容差重载：门心坐标应放行");
+    check(StagePortals.withinGateReach(stage, "S1", "GateStd", 12.0, 20.0),
+        "默认容差重载：门半径内坐标应放行");
+    check(StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0 + 3.0 + defaultTol, 20.0),
+        "默认容差重载：恰好位于 radius + DEFAULT_GATE_REACH_TOLERANCE 边缘应放行");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0 + 3.0 + defaultTol + 0.01, 20.0),
+        "默认容差重载：略超容差边缘应拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 100.0, 200.0),
+        "默认容差重载：远距坐标应拒绝");
+
+    check(StagePortals.withinGateReach(stage, "S1", "GateNullRadius", fallback + defaultTol, 0.0),
+        "默认容差重载：缺省半径应按 DEFAULT_GATE_RADIUS + DEFAULT_GATE_REACH_TOLERANCE 放行");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateNullRadius", fallback + defaultTol + 0.01, 0.0),
+        "默认容差重载：缺省半径超出默认容差边缘应拒绝");
+    check(StagePortals.withinGateReach(stage, "S1", "GateZeroRadius", fallback + defaultTol, 0.0),
+        "默认容差重载：零半径应按 DEFAULT_GATE_RADIUS + DEFAULT_GATE_REACH_TOLERANCE 放行");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateNegRadius", 0.0, 0.0),
+        "默认容差重载：负半径门应直接拒绝");
+
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", Double.NaN, 20.0),
+        "默认容差重载：NaN 坐标必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0, Double.NEGATIVE_INFINITY),
+        "默认容差重载：Infinity 坐标必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "UnknownGate", 10.0, 20.0),
+        "默认容差重载：缺门必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "Unknown", "GateStd", 10.0, 20.0),
+        "默认容差重载：缺扇区必须拒绝");
+    check(!StagePortals.withinGateReach(null, "S1", "GateStd", 10.0, 20.0),
+        "默认容差重载：空 StageGraph 必须拒绝");
   }
 
   private static void testStageGraphInvariants() {
