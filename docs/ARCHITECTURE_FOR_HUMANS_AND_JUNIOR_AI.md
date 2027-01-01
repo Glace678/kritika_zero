@@ -35,6 +35,7 @@ SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查�
 ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。
 
 ### CP029：商城时段与真实奖励投递
+商城预检从 CashPurchasePreview 进入，CashOfferAvailability 决定展示或拒绝原因，CashPreviewSession 管理同一事务内的两条商品目录查询。第二条准备失败或后续元数据不可用，已准备的查询也在回滚前关闭。
 商品清单按数值 OID 查询。FeatureStorageLayout 给老库补齐字段以后再建非唯一索引；购买预检仅在同一事务内重复利用已经查过的目录，缺字段的历史库继续如实报错。
 
 SaleSchedule 统一按周几、时段和跨午夜边界判断是否开售。RewardItemCatalog 读取原物品与分页映射，不把 PENDING 或缺失表当作可投放。签到轮盘在同一事务里发金币、入包、写签到日与流水；真实库存或物品不可用时不占用当天次数，修复后可重试。
