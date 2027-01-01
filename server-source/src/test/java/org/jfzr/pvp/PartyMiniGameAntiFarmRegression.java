@@ -50,6 +50,7 @@ public final class PartyMiniGameAntiFarmRegression {
       testFullAfkMaxRoundsZeroReward(dao);
       testMixedManualAndAfkMatch(dao);
       testLobbyReadyTimeoutBroadcastAndCleanup(dao);
+      testTimeoutSettlementWalletHookFailureCleansRoomAndSerials(dao);
       testLegacyRoundLogSchemaUpgrade(tempDir);
       System.out.println(
           "PASS: PartyMiniGameAntiFarmRegression (" + assertions + " assertions passed)");
@@ -73,8 +74,9 @@ public final class PartyMiniGameAntiFarmRegression {
           + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (504, 5004, 0, 0), "
           + "(601, 6001, 0, 0), (602, 6002, 0, 0), (603, 6003, 0, 0), (604, 6004, 0, 0), "
           + "(605, 6005, 0, 0), (606, 6005, 0, 0), (607, 6007, 0, 0), (608, 6008, 0, 0), "
-          + "(609, 6009, 0, 0), (610, 6010, 0, 0), "
-          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0)");
+          + "(609, 6009, 0, 0), (610, 6010, 0, 0), (611, 6011, 0, 0), (612, 6012, 0, 0), "
+          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0), "
+          + "(705, 7005, 0, 0), (706, 7006, 0, 0)");
       st.execute("CREATE TABLE ItemInfo("
           + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
           + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
@@ -638,32 +640,32 @@ public final class PartyMiniGameAntiFarmRegression {
 
   private static void testMixedManualAndAfkMatch(P12WaveStateDao dao) throws Exception {
     long baseMs = UTC_DAY_BASE + 14_000_000L;
-    Session sA = makeSessionWithSerial(605, 6005L, 9605, "MIX605");
-    Session sB = makeSessionWithSerial(606, 6006L, 9606, "MIX606");
+    Session sA = makeSessionWithSerial(611, 6011L, 9611, "MIX611");
+    Session sB = makeSessionWithSerial(612, 6012L, 9612, "MIX612");
     PartyMiniGameService.setClock(() -> baseMs);
     try {
       long matchId = startPacketMatch(dao, sA, sB);
-      PartyMiniGameService.performAction(dao, matchId, 605, 4, baseMs + 1_000L);
-      setBoardPosition(dao, matchId, 606, 23);
+      PartyMiniGameService.performAction(dao, matchId, 611, 4, baseMs + 1_000L);
+      setBoardPosition(dao, matchId, 612, 23);
 
       long bTimeoutMs = baseMs + 1_000L + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
       check(PartyMiniGameService.processTimeouts(dao, bTimeoutMs).turnsAdvanced() == 1,
           "mixed match B turn auto-advanced");
       check(queryLong(dao, "SELECT laps_completed FROM minigame_player WHERE match_id=" + matchId
-          + " AND character_id=606") == 0L, "mixed match AFK B laps_completed stays 0");
+          + " AND character_id=612") == 0L, "mixed match AFK B laps_completed stays 0");
 
       long endMs = baseMs + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
       check(PartyMiniGameService.processTimeouts(dao, endMs).matchesSettled() == 1,
           "mixed match settled on timeout");
       check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
-          + " AND character_id=605 AND is_auto_timeout=0") == 1L, "manual A has is_auto_timeout=0");
+          + " AND character_id=611 AND is_auto_timeout=0") == 1L, "manual A has is_auto_timeout=0");
       check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
-          + " AND character_id=606 AND is_auto_timeout=0") == 0L, "AFK B has 0 manual actions");
+          + " AND character_id=612 AND is_auto_timeout=0") == 0L, "AFK B has 0 manual actions");
       check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
-          + " AND character_id=605") > 0L && goldOf(dao, 605) > 0L, "manual A rewarded normally");
+          + " AND character_id=611") > 0L && goldOf(dao, 611) > 0L, "manual A rewarded normally");
       check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
-          + " AND character_id=606") == 0L && goldOf(dao, 606) == 0L, "AFK B receives 0 gold");
-      check(countActivityRankRows(dao, 605) > 0L && countActivityRankRows(dao, 606) == 0L,
+          + " AND character_id=612") == 0L && goldOf(dao, 612) == 0L, "AFK B receives 0 gold");
+      check(countActivityRankRows(dao, 611) > 0L && countActivityRankRows(dao, 612) == 0L,
           "activity rank written for A and skipped for AFK B");
     } finally {
       PartyMiniGameService.resetClock();
@@ -724,6 +726,47 @@ public final class PartyMiniGameAntiFarmRegression {
           && PartyMiniGameService.resolvePlayerSerial(emptyLobby, 704) == 704,
           "closed lobby clears room sessions and MATCH_PLAYER_SERIALS");
     } finally {
+      PartyMiniGameService.resetPacketSender();
+      PartyMiniGameService.resetClock();
+    }
+  }
+
+  private static void testTimeoutSettlementWalletHookFailureCleansRoomAndSerials(
+      P12WaveStateDao dao) throws Exception {
+    long baseMs = UTC_DAY_BASE + 18_000_000L;
+    Session s1 = makeSessionWithSerial(705, 7005L, 9705, "ERR705");
+    Session s2 = makeSessionWithSerial(706, 7006L, 9706, "ERR706");
+    PartyMiniGameService.setClock(() -> baseMs);
+    PartyMiniGameService.setPacketSender((sess, pkt) -> {});
+    try {
+      long matchId = startPacketMatch(dao, s1, s2);
+      PartyMiniGameService.performAction(dao, matchId, 705, 4, baseMs + 1_000L);
+      check(PartyMiniGameService.hasRoom(matchId)
+          && PartyMiniGameService.roomSessionCount(matchId) == 2
+          && PartyMiniGameService.resolvePlayerSerial(matchId, 705) == 9705
+          && PartyMiniGameService.resolvePlayerSerial(matchId, 706) == 9706,
+          "timeout hook failure test starts with active room and cached serials");
+
+      PartyMiniGameService.setRoomWalletSyncHook((mId, charId, rewardGold) -> {
+        throw new IllegalStateException("simulated wallet sync failure");
+      });
+      long endMs = baseMs + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
+      boolean caught = false;
+      try {
+        PartyMiniGameService.processTimeouts(dao, endMs);
+      } catch (IllegalStateException ex) {
+        caught = "simulated wallet sync failure".equals(ex.getMessage());
+      }
+      check(caught, "roomWalletSyncHook runtime exception propagates to caller");
+      check("ENDED".equals(matchState(dao, matchId)),
+          "match remains ENDED in DB when roomWalletSyncHook fails");
+      check(!PartyMiniGameService.hasRoom(matchId)
+          && PartyMiniGameService.roomSessionCount(matchId) == 0
+          && PartyMiniGameService.resolvePlayerSerial(matchId, 705) == 705
+          && PartyMiniGameService.resolvePlayerSerial(matchId, 706) == 706,
+          "finally cleans ROOM_SESSIONS and MATCH_PLAYER_SERIALS on wallet hook failure");
+    } finally {
+      PartyMiniGameService.setRoomWalletSyncHook(null);
       PartyMiniGameService.resetPacketSender();
       PartyMiniGameService.resetClock();
     }
