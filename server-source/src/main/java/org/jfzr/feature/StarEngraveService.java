@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -315,7 +314,7 @@ public final class StarEngraveService {
       throws SQLException {
     String tabClause =
         StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
-            ? " AND (tab = 0 OR equipped = 1)"
+            ? " AND tab = 0"
             : "";
     String sql =
         "SELECT item_id FROM character_inventory "
@@ -348,7 +347,7 @@ public final class StarEngraveService {
     boolean hasEquipPart = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_EquipPart");
     String predicate;
     if (hasTab && hasEquipPart) {
-      predicate = "(InventoryTab = 'EQUIPMENT_TAB' OR COALESCE(trim(EquipInfo_EquipPart), '') <> '')";
+      predicate = "InventoryTab = 'EQUIPMENT_TAB' AND COALESCE(trim(EquipInfo_EquipPart), '') <> ''";
     } else if (hasTab) {
       predicate = "InventoryTab = 'EQUIPMENT_TAB'";
     } else if (hasEquipPart) {
