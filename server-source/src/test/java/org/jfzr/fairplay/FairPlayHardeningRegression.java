@@ -6,6 +6,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -16,8 +17,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.admin.AdminSupport;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.session.Session;
 
 /**
@@ -39,6 +42,10 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyUnbanInsideActiveWriteTxnWithoutDeadlock();
+    verifyColdRestartUnbanDeletesPersistedRisk();
+    verifyLongViolationWindowResetAndRestartPersistence();
+    verifyLongViolationWindowSurvivesLowRiskEviction();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -459,6 +466,255 @@ public final class FairPlayHardeningRegression {
       check(
           FairPlayRiskRegistry.size(fullDb) == 1,
           "all idle entries including high-risk are evicted after idleTtlMs");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyUnbanInsideActiveWriteTxnWithoutDeadlock() throws Exception {
+    Path dir = Files.createTempDirectory("fp-unban-txn-");
+    Path dbPath = dir.resolve("unban-txn.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    long now = 1_000_000L;
+
+    try (Database db = new Database(dbPath.toString())) {
+      FairPlayEnforcementEngine heldEngine =
+          FairPlayRiskRegistry.engineFor(db, "gm_txn_target", 5001L, policy);
+      Signal heavy = new Signal(Signal.Kind.SPEED, 300, 1800.0, 600.0, false);
+      for (int i = 0; i < 3; i++) {
+        heldEngine.assessMonotonic(5001L, now + i * 1_000L, heavy);
+      }
+      FairPlayRiskRegistry.persist(db, "gm_txn_target", 5001L, heldEngine);
+
+      long banId;
+      try (Connection setupConn = db.open()) {
+        banId =
+            FairPlayBanStore.ban(
+                setupConn, "ACCOUNT", "gm_txn_target", 3600L, "auto_suspend", "system");
+        long rowsBefore =
+            AdminSupport.scalar(
+                setupConn,
+                "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key='gm_txn_target'");
+        check(rowsBefore == 1L, "risk snapshot exists before active WriteTxn unban");
+      }
+
+      long elapsedMs;
+      boolean unbanned;
+      try (Connection txnConn = db.open();
+          WriteTxn txn = WriteTxn.withFiveSecondWait(txnConn)) {
+        long startNs = System.nanoTime();
+        unbanned = FairPlayBanStore.unban(txnConn, banId, "gm");
+        txn.commit();
+        elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+      }
+
+      check(unbanned, "unban inside active WriteTxn returns true");
+      check(
+          elapsedMs < 200L,
+          "unban inside active WriteTxn must not deadlock (<200ms), actual=" + elapsedMs + "ms");
+
+      try (Connection verifyConn = db.open()) {
+        long rowsAfter =
+            AdminSupport.scalar(
+                verifyConn,
+                "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key='gm_txn_target'");
+        check(rowsAfter == 0L, "p9_fairplay_risk_state row deleted atomically inside WriteTxn");
+      }
+
+      long checkAt = now + 5_000L;
+      check(
+          heldEngine.currentScoreSnapshot(checkAt) == 0.0,
+          "held engine score zeroed by active WriteTxn unban");
+      check(
+          !heldEngine.hasActiveViolations(checkAt),
+          "held engine short and long windows cleared by active WriteTxn unban");
+
+      Signal minor = new Signal(Signal.Kind.SPEED, 10, 700.0, 600.0, false);
+      FairPlayEnforcementEngine.Decision postUnban =
+          heldEngine.assessMonotonic(5001L, checkAt, minor);
+      check(
+          postUnban.grade() == FairPlayEnforcementEngine.Grade.PASS
+              && Math.abs(postUnban.score() - 10.0) < 1e-6,
+          "post-unban minor violation stays PASS at score 10.0, got=" + postUnban);
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyColdRestartUnbanDeletesPersistedRisk() throws Exception {
+    Path dir = Files.createTempDirectory("fp-unban-cold-");
+    Path dbPath = dir.resolve("unban-cold.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    long now = 2_000_000L;
+
+    long banId;
+    try (Database db1 = new Database(dbPath.toString())) {
+      FairPlayEnforcementEngine eng =
+          FairPlayRiskRegistry.engineFor(db1, "cold_target", 6001L, policy);
+      eng.assessMonotonic(6001L, now, new Signal(Signal.Kind.SPEED, 300, 1800.0, 600.0, false));
+      FairPlayRiskRegistry.persist(db1, "cold_target", 6001L, eng);
+      try (Connection conn = db1.open()) {
+        banId =
+            FairPlayBanStore.ban(conn, "ACCOUNT", "cold_target", 3600L, "auto_suspend", "system");
+      }
+    }
+
+    // Fresh Database instance where engineFor has never been called (bucket == null).
+    try (Database db2 = new Database(dbPath.toString())) {
+      check(
+          FairPlayBanStore.unban(db2, banId, "gm"),
+          "cold-restart unban(db, banId, actor) succeeds with bucket == null");
+      try (Connection verifyConn = db2.open()) {
+        long rowsAfter =
+            AdminSupport.scalar(
+                verifyConn,
+                "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key='cold_target'");
+        check(rowsAfter == 0L, "cold-restart unban deletes persisted risk row when bucket == null");
+      }
+      FairPlayEnforcementEngine after =
+          FairPlayRiskRegistry.engineFor(db2, "cold_target", 6001L, policy);
+      check(
+          after.currentScoreSnapshot(now + 10_000L) == 0.0
+              && !after.hasActiveViolations(now + 10_000L),
+          "fresh engineFor after cold-restart unban starts with zero score and empty windows");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyLongViolationWindowResetAndRestartPersistence() throws Exception {
+    Path dir = Files.createTempDirectory("fp-long-window-");
+    Path dbPath = dir.resolve("long-window.sqlite");
+    Path legacyDbPath = dir.resolve("legacy-risk.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    Signal heavy = new Signal(Signal.Kind.SPEED, 300, 1800.0, 600.0, false);
+    Signal minor = new Signal(Signal.Kind.SPEED, 10, 700.0, 600.0, false);
+
+    // 1. reset() must clear longViolationWindow so subsequent minor violation stays PASS.
+    FairPlayEnforcementEngine resetEngine = new FairPlayEnforcementEngine(policy);
+    long t0 = 10_000_000L;
+    for (int i = 0; i < 3; i++) {
+      resetEngine.assessMonotonic(7001L, t0 + i * 1_000L, heavy);
+    }
+    resetEngine.reset();
+    FairPlayEnforcementEngine.Decision afterReset =
+        resetEngine.assessMonotonic(7001L, t0 + 10_000L, minor);
+    check(
+        afterReset.grade() == FairPlayEnforcementEngine.Grade.PASS
+            && Math.abs(afterReset.score() - 10.0) < 1e-6,
+        "after engine.reset(), weight=10 violation must be PASS/10.0, got=" + afterReset);
+
+    // 2. Slow violations spanning >15m and <60m persist across restart and still trigger QUARANTINE.
+    Signal medium = new Signal(Signal.Kind.SPEED, 250, 1500.0, 600.0, false);
+    long stepMs = 16L * 60L * 1000L; // 16 minutes (> 15m short window, < 60m long window)
+    try {
+      try (Database db1 = new Database(dbPath.toString())) {
+        FairPlayEnforcementEngine slow =
+            FairPlayRiskRegistry.engineFor(db1, "slow_launderer", 7002L, policy);
+        slow.assessMonotonic(7002L, t0, medium);
+        slow.assessMonotonic(7002L, t0 + stepMs, medium);
+        FairPlayRiskRegistry.persist(db1, "slow_launderer", 7002L, slow);
+      }
+
+      try (Database db2 = new Database(dbPath.toString())) {
+        FairPlayEnforcementEngine restored =
+            FairPlayRiskRegistry.engineFor(db2, "slow_launderer", 7002L, policy);
+        long probeAt = t0 + 2L * stepMs; // 32m after first, 16m after second (short window expired)
+        check(
+            restored.hasActiveViolations(probeAt),
+            "restored engine reports active violations from persisted 60m long window");
+        FairPlayEnforcementEngine.Decision decision =
+            restored.assessMonotonic(7002L, probeAt, minor);
+        check(
+            decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+                || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+            "persisted longViolationWindow triggers QUARANTINE/AUTO_SUSPEND across restart, got="
+                + decision);
+      }
+
+      // 3. Backward-compatible restore from legacy 5-column table without long_violation_window_csv.
+      try (Database legacyDb = new Database(legacyDbPath.toString())) {
+        try (Connection conn = legacyDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TABLE p9_fairplay_risk_state("
+                  + "account_key TEXT PRIMARY KEY,"
+                  + "score REAL NOT NULL,"
+                  + "last_at_ms INTEGER NOT NULL,"
+                  + "violation_window_csv TEXT NOT NULL,"
+                  + "updated_at INTEGER NOT NULL)");
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_fairplay_risk_state"
+                  + "(account_key,score,last_at_ms,violation_window_csv,updated_at) "
+                  + "VALUES('legacy_user',45.0,?,?,'1')",
+              t0,
+              Long.toString(t0));
+        }
+        FairPlayEnforcementEngine legacyRestored =
+            FairPlayRiskRegistry.engineFor(legacyDb, "legacy_user", 7003L, policy);
+        check(
+            Math.abs(legacyRestored.currentScoreSnapshot(t0) - 45.0) < 1e-6,
+            "legacy 5-column p9_fairplay_risk_state restores cleanly without ALTER TABLE");
+        FairPlayRiskRegistry.persist(legacyDb, "legacy_user", 7003L, legacyRestored);
+        try (Connection conn = legacyDb.open()) {
+          long hasCol =
+              AdminSupport.rows(conn, "PRAGMA table_info(p9_fairplay_risk_state)").stream()
+                  .filter(r -> "long_violation_window_csv".equals(r.get("name")))
+                  .count();
+          check(hasCol == 1L, "persist idempotently migrates legacy table to add long window col");
+        }
+      }
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyLongViolationWindowSurvivesLowRiskEviction() throws Exception {
+    Path dir = Files.createTempDirectory("fp-long-evict-");
+    Path dbPath = dir.resolve("long-evict.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    int smallCap = 4;
+    long t0 = 20_000_000L;
+    long afterShortWindow = t0 + 20L * 60L * 1000L; // 20m (> 15m short window, < 60m long window)
+
+    try (Database db = new Database(dbPath.toString())) {
+      FairPlayEnforcementEngine slowCheater =
+          FairPlayRiskRegistry.engineFor(
+              db, "slow_evict_target", 8001L, policy, t0, smallCap, 3_600_000L);
+      slowCheater.assessMonotonic(
+          8001L, t0, new Signal(Signal.Kind.SPEED, 250, 1500.0, 600.0, false));
+
+      check(
+          slowCheater.hasActiveViolations(afterShortWindow),
+          "slow cheater has active violations via 60m long window even after 15m short window expires");
+      check(
+          slowCheater.currentScoreSnapshot(afterShortWindow) < 1e-6,
+          "slow cheater decayed score is near zero after 20m");
+
+      // Fill bucket past smallCap with clean zero-score accounts to trigger evictLowRisk.
+      for (int i = 0; i < 10; i++) {
+        FairPlayEnforcementEngine clean =
+            FairPlayRiskRegistry.engineFor(
+                db,
+                "clean_alt_" + i,
+                9000L + i,
+                policy,
+                afterShortWindow + i,
+                smallCap,
+                3_600_000L);
+        clean.assessMonotonic(9000L + i, afterShortWindow + i, Signal.OK);
+      }
+
+      check(
+          FairPlayRiskRegistry.size(db) == smallCap,
+          "bucket stays bounded at smallCap during low-risk flood");
+      FairPlayEnforcementEngine afterFlood =
+          FairPlayRiskRegistry.engineFor(
+              db, "slow_evict_target", 8001L, policy, afterShortWindow + 100L, smallCap, 3_600_000L);
+      check(
+          afterFlood == slowCheater,
+          "slow cheater with active longViolationWindow is NOT evicted by evictLowRisk");
     } finally {
       deleteTree(dir);
     }
