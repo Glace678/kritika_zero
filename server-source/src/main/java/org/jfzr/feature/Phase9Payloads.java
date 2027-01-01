@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.sql.*;
+import java.time.LocalDateTime;
 import java.util.*;
 import org.jfzr.protocol.*;
 import static org.jfzr.protocol.Phase9Wire.wide;
@@ -72,6 +73,31 @@ final class Phase9Payloads {
 
   private record Redraw(long id, int hash, long until, int count) {}
 
+  private static boolean isAsciiDigits(String value) {
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return !value.isEmpty();
+  }
+
+  private static long parseExpirationMicros(String raw) {
+    if (raw == null) {
+      return 0L;
+    }
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty()) {
+      return 0L;
+    }
+    if (isAsciiDigits(trimmed)) {
+      return Long.parseLong(trimmed);
+    }
+    LocalDateTime parsed = FeaturePackets.parseExpire(trimmed);
+    return parsed == null ? 0L : LoginProtocolCodec.appleMicroseconds(parsed);
+  }
+
   static void redrawn(
       Phase9Endgame phase9Endgame, PacketWriter packetWriter, String key, boolean success)
       throws SQLException {
@@ -86,7 +112,12 @@ final class Phase9Payloads {
         findAccountLoginRedrawCard.setLong(1, phase9Endgame.who);
         try (var rs = findAccountLoginRedrawCard.executeQuery()) {
           while (rs.next()) {
-            rows.add(new Redraw(rs.getLong(1), rs.getInt(2), rs.getLong(3), rs.getInt(4)));
+            rows.add(
+                new Redraw(
+                    rs.getLong(1),
+                    rs.getInt(2),
+                    parseExpirationMicros(rs.getString(3)),
+                    rs.getInt(4)));
           }
         }
       }
