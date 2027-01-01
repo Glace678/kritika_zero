@@ -177,6 +177,46 @@ final class CashShopStore {
       String productId,
       int quantity)
       throws SQLException {
+    insertStorageRewardRowInTx(
+        connection, characterId, fallbackItemRowId, itemId, productId, quantity, null);
+  }
+
+  static long grantStorageRewardInTx(
+      Connection connection,
+      long characterId,
+      long fallbackItemRowId,
+      String itemId,
+      String productId,
+      int quantity,
+      long purchaseLogId)
+      throws SQLException {
+    if (purchaseLogId <= 0L) {
+      throw new BusinessRejectionException("Invalid purchase log binding");
+    }
+    long storageId =
+        insertStorageRewardRowInTx(
+            connection,
+            characterId,
+            fallbackItemRowId,
+            itemId,
+            productId,
+            quantity,
+            purchaseLogId);
+    if (storageId <= 0L) {
+      throw new BusinessRejectionException("Failed to resolve cash storage id");
+    }
+    return storageId;
+  }
+
+  private static long insertStorageRewardRowInTx(
+      Connection connection,
+      long characterId,
+      long fallbackItemRowId,
+      String itemId,
+      String productId,
+      int quantity,
+      Long purchaseLogId)
+      throws SQLException {
     if (characterId <= 0L || itemId == null || itemId.isBlank() || quantity <= 0) {
       throw new BusinessRejectionException("Invalid cash storage reward");
     }
@@ -191,9 +231,13 @@ final class CashShopStore {
     long itemRowId = resolveItemRowId(connection, itemId, fallbackItemRowId);
     int slot = InventoryStorageStore.nextSlotIndex(connection, characterId, "PURCHASE");
     String sql =
-        "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
-            + "status,tab,slot_index,stack_count,purchase_log_id)"
-            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,NULL)";
+        purchaseLogId == null
+            ? "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                + "status,tab,slot_index,stack_count,purchase_log_id)"
+                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,NULL)"
+            : "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                + "status,tab,slot_index,stack_count,purchase_log_id)"
+                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)";
     try (PreparedStatement insertStorage = connection.prepareStatement(sql)) {
       insertStorage.setLong(1, characterId);
       insertStorage.setLong(2, itemRowId);
@@ -201,8 +245,12 @@ final class CashShopStore {
       insertStorage.setString(4, productId);
       insertStorage.setInt(5, slot);
       insertStorage.setInt(6, quantity);
+      if (purchaseLogId != null) {
+        insertStorage.setLong(7, purchaseLogId);
+      }
       insertStorage.executeUpdate();
     }
+    return P12EntitlementTransactions.lastInsertRowId(connection);
   }
 
   private static int readCharacterLevelSafe(Connection connection, long characterId)
@@ -619,6 +667,29 @@ final class CashShopStore {
         "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(
         connection, "cash_purchase_order_meta", "created_at", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  static void insertOrderMetaInTx(
+      Connection connection,
+      long storageId,
+      long purchaseLogId,
+      long accountId,
+      long characterId,
+      String productId,
+      int pricePoint,
+      int cashCost,
+      int boundCost)
+      throws SQLException {
+    insertOrderMeta(
+        connection,
+        storageId,
+        purchaseLogId,
+        accountId,
+        characterId,
+        productId,
+        pricePoint,
+        cashCost,
+        boundCost);
   }
 
   private static void insertOrderMeta(
