@@ -8,13 +8,11 @@ package org.jfzr.combat;
 
 import org.jfzr.game.PlayerStatusCalculator;
 
-import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
 
 final class ZenithImpact {
-  private static final double MIN_DAMAGE_PLUS_RATE = -0.99;
   record Result(
       double power,
       double skill,
@@ -132,17 +130,7 @@ final class ZenithImpact {
         || Double.isNaN(effective)) {
       return PlayerStatusCalculator.zenithPower(stats);
     }
-    double clampedRate = Math.max(MIN_DAMAGE_PLUS_RATE, rate);
-    double adjusted = base * (1 + clampedRate) + tier + plus;
-    if (Double.isFinite(adjusted) && adjusted > 0) {
-      Map<String, Double> safeStats = new HashMap<>(stats);
-      safeStats.put("DamagePlusRate", clampedRate);
-      return PlayerStatusCalculator.zenithPower(safeStats);
-    }
-    if (adjusted == Double.POSITIVE_INFINITY || Double.isNaN(adjusted)) {
-      return PlayerStatusCalculator.zenithPower(stats);
-    }
-    return Math.max(Double.MIN_NORMAL, base * (1 + MIN_DAMAGE_PLUS_RATE));
+    return 0.0;
   }
 
   static Result evaluate(FormulaTables tables, Actor source, Actor target, Attack attack, double draw) {
