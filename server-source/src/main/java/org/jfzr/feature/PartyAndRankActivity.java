@@ -193,37 +193,37 @@ public final class PartyAndRankActivity {
 
   private static ActivityRankEntry loadMyActivityRank(
       Connection conn, String activityId, int characterId) throws SQLException {
-    String selfSql =
-        "SELECT actor_name,score,updated_at FROM p12_activity_rank "
-            + "WHERE activity_id=? AND character_id=?";
-    String name;
-    long score;
-    long updatedAt;
-    try (PreparedStatement ps = conn.prepareStatement(selfSql)) {
+    String sql =
+        """
+        WITH self AS (
+          SELECT character_id, actor_name, score, updated_at
+          FROM p12_activity_rank
+          WHERE activity_id = ? AND character_id = ?
+        )
+        SELECT self.actor_name,
+               self.score,
+               self.updated_at,
+               (SELECT COUNT(*) + 1
+                  FROM p12_activity_rank other
+                 WHERE other.activity_id = ?
+                   AND other.character_id <> self.character_id
+                   AND (other.score > self.score
+                        OR (other.score = self.score
+                            AND (other.updated_at < self.updated_at
+                                 OR (other.updated_at = self.updated_at
+                                     AND other.character_id < self.character_id))))) AS rank
+        FROM self
+        """;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, activityId);
       ps.setInt(2, characterId);
+      ps.setString(3, activityId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
-        name = rs.getString(1);
-        score = rs.getLong(2);
-        updatedAt = rs.getLong(3);
-      }
-    }
-    String rankSql =
-        "SELECT COUNT(*) + 1 FROM p12_activity_rank WHERE activity_id=? AND ("
-            + "score > ? OR (score = ? AND (updated_at < ? OR (updated_at = ? AND character_id < ?))))";
-    try (PreparedStatement ps = conn.prepareStatement(rankSql)) {
-      ps.setString(1, activityId);
-      ps.setLong(2, score);
-      ps.setLong(3, score);
-      ps.setLong(4, updatedAt);
-      ps.setLong(5, updatedAt);
-      ps.setInt(6, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        int rank = rs.next() ? rs.getInt(1) : 1;
-        return new ActivityRankEntry(rank, characterId, name, score, updatedAt);
+        return new ActivityRankEntry(
+            rs.getInt(4), characterId, rs.getString(1), rs.getLong(2), rs.getLong(3));
       }
     }
   }
