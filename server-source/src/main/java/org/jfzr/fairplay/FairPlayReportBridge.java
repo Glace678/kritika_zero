@@ -53,6 +53,9 @@ public final class FairPlayReportBridge {
   public static final String TELEMETRY_SAMPLING_ALIAS_PROP = "jfzr.fairplay.telemetrySampling";
   public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
+  private static final long WARP_BUDGET_WINDOW_MS = 10_000L;
+  private static final int WARP_BUDGET_MAX_RESETS = 12;
+  private static final int WARP_BUDGET_RING_CAPACITY = 16;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
       new MotionFilter.Dynamics(32.0, 0.0, 10.0);
   private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
@@ -159,6 +162,26 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static final class WarpBudgetWindow {
+    private final long[] timestamps = new long[WARP_BUDGET_RING_CAPACITY];
+    private int head;
+    private int size;
+
+    boolean tryConsume(long nowMs) {
+      while (size > 0 && nowMs - timestamps[head] > WARP_BUDGET_WINDOW_MS) {
+        head = (head + 1) % timestamps.length;
+        size--;
+      }
+      if (size >= WARP_BUDGET_MAX_RESETS) {
+        return false;
+      }
+      int tail = (head + size) % timestamps.length;
+      timestamps[tail] = nowMs;
+      size++;
+      return true;
+    }
+  }
+
   private static final class CharacterEconomyState {
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     long lastServerMs;
@@ -176,6 +199,7 @@ public final class FairPlayReportBridge {
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
     final RecoveryWindow healWindow = new RecoveryWindow();
     final RecoveryWindow mpWindow = new RecoveryWindow();
+    final WarpBudgetWindow warpBudget = new WarpBudgetWindow();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
@@ -538,7 +562,17 @@ public final class FairPlayReportBridge {
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
         if (state.telemetry != null) {
-          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+          if (state.warpBudget.tryConsume(nowMs)) {
+            resyncTelemetryState(
+                state, scaleToTelemetryMeters(vec), Math.max(1L, nowMs) * 1_000_000L);
+          } else {
+            state.highRisk = true;
+            state.telemetryAnomalyCount++;
+            log.warn(
+                "[fairplay] warp telemetry resync budget exceeded (count={}, windowMs={})",
+                state.telemetryAnomalyCount,
+                WARP_BUDGET_WINDOW_MS);
+          }
         }
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
@@ -589,7 +623,9 @@ public final class FairPlayReportBridge {
           state.highRisk = true;
         }
         if (telemetrySamplingEnabled() || state.highRisk) {
-          Signal telemetrySignal = samplePositionTelemetry(session, state, vec, nowMs);
+          Signal telemetrySignal =
+              samplePositionTelemetry(
+                  session, state, vec, nowMs, authority, transition, signal.allowedEvent());
           if (!telemetrySignal.allowedEvent() && signal.allowedEvent()) {
             signal = telemetrySignal;
             state.highRisk = true;
@@ -1477,14 +1513,24 @@ public final class FairPlayReportBridge {
     return anomaly;
   }
 
+  private static Vec scaleToTelemetryMeters(Vec worldPos) {
+    return worldPos.scale(TELEMETRY_POSITION_SCALE);
+  }
+
   private static Signal samplePositionTelemetry(
-      Session session, SessionState state, Vec pos, long serverMs) {
+      Session session,
+      SessionState state,
+      Vec pos,
+      long serverMs,
+      MovementConsistencyValidator.Authority authority,
+      MovementConsistencyValidator.Transition transition,
+      boolean allowedEvent) {
     long nowMs = Math.max(1L, serverMs);
     long nowNanos = nowMs * 1_000_000L;
     long eventNanos = nowNanos;
     long receiptNanos = nowNanos;
     try {
-      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
+      Vec scaledPos = scaleToTelemetryMeters(pos);
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1499,6 +1545,9 @@ public final class FairPlayReportBridge {
         }
         archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
+      } else if (transition == MovementConsistencyValidator.Transition.BLINK && allowedEvent) {
+        resyncTelemetryState(state, scaledPos, nowNanos);
+        return Signal.OK;
       } else if (state.telemetryLastEventNanos <= 0L
           || (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
         resyncTelemetryState(state, scaledPos, nowNanos);
@@ -1509,15 +1558,17 @@ public final class FairPlayReportBridge {
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
           new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
-      state.telemetry.observeMotionOnly(frame);
+      MovementConsistencyValidator.Authority activeAuthority =
+          authority != null ? authority : DEFAULT_AUTHORITY;
+      double authorizedSpeedLimit = activeAuthority.limit() * TELEMETRY_POSITION_SCALE;
+      state.telemetry.observeMotionOnly(frame, authorizedSpeedLimit);
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
       return Signal.OK;
     } catch (ArithmeticException ex) {
-      double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
       state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
       state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
-      recordExtremeMotion(state, intervalSec, 0.0, 0.0, ex);
+      recordExtremeMotionOnly(state, ex);
       return recordTelemetryArithmeticAnomaly(state, ex);
     } catch (IllegalArgumentException ex) {
       state.telemetryAnomalyCount++;
@@ -1705,6 +1756,19 @@ public final class FairPlayReportBridge {
     return state.mobilityTransition == null
         ? MovementConsistencyValidator.Transition.NONE
         : state.mobilityTransition;
+  }
+
+  private static void recordExtremeMotionOnly(SessionState state, ArithmeticException ex) {
+    state.highRisk = true;
+    long count = ++state.telemetryExtremeJumps;
+    if (state.telemetry != null
+        && state.telemetry.monitor().observations() < SequentialMonitor.HORIZON) {
+      state.telemetry.monitor().addExtremeMotionOnly(defaultCalibration().profession());
+    }
+    if (count == 1L || count == 10L || count % 50L == 0L) {
+      log.warn(
+          "[fairplay] extreme motion rejected by EKF (count={}): {}", count, ex.getMessage());
+    }
   }
 
   private static void recordExtremeMotion(

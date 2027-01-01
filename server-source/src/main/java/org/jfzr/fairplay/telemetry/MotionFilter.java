@@ -21,6 +21,9 @@ public final class MotionFilter {
   public static final long MAX_SEQUENCE_GAP = 65_536L;
   private static final double MAX_POSTERIOR_SPEED = 1e6;
   private static final double MAX_CONTINUOUS_STEP_SECONDS = 10.0;
+  private static final double INITIAL_POSITION_VARIANCE = 1e-4;
+  private static final double INITIAL_VELOCITY_VARIANCE = 4.0;
+  private static final double MAX_ADAPTIVE_NOISE_DENSITY = 1e5;
 
   public record Dynamics(double accelerationBound, double drag, double noiseDensity) {
     public Dynamics {
@@ -77,15 +80,15 @@ public final class MotionFilter {
       return Math.min(xx, pivot);
     }
 
-    Axis predict(double dt, double input, Dynamics dynamics) {
-      double dragSpeed = dynamics.drag() * Math.abs(speed);
+    Axis predict(double dt, double input, double drag, double noiseDensity) {
+      double dragSpeed = drag * Math.abs(speed);
       double denom = 1.0 + dt * dragSpeed;
       double predictedSpeed = (speed + dt * input) / denom;
       double predictedPosition = position + 0.5 * dt * (speed + predictedSpeed);
       // Semi-implicit drag keeps jv in (0, 1] and matches the exact linear model when drag == 0.
       double jv = 1.0 / (denom * denom);
       double jx = 0.5 * dt * (1.0 + jv);
-      double noise = dynamics.noiseDensity() * dt;
+      double noise = noiseDensity * dt;
       // Integrating white acceleration preserves its position-speed correlation.
       double varianceX = xx + jx * (2 * xv + jx * vv) + noise * dt * dt / 3;
       double cross = jv * (xv + jx * vv) + noise * dt / 2;
@@ -135,13 +138,24 @@ public final class MotionFilter {
     dynamics = model;
     previousNanos = epochNanos;
     for (int axis = 0; axis < axes.length; axis++) {
-      axes[axis] = new Axis(origin.at(axis), initialVelocity.at(axis), 1e-12, 0.0, 1e-12);
+      axes[axis] =
+          new Axis(
+              origin.at(axis),
+              initialVelocity.at(axis),
+              INITIAL_POSITION_VARIANCE,
+              0.0,
+              INITIAL_VELOCITY_VARIANCE);
     }
+  }
+
+  public long previousNanos() {
+    return previousNanos;
   }
 
   private void reanchor(Vec origin, long eventNanos, long receipt, long seq) {
     for (int axis = 0; axis < axes.length; axis++) {
-      axes[axis] = new Axis(origin.at(axis), 0.0, 1e-12, 0.0, 1e-12);
+      axes[axis] =
+          new Axis(origin.at(axis), 0.0, INITIAL_POSITION_VARIANCE, 0.0, INITIAL_VELOCITY_VARIANCE);
     }
     previousNanos = eventNanos;
     receiptNanos = receipt;
@@ -153,6 +167,46 @@ public final class MotionFilter {
    * continuous step limit re-anchor filter kinematics without discarding monitor evidence.
    */
   public Optional<Innovation> observe(Frame frame) {
+    return observeInternal(frame, 0.0);
+  }
+
+  /**
+   * Observes a frame with bounded maneuver-aware process noise scaling strictly gated by the
+   * server-authorized speed limit (m/s). Displacements exceeding {@code authorizedSpeedLimit} never
+   * receive noise relaxation.
+   */
+  public Optional<Innovation> observe(Frame frame, double authorizedSpeedLimit) {
+    if (!Double.isFinite(authorizedSpeedLimit) || authorizedSpeedLimit < 0.0) {
+      throw new IllegalArgumentException("Invalid authorized speed limit");
+    }
+    return observeInternal(frame, authorizedSpeedLimit);
+  }
+
+  private double resolveNoiseDensity(Frame frame, double dt, double authorizedSpeedLimit) {
+    double baseNoise = dynamics.noiseDensity();
+    if (authorizedSpeedLimit <= 0.0) {
+      return baseNoise;
+    }
+    double dx = frame.measured().x() - axes[0].position();
+    double dy = frame.measured().y() - axes[1].position();
+    double dz = frame.measured().z() - axes[2].position();
+    double stepSpeed = Math.sqrt(dx * dx + dy * dy + dz * dz) / dt;
+    if (!Double.isFinite(stepSpeed) || stepSpeed > authorizedSpeedLimit) {
+      return baseNoise;
+    }
+    double dvx = dx / dt - axes[0].speed();
+    double dvy = dy / dt - axes[1].speed();
+    double dvz = dz / dt - axes[2].speed();
+    double deltaV = Math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz);
+    if (!Double.isFinite(deltaV)) {
+      return baseNoise;
+    }
+    double boundedDeltaV = Math.min(deltaV, 2.0 * authorizedSpeedLimit);
+    double adaptive = (boundedDeltaV * boundedDeltaV) / dt;
+    return Math.min(MAX_ADAPTIVE_NOISE_DENSITY, Math.max(baseNoise, adaptive));
+  }
+
+  private Optional<Innovation> observeInternal(Frame frame, double authorizedSpeedLimit) {
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
@@ -179,11 +233,13 @@ public final class MotionFilter {
       return Optional.empty();
     }
     double variance = frame.variance(skipped);
+    double noiseDensity = resolveNoiseDensity(frame, dt, authorizedSpeedLimit);
     double distance = 0;
     double smallest = Double.POSITIVE_INFINITY;
     Axis[] proposed = new Axis[3];
     for (int index = 0; index < proposed.length; index++) {
-      Axis forecast = axes[index].predict(dt, frame.acceleration().at(index), dynamics);
+      Axis forecast =
+          axes[index].predict(dt, frame.acceleration().at(index), dynamics.drag(), noiseDensity);
       double residual = frame.measured().at(index) - forecast.position();
       distance += residual * residual / (forecast.xx() + variance);
       proposed[index] = forecast.joseph(residual, variance);
