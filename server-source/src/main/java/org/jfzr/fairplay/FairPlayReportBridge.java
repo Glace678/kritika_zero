@@ -103,6 +103,7 @@ public final class FairPlayReportBridge {
       CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
+  private static final Set<String> HIGH_RISK_ACCOUNTS = ConcurrentHashMap.newKeySet();
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final int POLICY_READ_MAX_ATTEMPTS = 3;
@@ -320,6 +321,9 @@ public final class FairPlayReportBridge {
     if (removed == null) {
       return;
     }
+    if (removed.highRisk) {
+      rememberHighRiskAccount(session);
+    }
     ObservationStream stream;
     int observations;
     boolean reviewed;
@@ -366,7 +370,11 @@ public final class FairPlayReportBridge {
       return false;
     }
     SessionState state = STATES.get(sessionKey(session));
-    return state != null && state.highRisk;
+    if (state != null && state.highRisk) {
+      return true;
+    }
+    String key = highRiskAccountKey(session);
+    return key != null && HIGH_RISK_ACCOUNTS.contains(key);
   }
 
   public static void clearHighRisk(Session session) {
@@ -377,6 +385,31 @@ public final class FairPlayReportBridge {
     if (state != null) {
       state.highRisk = false;
     }
+    String key = highRiskAccountKey(session);
+    if (key != null) {
+      HIGH_RISK_ACCOUNTS.remove(key);
+    }
+  }
+
+  private static void rememberHighRiskAccount(Session session) {
+    String key = highRiskAccountKey(session);
+    if (key != null && HIGH_RISK_ACCOUNTS.size() < STATE_MAX_ENTRIES) {
+      HIGH_RISK_ACCOUNTS.add(key);
+    }
+  }
+
+  private static String highRiskAccountKey(Session session) {
+    if (session == null) {
+      return null;
+    }
+    if (session.accountId() > 0L) {
+      return "aid:" + session.accountId();
+    }
+    String account = session.account();
+    if (account != null && !account.isBlank()) {
+      return "acc:" + account.trim().toLowerCase(java.util.Locale.ROOT);
+    }
+    return null;
   }
 
   public static Signal lastSignal(Session session) {
@@ -1296,6 +1329,7 @@ public final class FairPlayReportBridge {
     }
     try {
       state.highRisk = true;
+      rememberHighRiskAccount(session);
       long owner = ownerOf(session);
       long nowMs;
       synchronized (state) {
@@ -1456,6 +1490,7 @@ public final class FairPlayReportBridge {
     if (issuer == null) {
       return;
     }
+    rememberHighRiskAccount(session);
     try {
       issuer.accept(session);
     } catch (RuntimeException failure) {

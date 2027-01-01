@@ -169,7 +169,7 @@ public final class L054_CaptchaGateGuard {
       return true;
     }
     return FairPlayReportBridge.isHighRisk(session)
-        || P12EventSessionService.hasPendingCaptcha(session.characterId());
+        || P12EventSessionService.hasPendingCaptcha(session);
   }
 
   public static boolean isPendingAccount(long accountId) {
@@ -195,7 +195,7 @@ public final class L054_CaptchaGateGuard {
     AccountCaptchaState state = key == null ? null : PENDING.get(key);
     boolean externalPending =
         FairPlayReportBridge.isHighRisk(session)
-            || P12EventSessionService.hasPendingCaptcha(session.characterId());
+            || P12EventSessionService.hasPendingCaptcha(session);
     if (state == null && !externalPending) {
       return new GateDecision(true, Action.ALLOW_NO_PENDING, "no_pending_captcha", false);
     }

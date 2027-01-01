@@ -88,6 +88,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
   private final AtomicLong sceneBlockedHits = new AtomicLong();
   private final AtomicLong loadingGateViolations = new AtomicLong();
+  private final AtomicLong captchaBlockedHits = new AtomicLong();
   private final OpcodeRateLimiter isolatedLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unregisteredLogLimiter =
@@ -101,6 +102,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final OpcodeRateLimiter unroutedDetailLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter nonOwnerLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter captchaGateLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   static final int NOTICE_LIST_TAG = 960289610;
   static final int QUEST_STATE_FIELD_TAG = 57287;
@@ -921,6 +924,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(session);
       return false;
     }
+    if (blockIfCaptchaPending(session, packet, target)) {
+      return !session.isRevoked();
+    }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
           "[Game] blocked pre-character packet route={} op={} session={} account={}",
@@ -1188,6 +1194,38 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
     session.revoke();
     closeChannelQuietly(session);
+  }
+
+  private boolean blockIfCaptchaPending(
+      Session session, Packet packet, Target<GameHandler> target) {
+    var decision =
+        org.jfzr.redteam.guards.L054_CaptchaGateGuard.evaluate(session, packet.opcode());
+    if (decision.allowed()) {
+      return false;
+    }
+    long hits = this.captchaBlockedHits.incrementAndGet();
+    if (this.captchaGateLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[FairPlay] blocked packet pending captcha route={} op={} action={} reason={} session={} account={} charId={} hits={}",
+          target.name(),
+          packet.opcodeHex(),
+          decision.action(),
+          decision.reason(),
+          sessionId(session),
+          sessionAccount(session),
+          session == null ? -1 : session.characterId(),
+          hits);
+    }
+    if (decision.reissueChallenge()) {
+      boolean reissued =
+          org.jfzr.feature.P12EventSessionService.reissueCaptchaChallenge(this.ctx, session);
+      if (!reissued && session != null) {
+        session.revoke();
+        closeChannelQuietly(session);
+      }
+    }
+    return true;
   }
 
   private void recordLoadingGateBlocked(

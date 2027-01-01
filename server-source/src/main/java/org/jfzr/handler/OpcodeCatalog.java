@@ -204,6 +204,7 @@ final class OpcodeCatalog {
           OP_SORT_SELECT_SLOT,
           OP_GATEWAY_COMMAND,
           OP_LOGOFF,
+          org.jfzr.feature.P12EventSessionService.OP_VALIDATE_CAPTCHA,
           0x80EA -> true;
       default -> false;
     };
