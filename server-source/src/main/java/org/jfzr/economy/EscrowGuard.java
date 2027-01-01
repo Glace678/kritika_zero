@@ -43,7 +43,7 @@ public final class EscrowGuard {
     return List.copyOf(sources);
   }
 
-  private static List<String> collectActiveNonMailEscrowSources(
+  private static ArrayList<String> collectActiveNonMailEscrowSources(
       Connection conn, long characterId) throws SQLException {
     Objects.requireNonNull(conn, "connection");
     if (characterId <= 0L) {
@@ -86,7 +86,7 @@ public final class EscrowGuard {
     checkSingleKey(conn, "p8_bank_item",
         "SELECT 1 FROM p8_bank_item WHERE owner_id=? AND category=0 LIMIT 1",
         characterId, sources);
-    return List.copyOf(sources);
+    return sources;
   }
 
   private static boolean hasActiveP12TradeEscrow(Connection conn, long characterId)
