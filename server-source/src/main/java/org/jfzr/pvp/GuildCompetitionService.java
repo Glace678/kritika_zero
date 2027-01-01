@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -129,6 +130,12 @@ final class GuildCompetitionService {
   private static void handleStartStage(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     StartStageRequest req = GuildCompetitionWire.parseStartStageRequest(body);
+    String stageId = req.stageId() == null ? "" : req.stageId().trim();
+    if (req.roundNo() < 1 || req.roundNo() > GuildCompetitionStore.HARD_MAX_ROUNDS
+        || stageId.isEmpty()) {
+      overrides.put("Result", RESULT_NOT_APPLIED);
+      return;
+    }
     long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);
@@ -138,9 +145,14 @@ final class GuildCompetitionService {
       if (actor.novice()) {
         return RESULT_NOVICE_GUILD;
       }
+      int maxRounds = GuildCompetitionStore.readMaxRounds(conn);
+      Set<String> allowedStages = GuildCompetitionStore.readAllowedStages(conn);
+      if (req.roundNo() > maxRounds || !allowedStages.contains(stageId)) {
+        return RESULT_NOT_APPLIED;
+      }
       boolean started = GuildCompetitionStore.recordStageAttempt(
           conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId(),
-          req.roundNo(), req.stageId());
+          req.roundNo(), stageId);
       if (started) {
         syncedGuildId[0] = actor.guildId();
       }
