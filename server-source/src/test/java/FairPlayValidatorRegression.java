@@ -886,6 +886,27 @@ public final class FairPlayValidatorRegression {
         cdValidator.cast(2, 1840L, 500L, 10L, 80L).kind() == COOLDOWN,
         "Case 3C 连续提前 80ms 被锚定就绪时间拦截");
 
+    // withJitterBudget(120ms) 下 5 参显式 jitterToleranceMs 收紧不被 120ms 遮蔽
+    var budgetValidator = CombatConsistencyValidator.withJitterBudget(500L);
+    check(
+        budgetValidator.cast(3, 1000L, 500L, 10L, 0L).allowedEvent(),
+        "Case 3C withJitterBudget tol=0 首次施法通过");
+    check(
+        budgetValidator.cast(3, 1380L, 500L, 10L, 0L).kind() == COOLDOWN,
+        "Case 3C withJitterBudget tol=0 拒绝早放 120ms");
+    check(
+        budgetValidator.cast(4, 1000L, 500L, 10L, 80L).allowedEvent(),
+        "Case 3C withJitterBudget tol=80 首次施法通过");
+    check(
+        budgetValidator.cast(4, 1400L, 500L, 10L, 80L).kind() == COOLDOWN,
+        "Case 3C withJitterBudget tol=80 拒绝早放 100ms（不被 120ms 遮蔽）");
+    check(
+        budgetValidator.cast(4, 1420L, 500L, 10L, 80L).allowedEvent(),
+        "Case 3C withJitterBudget tol=80 放行早放 80ms");
+    check(
+        budgetValidator.cast(5, 1000L, 0L, 10L, 80L).allowedEvent(),
+        "Case 3C withJitterBudget cooldown=0 边界正常");
+
     // 端到端验证：开启 -Djfzr.p9.fairplayEnforce=true 下，500ms 冷却两次提前 ~20ms 到达不触发封禁
     Path dir = Files.createTempDirectory("p9-case3c-jitter-");
     Path dbPath = dir.resolve("jitter.sqlite");

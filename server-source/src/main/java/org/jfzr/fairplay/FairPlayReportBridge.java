@@ -101,12 +101,12 @@ public final class FairPlayReportBridge {
   private static final Object CHAR_ECONOMY_LOCK = new Object();
   private static final Map<Database, ConcurrentHashMap<Long, CharacterEconomyState>>
       CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
-  private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
-      new ConcurrentHashMap<>();
+  private static final Map<Database, Consumer<Session>> CAPTCHA_ISSUERS =
+      Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final int POLICY_READ_MAX_ATTEMPTS = 3;
-  static final int STATE_MAX_ENTRIES = 16_384;
+  static final int STATE_MAX_ENTRIES = MAX_STATES;
   private static final long STATE_CLEANUP_INTERVAL_MS = 60L * 1000L;
   private static final AtomicLong LAST_STATE_CLEANUP_MS = new AtomicLong();
   private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
@@ -186,7 +186,6 @@ public final class FairPlayReportBridge {
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
-    volatile long lastAccessMs;
     volatile long lastTouchMs;
     volatile WeakReference<Session> sessionRef;
     MovementConsistencyValidator.Transition mobilityTransition =
@@ -201,7 +200,6 @@ public final class FairPlayReportBridge {
     volatile long lastMovementViolationMs = 0L;
 
     SessionState(long nowMs) {
-      this.lastAccessMs = nowMs;
       this.lastTouchMs = nowMs;
     }
 
@@ -210,7 +208,6 @@ public final class FairPlayReportBridge {
     }
 
     void touch(Session session, long nowMs) {
-      this.lastAccessMs = nowMs;
       this.lastTouchMs = nowMs;
       if (session != null) {
         WeakReference<Session> ref = this.sessionRef;
@@ -232,12 +229,6 @@ public final class FairPlayReportBridge {
       return session.channel() != null && !session.channel().isOpen();
     }
   }
-
-  private record MonitorCandidate(
-      SequentialMonitor monitor, boolean review, double minP, int maxStat, boolean highRisk) {}
-
-  private record StateEvictCandidate(
-      String key, SessionState state, boolean highRisk, long lastAccessMs) {}
 
   private FairPlayReportBridge() {}
 
@@ -1196,25 +1187,6 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static MonitorCandidate snapshotMonitorCandidate(SessionState state) {
-    synchronized (state) {
-      if (state.telemetry == null) {
-        return null;
-      }
-      SequentialMonitor monitor = state.telemetry.monitor();
-      if (monitor.observations() <= 0) {
-        return null;
-      }
-      double minP = 1.0;
-      int maxStat = Integer.MIN_VALUE;
-      for (SequentialMonitor.Trace trace : monitor.traces()) {
-        minP = Math.min(minP, trace.p());
-        maxStat = Math.max(maxStat, Math.max(trace.wald(), trace.page()));
-      }
-      return new MonitorCandidate(monitor, monitor.review(), minP, maxStat, state.highRisk);
-    }
-  }
-
   private static Signal evaluateHeal(
       Session session, SessionState state, long nowMs, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
@@ -1358,13 +1330,6 @@ public final class FairPlayReportBridge {
             failure.getMessage());
       }
       SessionObservations.add(db, decision);
-    }
-  }
-
-  private static void revokeAndClose(Session session) {
-    session.revoke();
-    if (session.channel() != null) {
-      session.channel().close();
     }
   }
 
@@ -1633,23 +1598,6 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static void collectActiveMonitorSnapshots(
-      Set<SequentialMonitor> seen,
-      List<List<SequentialMonitor.Trace>> reviewed,
-      List<List<SequentialMonitor.Trace>> normal) {
-    for (SessionState state : STATES.values()) {
-      synchronized (state) {
-        if (state.telemetry == null) {
-          continue;
-        }
-        SequentialMonitor monitor = state.telemetry.monitor();
-        if (monitor.observations() > 0 && seen.add(monitor)) {
-          (monitor.review() ? reviewed : normal).add(monitor.traces());
-        }
-      }
-    }
-  }
-
   private static void collectRetainedMonitorSnapshots(
       long nowMs,
       Set<SequentialMonitor> seen,
@@ -1811,18 +1759,22 @@ public final class FairPlayReportBridge {
     double quarantine = Double.NaN;
     double suspend = Double.NaN;
     for (int attempt = 0; attempt < POLICY_READ_MAX_ATTEMPTS; attempt++) {
+      Map<String, Double> snapshot;
       try {
-        observe = ServerTuning.factor(db, "observe");
-        correct = ServerTuning.factor(db, "correct");
-        quarantine = ServerTuning.factor(db, "quarantine");
-        suspend = ServerTuning.factor(db, "suspend");
+        snapshot = ServerTuning.snapshot(db);
+        if (snapshot == null) {
+          continue;
+        }
+        observe = snapshot.getOrDefault("observe", 30.0);
+        correct = snapshot.getOrDefault("correct", 60.0);
+        quarantine = snapshot.getOrDefault("quarantine", 85.0);
+        suspend = snapshot.getOrDefault("suspend", 100.0);
       } catch (Exception ex) {
         log.warn("[fairplay] policy threshold read error on attempt {}: {}", attempt + 1, ex.getMessage());
         continue;
       }
       if (isValidPolicyThresholds(observe, correct, quarantine, suspend)) {
-        FairPlayEnforcementEngine.Policy policy =
-            new FairPlayEnforcementEngine.Policy(observe, correct, quarantine, suspend, 30000);
+        FairPlayEnforcementEngine.Policy policy = policyFromSnapshot(snapshot);
         LAST_VALID_POLICIES.put(db, policy);
         return policy;
       }
@@ -2034,7 +1986,6 @@ public final class FairPlayReportBridge {
   static void touchStateForTest(Session session, long touchMs) {
     SessionState state = STATES.get(sessionKey(session));
     if (state != null) {
-      state.lastAccessMs = touchMs;
       state.lastTouchMs = touchMs;
     }
   }

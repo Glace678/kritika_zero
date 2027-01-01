@@ -1,6 +1,7 @@
 package org.jfzr.fairplay;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -39,6 +40,7 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyCaptchaIssuersWeakReferenceAndUnbind();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -105,6 +107,19 @@ public final class FairPlayHardeningRegression {
                               && p.quarantine() < p.suspend()
                               && p.suspend() <= 1000,
                           "policy strictly monotonic under concurrency: " + p);
+                      boolean isLow =
+                          p.watch() == 10.0
+                              && p.correct() == 20.0
+                              && p.quarantine() == 30.0
+                              && p.suspend() == 40.0;
+                      boolean isHigh =
+                          p.watch() == 50.0
+                              && p.correct() == 60.0
+                              && p.quarantine() == 70.0
+                              && p.suspend() == 80.0;
+                      check(
+                          isLow || isHigh,
+                          "policyFor atomic snapshot must not tear across updates: " + p);
                     }
                   } catch (Throwable t) {
                     errors.add(t);
@@ -153,6 +168,46 @@ public final class FairPlayHardeningRegression {
     } finally {
       deleteTree(dir);
     }
+  }
+
+  private static void verifyCaptchaIssuersWeakReferenceAndUnbind() throws Exception {
+    Field issuersField = FairPlayReportBridge.class.getDeclaredField("CAPTCHA_ISSUERS");
+    issuersField.setAccessible(true);
+    Map<?, ?> issuers = (Map<?, ?>) issuersField.get(null);
+
+    // db == null must be a safe no-op.
+    FairPlayReportBridge.bindCaptchaIssuer(null, s -> {});
+
+    Path dir = Files.createTempDirectory("fp-captcha-weak-");
+    try {
+      // Explicit unbind removes mapping.
+      try (Database unbindDb = new Database(dir.resolve("unbind.sqlite").toString())) {
+        FairPlayReportBridge.bindCaptchaIssuer(unbindDb, s -> {});
+        check(issuers.containsKey(unbindDb), "CAPTCHA_ISSUERS registers active Database");
+        FairPlayReportBridge.bindCaptchaIssuer(unbindDb, null);
+        check(!issuers.containsKey(unbindDb), "bindCaptchaIssuer(db, null) removes mapping");
+      }
+
+      // Released closed Database is not strongly retained by CAPTCHA_ISSUERS.
+      WeakReference<Database> weakDb = bindAndCloseEphemeralDb(dir.resolve("ephemeral.sqlite"));
+      for (int i = 0; i < 60 && weakDb.get() != null; i++) {
+        System.gc();
+        Thread.sleep(20L);
+      }
+      check(
+          weakDb.get() == null,
+          "CAPTCHA_ISSUERS must not strongly retain closed/released Database");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static WeakReference<Database> bindAndCloseEphemeralDb(Path dbPath) {
+    Database db = new Database(dbPath.toString());
+    FairPlayReportBridge.bindCaptchaIssuer(db, s -> {});
+    WeakReference<Database> ref = new WeakReference<>(db);
+    db.close();
+    return ref;
   }
 
   private static void verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure()
