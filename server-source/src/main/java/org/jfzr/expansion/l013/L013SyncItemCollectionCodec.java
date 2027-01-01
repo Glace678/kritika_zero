@@ -1,7 +1,7 @@
-// 【模块职责】按 0x9FB5 (40885) 线缆结构编码/解码图鉴已登记状态与收藏高亮标记，并约束单包体积。
-// 【上下游】只读 p4_account_collection 与 p9_book；输出标准 S2C 0x9FB5 帧供登录/切角同步管线发送。
-// 【线程模型与不变量】无状态只读编码；往返解码零字节偏差，每个分片包体严格不超过 maxPacketBytes。
-// 【修改后的验证入口】编译 server-source/build.py 后运行 org.jfzr.expansion.L013BookmarkAndSyncTest。
+// 【模块职责】按 0x9FB5 (40885) 统一 map<wstring,u32> 状态位掩码编码/解码图鉴登记与收藏标记，并约束单包体积。
+// 【上下游】只读 p4_account_collection 与 p9_book；输出与 L020TitleCollectionCodec 逐字节兼容的 S2C 0x9FB5 帧。
+// 【线程模型与不变量】无状态只读编码；确定性排序、往返零字节偏差，每个分片包体严格不超过 maxPacketBytes。
+// 【修改后的验证入口】编译 server-source/build.py 后运行 L013BookmarkAndSyncTest 与 L013WireSafetyTest。
 
 package org.jfzr.expansion.l013;
 
@@ -31,10 +31,11 @@ public final class L013SyncItemCollectionCodec {
   public static final int OPCODE = 0x9FB5; // 40885
   public static final int FIELD_TAG_ITEM_COLLECTION_LIST = 46418;
   public static final int MAP_TYPE_TAG = P12BinaryWireCodec.MAP_TYPE_TAG; // 52878
-  public static final int VALUE_TYPE_TAG = OpcodeHash.hash16("Apple::ItemCollectionInfo");
+  public static final int FLAG_REGISTERED = 0x1;
+  public static final int FLAG_BOOKMARKED = 0x2;
   public static final int DEFAULT_MAX_PACKET_BYTES = 32768;
   private static final int MAP_HEADER_BYTES = 8; // u16 fieldTag + u16 typeTag + u32 count
-  private static final int ENTRY_VALUE_HEADER_BYTES = 4; // u16 item_second_N + u16 VALUE_TYPE_TAG
+  private static final int STATUS_MASK_BYTES = 4; // u32 bitmask (bit0=registered, bit1=bookmarked)
 
   public record ItemCollectionEntry(
       String storageKey,
@@ -57,9 +58,24 @@ public final class L013SyncItemCollectionCodec {
       return new ItemCollectionEntry(
           key, cleanCategory, cleanId, OpcodeHash.hash(cleanId), registered, bookmarked);
     }
+
+    public long statusMask() {
+      return toStatusMask(registered, bookmarked);
+    }
   }
 
   private L013SyncItemCollectionCodec() {}
+
+  public static long toStatusMask(boolean registered, boolean bookmarked) {
+    long mask = 0L;
+    if (registered) {
+      mask |= FLAG_REGISTERED;
+    }
+    if (bookmarked) {
+      mask |= FLAG_BOOKMARKED;
+    }
+    return mask;
+  }
 
   public static List<ItemCollectionEntry> loadForAccount(Database db, long accountId)
       throws SQLException {
@@ -82,6 +98,10 @@ public final class L013SyncItemCollectionCodec {
     return encode(loadForAccount(db, accountId), DEFAULT_MAX_PACKET_BYTES);
   }
 
+  public static List<Packet> buildPackets(Database db, long accountId) throws SQLException {
+    return buildPackets(db, accountId, DEFAULT_MAX_PACKET_BYTES);
+  }
+
   public static List<Packet> buildPackets(Database db, long accountId, int maxPacketBytes)
       throws SQLException {
     return encodeChunked(loadForAccount(db, accountId), maxPacketBytes);
@@ -94,21 +114,23 @@ public final class L013SyncItemCollectionCodec {
   public static Packet encode(List<ItemCollectionEntry> entries, int maxPacketBytes) {
     Objects.requireNonNull(entries, "entries");
     validateMaxPacketBytes(maxPacketBytes);
-    List<Map.Entry<byte[], byte[]>> wireEntries = new ArrayList<>(entries.size());
-    for (ItemCollectionEntry entry : entries) {
+    List<ItemCollectionEntry> sorted = sortEntries(entries);
+    List<Map.Entry<byte[], byte[]>> wireEntries = new ArrayList<>(sorted.size());
+    for (ItemCollectionEntry entry : sorted) {
       wireEntries.add(serializeEntry(entry));
     }
     Packet packet =
         P12BinaryWireCodec.encodeS2c(
-            OPCODE,
-            Map.of(
-                "ItemCollectionList",
-                ContainerPayload.mapOf(wireEntries, 0, VALUE_TYPE_TAG)));
+            OPCODE, Map.of("ItemCollectionList", ContainerPayload.mapOf(wireEntries)));
     if (packet.bodyLength() > maxPacketBytes) {
       throw new IllegalArgumentException(
           "0x9FB5 packet size " + packet.bodyLength() + " exceeds limit " + maxPacketBytes);
     }
     return packet;
+  }
+
+  public static List<Packet> encodeChunked(List<ItemCollectionEntry> entries) {
+    return encodeChunked(entries, DEFAULT_MAX_PACKET_BYTES);
   }
 
   public static List<Packet> encodeChunked(List<ItemCollectionEntry> entries, int maxPacketBytes) {
@@ -117,10 +139,11 @@ public final class L013SyncItemCollectionCodec {
     if (entries.isEmpty()) {
       return List.of(encode(List.of(), maxPacketBytes));
     }
+    List<ItemCollectionEntry> sorted = sortEntries(entries);
     List<Packet> packets = new ArrayList<>();
     List<ItemCollectionEntry> current = new ArrayList<>();
     int currentBytes = MAP_HEADER_BYTES;
-    for (ItemCollectionEntry entry : entries) {
+    for (ItemCollectionEntry entry : sorted) {
       int entryBytes = encodedEntryBytes(entry);
       if (MAP_HEADER_BYTES + entryBytes > maxPacketBytes) {
         throw new IllegalArgumentException(
@@ -163,7 +186,7 @@ public final class L013SyncItemCollectionCodec {
     }
     List<ItemCollectionEntry> out = new ArrayList<>((int) count);
     for (int index = 0; index < count; index++) {
-      out.add(readEntry(reader, index));
+      out.add(readEntry(reader));
     }
     if (reader.remaining() != 0) {
       throw new IllegalArgumentException(
@@ -172,47 +195,39 @@ public final class L013SyncItemCollectionCodec {
     return List.copyOf(out);
   }
 
-  private static ItemCollectionEntry readEntry(PacketReader reader, int index) {
-    String storageKey = QuestCodec.readString(reader);
-    int valTag = reader.u16();
-    int valType = reader.u16();
-    if (valTag != P12BinaryWireCodec.mapValueTag16(index) || valType != VALUE_TYPE_TAG) {
-      throw new IllegalArgumentException(
-          "Invalid 0x9FB5 entry tag at index " + index + ": " + valTag + "/" + valType);
+  private static List<ItemCollectionEntry> sortEntries(List<ItemCollectionEntry> entries) {
+    List<ItemCollectionEntry> sorted = new ArrayList<>(entries.size());
+    for (ItemCollectionEntry entry : entries) {
+      sorted.add(Objects.requireNonNull(entry, "entry"));
     }
-    long hash = reader.u32();
-    boolean registered = readFlag(reader, "registered");
-    boolean bookmarked = readFlag(reader, "bookmarked");
-    String category = QuestCodec.readString(reader);
-    String collectionId = QuestCodec.readString(reader);
-    return new ItemCollectionEntry(
-        storageKey, category, collectionId, hash, registered, bookmarked);
+    sorted.sort(Comparator.comparing(ItemCollectionEntry::storageKey));
+    return sorted;
   }
 
-  private static boolean readFlag(PacketReader reader, String field) {
-    int raw = reader.u8();
-    if (raw > 1) {
-      throw new IllegalArgumentException("Invalid boolean byte for " + field + ": " + raw);
+  private static ItemCollectionEntry readEntry(PacketReader reader) {
+    String storageKey = QuestCodec.readString(reader);
+    long statusMask = reader.u32();
+    boolean registered = (statusMask & FLAG_REGISTERED) != 0L;
+    boolean bookmarked = (statusMask & FLAG_BOOKMARKED) != 0L;
+    String category = "";
+    String collectionId = storageKey;
+    int sep = storageKey.indexOf(':');
+    if (sep > 0 && sep < storageKey.length() - 1) {
+      category = storageKey.substring(0, sep);
+      collectionId = storageKey.substring(sep + 1);
     }
-    return raw == 1;
+    return new ItemCollectionEntry(
+        storageKey, category, collectionId, OpcodeHash.hash(collectionId), registered, bookmarked);
   }
 
   private static Map.Entry<byte[], byte[]> serializeEntry(ItemCollectionEntry entry) {
     byte[] keyBytes = RoleListBuilder.wstr(entry.storageKey());
-    byte[] valueBytes =
-        new PacketWriter()
-            .u32(entry.collectionIdHash())
-            .u8(entry.registered() ? 1 : 0)
-            .u8(entry.bookmarked() ? 1 : 0)
-            .bytes(RoleListBuilder.wstr(entry.category()))
-            .bytes(RoleListBuilder.wstr(entry.collectionId()))
-            .toByteArray();
+    byte[] valueBytes = new PacketWriter().u32(entry.statusMask()).toByteArray();
     return new AbstractMap.SimpleImmutableEntry<>(keyBytes, valueBytes);
   }
 
   private static int encodedEntryBytes(ItemCollectionEntry entry) {
-    Map.Entry<byte[], byte[]> pair = serializeEntry(entry);
-    return pair.getKey().length + ENTRY_VALUE_HEADER_BYTES + pair.getValue().length;
+    return RoleListBuilder.wstr(entry.storageKey()).length + STATUS_MASK_BYTES;
   }
 
   private static void validateMaxPacketBytes(int maxPacketBytes) {

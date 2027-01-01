@@ -319,47 +319,64 @@ public final class L013BookmarkAndSyncTest {
   }
 
   private static void testPartialCrest0xA78D(Database db) throws Exception {
-    // P08: 0xA78D must contain non-empty CrestInfos with enhance/growth state
-    Packet packet =
+    // Default mode: uncertified Apple::CrestInfo is gated off -> safe empty CrestInfos map
+    System.clearProperty(L013PartialCrestSnapshotBuilder.PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT);
+    Packet safePacket =
         L013PartialCrestSnapshotBuilder.buildPacket(db, 1L, 101L, "l013_acc", "HeroOne");
-    check(packet.opcode() == 0xA78D, "0xA78D opcode");
-    check(
-        packet.bodyLength() <= L013PartialCrestSnapshotBuilder.DEFAULT_MAX_PACKET_BYTES,
-        "0xA78D bounded size");
+    check(safePacket.opcode() == 0xA78D, "0xA78D safe default opcode");
+    L013PartialCrestSnapshotBuilder.Snapshot safeDecoded =
+        L013PartialCrestSnapshotBuilder.decode(safePacket);
+    check("l013_acc".equals(safeDecoded.accountId()), "0xA78D safe AccountId");
+    check("HeroOne".equals(safeDecoded.playerId()), "0xA78D safe PlayerId");
+    check(safeDecoded.crestInfos().isEmpty(), "0xA78D default mode emits empty CrestInfos");
 
-    L013PartialCrestSnapshotBuilder.Snapshot decoded =
-        L013PartialCrestSnapshotBuilder.decode(packet);
-    check("l013_acc".equals(decoded.accountId()), "0xA78D AccountId");
-    check("HeroOne".equals(decoded.playerId()), "0xA78D PlayerId");
-    check(decoded.crestInfos().size() == 2, "0xA78D non-empty CrestInfos size=2");
-
-    CrestInfo alpha = decoded.crestInfos().get(0);
-    CrestInfo beta = decoded.crestInfos().get(1);
-    check(
-        "Crest_Alpha".equals(alpha.crestId())
-            && alpha.unlockCount() == 1
-            && alpha.enhanceLevel() == 7
-            && alpha.growthStage() == 3,
-        "Crest_Alpha state");
-    check(
-        "Crest_Beta".equals(beta.crestId())
-            && beta.unlockCount() == 1
-            && beta.enhanceLevel() == 4
-            && beta.growthStage() == 0,
-        "Crest_Beta state");
-
-    // 0-byte deviation roundtrip
-    Packet reencoded = L013PartialCrestSnapshotBuilder.encode(decoded);
-    check(Arrays.equals(packet.body(), reencoded.body()), "0xA78D 0-byte roundtrip");
-
-    // Packet size bound enforcement
-    boolean rejectedOversize = false;
+    // Gated mode: explicit opt-in encodes CrestInfos with enhance/growth state
+    System.setProperty(
+        L013PartialCrestSnapshotBuilder.PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT, "true");
     try {
-      L013PartialCrestSnapshotBuilder.encode(decoded, 40);
-    } catch (IllegalArgumentException expected) {
-      rejectedOversize = true;
+      Packet packet =
+          L013PartialCrestSnapshotBuilder.buildPacket(db, 1L, 101L, "l013_acc", "HeroOne");
+      check(packet.opcode() == 0xA78D, "0xA78D opcode");
+      check(
+          packet.bodyLength() <= L013PartialCrestSnapshotBuilder.DEFAULT_MAX_PACKET_BYTES,
+          "0xA78D bounded size");
+
+      L013PartialCrestSnapshotBuilder.Snapshot decoded =
+          L013PartialCrestSnapshotBuilder.decode(packet);
+      check("l013_acc".equals(decoded.accountId()), "0xA78D AccountId");
+      check("HeroOne".equals(decoded.playerId()), "0xA78D PlayerId");
+      check(decoded.crestInfos().size() == 2, "0xA78D non-empty CrestInfos size=2");
+
+      CrestInfo alpha = decoded.crestInfos().get(0);
+      CrestInfo beta = decoded.crestInfos().get(1);
+      check(
+          "Crest_Alpha".equals(alpha.crestId())
+              && alpha.unlockCount() == 1
+              && alpha.enhanceLevel() == 7
+              && alpha.growthStage() == 3,
+          "Crest_Alpha state");
+      check(
+          "Crest_Beta".equals(beta.crestId())
+              && beta.unlockCount() == 1
+              && beta.enhanceLevel() == 4
+              && beta.growthStage() == 0,
+          "Crest_Beta state");
+
+      // 0-byte deviation roundtrip
+      Packet reencoded = L013PartialCrestSnapshotBuilder.encode(decoded);
+      check(Arrays.equals(packet.body(), reencoded.body()), "0xA78D 0-byte roundtrip");
+
+      // Packet size bound enforcement
+      boolean rejectedOversize = false;
+      try {
+        L013PartialCrestSnapshotBuilder.encode(decoded, 40);
+      } catch (IllegalArgumentException expected) {
+        rejectedOversize = true;
+      }
+      check(rejectedOversize, "0xA78D rejects packet exceeding maxPacketBytes");
+    } finally {
+      System.clearProperty(L013PartialCrestSnapshotBuilder.PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT);
     }
-    check(rejectedOversize, "0xA78D rejects packet exceeding maxPacketBytes");
   }
 
   private static void testCrossLoginAndCharacterSwitch(Path dbPath) throws Exception {
@@ -377,16 +394,23 @@ public final class L013BookmarkAndSyncTest {
       check(bookmarkedKeys.size() == 46, "all 46 remaining bookmarks survive relogin");
       check(findCollection(items, "PET:Pet_100") != null, "registered collection survives relogin");
 
-      // Alt character 102 on same account still sees account-wide Crest_Alpha from p4_account_collection
-      Packet altCrestPacket =
-          L013PartialCrestSnapshotBuilder.buildPacket(reloginDb, 1L, 102L, "l013_acc", "HeroAlt");
-      L013PartialCrestSnapshotBuilder.Snapshot altSnap =
-          L013PartialCrestSnapshotBuilder.decode(altCrestPacket);
-      check("HeroAlt".equals(altSnap.playerId()), "alt character name");
-      check(
-          altSnap.crestInfos().size() == 1
-              && "Crest_Alpha".equals(altSnap.crestInfos().get(0).crestId()),
-          "alt character receives account-unlocked Crest_Alpha");
+      // Alt character 102 on same account still sees account-wide Crest_Alpha when gated mode is on
+      System.setProperty(
+          L013PartialCrestSnapshotBuilder.PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT, "true");
+      try {
+        Packet altCrestPacket =
+            L013PartialCrestSnapshotBuilder.buildPacket(
+                reloginDb, 1L, 102L, "l013_acc", "HeroAlt");
+        L013PartialCrestSnapshotBuilder.Snapshot altSnap =
+            L013PartialCrestSnapshotBuilder.decode(altCrestPacket);
+        check("HeroAlt".equals(altSnap.playerId()), "alt character name");
+        check(
+            altSnap.crestInfos().size() == 1
+                && "Crest_Alpha".equals(altSnap.crestInfos().get(0).crestId()),
+            "alt character receives account-unlocked Crest_Alpha");
+      } finally {
+        System.clearProperty(L013PartialCrestSnapshotBuilder.PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT);
+      }
     }
   }
 

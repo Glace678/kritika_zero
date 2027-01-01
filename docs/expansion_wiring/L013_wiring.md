@@ -109,9 +109,10 @@
 - `server-source/src/main/java/org/jfzr/expansion/l013/L013BookmarkGuardHandler.java`
   - 负责 `0x12A6` (`MarkingItemCollection`) 静态目录校验、跨分类前缀隔离（`CATEGORY:id`）、单账号上限封顶（默认 `50` 条）、滑动窗口频控（默认 `30 req / 1000ms`）与取消标记幂等释放名额。
 - `server-source/src/main/java/org/jfzr/expansion/l013/L013SyncItemCollectionCodec.java`
-  - 依据 `opcodes.csv:994` 与 `p12_s2c_catalog.tsv:227` (`40885`, `ItemCollectionList|map|46418|52878`) 编码/解码 `0x9FB5` (`SyncItemCollectionInfo`)，合并 `p4_account_collection` 与 `p9_book` 并强制单包体积上限（默认 `32768` 字节，支持分片）。
+  - 依据 `opcodes.csv:994` 与 `p12_s2c_catalog.tsv:227` (`40885`, `ItemCollectionList|map|46418|52878`) 编码/解码 `0x9FB5` (`SyncItemCollectionInfo`)；**已与 `L020TitleCollectionCodec.encodeSyncItemCollectionInfo` 统一为 `map<wstring,u32>` 逐字节兼容线格式**（key 为图鉴存储键，value 为状态位掩码 `bit0=registered`、`bit1=bookmarked`，移除未经原生导出的 5 字段 `Apple::ItemCollectionInfo` 伪造结构体），保留确定性排序与单包 `32768B` 自动分片 (`encodeChunked` / `buildPackets`)。
 - `server-source/src/main/java/org/jfzr/expansion/l013/L013PartialCrestSnapshotBuilder.java`
-  - 依据 `native_structured_schema.xml:49` 与 `p12_s2c_catalog.tsv:23` (`42893`, `CrestInfos|map|58990|52878`, `PetStorageInfos|array|33899|14652`)，只读 `p9_traits` 与 `p4_account_collection` 构建非空 `0xA78D` (`PartialListPlayersCrestInfos`) 快照。
+  - 依据 `native_structured_schema.xml:49`（`Apple::CrestInfo` writer `007e4220` 标注为 `unsupported`）与 `p12_s2c_catalog.tsv:23` (`42893`, `CrestInfos|map|58990|52878`, `PetStorageInfos|array|33899|14652`) 构建 `0xA78D` (`PartialListPlayersCrestInfos`) 快照。
+  - **原生安全门控**：引入系统属性 `jfzr.l013.crestSnapshot.allowUncertifiedNativeStruct`（**默认 `false`**）。默认模式下仅编码 `AccountId`/`PlayerId` 与空 `CrestInfos` map（与 `RolePartialNativeCodec` 逐字节对齐，严禁向真实原生客户端发送未认证 `Apple::CrestInfo` 结构体）；显式开启门控后可通过 `encodeChunked(Snapshot, maxBodyBytes)`（默认上限 `32768`）将 600+ 条纹章自动拆分为多帧合法 `0xA78D` 包，单条超限时安全跳过并记录日志，不抛出未捕获 `IllegalArgumentException`。
 
 ## 2. 次日 2 行挂载点
 
@@ -132,7 +133,7 @@ case 0x12A6:
 
 ### 2.2 登录/切角同步管线挂载（`RoleBusinessFrames.java` & 登录下发处）
 
-1. **`0xA78D` (`42893`) 替换空壳输出** — 在 `RoleBusinessFrames.byOpcode(Snapshot, int)`（约 L113-133）新增 2 行分支：
+1. **`0xA78D` (`42893`) 原生安全快照与分片下发** — 在 `RoleBusinessFrames.byOpcode(Snapshot, int)`（约 L113-133）默认输出与 `RolePartialNativeCodec` 对齐的安全空 `CrestInfos`；若未来完成 `0x007e4220` 原生逆向认证并显式开启 `-Djfzr.l013.crestSnapshot.allowUncertifiedNativeStruct=true`，应调用 `buildPackets` 按 `32768B` 分片下发：
 
 ```java
 } else if (byOpcodeIndex == org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder.OPCODE) {
@@ -141,7 +142,7 @@ case 0x12A6:
       inputSnapshot.account, inputSnapshot.character.name());
 ```
 
-2. **`0x9FB5` (`40885`) 登录/切角全量同步推送** — 在角色进入世界 / 切角完成后的登录同步下发点（如 `SessionGatewayRouter` 角色快照下发后）追加 2 行：
+2. **`0x9FB5` (`40885`) 登录/切角全量同步推送（与 L020 统一线格式）** — 在角色进入世界 / 切角完成后的登录同步下发点（如 `SessionGatewayRouter` 角色快照下发后）追加 2 行：
 
 ```java
 for (Packet syncFrame : org.jfzr.expansion.l013.L013SyncItemCollectionCodec.buildPackets(
@@ -158,9 +159,12 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 javac --release 21 -encoding UTF-8 \
   -cp "server-source/build/server.jar:app/lib/*" \
   -d server-source/build/test-classes \
-  server-source/src/test/java/org/jfzr/expansion/L013BookmarkAndSyncTest.java
+  server-source/src/test/java/org/jfzr/expansion/L013BookmarkAndSyncTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L013WireSafetyTest.java
 java -Xmx256m -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
   org.jfzr.expansion.L013BookmarkAndSyncTest
+java -Xmx256m -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L013WireSafetyTest
 ```
 
 ---

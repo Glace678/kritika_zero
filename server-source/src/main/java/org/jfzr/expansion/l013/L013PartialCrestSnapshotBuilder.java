@@ -1,7 +1,7 @@
-// 【模块职责】依据 native_structured_schema.xml:49 与 0xA78D (42893) 定义构建非空 CrestInfos 快照并支持严格解码。
-// 【上下游】只读 p9_traits 与 p4_account_collection；输出标准 S2C 0xA78D 帧替代空数组占位。
-// 【线程模型与不变量】严格只读、无状态；编码包体受 maxPacketBytes 上限约束，往返解码零字节偏差。
-// 【修改后的验证入口】编译 server-source/build.py 后运行 org.jfzr.expansion.L013BookmarkAndSyncTest。
+// 【模块职责】依据 native_structured_schema.xml:49 与 0xA78D (42893) 构建原生安全门控与 32KiB 分片纹章快照。
+// 【上下游】只读 p9_traits 与 p4_account_collection；默认输出与 RolePartialNativeCodec 对齐的空 CrestInfos，显式开启门控后支持分片编码。
+// 【线程模型与不变量】严格只读、无状态；默认不向真实客户端发送未认证 Apple::CrestInfo，分片每帧严格不超过 maxBodyBytes。
+// 【修改后的验证入口】编译 server-source/build.py 后运行 L013BookmarkAndSyncTest 与 L013WireSafetyTest。
 
 package org.jfzr.expansion.l013;
 
@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.logging.Logger;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.OpcodeHash;
@@ -28,6 +29,10 @@ import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleListBuilder;
 
 public final class L013PartialCrestSnapshotBuilder {
+  private static final Logger LOG =
+      Logger.getLogger(L013PartialCrestSnapshotBuilder.class.getName());
+  public static final String PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT =
+      "jfzr.l013.crestSnapshot.allowUncertifiedNativeStruct";
   public static final int OPCODE = 0xA78D; // 42893
   public static final int FIELD_TAG_CREST_INFOS = 58990;
   public static final int FIELD_TAG_PET_STORAGE_INFOS = 33899;
@@ -35,6 +40,9 @@ public final class L013PartialCrestSnapshotBuilder {
   public static final int ARRAY_TYPE_TAG = P12BinaryWireCodec.ARRAY_TYPE_TAG; // 14652
   public static final int CREST_INFO_TYPE_TAG = OpcodeHash.hash16("Apple::CrestInfo");
   public static final int DEFAULT_MAX_PACKET_BYTES = 32768;
+  private static final int MAX_WIRE_BODY_BYTES = 65500;
+  private static final int EMPTY_CONTAINERS_BYTES = 16; // 8B CrestInfos header + 8B PetStorageInfos
+  private static final int ENTRY_VALUE_HEADER_BYTES = 4; // u16 item_second_N + u16 CREST_INFO_TYPE_TAG
 
   public record CrestInfo(String crestId, int unlockCount, int enhanceLevel, int growthStage) {
     public CrestInfo {
@@ -57,6 +65,10 @@ public final class L013PartialCrestSnapshotBuilder {
   }
 
   private L013PartialCrestSnapshotBuilder() {}
+
+  public static boolean isUncertifiedNativeStructAllowed() {
+    return Boolean.getBoolean(PROP_ALLOW_UNCERTIFIED_NATIVE_STRUCT);
+  }
 
   public static List<CrestInfo> loadCrestInfos(Database db, long accountId, long characterId)
       throws SQLException {
@@ -95,30 +107,135 @@ public final class L013PartialCrestSnapshotBuilder {
     return encode(new Snapshot(accountName, playerName, crestInfos), maxPacketBytes);
   }
 
+  public static List<Packet> buildPackets(
+      Database db, long accountId, long characterId, String accountName, String playerName)
+      throws SQLException {
+    return buildPackets(
+        db, accountId, characterId, accountName, playerName, DEFAULT_MAX_PACKET_BYTES);
+  }
+
+  public static List<Packet> buildPackets(
+      Database db,
+      long accountId,
+      long characterId,
+      String accountName,
+      String playerName,
+      int maxBodyBytes)
+      throws SQLException {
+    List<CrestInfo> crestInfos = loadCrestInfos(db, accountId, characterId);
+    return encodeChunked(new Snapshot(accountName, playerName, crestInfos), maxBodyBytes);
+  }
+
   public static Packet encode(Snapshot snapshot) {
     return encode(snapshot, DEFAULT_MAX_PACKET_BYTES);
   }
 
   public static Packet encode(Snapshot snapshot, int maxPacketBytes) {
     Objects.requireNonNull(snapshot, "snapshot");
-    if (maxPacketBytes < 32 || maxPacketBytes > 65500) {
+    if (maxPacketBytes < 32 || maxPacketBytes > MAX_WIRE_BODY_BYTES) {
       throw new IllegalArgumentException("Invalid maxPacketBytes: " + maxPacketBytes);
     }
-    List<Map.Entry<byte[], byte[]>> mapEntries = new ArrayList<>(snapshot.crestInfos().size());
-    for (CrestInfo info : snapshot.crestInfos()) {
-      mapEntries.add(serializeCrestEntry(info));
+    List<Map.Entry<byte[], byte[]>> mapEntries = List.of();
+    if (isUncertifiedNativeStructAllowed() && !snapshot.crestInfos().isEmpty()) {
+      mapEntries = new ArrayList<>(snapshot.crestInfos().size());
+      for (CrestInfo info : snapshot.crestInfos()) {
+        mapEntries.add(serializeCrestEntry(info));
+      }
     }
-    Map<String, Object> overrides = new LinkedHashMap<>();
-    overrides.put("AccountId", snapshot.accountId());
-    overrides.put("PlayerId", snapshot.playerId());
-    overrides.put("CrestInfos", ContainerPayload.mapOf(mapEntries, 0, CREST_INFO_TYPE_TAG));
-    overrides.put("PetStorageInfos", ContainerPayload.arrayOf(List.of(), 0));
-    Packet packet = P12BinaryWireCodec.encodeS2c(OPCODE, overrides);
+    Packet packet = encodeFrame(snapshot.accountId(), snapshot.playerId(), mapEntries);
     if (packet.bodyLength() > maxPacketBytes) {
       throw new IllegalArgumentException(
           "0xA78D packet size " + packet.bodyLength() + " exceeds limit " + maxPacketBytes);
     }
     return packet;
+  }
+
+  public static List<Packet> encodeChunked(Snapshot snapshot) {
+    return encodeChunked(snapshot, DEFAULT_MAX_PACKET_BYTES);
+  }
+
+  public static List<Packet> encodeChunked(Snapshot snapshot, int maxBodyBytes) {
+    Objects.requireNonNull(snapshot, "snapshot");
+    int effectiveLimit = normalizeChunkLimit(maxBodyBytes);
+    if (!isUncertifiedNativeStructAllowed() || snapshot.crestInfos().isEmpty()) {
+      return List.of(encodeFrame(snapshot.accountId(), snapshot.playerId(), List.of()));
+    }
+    int fixedOverhead = fixedFrameOverhead(snapshot.accountId(), snapshot.playerId());
+    if (fixedOverhead > effectiveLimit) {
+      LOG.warning(
+          "0xA78D frame header ("
+              + fixedOverhead
+              + "B) exceeds maxBodyBytes="
+              + effectiveLimit
+              + "; emitting safe empty CrestInfos");
+      return List.of(encodeFrame(snapshot.accountId(), snapshot.playerId(), List.of()));
+    }
+    return splitIntoChunks(snapshot, fixedOverhead, effectiveLimit);
+  }
+
+  private static List<Packet> splitIntoChunks(
+      Snapshot snapshot, int fixedOverhead, int effectiveLimit) {
+    List<Packet> packets = new ArrayList<>();
+    List<Map.Entry<byte[], byte[]>> current = new ArrayList<>();
+    int currentBytes = fixedOverhead;
+    for (CrestInfo info : snapshot.crestInfos()) {
+      Map.Entry<byte[], byte[]> wireEntry = serializeCrestEntry(info);
+      int entryBytes =
+          wireEntry.getKey().length + ENTRY_VALUE_HEADER_BYTES + wireEntry.getValue().length;
+      if (fixedOverhead + entryBytes > effectiveLimit) {
+        LOG.warning(
+            "Skipping oversized 0xA78D CrestInfo id="
+                + info.crestId()
+                + " bytes="
+                + entryBytes
+                + " limit="
+                + effectiveLimit);
+        continue;
+      }
+      if (!current.isEmpty() && currentBytes + entryBytes > effectiveLimit) {
+        packets.add(encodeFrame(snapshot.accountId(), snapshot.playerId(), current));
+        current.clear();
+        currentBytes = fixedOverhead;
+      }
+      current.add(wireEntry);
+      currentBytes += entryBytes;
+    }
+    if (!current.isEmpty() || packets.isEmpty()) {
+      packets.add(encodeFrame(snapshot.accountId(), snapshot.playerId(), current));
+    }
+    return List.copyOf(packets);
+  }
+
+  private static int normalizeChunkLimit(int maxBodyBytes) {
+    if (maxBodyBytes <= 0) {
+      LOG.warning(
+          "Invalid 0xA78D maxBodyBytes="
+              + maxBodyBytes
+              + "; falling back to "
+              + DEFAULT_MAX_PACKET_BYTES);
+      return DEFAULT_MAX_PACKET_BYTES;
+    }
+    return Math.min(maxBodyBytes, MAX_WIRE_BODY_BYTES);
+  }
+
+  private static int fixedFrameOverhead(String accountId, String playerId) {
+    return RoleListBuilder.wstr(accountId).length
+        + RoleListBuilder.wstr(playerId).length
+        + EMPTY_CONTAINERS_BYTES;
+  }
+
+  private static Packet encodeFrame(
+      String accountId, String playerId, List<Map.Entry<byte[], byte[]>> mapEntries) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    overrides.put("AccountId", accountId);
+    overrides.put("PlayerId", playerId);
+    if (mapEntries.isEmpty()) {
+      overrides.put("CrestInfos", ContainerPayload.mapOf(List.of()));
+    } else {
+      overrides.put("CrestInfos", ContainerPayload.mapOf(mapEntries, 0, CREST_INFO_TYPE_TAG));
+    }
+    overrides.put("PetStorageInfos", ContainerPayload.arrayOf(List.of(), 0));
+    return P12BinaryWireCodec.encodeS2c(OPCODE, overrides);
   }
 
   public static Snapshot decode(Packet packet) {
