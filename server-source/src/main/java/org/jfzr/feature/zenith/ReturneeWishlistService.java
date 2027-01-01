@@ -384,7 +384,7 @@ public final class ReturneeWishlistService {
       throws SQLException {
     return inWriteTxn(conn, () -> {
       ensureSchema(conn);
-      rejectSameTargetThresholdDowngrade(conn, characterId, targetItemId, threshold);
+      validateWishlistUpsertPreconditions(conn, characterId, targetItemId, threshold, nowMs);
       try (var ps = conn.prepareStatement(
           "INSERT INTO p14_returnee_wishlist(character_id,target_item_id,clears,threshold,updated_at_ms) "
               + "VALUES(?,?,0,?,?) ON CONFLICT(character_id) DO UPDATE SET "
@@ -404,13 +404,22 @@ public final class ReturneeWishlistService {
     });
   }
 
-  private static void rejectSameTargetThresholdDowngrade(
-      Connection conn, long characterId, String targetItemId, int newThreshold) throws SQLException {
+  private static void validateWishlistUpsertPreconditions(
+      Connection conn, long characterId, String targetItemId, int newThreshold, long nowMs)
+      throws SQLException {
     try (var ps = conn.prepareStatement(
-        "SELECT target_item_id, threshold FROM p14_returnee_wishlist WHERE character_id = ?")) {
+        "SELECT target_item_id, threshold, updated_at_ms FROM p14_returnee_wishlist WHERE character_id = ?")) {
       ps.setLong(1, characterId);
       try (var rs = ps.executeQuery()) {
-        if (rs.next() && targetItemId.equals(rs.getString(1)) && newThreshold < rs.getInt(2)) {
+        if (!rs.next()) {
+          return;
+        }
+        long existingUpdatedAtMs = rs.getLong(3);
+        if (nowMs < existingUpdatedAtMs) {
+          throw new IllegalArgumentException(
+              "Timestamp rollback: nowMs=" + nowMs + " < updatedAtMs=" + existingUpdatedAtMs);
+        }
+        if (targetItemId.equals(rs.getString(1)) && newThreshold < rs.getInt(2)) {
           throw new IllegalArgumentException(
               "Cannot lower wishlist threshold for same target: " + rs.getInt(2) + " -> " + newThreshold);
         }
@@ -584,6 +593,11 @@ public final class ReturneeWishlistService {
   private ClaimReceipt executeFreshClaim(
       Connection conn, long characterId, String token, long nowMs) throws SQLException {
     WishlistStatus st = readStatus(conn, characterId);
+    long existingUpdatedAtMs = readUpdatedAtMs(conn, characterId);
+    if (nowMs < existingUpdatedAtMs) {
+      throw new IllegalArgumentException(
+          "Timestamp rollback: nowMs=" + nowMs + " < updatedAtMs=" + existingUpdatedAtMs);
+    }
     if (!st.guaranteedReady()) {
       throw new IllegalStateException("Wishlist pity threshold not yet reached");
     }
@@ -605,11 +619,30 @@ public final class ReturneeWishlistService {
   private void resetPityAtomic(Connection conn, long characterId, long nowMs) throws SQLException {
     try (var ps = conn.prepareStatement(
         "UPDATE p14_returnee_wishlist SET clears = 0, updated_at_ms = ? "
-            + "WHERE character_id = ? AND clears >= threshold")) {
+            + "WHERE character_id = ? AND clears >= threshold AND updated_at_ms <= ?")) {
       ps.setLong(1, nowMs);
       ps.setLong(2, characterId);
+      ps.setLong(3, nowMs);
       if (ps.executeUpdate() != 1) {
+        long existingUpdatedAtMs = readUpdatedAtMs(conn, characterId);
+        if (nowMs < existingUpdatedAtMs) {
+          throw new IllegalArgumentException(
+              "Timestamp rollback: nowMs=" + nowMs + " < updatedAtMs=" + existingUpdatedAtMs);
+        }
         throw new IllegalStateException("Wishlist pity threshold not yet reached");
+      }
+    }
+  }
+
+  private static long readUpdatedAtMs(Connection conn, long characterId) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT updated_at_ms FROM p14_returnee_wishlist WHERE character_id = ?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalStateException("Wishlist missing for character: " + characterId);
+        }
+        return rs.getLong(1);
       }
     }
   }
