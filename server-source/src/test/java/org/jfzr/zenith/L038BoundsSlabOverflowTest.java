@@ -27,6 +27,7 @@ public final class L038BoundsSlabOverflowTest {
         testStationaryZeroVelocityCases();
         testSubnormalSpeedWithOverflow();
         testRegularCoordinatesAndParity();
+        testMultiAxisClipAxisRegression();
         System.out.println("L038BoundsSlabOverflowTest passed");
     }
 
@@ -157,6 +158,50 @@ public final class L038BoundsSlabOverflowTest {
 
         Sweep missSweep = new Sweep(new Vec3(0, 5, 0), new Vec3(2, 0, 0), new Vec3(0.2, 0.2, 0.2), 10.0);
         assertMiss(boxes, missSweep, "常规坐标未命中");
+    }
+
+    private static void testMultiAxisClipAxisRegression() {
+        // 1. 三轴对角进入（t = 1.0）
+        Bounds3 diagBox = new Bounds3(new Vec3(1, 1, 1), new Vec3(2, 2, 2));
+        Sweep diagEntry = new Sweep(new Vec3(0, 0, 0), new Vec3(1, 1, 1), Vec3.ZERO, 3.0);
+        assertHit(List.of(diagBox), diagEntry, 0, 1.0, "多轴对角进入 t=1.0");
+
+        // 2. Z 轴初始重叠但 X/Y 延后进入（必须返回 t = 1.0 而非 0.0）
+        Bounds3 zOverlapBox = new Bounds3(new Vec3(1, 1, -1), new Vec3(3, 3, 1));
+        Sweep zMovingOverlap = new Sweep(new Vec3(0, 0, 0), new Vec3(1, 1, 0.5), Vec3.ZERO, 3.0);
+        assertHit(List.of(zOverlapBox), zMovingOverlap, 0, 1.0, "Z 轴运动初始重叠但 X/Y 延后进入");
+        Sweep zStaticOverlap = new Sweep(new Vec3(0, 0, 0), new Vec3(1, 1, 0), Vec3.ZERO, 3.0);
+        assertHit(List.of(zOverlapBox), zStaticOverlap, 0, 1.0, "Z 轴静止初始重叠但 X/Y 延后进入");
+
+        // 3. X 轴静止跨 [-1e308, 1e308] 溢出且 Y/Z 轴同时运动
+        Bounds3 xOverflowSpan = new Bounds3(new Vec3(-1e308, 1, 1), new Vec3(1e308, 2, 2));
+        Sweep xStaticHit = new Sweep(new Vec3(1e308, 0, 0), new Vec3(0, 1, 1), Vec3.ZERO, 3.0);
+        assertHit(List.of(xOverflowSpan), xStaticHit, 0, 1.0, "X 轴静止跨 [-1e308, 1e308] 溢出且 Y/Z 运动命中");
+        Bounds3 xOverflowSeparated = new Bounds3(new Vec3(9e307, 1, 1), new Vec3(1e308, 2, 2));
+        Sweep xStaticMiss = new Sweep(new Vec3(-1e308, 0, 0), new Vec3(0, 1, 1), Vec3.ZERO, 3.0);
+        assertMiss(List.of(xOverflowSeparated), xStaticMiss, "X 轴静止跨零溢出分离且 Y/Z 运动未命中");
+
+        // 4. 复用同一 Workspace 连续查询及 limit == 0 初始重叠边界
+        List<Bounds3> reuseBoxes = List.of(diagBox, zOverlapBox);
+        SahBvh bvh = new SahBvh(reuseBoxes);
+        SahBvh.Workspace workspace = bvh.workspace();
+        assertHitWithWorkspace(bvh, workspace, diagEntry, 0, 1.0, "Workspace 复用首次对角查询");
+        assertHitWithWorkspace(bvh, workspace, zMovingOverlap, 1, 1.0, "Workspace 复用二次 Z 初始重叠查询");
+        Sweep zeroLimitOverlap = new Sweep(new Vec3(1.5, 1.5, 0), new Vec3(1, 1, 1), Vec3.ZERO, 0.0);
+        assertHitWithWorkspace(bvh, workspace, zeroLimitOverlap, 1, 0.0, "limit == 0 初始重叠返回 0.0");
+    }
+
+    private static void assertHitWithWorkspace(
+            SahBvh bvh, SahBvh.Workspace workspace, Sweep sweep, int expectedId, double expectedTime, String label) {
+        SahBvh.Hit hit = bvh.nearest(sweep, workspace);
+        SahBvh.Hit linear = bvh.nearestLinear(sweep);
+        if (!hit.found() || hit.id() != expectedId || Math.abs(hit.time() - expectedTime) > EPS) {
+            throw new AssertionError(label + " SahBvh.nearest 不符: " + hit + " expectedId=" + expectedId + " expectedTime=" + expectedTime);
+        }
+        if (hit.id() != linear.id()
+                || Double.doubleToRawLongBits(hit.time()) != Double.doubleToRawLongBits(linear.time())) {
+            throw new AssertionError(label + " nearest 与 nearestLinear 比特不一致: " + hit + " vs " + linear);
+        }
     }
 
     private static void assertHit(List<Bounds3> boxes, Sweep sweep, int expectedId, double expectedTime, String label) {
