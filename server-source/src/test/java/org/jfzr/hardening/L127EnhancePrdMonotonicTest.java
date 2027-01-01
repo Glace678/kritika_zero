@@ -75,6 +75,7 @@ public final class L127EnhancePrdMonotonicTest {
     verifySoloEconomyAlignment();
     verifyOutOfBoundsDefenses();
     verifyEndToEndPlus15To16PityInDatabase();
+    verifyLegacyFallbackHighTierPityCap();
     System.out.println("ALL L127 ENHANCE PRD MONOTONIC TESTS PASSED");
   }
 
@@ -284,5 +285,77 @@ public final class L127EnhancePrdMonotonicTest {
       }
     }
     System.out.println("PASS [5/5]: end-to-end +15 -> +16 PRD pity and forecast in EnhanceService");
+  }
+
+  private static void verifyLegacyFallbackHighTierPityCap() throws Exception {
+    int[] expectedFirstBps = {51, 37, 25, 15, 8};
+    for (int level = SoloEconomy.HIGH_TIER_MIN_LEVEL; level < SoloEconomy.MAX_ENHANCE_LEVEL; level++) {
+      int cap = EnhanceService.soloPrdProfile(level).cap();
+      for (int misses = 0; misses <= cap; misses++) {
+        int resolved = EnhanceService.resolveSoloEnhanceChanceBps(level, misses, 0, true);
+        int preview = EnhanceService.soloPrdChanceBps(level, misses);
+        check(
+            resolved == preview,
+            "resolveSoloEnhanceChanceBps(" + level + "," + misses + ",0,true)=" + resolved
+                + " must match soloPrdChanceBps=" + preview);
+      }
+      int legacyFirst = EnhanceService.resolveSoloEnhanceChanceBps(level, 0, 0, false);
+      int previewFirst = EnhanceService.soloPrdChanceBps(level, 0);
+      check(
+          legacyFirst == previewFirst && legacyFirst == expectedFirstBps[level - SoloEconomy.HIGH_TIER_MIN_LEVEL],
+          "legacyFallback first-attempt bps at +" + level + " expected "
+              + expectedFirstBps[level - SoloEconomy.HIGH_TIER_MIN_LEVEL] + ", got " + legacyFirst);
+      int legacyCap = EnhanceService.resolveSoloEnhanceChanceBps(level, 10, 0, false);
+      check(
+          legacyCap == 10000,
+          "legacyFallback hard pity at +" + level + " misses=10 must be 10000 bps, got " + legacyCap);
+    }
+
+    String prevProp = System.getProperty("jfzr.ledger.legacyFallback");
+    Path dir = Files.createTempDirectory("l127-legacy-pity-");
+    try {
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      Path dbPath = dir.resolve("l127-legacy.db");
+      try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0)");
+        }
+        db.applySchema();
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("INSERT OR REPLACE INTO account(id, login, password_hash) VALUES(1, 'l127_legacy', 'hash')");
+          st.execute("INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, gold) VALUES(1, 1, 0, 'LegacyHero', 1, 70, 50000000)");
+          st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+              + "(1,'Sword_15','LEGENDARY','MAIN_WEAPON','true','70'),"
+              + "(5,'Event_Bind_EnhanceStone','MIDDLE','','','18')");
+          st.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+              + "(10,1,0,0,9001,0,'Sword_15',1,'LEGENDARY',100.0,1,0,0,15),"
+              + "(14,1,4,4,9005,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,99,0,1,0)");
+        }
+
+        EnhanceService svc = new EnhanceService(db, new FixedRng(0.9999));
+        for (int attemptIdx = 1; attemptIdx <= 10; attemptIdx++) {
+          EnhanceService.Attempt res = svc.apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+          check(!res.improved(), "legacyFallback attempt " + attemptIdx + " at +15 should fail");
+          check(res.level() == 15, "legacyFallback failure must keep +15");
+          check(res.losses() == attemptIdx, "legacyFallback losses must advance to " + attemptIdx);
+          check(res.forecast() == null, "legacyFallback failure must keep forecast == null");
+        }
+        EnhanceService.Attempt pityRes = svc.apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+        check(pityRes.improved(), "legacyFallback attempt 11 at +15 must succeed on cap=10 hard pity");
+        check(pityRes.level() == 16, "legacyFallback hard pity must upgrade +15 to +16");
+        check(pityRes.losses() == 0, "legacyFallback success must reset losses to 0");
+      }
+    } finally {
+      if (prevProp == null) {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      } else {
+        System.setProperty("jfzr.ledger.legacyFallback", prevProp);
+      }
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+    }
+    System.out.println("PASS [legacy]: +15..+19 non-ledger fallback hard pity capped at misses=10");
   }
 }
