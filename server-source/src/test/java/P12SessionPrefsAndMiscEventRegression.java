@@ -488,7 +488,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
             sink::add),
         "0xDEDD structured HUD offset dispatched");
 
-    byte[] optionBytes = new byte[] {0x78, (byte) 0x9C, 0x01, 0x02, 0x00, (byte) 0xFF, 0x41, 0x42};
+    byte[] optionBytes = new byte[] {0x78, (byte) 0x9C, 0x01, 0x02, 0x03, (byte) 0xFF, 0x41, 0x42};
     check(
         P12WaveRouter.dispatch(
             db, hero, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, optionBytes), sink::add),
@@ -711,6 +711,94 @@ public final class P12SessionPrefsAndMiscEventRegression {
             pureOpt,
             ((String) rawDecoded.get("CompressedOption")).getBytes(StandardCharsets.ISO_8859_1)),
         "legacy bare 0x5C9F remains backward compatible");
+  }
+
+  private static void testEntryPreferenceNulDegradationAndIsolation(Database db) throws Exception {
+    P12WaveStateDao freshDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    List<Packet> sink = new ArrayList<>();
+
+    // 1) Embedded NUL in session_pref_5c9f: lossless load preserved, 0xB554 skipped, 0xE9D9 still emitted.
+    Session nulHero = makeSession(273, "NulOptHero");
+    byte[] nulOptionBytes = new byte[] {0x78, (byte) 0x9C, 0x01, 0x00, 0x41, 0x42};
+    String validMenu = "CutMenu_NulOpt|Slot1=SkillZ";
+    check(
+        P12WaveRouter.dispatch(
+            db, nulHero, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, nulOptionBytes), sink::add),
+        "0x5C9F with embedded NUL dispatched");
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            nulHero,
+            new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, RoleListBuilder.wstr(validMenu)),
+            sink::add),
+        "0xC85B valid menu for NUL-option hero dispatched");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(nulOptionBytes, P12EventSessionService.loadPlayerOption(freshDao, 273)),
+        "0x5C9F with embedded NUL still reads back losslessly");
+
+    List<Packet> nulEntryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 273, "NulOptHero");
+    check(nulEntryPackets.size() == 1, "embedded NUL 0x5C9F skips 0xB554 and emits only 0xE9D9");
+    check(
+        nulEntryPackets.get(0).opcode() == P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU,
+        "remaining entry packet is 0xE9D9 SyncCustomCutMenuInfo");
+    Map<String, Object> decodedNulHeroMenu =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU, nulEntryPackets.get(0).body());
+    check(
+        validMenu.equals(decodedNulHeroMenu.get("CustomCutMenu")),
+        "0xE9D9 CustomCutMenu unaffected when 0xB554 skipped due to embedded NUL");
+
+    // 2) Valid non-NUL 0x5C9F emits decodable 0xB554 alongside 0xE9D9.
+    Session cleanHero = makeSession(274, "CleanOptHero");
+    byte[] cleanOptionBytes = "Audio=75;Camera=1.10".getBytes(StandardCharsets.ISO_8859_1);
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            cleanHero,
+            new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, cleanOptionBytes),
+            sink::add),
+        "valid non-NUL 0x5C9F dispatched");
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            cleanHero,
+            new Packet(
+                P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU,
+                RoleListBuilder.wstr("CutMenu_Clean|Slot2=SkillY")),
+            sink::add),
+        "valid 0xC85B for clean hero dispatched");
+    P12WaveRouter.flushBatchEngine(db);
+
+    List<Packet> cleanEntryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 274, "CleanOptHero");
+    check(cleanEntryPackets.size() == 2, "clean 0x5C9F and 0xC85B emit both 0xB554 and 0xE9D9");
+    Map<String, Object> decodedCleanOpt =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_PLAYER_OPTION, cleanEntryPackets.get(0).body());
+    check(((Number) decodedCleanOpt.get("Result")).intValue() == 0, "clean 0xB554 Result=0");
+    check(
+        "Audio=75;Camera=1.10".equals(decodedCleanOpt.get("CompressedOption")),
+        "clean 0xB554 CompressedOption decoded accurately");
+
+    // 3) Invalid playerName (embedded NUL) fails 0xB554 encodeS2c locally without blocking 0xE9D9.
+    List<Packet> badNamePackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 274, "Bad\0Name");
+    check(badNamePackets.size() == 1, "invalid playerName skips 0xB554 without blocking 0xE9D9");
+    check(
+        badNamePackets.get(0).opcode() == P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU,
+        "0xE9D9 still emitted when 0xB554 playerName is invalid");
+
+    // 4) Corrupted custom_cut_menu in DB (embedded NUL) fails 0xE9D9 encodeS2c locally without blocking 0xB554.
+    freshDao.putPreference(274, "custom_cut_menu", "Bad\0Menu");
+    P12WaveRouter.flushBatchEngine(db);
+    List<Packet> badMenuPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 274, "CleanOptHero");
+    check(badMenuPackets.size() == 1, "invalid custom_cut_menu skips 0xE9D9 without blocking 0xB554");
+    check(
+        badMenuPackets.get(0).opcode() == P12EventSessionService.S2C_PLAYER_OPTION,
+        "0xB554 still emitted when 0xE9D9 custom_cut_menu is invalid");
   }
 
   private static void testSessionLifecycleAndTelemetryRoutes(Database db, Database cleanDb)
@@ -1118,9 +1206,23 @@ public final class P12SessionPrefsAndMiscEventRegression {
     unboundSession.characterId(0);
     unboundSession.accountId(0L);
     unboundSession.account("");
-    Map<String, Object> noActorCreate =
-        dispatchAndDecode(
-            db, unboundSession, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("111111"));
+    List<Packet> unboundSink = new ArrayList<>();
+    check(
+        !P12WaveRouter.dispatch(
+            db,
+            unboundSession,
+            new Packet(P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("111111")),
+            unboundSink::add),
+        "unbound characterId=0 create pwd blocked by P12WaveRouter");
+    check(unboundSink.isEmpty(), "unbound characterId=0 create pwd emits no router reply");
+    Map<String, Object> noActorCreate = new LinkedHashMap<>();
+    P12EventSessionService.handleWave5(
+        dao,
+        0,
+        unboundSession,
+        "SessionSystem",
+        new Packet(P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("111111")),
+        noActorCreate);
     check(((Number) noActorCreate.get("Result")).intValue() == 1, "unbound characterId=0 create pwd rejected");
     check(
         dao.getPreference(0, "second_pwd_hash", "").isEmpty(),
@@ -1408,6 +1510,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         testSessionPreferencesReadbackAndAnonymitySync(fullDb);
         testAllFivePreferencesReloginRestoration(fullDb, cleanDb);
         testPlayerOptionNarrowStringUnwrap(fullDb);
+        testEntryPreferenceNulDegradationAndIsolation(fullDb);
         testSessionLifecycleAndTelemetryRoutes(fullDb, cleanDb);
         testSessionBoundaryAndEventEnvelopes(fullDb);
         testCaptchaFailClosed(fullDb);
