@@ -309,6 +309,11 @@ public final class StageSectorRouter {
       CrossStageTransfer.useCrossStageLink(game, session, stage, sector, gate, destination);
       return;
     }
+    if (!session.villageEntry() && room.settlementDone()) {
+      log.warn("[Game] Same-stage sector transfer blocked after settlement: char={} {}/{}/{} -> {}/{}",
+          session.characterId(), stage, sector, gate, destination.stageId(), destination.sectorId());
+      return;
+    }
     useSectorLink(game, session, stage, sector, gate, destination);
   }
 
@@ -385,7 +390,7 @@ public final class StageSectorRouter {
     }
     boolean wasCleared =
         clientSession.clearedSectors().contains(currentStage + "/" + destination.sectorId());
-    if (wasCleared) {
+    if (wasCleared && !transferPlan.boss()) {
       clientSession.pendingReopenGate(destination.sectorId());
     }
 
