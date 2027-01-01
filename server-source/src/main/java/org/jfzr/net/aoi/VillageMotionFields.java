@@ -95,19 +95,19 @@ public final class VillageMotionFields {
   public static final double DEFAULT_UNITS_PER_METRE = 10.0;
   public static final double DEFAULT_MAX_WORLD_COORD =
       DEFAULT_MAX_COORD_METRES * DEFAULT_UNITS_PER_METRE;
-  private static final double DEFAULT_BURST_METRES = 15.0;
-  private static final double DEFAULT_MAX_SPEED_MPS = 35.0;
-  private static final double DEFAULT_CLIMB_BURST_METRES = 6.0;
-  private static final double DEFAULT_MAX_CLIMB_SPEED_MPS = 12.0;
-  private static final double DEFAULT_FALL_BURST_METRES = 15.0;
-  private static final double DEFAULT_MAX_FALL_SPEED_MPS = 45.0;
+  public static final double DEFAULT_BURST_METRES = 15.0;
+  public static final double DEFAULT_MAX_SPEED_MPS = 35.0;
+  public static final double DEFAULT_CLIMB_BURST_METRES = 6.0;
+  public static final double DEFAULT_MAX_CLIMB_SPEED_MPS = 12.0;
+  public static final double DEFAULT_FALL_BURST_METRES = 15.0;
+  public static final double DEFAULT_MAX_FALL_SPEED_MPS = 45.0;
   private static final double MAX_AUX_HORIZ_UNITS =
       DEFAULT_BURST_METRES * DEFAULT_UNITS_PER_METRE;
   private static final double MAX_AUX_CLIMB_UNITS =
       DEFAULT_CLIMB_BURST_METRES * DEFAULT_UNITS_PER_METRE;
   private static final double MAX_AUX_FALL_UNITS =
       DEFAULT_FALL_BURST_METRES * DEFAULT_UNITS_PER_METRE;
-  static final double MAX_BURST_SECONDS = 2.0;
+  public static final double MAX_BURST_SECONDS = 2.0;
 
   record MotionLimits(
       double maxWorldCoord,
