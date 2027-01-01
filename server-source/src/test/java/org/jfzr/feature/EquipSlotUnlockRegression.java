@@ -503,11 +503,15 @@ public final class EquipSlotUnlockRegression {
         Session online = new Session("unlock-online-" + CHAR_ID, channel, Stage.GAME);
         online.characterId(CHAR_ID);
         online.account("unlock_tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        ctx.sessions().claimAccountOwnership(online);
 
         // 1. BELT consumes 2 tickets across 2 stacks (slot 10 & slot 11, both depleted -> 2 empty 60812)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20))),
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20), 1))),
             "online BELT unlock tryHandle succeeds");
         List<Packet> beltInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(beltInv.size() == 2, "BELT cross-slot unlock emits 2 60812 empty frames");
@@ -517,7 +521,8 @@ public final class EquipSlotUnlockRegression {
         // 2. BELTACC consumes 1 of 2 tickets at slot 12 (partial deduction -> 1 60812 remaining=1)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21))),
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21), 2))),
             "online BELTACC unlock tryHandle succeeds");
         List<Packet> accInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(accInv.size() == 1, "BELTACC partial unlock emits 1 60812 frame");
@@ -528,14 +533,16 @@ public final class EquipSlotUnlockRegression {
         Map<String, Object> failOverrides = new LinkedHashMap<>();
         EquipSlotUnlockService.handleUnlockEquipSlot(
             dao, CHAR_ID, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)),
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21), 3)),
             failOverrides);
         check(Integer.valueOf(1).equals(failOverrides.get("Result")), "duplicate unlock fails");
         check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
             "failed unlock must omit STOCK_INVENTORY_SYNC_KEY");
         drainPackets(channel);
         P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)));
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21), 4)));
         check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
             "failed unlock must emit zero 60812 frames");
       } finally {

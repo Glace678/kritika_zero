@@ -1600,6 +1600,7 @@ public final class JewelSocketServiceRegression {
       online.account("SyncHero");
       online.villageEntry(true);
       online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
       // 1. 0x0459 partial deduction (3 -> 2) via P12WaveRouter.tryHandle emits 60812 remaining=2
