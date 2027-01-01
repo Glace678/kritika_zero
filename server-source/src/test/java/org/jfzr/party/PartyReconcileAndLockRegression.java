@@ -13,10 +13,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.Status;
@@ -553,6 +555,249 @@ public final class PartyReconcileAndLockRegression {
         "Alice received 0x79B2 on expired respondInvite");
   }
 
+  private static PartyRuntimeService makeServiceWithEntryValidator(
+      SessionManager sm,
+      Map<Integer, List<Packet>> rx,
+      Map<Integer, String> stageHashToId,
+      PartyRuntimeService.MemberEntryValidator validator) {
+    return new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        stageHashToId,
+        null,
+        null,
+        null,
+        validator,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis,
+        null,
+        null,
+        false);
+  }
+
+  private static void testStartEnterWaitingDoesNotHoldLockDuringEntryPrereqValidation() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicInteger validatorCalls = new AtomicInteger(0);
+    AtomicBoolean probeOtherParty = new AtomicBoolean(false);
+    AtomicBoolean concurrentReadCompletedWhileBlocked = new AtomicBoolean(false);
+    AtomicInteger otherPartySerialRef = new AtomicInteger(0);
+
+    PartyRuntimeService parties = makeServiceWithEntryValidator(
+        sm,
+        rx,
+        Map.of(20001, "NormalDungeon_01"),
+        (session, stageId, stageHash, difficulty, parallelMazeStep) -> {
+          int callNum = validatorCalls.incrementAndGet();
+          if (probeOtherParty.get() && callNum == 1) {
+            CountDownLatch gate = new CountDownLatch(1);
+            try {
+              CompletableFuture<PartyModels.PartySnapshot> reader = CompletableFuture.supplyAsync(() -> {
+                var otherSnap = holder[0].getPartyInfo(otherPartySerialRef.get());
+                var mySnap = holder[0].getMyPartyInfo(session.characterId());
+                check(mySnap != null && "NormalDungeon_01".equals(mySnap.stageId()),
+                    "concurrent getMyPartyInfo succeeded while validator running");
+                gate.countDown();
+                return otherSnap;
+              });
+              check(gate.await(2, TimeUnit.SECONDS),
+                  "unrelated getPartyInfo completed before validator returned");
+              var otherSnap = reader.get(2, TimeUnit.SECONDS);
+              check(otherSnap != null && otherSnap.partySerial() == otherPartySerialRef.get(),
+                  "unrelated party snapshot readable lock-free");
+              concurrentReadCompletedWhileBlocked.set(true);
+            } catch (Exception e) {
+              throw new AssertionError("synchronized(state) lock held during MemberEntryValidator.validate", e);
+            }
+          }
+          return PartyRuntimeService.EntryPrereqResult.OK;
+        });
+    holder[0] = parties;
+
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    Session carol = makeSession(sm, 3, "Carol", "TownA");
+    int partyA = parties.createParty(alice, "PartyA", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    int partyB = parties.createParty(carol, "PartyB", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    otherPartySerialRef.set(partyB);
+
+    // 1) All-ready instant launch via startEnterWaiting: lock-free + zero extra calls in phase 2.
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+    probeOtherParty.set(true);
+    var instant = parties.startEnterWaiting(alice, 0);
+    check(instant.status() == Status.OK, "instant startEnterWaiting launched run");
+    check(concurrentReadCompletedWhileBlocked.get(),
+        "unrelated getPartyInfo succeeded while validator blocked");
+    check(validatorCalls.get() == 2,
+        "validator invoked exactly once per member outside lock (expected 2, got " + validatorCalls.get() + ")");
+    check(parties.dungeonSync().hasActiveRun(partyA), "partyA run active");
+
+    // Return to town so we can test deferred completion via setReady.
+    alice.dungeonRunId("run-1");
+    alice.villageEntry(false);
+    parties.syncMemberInfo(alice, 900, 1000, 400, 500, 10, 1);
+    alice.dungeonRunId(null);
+    alice.villageEntry(true);
+
+    // 2) Deferred launch via setReady: zero validator calls inside tryCompleteEnterWaitingLocked.
+    validatorCalls.set(0);
+    probeOtherParty.set(false);
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready for setReady path");
+    check(parties.startEnterWaiting(alice, 0).status() == Status.NOT_READY, "partyA enters waiting");
+    check(validatorCalls.get() == 2, "phase-1 validated 2 members");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob setReady completes waiting");
+    check(parties.dungeonSync().hasActiveRun(partyA), "partyA run launched via setReady");
+    check(validatorCalls.get() == 2,
+        "setReady must NOT call validator inside lock (got " + validatorCalls.get() + ")");
+
+    // 3) Deferred launch via kick: zero validator calls inside tryCompleteEnterWaitingLocked.
+    Session dave = makeSession(sm, 4, "Dave", "TownA");
+    Session erin = makeSession(sm, 5, "Erin", "TownA");
+    int partyKick = parties.createParty(dave, "KickParty", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(dave, "Erin").status() == Status.OK, "invite Erin ok");
+    check(parties.respondInvite(erin, 0).status() == Status.OK, "Erin accept ok");
+    validatorCalls.set(0);
+    check(parties.setReady(dave, true).status() == Status.OK, "Dave ready");
+    check(parties.startEnterWaiting(dave, 0).status() == Status.NOT_READY, "kick party waiting");
+    check(validatorCalls.get() == 2, "kick party phase-1 validated 2 members");
+    check(parties.kick(dave, "Erin").status() == Status.OK, "kick Erin succeeds");
+    check(parties.dungeonSync().hasActiveRun(partyKick), "kick launched waiting run");
+    check(validatorCalls.get() == 2,
+        "kick must NOT call validator inside lock (got " + validatorCalls.get() + ")");
+
+    // 4) Deferred launch via leave: zero validator calls inside tryCompleteEnterWaitingLocked.
+    Session frank = makeSession(sm, 6, "Frank", "TownA");
+    Session grace = makeSession(sm, 7, "Grace", "TownA");
+    int partyLeave = parties.createParty(frank, "LeaveParty", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(frank, "Grace").status() == Status.OK, "invite Grace ok");
+    check(parties.respondInvite(grace, 0).status() == Status.OK, "Grace accept ok");
+    validatorCalls.set(0);
+    check(parties.setReady(frank, true).status() == Status.OK, "Frank ready");
+    check(parties.startEnterWaiting(frank, 0).status() == Status.NOT_READY, "leave party waiting");
+    check(validatorCalls.get() == 2, "leave party phase-1 validated 2 members");
+    check(parties.leave(grace).status() == Status.OK, "Grace leave succeeds");
+    check(parties.dungeonSync().hasActiveRun(partyLeave), "leave launched waiting run");
+    check(validatorCalls.get() == 2,
+        "leave must NOT call validator inside lock (got " + validatorCalls.get() + ")");
+  }
+
+  private static void testEntryPrereqDenialAndConcurrentStateChange() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicReference<Runnable> hookOnFirstValidate = new AtomicReference<>(null);
+    AtomicBoolean denyBobFatigue = new AtomicBoolean(false);
+    AtomicInteger calls = new AtomicInteger(0);
+
+    PartyRuntimeService parties = makeServiceWithEntryValidator(
+        sm,
+        rx,
+        Map.of(20001, "NormalDungeon_01", 20002, "NormalDungeon_02"),
+        (session, stageId, stageHash, difficulty, parallelMazeStep) -> {
+          int n = calls.incrementAndGet();
+          Runnable hook = n == 1 ? hookOnFirstValidate.getAndSet(null) : null;
+          if (hook != null) {
+            try {
+              CompletableFuture.runAsync(hook).get(2, TimeUnit.SECONDS);
+            } catch (Exception e) {
+              throw new AssertionError("Concurrent mutation during lock-free precheck failed", e);
+            }
+          }
+          if (denyBobFatigue.get() && session.characterId() == 2) {
+            return PartyRuntimeService.EntryPrereqResult.deny("INSUFFICIENT_FATIGUE:0<5");
+          }
+          return PartyRuntimeService.EntryPrereqResult.OK;
+        });
+    holder[0] = parties;
+
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    Session carol = makeSession(sm, 3, "Carol", "TownA");
+    int serial = parties.createParty(alice, "PrereqTest", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+
+    // 1) Failure semantics: INSUFFICIENT_FATIGUE -> INVALID_STATE + ENTRY_PREREQ_DENIED + unicast 0x79B2.
+    denyBobFatigue.set(true);
+    calls.set(0);
+    rx.clear();
+    var denied = parties.startEnterWaiting(alice, 0);
+    check(denied.status() == Status.INVALID_STATE && denied.code() == 9,
+        "fatigue denial returns INVALID_STATE(9)");
+    check("ENTRY_PREREQ_DENIED:Bob:INSUFFICIENT_FATIGUE:0<5".equals(denied.message()),
+        "denial message preserved: " + denied.message());
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0-byte 0x79B2 unicast to leader on entry prereq denial");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "zero 0xBF48 emitted on entry prereq denial");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting remains false on denial");
+
+    // 2) Concurrent stageId/stageHash change during lock-free precheck -> PARTY_STATE_CHANGED.
+    denyBobFatigue.set(false);
+    calls.set(0);
+    hookOnFirstValidate.set(() -> {
+      var changed = holder[0].changePartyInfo(alice, serial, "StageChanged", "TownA", 20002, 1, 4, "", false);
+      check(changed.status() == Status.OK, "concurrent stage changePartyInfo succeeded");
+    });
+    var stageChanged = parties.startEnterWaiting(alice, 0);
+    check(stageChanged.status() == Status.INVALID_STATE && "PARTY_STATE_CHANGED".equals(stageChanged.message()),
+        "stage change during precheck returns PARTY_STATE_CHANGED, got: " + stageChanged.message());
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting false after stage change");
+
+    // 3) Concurrent difficulty change during lock-free precheck -> PARTY_STATE_CHANGED.
+    calls.set(0);
+    hookOnFirstValidate.set(() -> {
+      var changed = holder[0].changePartyInfo(alice, serial, "DiffChanged", "TownA", 20002, 3, 4, "", false);
+      check(changed.status() == Status.OK, "concurrent difficulty changePartyInfo succeeded");
+    });
+    var diffChanged = parties.startEnterWaiting(alice, 0);
+    check(diffChanged.status() == Status.INVALID_STATE && "PARTY_STATE_CHANGED".equals(diffChanged.message()),
+        "difficulty change during precheck returns PARTY_STATE_CHANGED, got: " + diffChanged.message());
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting false after difficulty change");
+
+    // 4) Concurrent new member join during lock-free precheck -> bounded retry evaluates Carol and enters waiting.
+    check(parties.invite(alice, "Carol").status() == Status.OK, "invite Carol ok");
+    calls.set(0);
+    hookOnFirstValidate.set(() -> {
+      var joined = holder[0].respondInvite(carol, 0);
+      check(joined.status() == Status.OK, "Carol joined during lock-free precheck");
+    });
+    var withRetry = parties.startEnterWaiting(alice, 0);
+    check(withRetry.status() == Status.NOT_READY,
+        "bounded retry evaluates new member Carol and enters waiting, got: " + withRetry.status());
+    check(calls.get() == 3, "validator evaluated all 3 members across bounded retry (got " + calls.get() + ")");
+    check(parties.cancelEnterWaiting(alice).status() == Status.OK, "cancelEnterWaiting ok");
+
+    // 5) Offline member -> MEMBER_OFFLINE denial semantics preserved.
+    dropSession(sm, carol);
+    calls.set(0);
+    rx.clear();
+    var offline = parties.startEnterWaiting(alice, 0);
+    check(offline.status() == Status.INVALID_STATE
+        && "ENTRY_PREREQ_DENIED:Carol:MEMBER_OFFLINE".equals(offline.message()),
+        "offline member returns MEMBER_OFFLINE, got: " + offline.message());
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0-byte 0x79B2 unicast on offline member denial");
+  }
+
   public static void main(String[] args) {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
@@ -565,6 +810,8 @@ public final class PartyReconcileAndLockRegression {
     testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
     testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
     testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
+    testStartEnterWaitingDoesNotHoldLockDuringEntryPrereqValidation();
+    testEntryPrereqDenialAndConcurrentStateChange();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 13 cases)");
   }
 }
