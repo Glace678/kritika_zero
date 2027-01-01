@@ -57,6 +57,19 @@ public record CareerInputs(List<Clear> route, List<Gear> equipment) {
     }
 
     public CareerInputs {
+        if (route == null || equipment == null) {
+            throw new IllegalArgumentException("Route and equipment lists must be non-null");
+        }
+        for (Clear clear : route) {
+            if (clear == null) {
+                throw new IllegalArgumentException("Route entries must be non-null");
+            }
+        }
+        for (Gear gear : equipment) {
+            if (gear == null) {
+                throw new IllegalArgumentException("Equipment entries must be non-null");
+            }
+        }
         route = List.copyOf(route);
         equipment = List.copyOf(equipment);
         validateRoute(route);

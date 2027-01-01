@@ -28,6 +28,7 @@ public final class EquilibriumNanGuardRegression {
         testEconomyPlanCertificateAndTailGates();
         testEconomyWorkbenchFailClosedGates();
         testLootTuningBoundsGuards();
+        testOverflowAndBoundaryGuards();
         System.out.printf("PASS EquilibriumNanGuardRegression assertions=%d%n", assertions);
     }
 
@@ -190,29 +191,20 @@ public final class EquilibriumNanGuardRegression {
     private static void testC24CombinedNonFiniteAndWriteRowGuards(CareerMonteCarlo.Metric passingMetric,
                                                                   CareerMonteCarlo.Quantile passingQuantile,
                                                                   CareerMonteCarlo.BandMetrics healthyBand) {
-        CareerMonteCarlo.Metric infReductionMetric = new CareerMonteCarlo.Metric(
-            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, Double.POSITIVE_INFINITY, 2.0);
+        fails(IllegalArgumentException.class, () -> new CareerMonteCarlo.Metric(
+            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, Double.POSITIVE_INFINITY, 2.0),
+            "Metric 构造器拒绝 combinedVarianceReduction=+Infinity");
         CareerMonteCarlo.BandMetrics c24Band = new CareerMonteCarlo.BandMetrics(
-            infReductionMetric, passingMetric, passingMetric, passingMetric,
+            passingMetric, passingMetric, passingMetric, passingMetric,
             4.0, 4.0, 6, 1000.0, 970.0, Double.NaN, 100.0, 0.0, 10.0, 10.0,
             List.of(passingQuantile));
         CareerMonteCarlo.Report c24Report = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(c24Band), Double.POSITIVE_INFINITY, Double.NaN, 0.03, Double.NaN);
         fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(c24Report),
-            "C24: validateReportFinite 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+            "C24: validateReportFinite 拒绝含非有限统计字段的 Report");
         fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(c24Report),
-            "C24: checkPrimaryRun 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
-
-        CareerMonteCarlo.BandMetrics infReductionOnlyBand = new CareerMonteCarlo.BandMetrics(
-            infReductionMetric, passingMetric, passingMetric, passingMetric,
-            4.0, 4.0, 6, 1000.0, 970.0, 0.03, 100.0, 0.0, 10.0, 10.0,
-            List.of(passingQuantile));
-        CareerMonteCarlo.Report infReductionOnlyReport = new CareerMonteCarlo.Report(
-            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
-            List.of(infReductionOnlyBand), 4000.0, 3880.0, 0.03, 10.0);
-        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infReductionOnlyReport),
-            "checkPrimaryRun 拒绝 combinedVarianceReduction=+Infinity");
+            "C24: checkPrimaryRun 拒绝含非有限统计字段的 Report");
 
         CareerMonteCarlo.Report nanMeanSinkReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
@@ -302,6 +294,58 @@ public final class EquilibriumNanGuardRegression {
         }
 
         testEconomyWorkbenchCliRejectsInvalidLootBounds(validInputs);
+    }
+
+    private static void testOverflowAndBoundaryGuards() {
+        CareerEstimators.Running diffOverflow = new CareerEstimators.Running();
+        diffOverflow.add(1e308);
+        fails(IllegalArgumentException.class, () -> diffOverflow.add(-1e308),
+            "Running.add 遇到 difference 溢出必须抛出 IllegalArgumentException");
+        check(diffOverflow.mean() == 1e308 && diffOverflow.variance() == 0.0,
+            "Running.add 失败后不得污染既有 mean 与 variance");
+
+        CareerEstimators.Running squaredOverflow = new CareerEstimators.Running();
+        squaredOverflow.add(1e155);
+        fails(IllegalArgumentException.class, () -> squaredOverflow.add(-1e155),
+            "Running.add 遇到 squared 溢出必须抛出 IllegalArgumentException");
+        check(squaredOverflow.mean() == 1e155 && squaredOverflow.variance() == 0.0,
+            "Running.add 平方和溢出失败后不得污染既有状态");
+
+        EconomyPlan.Anchor anchor = sampleAnchor();
+        EconomyPlan.Band sinkOverflowBand = new EconomyPlan.Band(anchor, 1000.0, 1e308, 1e308, 0.0, 0.20, 6);
+        fails(ArithmeticException.class, sinkOverflowBand::plannedSink,
+            "Band.plannedSink 累加溢出必须抛出 ArithmeticException");
+        EconomyPlan.Band netOverflowBand = new EconomyPlan.Band(anchor, 1000.0, 0.0, 1e308, 1e308, 0.20, 6);
+        fails(ArithmeticException.class, netOverflowBand::guaranteedNetMandatory,
+            "Band.guaranteedNetMandatory 溢出必须抛出 ArithmeticException");
+
+        fails(IllegalArgumentException.class, () -> EconomyPlan.decode(anchor, null),
+            "EconomyPlan.decode 必须拒绝 null values 并抛出 IllegalArgumentException");
+        fails(IllegalArgumentException.class, () -> EconomyPlan.decode(null, validDecisionVector()),
+            "EconomyPlan.decode 必须拒绝 null anchor 并抛出 IllegalArgumentException");
+        fails(IllegalArgumentException.class, () -> EconomyPlan.decode(anchor, new double[10]),
+            "EconomyPlan.decode 必须拒绝长度不足的 values 并抛出 IllegalArgumentException");
+
+        CareerInputs validInputs = sampleCareerInputs();
+        fails(IllegalArgumentException.class, () -> new CareerInputs(null, validInputs.equipment()),
+            "CareerInputs 构造器必须拒绝 null route 并抛出 IllegalArgumentException");
+        fails(IllegalArgumentException.class, () -> new CareerInputs(validInputs.route(), null),
+            "CareerInputs 构造器必须拒绝 null equipment 并抛出 IllegalArgumentException");
+        List<CareerInputs.Clear> routeWithNull = new ArrayList<>(validInputs.route());
+        routeWithNull.add(null);
+        fails(IllegalArgumentException.class, () -> new CareerInputs(routeWithNull, validInputs.equipment()),
+            "CareerInputs 构造器必须拒绝含 null 元素的 route 并抛出 IllegalArgumentException");
+        List<CareerInputs.Gear> gearWithNull = new ArrayList<>(validInputs.equipment());
+        gearWithNull.set(0, null);
+        fails(IllegalArgumentException.class, () -> new CareerInputs(validInputs.route(), gearWithNull),
+            "CareerInputs 构造器必须拒绝含 null 元素的 equipment 并抛出 IllegalArgumentException");
+
+        double[] nearUnitPmfWithTrailingZeros = {0.0, 0.5, 0.5 - 5e-7, 0.0, 0.0};
+        check(EnhancementChain.quantile(nearUnitPmfWithTrailingZeros, 1.0 - 1e-7) == 2,
+            "EnhancementChain.quantile 对容差内欠 1 PMF 请求高分位时应返回最后一个正质量支撑索引");
+        double[] singleSupportNearUnit = {1.0 - 5e-7, 0.0};
+        check(EnhancementChain.quantile(singleSupportNearUnit, 1.0 - 1e-7) == 0,
+            "EnhancementChain.quantile 对单点正质量含尾零 PMF 应返回有效支撑 0");
     }
 
     private static void testEconomyWorkbenchCliRejectsInvalidLootBounds(CareerInputs inputs) {
