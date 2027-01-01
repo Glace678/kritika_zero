@@ -48,6 +48,8 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
       verifyOrphanCharacterEditRejected(dir);
       verifyRolledBackCharacterEditDoesNotConsumeQuota(dir);
       verifyQuotaNegativeDeltaAndOverflowGuards();
+      verifyMailIdempotencyCrossOperatorAndExpiredTtl(dir);
+      verifyLegacySinglePkMailIdempotencyMigration(dir);
     } finally {
       cleanDir(dir);
     }
@@ -492,6 +494,288 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
     Object afterExpiry =
         checkRejection.invoke(quota, overflowUser, 1000L, 1000L, t0 + windowNs + 10L);
     ok(afterExpiry == null, "quota must reset cleanly after window expiry, got=" + afterExpiry);
+  }
+
+  private static void verifyMailIdempotencyCrossOperatorAndExpiredTtl(Path dir) throws Exception {
+    Path dbFile = dir.resolve("mail-idem-isolation-ttl.db");
+    try (Database db = new Database(dbFile.toString());
+        SqliteWriteBatchEngine sql = new SqliteWriteBatchEngine(db, 5, 2)) {
+      db.applySchema();
+      seedThreeCharacters(db);
+      LiveGmOperator gm = new LiveGmOperator(db, new SessionManager(), sql);
+      Object operatorLogin = createAdminLogin("op_alpha", "GM_OPERATOR");
+      Object adminLogin = createAdminLogin("admin", "SUPER_ADMIN");
+      Object adminVariantLogin = createAdminLogin("  Admin  ", "SUPER_ADMIN");
+      Method execute = findExecuteMethod();
+
+      // 1) GM_OPERATOR uses key "daily-2026"; SUPER_ADMIN using the same key must succeed.
+      @SuppressWarnings("unchecked")
+      Map<String, Object> opSend =
+          (Map<String, Object>)
+              execute.invoke(
+                  gm,
+                  operatorLogin,
+                  Map.of(
+                      "action", "send_mail",
+                      "owner", "10",
+                      "title", "OpDaily",
+                      "gold", "100",
+                      "idempotency_key", "daily-2026"));
+      ok(
+          Boolean.TRUE.equals(opSend.get("ok")) && !Boolean.TRUE.equals(opSend.get("idempotentReplay")),
+          "GM_OPERATOR send with daily-2026 must succeed, got=" + opSend);
+
+      @SuppressWarnings("unchecked")
+      Map<String, Object> adminSend =
+          (Map<String, Object>)
+              execute.invoke(
+                  gm,
+                  adminLogin,
+                  Map.of(
+                      "action", "send_mail",
+                      "owner", "20",
+                      "title", "AdminDaily",
+                      "gold", "500",
+                      "idempotency_key", "daily-2026"));
+      ok(
+          Boolean.TRUE.equals(adminSend.get("ok"))
+              && !Boolean.TRUE.equals(adminSend.get("idempotentReplay"))
+              && !String.valueOf(opSend.get("batchId")).equals(String.valueOf(adminSend.get("batchId"))),
+          "SUPER_ADMIN send with same daily-2026 key must succeed independently, got=" + adminSend);
+
+      // Same actor with whitespace/case variant replays cleanly via normalizeAccountKey
+      @SuppressWarnings("unchecked")
+      Map<String, Object> adminVariantReplay =
+          (Map<String, Object>)
+              execute.invoke(
+                  gm,
+                  adminVariantLogin,
+                  Map.of(
+                      "action", "send_mail",
+                      "owner", "20",
+                      "title", "AdminDaily",
+                      "gold", "500",
+                      "idempotency_key", "daily-2026"));
+      ok(
+          Boolean.TRUE.equals(adminVariantReplay.get("idempotentReplay"))
+              && String.valueOf(adminSend.get("batchId"))
+                  .equals(String.valueOf(adminVariantReplay.get("batchId"))),
+          "whitespace/case variant of same actor must replay cleanly, got=" + adminVariantReplay);
+
+      // Same actor with different payload within TTL still throws idempotency_key_conflict
+      Throwable sameActorConflict =
+          invokeExpectingFailure(
+              execute,
+              gm,
+              adminLogin,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "20",
+                  "title", "AdminDailyChanged",
+                  "gold", "999",
+                  "idempotency_key", "daily-2026"));
+      ok(
+          sameActorConflict instanceof IllegalArgumentException
+              && "idempotency_key_conflict".equals(sameActorConflict.getMessage()),
+          "same actor conflicting payload within TTL must throw idempotency_key_conflict, got="
+              + sameActorConflict);
+
+      // 2) Record from 34 days ago (> 30d TTL) must allow reuse without conflict
+      long expiredAt = AdminSupport.now() - 34L * 86_400L;
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_mail_idempotency("
+                + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "expired-key-34d",
+            "admin",
+            "stale-hash-from-34-days-ago",
+            "mail_batch_42",
+            -42L,
+            1L,
+            1,
+            expiredAt);
+      }
+
+      @SuppressWarnings("unchecked")
+      Map<String, Object> reusedExpired =
+          (Map<String, Object>)
+              execute.invoke(
+                  gm,
+                  adminLogin,
+                  Map.of(
+                      "action", "send_mail",
+                      "owner", "30",
+                      "title", "FreshAfter34d",
+                      "gold", "777",
+                      "idempotency_key", "expired-key-34d"));
+      ok(
+          Boolean.TRUE.equals(reusedExpired.get("ok"))
+              && !Boolean.TRUE.equals(reusedExpired.get("idempotentReplay"))
+              && !"mail_batch_42".equals(String.valueOf(reusedExpired.get("batchId"))),
+          "34-day expired idempotency key must be reusable without conflict, got=" + reusedExpired);
+
+      try (var conn = db.open()) {
+        long freshCreatedAt =
+            AdminSupport.scalar(
+                conn,
+                "SELECT created_at FROM p9_gm_mail_idempotency "
+                    + "WHERE actor='admin' AND idempotency_key='expired-key-34d'");
+        ok(
+            freshCreatedAt > expiredAt,
+            "reused expired key row must be overwritten with fresh created_at");
+      }
+    }
+  }
+
+  private static void verifyLegacySinglePkMailIdempotencyMigration(Path dir) throws Exception {
+    Path dbFile = dir.resolve("mail-idem-legacy-migrate.db");
+    long nowSec = AdminSupport.now();
+    try (Database db = new Database(dbFile.toString());
+        SqliteWriteBatchEngine sql = new SqliteWriteBatchEngine(db, 5, 2)) {
+      db.applySchema();
+      seedThreeCharacters(db);
+      // Pre-create legacy single-column PK table with mixed-case/padded actor and expired row
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_gm_mail_idempotency("
+                + "idempotency_key TEXT PRIMARY KEY, "
+                + "actor TEXT NOT NULL, "
+                + "payload_hash TEXT NOT NULL, "
+                + "batch_id TEXT NOT NULL, "
+                + "batch_milestone INTEGER NOT NULL, "
+                + "audit_id INTEGER NOT NULL, "
+                + "sent_count INTEGER NOT NULL, "
+                + "created_at INTEGER NOT NULL)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_mail_idempotency("
+                + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "legacy-live-key",
+            "  Admin  ",
+            "legacy-live-hash",
+            "mail_batch_1001",
+            -1001L,
+            10L,
+            1,
+            nowSec - 60L);
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_mail_idempotency("
+                + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "legacy-expired-key",
+            "Operator",
+            "legacy-expired-hash",
+            "mail_batch_1002",
+            -1002L,
+            11L,
+            1,
+            nowSec - 35L * 86_400L);
+      }
+
+      LiveGmOperator gm = new LiveGmOperator(db, new SessionManager(), sql);
+      Object operatorLogin = createAdminLogin("operator", "GM_OPERATOR");
+      Method execute = findExecuteMethod();
+
+      // Triggers ensureSchema -> migrateMailIdempotencyCompositePk; operator can also use legacy-live-key
+      @SuppressWarnings("unchecked")
+      Map<String, Object> opSend =
+          (Map<String, Object>)
+              execute.invoke(
+                  gm,
+                  operatorLogin,
+                  Map.of(
+                      "action", "send_mail",
+                      "owner", "10",
+                      "title", "PostMigrate",
+                      "gold", "50",
+                      "idempotency_key", "legacy-live-key"));
+      ok(
+          Boolean.TRUE.equals(opSend.get("ok")) && !Boolean.TRUE.equals(opSend.get("idempotentReplay")),
+          "operator send using legacy-live-key after composite PK migration must succeed, got="
+              + opSend);
+
+      try (var conn = db.open()) {
+        long migratedAdminCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_gm_mail_idempotency "
+                    + "WHERE actor='admin' AND idempotency_key='legacy-live-key'");
+        ok(
+            migratedAdminCount == 1,
+            "legacy padded/mixed-case actor must be normalized to 'admin' after migration");
+
+        long expiredRemaining =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_gm_mail_idempotency WHERE idempotency_key='legacy-expired-key'");
+        ok(expiredRemaining == 0, "expired legacy row must be skipped during migration");
+
+        long totalLiveKeyRows =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_gm_mail_idempotency WHERE idempotency_key='legacy-live-key'");
+        ok(
+            totalLiveKeyRows == 2,
+            "composite PK must allow both admin and operator rows for legacy-live-key");
+      }
+
+      // Also verify deduplication of un-normalized actor variants keeps latest created_at
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_mail_idempotency("
+                + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "dedup-key",
+            "Admin",
+            "older-hash",
+            "mail_batch_2001",
+            -2001L,
+            20L,
+            1,
+            nowSec - 120L);
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_mail_idempotency("
+                + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "dedup-key",
+            "  admin  ",
+            "newer-hash",
+            "mail_batch_2002",
+            -2002L,
+            21L,
+            1,
+            nowSec - 10L);
+        Method ensureSchema =
+            Class.forName("org.jfzr.admin.GmDataOperations")
+                .getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+        ensureSchema.setAccessible(true);
+        ensureSchema.invoke(null, conn);
+
+        long dedupCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_gm_mail_idempotency WHERE idempotency_key='dedup-key'");
+        ok(dedupCount == 1, "normalized actor variants must deduplicate to 1 row, got=" + dedupCount);
+        var winner =
+            AdminSupport.rows(
+                conn,
+                "SELECT actor, payload_hash, batch_id FROM p9_gm_mail_idempotency "
+                    + "WHERE idempotency_key='dedup-key'");
+        ok(
+            winner.size() == 1
+                && "admin".equals(winner.getFirst().get("actor"))
+                && "newer-hash".equals(winner.getFirst().get("payload_hash"))
+                && "mail_batch_2002".equals(winner.getFirst().get("batch_id")),
+            "deduplication must keep the newest created_at row, got=" + winner);
+      }
+    }
   }
 
   private static void seedThreeCharacters(Database db) throws Exception {

@@ -160,6 +160,106 @@ final class GmDataOperations {
     update(connection, "ALTER TABLE p9_gm_roles_v2 RENAME TO p9_gm_roles");
   }
 
+  private static boolean hasCompositeMailIdempotencyPk(Connection connection) throws SQLException {
+    String pk1 = null;
+    String pk2 = null;
+    int pkCount = 0;
+    for (var row : rows(connection, "PRAGMA table_info(p9_gm_mail_idempotency)")) {
+      int pk = ((Number) row.get("pk")).intValue();
+      if (pk <= 0) {
+        continue;
+      }
+      pkCount++;
+      String col = String.valueOf(row.get("name"));
+      if (pk == 1) {
+        pk1 = col;
+      } else if (pk == 2) {
+        pk2 = col;
+      }
+    }
+    return pkCount == 2 && "actor".equalsIgnoreCase(pk1) && "idempotency_key".equalsIgnoreCase(pk2);
+  }
+
+  private static void copyLiveMailIdempotencyRows(Connection connection, long ttlCutoff)
+      throws SQLException {
+    var liveRows =
+        rows(
+            connection,
+            "SELECT idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at "
+                + "FROM p9_gm_mail_idempotency "
+                + "WHERE created_at >= ? "
+                + "ORDER BY created_at DESC, rowid DESC",
+            ttlCutoff);
+    for (var row : liveRows) {
+      String normalizedActor =
+          normalizeAccountKey(row.get("actor") == null ? "" : String.valueOf(row.get("actor")));
+      String key =
+          row.get("idempotency_key") == null
+              ? ""
+              : String.valueOf(row.get("idempotency_key")).strip();
+      if (normalizedActor.isEmpty() || key.isEmpty()) {
+        continue;
+      }
+      update(
+          connection,
+          "INSERT OR IGNORE INTO p9_gm_mail_idempotency_v2("
+              + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+              + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+          key,
+          normalizedActor,
+          row.get("payload_hash"),
+          row.get("batch_id"),
+          row.get("batch_milestone"),
+          row.get("audit_id"),
+          row.get("sent_count"),
+          row.get("created_at"));
+    }
+  }
+
+  private static void migrateMailIdempotencyCompositePk(Connection connection) throws SQLException {
+    boolean hasCompositePk = hasCompositeMailIdempotencyPk(connection);
+    long nonCanonical =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_gm_mail_idempotency "
+                + "WHERE actor COLLATE BINARY != LOWER(TRIM(actor))");
+    if (hasCompositePk && nonCanonical == 0) {
+      return;
+    }
+    long ttlCutoff = now() - GmMailOperations.IDEMPOTENCY_TTL_SECONDS;
+    update(connection, "SAVEPOINT p9_mail_idem_migrate");
+    try {
+      update(connection, "DROP TABLE IF EXISTS p9_gm_mail_idempotency_v2");
+      update(
+          connection,
+          "CREATE TABLE p9_gm_mail_idempotency_v2("
+              + "idempotency_key TEXT NOT NULL, "
+              + "actor TEXT NOT NULL, "
+              + "payload_hash TEXT NOT NULL, "
+              + "batch_id TEXT NOT NULL, "
+              + "batch_milestone INTEGER NOT NULL, "
+              + "audit_id INTEGER NOT NULL, "
+              + "sent_count INTEGER NOT NULL, "
+              + "created_at INTEGER NOT NULL, "
+              + "PRIMARY KEY (actor, idempotency_key))");
+      copyLiveMailIdempotencyRows(connection, ttlCutoff);
+      update(connection, "DROP TABLE p9_gm_mail_idempotency");
+      update(
+          connection,
+          "ALTER TABLE p9_gm_mail_idempotency_v2 RENAME TO p9_gm_mail_idempotency");
+      update(connection, "RELEASE SAVEPOINT p9_mail_idem_migrate");
+    } catch (SQLException ex) {
+      try {
+        update(connection, "ROLLBACK TO SAVEPOINT p9_mail_idem_migrate");
+        update(connection, "RELEASE SAVEPOINT p9_mail_idem_migrate");
+      } catch (SQLException rollbackEx) {
+        ex.addSuppressed(rollbackEx);
+      }
+      throw ex;
+    }
+  }
+
   static void ensureSchema(Connection connection) throws SQLException {
     update(
         connection,
@@ -229,14 +329,16 @@ final class GmDataOperations {
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_idempotency("
-            + "idempotency_key TEXT PRIMARY KEY, "
+            + "idempotency_key TEXT NOT NULL, "
             + "actor TEXT NOT NULL, "
             + "payload_hash TEXT NOT NULL, "
             + "batch_id TEXT NOT NULL, "
             + "batch_milestone INTEGER NOT NULL, "
             + "audit_id INTEGER NOT NULL, "
             + "sent_count INTEGER NOT NULL, "
-            + "created_at INTEGER NOT NULL)");
+            + "created_at INTEGER NOT NULL, "
+            + "PRIMARY KEY (actor, idempotency_key))");
+    migrateMailIdempotencyCompositePk(connection);
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_super_admin_ips("
