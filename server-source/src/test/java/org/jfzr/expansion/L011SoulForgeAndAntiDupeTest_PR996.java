@@ -15,6 +15,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,6 +34,8 @@ import org.jfzr.expansion.l011.L011SoulForgeTables_PR996.CombineRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables_PR996.EnhanceRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables_PR996.SoulGrade;
 import org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard_PR996;
+import org.jfzr.expansion.l011.L011SoulOptionStore;
+import org.jfzr.expansion.l011.L011SoulOptionStore.SoulOption;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireSoulInventory;
 
@@ -109,6 +112,7 @@ public final class L011SoulForgeAndAntiDupeTest_PR996 {
         testReadOnlyLockBeforeSchema(db);
         testEnhanceSuccessFailPityAndRollback(db);
         testCombineHeterogeneousPityAndGuards(db);
+        testCombineOptionsAndOrphanCleanup(db);
         testDisassembleAndLockCleanup(db);
         testConcurrent16ThreadsEnhanceVsDisassemble(db);
         testConcurrent16ThreadsDbOptimisticLockFallback(db);
@@ -391,6 +395,58 @@ public final class L011SoulForgeAndAntiDupeTest_PR996 {
     check(
         scalar(db, "SELECT gold FROM game_character WHERE id=201") == goldBefore,
         "跨品阶/MYTH 合成拒绝后零扣费");
+  }
+
+  private static void testCombineOptionsAndOrphanCleanup(Database db) throws Exception {
+    long owner = 201L;
+    execSql(db, "DELETE FROM p9_souls WHERE owner=" + owner);
+    execSql(db, "DELETE FROM p9_soul_slot WHERE owner=" + owner);
+    execSql(db, "UPDATE game_character SET gold=500000 WHERE id=" + owner);
+    L011SoulOptionStore.install(db);
+
+    long m1 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_A", 0, true, 0);
+    long m2 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_B", 0, true, 1);
+    long m3 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_C", 0, true, 2);
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, m1, "MIDDLE", new Random(31L));
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, m2, "MIDDLE", new Random(32L));
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, m3, "MIDDLE", new Random(33L));
+    long beforeOpts = scalar(db, "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner);
+
+    L011SoulForgeService_PR996 svc =
+        new L011SoulForgeService_PR996(
+            new L011SoulLockAndConcurrencyGuard_PR996(), new QueueRandom(0L, 0L, 123L), FIXED_CLOCK);
+
+    // 金币不足回滚时主表与词条表均不变
+    execSql(db, "UPDATE game_character SET gold=1 WHERE id=" + owner);
+    rejects(() -> svc.combineSouls(db, owner, List.of(m1, m2, m3)), "PR996 金币不足拒绝合成");
+    check(
+        scalar(db, "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner) == beforeOpts
+            && scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=" + owner) == 3,
+        "PR996 合成回滚后 p9_souls 与 l011_soul_options 保持原状");
+    execSql(db, "UPDATE game_character SET gold=500000 WHERE id=" + owner);
+
+    // 3 颗已鉴定 MIDDLE 升品 HIGH：生成 2-3 条词条，旧 3 颗材料词条残留为 0
+    CombineResult res = svc.combineSouls(db, owner, List.of(m1, m2, m3));
+    check(res.identified() && res.resultGrade() == SoulGrade.HIGH, "PR996 升品 HIGH 成功");
+    List<SoulOption> newOpts = L011SoulOptionStore.loadOptions(db, owner, res.resultOid());
+    check(newOpts.size() >= 2 && newOpts.size() <= 3, "PR996 HIGH 合成产出 2-3 条词条");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner
+                    + " AND oid IN (" + m1 + "," + m2 + "," + m3 + ")")
+            == 0,
+        "PR996 合成消耗的 3 颗材料词条残留为 0");
+
+    // 分解产出石后词条归零
+    svc.disassembleSouls(db, owner, List.of(res.resultOid()));
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner
+                    + " AND oid=" + res.resultOid())
+            == 0,
+        "PR996 分解后 l011_soul_options 对应行数为 0");
   }
 
   private static void testDisassembleAndLockCleanup(Database db) throws Exception {

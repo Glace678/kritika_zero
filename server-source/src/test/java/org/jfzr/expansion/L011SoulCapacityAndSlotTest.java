@@ -10,9 +10,11 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l011.L011SoulCapacityPolicy;
+import org.jfzr.expansion.l011.L011SoulOptionStore;
 import org.jfzr.expansion.l011.L011SoulSlotStore;
 import org.jfzr.expansion.l011.L011SoulSlotStore.SlotMeta;
 import org.jfzr.expansion.l011.L011SoulSlotStore.SlotOpResult;
@@ -56,6 +58,7 @@ public final class L011SoulCapacityAndSlotTest {
         testExpansionTo24DeltaFallbackAndClamp(db);
         testLegacyExcess20SoulsReadOnlyAndDisassemble(db);
         testSlotLockPagingAndToggleFlag(db);
+        testDisassembleCleansSoulOptions(db);
       }
       System.out.println("PASS L011SoulCapacityAndSlotTest assertions=" + assertions);
     } finally {
@@ -267,5 +270,34 @@ public final class L011SoulCapacityAndSlotTest {
         System.setProperty(L011SoulCapacityPolicy.ENABLED_PROPERTY, previous);
       }
     }
+  }
+
+  private static void testDisassembleCleansSoulOptions(Database db) throws Exception {
+    long owner = 102L;
+    L011SoulOptionStore.install(db);
+    Map<Integer, Long> slots = L011SoulSlotStore.listSlots(db, owner);
+    List<Long> oids = List.copyOf(slots.values());
+    check(oids.size() >= 2, "需要至少 2 颗灵魂石用于词条清理回归");
+    long targetOid = oids.get(0);
+    long survivorOid = oids.get(1);
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, targetOid, "RARE", new Random(71L));
+    var survivorOpts =
+        L011SoulOptionStore.identifyAndPersistOptions(db, owner, survivorOid, "RARE", new Random(72L));
+    check(
+        !L011SoulOptionStore.loadOptions(db, owner, targetOid).isEmpty(),
+        "分解前目标灵魂石具备词条");
+
+    SlotOpResult disRes = L011SoulSlotStore.disassembleSouls(db, owner, List.of(targetOid));
+    check(disRes.ok(), "带词条灵魂石通过槽位存储分解成功");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner
+                    + " AND oid=" + targetOid)
+            == 0,
+        "槽位分解后 l011_soul_options 对应行数为 0");
+    check(
+        L011SoulOptionStore.loadOptions(db, owner, survivorOid).equals(survivorOpts),
+        "未分解灵魂石的词条保持完整");
   }
 }

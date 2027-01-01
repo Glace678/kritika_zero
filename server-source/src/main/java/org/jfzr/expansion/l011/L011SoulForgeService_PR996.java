@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
@@ -230,6 +231,10 @@ public final class L011SoulForgeService_PR996 {
     String resultKind = pickSoulKindByGrade(connection, resultGrade);
     long resultOid = insertSoulInTxn(connection, owner, resultKind, allIdentified);
     int resultSlot = guard.assignFirstFreeSlotInTxn(connection, owner, resultOid);
+    if (allIdentified) {
+      L011SoulOptionStore.identifyAndPersistOptions(
+          connection, owner, resultOid, resultGrade.name(), new Random(randomSource.getAsLong()));
+    }
     long remainingGold = readGoldInTxn(connection, owner);
     return new CombineResult(
         resultOid,

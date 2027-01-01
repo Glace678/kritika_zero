@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
@@ -191,6 +192,10 @@ public final class L011SoulForgeService {
           saveCombinePity(connection, owner, inputGrade, pityAfter, now);
           String createdKind = pickRandomKindForGrade(connection, outputGrade);
           long createdOid = insertCombinedSoul(connection, owner, createdKind, allIdentified);
+          if (allIdentified) {
+            L011SoulOptionStore.identifyAndPersistOptions(
+                connection, owner, createdOid, outputGrade.name(), new Random(randomSource.getAsLong()));
+          }
           return new CombineResult(
               List.copyOf(validatedOids), createdOid, createdKind,
               inputGrade, outputGrade, 0, allIdentified,
@@ -279,6 +284,7 @@ public final class L011SoulForgeService {
     execUpdate(connection, "DELETE FROM p9_soul_slot WHERE owner=? AND oid=?", owner, soul.oid());
     deleteEnhancePity(connection, owner, soul.oid());
     L011SoulLockAndConcurrencyGuard.deleteLockRowInTxn(connection, owner, soul.oid());
+    L011SoulOptionStore.deleteOptions(connection, owner, soul.oid());
   }
 
   private long insertCombinedSoul(

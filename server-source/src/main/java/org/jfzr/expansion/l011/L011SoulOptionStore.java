@@ -1,7 +1,7 @@
 // 【模块职责】管理 L011 灵魂鉴定词条表 l011_soul_options 的建表、按品阶抽取、持久化与已装备灵魂查询。
 // 【上游入口与下游输出】0x632F 鉴定流程调用本存储落库 1–3 条词条，L011SoulWireCodec 读取生成真实 IdentifiedOptions。
 // 【线程模型与不变量】无静态可变业务缓存，写操作全部在 SQLite 事务内原子提交；同一灵魂词条键不重复。
-// 【安全修改指南（供人类与轻量 AI 阅读）】勿改表结构主键 (owner, oid, opt_index)；修改后运行 L011SoulProtocolWireTest。
+// 【安全修改指南（供人类与轻量 AI 阅读）】勿改表结构主键 (owner, oid, option_index)；修改后运行 L011SoulProtocolWireTest。
 package org.jfzr.expansion.l011;
 
 import java.sql.Connection;
@@ -26,12 +26,13 @@ import org.jfzr.data.Database;
 public final class L011SoulOptionStore {
   public static final String TABLE_DDL =
       "CREATE TABLE IF NOT EXISTS l011_soul_options("
-          + "owner INTEGER,"
-          + "oid INTEGER,"
-          + "opt_index INTEGER,"
+          + "owner INTEGER NOT NULL,"
+          + "oid INTEGER NOT NULL,"
+          + "option_index INTEGER NOT NULL CHECK(option_index>=0),"
           + "stat_key TEXT NOT NULL,"
           + "stat_value REAL NOT NULL,"
-          + "PRIMARY KEY(owner, oid, opt_index))";
+          + "active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),"
+          + "PRIMARY KEY(owner, oid, option_index))";
 
   public static final String INDEX_DDL =
       "CREATE INDEX IF NOT EXISTS idx_l011_soul_options_owner ON l011_soul_options(owner, oid)";
@@ -220,8 +221,8 @@ public final class L011SoulOptionStore {
     deleteOptions(conn, owner, oid);
     try (PreparedStatement ps =
         conn.prepareStatement(
-            "INSERT INTO l011_soul_options(owner, oid, opt_index, stat_key, stat_value)"
-                + " VALUES(?, ?, ?, ?, ?)")) {
+            "INSERT INTO l011_soul_options(owner, oid, option_index, stat_key, stat_value, active)"
+                + " VALUES(?, ?, ?, ?, ?, 1)")) {
       for (int i = 0; i < options.size(); i++) {
         SoulOption opt = options.get(i);
         if (opt == null) {
@@ -267,8 +268,8 @@ public final class L011SoulOptionStore {
     List<SoulOption> out = new ArrayList<>();
     try (PreparedStatement ps =
         conn.prepareStatement(
-            "SELECT opt_index, stat_key, stat_value FROM l011_soul_options"
-                + " WHERE owner=? AND oid=? ORDER BY opt_index ASC")) {
+            "SELECT option_index, stat_key, stat_value FROM l011_soul_options"
+                + " WHERE owner=? AND oid=? AND active=1 ORDER BY option_index ASC")) {
       ps.setLong(1, owner);
       ps.setLong(2, oid);
       try (ResultSet rs = ps.executeQuery()) {
@@ -291,8 +292,8 @@ public final class L011SoulOptionStore {
     Map<Long, List<SoulOption>> grouped = new LinkedHashMap<>();
     try (PreparedStatement ps =
         conn.prepareStatement(
-            "SELECT oid, opt_index, stat_key, stat_value FROM l011_soul_options"
-                + " WHERE owner=? ORDER BY oid ASC, opt_index ASC")) {
+            "SELECT oid, option_index, stat_key, stat_value FROM l011_soul_options"
+                + " WHERE owner=? AND active=1 ORDER BY oid ASC, option_index ASC")) {
       ps.setLong(1, owner);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
