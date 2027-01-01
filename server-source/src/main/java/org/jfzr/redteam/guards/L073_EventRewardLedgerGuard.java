@@ -7,6 +7,8 @@
 package org.jfzr.redteam.guards;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -137,5 +139,75 @@ public final class L073_EventRewardLedgerGuard {
       throw new BusinessRejectionException("illegal delimiter in clear token fields");
     }
     return cleanSession + TOKEN_DELIMITER + cleanActivity;
+  }
+
+  /**
+   * 校验小游戏玩法时长窗口与分数速率上限，阻断瞬时交卷、时钟倒流及超速伪造高分。
+   */
+  public static int validateMinigameElapsedAndScore(
+      long startedAtMs,
+      long nowMs,
+      long minElapsedMs,
+      long maxSessionMs,
+      long maxScorePerSecond,
+      int reportedScore) {
+    if (startedAtMs <= 0L || nowMs <= 0L || reportedScore < 0) {
+      throw new BusinessRejectionException("invalid minigame timing or score");
+    }
+    long elapsedMs = nowMs - startedAtMs;
+    if (elapsedMs < minElapsedMs) {
+      throw new BusinessRejectionException("minigame elapsed time below minimum: " + elapsedMs);
+    }
+    if (elapsedMs > maxSessionMs) {
+      throw new BusinessRejectionException("minigame session expired: " + elapsedMs);
+    }
+    long elapsedSeconds = Math.max(1L, (elapsedMs + 999L) / 1_000L);
+    long maxAllowedScore = Math.multiplyExact(elapsedSeconds, maxScorePerSecond);
+    if (reportedScore > maxAllowedScore) {
+      throw new BusinessRejectionException(
+          "minigame score exceeds rate cap: " + reportedScore + " > " + maxAllowedScore);
+    }
+    return reportedScore;
+  }
+
+  /**
+   * 在缺少 dia/updated_at 列的精简库中执行严格防溢出 CAS 加金，溢出立即抛出 BusinessRejectionException 触发整单回滚。
+   */
+  public static long applyCharacterGoldDeltaStrict(
+      Connection connection, int characterId, long goldDelta) throws SQLException {
+    if (connection == null || characterId <= 0 || goldDelta <= 0L || goldDelta > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("invalid strict gold grant parameters");
+    }
+    long currentGold = readCharacterGoldStrict(connection, characterId);
+    long nextGold = currentGold + goldDelta;
+    if (nextGold < 0L || nextGold > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("wallet ceiling exceeded for event reward");
+    }
+    String updateSql = "UPDATE game_character SET gold = ? WHERE id = ? AND gold = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      stmt.setLong(1, nextGold);
+      stmt.setInt(2, characterId);
+      stmt.setLong(3, currentGold);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("concurrent wallet mutation detected");
+      }
+    }
+    return nextGold;
+  }
+
+  private static long readCharacterGoldStrict(Connection connection, int characterId)
+      throws SQLException {
+    String sql =
+        "SELECT gold FROM game_character WHERE id = ? AND typeof(gold) = 'integer' "
+            + "AND gold BETWEEN 0 AND 2147483647";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("unknown or invalid wallet character: " + characterId);
+        }
+        return rows.getLong(1);
+      }
+    }
   }
 }

@@ -14,8 +14,11 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -23,6 +26,8 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L073_EventRewardLedgerGuard;
+import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 
 /** Independent SQLite-backed state machines for Wave 5 Paper Airplane, Keypush, and Building. */
@@ -121,6 +126,16 @@ public final class P12MinigameEventService {
       WHERE play_count < ?""";
 
   private static final WeakHashMap<Database, SchemaGate> SCHEMA_GATES = new WeakHashMap<>();
+  private static final Set<String> GENERIC_CLEAR_TOKENS = ConcurrentHashMap.newKeySet();
+  private static volatile LongSupplier genericClockMs = System::currentTimeMillis;
+
+  static void setGenericClockForTest(LongSupplier clock) {
+    genericClockMs = clock == null ? System::currentTimeMillis : clock;
+  }
+
+  static void clearGenericClearTokensForTest() {
+    GENERIC_CLEAR_TOKENS.clear();
+  }
 
   public record MinigameState(
       int playCount, int currentValue, int bestScore, boolean activeSession,
@@ -299,12 +314,28 @@ public final class P12MinigameEventService {
 
   public static void handleMiniGamePlay(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleMiniGamePlay(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleMiniGamePlay(
+        stateDao, characterId, (Session) null, packet, overrides);
+  }
+
+  public static void handleMiniGamePlay(
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
+    handleMiniGamePlay(
+        stateDao, characterId, resolveSessionKey(clientSession, characterId),
+        packet, overrides, genericClockMs.getAsLong());
   }
 
   static void handleMiniGamePlay(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       long nowMillis) {
+    handleMiniGamePlay(
+        stateDao, characterId, resolveSessionKey(null, characterId), packet, overrides, nowMillis);
+  }
+
+  static void handleMiniGamePlay(
+      P12WaveStateDao stateDao, int characterId, String sessionKey, Packet packet,
+      Map<String, Object> overrides, long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid minigame play actor");
     int mode = parseOptionalInt(packet.body(), 0, 100, "minigame play");
     requireEventActive(stateDao, EVENT_KEY_GENERIC_MINIGAME, nowMillis);
@@ -314,6 +345,8 @@ public final class P12MinigameEventService {
         stateDao.runAtomic(
             true,
             connection -> runGenericPlayTx(connection, characterId, mode, businessDay, nowMillis));
+    L073_EventRewardLedgerGuard.issueAuthoritativeClearToken(
+        sessionKey, genericActivityKey(characterId, nowMillis), GENERIC_CLEAR_TOKENS);
     overrides.put("Result", 0);
     if (outcome.goldChanged()) {
       P12EventRewardBridge.markGoldSync(overrides);
@@ -322,19 +355,36 @@ public final class P12MinigameEventService {
 
   public static void handleMiniGameReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleMiniGameReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleMiniGameReward(stateDao, characterId, (Session) null, packet, overrides);
+  }
+
+  public static void handleMiniGameReward(
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
+    handleMiniGameReward(
+        stateDao, characterId, resolveSessionKey(clientSession, characterId),
+        packet, overrides, genericClockMs.getAsLong());
   }
 
   static void handleMiniGameReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       long nowMillis) {
+    handleMiniGameReward(
+        stateDao, characterId, resolveSessionKey(null, characterId), packet, overrides, nowMillis);
+  }
+
+  static void handleMiniGameReward(
+      P12WaveStateDao stateDao, int characterId, String sessionKey, Packet packet,
+      Map<String, Object> overrides, long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid minigame reward actor");
     int score = parseOptionalInt(packet.body(), 0, KEYPUSH_MAX_SCORE, "minigame reward");
     requireEventActive(stateDao, EVENT_KEY_GENERIC_MINIGAME, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
     ClaimSync sync = stateDao.runAtomic(
-        true, connection -> runGenericRewardTx(connection, characterId, score, businessDay, nowMillis));
+        true,
+        connection -> runGenericRewardTx(
+            connection, characterId, sessionKey, score, businessDay, nowMillis));
     overrides.put("Result", 0);
     applyClaimSync(overrides, sync);
   }
@@ -401,8 +451,10 @@ public final class P12MinigameEventService {
     String rewardKey = jackpot ? REWARD_PAPER_AIRPLANE_JACKPOT : REWARD_PAPER_AIRPLANE;
     long goldReward = jackpot ? PAPER_AIRPLANE_MAX_GOLD_REWARD : PAPER_AIRPLANE_NORMAL_GOLD_REWARD;
     int tokenReward = jackpot ? 3 : 1;
-    List<InventorySlotSync> syncedSlots =
-        grantReward(connection, characterId, rewardKey, goldReward, tokenReward, nowMillis);
+    List<InventorySlotSync> syncedSlots = grantReward(
+        connection, characterId, rewardKey, goldReward, tokenReward, nowMillis,
+        P12EventSessionService.OP_EVENT_PAPER_AIRPLANE, "minigame_paper_airplane",
+        "l073:0x12BB:" + characterId + ":" + nextPlayCount + ":" + nowMillis);
     return new PaperAirplaneOutcome(distance, bestDistance, jackpot, syncedSlots);
   }
 
@@ -466,8 +518,10 @@ public final class P12MinigameEventService {
     }
     long goldReward = Math.min(KEYPUSH_MAX_GOLD_REWARD, 100L + (score / 500L) * 50L);
     int tokenReward = Math.max(1, Math.min(5, 1 + score / 2_000));
-    List<InventorySlotSync> syncedSlots =
-        grantReward(connection, characterId, REWARD_KEYPUSH, goldReward, tokenReward, nowMillis);
+    List<InventorySlotSync> syncedSlots = grantReward(
+        connection, characterId, REWARD_KEYPUSH, goldReward, tokenReward, nowMillis,
+        P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, "minigame_keypush",
+        "l073:0x9734:" + characterId + ":" + prev.challengeNonce());
     return new ValueSyncOutcome(bestScore, syncedSlots);
   }
 
@@ -493,8 +547,10 @@ public final class P12MinigameEventService {
     upsertState(connection, characterId, GAME_BUILDING, next);
     int tier = Math.min(10, 1 + nextFloor / 5);
     long goldReward = Math.min(BUILDING_MAX_GOLD_REWARD, 300L + 50L * tier);
-    List<InventorySlotSync> syncedSlots =
-        grantReward(connection, characterId, REWARD_BUILDING, goldReward, tier, nowMillis);
+    List<InventorySlotSync> syncedSlots = grantReward(
+        connection, characterId, REWARD_BUILDING, goldReward, tier, nowMillis,
+        P12EventSessionService.OP_EVENT_BUILDING, "minigame_building",
+        "l073:0xA3D1:" + characterId + ":" + nextPlayCount + ":" + nowMillis);
     return new ValueSyncOutcome(bestFloor, syncedSlots);
   }
 
@@ -523,24 +579,27 @@ public final class P12MinigameEventService {
   }
 
   private static ClaimSync runGenericRewardTx(
-      Connection connection, int characterId, int score, String businessDay, long nowMillis)
-      throws SQLException {
+      Connection connection, int characterId, String sessionKey, int score,
+      String businessDay, long nowMillis) throws SQLException {
     MinigameState prev = selectState(connection, characterId, GAME_GENERIC);
     if (prev == null || !prev.activeSession()) {
       throw new BusinessRejectionException("generic minigame session not active");
     }
+    int validScore = L073_EventRewardLedgerGuard.validateMinigameElapsedAndScore(
+        prev.updatedAt(), nowMillis, KEYPUSH_MIN_ELAPSED_MS, KEYPUSH_MAX_SESSION_MS,
+        KEYPUSH_MAX_SCORE_PER_SECOND, score);
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_GENERIC_MINIGAME, businessDay,
         GENERIC_DAILY_LIMIT, nowMillis);
     insertRewardClaimInTx(
-        connection, characterId, GAME_GENERIC, effectiveDay, score,
+        connection, characterId, GAME_GENERIC, effectiveDay, validScore,
         REWARD_ITEM_GENERIC, 1, GENERIC_GOLD_REWARD, nowMillis);
-    int bestScore = Math.max(prev.bestScore(), score);
+    int bestScore = Math.max(prev.bestScore(), validScore);
     String settleSql = "UPDATE p12_minigame_state "
         + "SET current_value = ?, best_score = ?, active_session = 0, updated_at = ? "
         + "WHERE character_id = ? AND game_type = ? AND active_session = 1";
     try (PreparedStatement stmt = connection.prepareStatement(settleSql)) {
-      stmt.setInt(1, score);
+      stmt.setInt(1, validScore);
       stmt.setInt(2, bestScore);
       stmt.setLong(3, nowMillis);
       stmt.setInt(4, characterId);
@@ -549,9 +608,14 @@ public final class P12MinigameEventService {
         throw new BusinessRejectionException("generic minigame session already settled");
       }
     }
-    grantProgressAndGold(connection, characterId, REWARD_GENERIC, GENERIC_GOLD_REWARD, 1, nowMillis);
+    String requestKey = "l073:0x3458:" + characterId + ":" + effectiveDay + ":" + prev.updatedAt();
+    grantProgressAndGold(
+        connection, characterId, REWARD_GENERIC, GENERIC_GOLD_REWARD, 1, nowMillis,
+        P12EventSessionService.OP_EVENT_MINIGAME_REWARD, "minigame_generic", requestKey);
     List<FeatureDb.InventoryChange> items = grantStockItemIfAvailable(
         connection, characterId, REWARD_ITEM_GENERIC, 1);
+    L073_EventRewardLedgerGuard.consumeAuthoritativeClearToken(
+        sessionKey, genericActivityKey(characterId, prev.updatedAt()), GENERIC_CLEAR_TOKENS);
     return new ClaimSync(true, items);
   }
 
@@ -570,8 +634,10 @@ public final class P12MinigameEventService {
     insertRewardClaimInTx(
         connection, characterId, GAME_BUILDING, effectiveDay, building.currentValue(),
         REWARD_ITEM_BUILDING, 1, BUILDING_EVENT_BONUS_GOLD, nowMillis);
+    String requestKey = "l073:0xBF01:" + characterId + ":" + effectiveDay;
     grantProgressAndGold(
-        connection, characterId, REWARD_BUILDING, BUILDING_EVENT_BONUS_GOLD, 1, nowMillis);
+        connection, characterId, REWARD_BUILDING, BUILDING_EVENT_BONUS_GOLD, 1, nowMillis,
+        P12EventSessionService.OP_EVENT_BUILDING_REWARD, "minigame_building_bonus", requestKey);
     List<FeatureDb.InventoryChange> items = grantStockItemIfAvailable(
         connection, characterId, REWARD_ITEM_BUILDING, 1);
     return new ClaimSync(true, items);
@@ -742,7 +808,8 @@ public final class P12MinigameEventService {
 
   private static void grantProgressAndGold(
       Connection connection, int characterId, String rewardKey,
-      long goldReward, int tokenReward, long nowMillis) throws SQLException {
+      long goldReward, int tokenReward, long nowMillis,
+      int opcode, String sourceTag, String requestKey) throws SQLException {
     String grantTokenSql = "INSERT INTO p12_event_progress "
         + "(character_id, event_key, progress_value, updated_at) VALUES (?, ?, ?, ?) "
         + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
@@ -755,13 +822,21 @@ public final class P12MinigameEventService {
       statement.setLong(4, nowMillis);
       statement.executeUpdate();
     }
-    StockLedgerRows.adjustCharacterWallet(connection, characterId, goldReward, 0L);
+    long[] nextWallet = StockLedgerRows.adjustCharacterWallet(connection, characterId, goldReward, 0L);
+    if (goldReward > 0L) {
+      boolean recorded = L073_EventRewardLedgerGuard.recordEventRewardGoldLedger(
+          connection, characterId, opcode, sourceTag, requestKey, goldReward, nextWallet[0]);
+      L073_EventRewardLedgerGuard.requireLedgerRecorded(goldReward, recorded);
+    }
   }
 
   private static List<InventorySlotSync> grantReward(
       Connection connection, int characterId, String rewardKey,
-      long goldReward, int tokenReward, long nowMillis) throws SQLException {
-    grantProgressAndGold(connection, characterId, rewardKey, goldReward, tokenReward, nowMillis);
+      long goldReward, int tokenReward, long nowMillis,
+      int opcode, String sourceTag, String requestKey) throws SQLException {
+    grantProgressAndGold(
+        connection, characterId, rewardKey, goldReward, tokenReward, nowMillis,
+        opcode, sourceTag, requestKey);
     return P12EventRewardBridge.grantRewardItemInTx(
         connection,
         characterId,
@@ -769,6 +844,17 @@ public final class P12MinigameEventService {
         tokenReward,
         null,
         "inventory full for minigame reward");
+  }
+
+  private static String resolveSessionKey(Session clientSession, int characterId) {
+    if (clientSession != null && clientSession.id() != null && !clientSession.id().isBlank()) {
+      return clientSession.id().trim();
+    }
+    return "char:" + characterId;
+  }
+
+  private static String genericActivityKey(int characterId, long startedAtMs) {
+    return "minigame:generic:" + characterId + ":" + startedAtMs;
   }
 
   private static MinigameState selectState(

@@ -297,67 +297,81 @@ public final class P12C11EventRoutesRegression {
         database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(500));
     check(intVal(noPlayReward, "Result") == 1, "0x3458 rejected without prior 0xBFD4 play");
 
-    long goldBeforePlay = readGold(database, CHAR_HERO);
-    Map<String, Object> play = P12WaveHandlers.applyBusinessLogic(
-        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
-        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
-    check(intVal(play, "Result") == 0, "0xBFD4 play Result=0");
-    check(
-        readGold(database, CHAR_HERO) == goldBeforePlay - P12MinigameEventService.GENERIC_GOLD_COST,
-        "0xBFD4 without ticket deducted GENERIC_GOLD_COST");
-    check(
-        Boolean.TRUE.equals(play.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
-        "0xBFD4 gold deduction sets STOCK_GOLD_SYNC_KEY");
-    check(
-        !play.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
-        "0xBFD4 does not set STOCK_INVENTORY_SYNC_KEY");
+    long basePlayMs = System.currentTimeMillis();
+    P12MinigameEventService.setGenericClockForTest(() -> basePlayMs);
+    try {
+      long goldBeforePlay = readGold(database, CHAR_HERO);
+      Map<String, Object> play = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+      check(intVal(play, "Result") == 0, "0xBFD4 play Result=0");
+      check(
+          readGold(database, CHAR_HERO) == goldBeforePlay - P12MinigameEventService.GENERIC_GOLD_COST,
+          "0xBFD4 without ticket deducted GENERIC_GOLD_COST");
+      check(
+          Boolean.TRUE.equals(play.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "0xBFD4 gold deduction sets STOCK_GOLD_SYNC_KEY");
+      check(
+          !play.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "0xBFD4 does not set STOCK_INVENTORY_SYNC_KEY");
 
-    Map<String, Object> doublePlay = P12WaveHandlers.applyBusinessLogic(
-        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
-        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
-    check(intVal(doublePlay, "Result") == 1, "0xBFD4 rejects overlapping active session");
-    check(
-        !doublePlay.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
-        "0xBFD4 rejected overlapping session does not set STOCK_GOLD_SYNC_KEY");
+      Map<String, Object> doublePlay = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+      check(intVal(doublePlay, "Result") == 1, "0xBFD4 rejects overlapping active session");
+      check(
+          !doublePlay.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "0xBFD4 rejected overlapping session does not set STOCK_GOLD_SYNC_KEY");
 
-    long goldBefore = readGold(database, CHAR_HERO);
-    int itemsBefore = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
-    Map<String, Object> rewardOverrides = P12WaveHandlers.applyBusinessLogic(
-        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
-        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(800)));
-    check(intVal(rewardOverrides, "Result") == 0, "0x3458 reward Result=0");
-    check(
-        Boolean.TRUE.equals(rewardOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
-        "0x3458 sets STOCK_GOLD_SYNC_KEY");
-    check(
-        rewardOverrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> list && !list.isEmpty(),
-        "0x3458 sets STOCK_ITEMS_SYNC_KEY");
-    check(
-        readGold(database, CHAR_HERO) == goldBefore + P12MinigameEventService.GENERIC_GOLD_REWARD,
-        "0x3458 granted gold");
-    check(
-        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
-        "0x3458 granted item");
+      Map<String, Object> instantReward = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(800)));
+      check(intVal(instantReward, "Result") == 1, "0x3458 instant reward rejected by L073 guard");
 
-    // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync.
-    grantEventProgress(database, CHAR_HERO, P12MinigameEventService.TICKET_GENERIC, 1);
-    long goldBeforeTicketPlay = readGold(database, CHAR_HERO);
-    Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
-        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
-        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
-    check(intVal(play2, "Result") == 0, "0xBFD4 second play with ticket succeeds");
-    check(
-        readGold(database, CHAR_HERO) == goldBeforeTicketPlay,
-        "0xBFD4 with ticket does not deduct gold");
-    check(
-        !play2.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
-        "0xBFD4 with ticket does not set STOCK_GOLD_SYNC_KEY");
-    check(
-        !play2.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
-        "0xBFD4 with ticket does not set STOCK_INVENTORY_SYNC_KEY");
-    Map<String, Object> dupReward = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
-    check(intVal(dupReward, "Result") == 1, "0x3458 same-day duplicate reward rejected");
+      P12MinigameEventService.setGenericClockForTest(() -> basePlayMs + 5_000L);
+      long goldBefore = readGold(database, CHAR_HERO);
+      int itemsBefore = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
+      Map<String, Object> rewardOverrides = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(800)));
+      check(intVal(rewardOverrides, "Result") == 0, "0x3458 reward Result=0");
+      check(
+          Boolean.TRUE.equals(rewardOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "0x3458 sets STOCK_GOLD_SYNC_KEY");
+      check(
+          rewardOverrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> list && !list.isEmpty(),
+          "0x3458 sets STOCK_ITEMS_SYNC_KEY");
+      check(
+          readGold(database, CHAR_HERO) == goldBefore + P12MinigameEventService.GENERIC_GOLD_REWARD,
+          "0x3458 granted gold");
+      check(
+          readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
+          "0x3458 granted item");
+
+      // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync.
+      grantEventProgress(database, CHAR_HERO, P12MinigameEventService.TICKET_GENERIC, 1);
+      long goldBeforeTicketPlay = readGold(database, CHAR_HERO);
+      Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+      check(intVal(play2, "Result") == 0, "0xBFD4 second play with ticket succeeds");
+      check(
+          readGold(database, CHAR_HERO) == goldBeforeTicketPlay,
+          "0xBFD4 with ticket does not deduct gold");
+      check(
+          !play2.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "0xBFD4 with ticket does not set STOCK_GOLD_SYNC_KEY");
+      check(
+          !play2.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "0xBFD4 with ticket does not set STOCK_INVENTORY_SYNC_KEY");
+      P12MinigameEventService.setGenericClockForTest(() -> basePlayMs + 10_000L);
+      Map<String, Object> dupReward = dispatchReply(
+          database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
+      check(intVal(dupReward, "Result") == 1, "0x3458 same-day duplicate reward rejected");
+    } finally {
+      P12MinigameEventService.setGenericClockForTest(null);
+      P12MinigameEventService.clearGenericClearTokensForTest();
+    }
   }
 
   private static void verifyBuildingReward0xBF01(Database database) throws Exception {
@@ -526,26 +540,38 @@ public final class P12C11EventRoutesRegression {
 
     P12EventConfigStore.configureWindow(
         dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, 0L);
-    long goldBefore = readGold(database, CHAR_HERO);
-    Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
-        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
-        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)));
-    check(intVal(first, "Result") == 0, "0x1B0B active claim Result=0");
-    check(
-        readGold(database, CHAR_HERO) == goldBefore + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
-        "0x1B0B granted gold");
+    try {
+      Map<String, Object> tooSoon = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+          new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)));
+      check(intVal(tooSoon, "Result") == 1, "0x1B0B rejects forged stayMinutes before 1m server stay");
 
-    Map<String, Object> dup = P12WaveHandlers.applyBusinessLogic(
-        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
-        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
-    check(intVal(dup, "Result") == 1, "0x1B0B same-day duplicate rejected");
+      P12SocialActivityEventService.recordVillageEntry(
+          CHAR_HERO, System.currentTimeMillis() - 60_000L);
+      long goldBefore = readGold(database, CHAR_HERO);
+      Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+          new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)));
+      check(intVal(first, "Result") == 0, "0x1B0B active claim Result=0");
+      check(
+          readGold(database, CHAR_HERO) == goldBefore + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
+          "0x1B0B granted gold");
 
-    long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
-    Map<String, Object> nextDay = new LinkedHashMap<>();
-    P12SocialActivityEventService.handleParkingVillage(
-        dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)),
-        nextDay, nextDayMs);
-    check(intVal(nextDay, "Result") == 0, "0x1B0B next 06:00 CST day succeeds");
+      Map<String, Object> dup = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+          new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
+      check(intVal(dup, "Result") == 1, "0x1B0B same-day duplicate rejected");
+
+      long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
+      P12SocialActivityEventService.recordVillageEntry(CHAR_HERO, nextDayMs - 60_000L);
+      Map<String, Object> nextDay = new LinkedHashMap<>();
+      P12SocialActivityEventService.handleParkingVillage(
+          dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)),
+          nextDay, nextDayMs);
+      check(intVal(nextDay, "Result") == 0, "0x1B0B next 06:00 CST day succeeds");
+    } finally {
+      P12SocialActivityEventService.clearVillageEntry(CHAR_HERO);
+    }
   }
 
   private static void verifyRecommendFriend0x6326(Database database) throws Exception {

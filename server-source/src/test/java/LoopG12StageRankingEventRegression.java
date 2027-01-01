@@ -690,7 +690,7 @@ public final class LoopG12StageRankingEventRegression {
       // 4. 0xEB76 EndType validation & online (channel != null) NativeRequestEnvelope + explicit replies
       EmbeddedChannel channel = new EmbeddedChannel();
       try {
-        Session onlineOwner = new Session("g12-live-410", channel, null);
+        Session onlineOwner = new Session(realOwner.id(), channel, null);
         onlineOwner.characterId(410);
         onlineOwner.accountId(9010L);
         onlineOwner.playerSerial(4100);
@@ -741,8 +741,8 @@ public final class LoopG12StageRankingEventRegression {
         check(asInt(instantOnlineEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
             "online instant EndType=0 without combat stage/duration rejected");
 
-        // Valid EndType=0 closes active session on online connection once in combat stage & >= min duration
-        onlineOwner.currentStage("Event_Hardening");
+        // Valid EndType=0 closes active session on online connection once in combat stage with settled combat & >= min duration
+        bindBossClearAuthority(onlineOwner, "Event_Hardening", "run-410", 41099);
         StageEventLimitStore.useClock(
             Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS), ZoneOffset.UTC));
         Map<String, Object> validEnd = dispatchAndDecode(
@@ -2011,7 +2011,7 @@ public final class LoopG12StageRankingEventRegression {
           && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
           "online 0xEB76(0) from town rejected");
 
-      onlineHero.currentStage("Event_RewardTrial");
+      bindBossClearAuthority(onlineHero, "Event_RewardTrial", "run-801", 80199);
       Map<String, Object> validClear = dispatchAndDecode(
           huntDb,
           onlineHero,
