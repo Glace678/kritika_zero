@@ -173,7 +173,6 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF,
           OP_CASH_PRODUCT_LIST,
           0x80EA -> true;
@@ -202,7 +201,6 @@ final class OpcodeCatalog {
           OP_DELETE_SECOND_PWD,
           OP_SWAP_SELECT_SLOT,
           OP_SORT_SELECT_SLOT,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF,
           0x80EA -> true;
       default -> false;
