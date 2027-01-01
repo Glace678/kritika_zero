@@ -249,7 +249,21 @@ public final class L060_BuffAddAndSchedulerFuzzTest {
         L060_BuffAuthorityGuard.resolveRefreshEndTimeMs(nowMs, existingDurationMs, false);
     require(noRefresh == -1L, "refreshOnStack=false must return -1L");
 
-    System.out.println("Case D (refresh consistency & saturating addition) PASS");
+    long zeroDurRefresh = L060_BuffAuthorityGuard.resolveRefreshEndTimeMs(nowMs, 0L, true);
+    long negDurRefresh = L060_BuffAuthorityGuard.resolveRefreshEndTimeMs(nowMs, -15_000L, true);
+    long minDurRefresh =
+        L060_BuffAuthorityGuard.resolveRefreshEndTimeMs(nowMs, Long.MIN_VALUE, true);
+    require(
+        zeroDurRefresh == -1L && zeroDurRefresh != Long.MAX_VALUE,
+        "durationMs=0 refresh must return -1L and never Long.MAX_VALUE");
+    require(
+        negDurRefresh == -1L && negDurRefresh != Long.MAX_VALUE,
+        "negative durationMs refresh must return -1L and never Long.MAX_VALUE");
+    require(
+        minDurRefresh == -1L && minDurRefresh != Long.MAX_VALUE,
+        "Long.MIN_VALUE durationMs refresh must return -1L and never Long.MAX_VALUE");
+
+    System.out.println("Case D (refresh consistency, saturating addition & non-positive rejection) PASS");
   }
 
   /** 用例 E：隔离 BuffTickScheduler 复现 C5 现状基线并核对 Case 8 地板防护阴性对照。 */

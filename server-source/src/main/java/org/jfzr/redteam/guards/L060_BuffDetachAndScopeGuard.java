@@ -4,10 +4,12 @@
 // 【安全修改指南】修改规则后运行 BuffProjectileSpoofFuzzTest 与 server-source/build.py 验证。
 package org.jfzr.redteam.guards;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -17,6 +19,7 @@ import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -31,15 +34,20 @@ public final class L060_BuffDetachAndScopeGuard {
   public static final String SCOPED_BROADCAST_PROP = "jfzr.l060.scopedBuffBroadcast";
   public static final int MAX_BUFF_ID_OR_CAT_CHARS = 128;
   public static final long CLEANSE_TOKEN_TTL_MS = 5_000L;
+  public static final int MAX_CLEANSE_TOKENS = 4096;
   public static final Set<String> DEFAULT_CLIENT_CANCELABLE_CATEGORIES =
       Set.of("BUFF_SELF_TOGGLE", "AURA_TOGGLE");
 
+  private static final Object CLEANSE_TOKEN_LOCK = new Object();
+  private static int cleanseTokenWrites;
   private static final ConcurrentHashMap<Integer, Long> CLEANSE_TOKENS = new ConcurrentHashMap<>();
   private static final Set<String> EXTRA_CANCELABLE_CATEGORIES = ConcurrentHashMap.newKeySet();
   private static final ConcurrentHashMap<String, Boolean> PROTECTED_BUFF_IDS =
       new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String, Boolean> GLOBAL_BUFF_IDS =
       new ConcurrentHashMap<>();
+  private static final Field ACTOR_BUFFS_FIELD = resolveActorBuffsField();
+  private static final Field ACTIVE_BUFF_SPEC_FIELD = resolveActiveBuffSpecField();
 
   public record DetachDecision(boolean allowed, int removedCount, String reason) {}
 
@@ -83,7 +91,22 @@ public final class L060_BuffDetachAndScopeGuard {
       return;
     }
     long expiresAt = saturatingAdd(nowMs, ttlMs);
-    CLEANSE_TOKENS.merge(actorSerial, expiresAt, Math::max);
+    synchronized (CLEANSE_TOKEN_LOCK) {
+      if ((++cleanseTokenWrites & 63) == 0) {
+        pruneExpiredCleanseTokens(nowMs);
+      }
+      if (!CLEANSE_TOKENS.containsKey(actorSerial) && CLEANSE_TOKENS.size() >= MAX_CLEANSE_TOKENS) {
+        pruneExpiredCleanseTokens(nowMs);
+        if (CLEANSE_TOKENS.size() >= MAX_CLEANSE_TOKENS) {
+          evictEarliestCleanseToken();
+        }
+      }
+      CLEANSE_TOKENS.merge(actorSerial, expiresAt, Math::max);
+    }
+  }
+
+  public static int cleanseTokenCount() {
+    return CLEANSE_TOKENS.size();
   }
 
   public static void revokeCleanseToken(int actorSerial) {
@@ -93,7 +116,10 @@ public final class L060_BuffDetachAndScopeGuard {
   }
 
   public static void resetStateForTests() {
-    CLEANSE_TOKENS.clear();
+    synchronized (CLEANSE_TOKEN_LOCK) {
+      CLEANSE_TOKENS.clear();
+      cleanseTokenWrites = 0;
+    }
     EXTRA_CANCELABLE_CATEGORIES.clear();
     PROTECTED_BUFF_IDS.clear();
     GLOBAL_BUFF_IDS.clear();
@@ -147,11 +173,11 @@ public final class L060_BuffDetachAndScopeGuard {
     if (target == null) {
       return new DetachDecision(false, 0, "DENY_BUFF_NOT_FOUND");
     }
-    if (isClientCancelable(target)) {
+    if (isClientCancelable(scheduler, targetSerial, target)) {
       int removed = scheduler.detachById(targetSerial, buffId, count, nowMs);
       return new DetachDecision(true, removed, "ALLOW_CLIENT_CANCELABLE_WHITELIST");
     }
-    if (!isRegisteredGlobal(target.buffId()) && consumeCleanseToken(targetSerial, nowMs)) {
+    if (!isGlobalBuff(scheduler, targetSerial, target) && consumeCleanseToken(targetSerial, nowMs)) {
       int removed = scheduler.detachById(targetSerial, buffId, count, nowMs);
       return new DetachDecision(true, removed, "ALLOW_CLEANSE_TOKEN");
     }
@@ -176,11 +202,11 @@ public final class L060_BuffDetachAndScopeGuard {
     if (target == null) {
       return new DetachDecision(false, 0, "DENY_BUFF_NOT_FOUND");
     }
-    if (isClientCancelable(target)) {
+    if (isClientCancelable(scheduler, targetSerial, target)) {
       boolean ok = scheduler.detachBySerial(targetSerial, buffSerial, nowMs);
       return new DetachDecision(true, ok ? 1 : 0, "ALLOW_CLIENT_CANCELABLE_WHITELIST");
     }
-    if (!isRegisteredGlobal(target.buffId()) && consumeCleanseToken(targetSerial, nowMs)) {
+    if (!isGlobalBuff(scheduler, targetSerial, target) && consumeCleanseToken(targetSerial, nowMs)) {
       boolean ok = scheduler.detachBySerial(targetSerial, buffSerial, nowMs);
       return new DetachDecision(true, ok ? 1 : 0, "ALLOW_CLEANSE_TOKEN");
     }
@@ -211,9 +237,11 @@ public final class L060_BuffDetachAndScopeGuard {
       }
       return new DetachDecision(false, 0, "DENY_NO_CANCELABLE_BUFF_OR_TOKEN");
     }
-    if (consumeCleanseToken(targetSerial, nowMs)) {
-      int removed = detachNonGlobalByCategory(scheduler, targetSerial, active, category, nowMs);
-      return new DetachDecision(true, removed, "ALLOW_CLEANSE_TOKEN");
+    List<BuffTickScheduler.BuffSnapshot> cleanable =
+        findNonGlobalByCategory(scheduler, targetSerial, active, category);
+    if (!cleanable.isEmpty() && consumeCleanseToken(targetSerial, nowMs)) {
+      int removed = detachSnapshots(scheduler, targetSerial, cleanable, nowMs);
+      return new DetachDecision(removed > 0, removed, "ALLOW_CLEANSE_TOKEN");
     }
     return new DetachDecision(false, 0, "DENY_CATEGORY_NOT_CANCELABLE");
   }
@@ -245,6 +273,7 @@ public final class L060_BuffDetachAndScopeGuard {
     }
     Session target = findSessionByPlayerSerial(sessions, actorSerial);
     if (target == null) {
+      emitNonPlayerScopedBuffPacket(sessions, actorSerial, packet, sender);
       return;
     }
     StageRoom targetRoom = target.stageRoom();
@@ -295,16 +324,92 @@ public final class L060_BuffDetachAndScopeGuard {
         || EXTRA_CANCELABLE_CATEGORIES.contains(normalized);
   }
 
-  private static boolean isClientCancelable(BuffTickScheduler.BuffSnapshot snapshot) {
+  private static boolean isClientCancelable(
+      BuffTickScheduler scheduler, int targetSerial, BuffTickScheduler.BuffSnapshot snapshot) {
     if (snapshot == null || !isCancelableCategory(snapshot.category())) {
       return false;
     }
     String key = normalizeKey(snapshot.buffId());
-    return !PROTECTED_BUFF_IDS.containsKey(key) && !GLOBAL_BUFF_IDS.containsKey(key);
+    return !PROTECTED_BUFF_IDS.containsKey(key) && !isGlobalBuff(scheduler, targetSerial, snapshot);
+  }
+
+  private static boolean isGlobalBuff(
+      BuffTickScheduler scheduler, int targetSerial, BuffTickScheduler.BuffSnapshot snapshot) {
+    if (snapshot == null) {
+      return false;
+    }
+    return isRegisteredGlobal(snapshot.buffId())
+        || isGlobalInScheduler(scheduler, targetSerial, snapshot.buffSerial());
   }
 
   private static boolean isRegisteredGlobal(String buffId) {
     return buffId != null && GLOBAL_BUFF_IDS.containsKey(normalizeKey(buffId));
+  }
+
+  private static boolean isGlobalInScheduler(
+      BuffTickScheduler scheduler, int actorSerial, int buffSerial) {
+    if (scheduler == null || ACTOR_BUFFS_FIELD == null || ACTIVE_BUFF_SPEC_FIELD == null) {
+      return true;
+    }
+    try {
+      synchronized (scheduler) {
+        @SuppressWarnings("unchecked")
+        ConcurrentHashMap<Integer, Map<Integer, ?>> actorBuffs =
+            (ConcurrentHashMap<Integer, Map<Integer, ?>>) ACTOR_BUFFS_FIELD.get(scheduler);
+        Map<Integer, ?> map = actorBuffs == null ? null : actorBuffs.get(actorSerial);
+        Object activeBuff = map == null ? null : map.get(buffSerial);
+        if (activeBuff == null) {
+          return false;
+        }
+        Object specObj = ACTIVE_BUFF_SPEC_FIELD.get(activeBuff);
+        return specObj instanceof BuffTickScheduler.BuffSpec spec && spec.global();
+      }
+    } catch (ReflectiveOperationException failure) {
+      return true;
+    }
+  }
+
+  private static Field resolveActorBuffsField() {
+    try {
+      Field field = BuffTickScheduler.class.getDeclaredField("actorBuffs");
+      field.setAccessible(true);
+      return field;
+    } catch (ReflectiveOperationException failure) {
+      return null;
+    }
+  }
+
+  private static Field resolveActiveBuffSpecField() {
+    try {
+      for (Class<?> nested : BuffTickScheduler.class.getDeclaredClasses()) {
+        if ("ActiveBuff".equals(nested.getSimpleName())) {
+          Field field = nested.getDeclaredField("spec");
+          field.setAccessible(true);
+          return field;
+        }
+      }
+      return null;
+    } catch (ReflectiveOperationException failure) {
+      return null;
+    }
+  }
+
+  private static void pruneExpiredCleanseTokens(long nowMs) {
+    CLEANSE_TOKENS.entrySet().removeIf(entry -> entry.getValue() < nowMs);
+  }
+
+  private static void evictEarliestCleanseToken() {
+    Integer victimKey = null;
+    long earliestExpiry = Long.MAX_VALUE;
+    for (Map.Entry<Integer, Long> entry : CLEANSE_TOKENS.entrySet()) {
+      if (victimKey == null || entry.getValue() < earliestExpiry) {
+        victimKey = entry.getKey();
+        earliestExpiry = entry.getValue();
+      }
+    }
+    if (victimKey != null) {
+      CLEANSE_TOKENS.remove(victimKey);
+    }
   }
 
   private static String normalizeKey(String raw) {
@@ -335,7 +440,7 @@ public final class L060_BuffDetachAndScopeGuard {
       if (categoryFilter != null && !categoryFilter.equalsIgnoreCase(snap.category())) {
         continue;
       }
-      if (isClientCancelable(snap)) {
+      if (isClientCancelable(scheduler, targetSerial, snap)) {
         serials.add(snap.buffSerial());
       }
     }
@@ -348,17 +453,29 @@ public final class L060_BuffDetachAndScopeGuard {
     return removed;
   }
 
-  private static int detachNonGlobalByCategory(
+  private static List<BuffTickScheduler.BuffSnapshot> findNonGlobalByCategory(
       BuffTickScheduler scheduler,
       int targetSerial,
       List<BuffTickScheduler.BuffSnapshot> active,
-      String category,
-      long nowMs) {
-    int removed = 0;
+      String category) {
+    List<BuffTickScheduler.BuffSnapshot> matched = new ArrayList<>();
     for (BuffTickScheduler.BuffSnapshot snap : active) {
       if (category.equalsIgnoreCase(snap.category())
-          && !isRegisteredGlobal(snap.buffId())
-          && scheduler.detachBySerial(targetSerial, snap.buffSerial(), nowMs)) {
+          && !isGlobalBuff(scheduler, targetSerial, snap)) {
+        matched.add(snap);
+      }
+    }
+    return matched;
+  }
+
+  private static int detachSnapshots(
+      BuffTickScheduler scheduler,
+      int targetSerial,
+      List<BuffTickScheduler.BuffSnapshot> snapshots,
+      long nowMs) {
+    int removed = 0;
+    for (BuffTickScheduler.BuffSnapshot snap : snapshots) {
+      if (scheduler.detachBySerial(targetSerial, snap.buffSerial(), nowMs)) {
         removed++;
       }
     }
@@ -383,6 +500,87 @@ public final class L060_BuffDetachAndScopeGuard {
       }
     }
     return null;
+  }
+
+  private static void emitNonPlayerScopedBuffPacket(
+      SessionManager sessions,
+      int actorSerial,
+      Packet packet,
+      BiConsumer<Session, Packet> sender) {
+    List<Session> gameSessions = sessions.byStage(Stage.GAME);
+    List<Session> owners = findNonPlayerOwners(gameSessions, actorSerial);
+    if (!owners.isEmpty()) {
+      deliverToOwnerScopes(gameSessions, owners, packet, sender);
+      return;
+    }
+    List<Session> dungeonTargets = collectActiveDungeonSessions(gameSessions);
+    List<Session> recipients =
+        dungeonTargets.isEmpty() ? collectCombatStageSessions(gameSessions) : dungeonTargets;
+    for (Session recipient : recipients) {
+      sender.accept(recipient, packet);
+    }
+  }
+
+  private static List<Session> findNonPlayerOwners(List<Session> gameSessions, int actorSerial) {
+    List<Session> owners = new ArrayList<>();
+    for (Session candidate : gameSessions) {
+      if (isDeliverableGameSession(candidate) && sessionOwnsNonPlayerActor(candidate, actorSerial)) {
+        owners.add(candidate);
+      }
+    }
+    return owners;
+  }
+
+  private static boolean sessionOwnsNonPlayerActor(Session session, int actorSerial) {
+    if (session.questNpcId(actorSerial) != null || session.isTrialMentor(actorSerial)) {
+      return true;
+    }
+    StageRoom room = session.stageRoom();
+    StageCombatState.EntryRoster roster = room == null ? null : room.initialRoster();
+    return roster != null && roster.actors().containsKey(actorSerial);
+  }
+
+  private static void deliverToOwnerScopes(
+      List<Session> gameSessions,
+      List<Session> owners,
+      Packet packet,
+      BiConsumer<Session, Packet> sender) {
+    Set<String> deliveredIds = new HashSet<>();
+    for (Session owner : owners) {
+      StageRoom ownerRoom = owner.stageRoom();
+      for (Session candidate : gameSessions) {
+        if (!isDeliverableGameSession(candidate) || deliveredIds.contains(candidate.id())) {
+          continue;
+        }
+        if (ownerRoom == null ? candidate == owner : isSameRoomScope(owner, ownerRoom, candidate)) {
+          deliveredIds.add(candidate.id());
+          sender.accept(candidate, packet);
+        }
+      }
+    }
+  }
+
+  private static List<Session> collectActiveDungeonSessions(List<Session> gameSessions) {
+    List<Session> targets = new ArrayList<>();
+    for (Session candidate : gameSessions) {
+      String runId = candidate.dungeonRunId();
+      if (isDeliverableGameSession(candidate) && runId != null && !runId.isBlank()) {
+        targets.add(candidate);
+      }
+    }
+    return targets;
+  }
+
+  private static List<Session> collectCombatStageSessions(List<Session> gameSessions) {
+    List<Session> targets = new ArrayList<>();
+    for (Session candidate : gameSessions) {
+      if (isDeliverableGameSession(candidate)
+          && !candidate.villageEntry()
+          && candidate.stageRoom() != null) {
+        targets.add(candidate);
+      }
+    }
+    return targets;
   }
 
   private static Session findSessionByPlayerSerial(SessionManager sessions, int actorSerial) {
