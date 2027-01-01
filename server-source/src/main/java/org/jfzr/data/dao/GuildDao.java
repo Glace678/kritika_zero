@@ -112,8 +112,11 @@ public final class GuildDao {
     if (masterId <= 0L) {
       return false;
     }
-    String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
-        + " WHERE m.guild_id=? AND m.character_id=?";
+    String sql = hasTable(connection, "game_character")
+        ? "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+            + " WHERE m.guild_id=? AND m.character_id=?"
+        : "SELECT 1 FROM guild_member m"
+            + " WHERE m.guild_id=? AND m.character_id=? AND m.grade='MASTER'";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, guildId);
       query.setLong(2, masterId);

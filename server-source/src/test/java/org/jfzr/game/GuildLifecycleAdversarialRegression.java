@@ -432,8 +432,13 @@ public final class GuildLifecycleAdversarialRegression {
         "INSERT INTO guild_management_authority VALUES(" + gid + ",'RECRUIT',2,100)",
         "INSERT INTO guild_siege_zone VALUES(" + zoneId + "," + gid + ",100,'OCCUPIED')",
         "INSERT INTO guild_siege_bid VALUES('2026-W52'," + zoneId + "," + gid + ",100,100)",
-        "INSERT INTO guild_siege_stats VALUES(" + gid + ",100,1,1,50,100)",
-        "INSERT INTO guild_siege_member_progress VALUES(" + gid + "," + masterId + ",10,20,5,5,'')",
+        "INSERT INTO guild_siege_stats(guild_id,point,attack_win_count,defence_win_count,"
+            + "weekly_donate_war_point,weekly_donate_war_point_time,weekly_donate_week_key)"
+            + " VALUES(" + gid + ",100,1,1,50,100,'2026-W52')",
+        "INSERT INTO guild_siege_member_progress(guild_id,character_id,siege_coin,"
+            + "total_siege_point,weekly_siege_point,weekly_donate_coin,"
+            + "weekly_cycle_key,weekly_week_key,attended_zones)"
+            + " VALUES(" + gid + "," + masterId + ",10,20,5,5,'2026-W52','2026-W52','')",
         "INSERT INTO guild_siege_ban_skill VALUES(" + gid + ",'2026-W52','[]',100)",
         "INSERT INTO guild_siege_reward_claim VALUES(" + masterId + ",'2026-W52'," + zoneId + "," + gid + ",100)",
         "INSERT INTO guild_comp_entry VALUES('2026-S1'," + gid + ",1,1050,20,'[]',"
