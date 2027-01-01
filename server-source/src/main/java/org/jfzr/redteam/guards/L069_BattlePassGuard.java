@@ -240,19 +240,32 @@ public final class L069_BattlePassGuard {
       throw new IllegalArgumentException("nowEpochSeconds must be non-negative");
     }
     if (!TradeModels.tableExists(conn, "battle_pass_season") || isSeasonTableEmpty(conn)) {
-      return defaultSeason();
+      return defaultSeason(nowEpochSeconds);
     }
+    boolean hasWindowCols = hasSeasonWindowColumns(conn);
     String sql =
-        "SELECT season_id, max_step, max_grade, updated_at FROM battle_pass_season "
-            + "WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1";
+        hasWindowCols
+            ? "SELECT season_id, max_step, max_grade, started_at, ends_at, updated_at "
+                + "FROM battle_pass_season "
+                + "WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1"
+            : "SELECT season_id, max_step, max_grade, updated_at FROM battle_pass_season "
+                + "WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       if (!rs.next()) {
         return null;
       }
+      long startedAt = hasWindowCols ? rs.getLong(4) : 0L;
+      long endsAt = hasWindowCols ? rs.getLong(5) : 0L;
+      long updatedAt = hasWindowCols ? rs.getLong(6) : rs.getLong(4);
       return toUnexpiredSeason(
-          rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getLong(4), nowEpochSeconds);
+          rs.getString(1), rs.getInt(2), rs.getInt(3), startedAt, endsAt, updatedAt, nowEpochSeconds);
     }
+  }
+
+  private static boolean hasSeasonWindowColumns(Connection conn) throws SQLException {
+    return TradeModels.columnExists(conn, "battle_pass_season", "started_at")
+        && TradeModels.columnExists(conn, "battle_pass_season", "ends_at");
   }
 
   private static boolean isSeasonTableEmpty(Connection conn) throws SQLException {
@@ -263,11 +276,19 @@ public final class L069_BattlePassGuard {
   }
 
   private static SeasonConfig toUnexpiredSeason(
-      String seasonId, int rawMaxStep, int rawMaxGrade, long updatedAt, long nowEpochSeconds) {
-    if (seasonId == null || seasonId.isBlank() || updatedAt <= 0L) {
+      String seasonId,
+      int rawMaxStep,
+      int rawMaxGrade,
+      long startedAt,
+      long endsAt,
+      long updatedAt,
+      long nowEpochSeconds) {
+    long startEpoch = startedAt > 0L ? startedAt : updatedAt;
+    if (seasonId == null || seasonId.isBlank() || startEpoch <= 0L) {
       return null;
     }
-    if (isExpired(updatedAt, nowEpochSeconds)) {
+    long endEpoch = resolveWindowEnd(startEpoch, endsAt);
+    if (endEpoch <= startEpoch || endEpoch <= nowEpochSeconds) {
       return null;
     }
     int maxStep = Math.max(1, Math.min(rawMaxStep, BattlePassRewardService.MAX_STEP));
@@ -275,21 +296,30 @@ public final class L069_BattlePassGuard {
         Math.max(
             BattlePassRewardService.FREE_GRADE,
             Math.min(rawMaxGrade, BattlePassRewardService.MAX_GRADE));
-    return new SeasonConfig(seasonId.trim(), maxStep, maxGrade);
+    return new SeasonConfig(seasonId.trim(), maxStep, maxGrade, startEpoch, endEpoch);
   }
 
-  private static boolean isExpired(long updatedAt, long nowEpochSeconds) {
-    if (updatedAt > Long.MAX_VALUE - SEASON_DURATION_SECONDS) {
-      return false;
+  private static long resolveWindowEnd(long startEpoch, long endsAt) {
+    if (endsAt > 0L) {
+      return endsAt;
     }
-    return updatedAt + SEASON_DURATION_SECONDS <= nowEpochSeconds;
+    if (startEpoch > Long.MAX_VALUE - SEASON_DURATION_SECONDS) {
+      return Long.MAX_VALUE;
+    }
+    return startEpoch + SEASON_DURATION_SECONDS;
   }
 
-  private static SeasonConfig defaultSeason() {
+  private static SeasonConfig defaultSeason(long nowEpochSeconds) {
+    long endEpoch =
+        nowEpochSeconds > Long.MAX_VALUE - SEASON_DURATION_SECONDS
+            ? Long.MAX_VALUE
+            : nowEpochSeconds + SEASON_DURATION_SECONDS;
     return new SeasonConfig(
         BattlePassRewardService.DEFAULT_SEASON,
         BattlePassRewardService.MAX_STEP,
-        BattlePassRewardService.MAX_GRADE);
+        BattlePassRewardService.MAX_GRADE,
+        1L,
+        endEpoch);
   }
 
 }

@@ -222,7 +222,7 @@ public final class BattlePassRewardService {
         "SELECT 1 FROM p12_cashshop_entitlement "
             + "WHERE character_id = ? "
             + "AND (product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ?) "
-            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
+            + "AND quantity > 0 AND expires_at > ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, "battle_pass:" + escapedSeason + ":%");
