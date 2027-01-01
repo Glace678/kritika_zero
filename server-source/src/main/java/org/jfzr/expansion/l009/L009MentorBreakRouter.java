@@ -8,7 +8,6 @@ package org.jfzr.expansion.l009;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.util.LinkedHashMap;
@@ -17,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.expansion.l009.L009MentorBindingLocator.ActiveBreakTarget;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -45,13 +45,6 @@ public final class L009MentorBreakRouter {
   private static volatile Clock clock = Clock.systemUTC();
 
   private L009MentorBreakRouter() {}
-
-  private record ActiveBreakTarget(
-      long bindingId,
-      long mentorId,
-      long apprenticeId,
-      long breakRequesterId,
-      long breakExpiresAt) {}
 
   private record BreakAgreeCommit(
       long bindingId,
@@ -196,7 +189,8 @@ public final class L009MentorBreakRouter {
           CommunityIdentity actor = CommunityIdentity.owner(conn, session);
           long actorId = actor.characterId();
           long now = nowEpochSecond();
-          ActiveBreakTarget target = findActiveBindingById(conn, actorId, bindingId);
+          ActiveBreakTarget target =
+              L009MentorBindingLocator.findActiveBindingById(conn, actorId, bindingId);
           SocialBody.require(target != null, "active_binding_not_found");
           SocialBody.require(
               target.breakRequesterId() != 0L
@@ -204,8 +198,11 @@ public final class L009MentorBreakRouter {
                   && target.breakExpiresAt() > now,
               "break_request_not_pending");
           updateBreakAgreeRow(conn, bindingId, agree, now);
-          Map<String, Object> mentorSnap = snapshotFields(conn, target.mentorId(), now);
-          Map<String, Object> apprenticeSnap = snapshotFields(conn, target.apprenticeId(), now);
+          long preferredBindingId = agree ? 0L : bindingId;
+          Map<String, Object> mentorSnap =
+              snapshotFields(conn, target.mentorId(), now, preferredBindingId);
+          Map<String, Object> apprenticeSnap =
+              snapshotFields(conn, target.apprenticeId(), now, preferredBindingId);
           return new BreakAgreeCommit(
               bindingId,
               target.mentorId(),
@@ -225,12 +222,19 @@ public final class L009MentorBreakRouter {
           CommunityIdentity actor = CommunityIdentity.owner(conn, session);
           long actorId = actor.characterId();
           long now = nowEpochSecond();
-          ActiveBreakTarget target = findActiveBreakTarget(conn, actorId, targetId);
+          ActiveBreakTarget target =
+              L009MentorBindingLocator.findActiveBreakTarget(conn, actorId, targetId);
           SocialBody.require(target != null, "active_binding_not_found");
           long penaltyMicros =
               applyBreakRequestMutation(conn, target, actorId, requestType, now);
-          Map<String, Object> mentorSnap = snapshotFields(conn, target.mentorId(), now);
-          Map<String, Object> apprenticeSnap = snapshotFields(conn, target.apprenticeId(), now);
+          long preferredBindingId =
+              requestType == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE
+                  ? target.bindingId()
+                  : 0L;
+          Map<String, Object> mentorSnap =
+              snapshotFields(conn, target.mentorId(), now, preferredBindingId);
+          Map<String, Object> apprenticeSnap =
+              snapshotFields(conn, target.apprenticeId(), now, preferredBindingId);
           return new BreakRequestCommit(
               target.bindingId(),
               target.mentorId(),
@@ -339,10 +343,11 @@ public final class L009MentorBreakRouter {
         value);
   }
 
-  private static Map<String, Object> snapshotFields(Connection conn, long characterId, long now)
-      throws SQLException {
-    boolean online = L009MentorPushBootstrap.isCharacterOnline(characterId);
-    var snapshot = L009MentorSnapshotEncoder.querySnapshot(conn, characterId, now, online);
+  private static Map<String, Object> snapshotFields(
+      Connection conn, long characterId, long now, long preferredBindingId) throws SQLException {
+    var snapshot =
+        L009MentorSnapshotEncoder.querySnapshotForTarget(
+            conn, characterId, now, preferredBindingId, L009MentorPushBootstrap::isCharacterOnline);
     return L009MentorSnapshotEncoder.buildTotalMentoringFields(snapshot);
   }
 
@@ -353,52 +358,6 @@ public final class L009MentorBreakRouter {
           P12FriendMentorService.ensureMentorSchema(conn);
           return null;
         });
-  }
-
-  private static ActiveBreakTarget findActiveBreakTarget(
-      Connection conn, long actorId, long targetId) throws SQLException {
-    ActiveBreakTarget byId = findActiveBindingById(conn, actorId, targetId);
-    if (byId != null) {
-      return byId;
-    }
-    String sql =
-        "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at "
-            + "FROM p12_mentor_binding "
-            + "WHERE status='ACTIVE' AND ((mentor_id=? AND apprentice_id=?) "
-            + "OR (apprentice_id=? AND mentor_id=?)) ORDER BY id DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, actorId);
-      ps.setLong(2, targetId);
-      ps.setLong(3, actorId);
-      ps.setLong(4, targetId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ActiveBreakTarget(
-            rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5));
-      }
-    }
-  }
-
-  private static ActiveBreakTarget findActiveBindingById(
-      Connection conn, long actorId, long bindingId) throws SQLException {
-    String sql =
-        "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at "
-            + "FROM p12_mentor_binding "
-            + "WHERE id=? AND status='ACTIVE' AND (mentor_id=? OR apprentice_id=?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, bindingId);
-      ps.setLong(2, actorId);
-      ps.setLong(3, actorId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ActiveBreakTarget(
-            rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5));
-      }
-    }
   }
 
   private static void recordCooldown(Connection conn, long characterId, long cooldownUntil)

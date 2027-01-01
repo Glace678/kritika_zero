@@ -25,6 +25,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.expansion.l009.L009MentorBreakGuardStore;
 import org.jfzr.expansion.l009.L009MentorPeacefulBreakGuard;
 import org.jfzr.feature.P12FriendMentorService;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
@@ -521,6 +522,144 @@ public final class L009MentorBreakGuardTest {
     }
   }
 
+  private static void testBca0WireEncodingIntegrityOnDenyAndAgree(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(db, "DELETE FROM p12_mentor_cooldown WHERE character_id IN (201, 202)");
+    exec(db, "DELETE FROM p12_mentor_penalty WHERE character_id IN (201, 202)");
+    long bindingId = createActiveBinding(dao, 201L, 202L);
+    exec(db, "UPDATE p12_mentor_binding SET milestone_points=35 WHERE id=" + bindingId);
+
+    Session mentor = makeSession(201, 101L, "m1_acc");
+    Session pupil = makeSession(202, 102L, "p1_acc");
+    Map<Long, Map<String, Object>> capturedBca0 = new HashMap<>();
+    L009MentorPeacefulBreakGuard.setPushHook(
+        (targetId, opcode, fields) -> {
+          if (opcode == P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE) {
+            capturedBca0.put(targetId, fields);
+          }
+        });
+
+    // 1. 徒弟发起和平解约，师父拒绝 -> 校验 0xBCA0 双向编解码无字段污染且真实对手信息保留
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            pupil.characterId(),
+            pupil,
+            breakPacket(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE, 201L),
+            new HashMap<>()),
+        "bca0 test negotiate before deny");
+    capturedBca0.clear();
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            mentor.characterId(),
+            mentor,
+            agreePacket(P12FriendMentorService.OP_BREAK_MENTOR_AGREE, bindingId, false),
+            new HashMap<>()),
+        "bca0 test deny");
+
+    Map<String, Object> mentorDenyDecoded = decodeBca0Fields(capturedBca0.get(201L));
+    check("MENTOR".equals(mentorDenyDecoded.get("Type")), "拒绝后师父 Type 为 MENTOR");
+    check(((Number) mentorDenyDecoded.get("OidPlayer")).longValue() == 202L, "拒绝后 OidPlayer_11 为真实徒弟 ID");
+    check("PupilOne".equals(mentorDenyDecoded.get("CharacterName")), "拒绝后 CharacterName_12 非空且准确");
+    check(((Number) mentorDenyDecoded.get("Level")).intValue() == 25, "拒绝后 Level_15 非零且准确");
+    check(((Number) mentorDenyDecoded.get("Point")).intValue() == 35, "拒绝后 Point_17 非零且准确");
+    check(((Number) mentorDenyDecoded.get("OidPlayer_22")).longValue() == 0L, "拒绝后 Enrollment.OidPlayer_22 不被污染");
+    check(((Number) mentorDenyDecoded.get("OidRequest")).longValue() == 0L, "拒绝后 BreakRequest.OidRequest_34 清零");
+    check(((Number) mentorDenyDecoded.get("OidPlayer_35")).longValue() == 0L, "拒绝后 BreakRequest.OidPlayer_35 清零");
+    check(((Number) mentorDenyDecoded.get("ExpireDate")).longValue() == 0L, "拒绝后 BreakRequest.ExpireDate_36 清零");
+
+    // 2. 推进冷却后重新发起并同意和平解约（无其他绑定）-> Type="NONE" 且全部 OidPlayer_* 归零
+    clock.epochSec += L009MentorPeacefulBreakGuard.DEFAULT_PEACEFUL_DENY_COOLDOWN_SECONDS + 5L;
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            pupil.characterId(),
+            pupil,
+            breakPacket(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE, 201L),
+            new HashMap<>()),
+        "bca0 test negotiate before agree");
+    capturedBca0.clear();
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            mentor.characterId(),
+            mentor,
+            agreePacket(P12FriendMentorService.OP_BREAK_MENTOR_AGREE, bindingId, true),
+            new HashMap<>()),
+        "bca0 test agree");
+
+    Map<String, Object> mentorAgreeDecoded = decodeBca0Fields(capturedBca0.get(201L));
+    check("NONE".equals(mentorAgreeDecoded.get("Type")), "同意解约且无其他绑定时 Type 为 NONE");
+    check(((Number) mentorAgreeDecoded.get("OidPlayer")).longValue() == 0L, "同意解约后 OidPlayer_11 为 0");
+    check(((Number) mentorAgreeDecoded.get("OidPlayer_22")).longValue() == 0L, "同意解约后 OidPlayer_22 为 0");
+    check(((Number) mentorAgreeDecoded.get("OidPlayer_35")).longValue() == 0L, "同意解约后 OidPlayer_35 为 0");
+    check(((Number) mentorAgreeDecoded.get("OidRequest")).longValue() == 0L, "同意解约后 OidRequest_34 为 0");
+  }
+
+  private static void testBreakTargetCollisionDisambiguation(Database db, P12WaveStateDao dao)
+      throws Exception {
+    exec(
+        db,
+        "INSERT OR REPLACE INTO account(id,login,password_hash,banned) VALUES "
+            + "(1001,'m_col_acc','',0),(1002,'a_col_acc','',0),(1003,'b_col_acc','',0)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) "
+            + "VALUES "
+            + "(1001,1001,0,'ColMentor',1,70,10000,NULL),"
+            + "(1002,1002,0,'ColPupilA',2,30,5000,NULL),"
+            + "(1003,1003,0,'ColPupilB',2,31,5000,NULL)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO p12_mentor_binding("
+            + "id,regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,"
+            + "break_requester_id,break_requested_at,break_expires_at,updated_at) VALUES "
+            + "(10,1,1001,1002,'ACTIVE',12,0,0,0,0,100),"
+            + "(1002,1,1001,1003,'ACTIVE',20,0,0,0,0,100)");
+
+    Session mentor = makeSession(1001, 1001L, "m_col_acc");
+    Session pupilB = makeSession(1003, 1003L, "b_col_acc");
+
+    // 师傅传 targetId=1002L，同时撞上徒弟 A 的 character_id=1002 与徒弟 B 的 binding.id=1002 -> 必须命中徒弟 A (id=10)
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            mentor.characterId(),
+            mentor,
+            breakPacket(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE, 1002L),
+            new HashMap<>()),
+        "collision negotiate handled");
+    check(
+        scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=10") == 1001L,
+        "碰撞时优先命中对手角色 ID 对应的绑定 (id=10)");
+    check(
+        scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=1002") == 0L,
+        "碰撞时未误操作另一徒弟的绑定 (id=1002)");
+
+    // 徒弟 B 仅传有效 binding.id=1002L（无同名对手角色 ID）-> 仍可兼容命中 id=1002
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            pupilB.characterId(),
+            pupilB,
+            breakPacket(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE, 1002L),
+            new HashMap<>()),
+        "fallback by binding.id handled");
+    check(
+        scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=1002") == 1003L,
+        "无同名对手角色 ID 时兼容回退命中 binding.id=1002");
+  }
+
+  private static Map<String, Object> decodeBca0Fields(Map<String, Object> fields) {
+    check(fields != null && !fields.isEmpty(), "0xBCA0 推送字段非空");
+    Packet encoded =
+        P12BinaryWireCodec.encodeS2c(
+            P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, fields);
+    return P12BinaryWireCodec.decodeS2c(
+        P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, encoded.body());
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("l009-mentor-break-guard-");
     Path dbPath = tempDir.resolve("jfzr.db");
@@ -545,6 +684,8 @@ public final class L009MentorBreakGuardTest {
       exec(db, "DELETE FROM p12_mentor_cooldown WHERE character_id IN (203, 204)");
       exec(db, "DELETE FROM p12_mentor_penalty WHERE character_id IN (203, 204)");
       testRollbackFlagAndDailyDenyLimit(dao, clock, mentor2, pupil2);
+      testBca0WireEncodingIntegrityOnDenyAndAgree(db, dao, clock);
+      testBreakTargetCollisionDisambiguation(db, dao);
 
       System.out.println(
           "L009MentorBreakGuardTest PASSED (" + assertions + " assertions)");

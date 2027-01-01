@@ -110,12 +110,17 @@
 - `server-source/src/main/java/org/jfzr/expansion/l009/L009MentorBreakGuardStore.java`
   - 自举 `l009_mentor_break_deny_cooldown` 与 `l009_mentor_pair_milestone_guard` 两张独立防护表（`CREATE TABLE IF NOT EXISTS`，零 `Database.java` 与 `data/*Migration.java` 修改）。
   - 提供 `tryClaimPairMilestone(Connection, long mentorId, long apprenticeId, String clearKey, long now)` 原子 `INSERT OR IGNORE` 去重接口。
+- `server-source/src/main/java/org/jfzr/expansion/l009/L009MentorBindingLocator.java`
+  - 统一收口 `0x1A76`（`BreakMentor`）与 `0xA7D6`/`0x394F`（`BreakMentorAgreeRequest`）的活跃绑定定位逻辑：
+    - `0x1A76` 优先按对手角色 ID 精确匹配 `status='ACTIVE'`；当 `targetId` 同时与另一条不同活跃绑定的自增主键 `id` 数值碰撞时，以对手角色 ID 为准并打印显式冲突告警日志（含 `actorId`/`targetId`/`selectedBindingId`/`collidedBindingId`）；仅当对手角色 ID 未命中时回退按 `binding.id` 查询以兼容旧调用。
+    - `0xA7D6`/`0x394F` 严格仅按 `binding.id`（`OidRequest`）匹配，严禁回退按角色 ID 查询。
 - `server-source/src/main/java/org/jfzr/expansion/l009/L009MentorPeacefulBreakGuard.java`
   - 封装 `0x1A76`（`OP_BREAK_MENTOR`）与 `0xA7D6` / `0x394F`（`OP_BREAK_MENTOR_AGREE`）单事务状态机：
-    - 拒绝和平解约：清零待审字段、写入 `l009_mentor_break_deny_cooldown`（默认 600 秒）并原子递增当日 `deny_count`，事务提交后推送 `0xDEE7` 与 `0xBCA0`。
-    - 同意和平解约：置绑定状态为 `BROKEN` 且**不写入** `p12_mentor_penalty`，为师徒双方写入 `p12_mentor_cooldown`（默认 86400 秒）。
+    - 拒绝和平解约：清零待审字段、写入 `l009_mentor_break_deny_cooldown`（默认 600 秒）并原子递增当日 `deny_count`，事务提交前通过 `L009MentorSnapshotEncoder.querySnapshotForTarget` 定向构造完整索引 `0xBCA0`（`preferredBindingId = target.bindingId()`），提交后推送 `0xDEE7` 与 `0xBCA0`。
+    - 同意和平解约：置绑定状态为 `BROKEN` 且**不写入** `p12_mentor_penalty`，为师徒双方写入 `p12_mentor_cooldown`（默认 86400 秒），事务提交前按 `preferredBindingId = 0L` 构造 `0xBCA0`（师傅尚有其他活跃徒弟时优先切至其余待审解约或最新绑定，无剩余绑定时干净回落为空快照）。
     - 单方强解（`BREAK_REQUEST_FORCE`）：完整保留既有的违约惩罚与双方 24 小时冷却契约。
     - 越权与过期边界：完整保留防自同意、防第三方越权 `bindingId` 以及 `break_expires_at <= now` 过期拒绝逻辑。
+  - **外部挂载签名零变更**：`L009MentorPeacefulBreakGuard.handleBreakOpcode(...)`、`L009MentorBreakRouter.handlePacket(...)` 与 `L009ExtensionRegistrar` 2 行挂载调用保持完全不变。
 
 ## 2. 次日串行合入 2 行挂载清单
 
@@ -549,7 +554,7 @@ org.jfzr.expansion.l009.L009ExtensionRegistrar.bootstrapHooks(ctx);
 org.jfzr.expansion.l009.L009ExtensionRegistrar.onCharacterOnline(ctx, session);
 ```
 
-- 效果：纯只读查询 `p12_mentor_binding` 与 `p12_mentor_penalty`，存在有效绑定、未过期待审 `BreakRequest` 或未过期强解惩罚时下发一条 `0xBCA0`（`TotalMentoringInfoChange`，Apple 微秒时间）覆盖 `RoleCreatedProjection` 的静态空占位；无状态时零下发。
+- 效果：纯只读查询 `p12_mentor_binding` 与 `p12_mentor_penalty`，经由 `L009MentorSnapshotEncoder.querySnapshotForTarget` 统一按「定向 `preferredBindingId` -> 未过期待审解约（`break_expires_at ASC, id DESC`）-> 最新活跃绑定（`id DESC`）」三层优先级选取活跃绑定，并在编码层依据最终绑定解析真实对手在线态写入 `OnLine_18`。存在有效绑定、未过期待审 `BreakRequest` 或未过期强解惩罚时下发一条完整索引 `0xBCA0`（`TotalMentoringInfoChange`，Apple 微秒时间）覆盖 `RoleCreatedProjection` 的静态空占位；无状态时零下发。外部 2 行挂载代码签名保持零变更。
 
 ## 2. 运行时开关与 `0x3DD6` 哈希碰撞核验
 

@@ -74,6 +74,9 @@ public final class L009MentorBreakProtocolTest {
       verifyForceBreakAndPenaltyHydration(db, dao, mentor, apprentice, sessions, pushes);
       verifyCollisionSwitchTo0x3DD6(db, dao, mentor, apprentice, pushes);
       verifyZeroHydrationWhenIdle(dao, outsider);
+      verifyOpponentOnlineStateInBca0(db, dao, mentor, apprentice, sessions, pushes);
+      verifyMultiApprenticePendingBreakNotShadowed(db, dao, sessions, pushes);
+      verifyRouterCollisionDisambiguation(db, dao, sessions);
 
       System.out.println("ALL L009 MENTOR BREAK PROTOCOL TESTS PASSED");
     } finally {
@@ -378,6 +381,169 @@ public final class L009MentorBreakProtocolTest {
     List<Packet> hydrated = new ArrayList<>();
     boolean sent = L009MentorLoginHydrator.onCharacterOnline(dao, outsider, hydrated::add);
     check(!sent && hydrated.isEmpty(), "无有效师徒状态与惩罚的角色重登跳过 0xBCA0 下发");
+  }
+
+  private static void verifyOpponentOnlineStateInBca0(
+      Database db,
+      P12WaveStateDao dao,
+      Session mentor,
+      Session apprentice,
+      SessionManager sessions,
+      List<CapturedPush> pushes)
+      throws Exception {
+    long bindingOffline = seedActiveBinding(db, 201L, 202L, 30);
+    // 师傅在线、徒弟离线 -> 师傅发起和平解约，收到的 0xBCA0 中 OnLine_18 必须为 false
+    sessions.remove(apprentice);
+    try {
+      pushes.clear();
+      Packet req =
+          new Packet(
+              L009MentorBreakRouter.OP_C2S_BREAK_MENTOR,
+              new PacketWriter()
+                  .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                  .u64(202L)
+                  .toByteArray());
+      L009MentorBreakRouter.handlePacket(dao, mentor, req, pkt -> {});
+      Packet mentorBca0 =
+          findPush(pushes, 201, L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE);
+      check(mentorBca0 != null, "徒弟离线时在线师傅仍收到 0xBCA0");
+      Map<String, Object> decodedOffline =
+          P12BinaryWireCodec.decodeS2c(
+              L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE, mentorBca0.body());
+      check(
+          Boolean.FALSE.equals(decodedOffline.get("OnLine")),
+          "徒弟离线时师傅收到的 0xBCA0 OnLine_18 必须等于 false");
+    } finally {
+      sessions.add(apprentice);
+    }
+
+    // 徒弟上线后拒绝该请求并由师傅重新发起和平解约 -> 师傅收到的 0xBCA0 中 OnLine_18 必须为 true
+    Packet deny =
+        buildBreakAgreePacket(
+            L009MentorBreakRouter.OP_C2S_BREAK_MENTOR_AGREE_IG5, bindingOffline, false);
+    L009MentorBreakRouter.handlePacket(dao, apprentice, deny, pkt -> {});
+
+    pushes.clear();
+    Packet reqOnline =
+        new Packet(
+            L009MentorBreakRouter.OP_C2S_BREAK_MENTOR,
+            new PacketWriter()
+                .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                .u64(202L)
+                .toByteArray());
+    L009MentorBreakRouter.handlePacket(dao, mentor, reqOnline, pkt -> {});
+    Packet mentorBca0Online =
+        findPush(pushes, 201, L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE);
+    check(mentorBca0Online != null, "徒弟在线时师傅收到 0xBCA0");
+    Map<String, Object> decodedOnline =
+        P12BinaryWireCodec.decodeS2c(
+            L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE, mentorBca0Online.body());
+    check(
+        Boolean.TRUE.equals(decodedOnline.get("OnLine")),
+        "徒弟在线时师傅收到的 0xBCA0 OnLine_18 必须等于 true");
+  }
+
+  private static void verifyMultiApprenticePendingBreakNotShadowed(
+      Database db, P12WaveStateDao dao, SessionManager sessions, List<CapturedPush> pushes)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(30, 'acc_m3', 0)");
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(31, 'acc_a1', 0)");
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(32, 'acc_a2', 0)");
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(33, 'acc_a3', 0)");
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id, account_id, name, class_id, level, delete_at) "
+              + "VALUES(300, 30, 'MasterThree', 1, 70, NULL),"
+              + "(301, 31, 'ApprenticeOne', 2, 30, NULL),"
+              + "(302, 32, 'ApprenticeTwo', 2, 31, NULL),"
+              + "(303, 33, 'ApprenticeThree', 2, 32, NULL)");
+    }
+    Session mentor3 = createSession(sessions, "s-m3", "acc_m3", 300);
+    Session apprentice1 = createSession(sessions, "s-a1", "acc_a1", 301);
+
+    long binding1 = seedActiveBinding(db, 300L, 301L, 15);
+    long binding2 = seedActiveBinding(db, 300L, 302L, 25);
+    long binding3 = seedActiveBinding(db, 300L, 303L, 35);
+    check(binding1 < binding2 && binding2 < binding3, "3 名徒弟绑定 ID 严格递增");
+
+    // 较早徒弟 1 发起和平解约 -> (a) 师傅实时 0xBCA0 指向徒弟 1 而非徒弟 3
+    pushes.clear();
+    Packet negotiate =
+        new Packet(
+            L009MentorBreakRouter.OP_C2S_BREAK_MENTOR,
+            new PacketWriter()
+                .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                .u64(300L)
+                .toByteArray());
+    L009MentorBreakRouter.handlePacket(dao, apprentice1, negotiate, pkt -> {});
+
+    Packet realtimeBca0 =
+        findPush(pushes, 300, L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE);
+    check(realtimeBca0 != null, "1师3徒弟场景师傅收到实时 0xBCA0");
+    Map<String, Object> rtDecoded =
+        P12BinaryWireCodec.decodeS2c(
+            L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE, realtimeBca0.body());
+    check(((Number) rtDecoded.get("OidPlayer")).longValue() == 301L, "实时 0xBCA0 OidPlayer_11 为徒弟 1");
+    check(((Number) rtDecoded.get("OidRequest")).longValue() == binding1, "实时 0xBCA0 OidRequest_34 为 binding1");
+    check(((Number) rtDecoded.get("OidPlayer_35")).longValue() == 301L, "实时 0xBCA0 OidPlayer_35 为徒弟 1");
+
+    // (b) 师傅重登水合 -> 同样优先指向待审解约的 binding1 而非最新 binding3
+    List<Packet> hydrated = new ArrayList<>();
+    boolean sent = L009MentorLoginHydrator.onCharacterOnline(dao, mentor3, hydrated::add);
+    check(sent && hydrated.size() == 1, "1师3徒弟场景师傅重登下发 1 条 0xBCA0");
+    Map<String, Object> hyDecoded =
+        P12BinaryWireCodec.decodeS2c(
+            L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE, hydrated.get(0).body());
+    check(((Number) hyDecoded.get("OidPlayer")).longValue() == 301L, "重登水合 0xBCA0 OidPlayer_11 为徒弟 1");
+    check(((Number) hyDecoded.get("OidRequest")).longValue() == binding1, "重登水合 0xBCA0 OidRequest_34 为 binding1");
+    check(((Number) hyDecoded.get("OidPlayer_35")).longValue() == 301L, "重登水合 0xBCA0 OidPlayer_35 为徒弟 1");
+  }
+
+  private static void verifyRouterCollisionDisambiguation(
+      Database db, P12WaveStateDao dao, SessionManager sessions) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(101, 'acc_col_m', 0)");
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(102, 'acc_col_a', 0)");
+      st.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES(103, 'acc_col_b', 0)");
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id, account_id, name, class_id, level, delete_at) "
+              + "VALUES(1001, 101, 'RouterColMentor', 1, 70, NULL),"
+              + "(1002, 102, 'RouterColPupilA', 2, 30, NULL),"
+              + "(1003, 103, 'RouterColPupilB', 2, 31, NULL)");
+      st.execute(
+          "INSERT OR REPLACE INTO p12_mentor_binding("
+              + "id, regist_id, mentor_id, apprentice_id, status, milestone_points, "
+              + "graduation_claimed, break_requester_id, break_requested_at, break_expires_at, updated_at) "
+              + "VALUES(10, 1, 1001, 1002, 'ACTIVE', 10, 0, 0, 0, 0, " + BASE_EPOCH + "),"
+              + "(1002, 1, 1001, 1003, 'ACTIVE', 20, 0, 0, 0, 0, " + BASE_EPOCH + ")");
+    }
+    Session mentor = createSession(sessions, "s-col-m", "acc_col_m", 1001);
+    Session pupilB = createSession(sessions, "s-col-b", "acc_col_b", 1003);
+
+    Packet reqByOpponent =
+        new Packet(
+            L009MentorBreakRouter.OP_C2S_BREAK_MENTOR,
+            new PacketWriter()
+                .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                .u64(1002L)
+                .toByteArray());
+    List<Packet> replies = new ArrayList<>();
+    L009MentorBreakRouter.handlePacket(dao, mentor, reqByOpponent, replies::add);
+    check(replies.size() == 1, "碰撞场景 0x1A76 返回 1 个应答包");
+    check(
+        scalarLong(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=10") == 1001L,
+        "Router 碰撞场景优先命中徒弟 A (binding.id=10)");
+    check(
+        scalarLong(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=1002") == 0L,
+        "Router 碰撞场景未误操作徒弟 B (binding.id=1002)");
+
+    // 仅传有效 binding.id=1002L 且无同名对手角色 ID 时仍兼容命中
+    List<Packet> fallbackReplies = new ArrayList<>();
+    L009MentorBreakRouter.handlePacket(dao, pupilB, reqByOpponent, fallbackReplies::add);
+    check(fallbackReplies.size() == 1, "Router 回退按 binding.id 定位返回 1 个应答包");
+    check(
+        scalarLong(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=1002") == 1003L,
+        "Router 无同名对手角色 ID 时兼容回退命中 binding.id=1002");
   }
 
   private static Packet buildBreakAgreePacket(int opcode, long bindingId, boolean agree) {

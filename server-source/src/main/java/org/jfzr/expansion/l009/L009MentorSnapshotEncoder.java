@@ -16,6 +16,7 @@ import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.LongPredicate;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -76,11 +77,22 @@ public final class L009MentorSnapshotEncoder {
   public static MentorSnapshot querySnapshot(
       Connection conn, long characterId, long nowEpochSeconds, boolean opponentOnline)
       throws SQLException {
+    return querySnapshotForTarget(
+        conn, characterId, nowEpochSeconds, 0L, oppId -> opponentOnline);
+  }
+
+  public static MentorSnapshot querySnapshotForTarget(
+      Connection conn,
+      long characterId,
+      long nowEpochSeconds,
+      long preferredBindingId,
+      LongPredicate onlineResolver)
+      throws SQLException {
     ActiveBindingView active = null;
     int graduateCount = 0;
     boolean graduated = false;
     if (tableExists(conn, "p12_mentor_binding")) {
-      active = queryActiveBinding(conn, characterId);
+      active = queryActiveBindingForTarget(conn, characterId, nowEpochSeconds, preferredBindingId);
       graduateCount = queryGraduateCount(conn, characterId);
       graduated = queryIsGraduated(conn, characterId);
     }
@@ -88,12 +100,16 @@ public final class L009MentorSnapshotEncoder {
     if (tableExists(conn, "p12_mentor_penalty")) {
       penaltyExpireAt = queryPenaltyExpireAt(conn, characterId);
     }
+    LongPredicate resolver =
+        onlineResolver != null ? onlineResolver : L009MentorPushBootstrap::isCharacterOnline;
     Optional<CommunityIdentity> opponent = Optional.empty();
+    boolean opponentOnline = false;
     if (active != null) {
       long oppId = active.mentorId() == characterId ? active.apprenticeId() : active.mentorId();
       if (oppId > 0L && oppId <= Integer.MAX_VALUE) {
         opponent = CommunityIdentity.findByCharacterId(conn, (int) oppId);
       }
+      opponentOnline = oppId > 0L && resolver.test(oppId);
     }
     return new MentorSnapshot(
         characterId,
@@ -199,7 +215,60 @@ public final class L009MentorSnapshotEncoder {
     fields.put("ExpireDate_36", toAppleMicros(binding.breakExpiresAt()));
   }
 
-  private static ActiveBindingView queryActiveBinding(Connection conn, long characterId)
+  private static ActiveBindingView queryActiveBindingForTarget(
+      Connection conn, long characterId, long nowEpochSeconds, long preferredBindingId)
+      throws SQLException {
+    if (preferredBindingId > 0L) {
+      ActiveBindingView preferred = queryPreferredActiveBinding(conn, characterId, preferredBindingId);
+      if (preferred != null) {
+        return preferred;
+      }
+    }
+    ActiveBindingView pending = queryPendingBreakActiveBinding(conn, characterId, nowEpochSeconds);
+    if (pending != null) {
+      return pending;
+    }
+    return queryLatestActiveBinding(conn, characterId);
+  }
+
+  private static ActiveBindingView queryPreferredActiveBinding(
+      Connection conn, long characterId, long preferredBindingId) throws SQLException {
+    String sql =
+        "SELECT id, mentor_id, apprentice_id, milestone_points, "
+            + "break_requester_id, break_expires_at "
+            + "FROM p12_mentor_binding "
+            + "WHERE id=? AND status='ACTIVE' AND (mentor_id=? OR apprentice_id=?) "
+            + "LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, preferredBindingId);
+      ps.setLong(2, characterId);
+      ps.setLong(3, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return readActiveBinding(rs);
+      }
+    }
+  }
+
+  private static ActiveBindingView queryPendingBreakActiveBinding(
+      Connection conn, long characterId, long nowEpochSeconds) throws SQLException {
+    String sql =
+        "SELECT id, mentor_id, apprentice_id, milestone_points, "
+            + "break_requester_id, break_expires_at "
+            + "FROM p12_mentor_binding "
+            + "WHERE status='ACTIVE' AND (mentor_id=? OR apprentice_id=?) "
+            + "AND break_requester_id > 0 AND break_expires_at > ? "
+            + "ORDER BY break_expires_at ASC, id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, characterId);
+      ps.setLong(3, nowEpochSeconds);
+      try (ResultSet rs = ps.executeQuery()) {
+        return readActiveBinding(rs);
+      }
+    }
+  }
+
+  private static ActiveBindingView queryLatestActiveBinding(Connection conn, long characterId)
       throws SQLException {
     String sql =
         "SELECT id, mentor_id, apprentice_id, milestone_points, "
@@ -211,18 +280,22 @@ public final class L009MentorSnapshotEncoder {
       ps.setLong(1, characterId);
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ActiveBindingView(
-            rs.getLong(1),
-            rs.getLong(2),
-            rs.getLong(3),
-            rs.getInt(4),
-            rs.getLong(5),
-            rs.getLong(6));
+        return readActiveBinding(rs);
       }
     }
+  }
+
+  private static ActiveBindingView readActiveBinding(ResultSet rs) throws SQLException {
+    if (!rs.next()) {
+      return null;
+    }
+    return new ActiveBindingView(
+        rs.getLong(1),
+        rs.getLong(2),
+        rs.getLong(3),
+        rs.getInt(4),
+        rs.getLong(5),
+        rs.getLong(6));
   }
 
   private static int queryGraduateCount(Connection conn, long characterId) throws SQLException {
