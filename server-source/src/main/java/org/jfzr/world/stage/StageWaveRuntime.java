@@ -73,8 +73,17 @@ public final class StageWaveRuntime {
     return false;
   }
 
-  public enum Passage { READY, WRONG_OWNER, WRONG_SECTOR, LOAD_IN_PROGRESS, STALE_BINDING,
-    RUN_CONDITION, WAVE_OR_OBJECT, LIVING_ACTORS, PENDING_ACTORS }
+  public enum Passage { READY, WRONG_OWNER, WRONG_SECTOR, LOAD_IN_PROGRESS, PLAYER_DEAD,
+    STALE_BINDING, RUN_CONDITION, WAVE_OR_OBJECT, LIVING_ACTORS, PENDING_ACTORS }
+
+  /** 副本内死亡态判定：-1.0 为进本/回城初始化哨兵（视为存活），<=0.0（且非 -1.0）或非有限值为死亡态。 */
+  public static boolean isDungeonPlayerDead(Session session) {
+    if (session == null || session.villageEntry()) {
+      return false;
+    }
+    double hp = session.combatPlayerHp();
+    return !Double.isFinite(hp) || (hp <= 0.0 && hp != -1.0);
+  }
 
   public boolean mayTransfer(Session session, StageCombatState combat, String stage, String sector) {
     return passage(session, combat, stage, sector) == Passage.READY;
@@ -97,6 +106,9 @@ public final class StageWaveRuntime {
     }
     if (session.villageEntry()) {
       return Passage.READY;
+    }
+    if (isDungeonPlayerDead(session)) {
+      return Passage.PLAYER_DEAD;
     }
     var state = snapshot;
     if (state == null || !state.binding().matches(session) || combat.playerSerial() != state.binding().player()) {

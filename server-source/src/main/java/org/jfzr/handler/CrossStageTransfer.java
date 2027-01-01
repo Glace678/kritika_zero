@@ -106,6 +106,11 @@ final class CrossStageTransfer {
   static void useCrossStageLink(
       GameHandler game, Session session, String fromStage, String fromSector,
       String fromGate, StageInfoDao.Destination destination) {
+    if (org.jfzr.world.stage.StageWaveRuntime.isDungeonPlayerDead(session)) {
+      log.warn("[Game] Cross-stage warp denied (player dead): char={} target={}",
+          session.characterId(), destination == null ? null : destination.stageId());
+      return;
+    }
     if (!StageLifecycleRouter.isSessionChannelActive(session)) {
       log.warn("[Game] Cross-stage warp denied (session channel inactive): char={} target={}",
           session == null ? 0 : session.characterId(), destination.stageId());
@@ -129,6 +134,11 @@ final class CrossStageTransfer {
   private static boolean executeCrossStageLink(
       GameHandler game, Session session, String fromStage, String fromSector,
       String fromGate, StageInfoDao.Destination destination) {
+    if (org.jfzr.world.stage.StageWaveRuntime.isDungeonPlayerDead(session)) {
+      log.warn("[Game] Cross-stage warp denied (player dead): char={} target={}",
+          session.characterId(), destination == null ? null : destination.stageId());
+      return false;
+    }
     if (session.characterId() <= 0) {
       log.warn("[Game] Cross-stage warp denied (no character): target={}", destination.stageId());
       return false;
