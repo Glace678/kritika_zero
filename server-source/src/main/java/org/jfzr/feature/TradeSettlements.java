@@ -93,10 +93,13 @@ final class TradeSettlements {
         overrides.put("CooldownMs", remainingMs);
         return existing;
       }
-      TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
-      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
       String snapshotHash = computeSnapshotHashForLock(stateDao, existing, QUANTITIES.get(id));
       if (snapshotHash == null) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
+      if (!persistLockedEscrow(stateDao, nextLocked)) {
         overrides.put("Result", 1);
         return existing;
       }
@@ -111,6 +114,18 @@ final class TradeSettlements {
       return;
     }
     overrides.put("Confirmer", actorName);
+  }
+
+  private static boolean persistLockedEscrow(
+      P12WaveStateDao stateDao, TradeEscrowState nextLocked) {
+    try {
+      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
+      return true;
+    } catch (RuntimeException failure) {
+      log.warn("[trade] failed to persist LOCKED escrow trade={}: {}",
+          nextLocked.tradeId(), failure.getMessage(), failure);
+      return false;
+    }
   }
 
   private static void handleCancel(P12WaveStateDao stateDao, String tradeId,

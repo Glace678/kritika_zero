@@ -72,8 +72,6 @@ public final class TradeEscrowBook {
   private static final ThreadLocal<ResolvedSessionActor> RESOLVED_ACTOR = new ThreadLocal<>();
 
   private static final String[][] EXT_META_QUERIES = {
-      {"character_item_enchants",
-          "SELECT slot_index,enchant_id,scroll_item_id FROM character_item_enchants WHERE inventory_id=? AND character_id=? ORDER BY slot_index,enchant_id,scroll_item_id"},
       {"p12_item_jewel_sockets",
           "SELECT socket_count,primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id=?"},
       {"p12_item_star_engrave",
@@ -540,7 +538,7 @@ public final class TradeEscrowBook {
       Connection connection, TradeEscrowState state, Map<Long, Integer> quantities)
       throws SQLException {
     MessageDigest md = sha256();
-    updateString(md, "JFZR-TRADE-SNAPSHOT-V1");
+    updateString(md, "JFZR-TRADE-SNAPSHOT-V2");
     updateString(md, state.tradeId());
     updateInt(md, state.initiatorId());
     updateInt(md, state.partnerId());
@@ -611,26 +609,28 @@ public final class TradeEscrowBook {
   }
 
   private static String buildInventorySnapshotQuery(Connection conn) throws SQLException {
-    String hiCol = colOr(conn, "item_serial_hi", "COALESCE(item_serial_hi, 0)", "0");
-    String itemIdCol = colOr(conn, "item_id", "COALESCE(item_id, '')", "''");
-    String itemRowCol = colOr(conn, "item_row_id", "COALESCE(item_row_id, 0)", "0");
-    String gradeCol = colOr(conn, "grade", "COALESCE(grade, '')", "''");
-    String stackCol = colOr(conn, "stack_count", "COALESCE(stack_count, 1)", "1");
-    String enhanceCol = colOr(conn, "enhance_level", "COALESCE(enhance_level, 0)", "0");
-    String optCol = colOr(conn, "option_choice", "COALESCE(option_choice, '')", "''");
-    String durCol = colOr(conn, "durability", "durability", "NULL");
-    String boundCol = colOr(conn, "is_bound", "COALESCE(is_bound, 0)", "0");
-    String expireCol = colOr(conn, "expire_time", "COALESCE(expire_time, '')", "''");
-    String eqCol = colOr(conn, "equipped", "COALESCE(equipped, 0)", "0");
+    String table = "character_inventory";
+    String hiCol = colOr(conn, table, "item_serial_hi", "COALESCE(item_serial_hi, 0)", "0");
+    String itemIdCol = colOr(conn, table, "item_id", "COALESCE(item_id, '')", "''");
+    String itemRowCol = colOr(conn, table, "item_row_id", "COALESCE(item_row_id, 0)", "0");
+    String gradeCol = colOr(conn, table, "grade", "COALESCE(grade, '')", "''");
+    String stackCol = colOr(conn, table, "stack_count", "COALESCE(stack_count, 1)", "1");
+    String enhanceCol = colOr(conn, table, "enhance_level", "COALESCE(enhance_level, 0)", "0");
+    String optCol = colOr(conn, table, "option_choice", "COALESCE(option_choice, '')", "''");
+    String durCol = colOr(conn, table, "durability", "durability", "NULL");
+    String boundCol = colOr(conn, table, "is_bound", "COALESCE(is_bound, 0)", "0");
+    String expireCol = colOr(conn, table, "expire_time", "COALESCE(expire_time, '')", "''");
+    String eqCol = colOr(conn, table, "equipped", "COALESCE(equipped, 0)", "0");
     return "SELECT id, item_serial, " + hiCol + ", " + itemIdCol + ", " + itemRowCol + ", "
         + gradeCol + ", " + stackCol + ", " + enhanceCol + ", " + optCol + ", " + durCol + ", "
         + boundCol + ", " + expireCol + ", " + eqCol
         + " FROM character_inventory WHERE character_id = ?";
   }
 
-  private static String colOr(Connection conn, String col, String expr, String fallback)
+  private static String colOr(
+      Connection conn, String table, String col, String expr, String fallback)
       throws SQLException {
-    return TradeModels.columnExists(conn, "character_inventory", col) ? expr : fallback;
+    return TradeModels.columnExists(conn, table, col) ? expr : fallback;
   }
 
   private static ItemDigestRow readItemDigestRow(ResultSet rs, Set<Long> seen) throws SQLException {
@@ -659,30 +659,90 @@ public final class TradeEscrowBook {
     updateInt(md, row.isBound());
     updateString(md, row.expireTime());
     updateInt(md, row.equipped());
-    hashExtensionMetadata(md, conn, ownerId, row.rowId());
+    hashExtensionMetadata(md, conn, ownerId, row.rowId(), row.canonicalUid());
   }
 
   private static void hashExtensionMetadata(
-      MessageDigest md, Connection conn, int ownerId, long rowId) throws SQLException {
+      MessageDigest md, Connection conn, int ownerId, long rowId, long canonicalUid)
+      throws SQLException {
+    hashEnchantMetadata(md, conn, ownerId, rowId);
     for (String[] entry : EXT_META_QUERIES) {
+      updateString(md, entry[0]);
       if (!TradeModels.tableExists(conn, entry[0])) {
         continue;
       }
-      updateString(md, entry[0]);
       try (PreparedStatement stmt = conn.prepareStatement(entry[1])) {
         stmt.setLong(1, rowId);
         stmt.setInt(2, ownerId);
         hashResultRows(md, stmt);
       }
     }
+    hashSingleKeyMeta(md, conn, "p3_dye",
+        "SELECT channel,color FROM p3_dye WHERE instance=? ORDER BY channel", rowId);
+    hashTwoKeyMeta(md, conn, "p12_equipment_given_name",
+        "SELECT given_name FROM p12_equipment_given_name WHERE item_serial=? AND character_id=?",
+        canonicalUid, ownerId);
+    hashTwoKeyMeta(md, conn, "economy_enhance_pity",
+        "SELECT level,misses FROM economy_enhance_pity WHERE instance_id=? AND item_uid=?",
+        rowId, canonicalUid);
+    updateString(md, "equipment_instance_status");
     if (TradeModels.tableExists(conn, "equipment_instance_status")) {
-      updateString(md, "equipment_instance_status");
-      String sql = "SELECT kind,status_key,value,source FROM equipment_instance_status "
-          + "WHERE instance_id=? ORDER BY kind,status_key";
+      String sourceCol = colOr(conn, "equipment_instance_status", "source", "source", "''");
+      String sql = "SELECT kind,status_key,value," + sourceCol
+          + " FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key";
       try (PreparedStatement stmt = conn.prepareStatement(sql)) {
         stmt.setLong(1, rowId);
         hashResultRows(md, stmt);
       }
+    }
+  }
+
+  private static void hashEnchantMetadata(
+      MessageDigest md, Connection conn, int ownerId, long rowId) throws SQLException {
+    String table = "character_item_enchants";
+    updateString(md, table);
+    if (!TradeModels.tableExists(conn, table)) {
+      return;
+    }
+    String gradeCol = colOr(conn, table, "grade", "COALESCE(grade, '')", "''");
+    String statKeyCol = colOr(conn, table, "stat_key", "COALESCE(stat_key, '')", "''");
+    String incCol = colOr(conn, table, "increase_type", "COALESCE(increase_type, 'PLUS')", "'PLUS'");
+    String statValCol = colOr(conn, table, "stat_value", "COALESCE(stat_value, 0.0)", "0.0");
+    String relRateCol = colOr(conn, table, "relative_rate", "COALESCE(relative_rate, 0.0)", "0.0");
+    String sql = "SELECT slot_index,enchant_id,scroll_item_id," + gradeCol + "," + statKeyCol + ","
+        + incCol + "," + statValCol + "," + relRateCol
+        + " FROM character_item_enchants WHERE inventory_id=? AND character_id=? "
+        + "ORDER BY slot_index,enchant_id,scroll_item_id";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      stmt.setInt(2, ownerId);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashSingleKeyMeta(
+      MessageDigest md, Connection conn, String table, String sql, long key) throws SQLException {
+    updateString(md, table);
+    if (!TradeModels.tableExists(conn, table)) {
+      return;
+    }
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, key);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashTwoKeyMeta(
+      MessageDigest md, Connection conn, String table, String sql, long key1, long key2)
+      throws SQLException {
+    updateString(md, table);
+    if (!TradeModels.tableExists(conn, table)) {
+      return;
+    }
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, key1);
+      stmt.setLong(2, key2);
+      hashResultRows(md, stmt);
     }
   }
 
