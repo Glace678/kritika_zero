@@ -83,12 +83,12 @@ public final class AbilityLedger {
     verifyActiveCharacter(conn, characterId);
 
     int currentPool = readPoolPoints(conn, characterId);
+    long totalEarned = saturatingAdd(
+        readTotalSpendablePoints(conn, characterId), readTotalAbilityLevels(conn, characterId));
     long nowMillis = System.currentTimeMillis();
     if (!recordPointClaim(conn, characterId, normalizedKey, delta, nowMillis)) {
       return currentPool;
     }
-    long totalEarned = saturatingAdd(
-        readTotalSpendablePoints(conn, characterId), readTotalAbilityLevels(conn, characterId));
     long headroom = Math.max(0L, (long) maxPointsCap - totalEarned);
     int granted = (int) Math.min(delta, headroom);
     if (granted <= 0) {
@@ -290,14 +290,12 @@ public final class AbilityLedger {
   private static List<EquippedAbility> readEquippedSlots(Connection connection, int characterId)
       throws SQLException {
     String sql = """
-        SELECT slot.state_key, slot.state_value,
-               CASE WHEN typeof(auth.level_value)='integer' THEN auth.level_value
-                    WHEN typeof(slot.level_value)='integer' THEN slot.level_value
-                    ELSE 0 END
+        SELECT slot.state_key, slot.state_value, auth.level_value
         FROM p12_progression_state slot
-        LEFT JOIN p12_progression_state auth
+        JOIN p12_progression_state auth
           ON auth.character_id = slot.character_id AND auth.state_key = 'ability:' || slot.state_value
         WHERE slot.character_id=? AND slot.state_key LIKE ? ESCAPE '\\'
+          AND typeof(auth.level_value)='integer' AND auth.level_value BETWEEN 1 AND 2147483647
         """;
     List<EquippedAbility> slots = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -503,15 +501,14 @@ public final class AbilityLedger {
 
   private static long readTotalSpendablePoints(Connection conn, int characterId)
       throws SQLException {
-    String sql = "SELECT COALESCE(SUM(level_value), 0) FROM p12_progression_state "
-        + "WHERE character_id=? AND (state_key=? OR state_key LIKE ? ESCAPE '\\') "
-        + "AND typeof(level_value)='integer' AND level_value>0";
+    String sql = "SELECT typeof(level_value), level_value FROM p12_progression_state "
+        + "WHERE character_id=? AND (state_key=? OR state_key LIKE ? ESCAPE '\\')";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, POINTS_POOL_KEY);
       statement.setString(3, EFFECT_POINTS_LIKE);
       try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
+        return sumValidatedLevels(rows, "corrupted ability points");
       }
     }
   }
@@ -524,13 +521,74 @@ public final class AbilityLedger {
   }
 
   private static long readTotalAbilityLevels(Connection conn, int characterId) throws SQLException {
-    String sql = "SELECT COALESCE(SUM(level_value), 0) FROM p12_progression_state "
-        + "WHERE character_id=? AND state_key LIKE 'ability:%' "
-        + "AND typeof(level_value)='integer' AND level_value>0";
+    String sql = "SELECT typeof(level_value), level_value FROM p12_progression_state "
+        + "WHERE character_id=? AND state_key LIKE 'ability:%'";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
+        return sumValidatedLevels(rows, "corrupted ability level");
+      }
+    }
+  }
+
+  private static long sumValidatedLevels(ResultSet rows, String errorMessage) throws SQLException {
+    long total = 0L;
+    while (rows.next()) {
+      require("integer".equals(rows.getString(1)), errorMessage);
+      long value = rows.getLong(2);
+      require(value >= 0L && value <= Integer.MAX_VALUE, errorMessage);
+      total = saturatingAdd(total, value);
+    }
+    return total;
+  }
+
+  private static void migrateLegacyEffectPointsIfPresent(
+      Connection conn, int characterId, long nowMillis) throws SQLException {
+    String sql = "SELECT state_value, typeof(level_value), level_value "
+        + "FROM p12_progression_state WHERE character_id=? AND state_key=?";
+    String legacyEffectId;
+    int legacyPoints;
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, POINTS_POOL_KEY);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        String stateValue = rows.getString(1);
+        if (POINTS_POOL_VALUE.equals(stateValue)) {
+          return;
+        }
+        require("integer".equals(rows.getString(2)), "corrupted legacy ability points");
+        long value = rows.getLong(3);
+        require(value >= 0L && value <= Integer.MAX_VALUE, "corrupted legacy ability points");
+        requireValidEffectId(stateValue);
+        legacyEffectId = stateValue;
+        legacyPoints = (int) value;
+      }
+    }
+    if (legacyPoints > 0) {
+      mergeLegacyEffectPoints(conn, characterId, legacyEffectId, legacyPoints, nowMillis);
+    }
+  }
+
+  private static void mergeLegacyEffectPoints(
+      Connection conn, int characterId, String effectId, int points, long nowMillis)
+      throws SQLException {
+    String sql = "INSERT INTO p12_progression_state"
+        + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,?,?,?) "
+        + "ON CONFLICT(character_id,state_key) DO UPDATE SET state_value=excluded.state_value,"
+        + "level_value=level_value+excluded.level_value,updated_at=excluded.updated_at "
+        + "WHERE typeof(level_value)='integer' AND level_value>=0 "
+        + "AND level_value<=2147483647-excluded.level_value RETURNING level_value";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, EFFECT_POINTS_PREFIX + effectId);
+      statement.setString(3, effectId);
+      statement.setInt(4, points);
+      statement.setLong(5, nowMillis);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "legacy ability point migration overflow");
       }
     }
   }
@@ -540,13 +598,15 @@ public final class AbilityLedger {
     require(granted > 0, "invalid ability point grant");
     int currentPool = readPoolPoints(conn, characterId);
     require((long) currentPool + granted <= Integer.MAX_VALUE, "ability point pool overflow");
+    migrateLegacyEffectPointsIfPresent(conn, characterId, nowMillis);
     String sql = "INSERT INTO p12_progression_state"
         + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,?,?,?) "
         + "ON CONFLICT(character_id,state_key) DO UPDATE SET state_value=excluded.state_value,"
         + "level_value=CASE WHEN state_value=? THEN level_value+excluded.level_value "
         + "ELSE excluded.level_value END, updated_at=excluded.updated_at "
         + "WHERE typeof(level_value)='integer' AND level_value>=0 "
-        + "AND level_value<=2147483647-excluded.level_value RETURNING level_value";
+        + "AND (state_value!=? OR level_value<=2147483647-excluded.level_value) "
+        + "RETURNING level_value";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, POINTS_POOL_KEY);
@@ -554,6 +614,7 @@ public final class AbilityLedger {
       statement.setInt(4, granted);
       statement.setLong(5, nowMillis);
       statement.setString(6, POINTS_POOL_VALUE);
+      statement.setString(7, POINTS_POOL_VALUE);
       try (ResultSet rows = statement.executeQuery()) {
         require(rows.next(), "ability point credit failed");
         return rows.getInt(1);
