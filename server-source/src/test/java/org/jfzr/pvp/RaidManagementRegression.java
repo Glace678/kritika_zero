@@ -30,6 +30,44 @@ import org.jfzr.protocol.RoleListBuilder;
 public final class RaidManagementRegression {
   private RaidManagementRegression() {}
 
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("raid-mgmt-standalone-");
+    Path dbPath = dir.resolve("raid_mgmt.db");
+    try (Database mgmtDb = new Database(dbPath.toString())) {
+      try (Connection c = mgmtDb.open(); Statement st = c.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS game_character("
+            + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70,"
+            + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+            + "(7001,70,0,0),(7101,70,0,0),(7201,70,0,0),(7202,70,0,0),(7203,70,0,0),(7204,70,0,0),(7205,70,0,0),"
+            + "(7301,70,0,0),(7302,70,0,0),(7303,70,0,0),(7304,70,0,0),(7305,70,0,0),(7399,70,0,0),"
+            + "(7401,70,0,0),(7402,70,0,0),(7403,70,0,0),(7501,70,0,0),(7502,70,0,0),(7601,70,0,0),(7602,70,0,0)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+            + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+        st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+        st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+            + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+        st.execute("INSERT OR REPLACE INTO ItemInfo VALUES(701,'RgRd02Core','CONSUME_TAB',99,0,'HIGH',0)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+            + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+            + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+            + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+            + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+            + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+      }
+      run(new P12WaveStateDao(mgmtDb), dir);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void run(P12WaveStateDao dao, Path tempDir) throws Exception {
     verifyEmptyDbJoinListReadOnly(tempDir);
     verifyLegacySchemaMigration(tempDir);
@@ -41,7 +79,8 @@ public final class RaidManagementRegression {
     verifyCombatCallbacksXmlMetadataAndEvents(dao, tempDir);
     verifyApprovalHardeningAndEntryGates(tempDir);
     verifyKickVoteHardeningAndCleanup(tempDir);
-    System.out.println("PASS: RaidManagementRegression (all 9 suites passed)");
+    verifyRegionUnregisterInviteGuardAndApprovalCleanup(tempDir);
+    System.out.println("PASS: RaidManagementRegression (all 10 suites passed)");
   }
 
   private static void verifyEmptyDbJoinListReadOnly(Path tempDir) throws Exception {
@@ -849,6 +888,104 @@ public final class RaidManagementRegression {
       RaidInstanceService.onDisconnect(testDao, 8102);
       RaidInstanceService.onDisconnect(testDao, 8103);
       RaidInstanceService.onDisconnect(testDao, 8106);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyRegionUnregisterInviteGuardAndApprovalCleanup(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("raid_requester_decode_and_cleanup.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao testDao = new P12WaveStateDao(db);
+
+      // 1) UTF-16LE regionId unregister via OP_UNREG_REQUESTER (0x4434)
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8302, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("REGION_A", 2)).get("Result")),
+          "8302 registered in REGION_A");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8303, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("REGION_B", 3)).get("Result")),
+          "8303 registered in REGION_B");
+      byte[] regionAWire = RoleListBuilder.wstr("REGION_A");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8302, RaidInstanceService.OP_UNREG_REQUESTER, regionAWire).get("Result")),
+          "UTF-16LE REGION_A OP_UNREG_REQUESTER returns Result=0");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8302") == 0L,
+          "8302 REGION_A requester row deleted");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8303"
+          + " AND region_id='REGION_B'") == 1L, "8303 REGION_B requester row unaffected");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8302, RaidInstanceService.OP_UNREG_REQUESTER, regionAWire).get("Result")),
+          "repeat UTF-16LE REGION_A OP_UNREG_REQUESTER returns Result=1");
+
+      // 2) InviteJoinRaidRequester (0x490E) rejects unregistered or cross-region targets
+      int raidA1 = RaidInstanceService.createRaid(testDao, 8301, 83010L, "LeadA1", "RaidA1", "REGION_A", 2);
+      check(raidA1 > 0, "REGION_A raidA1 created");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8304L)).get("Result")),
+          "unregistered 8304 rejected on OP_INVITE_REQUESTER");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id=8304") == 0L,
+          "no invite row written for unregistered 8304");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8303L)).get("Result")),
+          "cross-region REGION_B requester 8303 rejected for REGION_A raid");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id=8303") == 0L,
+          "no invite row written for cross-region 8303");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8305, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("REGION_A", 4)).get("Result")),
+          "8305 registered in REGION_A");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8305L)).get("Result")),
+          "same-region REGION_A requester 8305 invited successfully");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id=8305") == 1L,
+          "invite row persisted for same-region 8305");
+
+      // 3) AnswerJoinRaid (0xFD46): reject deletes single raid row; approve clears all requester rows
+      int raidA2 = RaidInstanceService.createRaid(testDao, 8312, 83120L, "LeadA2", "RaidA2", "REGION_A", 2);
+      check(raidA2 > 0, "REGION_A raidA2 created");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8313, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("REGION_A", 2)).get("Result")),
+          "8313 registered global REGION_A seeker");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8313, RaidInstanceService.OP_REQ_JOIN_RAID, twoInts(raidA1, 2)).get("Result")),
+          "8313 applied to raidA1");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8313, RaidInstanceService.OP_REQ_JOIN_RAID, twoInts(raidA2, 2)).get("Result")),
+          "8313 applied to raidA2");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8313") == 3L,
+          "8313 has global + raidA1 + raidA2 requester rows");
+
+      Map<String, Object> rejectA1 = dispatch(
+          testDao, 8301, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8313L, 0));
+      check(Integer.valueOf(0).equals(rejectA1.get("Result"))
+          && Integer.valueOf(0).equals(rejectA1.get("AnswerType")),
+          "raidA1 leader rejected 8313");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8313"
+          + " AND raid_serial=" + raidA1) == 0L, "raidA1 application deleted on reject");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8313"
+          + " AND raid_serial=0") == 1L, "global seeker row preserved on reject");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8313"
+          + " AND raid_serial=" + raidA2) == 1L, "raidA2 application preserved on reject");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8313, RaidInstanceService.OP_REQ_JOIN_RAID, twoInts(raidA1, 2)).get("Result")),
+          "8313 re-applied to raidA1");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8313") == 3L,
+          "8313 back to 3 requester rows before approval");
+
+      Map<String, Object> approveA1 = dispatch(
+          testDao, 8301, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8313L, 1));
+      check(Integer.valueOf(0).equals(approveA1.get("Result"))
+          && Integer.valueOf(1).equals(approveA1.get("AnswerType")),
+          "raidA1 leader approved 8313");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidA1
+          + " AND character_id=8313") == 1L, "8313 joined raidA1");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8313") == 0L,
+          "all 3 requester rows (global + raidA1 + raidA2) cleared on approve");
+
+      RaidInstanceService.onDisconnect(testDao, 8301);
+      RaidInstanceService.onDisconnect(testDao, 8312);
+      RaidInstanceService.onDisconnect(testDao, 8313);
     } finally {
       Files.deleteIfExists(dbPath);
     }

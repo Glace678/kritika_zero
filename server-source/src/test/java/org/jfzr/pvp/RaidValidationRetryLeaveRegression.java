@@ -194,6 +194,8 @@ public final class RaidValidationRetryLeaveRegression {
         "qualified 105 registered via 0xE520");
     check(Integer.valueOf(0).equals(sendAnswerJoin(dao, 101, 105L, 1).get("Result")),
         "qualified 105 approved via 0xFD46");
+    check(Integer.valueOf(0).equals(sendRegisterRequester(dao, 106, "ABYSS_RAID", 3).get("Result")),
+        "qualified 106 registered via 0xE520");
     check(Integer.valueOf(0).equals(sendInviteRequester(dao, 101, 106L).get("Result")),
         "qualified 106 invited via 0x490E");
     check(Integer.valueOf(0).equals(sendAnswerRequesterInvite(dao, 106, raidSerial, 1).get("Result")),
