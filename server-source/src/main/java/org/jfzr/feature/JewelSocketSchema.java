@@ -197,9 +197,10 @@ final class JewelSocketSchema {
     String expireCol = hasExpire ? ", expire_time" : ", NULL";
     String tabFilter = hasTab ? "AND tab = ? " : "";
     String eqFilter = requireUnequipped ? "AND equipped = 0 " : "";
-    String sql = "SELECT id, item_id, stack_count" + expireCol
+    int limit = requireUnequipped ? 2 : 4;
+    String sql = "SELECT id, item_id, stack_count, equipped" + expireCol
         + " FROM character_inventory WHERE character_id = ? " + tabFilter
-        + "AND slot_index = ? " + eqFilter + "LIMIT 2";
+        + "AND slot_index = ? " + eqFilter + "ORDER BY equipped ASC, id ASC LIMIT " + limit;
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       int idx = 1;
       query.setInt(idx++, characterId);
@@ -208,13 +209,9 @@ final class JewelSocketSchema {
       }
       query.setInt(idx, slot);
       try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Item not found in inventory");
-        }
         int resolvedTab = hasTab ? tab : 0;
-        InventoryItemRow row = new InventoryItemRow(
-            rows.getLong(1), resolvedTab, slot, rows.getString(2), rows.getInt(3), rows.getString(4));
-        if (rows.next() || row.stackCount() < 1 || isExpired(row.expireTime())) {
+        InventoryItemRow row = selectOwnedItemRow(rows, resolvedTab, slot, requireUnequipped);
+        if (row.stackCount() < 1 || isExpired(row.expireTime())) {
           throw new BusinessRejectionException("Ambiguous, empty, or expired inventory item");
         }
         if (requirePermanent && row.expireTime() != null && !row.expireTime().isBlank()) {
@@ -226,6 +223,32 @@ final class JewelSocketSchema {
         return row;
       }
     }
+  }
+
+  private static InventoryItemRow selectOwnedItemRow(
+      ResultSet rows, int resolvedTab, int slot, boolean requireUnequipped) throws SQLException {
+    InventoryItemRow unequippedRow = null;
+    InventoryItemRow equippedRow = null;
+    while (rows.next()) {
+      InventoryItemRow candidate = new InventoryItemRow(
+          rows.getLong(1), resolvedTab, slot, rows.getString(2), rows.getInt(3), rows.getString(5));
+      if (rows.getInt(4) == 0) {
+        if (unequippedRow != null) {
+          throw new BusinessRejectionException("Ambiguous unequipped inventory item");
+        }
+        unequippedRow = candidate;
+      } else {
+        if (requireUnequipped || equippedRow != null) {
+          throw new BusinessRejectionException("Ambiguous equipped inventory item");
+        }
+        equippedRow = candidate;
+      }
+    }
+    InventoryItemRow selected = unequippedRow != null ? unequippedRow : equippedRow;
+    if (selected == null) {
+      throw new BusinessRejectionException("Item not found in inventory");
+    }
+    return selected;
   }
 
   private static void verifyEquipmentCatalogIfPresent(Connection conn, String itemId)

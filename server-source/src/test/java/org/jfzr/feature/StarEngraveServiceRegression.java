@@ -58,6 +58,7 @@ public final class StarEngraveServiceRegression {
       verifyInventorySlotSyncAndWire60812();
       verifyExpiredMaterialsAndMixedStacks();
       verifyTargetEquipmentAndExpiryGuards();
+      verifyStrictEquipmentAndPermanentNonNegativeMaterialGuards();
       verifyCircuitBreakerSessionMismatchAndZeroGoldUnknownChar();
       System.out.println("{\"starEngraveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
@@ -610,6 +611,9 @@ public final class StarEngraveServiceRegression {
       Session online = new Session("star-online-1001", channel, Stage.GAME);
       online.characterId(CHAR_A);
       online.account("StarSyncHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
 
       // 1. 0x1BF1 piece 0 spans 2 stacks: slot 0 (1->deleted) and slot 1 (3->2)
       drainPackets(channel);
@@ -734,13 +738,31 @@ public final class StarEngraveServiceRegression {
       check(queryGold(db, CHAR_A) == 20000L, "expired piece mat gold unchanged");
       check(queryRowStack(db, 61001L) == 5, "expired piece mat stack untouched");
 
-      // Add unexpired piece material stack alongside expired stack -> consumes only unexpired stack.
+      // Add time-limited (future expire_time) stack alongside expired stack -> still rejected.
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
                 + "(61003, 1001, 2, 2, 'TEST_STAR_PIECE_MAT', 4, 0, datetime('now', '+1 day'))");
+      }
+      Map<String, Object> timedPiece = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 0)),
+          timedPiece);
+      check(Integer.valueOf(1).equals(timedPiece.get("Result")), "time-limited piece mat rejected");
+      check(queryGold(db, CHAR_A) == 20000L, "time-limited piece mat gold unchanged");
+      check(queryRowStack(db, 61003L) == 4, "time-limited piece mat stack untouched");
+
+      // Add permanent piece material stack alongside expired & timed stacks -> consumes only permanent stack.
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(61005, 1001, 2, 4, 'TEST_STAR_PIECE_MAT', 4, 0, NULL)");
       }
       for (int slot = 0; slot < 2; slot++) {
         Map<String, Object> ok = new LinkedHashMap<>();
@@ -752,27 +774,36 @@ public final class StarEngraveServiceRegression {
         check(Integer.valueOf(0).equals(ok.get("Result")), "mixed stack makePiece slot " + slot + " succeeds");
       }
       check(queryRowStack(db, 61001L) == 5, "expired piece mat still untouched after mixed consumption");
-      check(queryRowStack(db, 61003L) == 0, "unexpired piece mat consumed cleanly");
+      check(queryRowStack(db, 61003L) == 4, "time-limited piece mat still untouched after mixed consumption");
+      check(queryRowStack(db, 61005L) == 0, "permanent piece mat consumed cleanly");
 
-      // LevelUp with only expired levelUp material -> rejected & untouched.
+      // LevelUp with only expired & time-limited levelUp material -> rejected & untouched.
       long goldBeforeUp = queryGold(db, CHAR_A);
-      Map<String, Object> expiredUp = new LinkedHashMap<>();
-      StarEngraveService.levelUp(
-          dao, CHAR_A, session,
-          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
-              StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)),
-          expiredUp);
-      check(Integer.valueOf(1).equals(expiredUp.get("Result")), "expired levelUp mat rejected");
-      check(queryGold(db, CHAR_A) == goldBeforeUp, "expired levelUp mat gold unchanged");
-      check(queryRowStack(db, 61002L) == 5, "expired levelUp mat stack untouched");
-
-      // Add unexpired levelUp mat alongside expired stack -> succeeds and leaves expired untouched.
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
                 + "(61004, 1001, 2, 3, 'TEST_STAR_UP_MAT', 4, 0, datetime('now', '+1 day'))");
+      }
+      Map<String, Object> expiredUp = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)),
+          expiredUp);
+      check(Integer.valueOf(1).equals(expiredUp.get("Result")), "expired/time-limited levelUp mat rejected");
+      check(queryGold(db, CHAR_A) == goldBeforeUp, "expired/time-limited levelUp mat gold unchanged");
+      check(queryRowStack(db, 61002L) == 5, "expired levelUp mat stack untouched");
+      check(queryRowStack(db, 61004L) == 4, "time-limited levelUp mat stack untouched");
+
+      // Add permanent levelUp mat alongside expired & timed stacks -> succeeds and leaves non-permanent untouched.
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(61006, 1001, 2, 5, 'TEST_STAR_UP_MAT', 4, 0, '')");
       }
       Map<String, Object> validUp = new LinkedHashMap<>();
       StarEngraveService.levelUp(
@@ -782,7 +813,8 @@ public final class StarEngraveServiceRegression {
           validUp);
       check(Integer.valueOf(0).equals(validUp.get("Result")), "mixed stack levelUp succeeds");
       check(queryRowStack(db, 61002L) == 5, "expired levelUp mat untouched after mixed levelUp");
-      check(queryRowStack(db, 61004L) == 1, "unexpired levelUp mat deducted by 3");
+      check(queryRowStack(db, 61004L) == 4, "time-limited levelUp mat untouched after mixed levelUp");
+      check(queryRowStack(db, 61006L) == 1, "permanent levelUp mat deducted by 3");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();
@@ -878,6 +910,141 @@ public final class StarEngraveServiceRegression {
               StarEngraveService.encodeMakePieceRequest(51005L, 0)),
           validOut);
       check(Integer.valueOf(0).equals(validOut.get("Result")), "valid unexpired equipment succeeds");
+    } finally {
+      StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyStrictEquipmentAndPermanentNonNegativeMaterialGuards() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-star-strict-guard-");
+    Path dbFile = dir.resolve("star-strict-guard.db");
+    StarEngraveRuleCatalog.setTestOverride(sampleRuleSet());
+    StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+    try (Database db = new Database(dbFile.toString())) {
+      seedFullStockSchema(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO ItemInfo (Id, InventoryTab, EquipInfo_EquipPart) VALUES "
+                + "('TEST_AVATAR_A', 'AVATAR_TAB', 'FACE'),"
+                + "('TEST_PET_A', 'PET_TAB', 'PET'),"
+                + "('TEST_NOPART_EQ', 'EQUIPMENT_TAB', '')");
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(52001, 1001, 4, -1, 'TEST_AVATAR_A', 1, 1, NULL),"
+                + "(52002, 1001, 3, -1, 'TEST_PET_A', 1, 1, NULL),"
+                + "(52003, 1001, 0, 0, 'TEST_NOPART_EQ', 1, 0, NULL),"
+                + "(52004, 1001, 0, 1, 'TEST_AVATAR_A', 1, 0, NULL),"
+                + "(52005, 1001, 0, -1, 'TEST_WEAPON_A', 1, 0, NULL),"
+                + "(52006, 1001, 0, -1, 'TEST_WEAPON_A', 1, 1, NULL),"
+                + "(62001, 1001, 2, -1, 'TEST_STAR_PIECE_MAT', 5, 0, NULL),"
+                + "(62002, 1001, 2, 0, 'TEST_STAR_PIECE_MAT', 5, 0, datetime('now', '+1 day')),"
+                + "(62003, 1001, 2, 1, 'TEST_STAR_PIECE_MAT', 1, 0, NULL),"
+                + "(62004, 1001, 2, -1, 'TEST_STAR_UP_MAT', 5, 0, NULL),"
+                + "(62005, 1001, 2, 2, 'TEST_STAR_UP_MAT', 5, 0, datetime('now', '+1 day'))");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = makeSession(CHAR_A, "TesterA");
+
+      // 1. 已穿戴时装/宠物、仅满足单项 ItemInfo 谓词、未穿戴负槽装备行均拒绝
+      long[] rejectedTargets = {52001L, 52002L, 52003L, 52004L, 52005L};
+      String[] labels = {
+        "equipped avatar tab=4",
+        "equipped pet tab=3",
+        "EQUIPMENT_TAB with blank EquipPart",
+        "AVATAR_TAB with non-blank EquipPart",
+        "unequipped negative slot_index=-1"
+      };
+      for (int i = 0; i < rejectedTargets.length; i++) {
+        Map<String, Object> pieceOut = new LinkedHashMap<>();
+        StarEngraveService.makePiece(
+            dao, CHAR_A, session,
+            new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+                StarEngraveService.encodeMakePieceRequest(rejectedTargets[i], 0)),
+            pieceOut);
+        check(Integer.valueOf(1).equals(pieceOut.get("Result")), labels[i] + " 0x1BF1 rejected");
+        Map<String, Object> upOut = new LinkedHashMap<>();
+        StarEngraveService.levelUp(
+            dao, CHAR_A, session,
+            new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+                StarEngraveService.encodeLevelUpRequest(rejectedTargets[i])),
+            upOut);
+        check(Integer.valueOf(1).equals(upOut.get("Result")), labels[i] + " 0xD7DA rejected");
+      }
+
+      // 2. 合法已穿戴装备 (slot_index=-1, tab=0, equipped=1) 在仅有负槽/限时/不足永久材料时拒单且不扣部分永久材料
+      Map<String, Object> badMatOut = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(52006L, 0)),
+          badMatOut);
+      check(Integer.valueOf(1).equals(badMatOut.get("Result")),
+          "negative-slot and timed piece materials cannot satisfy requirement");
+      check(queryGold(db, CHAR_A) == 20000L
+              && queryRowStack(db, 62001L) == 5
+              && queryRowStack(db, 62002L) == 5
+              && queryRowStack(db, 62003L) == 1,
+          "rejected makePiece rolls back partial permanent stack and leaves negative/timed rows untouched");
+
+      // 3. 补足永久材料后，已穿戴合法装备 (slot_index=-1, tab=0, equipped=1) 正常完成激活与升星
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(62006, 1001, 2, 3, 'TEST_STAR_PIECE_MAT', 3, 0, NULL)");
+      }
+      for (int slot = 0; slot < 2; slot++) {
+        Map<String, Object> okPiece = new LinkedHashMap<>();
+        StarEngraveService.makePiece(
+            dao, CHAR_A, session,
+            new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+                StarEngraveService.encodeMakePieceRequest(52006L, slot)),
+            okPiece);
+        check(Integer.valueOf(0).equals(okPiece.get("Result")),
+            "equipped valid gear slot_index=-1 makePiece slot " + slot + " succeeds");
+      }
+      check(queryRowStack(db, 62001L) == 5 && queryRowStack(db, 62002L) == 5,
+          "negative-slot and timed piece mats remain untouched after valid makePiece");
+
+      // 升星仅存负槽与限时材料时拒绝
+      long goldBeforeUp = queryGold(db, CHAR_A);
+      Map<String, Object> badUpMat = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(52006L)),
+          badUpMat);
+      check(Integer.valueOf(1).equals(badUpMat.get("Result")),
+          "negative-slot and timed levelUp mats rejected");
+      check(queryGold(db, CHAR_A) == goldBeforeUp
+              && queryRowStack(db, 62004L) == 5
+              && queryRowStack(db, 62005L) == 5,
+          "rejected levelUp leaves gold and negative/timed mats untouched");
+
+      // 补足永久升星材料后升星成功
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(62007, 1001, 2, 4, 'TEST_STAR_UP_MAT', 3, 0, NULL)");
+      }
+      Map<String, Object> okUp = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(52006L)),
+          okUp);
+      check(Integer.valueOf(0).equals(okUp.get("Result")),
+          "equipped valid gear slot_index=-1 levelUp succeeds with permanent material");
+      check(queryRowStack(db, 62004L) == 5 && queryRowStack(db, 62005L) == 5
+              && queryRowStack(db, 62007L) == 0,
+          "levelUp consumed only permanent non-negative material");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();
