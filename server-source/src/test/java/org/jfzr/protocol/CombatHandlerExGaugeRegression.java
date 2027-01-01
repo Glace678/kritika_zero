@@ -20,8 +20,10 @@ import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.net.aoi.VillagePositionStream;
 
 public final class CombatHandlerExGaugeRegression {
   private static final int CHARACTER_ID = 101;
@@ -31,6 +33,7 @@ public final class CombatHandlerExGaugeRegression {
   private static final double PLAYER_MAX_HP = 10000.0;
   private static final double MONSTER_MAX_HP = 50000.0;
   private static final int OPCODE_CHANGE_HP = 59254;
+  private static final long AWAKENING_GAUGE_PER_HIT = 10L;
   private static final double EPS = 1e-9;
 
   public static void main(String[] args) throws Exception {
@@ -65,6 +68,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID)) < EPS,
           "纯怪物打玩家不得增加 EX 能量，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == 0L,
+          "纯怪物打玩家不得增加觉醒能量，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -86,7 +93,12 @@ public final class CombatHandlerExGaugeRegression {
           "纯玩家打怪应正常扣减怪物血量，当前=" + fixture.room.monsterHp(MONSTER_SERIAL));
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
-          "纯玩家非 EX 打怪应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+          "纯玩家非 EX 打怪应充能 +10.0（不得重复计费为 +20.0），实际="
+              + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == AWAKENING_GAUGE_PER_HIT,
+          "纯玩家非 EX 打怪应充能 +10 觉醒（不得重复计费为 +20），实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -121,6 +133,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "同包混合仅玩家打怪 1 次应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == AWAKENING_GAUGE_PER_HIT,
+          "同包混合仅玩家打怪 1 次应充能 +10 觉醒，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
       require(
           changeHpTargets.equals(List.of(MONSTER_SERIAL, PLAYER_SERIAL)),
           "包装回调必须保持原有下发帧顺序，实际=" + changeHpTargets);
@@ -167,6 +183,23 @@ public final class CombatHandlerExGaugeRegression {
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - 30.0) < EPS,
           "settledPlayerHits < exHits 时 nonExHits 必须归零且不倒扣能量，实际="
               + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == 0L,
+          "EX 未结算接触与怪物打玩家均不得增加觉醒能量，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
+
+      // 场景 4c：已结算 EX 命中（exHit == true）不得反向充能 EX 与觉醒。
+      armExCastWindow(fixture.room.casts, 1);
+      byte[] settledExHit = buildHitReportPayload(new int[][] {{MONSTER_SERIAL, PLAYER_SERIAL}});
+      int appliedEx = CombatHandler.onHitReport(fixture.session, settledExHit, null);
+      require(appliedEx == 1, "已结算 EX 命中应结算 1 次，实际=" + appliedEx);
+      require(
+          Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - 30.0) < EPS,
+          "EX 技能命中不得增加 EX 能量，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == 0L,
+          "EX 技能命中不得增加觉醒能量，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
     } finally {
       fixture.close();
     }
@@ -209,11 +242,15 @@ public final class CombatHandlerExGaugeRegression {
   }
 
   private static Fixture createFixture(FormulaTables tables) {
+    Phase8GameplayRouter.clearAwakeningState(CHARACTER_ID);
     EmbeddedChannel channel = new EmbeddedChannel();
     Session session = new Session("combat-ex-gauge-regression", channel, Stage.GAME);
     session.characterId(CHARACTER_ID);
     session.playerSerial(PLAYER_SERIAL);
-    session.scenePosition(new float[] {10.0f, 0.0f, 0.0f});
+    session.identityFrameSent(true);
+    float[] playerPos = new float[] {10.0f, 0.0f, 0.0f};
+    session.scenePosition(playerPos);
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
     session.lootPosition(MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.lootPosition(UNSETTLED_MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.actorStatusValues(
@@ -226,6 +263,15 @@ public final class CombatHandlerExGaugeRegression {
     session.combatPlayerHp(PLAYER_MAX_HP);
 
     StageCombatState room = session.stageRoom().combat();
+    long now = System.nanoTime();
+    room.geometry.observe(
+        session,
+        VillagePositionStream.encodePositionSync(PLAYER_SERIAL, playerPos, 1000),
+        now - 50_000_000L);
+    room.geometry.observe(
+        session,
+        VillagePositionStream.encodePositionSync(PLAYER_SERIAL, playerPos, 1050),
+        now);
     room.roleLevel = 1;
     room.damageEngine = new DamageFormulaEngine(tables);
 
@@ -352,6 +398,7 @@ public final class CombatHandlerExGaugeRegression {
 
   private record Fixture(EmbeddedChannel channel, Session session, StageCombatState room) {
     void close() {
+      Phase8GameplayRouter.clearAwakeningState(CHARACTER_ID);
       channel.finishAndReleaseAll();
     }
   }
