@@ -153,6 +153,15 @@ final class CrossStageTransfer {
           session.characterId(), destination.stageId());
       return false;
     }
+    String cancelReason =
+        toVillage ? "cross-stage-village-pre-commit" : "cross-stage-dungeon-pre-commit";
+    if (!StageLifecycleRouter.cancelActiveTradeOnSceneChange(game, session, cancelReason)) {
+      log.warn(
+          "[Game] Cross-stage warp denied (active trade cancel failed): char={} target={}",
+          session.characterId(),
+          destination.stageId());
+      return false;
+    }
     boolean persisted = toVillage
         ? persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination)
         : authorizeAndPersistStageCrossStage(
