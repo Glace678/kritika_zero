@@ -33,6 +33,7 @@ public final class KnockbackLaunchSolver {
       if (juggleCount < 0) {
         throw new IllegalArgumentException("juggleCount");
       }
+      juggleCount = Math.min(juggleCount, MAX_JUGGLE_COUNT);
     }
 
     public Motion(Vec position, Vec velocity, double hold, boolean apexReached) {
@@ -83,7 +84,7 @@ public final class KnockbackLaunchSolver {
     Vec dv = impact(momentum, mass, armored, broken).deltaVelocity();
 
     if (current.recoveryProtected()) {
-      return protectMotion(current, current.juggleCount());
+      return protectMotion(current, Math.min(current.juggleCount(), MAX_JUGGLE_COUNT));
     }
 
     if (dv.y() <= 0.0) {
@@ -94,7 +95,8 @@ public final class KnockbackLaunchSolver {
           current.position(), nextVelocity, hold, apex, current.juggleCount(), false);
     }
 
-    int nextJuggle = current.juggleCount() + 1;
+    int nextJuggle =
+        current.juggleCount() >= MAX_JUGGLE_COUNT ? MAX_JUGGLE_COUNT : current.juggleCount() + 1;
     if (nextJuggle >= MAX_JUGGLE_COUNT || current.position().y() >= MAX_AIR_HEIGHT) {
       return protectMotion(current, nextJuggle);
     }
@@ -151,9 +153,11 @@ public final class KnockbackLaunchSolver {
     double rise = Math.min(dt, up / BASE_RISE_GRAVITY);
     double riseDy = up * rise - 0.5 * BASE_RISE_GRAVITY * rise * rise;
     if (startY + riseDy >= MAX_AIR_HEIGHT) {
-      double remainingHeight = MAX_AIR_HEIGHT - startY;
-      double disc = Math.max(0.0, up * up - 2.0 * BASE_RISE_GRAVITY * remainingHeight);
-      double tCap = Math.min(rise, (up - Math.sqrt(disc)) / BASE_RISE_GRAVITY);
+      double remainingHeight = Math.max(0.0, MAX_AIR_HEIGHT - startY);
+      double ratio = ((2.0 * BASE_RISE_GRAVITY * remainingHeight) / up) / up;
+      double denom = 1.0 + Math.sqrt(Math.max(0.0, 1.0 - ratio));
+      double rawTCap = (2.0 * remainingHeight / up) / denom;
+      double tCap = Math.max(0.0, Math.min(rise, rawTCap));
       return new RiseStep(remainingHeight, 0.0, 0.0, dt - tCap, true, true);
     }
 
@@ -182,7 +186,8 @@ public final class KnockbackLaunchSolver {
   }
 
   private static double fallGravityFor(int juggleCount) {
-    return BASE_FALL_GRAVITY * (1.0 + FALL_GRAVITY_JUGGLE_STEP * juggleCount);
+    int effectiveJuggle = Math.min(Math.max(juggleCount, 0), MAX_JUGGLE_COUNT);
+    return BASE_FALL_GRAVITY * (1.0 + FALL_GRAVITY_JUGGLE_STEP * effectiveJuggle);
   }
 
   private static Vec clampSpeed(Vec velocity, double maxSpeed) {
