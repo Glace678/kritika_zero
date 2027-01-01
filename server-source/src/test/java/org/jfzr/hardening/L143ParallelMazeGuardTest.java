@@ -17,9 +17,11 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
@@ -204,9 +206,99 @@ public final class L143ParallelMazeGuardTest {
       // 4. 兼容 6 参 Outcome 构造器保持 mazeRoute == null
       var legacyOutcome = new StageEntryResourceTxn.Outcome(false, false, 0, "", false, false);
       check(legacyOutcome.mazeRoute() == null, "6参兼容 Outcome 构造器应默认 mazeRoute 为 null");
+
+      // 5. 迷宫关卡与非迷宫 EntryCheck 交叉拒止与整笔回滚验证
+      testMazeStageCrossCheckGuards(db, stageInfos, resRoot, maze, validCheck);
     } finally {
       deleteRecursive(tempRoot);
     }
+  }
+
+  private static void testMazeStageCrossCheckGuards(
+      Database db,
+      StageInfoDao stageInfos,
+      Path resRoot,
+      StageReferences.Maze maze,
+      ParallelMazeRules.EntryCheck validCheck)
+      throws Exception {
+    LocalDate day = LocalDate.of(2026, 12, 30);
+    var vip = new VipEffectsDao.Active(1, "BRONZE", false, Map.of());
+    var nonMazeCheck =
+        ParallelMazeRules.verifyEntry(maze, NORMAL_STAGE, false, 0, 0, 0, false, 0L);
+    check(nonMazeCheck.allowed() && nonMazeCheck.step() == null, "非迷宫 EntryCheck 应为 allowed=true, step=null");
+
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+    long ticketBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE character_id=1");
+    long dailyBefore = queryLong(db, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=1");
+    long fatigueBefore = queryLong(db, "SELECT COALESCE(MAX(base_spent), 0) FROM character_fatigue WHERE character_id=1");
+
+    // 5a. 迷宫关卡传入 allowed=true, step=null 必须被拒并完整回滚疲劳、日限与金币/门票
+    var forgedNonMazeForMazeStage = new StageEntryResourceTxn.Request(
+        1L, MAZE_STAGE, "NORMAL", "Village01", null, day,
+        5, vip, 3, null, resRoot.toString(), maze, nonMazeCheck);
+    assertRejectedWithFullRollback(
+        db, stageInfos, forgedNonMazeForMazeStage,
+        goldBefore, ticketBefore, dailyBefore, fatigueBefore, "迷宫关卡传入 step=null");
+
+    // 5b. 普通非迷宫关卡错配迷宫 Step（step != null）必须被拒并完整回滚
+    var mismatchedMazeStepForNormalStage = new StageEntryResourceTxn.Request(
+        1L, NORMAL_STAGE, "NORMAL", "Village01", null, day,
+        5, vip, 3, null, resRoot.toString(), maze, validCheck);
+    assertRejectedWithFullRollback(
+        db, stageInfos, mismatchedMazeStepForNormalStage,
+        goldBefore, ticketBefore, dailyBefore, fatigueBefore, "非迷宫关卡错配迷宫 step!=null");
+
+    // 5c. maze 为 null 却传入迷宫 Step（step != null）必须被拒并完整回滚
+    var nullMazeWithStep = new StageEntryResourceTxn.Request(
+        1L, MAZE_STAGE, "NORMAL", "Village01", null, day,
+        5, vip, 3, null, resRoot.toString(), null, validCheck);
+    assertRejectedWithFullRollback(
+        db, stageInfos, nullMazeWithStep,
+        goldBefore, ticketBefore, dailyBefore, fatigueBefore, "maze=null 且 step!=null");
+
+    // 5d. 普通非迷宫关卡传入 step=null 应正常放行，不扣迷宫金币/门票，正常记录日限与疲劳
+    var normalReq = new StageEntryResourceTxn.Request(
+        1L, NORMAL_STAGE, "NORMAL", "Village01", null, day,
+        5, vip, 3, null, resRoot.toString(), maze, nonMazeCheck);
+    StageEntryResourceTxn.Outcome normalOut = StageEntryResourceTxn.execute(db, stageInfos, normalReq);
+    check(normalOut != null, "普通非迷宫关卡传入 step=null 应正常放行");
+    check(normalOut.mazeRoute() == null && normalOut.ticketId().isEmpty() && !normalOut.usedPlayCountTicket(),
+        "普通非迷宫关卡不得产生迷宫 Route 或扣减迷宫门票");
+    check(normalOut.entryRecorded() && normalOut.remainingDailyCount() == 2,
+        "普通非迷宫关卡应正常记录日限次数");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+        "普通非迷宫关卡不得扣减迷宫金币");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE character_id=1") == ticketBefore,
+        "普通非迷宫关卡不得扣减迷宫门票");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=1") == dailyBefore + 1,
+        "普通非迷宫关卡应提交 1 条日限入场记录");
+    check(queryLong(db, "SELECT COALESCE(MAX(base_spent), 0) FROM character_fatigue WHERE character_id=1") == fatigueBefore + 5,
+        "普通非迷宫关卡应提交疲劳扣减");
+  }
+
+  private static void assertRejectedWithFullRollback(
+      Database db,
+      StageInfoDao stageInfos,
+      StageEntryResourceTxn.Request req,
+      long goldBefore,
+      long ticketBefore,
+      long dailyBefore,
+      long fatigueBefore,
+      String label)
+      throws Exception {
+    var beforeCommitCalls = new AtomicInteger();
+    StageEntryResourceTxn.Outcome out =
+        StageEntryResourceTxn.execute(db, stageInfos, req, (conn, recorded) -> beforeCommitCalls.incrementAndGet());
+    check(out == null, label + " 必须被事务拒绝");
+    check(beforeCommitCalls.get() == 0, label + " 拒绝时不得触发 beforeCommit");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+        label + " 拒绝后金币不得变化");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE character_id=1") == ticketBefore,
+        label + " 拒绝后门票不得变化");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=1") == dailyBefore,
+        label + " 拒绝后日限入场记录必须完全回滚");
+    check(queryLong(db, "SELECT COALESCE(MAX(base_spent), 0) FROM character_fatigue WHERE character_id=1") == fatigueBefore,
+        label + " 拒绝后疲劳扣减必须完全回滚");
   }
 
   private static void prepareResources(Path resRoot) throws Exception {
@@ -318,6 +410,23 @@ public final class L143ParallelMazeGuardTest {
           "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
               + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
               + " stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
+      st.execute("INSERT INTO fatigue_rule(id, base_max) VALUES(1, 70)");
+      st.execute(
+          "CREATE TABLE vip_fatigue_rule("
+              + "vip_step TEXT, step_level INTEGER, bonus INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT INTO vip_fatigue_rule(vip_step, step_level, bonus) VALUES('BRONZE', 1, 0)");
+      st.execute(
+          "CREATE TABLE character_fatigue("
+              + "character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL,"
+              + " base_spent INTEGER NOT NULL DEFAULT 0,"
+              + " membership_spent INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE character_dungeon_entry("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, origin_village TEXT,"
+              + " origin_sector TEXT, origin_x REAL, origin_y REAL, origin_z REAL,"
+              + " entered_at TEXT NOT NULL)");
 
       seedBranchStage(st, 1, BRANCH_A, 10, "a.sec", "ab.sec");
       seedBranchStage(st, 2, BRANCH_B, 20, "b.sec", "bb.sec");

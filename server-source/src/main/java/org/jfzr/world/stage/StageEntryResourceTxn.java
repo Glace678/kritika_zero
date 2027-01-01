@@ -313,12 +313,17 @@ public final class StageEntryResourceTxn {
     if (req.mazeCheck() == null || !req.mazeCheck().allowed()) {
       return null;
     }
+    boolean isMazeStage =
+        req.maze() != null
+            && req.stageId() != null
+            && req.maze().id() != null
+            && req.maze().id().equals(req.stageId());
     ParallelMazeRules.Step step = req.mazeCheck().step();
     if (step == null) {
-      return new MazeConsumption("", null);
+      return isMazeStage ? null : new MazeConsumption("", null);
     }
     int branchIndex = req.branchIndex();
-    if (req.maze() == null
+    if (!isMazeStage
         || req.maze().branches().isEmpty()
         || branchIndex < 0
         || branchIndex >= req.maze().branches().size()) {
