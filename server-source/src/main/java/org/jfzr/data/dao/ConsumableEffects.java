@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.jfzr.data.dao.ConsumableUseDao.Outcome;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.P12ProgressionMiscService;
 import static org.jfzr.data.dao.ConsumableUseDao.reject;
 import static org.jfzr.data.dao.PackageClaims.readConsumablePackage;
 
@@ -40,6 +41,7 @@ final class ConsumableEffects {
     Map<String, Integer> pending = new LinkedHashMap<>();
     Map<String, String> params = usable.child("Params").pairs();
     String title = null;
+    boolean extendSkillTab = false;
     List<RewardInventory.Removed> consumedItems = List.of();
     Long walletGoldAfter = null;
     if (effect.equals("ACTIVE_TITLE")) {
@@ -48,6 +50,12 @@ final class ConsumableEffects {
         return validated.failure();
       }
       title = validated.value();
+    } else if (effect.equals("EXTEND_SKILL_TAB")) {
+      Outcome failure = validateExtendSkillTabConsumable(conn, tx, owner, explicitItem, opened);
+      if (failure != null) {
+        return failure;
+      }
+      extendSkillTab = true;
     } else {
       PackageClaims.DebitResult claim = readConsumablePackage(conn, tx, owner, explicitItem, opened,
           picks, source, effect, params, pending);
@@ -60,7 +68,13 @@ final class ConsumableEffects {
     List<FeatureDb.InventoryChange> granted = new ArrayList<>();
     int remaining = source.count() - opened;
     debitConsumableStack(conn, owner, source, remaining);
-    String detail = grantContents(conn, owner, source, title, pending, granted);
+    String detail;
+    if (extendSkillTab) {
+      P12ProgressionMiscService.grantExtendSkillTab(conn, (int) owner, System.currentTimeMillis());
+      detail = P12ProgressionMiscService.STATE_EXTEND_SKILL_TAB;
+    } else {
+      detail = grantContents(conn, owner, source, title, pending, granted);
+    }
     recordConsumableUsage(conn, owner, source, cooldown.duration(), category,
         cooldown.startedAt(), effect, detail);
     tx.execute("COMMIT");
@@ -159,6 +173,17 @@ final class ConsumableEffects {
       }
     }
     return new ItemTitle(title, null);
+  }
+
+  private static Outcome validateExtendSkillTabConsumable(
+      Connection conn, Statement tx, long owner, String explicitItem, int opened) throws Exception {
+    if (explicitItem != null || opened != 1 || owner <= 0L) {
+      return reject(tx, "UNVERIFIED_EFFECT");
+    }
+    if (P12ProgressionMiscService.loadSkillTabState(conn, (int) owner).extendSkillTab()) {
+      return reject(tx, "SKILL_TAB_ALREADY_EXTENDED");
+    }
+    return null;
   }
 
   private static String grantContents(Connection conn, long owner, FeatureDb.InvRow source,

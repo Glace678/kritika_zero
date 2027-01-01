@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.SkillActionCodec;
 
@@ -29,7 +30,7 @@ public final class SkillLearningDao {
   }
 
   public Change learn(long characterId, SkillActionCodec.Request request) {
-    if (request.tab() != 0) {
+    if (request.tab() != 0 && request.tab() != 1) {
       throw new Rejected("Skill tab is not enabled", 4);
     }
     try (var connection = db.open(); var transaction = connection.createStatement()) {
@@ -52,6 +53,12 @@ public final class SkillLearningDao {
 
   private static Change learnInTransaction(Connection db, long characterId, SkillActionCodec.Request request)
       throws Exception {
+    P12ProgressionMiscService.SkillTabState tabState =
+        P12ProgressionMiscService.loadSkillTabState(db, (int) characterId);
+    if (request.tab() != tabState.selectedTabIndex()
+        || (request.tab() == 1 && !tabState.extendSkillTab())) {
+      throw new Rejected("Skill tab is not enabled", 4);
+    }
     var state = CharacterProgressionDao.state(db, characterId);
     String characterClass = readSkillClass(db, characterId);
     var known = readLearnedSkills(db, characterId);

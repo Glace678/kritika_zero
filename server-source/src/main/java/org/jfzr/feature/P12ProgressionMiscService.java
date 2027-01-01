@@ -143,6 +143,15 @@ public final class P12ProgressionMiscService {
     return new SkillTabState(selected == 1 ? 1 : 0, true);
   }
 
+  /** 判断商城权益 product_key 是否属于扩展技能页权益。 */
+  public static boolean isExtendSkillTabProductKey(String productKey) {
+    if (productKey == null || productKey.isBlank()) {
+      return false;
+    }
+    return STATE_EXTEND_SKILL_TAB.equals(productKey)
+        || productKey.startsWith(STATE_EXTEND_SKILL_TAB + ":");
+  }
+
   /** 事务内幂等授予角色扩展技能页权益，供上游商城或消耗品核销模块统一调用。 */
   public static void grantExtendSkillTab(Connection connection, int characterId, long nowMillis)
       throws SQLException {
@@ -292,14 +301,18 @@ public final class P12ProgressionMiscService {
       return;
     }
     if (opcode == OP_CHANGE_SKILL_TAB) {
-      changeSkillTab(stateDao, characterId, clientSession, packet);
+      changeSkillTab(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleActorInteractiveAndAutoHunt(stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   private static void changeSkillTab(
-      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     SocialBody body = new SocialBody(packet);
     int tabIndex = body.u16();
     body.done();
@@ -310,24 +323,53 @@ public final class P12ProgressionMiscService {
             && clientSession.accountId() > 0,
         "unbound skill tab session");
     SocialBody.require(tabIndex == 0 || tabIndex == 1, "unsupported skill tab");
+    SocialBody.require(isSkillTabSwitchAllowed(clientSession), "skill tab switch blocked in combat");
     long ownerAccountId = clientSession.accountId();
-    stateDao.runAtomic(
-        true,
-        connection -> {
-          verifyCharacterOwner(connection, characterId, ownerAccountId);
-          long nowMillis = System.currentTimeMillis();
-          if (tabIndex == 1) {
-            SocialBody.require(
-                hasExtendSkillTab(connection, characterId, nowMillis),
-                "extend skill tab not unlocked");
-          }
-          int currentTab = querySkillTabIndex(connection, characterId) == 1 ? 1 : 0;
-          if (currentTab != tabIndex) {
-            SkillTabSnapshotStore.swapOnTabChange(connection, characterId, currentTab, tabIndex);
-          }
-          upsertSkillTabIndex(connection, characterId, tabIndex, nowMillis);
-          return null;
-        });
+    SkillTabSnapshotStore.SwapResult swap =
+        stateDao.runAtomic(
+            true,
+            connection -> {
+              verifyCharacterOwner(connection, characterId, ownerAccountId);
+              long nowMillis = System.currentTimeMillis();
+              if (tabIndex == 1) {
+                SocialBody.require(
+                    hasExtendSkillTab(connection, characterId, nowMillis),
+                    "extend skill tab not unlocked");
+              }
+              int currentTab = querySkillTabIndex(connection, characterId) == 1 ? 1 : 0;
+              SkillTabSnapshotStore.SwapResult result = null;
+              if (currentTab != tabIndex) {
+                result =
+                    SkillTabSnapshotStore.swapOnTabChange(
+                        connection, characterId, currentTab, tabIndex);
+              }
+              upsertSkillTabIndex(connection, characterId, tabIndex, nowMillis);
+              return result;
+            });
+    if (swap != null && overrides != null) {
+      overrides.put(
+          P12StockSaveBridge.SKILL_TAB_SYNC_KEY,
+          new P12StockSaveBridge.SkillTabSync(
+              swap.oldTab(),
+              swap.newTab(),
+              swap.oldSp(),
+              swap.newSp(),
+              swap.removedSkills(),
+              swap.clearedQuickSlots()));
+    }
+  }
+
+  private static boolean isSkillTabSwitchAllowed(Session clientSession) {
+    String runId = clientSession.dungeonRunId();
+    if (runId != null && !runId.isBlank()) {
+      return false;
+    }
+    StageRoom room = clientSession.stageRoom();
+    if (room == null || room.combat() == null) {
+      return true;
+    }
+    var combat = room.combat();
+    return combat.playerSerial() <= 0 && combat.monsterSerials().isEmpty();
   }
 
   private static void verifyCharacterOwner(Connection connection, int characterId, long accountId)

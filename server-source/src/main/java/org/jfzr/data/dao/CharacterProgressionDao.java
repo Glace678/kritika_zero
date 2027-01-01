@@ -228,6 +228,11 @@ public final class CharacterProgressionDao {
       insertCharacterProgression.setInt(2, after.skillPoints());
       insertCharacterProgression.executeUpdate();
     }
+    int spDelta = after.skillPoints() - before.skillPoints();
+    if (spDelta > 0) {
+      org.jfzr.feature.SkillTabSnapshotStore.addInactiveTabSkillPoints(
+          connection, characterId, spDelta);
+    }
 
     try (PreparedStatement insertCharacterExpEvent =
         connection.prepareStatement(

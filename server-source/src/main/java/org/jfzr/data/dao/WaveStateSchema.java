@@ -259,6 +259,23 @@ final class WaveStateSchema {
         + "source TEXT NOT NULL,"
         + "slot_order INTEGER,"
         + "updated_at TEXT,"
-        + "PRIMARY KEY (character_id, skill_tab_index, skill_id))"
+        + "PRIMARY KEY (character_id, skill_tab_index, skill_id))",
+    "CREATE TABLE IF NOT EXISTS p12_character_skill_tab_meta ("
+        + "character_id INTEGER NOT NULL,"
+        + "skill_tab_index INTEGER NOT NULL CHECK(skill_tab_index IN (0, 1)),"
+        + "skill_points INTEGER NOT NULL DEFAULT 0 CHECK(skill_points >= 0),"
+        + "reset_mark_last_id INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, skill_tab_index))",
+    "CREATE TABLE IF NOT EXISTS p12_character_skill_tab_spending_snapshot ("
+        + "character_id INTEGER NOT NULL,"
+        + "skill_tab_index INTEGER NOT NULL CHECK(skill_tab_index IN (0, 1)),"
+        + "seq INTEGER NOT NULL,"
+        + "skill_id TEXT NOT NULL,"
+        + "old_level INTEGER NOT NULL,"
+        + "new_level INTEGER NOT NULL,"
+        + "sp_cost INTEGER NOT NULL,"
+        + "created_at TEXT NOT NULL,"
+        + "PRIMARY KEY (character_id, skill_tab_index, seq))"
   };
 }

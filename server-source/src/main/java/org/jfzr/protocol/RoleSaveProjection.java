@@ -196,8 +196,12 @@ final class RoleSaveProjection {
         P12ProgressionMiscService.loadSkillTabState(connection, (int) inputCharacter.id());
     lookup2.put("SelectedSkillTabIndex", (long) skillTab.selectedTabIndex());
     lookup2.put("IsExtendSkillTab", skillTab.extendSkillTab() ? 1L : 0L);
+    int[] tabSps =
+        org.jfzr.feature.SkillTabSnapshotStore.loadTabSkillPoints(
+            connection, (int) inputCharacter.id(), skillTab, state.skillPoints());
     lookup2.put("GameSps", List.of(
-        RoleAppearanceValues.m("Value", (long) state.skillPoints()), RoleAppearanceValues.m("Value", 0L)));
+        RoleAppearanceValues.m("Value", (long) tabSps[0]),
+        RoleAppearanceValues.m("Value", (long) tabSps[1])));
     long tierAttackPower =
         AwakeningProgressionDao.readTierAttackPower(connection, inputCharacter.id());
     AwakeningProgressionDao.State awakening =
