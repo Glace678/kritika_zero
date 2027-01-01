@@ -371,14 +371,15 @@ public final class EconomyPacketRouter {
                 ? reidentifyAllInOneReply(0, itemMap)
                 : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
         ctx.sendPacket(clientSession, reply);
-      } else if (packet.opcode() == 0xD73C) {
-        publishConsumedRows(ctx, clientSession, staged.consumed());
-        GoldSender.send(ctx, clientSession, staged.wallet());
-        var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
-        ctx.sendPacket(clientSession, reidentifyAllInOneReply(0, itemMap));
       } else {
         publishAppliedReidentify(
-            ctx, clientSession, owner, staged.instance(), staged.wallet(), staged.consumed());
+            ctx,
+            clientSession,
+            owner,
+            staged.instance(),
+            staged.wallet(),
+            staged.consumed(),
+            packet.opcode());
       }
     }
   }
@@ -401,7 +402,7 @@ public final class EconomyPacketRouter {
       long wallet,
       List<RewardInventory.Removed> consumed)
       throws Exception {
-    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed);
+    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed, 0xDAFF);
   }
 
   private static void publishAppliedReidentify(
@@ -410,7 +411,8 @@ public final class EconomyPacketRouter {
       int owner,
       long instanceId,
       long wallet,
-      List<RewardInventory.Removed> consumed)
+      List<RewardInventory.Removed> consumed,
+      int replyOpcode)
       throws Exception {
     publishConsumedRows(ctx, clientSession, consumed);
     var updated =
@@ -424,7 +426,11 @@ public final class EconomyPacketRouter {
         new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
     GoldSender.send(ctx, clientSession, wallet);
     var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
-    ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+    Packet reply =
+        replyOpcode == 0xD73C
+            ? reidentifyAllInOneReply(0, itemMap)
+            : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
+    ctx.sendPacket(clientSession, reply);
   }
 
   private static Phase8EconomyCodec.ReidentifyRequest readReidentifyAllInOne(Packet packet) {
@@ -503,12 +509,52 @@ public final class EconomyPacketRouter {
             .findFirst()
             .orElseThrow(() -> new IllegalArgumentException("Staged equipment not found"));
     var itemMap = new LinkedHashMap<>(InventoryItemBusiness.inventory(row, row.count()));
-    var statusEntries = new ArrayList<Map<String, Object>>();
-    for (var entry : candidateOptions.entrySet()) {
-      statusEntries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue().floatValue()));
+    var mergedStatus = readStatusMap(itemMap.get("Status"));
+    try (var connection = ctx.database().open()) {
+      for (String oldKey :
+          EquipmentIdentificationValues.readIdentifiedOptions(connection, instanceId).keySet()) {
+        mergedStatus.remove(oldKey);
+      }
+    }
+    if (candidateOptions != null) {
+      for (var entry : candidateOptions.entrySet()) {
+        String key = entry.getKey();
+        Double value = entry.getValue();
+        if (key != null
+            && value != null
+            && Double.isFinite(value)
+            && Float.isFinite(value.floatValue())) {
+          mergedStatus.put(key, value.floatValue());
+        }
+      }
+    }
+    var statusEntries = new ArrayList<Map<String, Object>>(mergedStatus.size());
+    for (var entry : mergedStatus.entrySet()) {
+      statusEntries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue()));
     }
     itemMap.put("Status", statusEntries);
     return itemMap;
+  }
+
+  private static TreeMap<String, Float> readStatusMap(Object rawStatus) {
+    var merged = new TreeMap<String, Float>();
+    if (!(rawStatus instanceof List<?> entries)) {
+      return merged;
+    }
+    for (Object rawEntry : entries) {
+      if (!(rawEntry instanceof Map<?, ?> entry)) {
+        continue;
+      }
+      if (!(entry.get("Key") instanceof String key)
+          || !(entry.get("Value") instanceof Number value)) {
+        continue;
+      }
+      float floatValue = value.floatValue();
+      if (Float.isFinite(floatValue)) {
+        merged.put(key, floatValue);
+      }
+    }
+    return merged;
   }
 
   private static void publishEquipmentChange(
