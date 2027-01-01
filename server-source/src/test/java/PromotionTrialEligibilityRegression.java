@@ -261,6 +261,9 @@ public final class PromotionTrialEligibilityRegression {
         CREATE TABLE IF NOT EXISTS character_promotion_skill_backup(character_id INT,quest_id TEXT,skill_id TEXT,level INT,source TEXT,slot_order INT);
         CREATE TABLE IF NOT EXISTS character_promotion_sp_backup(character_id INT,quest_id TEXT,old_sp INT,new_sp INT);
         CREATE TABLE IF NOT EXISTS promotion_default_quick_slot(class_id TEXT,skill_id TEXT,slot INT);
+        CREATE TABLE IF NOT EXISTS character_item_quick_slot(character_id INTEGER NOT NULL,
+          skill_tab INTEGER NOT NULL DEFAULT 0,slot INTEGER NOT NULL,item_id TEXT NOT NULL,
+          PRIMARY KEY(character_id,skill_tab,slot));
         CREATE TABLE IF NOT EXISTS character_class_change(character_id INT,quest_id TEXT,old_class TEXT,new_class TEXT);
         CREATE TABLE IF NOT EXISTS promotion_local_npc(quest_id TEXT,stage_id TEXT,npc_id TEXT,source TEXT);
         CREATE TABLE IF NOT EXISTS promotion_trial_mentor(stage_id TEXT,npc_id TEXT,trainer_id TEXT,source TEXT);
@@ -288,8 +291,10 @@ public final class PromotionTrialEligibilityRegression {
           (3,'FixtureOtherBase','3','FixtureOtherBase','true','');
         INSERT INTO Skill(row_id,Id,OwnerClassType,SkillDetailInfo_MaxLevel,SkillDetailInfo_MinLevelToLearn,
           SkillDetailInfo_LearnInterval,SkillDetailInfo_SpToLearn) VALUES(1,'FixtureSkill','FixtureBase',8,1,0,1);
-        INSERT INTO SkillPointInfo VALUES(1,'FixtureBase');
-        INSERT INTO SkillPointPerLevelInfo VALUES(1,'SkillPointInfo','1','(1, 70)',2);
+        INSERT INTO SkillPointInfo VALUES(1,'FixtureBase'),(2,'FixtureAdvanced');
+        INSERT INTO SkillPointPerLevelInfo VALUES
+          (1,'SkillPointInfo','1','(1, 70)',2),
+          (2,'SkillPointInfo','2','(1, 70)',2);
         INSERT INTO promotion_trial_mentor VALUES('FixtureTrial','FixtureMentor','FixtureTrainer','test');
         INSERT INTO promotion_local_npc VALUES('FixturePromotion','FixtureTrial','FixtureTrainer','test');
         INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES
