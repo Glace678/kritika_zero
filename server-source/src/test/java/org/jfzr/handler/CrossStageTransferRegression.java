@@ -197,6 +197,7 @@ public final class CrossStageTransferRegression {
       session.nextStageEntry(true);
       session.monsterDeathOpenedDoor(true);
       session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       check(loadedMarksMap().containsKey(session), "pre-condition: LOADED_MARKS must contain stale mark");
@@ -231,7 +232,10 @@ public final class CrossStageTransferRegression {
       check(session.pendingLoadEndBody() != null,
           "pendingLoadEndBody must remain scheduled for 0x9033");
 
-      // Send 0x9033 (StageLoadRouter.onStageLoaded) and verify recordEntry + lock release.
+      // Send 0xFE97 then 0x9033 (StageLoadRouter) and verify LoadingGate close + recordEntry + lock release.
+      check(session.gate().isOpen(), "cross-stage dungeon transfer must open LoadingGate");
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
+      check(!session.gate().isOpen(), "0xFE97 must close cross-stage dungeon LoadingGate");
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       check(session.round1TailSent(), "0x9033 after cross-stage dungeon entry must set round1TailSent=true");
@@ -259,6 +263,7 @@ public final class CrossStageTransferRegression {
       CrossStageTransfer.useCrossStageLink(
           handler, session, VILLAGE, SECTOR, "WarpToB",
           new StageInfoDao.Destination(STAGE_B, SECTOR, "WarpFromVillage"));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       String dungeonRunId = session.dungeonRunId();
@@ -283,9 +288,11 @@ public final class CrossStageTransferRegression {
       check(!loadedMarksMap().containsKey(session),
           "cross-stage return to village must clear LOADED_MARKS");
 
-      // Client completes village load with 0xFE97 -> ENTRY_IN_PROGRESS released.
+      // Client completes village load with 0xFE97 -> LoadingGate closed and ENTRY_IN_PROGRESS released.
+      check(session.gate().isOpen(), "cross-stage return to village must open LoadingGate");
       handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       drainOpcodes(ch);
+      check(!session.gate().isOpen(), "village 0xFE97 must close LoadingGate");
       check(StageLifecycleRouter.tryAcquireEntry(session),
           "ENTRY_IN_PROGRESS lock must be released after village 0xFE97");
       StageLifecycleRouter.clearEntryInProgress(session);
@@ -365,7 +372,7 @@ public final class CrossStageTransferRegression {
               + " StartingRectangle TEXT DEFAULT '(0,0,4,4)')");
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
+              + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorCenterPosition TEXT, SectorPath TEXT,"
               + " IsBossSector TEXT DEFAULT 'false')");
       st.execute(
           "CREATE TABLE PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
@@ -376,6 +383,7 @@ public final class CrossStageTransferRegression {
               + " _parent_row_id TEXT, Id TEXT)");
       st.execute(
           "CREATE TABLE WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
+              + " _ordinal TEXT, Id TEXT, Position TEXT, Direction TEXT,"
               + " StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
       st.execute(
           "CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT,"
@@ -424,11 +432,17 @@ public final class CrossStageTransferRegression {
             + " (1, '" + VILLAGE + "', 'VILLAGE', '1', 'true', '1', 'false', '(1, 70)', '0', 'false', 'v.xml'),"
             + " (2, '" + STAGE_A + "', 'STAGE', '1', 'true', '10', 'false', '(1, 70)', '0', 'false', 'a.xml'),"
             + " (3, '" + STAGE_B + "', 'STAGE', '1', 'true', '10', 'false', '(1, 70)', '0', 'false', 'b.xml')",
-        "INSERT INTO Sector(row_id, _parent_table, _parent_row_id, _ordinal, Id, StartingPosition, SectorPath)"
+        "INSERT INTO Sector(row_id, _parent_table, _parent_row_id, _ordinal, Id, StartingPosition, SectorCenterPosition, SectorPath)"
             + " VALUES"
-            + " (1, 'StageInfo', '1', '0', '" + SECTOR + "', '0,0,0', 'v.sec'),"
-            + " (2, 'StageInfo', '2', '0', '" + SECTOR + "', '0,0,0', 'a.sec'),"
-            + " (3, 'StageInfo', '3', '0', '" + SECTOR + "', '0,0,0', 'b.sec')",
+            + " (1, 'StageInfo', '1', '0', '" + SECTOR + "', '0,0,0', '(0,0,0)', 'v.sec'),"
+            + " (2, 'StageInfo', '2', '0', '" + SECTOR + "', '0,0,0', '(0,0,0)', 'a.sec'),"
+            + " (3, 'StageInfo', '3', '0', '" + SECTOR + "', '0,0,0', '(0,0,0)', 'b.sec')",
+        "INSERT INTO WarpGate(row_id, _parent_table, _parent_row_id, _ordinal, Id, Position, Direction,"
+            + " StageId, SectorId, WarpGateId)"
+            + " VALUES"
+            + " (1, 'Sector', '1', '0', 'WarpFromB', '(0,0)', '(0,0,1)', '', '', ''),"
+            + " (2, 'Sector', '3', '0', 'WarpFromA', '(0,0)', '(0,0,1)', '', '', ''),"
+            + " (3, 'Sector', '3', '1', 'WarpFromVillage', '(0,0)', '(0,0,1)', '', '', '')",
         "INSERT INTO PopInfo(row_id, _parent_table, _parent_row_id, _parent_type, _ordinal, NpcId,"
             + " Position, Direction, LocationId, TeamId)"
             + " VALUES"
