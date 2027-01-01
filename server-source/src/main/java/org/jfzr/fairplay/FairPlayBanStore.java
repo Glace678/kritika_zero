@@ -237,9 +237,11 @@ public final class FairPlayBanStore {
         LIVE_RECHECK_STATES.computeIfAbsent(session, unused -> new LiveBanRecheckState());
     long currentEpoch = banEpoch(db);
     long nowMs = System.currentTimeMillis();
-    long intervalMs = Long.getLong(LIVE_RECHECK_MS_PROP, DEFAULT_LIVE_RECHECK_MS);
+    long recheckIntervalMs =
+        Math.max(0L, Long.getLong(LIVE_RECHECK_MS_PROP, DEFAULT_LIVE_RECHECK_MS));
     if (state.lastEpoch == currentEpoch
-        && (intervalMs <= 0L || (nowMs - state.lastCheckMs) < intervalMs)) {
+        && recheckIntervalMs > 0L
+        && (nowMs - state.lastCheckMs) < recheckIntervalMs) {
       return null;
     }
     String remoteIp = extractSessionIp(session);
@@ -388,6 +390,8 @@ public final class FairPlayBanStore {
     String val = targetValue == null ? "" : targetValue.trim();
     if ("ACCOUNT".equals(type)) {
       val = val.toLowerCase(Locale.ROOT);
+    } else if ("CHARACTER".equals(type)) {
+      val = normalizeCharacterId(val);
     } else if ("IP".equals(type)) {
       val = normalizeIp(val);
     }
@@ -506,13 +510,10 @@ public final class FairPlayBanStore {
       return false;
     }
     deactivateDuplicateActiveBans(connection, targetType, targetValue, unbannedAt, who);
-    db = databaseFor(connection);
-    if (db != null) {
-      FairPlayRiskRegistry.resetByTarget(db, targetType, targetValue);
-      FairPlayRiskRegistry.resetTarget(db, targetType, targetValue);
-    } else {
-      FairPlayRiskRegistry.resetTargetForConnection(connection, targetType, targetValue);
+    if (db == null) {
+      db = databaseFor(connection);
     }
+    FairPlayRiskRegistry.resetTarget(connection, db, targetType, targetValue);
     bumpBanEpoch(db);
     return true;
   }
@@ -539,6 +540,21 @@ public final class FairPlayBanStore {
           alt,
           val.toLowerCase(Locale.ROOT));
       return;
+    }
+    if ("CHARACTER".equals(type)) {
+      String norm = tryNormalizeCharacterId(val);
+      if (norm != null && !norm.equals(val)) {
+        update(
+            connection,
+            "UPDATE p9_fairplay_bans SET active=0,unbanned_at=?,unbanned_by=? "
+                + "WHERE active=1 AND target_type='CHARACTER' "
+                + "AND (target_value=? OR target_value=?)",
+            unbannedAt,
+            actor,
+            norm,
+            val);
+        return;
+      }
     }
     update(
         connection,
@@ -622,6 +638,30 @@ public final class FairPlayBanStore {
       }
     }
     return null;
+  }
+
+  private static String tryNormalizeCharacterId(String raw) {
+    if (raw == null) {
+      return null;
+    }
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    try {
+      long id = Long.parseUnsignedLong(trimmed);
+      return id > 0L ? Long.toString(id) : null;
+    } catch (NumberFormatException ignored) {
+      return null;
+    }
+  }
+
+  static String normalizeCharacterId(String raw) {
+    String normalized = tryNormalizeCharacterId(raw);
+    if (normalized == null) {
+      throw new IllegalArgumentException("ban_target_value");
+    }
+    return normalized;
   }
 
   static String normalizeIp(String raw) {
@@ -1018,7 +1058,17 @@ public final class FairPlayBanStore {
     }
 
     String type = targetType.trim().toUpperCase(Locale.ROOT);
-    String val = "IP".equals(type) ? normalizeIp(targetValue) : targetValue.trim();
+    String val;
+    if ("IP".equals(type)) {
+      val = normalizeIp(targetValue);
+    } else if ("CHARACTER".equals(type)) {
+      val = tryNormalizeCharacterId(targetValue);
+      if (val == null) {
+        return 0;
+      }
+    } else {
+      val = targetValue.trim();
+    }
     if (val.isEmpty()) {
       return 0;
     }
