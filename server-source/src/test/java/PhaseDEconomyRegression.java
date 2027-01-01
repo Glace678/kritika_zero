@@ -114,6 +114,7 @@ public final class PhaseDEconomyRegression {
       testMailReturnEscrowRolloverConservation();
       testOrdinaryMailMultiAssetDiaAndItemLedger();
       testCharacterDeleteEscrowGuardMailPurgeAndAuctionSkip();
+      testFallbackSnapshotExtendedMetadataAndLockOrder();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -4026,6 +4027,274 @@ public final class PhaseDEconomyRegression {
       exec(db, "DELETE FROM track2_mail WHERE id=99001");
       check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
           "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
+    }
+  }
+
+  private static void testFallbackSnapshotExtendedMetadataAndLockOrder() throws Exception {
+    // 1. Post-lock tampering on p3_dye, p12_equipment_given_name, economy_enhance_pity, character_item_enchants
+    String[][] tamperCases = {
+        {"p3_dye delete", "DELETE FROM p3_dye WHERE instance=%d AND channel=1"},
+        {"p3_dye color", "UPDATE p3_dye SET color=999 WHERE instance=%d AND channel=0"},
+        {"given_name", "UPDATE p12_equipment_given_name SET given_name='TAMPERED' WHERE item_serial=1001 AND character_id=1"},
+        {"pity misses", "UPDATE economy_enhance_pity SET misses=0 WHERE instance_id=%d AND item_uid=1001"},
+        {"pity level", "UPDATE economy_enhance_pity SET level=1 WHERE instance_id=%d AND item_uid=1001"},
+        {"enchant stats", "UPDATE character_item_enchants SET stat_value=1.0, relative_rate=0.01, grade='COMMON' WHERE inventory_id=%d AND character_id=1"},
+    };
+    for (String[] tc : tamperCases) {
+      assertFallbackTamperRejected(tc[0], tc[1]);
+    }
+    // 2. Normal bilateral trade with full extended metadata
+    assertFallbackExtendedMetadataNormalCommit();
+    // 3. Legacy schema without equipment_instance_status.source and newer enchant columns
+    assertFallbackLegacySchemaWithoutSourceColumn();
+    // 4. Snapshot calculation failure on firstConfirm must not tear DB/memory lock state
+    assertFallbackSnapshotFailureNoLockTear();
+  }
+
+  private static void seedFullExtendedMetadata(Database db, long rowId, long itemUid, int ownerId)
+      throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS p3_dye("
+        + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, "
+        + "PRIMARY KEY(instance, channel))");
+    exec(db, "CREATE TABLE IF NOT EXISTS p12_equipment_given_name("
+        + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+        + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY(character_id, item_serial))");
+    exec(db, "CREATE TABLE IF NOT EXISTS economy_enhance_pity("
+        + "instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL UNIQUE, "
+        + "level INTEGER NOT NULL, misses INTEGER NOT NULL)");
+    exec(db, "CREATE TABLE IF NOT EXISTS character_item_enchants("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+        + "inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+        + "enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, "
+        + "grade TEXT NOT NULL DEFAULT '', stat_key TEXT NOT NULL DEFAULT '', "
+        + "increase_type TEXT NOT NULL DEFAULT 'PLUS', stat_value REAL NOT NULL DEFAULT 0.0, "
+        + "relative_rate REAL NOT NULL DEFAULT 0.0, market_product_id INTEGER NOT NULL DEFAULT 0, "
+        + "applied_at INTEGER NOT NULL, UNIQUE(inventory_id, slot_index))");
+    exec(db, "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+        + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+        + "value REAL NOT NULL, source TEXT NOT NULL DEFAULT '')");
+    exec(db, "INSERT INTO p3_dye(instance,channel,color) VALUES (" + rowId + ",0,16755217),(" + rowId + ",1,1122867)");
+    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+        + "VALUES (" + ownerId + "," + itemUid + ",'Excalibur',1000)");
+    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) "
+        + "VALUES (" + rowId + "," + itemUid + ",12,7)");
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,applied_at) "
+        + "VALUES (" + ownerId + "," + rowId + ",0,'ENCH_ATK','Scroll_Atk','LEGEND','ATK','PLUS',120.5,0.15,1000)");
+    exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
+        + "VALUES (" + rowId + ",'OPTION','CRIT_RATE',5.5,'REFORGE')");
+  }
+
+  private static void initFallbackFullSchema(Database db) throws Exception {
+    initSchema(db);
+    exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+    exec(db, "ALTER TABLE inventory_tab_map ADD COLUMN scope TEXT NOT NULL DEFAULT 'ACCOUNT'");
+  }
+
+  private static void assertFallbackTamperRejected(String label, String tamperSqlFmt) throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-fallback-tamper-");
+    try (Database db = new Database(dir.resolve("tamper.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFallbackFullSchema(db);
+        long rowId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+        seedFullExtendedMetadata(db, rowId, 1001L, 1);
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long gA0 = gold(db, 1L);
+        long gB0 = gold(db, 2L);
+        long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, 200));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(300, 40));
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        int ver = fallbackOfferVersion(tradeId);
+        rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver)) == 0,
+            "tamper[" + label + "] firstConfirm succeeds");
+        check("LOCKED".equals(dao.loadTradeEscrowState(tradeId)),
+            "tamper[" + label + "] persisted LOCKED");
+
+        String tamperSql = tamperSqlFmt.contains("%d") ? String.format(tamperSqlFmt, rowId) : tamperSqlFmt;
+        exec(db, tamperSql);
+        int lockedVer = fallbackOfferVersion(tradeId);
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer)) == 1,
+            "tamper[" + label + "] secondConfirm rejected with Result=1");
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(tradeId)),
+            "tamper[" + label + "] state persisted as ROLLED_BACK");
+        check(gold(db, 1L) == gA0 && gold(db, 2L) == gB0 && gold(db, 1L) + gold(db, 2L) == gA0 + gB0,
+            "tamper[" + label + "] gold conserved");
+        long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        check(dA1 == dA0 && dB1 == dB0 && dA1 + dB1 == dA0 + dB0,
+            "tamper[" + label + "] dia conserved");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 1L,
+            "tamper[" + label + "] item 1001 retained by seller");
+      } finally {
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void assertFallbackExtendedMetadataNormalCommit() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-fallback-ext-ok-");
+    try (Database db = new Database(dir.resolve("ext-ok.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFallbackFullSchema(db);
+        long rowId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+        seedFullExtendedMetadata(db, rowId, 1001L, 1);
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long gA0 = gold(db, 1L);
+        long gB0 = gold(db, 2L);
+        long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 200));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(300, 40));
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        int ver = fallbackOfferVersion(tradeId);
+        rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver)) == 0,
+            "normal ext-meta firstConfirm succeeds");
+        int lockedVer = fallbackOfferVersion(tradeId);
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer)) == 0,
+            "normal ext-meta secondConfirm commits");
+        check("COMMITTED".equals(dao.loadTradeEscrowState(tradeId)), "normal ext-meta persisted COMMITTED");
+
+        long diaFee = (200L / 20L) + (40L / 20L);
+        check(gold(db, 1L) + gold(db, 2L) == gA0 + gB0 && gold(db, 1L) == gA0 + 200L && gold(db, 2L) == gB0 - 200L,
+            "normal ext-meta gold conserved");
+        long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        check(dA1 + dB1 + diaFee == dA0 + dB0, "normal ext-meta dia+fee conserved");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L,
+            "normal ext-meta 1001 transferred to Bob");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 1L,
+            "normal ext-meta 2001 transferred to Alice");
+        check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId
+            + " AND ((channel=0 AND color=16755217) OR (channel=1 AND color=1122867))") == 2L,
+            "normal ext-meta p3_dye preserved");
+        check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=2 "
+            + "AND item_serial=1001 AND given_name='Excalibur'") == 1L,
+            "normal ext-meta given_name migrated to buyer");
+        check(scalar(db, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=" + rowId
+            + " AND item_uid=1001 AND level=12 AND misses=7") == 1L,
+            "normal ext-meta enhance pity preserved");
+        check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE character_id=2 "
+            + "AND inventory_id=" + rowId + " AND grade='LEGEND' AND stat_key='ATK' "
+            + "AND increase_type='PLUS' AND stat_value=120.5 AND relative_rate=0.15") == 1L,
+            "normal ext-meta enchant columns migrated to buyer");
+      } finally {
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void assertFallbackLegacySchemaWithoutSourceColumn() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-fallback-legacy-src-");
+    try (Database db = new Database(dir.resolve("legacy-src.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFallbackFullSchema(db);
+        long rowId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+        exec(db, "CREATE TABLE equipment_instance_status("
+            + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL)");
+        exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value) "
+            + "VALUES (" + rowId + ",'OPTION','CRIT_RATE',4.25)");
+        exec(db, "CREATE TABLE character_item_enchants("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+            + "inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+            + "enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, applied_at INTEGER NOT NULL)");
+        exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,"
+            + "enchant_id,scroll_item_id,applied_at) VALUES (1," + rowId + ",0,'ENCH_OLD','Scroll_Old',1000)");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long gA0 = gold(db, 1L);
+        long gB0 = gold(db, 2L);
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(250, 0));
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        int ver = fallbackOfferVersion(tradeId);
+        rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver)) == 0,
+            "legacy schema without source/enchant cols firstConfirm succeeds");
+        int lockedVer = fallbackOfferVersion(tradeId);
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer)) == 0,
+            "legacy schema without source/enchant cols secondConfirm succeeds");
+        check("COMMITTED".equals(dao.loadTradeEscrowState(tradeId)), "legacy schema trade committed");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L,
+            "legacy schema item 1001 delivered to Bob");
+        check(gold(db, 1L) == gA0 + 250L && gold(db, 2L) == gB0 - 250L,
+            "legacy schema gold conserved");
+      } finally {
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertFallbackSnapshotFailureNoLockTear() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-fallback-lock-tear-");
+    try (Database db = new Database(dir.resolve("lock-tear.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFallbackFullSchema(db);
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(300, 0));
+        String tradeId = P12SocialService.currentTrade(1).tradeId();
+        String stateBefore = dao.loadTradeEscrowState(tradeId);
+        int verBefore = fallbackOfferVersion(tradeId);
+        check("ESCROW".equals(stateBefore), "pre-lock escrow state is ESCROW");
+
+        // Remove Alice's offered item row so computeSnapshotHashForLock fails (returns null)
+        exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND item_serial=1001");
+        rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(verBefore)) == 1,
+            "firstConfirm fails with Result=1 when offered item missing");
+        check(stateBefore.equals(dao.loadTradeEscrowState(tradeId)),
+            "SQLite p12_trade_escrow.state remains ESCROW (not LOCKED) on snapshot failure");
+        check(stateBefore.equals(P12SocialService.currentTrade(1).status()),
+            "in-memory trade status remains ESCROW on snapshot failure");
+        check(fallbackOfferVersion(tradeId) == verBefore,
+            "offer version unchanged on snapshot failure");
+
+        Class<?> bookClass = Class.forName("org.jfzr.feature.TradeEscrowBook");
+        var hashField = bookClass.getDeclaredField("LOCKED_SNAPSHOT_HASH");
+        hashField.setAccessible(true);
+        Map<String, String> hashes = (Map<String, String>) hashField.get(null);
+        var approverField = bookClass.getDeclaredField("FIRST_APPROVER");
+        approverField.setAccessible(true);
+        Map<String, Integer> approvers = (Map<String, Integer>) approverField.get(null);
+        check(hashes.get(tradeId) == null && approvers.get(tradeId) == null,
+            "LOCKED_SNAPSHOT_HASH and FIRST_APPROVER remain unwritten on snapshot failure");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+      } finally {
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
     }
   }
 }
