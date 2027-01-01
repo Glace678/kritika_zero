@@ -18,6 +18,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class RechallengeEntryTxnCleanupRegression {
   private static final String STAGE_DAILY = "TestStageDaily";
@@ -112,83 +114,94 @@ public final class RechallengeEntryTxnCleanupRegression {
   private static void assertDailyLimitEnforced(GameContext ctx, Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db);
     EmbeddedChannel ch = new EmbeddedChannel();
-    Session hero = newOnlineSession("rech-daily", ch, 101, 9101L, 5101, STAGE_DAILY);
-    dao.upsertProgressionState(101, "stage_restart_ready", "READY", 1);
-    var room1 = hero.stageRoom();
-    check(rechallengeResult(ctx, hero) == 0, "daily maxDaily=1 allows first 0xBDD4");
-    check(hero.stageRoom() != room1, "first daily 0xBDD4 resets room");
-    check(queryFatigueSpent(db, 101) == 2, "first daily 0xBDD4 deducts 2 fatigue");
+    Session hero = newOnlineSession(ctx, "rech-daily", ch, 101, 9101L, 5101, STAGE_DAILY);
+    try {
+      dao.upsertProgressionState(101, "stage_restart_ready", "READY", 1);
+      var room1 = hero.stageRoom();
+      check(rechallengeResult(ctx, hero) == 0, "daily maxDaily=1 allows first 0xBDD4");
+      check(hero.stageRoom() != room1, "first daily 0xBDD4 resets room");
+      check(queryFatigueSpent(db, 101) == 2, "first daily 0xBDD4 deducts 2 fatigue");
 
-    dao.upsertProgressionState(101, "stage_restart_ready", "READY", 1);
-    var room2 = hero.stageRoom();
-    check(rechallengeResult(ctx, hero) == 1, "second 0xBDD4 rejected when maxDaily=1 exhausted");
-    check(hero.stageRoom() == room2, "rejected daily 0xBDD4 does not reset room");
-    check(queryFatigueSpent(db, 101) == 2, "rejected daily 0xBDD4 rolls back fatigue");
-    ch.finishAndReleaseAll();
+      dao.upsertProgressionState(101, "stage_restart_ready", "READY", 1);
+      var room2 = hero.stageRoom();
+      check(rechallengeResult(ctx, hero) == 1, "second 0xBDD4 rejected when maxDaily=1 exhausted");
+      check(hero.stageRoom() == room2, "rejected daily 0xBDD4 does not reset room");
+      check(queryFatigueSpent(db, 101) == 2, "rejected daily 0xBDD4 rolls back fatigue");
+    } finally {
+      ctx.sessions().releaseAccountOwnership(hero);
+      ch.finishAndReleaseAll();
+    }
   }
 
   private static void assertSoloEndgameLimitEnforced(GameContext ctx, Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db);
     EmbeddedChannel ch = new EmbeddedChannel();
-    Session hero = newOnlineSession("rech-endgame", ch, 102, 9102L, 5102, STAGE_ENDGAME);
-    dao.upsertProgressionState(102, "stage_restart_ready", "READY", 1);
-    check(rechallengeResult(ctx, hero) == 0, "first SoloEndgame 0xBDD4 allowed within limit=1");
-    check(queryFatigueSpent(db, 102) == 2, "first SoloEndgame 0xBDD4 deducts 2 fatigue");
+    Session hero = newOnlineSession(ctx, "rech-endgame", ch, 102, 9102L, 5102, STAGE_ENDGAME);
+    try {
+      dao.upsertProgressionState(102, "stage_restart_ready", "READY", 1);
+      check(rechallengeResult(ctx, hero) == 0, "first SoloEndgame 0xBDD4 allowed within limit=1");
+      check(queryFatigueSpent(db, 102) == 2, "first SoloEndgame 0xBDD4 deducts 2 fatigue");
 
-    dao.upsertProgressionState(102, "stage_restart_ready", "READY", 1);
-    var roomBefore = hero.stageRoom();
-    check(rechallengeResult(ctx, hero) == 1, "second SoloEndgame 0xBDD4 rejected at limit=1");
-    check(hero.stageRoom() == roomBefore, "rejected SoloEndgame 0xBDD4 preserves room");
-    check(queryFatigueSpent(db, 102) == 2, "rejected SoloEndgame 0xBDD4 rolls back fatigue");
-    ch.finishAndReleaseAll();
+      dao.upsertProgressionState(102, "stage_restart_ready", "READY", 1);
+      var roomBefore = hero.stageRoom();
+      check(rechallengeResult(ctx, hero) == 1, "second SoloEndgame 0xBDD4 rejected at limit=1");
+      check(hero.stageRoom() == roomBefore, "rejected SoloEndgame 0xBDD4 preserves room");
+      check(queryFatigueSpent(db, 102) == 2, "rejected SoloEndgame 0xBDD4 rolls back fatigue");
+    } finally {
+      ctx.sessions().releaseAccountOwnership(hero);
+      ch.finishAndReleaseAll();
+    }
   }
 
   private static void assertMazeTicketAndGoldAtomicRollback(GameContext ctx, Database db)
       throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db);
     EmbeddedChannel ch = new EmbeddedChannel();
-    Session hero = newOnlineSession("rech-maze", ch, 103, 9103L, 5103, STAGE_MAZE);
+    Session hero = newOnlineSession(ctx, "rech-maze", ch, 103, 9103L, 5103, STAGE_MAZE);
     hero.dungeonDifficulty(1);
+    try {
+      // Case 1: has gold (500) & fatigue, but 0 tickets -> rejected, gold & fatigue untouched
+      dao.upsertProgressionState(103, "stage_restart_ready", "READY", 1);
+      var roomNoTicket = hero.stageRoom();
+      check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected without ticket");
+      check(hero.stageRoom() == roomNoTicket, "missing ticket does not reset room");
+      check(queryGold(db, 103) == 500L && queryFatigueSpent(db, 103) == 0,
+          "missing ticket rolls back gold and fatigue");
 
-    // Case 1: has gold (500) & fatigue, but 0 tickets -> rejected, gold & fatigue untouched
-    dao.upsertProgressionState(103, "stage_restart_ready", "READY", 1);
-    var roomNoTicket = hero.stageRoom();
-    check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected without ticket");
-    check(hero.stageRoom() == roomNoTicket, "missing ticket does not reset room");
-    check(queryGold(db, 103) == 500L && queryFatigueSpent(db, 103) == 0,
-        "missing ticket rolls back gold and fatigue");
+      // Case 2: grant 1 ticket, set gold=50 (<100 fee) -> rejected, ticket & fatigue untouched
+      execSql(db,
+          "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped) "
+              + "VALUES(103, 0, 1, '" + TICKET_ID + "', 1, 0)",
+          "UPDATE game_character SET gold = 50 WHERE id = 103");
+      var roomLowGold = hero.stageRoom();
+      check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected with insufficient gold");
+      check(hero.stageRoom() == roomLowGold, "insufficient gold does not reset room");
+      check(queryGold(db, 103) == 50L
+              && queryTicketCount(db, 103) == 1
+              && queryFatigueSpent(db, 103) == 0,
+          "insufficient gold preserves ticket, gold, and fatigue");
 
-    // Case 2: grant 1 ticket, set gold=50 (<100 fee) -> rejected, ticket & fatigue untouched
-    execSql(db,
-        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped) "
-            + "VALUES(103, 0, 1, '" + TICKET_ID + "', 1, 0)",
-        "UPDATE game_character SET gold = 50 WHERE id = 103");
-    var roomLowGold = hero.stageRoom();
-    check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected with insufficient gold");
-    check(hero.stageRoom() == roomLowGold, "insufficient gold does not reset room");
-    check(queryGold(db, 103) == 50L
-            && queryTicketCount(db, 103) == 1
-            && queryFatigueSpent(db, 103) == 0,
-        "insufficient gold preserves ticket, gold, and fatigue");
+      // Case 3: sufficient gold (500), 1 ticket, fatigue -> succeeds atomically
+      execSql(db, "UPDATE game_character SET gold = 500 WHERE id = 103");
+      check(rechallengeResult(ctx, hero) == 0, "maze 0xBDD4 succeeds with gold, ticket, and fatigue");
+      check(hero.stageRoom() != roomLowGold, "successful maze 0xBDD4 resets room");
+      check(queryGold(db, 103) == 400L
+              && queryTicketCount(db, 103) == 0
+              && queryFatigueSpent(db, 103) == 2,
+          "successful maze 0xBDD4 deducts 100 gold, 1 ticket, and 2 fatigue atomically");
 
-    // Case 3: sufficient gold (500), 1 ticket, fatigue -> succeeds atomically
-    execSql(db, "UPDATE game_character SET gold = 500 WHERE id = 103");
-    check(rechallengeResult(ctx, hero) == 0, "maze 0xBDD4 succeeds with gold, ticket, and fatigue");
-    check(hero.stageRoom() != roomLowGold, "successful maze 0xBDD4 resets room");
-    check(queryGold(db, 103) == 400L
-            && queryTicketCount(db, 103) == 0
-            && queryFatigueSpent(db, 103) == 2,
-        "successful maze 0xBDD4 deducts 100 gold, 1 ticket, and 2 fatigue atomically");
-
-    // Case 4: ticket now exhausted -> rejected again without touching gold or fatigue
-    dao.upsertProgressionState(103, "stage_restart_ready", "READY", 1);
-    var roomAfter = hero.stageRoom();
-    check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected after ticket consumed");
-    check(hero.stageRoom() == roomAfter
-            && queryGold(db, 103) == 400L
-            && queryFatigueSpent(db, 103) == 2,
-        "exhausted ticket rejects without mutating room, gold, or fatigue");
-    ch.finishAndReleaseAll();
+      // Case 4: ticket now exhausted -> rejected again without touching gold or fatigue
+      dao.upsertProgressionState(103, "stage_restart_ready", "READY", 1);
+      var roomAfter = hero.stageRoom();
+      check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected after ticket consumed");
+      check(hero.stageRoom() == roomAfter
+              && queryGold(db, 103) == 400L
+              && queryFatigueSpent(db, 103) == 2,
+          "exhausted ticket rejects without mutating room, gold, or fatigue");
+    } finally {
+      ctx.sessions().releaseAccountOwnership(hero);
+      ch.finishAndReleaseAll();
+    }
   }
 
   private static void verifyOnlineGatesAndMissingTableFailClosed() throws Exception {
@@ -205,24 +218,42 @@ public final class RechallengeEntryTxnCleanupRegression {
       check(dispatchRechallengeResult(db, hero) == 1, "online 0xBDD4 rejected in town");
       check(queryFatigueSpent(db, 201) == 0, "town rejection deducts no fatigue");
 
-      // 2. Combat dungeon but NOT settled and stage_restart_ready=0 -> rejected
+      // 2. Combat dungeon but NOT settled: 0x2A96(1) rejected and 0xBDD4 stays blocked
       hero.currentStage("Ep05Stage01");
       dao.upsertProgressionState(201, "stage_restart_ready", "RESET", 0);
       var unsettledRoom = hero.stageRoom();
+      Map<String, Object> unsettledRestart = dispatchAndDecode(
+          db, hero, P12CombatStageService.OP_STAGE_RESTART_READY,
+          new PacketWriter().u32(1).toByteArray());
+      check(((Number) unsettledRestart.get("Result")).intValue() == 1
+              && ((Number) unsettledRestart.get("ReadyState")).intValue() == 0
+              && dao.loadProgressionLevel(201, "stage_restart_ready", 0) == 0,
+          "online 0x2A96(1) rejected when room unsettled without setting stage_restart_ready");
       check(dispatchRechallengeResult(db, hero) == 1,
-          "online 0xBDD4 rejected when room unsettled and stage_restart_ready=0");
+          "online 0xBDD4 rejected when room unsettled even after 0x2A96(1)");
       check(hero.stageRoom() == unsettledRoom && queryFatigueSpent(db, 201) == 0,
           "unsettled rejection preserves room and fatigue");
 
-      // 3. Settled combat room allows 0xBDD4 even with stage_restart_ready=0
+      // 3. Settled combat room allows 0x2A96(1) and 0xBDD4, and 0xBDD4 resets stage_restart_ready=0
       bindBossSectorForSettlement(hero, dir);
       hero.stageRoom().combat().setBossSerial(9902);
-      hero.stageRoom().combat().onActorDestroyed(hero, 9902);
+      hero.stageRoom().combat().onMonsterDeath(hero, 9902);
       check(hero.stageRoom().combat().settlementDone(), "combat room marked settled");
+      Map<String, Object> settledRestart = dispatchAndDecode(
+          db, hero, P12CombatStageService.OP_STAGE_RESTART_READY,
+          new PacketWriter().u32(1).toByteArray());
+      check(((Number) settledRestart.get("Result")).intValue() == 0
+              && ((Number) settledRestart.get("ReadyState")).intValue() == 1
+              && dao.loadProgressionLevel(201, "stage_restart_ready", 0) == 1,
+          "online 0x2A96(1) accepted when combat room is settled");
       check(dispatchRechallengeResult(db, hero) == 0,
           "online 0xBDD4 allowed when combat room is settled");
-      check(hero.stageRoom() != unsettledRoom && queryFatigueSpent(db, 201) == 2,
-          "settled 0xBDD4 resets room and deducts fatigue");
+      check(hero.stageRoom() != unsettledRoom
+              && queryFatigueSpent(db, 201) == 2
+              && dao.loadProgressionLevel(201, "stage_restart_ready", 1) == 0,
+          "settled 0xBDD4 resets room, deducts fatigue, and clears stage_restart_ready");
+      check(dispatchRechallengeResult(db, hero) == 1,
+          "subsequent 0xBDD4 rejected in new unsettled room after stage_restart_ready reset");
 
       // 4. Missing character_fatigue table -> online Fail-Closed
       execSql(db, "DROP TABLE character_fatigue");
@@ -342,7 +373,10 @@ public final class RechallengeEntryTxnCleanupRegression {
 
       // 4. Open active hunting session in g12_npc_hunting_session
       StageEventLimitStore.configureStageLimitRule(dao, "Ep05Stage01", 5, 10, true, 1);
-      byte[] startEventBody = new PacketWriter().bytes(RoleListBuilder.wstr("Ep05Stage01")).toByteArray();
+      byte[] startEventBody = wrapNativeEnvelope(
+          P12CombatStageService.OP_START_EVENT_STAGE,
+          new PacketWriter().bytes(RoleListBuilder.wstr("Ep05Stage01")).toByteArray(),
+          1);
       Map<String, Object> ev1 =
           dispatchAndDecode(db, hero, P12CombatStageService.OP_START_EVENT_STAGE, startEventBody);
       check(Boolean.TRUE.equals(ev1.get("IsValidationPass")), "hunting session opened before rechallenge");
@@ -351,13 +385,15 @@ public final class RechallengeEntryTxnCleanupRegression {
       dao.upsertProgressionState(401, "stage_restart_ready", "READY", 1);
       check(dispatchRechallengeResult(db, hero) == 0, "cleanup test 0xBDD4 succeeds");
 
-      // Verify new unique dungeonRunId & non-colliding runKey
-      String newRunId = hero.dungeonRunId();
+      // Verify dungeonRunId cleared to null & non-colliding runKey from independent rechallenge epoch
       String newRunKey = StageLobbyStateStore.resolveStageRunKey(hero);
-      check(newRunId != null && !newRunId.isBlank() && !newRunId.equals(oldRunKey),
-          "new dungeonRunId is non-empty and differs from old runId");
-      check(!"Ep05Stage01#0".equals(newRunKey) && newRunKey.equals(newRunId),
-          "resolveStageRunKey returns new unique runId rather than stageId#0");
+      check(hero.dungeonRunId() == null,
+          "dungeonRunId must be null after 0xBDD4 to preserve late-load and quest-kill guards");
+      check(newRunKey != null
+              && !newRunKey.isBlank()
+              && !newRunKey.equals(oldRunKey)
+              && !"Ep05Stage01#0".equals(newRunKey),
+          "resolveStageRunKey returns unique epoch-qualified key rather than oldRunKey or stageId#0");
 
       // Verify BuffTickScheduler buffs & floors cleared
       long afterMs = System.currentTimeMillis();
@@ -383,6 +419,23 @@ public final class RechallengeEntryTxnCleanupRegression {
           "run 2 0x2997 intrusion succeeds without colliding with run 1");
       check(countIntrusionRows(db, 401) == 2,
           "g12_stage_intrusion_run holds 2 distinct run_key rows across rechallenge");
+
+      // 6. Second consecutive 0xBDD4 rechallenge yields another distinct runKey with null dungeonRunId
+      dao.upsertProgressionState(401, "stage_restart_ready", "READY", 1);
+      check(dispatchRechallengeResult(db, hero) == 0, "second consecutive 0xBDD4 succeeds");
+      String secondRunKey = StageLobbyStateStore.resolveStageRunKey(hero);
+      check(hero.dungeonRunId() == null,
+          "dungeonRunId remains null after second consecutive 0xBDD4");
+      check(secondRunKey != null
+              && !secondRunKey.isBlank()
+              && !secondRunKey.equals(newRunKey)
+              && !secondRunKey.equals(oldRunKey)
+              && !"Ep05Stage01#0".equals(secondRunKey),
+          "consecutive 0xBDD4 rechallenges produce distinct resolveStageRunKey values");
+      Map<String, Object> intr3 =
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
+      check(((Number) intr3.get("Result")).intValue() == 0 && countIntrusionRows(db, 401) == 3,
+          "run 3 0x2997 intrusion succeeds with 3 distinct run_key rows across consecutive rechallenges");
     } finally {
       P12CombatReports.bindDefaultBuffScheduler(new BuffTickScheduler(null, null));
       ch.finishAndReleaseAll();
@@ -418,6 +471,23 @@ public final class RechallengeEntryTxnCleanupRegression {
     return ((Number) decoded.get("Result")).intValue();
   }
 
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
   private static Map<String, Object> dispatchAndDecode(
       Database db, Session session, int opcode, byte[] body) {
     List<Packet> sink = new ArrayList<>();
@@ -427,8 +497,21 @@ public final class RechallengeEntryTxnCleanupRegression {
   }
 
   private static Session newOnlineSession(
+      GameContext ctx,
+      String id,
+      EmbeddedChannel ch,
+      int charId,
+      long accountId,
+      int serial,
+      String stage) {
+    Session s = newOnlineSession(id, ch, charId, accountId, serial, stage);
+    ctx.sessions().claimAccountOwnership(s);
+    return s;
+  }
+
+  private static Session newOnlineSession(
       String id, EmbeddedChannel ch, int charId, long accountId, int serial, String stage) {
-    Session s = new Session(id, ch, null);
+    Session s = new Session(id, ch, Stage.GAME);
     s.characterId(charId);
     s.accountId(accountId);
     s.playerSerial(serial);

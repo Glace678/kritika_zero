@@ -22,8 +22,8 @@ import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.DoubleSupplier;
 import org.jfzr.combat.ChaosTowerPlanFiles;
@@ -78,6 +78,8 @@ public final class StageLobbyStateStore {
   private static final ConcurrentHashMap<Integer, Session> SPECTATOR_SESSIONS =
       new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<Integer, ReentrantLock> RECHALLENGE_LOCKS =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Integer, AtomicLong> RECHALLENGE_EPOCHS =
       new ConcurrentHashMap<>();
 
   private static final String[] SCHEMA_DDL = {
@@ -903,10 +905,11 @@ public final class StageLobbyStateStore {
       clientSession.combatHits(0);
       clientSession.monsterDeathOpenedDoor(false);
       clientSession.combatBossSector(false);
-      clientSession.dungeonRunId("rechallenge:" + characterId + ":" + UUID.randomUUID());
+      clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(nowMs);
       P12CombatReports.clearSessionBuffsAndFloors(clientSession, nowMs);
     }
+    nextRechallengeEpoch(characterId);
     StageEventLimitStore.abortActiveHuntingSessionIfPresent(dao, characterId, nowMs);
     clearTransformStateForRechallenge(dao, characterId, oldRunKey);
   }
@@ -1799,7 +1802,26 @@ public final class StageLobbyStateStore {
     }
     String stage = session == null || session.currentStage() == null ? "" : session.currentStage().trim();
     long generation = isCombatReadable(session) ? session.stageRoom().combat().sectorEntryGeneration() : 0L;
+    long rechallengeEpoch = currentRechallengeEpoch(session);
+    if (rechallengeEpoch > 0L) {
+      return stage + "#" + generation + ":r" + rechallengeEpoch;
+    }
     return stage + "#" + generation;
+  }
+
+  private static long nextRechallengeEpoch(int characterId) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    return RECHALLENGE_EPOCHS.computeIfAbsent(characterId, ignored -> new AtomicLong()).incrementAndGet();
+  }
+
+  private static long currentRechallengeEpoch(Session session) {
+    if (session == null || session.characterId() <= 0) {
+      return 0L;
+    }
+    AtomicLong counter = RECHALLENGE_EPOCHS.get(session.characterId());
+    return counter == null ? 0L : counter.get();
   }
 
   private static boolean canUpdateVillageDps(Session session) {

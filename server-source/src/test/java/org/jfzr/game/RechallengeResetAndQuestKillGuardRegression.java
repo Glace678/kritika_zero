@@ -47,7 +47,7 @@ public final class RechallengeResetAndQuestKillGuardRegression {
       var stages = org.jfzr.protocol.WaveSpawner.prepareResourceRoot(config.effectiveResourceRoot());
       try (var db = new Database(dbPath.toString());
           var context = new GameContext(config, db, stages)) {
-        verifyRechallengeClearsPendingStateAndBlocksLateLoad(context);
+        verifyRechallengeClearsPendingStateAndBlocksLateLoad(context, dir);
         verifyOfflineRechallengeFallbackClearsPendingState(context);
         verifyBlankRoomRejectsActorDestroyed();
         verifyDrainDeathsRequiresDungeonRunId(context);
@@ -60,13 +60,15 @@ public final class RechallengeResetAndQuestKillGuardRegression {
     }
   }
 
-  private static void verifyRechallengeClearsPendingStateAndBlocksLateLoad(GameContext context) {
+  private static void verifyRechallengeClearsPendingStateAndBlocksLateLoad(
+      GameContext context, Path tempDir) throws Exception {
     var handler = new GameHandler(context);
     var channel = new EmbeddedChannel();
     Session session = activeDungeonSession(channel, "run-before-rechallenge");
     context.sessions().claimAccountOwnership(session);
     try {
       seedPendingSectorState(session, false);
+      settleCombatRoomForRechallenge(session, tempDir, 9901);
       dispatchInEventLoop(handler, session, channel,
           new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]));
       drainOpcodes(channel);
@@ -78,6 +80,7 @@ public final class RechallengeResetAndQuestKillGuardRegression {
           "0xFE97 after 0xBDD4 must not emit 0xF704 spawn frames, got=" + lateOps);
 
       seedPendingSectorState(session, true);
+      settleCombatRoomForRechallenge(session, tempDir, 9902);
       channel.eventLoop().execute(() ->
           org.jfzr.feature.P12WaveRouter.dispatch(
               context.database(),
@@ -90,6 +93,35 @@ public final class RechallengeResetAndQuestKillGuardRegression {
       context.sessions().releaseAccountOwnership(session);
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void settleCombatRoomForRechallenge(
+      Session session, Path tempDir, int bossSerial) throws Exception {
+    session.dungeonRunId("settle-run-" + bossSerial);
+    session.combatSector(SECTOR);
+    session.combatBossSector(true);
+    Path resDir = Files.createDirectories(tempDir.resolve("settle-res"));
+    Path dbDir = Files.createDirectories(resDir.resolve("Common/Database"));
+    Files.createDirectories(dbDir.resolve("Stage"));
+    Files.writeString(
+        dbDir.resolve("Stage/" + STAGE + ".xml"),
+        "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+            + "<Id value=\"" + STAGE + "\"/><StageType value=\"Normal\"/>"
+            + "<StartingSectorId value=\"" + SECTOR + "\"/><StartingPosition value=\"(0,0)\"/>"
+            + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+            + "<Id value=\"" + SECTOR + "\"/><SectorPath value=\"/Test/S1\"/>"
+            + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+            + "</item></Sectors></item></Stage></allm>");
+    Files.writeString(
+        dbDir.resolve("StageList.xml"),
+        "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/" + STAGE + ".xml\"/>"
+            + "</StageList></allm>");
+    var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(resDir);
+    session.stageRoom().waves().bind(session, catalog, System.nanoTime());
+    session.stageRoom().combat().setBossSerial(bossSerial);
+    session.stageRoom().combat().onMonsterDeath(session, bossSerial);
+    check(session.stageRoom().combat().settlementDone(),
+        "combat room must be settled before legal 0xBDD4");
   }
 
   private static void verifyOfflineRechallengeFallbackClearsPendingState(GameContext context) {
@@ -331,6 +363,12 @@ public final class RechallengeResetAndQuestKillGuardRegression {
         + " VALUES(1, 0, 0, 'test')");
     st.execute("INSERT OR IGNORE INTO gameplay_setting(key, value, source)"
         + " VALUES('quest.max_accepted', '30', 'test'), ('progression.max_level', '70', 'test')");
+    st.execute("CREATE TABLE IF NOT EXISTS fatigue_rule("
+        + "id INTEGER PRIMARY KEY CHECK(id=1), base_max INTEGER NOT NULL, source TEXT NOT NULL)");
+    st.execute("CREATE TABLE IF NOT EXISTS character_fatigue("
+        + "character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, "
+        + "base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
+    st.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max, source) VALUES(1, 100, 'test')");
     st.execute("INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value, source)"
         + " VALUES('NORMAL', 1, 'test')");
     st.execute("INSERT INTO StageInfo VALUES(1, '" + STAGE + "', '1', 'false', 'false', 'STAGE', '0')");
