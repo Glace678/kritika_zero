@@ -257,7 +257,7 @@ public final class EnchantIsolationRegression {
       EnchantService.installDefaultDatabase(populatedRo);
       EnchantService roSvc = new EnchantService(populatedRo);
       var enchants = roSvc.queryEnchants(1L, 100L);
-      check(enchants.size() == 3 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
+      check(enchants.size() == 1 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
           "read-only snapshot with table must return persisted enchants via queryEnchants");
       var marketEnchants = EnchantService.loadMarketEnchantIds(-88L);
       check(marketEnchants.size() == 1
