@@ -102,11 +102,11 @@ final class ConsoleData {
     }
     String key =
         GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
-    GmDataOperations.DeniedAuditThrottle throttle =
+    long nowNs = System.nanoTime();
+    long suppressed =
         effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
-            ? readOnlyAuthRbacThrottle
-            : readOnlyUnauthThrottle;
-    long suppressed = throttle.acquire(key, System.nanoTime());
+            ? readOnlyAuthRbacThrottle.acquire(role, key, nowNs)
+            : readOnlyUnauthThrottle.acquire(key, nowNs);
     if (suppressed < 0L) {
       return;
     }
