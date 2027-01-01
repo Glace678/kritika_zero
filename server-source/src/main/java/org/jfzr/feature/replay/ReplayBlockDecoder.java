@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32;
 
 public final class ReplayBlockDecoder {
@@ -20,9 +21,11 @@ public final class ReplayBlockDecoder {
   static final int INDEX_MAGIC = 0x49445831;
   static final int INDEX_ENTRY_BYTES = 24;
   static final int MAX_RATE = 120;
+  static final int MIN_SPAN = 5;
   static final int MAX_FRAMES = 432000;
-  static final int MAX_BLOCKS = 432000;
+  static final int MAX_BLOCKS = (MAX_FRAMES + MIN_SPAN - 1) / MIN_SPAN;
   static final long MAX_ARCHIVE_BYTES = 144L * 1024 * 1024;
+  static final long DECODE_TIME_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(30);
 
   public record Header(
       MatchReplayArchiveService.Source source,
@@ -53,20 +56,24 @@ public final class ReplayBlockDecoder {
     Path scratch = Files.createTempDirectory("p18-decode-");
     try {
       var zstd = new ReplayCompression(compressor, scratch);
-      return decodeWithCompression(archive, fileSize, zstd);
+      return decodeWithCompression(archive, fileSize, zstd, DECODE_TIME_BUDGET_NANOS);
     } finally {
       cleanupScratch(scratch);
     }
   }
 
   private static DecodedReplay decodeWithCompression(
-      Path archive, long fileSize, ReplayCompression zstd) throws IOException {
+      Path archive, long fileSize, ReplayCompression zstd, long budgetNanos) throws IOException {
+    long deadlineNanos = System.nanoTime() + budgetNanos;
     try (var raf = new RandomAccessFile(archive.toFile(), "r")) {
       Header header = parseHeader(raf, fileSize);
       List<BlockEntry> entries = parseIndex(raf, header);
       int[][][] allFrames = new int[header.frames()][][];
       int cursor = 0;
       for (BlockEntry entry : entries) {
+        if (System.nanoTime() - deadlineNanos >= 0L) {
+          throw new IOException("kd2 decode time budget exceeded");
+        }
         int[][][] blockFrames = readAndDecodeBlock(raf, zstd, header.tracks(), entry);
         System.arraycopy(blockFrames, 0, allFrames, cursor, blockFrames.length);
         cursor += blockFrames.length;
@@ -126,7 +133,8 @@ public final class ReplayBlockDecoder {
     if (totalFrames < 1 || totalFrames > MAX_FRAMES) {
       throw new IOException("kd2 frame count out of range");
     }
-    if (blockCount < 1 || blockCount > MAX_BLOCKS || blockCount > totalFrames) {
+    int expectedBlocks = (totalFrames + span - 1) / span;
+    if (blockCount < 1 || blockCount > MAX_BLOCKS || blockCount != expectedBlocks) {
       throw new IOException("kd2 block count out of range");
     }
     long expectedSize = indexOffset + 4L + (long) blockCount * INDEX_ENTRY_BYTES;
@@ -142,16 +150,23 @@ public final class ReplayBlockDecoder {
       throw new IOException("invalid kd2 index magic");
     }
     var entries = new ArrayList<BlockEntry>(header.blockCount());
-    long minOffset = HEADER_BYTES;
+    long expectedOffset = HEADER_BYTES;
     long totalFrames = 0;
+    int lastBlockIndex = header.blockCount() - 1;
+    long tailFramesLong = header.frames() - (long) lastBlockIndex * header.span();
+    if (tailFramesLong < 1L || tailFramesLong > header.span()) {
+      throw new IOException("kd2 tail block frame count out of range");
+    }
+    int tailFrames = (int) tailFramesLong;
     for (int i = 0; i < header.blockCount(); i++) {
-      BlockEntry entry = readIndexEntry(raf, header, minOffset);
+      int expectedFrames = (i < lastBlockIndex) ? header.span() : tailFrames;
+      BlockEntry entry = readIndexEntry(raf, header, expectedOffset, expectedFrames);
       entries.add(entry);
-      minOffset = entry.offset() + entry.compressed();
+      expectedOffset += entry.compressed();
       totalFrames += entry.frames();
-      if (totalFrames > header.frames()) {
-        throw new IOException("kd2 block frames exceed header total");
-      }
+    }
+    if (expectedOffset != header.indexOffset()) {
+      throw new IOException("kd2 unindexed gap before index");
     }
     if (totalFrames != header.frames()) {
       throw new IOException("kd2 block frames do not match header total");
@@ -159,7 +174,8 @@ public final class ReplayBlockDecoder {
     return entries;
   }
 
-  private static BlockEntry readIndexEntry(RandomAccessFile raf, Header header, long minOffset)
+  private static BlockEntry readIndexEntry(
+      RandomAccessFile raf, Header header, long expectedOffset, int expectedFrames)
       throws IOException {
     long offset = raf.readLong();
     int compressed = raf.readInt();
@@ -177,11 +193,11 @@ public final class ReplayBlockDecoder {
     if (raw < 1 || raw > ReplayCompression.MAX_RAW_BLOCK_BYTES) {
       throw new IOException("kd2 block raw length out of range");
     }
-    if (frames < 1 || frames > header.span()) {
-      throw new IOException("kd2 block frame count out of range");
+    if (frames != expectedFrames) {
+      throw new IOException("kd2 block frame count mismatch");
     }
-    if (offset < minOffset || offset > header.indexOffset() - compressed) {
-      throw new IOException("kd2 block offset out of bounds or overlapping");
+    if (offset != expectedOffset || offset > header.indexOffset() - compressed) {
+      throw new IOException("kd2 block offset layout invalid");
     }
     return new BlockEntry(offset, compressed, raw, crc, frames);
   }
