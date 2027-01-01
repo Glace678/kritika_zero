@@ -155,6 +155,10 @@ public final class EventRequests {
     recordEventInternal(dao, characterId, session, packet, reply);
   }
 
+  /**
+   * @deprecated 无会话公共重载仅保留供既有测试兼容；所有网络路径必须调用带 {@link Session} 参数的权威重载。
+   */
+  @Deprecated
   public static void recordEvent(
       P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> reply) {
     recordEventInternal(dao, characterId, null, packet, reply);
@@ -299,6 +303,35 @@ public final class EventRequests {
   public static int claimDailyProgress(
       P12WaveStateDao dao,
       int characterId,
+      Session session,
+      String dailyKey,
+      String progressKey,
+      int dailyLimit,
+      int fixedStep) {
+    require(session != null, "missing session");
+    return claimDailyProgressInternal(
+        dao, characterId, session, dailyKey, progressKey, dailyLimit, fixedStep);
+  }
+
+  /**
+   * @deprecated 无会话公共重载仅保留供既有测试兼容；所有网络路径必须调用带 {@link Session} 参数的权威重载。
+   */
+  @Deprecated
+  public static int claimDailyProgress(
+      P12WaveStateDao dao,
+      int characterId,
+      String dailyKey,
+      String progressKey,
+      int dailyLimit,
+      int fixedStep) {
+    return claimDailyProgressInternal(
+        dao, characterId, null, dailyKey, progressKey, dailyLimit, fixedStep);
+  }
+
+  private static int claimDailyProgressInternal(
+      P12WaveStateDao dao,
+      int characterId,
+      Session session,
       String dailyKey,
       String progressKey,
       int dailyLimit,
@@ -309,6 +342,7 @@ public final class EventRequests {
     String businessDay = DailyGrants.businessDay().toString();
     long nowMillis = System.currentTimeMillis();
     return dao.runAtomic(true, connection -> {
+      requireActor(connection, characterId, session);
       ensureDailyParticipationTable(connection);
       recordDailyParticipation(connection, characterId, dailyKey, businessDay, dailyLimit, nowMillis);
       return incrementProgressInTx(connection, characterId, progressKey, fixedStep, nowMillis);
@@ -358,6 +392,10 @@ public final class EventRequests {
     timeAttackInternal(dao, characterId, session, packet);
   }
 
+  /**
+   * @deprecated 无会话公共重载仅保留供既有测试兼容；所有网络路径必须调用带 {@link Session} 参数的权威重载。
+   */
+  @Deprecated
   public static void timeAttack(P12WaveStateDao dao, int characterId, Packet packet) {
     timeAttackInternal(dao, characterId, null, packet);
   }

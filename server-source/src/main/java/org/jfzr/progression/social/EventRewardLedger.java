@@ -69,9 +69,13 @@ public final class EventRewardLedger {
   }
 
   /**
-   * Records a reward ledger entry inside the caller's active SQLite transaction using a daily
-   * idempotency key and grants real inventory items. Fails closed if the target or inventory schema
-   * is unavailable.
+   * Records a reward ledger entry inside the caller's active SQLite transaction using the pure
+   * business-day default idempotency key ({@code DailyGrants.businessDay().toString()}) and grants
+   * real inventory items. Guarantees at most one grant per {@code (characterId, opcode, eventKey)}
+   * per business day regardless of {@code recipientOid} or {@code count}; callers needing multiple
+   * legitimate grants on the same day must use the 8-argument overload with an explicit
+   * server-generated idempotency key. Fails closed if the target or inventory schema is
+   * unavailable.
    */
   public static void recordAndGrant(
       Connection connection,
@@ -82,7 +86,7 @@ public final class EventRewardLedger {
       int count,
       long nowMillis)
       throws SQLException {
-    String defaultKey = DailyGrants.businessDay().toString() + ":" + recipientOid + ":" + count;
+    String defaultKey = DailyGrants.businessDay().toString();
     recordAndGrant(
         connection, characterId, opcode, eventKey, defaultKey, recipientOid, count, nowMillis);
   }
