@@ -7,6 +7,7 @@ package org.jfzr.feature;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import org.jfzr.game.GameContext;
@@ -16,59 +17,82 @@ import org.slf4j.LoggerFactory;
 public final class VipLoginPatch {
   private static final Logger log = LoggerFactory.getLogger(VipLoginPatch.class);
   private static final int TAG = 378705198;
-  private static final String[] STEPS =
-      new String[] {"BRONZE", "SILVER", "GOLD", "DIAMOND", "MASTER", "BARON"};
+  private static final DateTimeFormatter ISO_SEC =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
 
   private VipLoginPatch() {}
 
   public static String stepName(int stepNameIndex) {
-    if (stepNameIndex >= 5) {
-      return "MASTER";
-    } else {
-      return stepNameIndex >= 2 ? "SILVER" : "BRONZE";
+    if (stepNameIndex <= 1) {
+      return "BRONZE";
     }
+    return switch (stepNameIndex) {
+      case 2 -> "SILVER";
+      case 3 -> "GOLD";
+      case 4 -> "DIAMOND";
+      case 5 -> "MASTER";
+      default -> "BARON";
+    };
   }
 
   public static byte[] apply(GameContext gameContext, String applyKey, byte[] payload) {
-    if (payload != null && applyKey != null && !applyKey.isEmpty()) {
-      try {
-        long identifier = gameContext.accounts().findOrCreate(applyKey, "").id();
-        FeatureDb featureDb = new FeatureDb(gameContext.database());
-        DailyGrants.accountLevel(new FeatureService(featureDb), featureDb, identifier);
-        FeatureDb.Vip currentVip = featureDb.vip(identifier);
-        String[] vipRuleFor = featureDb.vipRuleFor(currentVip.point());
-        String text = vipRuleFor[1];
-        log.info(
-            "[vip] \u79ef\u5206 {} \u2192 \u7b49\u7ea7 {}\uff08{}\u00b7{}\uff09",
-            new Object[] {currentVip.point(), vipRuleFor[0], text, vipRuleFor[2]});
-        String format =
-            LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"));
-        int number = Math.max(0, Math.min(5, FeatureConfig.stepFor(currentVip.point()) - 1));
-        byte[] currentPatch =
-            patch(payload, currentVip.point(), 0L, text, format, boostExpire(), number);
-        if (currentPatch == null) {
-          return payload;
-        } else {
-          log.info(
-              "[vip] \u2605\u767b\u5f55\u5e27 VipInfo"
-                  + " \u5df2\u6309\u5e93\u6539\u5199\uff1a\u79ef\u5206={}"
-                  + " \u6bb5\u4f4d={}\uff08{}B\u2192{}B\uff09",
-              new Object[] {currentVip.point(), text, payload.length, currentPatch.length});
-          return currentPatch;
-        }
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[vip] VipInfo \u6539\u5199\u5931\u8d25\uff0c\u56de\u9000\u539f\u5e27: {}",
-            runtimeException.getMessage());
+    if (payload == null || applyKey == null || applyKey.isEmpty()) {
+      return payload;
+    }
+    try {
+      long identifier = gameContext.accounts().findOrCreate(applyKey, "").id();
+      FeatureDb featureDb = new FeatureDb(gameContext.database());
+      DailyGrants.accountLevel(new FeatureService(featureDb), featureDb, identifier);
+      FeatureDb.Vip currentVip = featureDb.vip(identifier);
+      String[] vipRuleFor = featureDb.vipRuleFor(currentVip.point());
+      String text = vipRuleFor[1];
+      log.info(
+          "[vip] \u79ef\u5206 {} \u2192 \u7b49\u7ea7 {}\uff08{}\u00b7{}\uff09",
+          new Object[] {currentVip.point(), vipRuleFor[0], text, vipRuleFor[2]});
+      String format = DailyGrants.now().format(ISO_SEC);
+      String expire = boostExpire(featureDb, currentVip);
+      byte[] currentPatch = patch(payload, currentVip.point(), 0L, text, format, expire);
+      if (currentPatch == null) {
         return payload;
       }
-    } else {
+      log.info(
+          "[vip] \u2605\u767b\u5f55\u5e27 VipInfo"
+              + " \u5df2\u6309\u5e93\u6539\u5199\uff1a\u79ef\u5206={}"
+              + " \u6bb5\u4f4d={}\uff08{}B\u2192{}B\uff09",
+          new Object[] {currentVip.point(), text, payload.length, currentPatch.length});
+      return currentPatch;
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[vip] VipInfo \u6539\u5199\u5931\u8d25\uff0c\u56de\u9000\u539f\u5e27: {}",
+          runtimeException.getMessage());
       return payload;
     }
   }
 
   public static String boostExpire() {
-    return "2026-11-01T00:00:00";
+    return DailyGrants.now().plusMonths(1).format(ISO_SEC);
+  }
+
+  static String boostExpire(FeatureDb featureDb, FeatureDb.Vip vip) {
+    if (vip == null) {
+      return boostExpire();
+    }
+    String rawExpire =
+        featureDb != null ? featureDb.displayMembership(vip) : vip.membershipExpire();
+    return resolveBoostExpire(rawExpire);
+  }
+
+  static String resolveBoostExpire(String membershipExpire) {
+    if (membershipExpire == null || membershipExpire.isBlank()) {
+      return boostExpire();
+    }
+    try {
+      LocalDateTime parsed = FeaturePackets.parseExpire(membershipExpire);
+      return parsed != null ? parsed.format(ISO_SEC) : boostExpire();
+    } catch (DateTimeException invalidExpire) {
+      log.warn("[vip] 会员到期时间格式无效，回退动态到期时间: {}", membershipExpire);
+      return boostExpire();
+    }
   }
 
   public static byte[] patch(
@@ -83,17 +107,6 @@ public final class VipLoginPatch {
       String patchKey,
       String inputPatchKey,
       String localPatchKey) {
-    return patch(payload, patchId, inputPatchId, patchKey, inputPatchKey, localPatchKey, -1);
-  }
-
-  public static byte[] patch(
-      byte[] payload,
-      long patchId,
-      long inputPatchId,
-      String patchKey,
-      String inputPatchKey,
-      String localPatchKey,
-      int patchIndex) {
     int currentIndexOfTag = indexOfTag(payload);
     if (currentIndexOfTag < 0) {
       return null;
@@ -104,14 +117,8 @@ public final class VipLoginPatch {
     }
     number += 8;
     int currentSkipWstr = skipWstr(payload, number);
-    if (currentSkipWstr < 0) {
-      return null;
-    }
-    int localSkipWstr = skipWstr(payload, currentSkipWstr);
-    if (localSkipWstr < 0) {
-      return null;
-    }
-    int skipWstr2 = skipWstr(payload, localSkipWstr);
+    int localSkipWstr = currentSkipWstr < 0 ? -1 : skipWstr(payload, currentSkipWstr);
+    int skipWstr2 = localSkipWstr < 0 ? -1 : skipWstr(payload, localSkipWstr);
     if (skipWstr2 < 0) {
       return null;
     }
@@ -122,17 +129,22 @@ public final class VipLoginPatch {
     }
     ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 8);
     payloadStream.write(payload, 0, currentIndexOfTag);
-    writeU32(payloadStream, 378705198L);
+    writeU32(payloadStream, TAG);
     writeU32(payloadStream, patchId);
     writeU32(payloadStream, inputPatchId);
     writeWstr(payloadStream, localPatchKey != null ? localPatchKey : currentWstr);
     writeWstr(payloadStream, inputPatchKey != null ? inputPatchKey : localWstr);
     writeWstr(payloadStream, patchKey == null ? wstr(payload, localSkipWstr) : patchKey);
+    writeTail(payloadStream, payload, skipWstr2);
+    return payloadStream.toByteArray();
+  }
+
+  private static void writeTail(
+      ByteArrayOutputStream payloadStream, byte[] payload, int skipWstr2) {
     if (FeatureConfig.VIP_TAIL_PROBE && skipWstr2 + 8 <= payload.length) {
       for (int index = 0; index < 8; index++) {
         payloadStream.write(0);
       }
-
       payloadStream.write(payload, skipWstr2 + 8, payload.length - skipWstr2 - 8);
       log.info(
           "[vip] \u5230\u671f\u65e5\u63a2\u9488\uff1aVipStep \u540e 8"
@@ -150,8 +162,6 @@ public final class VipLoginPatch {
     } else {
       payloadStream.write(payload, skipWstr2, payload.length - skipWstr2);
     }
-
-    return payloadStream.toByteArray();
   }
 
   private static int indexOfTag(byte[] index) {
