@@ -27,6 +27,12 @@ public final class L006PvpAwaitingService {
   public static final int ERR_INVALID_SCHEDULE = 4;
   public static final int ERR_COOLDOWN_ACTIVE = 5;
   public static final int ERR_RATE_LIMITED = 6;
+  public static final int ERR_CONFLICTING_ACTIVITY = 7;
+
+  @FunctionalInterface
+  public interface ActivityConflictChecker {
+    String findConflictReason(int characterId);
+  }
 
   private static final Set<String> ELIGIBLE_ENTRY_STATES =
       Set.of(PvpMatchService.TOURN_REGISTERED, PvpMatchService.TOURN_QUALIFIED_FINALS);
@@ -45,13 +51,13 @@ public final class L006PvpAwaitingService {
     public Map<String, Object> toReplyOverrides() {
       Map<String, Object> out = new LinkedHashMap<>();
       out.put("Result", resultCode);
-      out.put("IsPvpAwaiting", awaiting);
+      out.put("IsPvpAwaiting", awaiting ? 1L : 0L);
       out.put("SeasonId", seasonId);
       return out;
     }
 
     public Map<String, Object> toDynamicSyncPayload() {
-      return Map.of("IsPvpAwaiting", awaiting);
+      return Map.of("IsPvpAwaiting", awaiting ? 1L : 0L);
     }
   }
 
@@ -82,6 +88,18 @@ public final class L006PvpAwaitingService {
       long requestedMatchId,
       boolean targetAwaiting,
       long nowMs) {
+    return setAwaiting(
+        dao, characterId, requestedSeasonId, requestedMatchId, targetAwaiting, nowMs, null);
+  }
+
+  public static AwaitingToggleResult setAwaiting(
+      P12WaveStateDao dao,
+      int characterId,
+      int requestedSeasonId,
+      long requestedMatchId,
+      boolean targetAwaiting,
+      long nowMs,
+      ActivityConflictChecker conflictChecker) {
     if (dao == null || characterId <= 0 || nowMs < 0L) {
       return rejected(ERR_INVALID_REQUEST, 0, false, "INVALID_REQUEST", 0L);
     }
@@ -96,7 +114,13 @@ public final class L006PvpAwaitingService {
         true,
         conn ->
             applyToggleAtomic(
-                conn, characterId, requestedSeasonId, requestedMatchId, targetAwaiting, nowMs));
+                conn,
+                characterId,
+                requestedSeasonId,
+                requestedMatchId,
+                targetAwaiting,
+                nowMs,
+                conflictChecker));
   }
 
   public static boolean isPvpAwaiting(P12WaveStateDao dao, int characterId) {
@@ -110,7 +134,10 @@ public final class L006PvpAwaitingService {
             return false;
           }
           int activeSeason = L006PvpAwaitingStore.readActiveSeasonId(conn);
-          return row.seasonId() == activeSeason;
+          if (row.seasonId() != activeSeason) {
+            return false;
+          }
+          return isAwaitingLive(conn, activeSeason, characterId);
         });
   }
 
@@ -159,6 +186,32 @@ public final class L006PvpAwaitingService {
         });
   }
 
+  public static int releaseSeasonLocks(P12WaveStateDao dao, int seasonId) {
+    if (dao == null || seasonId <= 0) {
+      return 0;
+    }
+    boolean hasTable =
+        dao.runRead(conn -> L006PvpAwaitingStore.hasTable(conn, L006PvpAwaitingStore.TABLE_AWAITING));
+    if (!hasTable) {
+      return 0;
+    }
+    return dao.runAtomic(true, conn -> L006PvpAwaitingStore.releaseSeasonAwaitingRows(conn, seasonId));
+  }
+
+  private static boolean isAwaitingLive(Connection conn, int activeSeason, int characterId)
+      throws SQLException {
+    String phase = L006PvpAwaitingStore.loadTournamentSchedulePhase(conn, activeSeason);
+    if (phase != null && !ACTIVE_SCHEDULE_PHASES.contains(phase)) {
+      return false;
+    }
+    if (!L006PvpAwaitingStore.hasTable(conn, "pvp_tournament_entry")) {
+      return true;
+    }
+    TournamentEntrySnapshot entry =
+        L006PvpAwaitingStore.loadTournamentEntry(conn, activeSeason, characterId);
+    return entry != null && ELIGIBLE_ENTRY_STATES.contains(entry.state());
+  }
+
   private static void ensureSchemaCommitted(P12WaveStateDao dao) {
     boolean exists =
         dao.runRead(conn -> L006PvpAwaitingStore.hasTable(conn, L006PvpAwaitingStore.TABLE_AWAITING));
@@ -179,12 +232,14 @@ public final class L006PvpAwaitingService {
       int requestedSeasonId,
       long requestedMatchId,
       boolean targetAwaiting,
-      long nowMs)
+      long nowMs,
+      ActivityConflictChecker conflictChecker)
       throws SQLException {
     int activeSeason = L006PvpAwaitingStore.readActiveSeasonId(conn);
     AwaitingRow existing = L006PvpAwaitingStore.loadAwaitingRow(conn, characterId);
     boolean currentAwaiting =
         existing != null && existing.awaiting() && existing.seasonId() == activeSeason;
+    boolean effectiveAwaiting = currentAwaiting && isAwaitingLive(conn, activeSeason, characterId);
 
     AwaitingToggleResult validationFailure =
         validateEligibilityAndSchedule(
@@ -194,13 +249,15 @@ public final class L006PvpAwaitingService {
             requestedSeasonId,
             requestedMatchId,
             targetAwaiting,
-            currentAwaiting);
+            currentAwaiting,
+            effectiveAwaiting,
+            conflictChecker);
     if (validationFailure != null) {
       return validationFailure;
     }
     if (targetAwaiting == currentAwaiting) {
       return new AwaitingToggleResult(
-          true, RESULT_OK, activeSeason, currentAwaiting, false, false, "IDEMPOTENT_NOOP", 0L);
+          true, RESULT_OK, activeSeason, effectiveAwaiting, false, false, "IDEMPOTENT_NOOP", 0L);
     }
     return applyRateLimitedTransition(
         conn, characterId, activeSeason, existing, currentAwaiting, targetAwaiting, nowMs);
@@ -213,27 +270,52 @@ public final class L006PvpAwaitingService {
       int requestedSeasonId,
       long requestedMatchId,
       boolean targetAwaiting,
-      boolean currentAwaiting)
+      boolean currentAwaiting,
+      boolean effectiveAwaiting,
+      ActivityConflictChecker conflictChecker)
       throws SQLException {
     if (requestedSeasonId != activeSeason) {
-      return rejected(ERR_SEASON_MISMATCH, activeSeason, currentAwaiting, "SEASON_MISMATCH", 0L);
+      return rejected(ERR_SEASON_MISMATCH, activeSeason, effectiveAwaiting, "SEASON_MISMATCH", 0L);
     }
     if (!targetAwaiting && currentAwaiting) {
       return null;
     }
     String phase = L006PvpAwaitingStore.loadTournamentSchedulePhase(conn, activeSeason);
     if (phase != null && !ACTIVE_SCHEDULE_PHASES.contains(phase)) {
-      return rejected(ERR_INVALID_SCHEDULE, activeSeason, currentAwaiting, "SCHEDULE_CLOSED", 0L);
+      return rejected(ERR_INVALID_SCHEDULE, activeSeason, effectiveAwaiting, "SCHEDULE_CLOSED", 0L);
     }
     TournamentEntrySnapshot entry =
         L006PvpAwaitingStore.loadTournamentEntry(conn, activeSeason, characterId);
     if (entry == null || !ELIGIBLE_ENTRY_STATES.contains(entry.state())) {
-      return rejected(ERR_NOT_ELIGIBLE, activeSeason, currentAwaiting, "NOT_ELIGIBLE", 0L);
+      return rejected(ERR_NOT_ELIGIBLE, activeSeason, effectiveAwaiting, "NOT_ELIGIBLE", 0L);
     }
     if (requestedMatchId > 0L
         && !L006PvpAwaitingStore.isActiveMatchParticipant(
             conn, activeSeason, requestedMatchId, characterId)) {
-      return rejected(ERR_INVALID_SCHEDULE, activeSeason, currentAwaiting, "FORGED_MATCH_ID", 0L);
+      return rejected(ERR_INVALID_SCHEDULE, activeSeason, effectiveAwaiting, "FORGED_MATCH_ID", 0L);
+    }
+    if (targetAwaiting) {
+      String conflict = findReverseMutexConflict(conn, characterId, conflictChecker);
+      if (conflict != null) {
+        return rejected(ERR_CONFLICTING_ACTIVITY, activeSeason, effectiveAwaiting, conflict, 0L);
+      }
+    }
+    return null;
+  }
+
+  static String findReverseMutexConflict(
+      Connection conn, int characterId, ActivityConflictChecker conflictChecker) throws SQLException {
+    if (L006PvpAwaitingStore.isInAutoBattleSeat(conn, characterId)) {
+      return "CONFLICT_AUTO_BATTLE_SEAT";
+    }
+    if (L006PvpAwaitingStore.isInActivePvpRoom(conn, characterId)) {
+      return "CONFLICT_ACTIVE_PVP_ROOM";
+    }
+    if (conflictChecker != null) {
+      String externalConflict = conflictChecker.findConflictReason(characterId);
+      if (externalConflict != null && !externalConflict.isBlank()) {
+        return externalConflict.trim();
+      }
     }
     return null;
   }
@@ -247,6 +329,14 @@ public final class L006PvpAwaitingService {
       boolean targetAwaiting,
       long nowMs)
       throws SQLException {
+    if (currentAwaiting && !targetAwaiting) {
+      long windowStart = existing == null ? 0L : existing.toggleWindowStart();
+      int windowCount = existing == null ? 0 : existing.toggleCount();
+      AwaitingRow unlocked =
+          new AwaitingRow(characterId, activeSeason, false, 0L, nowMs, windowStart, windowCount);
+      L006PvpAwaitingStore.upsertAwaitingRow(conn, unlocked);
+      return new AwaitingToggleResult(true, RESULT_OK, activeSeason, false, true, true, "UPDATED", 0L);
+    }
     if (existing != null && existing.lastToggleAt() > 0L) {
       long elapsed = nowMs - existing.lastToggleAt();
       if (elapsed < MIN_TOGGLE_COOLDOWN_MS) {

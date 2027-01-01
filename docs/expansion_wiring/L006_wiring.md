@@ -75,9 +75,9 @@ if (L006TournamentArchiveService.queryDisplayChampion(dao.database(), seasonId, 
   - 维护独立 SQLite 表 `l006_pvp_awaiting_state(character_id PRIMARY KEY, season_id, awaiting, locked_at, last_toggle_at, toggle_window_start, toggle_count)`。
   - 只读核验 `pvp_season_state`、`pvp_tournament_entry`、`pvp_tournament_schedule`、`pvp_tournament_match`，只读路径绝不建表或写入。
 - `server-source/src/main/java/org/jfzr/expansion/l006/L006PvpAwaitingService.java`
-  - 实现 0x6DB9 持久化状态机、参赛资格核验（仅允许 `REGISTERED` / `QUALIFIED_FINALS` + 活跃 `season_id` + 有效赛程阶段/场次）、同态重放幂等免广播、1500ms 最小冷却与 60 秒窗口 6 次切换限流。
+  - 实现 0x6DB9 持久化状态机、参赛资格核验（仅允许 `REGISTERED` / `QUALIFIED_FINALS` + 活跃 `season_id` + 有效赛程阶段/场次）、`IsPvpAwaiting` `1L`/`0L` 整型动态契约、只读活性校验（退赛/淘汰/结赛自动失效）、同态重放幂等免广播、开启态 `1500ms` 冷却与 60 秒 6 次限流（主动关闭 `true -> false` 免冷却免限频）、以及开启备战反向互斥校验（`p14_auto_seat`、`pvp_room_member` 及可选 `ActivityConflictChecker` 回调）。
 - `server-source/src/main/java/org/jfzr/expansion/l006/L006AwaitingMutexGuard.java`
-  - 暴露跨系统静态互斥守卫：`canEnterDungeon`、`canInitiateTrade`、`canEnterAutoBattle`（及带错误码的 `check*` 重载），以及 `onDisconnect`、`onFinalsRoomEntered` 自动解锁入口。
+  - 暴露跨系统静态双向互斥守卫：`canEnterDungeon`、`canInitiateTrade`、`canEnterAutoBattle`、`checkPvpAwaitingEntry`（及带错误码的 `check*` 重载），以及 `onDisconnect`、`onFinalsRoomEntered`、`onTournamentCancelled`、`onEliminatedOrCrowned`、`onSeasonEnded` 自动解锁入口。
 
 ---
 
@@ -90,9 +90,9 @@ if (L006TournamentArchiveService.queryDisplayChampion(dao.database(), seasonId, 
   1. 保留 `if (op == PvpMatchService.OP_READY)` 分支不变。
   2. 新增独立 `if (op == PvpMatchService.OP_SET_AWAITING)` 分支：
      - 从请求包解析目标布尔值 `targetAwaiting`、请求赛季 `requestedSeasonId`（缺省取 `PvpMatchService.activeSeasonId(dao)`）与可选赛程 `requestedMatchId`。
-     - 调用 `L006PvpAwaitingService.setAwaiting(dao, characterId, requestedSeasonId, requestedMatchId, targetAwaiting, System.currentTimeMillis())`。
-     - 将 `res.toReplyOverrides()` 写入 `overrides`（含 `Result`、`IsPvpAwaiting`、`SeasonId`）。
-     - **仅当 `res.broadcastRequired()` 为 `true` 时**，向同村/相关在线会话下发 `PartialListPlayersDynamicInfo`（携带 `res.toDynamicSyncPayload()` 中的 `IsPvpAwaiting`），彻底消除同态重放与高频刷包广播洪泛。
+     - 调用 `L006PvpAwaitingService.setAwaiting(dao, characterId, requestedSeasonId, requestedMatchId, targetAwaiting, System.currentTimeMillis(), conflictChecker)`；其中可选回调 `ActivityConflictChecker` 由接线方注入，返回当前角色是否处于副本或交易活动态（如 `"IN_DUNGEON"` / `"IN_TRADE"`，无冲突返回 `null`），与内置的 `p14_auto_seat`、`pvp_room_member` 只读查询共同构成双向互斥闭环。
+     - 将 `res.toReplyOverrides()` 写入 `overrides`（含 `Result`、整型 `1L`/`0L` 的 `IsPvpAwaiting`、`SeasonId`）。
+     - **仅当 `res.broadcastRequired()` 为 `true` 时**，向同村/相关在线会话下发 `PartialListPlayersDynamicInfo`（携带 `res.toDynamicSyncPayload()` 中的 `IsPvpAwaiting` `1L`/`0L`，直接兼容 `RoleDynamicNativeCodec` 的 `bool8` 契约），彻底消除同态重放与高频刷包广播洪泛。
 
 ### 2.2 角色动态态 `IsPvpAwaiting` 登录/进村同步
 - **目标文件**：
@@ -166,8 +166,9 @@ if (L006TournamentArchiveService.queryDisplayChampion(dao.database(), seasonId, 
 | `ERR_NOT_ELIGIBLE` | `2` | 未报名、已取消、已淘汰或非 `REGISTERED`/`QUALIFIED_FINALS` 状态 |
 | `ERR_SEASON_MISMATCH` | `3` | 请求 `season_id` 与当前活跃赛季不匹配或非法 |
 | `ERR_INVALID_SCHEDULE` | `4` | 赛程已结束/已取消或伪造 `match_id` |
-| `ERR_COOLDOWN_ACTIVE` | `5` | 距上次有效切换不足 `1500ms` 最小冷却 |
-| `ERR_RATE_LIMITED` | `6` | 60 秒窗口内有效切换已达上限（6 次） |
+| `ERR_COOLDOWN_ACTIVE` | `5` | 距上次有效切换不足 `1500ms` 最小冷却（主动关闭 `true -> false` 豁免） |
+| `ERR_RATE_LIMITED` | `6` | 60 秒窗口内有效开启已达上限（6 次；主动关闭 `true -> false` 豁免） |
+| `ERR_CONFLICTING_ACTIVITY` | `7` | 开启备战反向互斥被拒（自动对战占座 `p14_auto_seat`、活跃 PvP 房 `pvp_room_member` 或回调报告副本/交易中） |
 | `ERR_BLOCKED_BY_PVP_AWAITING` | `10` | 互斥守卫拦截（副本/交易/自动战斗） |
 
 ---

@@ -120,6 +120,7 @@ public final class L006TournamentGuardService {
     if (!updated) {
       return rejectCancel(entry.state(), "CANCEL_CONFLICT");
     }
+    L006AwaitingMutexGuard.onTournamentCancelled(conn, characterId);
     return new UpdateCancelResult(
         true, 0, PvpMatchService.TOURN_CANCELLED, "CANCELLED", encodeUpdateCancelS2c(true));
   }
@@ -167,6 +168,7 @@ public final class L006TournamentGuardService {
     int activeBefore = L006TournamentStore.countQualifiedFinalists(conn, match.seasonId());
     L006TournamentStore.markEliminated(
         conn, match.seasonId(), leaverId, Math.max(2, activeBefore), nowMs);
+    L006AwaitingMutexGuard.onEliminatedOrCrowned(conn, leaverId);
     return advanceOrCrownAfterForfeit(conn, match, roomSerial, winnerId, winnerName, leaverId, nowMs);
   }
 
@@ -219,6 +221,8 @@ public final class L006TournamentGuardService {
     L006TournamentStore.markEntryWinner(conn, seasonId, winnerId, nowMs);
     L006TournamentStore.recordScheduleWinnerEnded(
         conn, seasonId, roundNumber, winnerId, winnerName, nowMs);
+    L006AwaitingMutexGuard.onEliminatedOrCrowned(conn, winnerId);
+    L006AwaitingMutexGuard.onSeasonEnded(conn, seasonId);
     return new CrownResult(true, false, seasonId, winnerId, winnerName, "CROWNED");
   }
 
