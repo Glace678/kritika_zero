@@ -435,6 +435,7 @@ public final class PetAndServantLifecycleRegression {
     // 9. Read-only SQLite connection (?mode=ro) projection check: must perform zero writes
     verifyReadOnlyConnectionProjection(dbFile, rules);
     verifyHardenedItemPredicates(rules, clock);
+    verifyGoldOnlyAndFailClosedTransformCostAuth(clock);
 
     System.out.println(
         "PetAndServantLifecycleRegression PASS: hatch, feed, rollback, evolve, transform state,"
@@ -728,6 +729,169 @@ public final class PetAndServantLifecycleRegression {
       Files.deleteIfExists(Path.of(hardenedDb + "-wal"));
       Files.deleteIfExists(Path.of(hardenedDb + "-shm"));
     }
+  }
+
+  private static void verifyGoldOnlyAndFailClosedTransformCostAuth(MutableClock clock)
+      throws Exception {
+    verifyGoldOnlyTransformCosts(clock);
+    verifyZeroCostFailClosedTransformCosts(clock);
+    verifyGoldPlusMaterialRollbackAndFreeMode(clock);
+  }
+
+  private static void verifyGoldOnlyTransformCosts(MutableClock clock) throws Exception {
+    Path dbPath = Files.createTempFile("p19-pet-gold-only-", ".db");
+    TransformRules goldOnlyRules =
+        new TransformRules("", 0, 5000L, "", 0, 5000L, "", 0, 5000L, "", 0, 5000L, 50, 150);
+    LifecycleRules rules =
+        new LifecycleRules(2, List.of(100L), 100, 60, 1, Map.of(), goldOnlyRules);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      bootstrapSupportingTablesWithGold(db, 20_000L);
+      PetAndServantLifecycleService svc =
+          new PetAndServantLifecycleService(db, rules, clock, (c, cid, sid, s) -> false);
+      PetAndServantLifecycleService.ensureSchema(db);
+      svc.hatchOrAdoptPet(CHAR_A, PET_SERIAL_1, "Pet_Gold_A", 50, 100, "Shape_Base_A");
+      svc.hatchOrAdoptPet(CHAR_A, PET_SERIAL_2, "Pet_Gold_B", 50, 100, "Shape_Base_B");
+      svc.setPetTalent(CHAR_A, PET_SERIAL_1, "ATK+10%");
+
+      PetInstance shaped = svc.changePetShape(CHAR_A, PET_SERIAL_1, "Shape_Gold_A");
+      require("Shape_Gold_A".equals(shaped.shapeId()), "纯金币换形应成功");
+      require(queryGold(db, CHAR_A) == 15_000L, "纯金币换形应扣 5000 金币");
+
+      PetInstance restored = svc.restorePetShape(CHAR_A, PET_SERIAL_1);
+      require("Shape_Base_A".equals(restored.shapeId()), "纯金币还原应成功");
+      require(queryGold(db, CHAR_A) == 10_000L, "纯金币还原应扣 5000 金币");
+
+      PetInstance transferred = svc.transferPetTalent(CHAR_A, PET_SERIAL_1, PET_SERIAL_2);
+      require("ATK+10%".equals(transferred.talentData()), "纯金币天赋转移应成功");
+      require(queryGold(db, CHAR_A) == 5_000L, "纯金币天赋转移应扣 5000 金币");
+
+      PetInstance rerolled = svc.changePetStatusPercentage(CHAR_A, PET_SERIAL_2, 130);
+      require(rerolled.statusPercentage() == 130, "纯金币属性重随应成功");
+      require(queryGold(db, CHAR_A) == 0L, "纯金币属性重随应扣 5000 金币");
+
+      expectFailure(
+          () -> svc.changePetStatusPercentage(CHAR_A, PET_SERIAL_2, 140),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "纯金币不足时应拒绝");
+      require(queryGold(db, CHAR_A) == 0L, "金币不足拒绝后余额不变");
+    } finally {
+      deleteTempSqlite(dbPath);
+    }
+  }
+
+  private static void verifyZeroCostFailClosedTransformCosts(MutableClock clock) throws Exception {
+    Path dbPath = Files.createTempFile("p19-pet-zero-fail-closed-", ".db");
+    LifecycleRules rules =
+        new LifecycleRules(
+            2, List.of(100L), 100, 60, 1, Map.of(), TransformRules.unconfiguredFailClosed());
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      bootstrapSupportingTablesWithGold(db, 10_000L);
+      PetAndServantLifecycleService svc =
+          new PetAndServantLifecycleService(db, rules, clock, (c, cid, sid, s) -> false);
+      PetAndServantLifecycleService.ensureSchema(db);
+      svc.hatchOrAdoptPet(CHAR_A, PET_SERIAL_1, "Pet_FC_A", 50, 100, "Shape_Base_A");
+      svc.hatchOrAdoptPet(CHAR_A, PET_SERIAL_2, "Pet_FC_B", 50, 100, "Shape_Base_B");
+      svc.setPetTalent(CHAR_A, PET_SERIAL_1, "ATK+5%");
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("UPDATE p19_pet_instance SET shape_id = 'Shape_Alt' WHERE pet_serial = 900001");
+      }
+
+      expectFailure(
+          () -> svc.changePetShape(CHAR_A, PET_SERIAL_1, "Shape_New"),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "零成本 fail-closed 换形必须拒绝");
+      expectFailure(
+          () -> svc.restorePetShape(CHAR_A, PET_SERIAL_1),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "零成本 fail-closed 还原必须拒绝");
+      expectFailure(
+          () -> svc.transferPetTalent(CHAR_A, PET_SERIAL_1, PET_SERIAL_2),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "零成本 fail-closed 天赋转移必须拒绝");
+      expectFailure(
+          () -> svc.changePetStatusPercentage(CHAR_A, PET_SERIAL_2, 85),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "零成本 fail-closed 属性重随必须拒绝");
+      expectFailure(
+          () -> svc.reidentifyPet(CHAR_A, PET_SERIAL_2, "CRIT+5%"),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "零成本 fail-closed 重鉴定必须拒绝");
+      require(queryGold(db, CHAR_A) == 10_000L, "fail-closed 拒绝后金币不得变动");
+    } finally {
+      deleteTempSqlite(dbPath);
+    }
+  }
+
+  private static void verifyGoldPlusMaterialRollbackAndFreeMode(MutableClock clock)
+      throws Exception {
+    Path dbPath = Files.createTempFile("p19-pet-combo-free-", ".db");
+    TransformRules comboRules =
+        new TransformRules(
+            TALENT_TRANSFER_MAT, 1, 5000L,
+            SHAPE_CHANGE_MAT, 1, 5000L,
+            SHAPE_RESTORE_MAT, 1, 5000L,
+            STAT_PCT_MAT, 1, 5000L,
+            50, 150);
+    LifecycleRules comboLifecycle =
+        new LifecycleRules(2, List.of(100L), 100, 60, 1, Map.of(), comboRules);
+    LifecycleRules freeLifecycle =
+        new LifecycleRules(
+            2, List.of(100L), 100, 60, 1, Map.of(), TransformRules.zeroCostAllowedForTest());
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      bootstrapSupportingTablesWithGold(db, 10_000L);
+      PetAndServantLifecycleService comboSvc =
+          new PetAndServantLifecycleService(db, comboLifecycle, clock, (c, cid, sid, s) -> false);
+      PetAndServantLifecycleService freeSvc =
+          new PetAndServantLifecycleService(db, freeLifecycle, clock, (c, cid, sid, s) -> false);
+      PetAndServantLifecycleService.ensureSchema(db);
+      comboSvc.hatchOrAdoptPet(CHAR_A, PET_SERIAL_1, "Pet_Combo_A", 50, 100, "Shape_Base_A");
+      comboSvc.hatchOrAdoptPet(CHAR_A, PET_SERIAL_2, "Pet_Combo_B", 50, 100, "Shape_Base_B");
+      comboSvc.setPetTalent(CHAR_A, PET_SERIAL_1, "DEF+8%");
+
+      // 金币足够但缺少材料时，金币必须完整回滚
+      expectFailure(
+          () -> comboSvc.changePetShape(CHAR_A, PET_SERIAL_1, "Shape_Fail"),
+          Reason.INSUFFICIENT_ITEM,
+          "金币+材料缺材料时应抛 INSUFFICIENT_ITEM");
+      require(queryGold(db, CHAR_A) == 10_000L, "缺材料失败后已扣金币必须完整回滚");
+
+      // zeroCostAllowed=true 免费模式放行
+      require("Shape_Free".equals(freeSvc.changePetShape(CHAR_A, PET_SERIAL_1, "Shape_Free").shapeId()), "免费模式换形放行");
+      require("Shape_Base_A".equals(freeSvc.restorePetShape(CHAR_A, PET_SERIAL_1).shapeId()), "免费模式还原放行");
+      require("DEF+8%".equals(freeSvc.transferPetTalent(CHAR_A, PET_SERIAL_1, PET_SERIAL_2).talentData()), "免费模式转移放行");
+      require(freeSvc.changePetStatusPercentage(CHAR_A, PET_SERIAL_2, 85).statusPercentage() == 85, "免费模式重随放行");
+      require(queryGold(db, CHAR_A) == 10_000L, "免费模式不扣金币");
+    } finally {
+      deleteTempSqlite(dbPath);
+    }
+  }
+
+  private static void bootstrapSupportingTablesWithGold(Database db, long initialGold)
+      throws Exception {
+    bootstrapSupportingTables(db);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE game_character ADD COLUMN gold INTEGER NOT NULL DEFAULT 0");
+      st.execute("UPDATE game_character SET gold = " + initialGold + " WHERE id = " + CHAR_A);
+    }
+  }
+
+  private static long queryGold(Database db, long characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id = ?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        require(rs.next(), "character gold row missing: " + characterId);
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static void deleteTempSqlite(Path dbPath) throws Exception {
+    Files.deleteIfExists(dbPath);
+    Files.deleteIfExists(Path.of(dbPath + "-wal"));
+    Files.deleteIfExists(Path.of(dbPath + "-shm"));
   }
 
   private static void insertInventoryStackWithMeta(
