@@ -74,9 +74,17 @@ public final class JewelImprintCraftRaceTest {
               P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
               JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0));
       check(
-          intVal(reply, "Result") == 1,
-          "Probe 3D baseline: unpatched OP_MAKE_JEWEL_SOCKET rejects slot 0 collision with Result=1");
-      check(queryGold(db, 1001) == 50_000L, "Probe 3D baseline rejection preserves gold");
+          intVal(reply, "Result") == 0,
+          "Probe 3D patched: OP_MAKE_JEWEL_SOCKET disambiguates slot 0 collision with Result=0");
+      check(queryGold(db, 1001) == 49_000L, "Probe 3D patched disambiguation deducts 1000 gold");
+      P12WaveRouter.flushBatchEngine(db);
+      var dao = new org.jfzr.data.dao.P12WaveStateDao(db);
+      check(
+          JewelSocketService.loadItemSocketState(dao, 1001, backpackRowId).isPresent(),
+          "Probe 3D patched disambiguation opens socket on backpack row");
+      check(
+          JewelSocketService.loadItemSocketState(dao, 1001, equippedRowId).isEmpty(),
+          "Probe 3D patched disambiguation leaves equipped row untouched");
 
       try (Connection conn = db.open()) {
         OwnedItemRow defaultTarget =

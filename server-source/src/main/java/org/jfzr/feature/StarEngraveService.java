@@ -315,11 +315,12 @@ public final class StarEngraveService {
       throws SQLException {
     String tabClause =
         StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
-            ? " AND (tab = 0 OR equipped = 1)"
+            ? " AND tab = 0"
             : "";
     String sql =
         "SELECT item_id FROM character_inventory "
             + "WHERE id = ? AND character_id = ? AND stack_count = 1"
+            + " AND (equipped = 1 OR slot_index >= 0)"
             + tabClause
             + unexpiredClause(conn)
             + " LIMIT 1";
@@ -348,7 +349,7 @@ public final class StarEngraveService {
     boolean hasEquipPart = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_EquipPart");
     String predicate;
     if (hasTab && hasEquipPart) {
-      predicate = "(InventoryTab = 'EQUIPMENT_TAB' OR COALESCE(trim(EquipInfo_EquipPart), '') <> '')";
+      predicate = "InventoryTab = 'EQUIPMENT_TAB' AND COALESCE(trim(EquipInfo_EquipPart), '') <> ''";
     } else if (hasTab) {
       predicate = "InventoryTab = 'EQUIPMENT_TAB'";
     } else if (hasEquipPart) {
@@ -451,13 +452,21 @@ public final class StarEngraveService {
     }
   }
 
+  private static String permanentClause(Connection conn) throws SQLException {
+    if (!StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND (expire_time IS NULL OR trim(expire_time) = '')";
+  }
+
   private static List<MaterialRow> findMaterialRowsInTx(
       Connection conn, int characterId, long targetItemRowId, String itemId) throws SQLException {
     String tabExpr = StockLedgerRows.hasColumn(conn, "character_inventory", "tab") ? "tab" : "0";
     String sql =
         "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND id <> ? AND equipped = 0 AND stack_count > 0"
-            + unexpiredClause(conn)
+            + " AND slot_index >= 0"
+            + permanentClause(conn)
             + " ORDER BY slot_index ASC, id ASC";
     List<MaterialRow> result = new ArrayList<>();
     try (PreparedStatement query = conn.prepareStatement(sql)) {

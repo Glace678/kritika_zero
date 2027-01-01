@@ -58,6 +58,7 @@ public final class JewelSocketServiceRegression {
       verifyPermanentCombineUidAndTabCapacity();
       verifyItemInfoEquipmentCatalogGuard();
       verifyTimeLimitedJewelRejectedForCombineAndInsert();
+      verifySlotDisambiguationAndTimedSocketMaterials();
       System.out.println("PASS JewelSocketServiceRegression assertions=" + assertions);
     } finally {
       JewelRuleCatalog.clearTestOverride();
@@ -1168,6 +1169,118 @@ public final class JewelSocketServiceRegression {
     }
   }
 
+  private static void verifySlotDisambiguationAndTimedSocketMaterials() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-disambig-");
+    Path dbPath = dir.resolve("disambig.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 951, "DisambigHero", 50_000L);
+      long equippedSlot0 = insertItem(db, 951, EQUIP_TAB, 0, "Weapon_Test_01", 1, 1);
+      long backpackSlot0 = insertItem(db, 951, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
+      long equippedOnlySlot1 = insertItem(db, 951, EQUIP_TAB, 1, "Weapon_Test_01", 1, 1);
+      insertItem(db, 951, EQUIP_TAB, 2, "Weapon_Test_01", 1, 0);
+      insertItem(db, 951, EQUIP_TAB, 2, "Weapon_Test_01", 1, 0);
+      insertItem(db, 951, EQUIP_TAB, 3, "Weapon_Test_01", 1, 1);
+      insertItem(db, 951, EQUIP_TAB, 3, "Weapon_Test_01", 1, 1);
+      insertItem(db, 951, EQUIP_TAB, 4, "Weapon_Test_01", 1, 0);
+      insertItem(db, 951, EQUIP_TAB, 4, "Weapon_Test_01", 1, 1);
+      insertItem(db, 951, EQUIP_TAB, 4, "Weapon_Test_01", 1, 1);
+      long timedMatTarget = insertItem(db, 951, EQUIP_TAB, 5, "Weapon_Test_01", 1, 0);
+
+      insertItem(db, 951, MATERIAL_TAB, 0, "Mat_Drill_01", 5, 0);
+      insertItem(db, 951, MATERIAL_TAB, 1, "Mat_Polish_01", 5, 0);
+      long timedDrillRow = insertItemWithExpire(
+          db, 951, MATERIAL_TAB, 2, "Mat_Drill_01", 3, "2099-01-01T00:00:00Z");
+      long timedPolishRow = insertItemWithExpire(
+          db, 951, MATERIAL_TAB, 3, "Mat_Polish_01", 3, "2099-01-01T00:00:00Z");
+      insertItem(db, 951, JEWEL_TAB, 0, "Jewel_Ruby_Lv2", 3, 0);
+
+      Session hero = makeSession(951, "DisambigHero");
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 1. 穿戴栏与背包同占 (tab=0, slot=0)：0x0459 / 0x8CA4 / 0xF1D8 均稳定命中未穿戴背包装备
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "同槽碰撞时 0x0459 应命中背包装备返回 Result=0");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1)), "Result") == 0,
+          "同槽碰撞时 0x8CA4 应命中背包装备返回 Result=0");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0)), "Result") == 0,
+          "同槽碰撞时 0xF1D8 应命中背包装备返回 Result=0");
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState bagState =
+          JewelSocketService.loadItemSocketState(dao, 951, backpackSlot0).orElseThrow();
+      check(bagState.socketCount() == 1
+              && "Shape_Circle_Lv2".equals(bagState.primarySocketShapeId())
+              && "Jewel_Ruby_Lv2".equals(bagState.primaryJewelId()),
+          "同槽碰撞操作已准确持久化到未穿戴背包装备");
+      check(JewelSocketService.loadItemSocketState(dao, 951, equippedSlot0).isEmpty(),
+          "同槽碰撞操作未误写已穿戴装备");
+
+      // 1b. 仅存在已穿戴装备 (tab=0, slot=1, equipped=1) 时仍正常命中
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 1, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "仅存已穿戴装备时 0x0459 返回 Result=0");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 1, 0, MATERIAL_TAB, 1)), "Result") == 0,
+          "仅存已穿戴装备时 0x8CA4 返回 Result=0");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 1, 0, JEWEL_TAB, 0)), "Result") == 0,
+          "仅存已穿戴装备时 0xF1D8 返回 Result=0");
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState eqOnlyState =
+          JewelSocketService.loadItemSocketState(dao, 951, equippedOnlySlot1).orElseThrow();
+      check("Jewel_Ruby_Lv2".equals(eqOnlyState.primaryJewelId()),
+          "仅存已穿戴装备时状态已持久化到该装备");
+
+      // 2. 同一 equipped 态存在重复记录时全部拒单且零写入
+      long goldBeforeDup = queryGold(db, 951);
+      int socketsBeforeDup = countSocketRows(db);
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 2, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "双未穿戴重复行 0x0459 必须拒单");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 3, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "双已穿戴重复行 0x0459 必须拒单");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 4, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "1未穿戴+2已穿戴脏数据 0x0459 必须拒单");
+      check(queryGold(db, 951) == goldBeforeDup && countSocketRows(db) == socketsBeforeDup,
+          "同态重复拒单未扣金币且无孔位写入");
+
+      // 3. 0x0459 与 0x8CA4 传入未来 expire_time 限时材料均拒单且零消耗
+      long goldBeforeTimed = queryGold(db, 951);
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 5, 0, MATERIAL_TAB, 2)), "Result") == 1,
+          "限时打孔材料走 0x0459 必须返回 Result=1");
+      check(queryGold(db, 951) == goldBeforeTimed && queryStackById(db, timedDrillRow) == 3
+              && JewelSocketService.loadItemSocketState(dao, 951, timedMatTarget).isEmpty(),
+          "限时打孔材料被拒后金币、库存与孔位零变更");
+
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 5, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "永久打孔材料开孔成功");
+      long goldBeforeTimedUp = queryGold(db, 951);
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 5, 0, MATERIAL_TAB, 3)), "Result") == 1,
+          "限时升孔材料走 0x8CA4 必须返回 Result=1");
+      check(queryGold(db, 951) == goldBeforeTimedUp && queryStackById(db, timedPolishRow) == 3,
+          "限时升孔材料被拒后金币与库存零变更");
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState afterTimedUp =
+          JewelSocketService.loadItemSocketState(dao, 951, timedMatTarget).orElseThrow();
+      check("Shape_Circle_Lv1".equals(afterTimedUp.primarySocketShapeId()),
+          "限时升孔材料被拒后孔位形状保持不变");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
   private static Path writeXmlFixture(Path baseDir) throws Exception {
     Path dbDir = baseDir.resolve("Database");
     Path itemDir = dbDir.resolve("Item");
@@ -1600,6 +1713,7 @@ public final class JewelSocketServiceRegression {
       online.account("SyncHero");
       online.villageEntry(true);
       online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
       // 1. 0x0459 partial deduction (3 -> 2) via P12WaveRouter.tryHandle emits 60812 remaining=2
