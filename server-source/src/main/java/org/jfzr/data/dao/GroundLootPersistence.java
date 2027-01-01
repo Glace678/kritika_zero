@@ -16,10 +16,18 @@ import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
 final class GroundLootPersistence {
+  private static final WeakHashMap<Database, Boolean> RUN_SERIAL_COLUMN_CACHE =
+      new WeakHashMap<>();
+  private static final WeakHashMap<Database, Boolean> STATUS_SOURCE_COLUMN_CACHE =
+      new WeakHashMap<>();
+  private static final AtomicLong RUN_SERIAL_PROBE_COUNT = new AtomicLong();
+  private static final AtomicLong STATUS_SOURCE_PROBE_COUNT = new AtomicLong();
   static List<MonsterLootDao.Ground> persistGroundDrops(
       Connection connection,
       long character,
@@ -55,16 +63,18 @@ final class GroundLootPersistence {
     return ground;
   }
 
+  static boolean hasRunSerialColumn(Database database, Connection connection) throws SQLException {
+    return hasCachedColumn(database, connection, RUN_SERIAL_COLUMN_CACHE,
+        RUN_SERIAL_PROBE_COUNT, "PRAGMA table_info(monster_ground_loot)", "run_serial");
+  }
+
   static boolean hasRunSerialColumn(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement();
-        var rows = statement.executeQuery("PRAGMA table_info(monster_ground_loot)")) {
-      while (rows.next()) {
-        if ("run_serial".equalsIgnoreCase(rows.getString("name"))) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return probeTableColumn(connection, RUN_SERIAL_PROBE_COUNT,
+        "PRAGMA table_info(monster_ground_loot)", "run_serial");
+  }
+
+  static long runSerialProbeCount() {
+    return RUN_SERIAL_PROBE_COUNT.get();
   }
 
   private static int nextRunSerial(Connection connection, long character, String run)
@@ -84,11 +94,53 @@ final class GroundLootPersistence {
     }
   }
 
+  static boolean hasStatusSourceColumn(Database database, Connection connection)
+      throws SQLException {
+    return hasCachedColumn(database, connection, STATUS_SOURCE_COLUMN_CACHE,
+        STATUS_SOURCE_PROBE_COUNT, "PRAGMA table_info(monster_ground_status)", "source");
+  }
+
   static boolean hasStatusSourceColumn(Connection connection) throws SQLException {
+    return probeTableColumn(connection, STATUS_SOURCE_PROBE_COUNT,
+        "PRAGMA table_info(monster_ground_status)", "source");
+  }
+
+  static long statusSourceProbeCount() {
+    return STATUS_SOURCE_PROBE_COUNT.get();
+  }
+
+  private static boolean hasCachedColumn(
+      Database database,
+      Connection connection,
+      WeakHashMap<Database, Boolean> cache,
+      AtomicLong probeCounter,
+      String pragmaSql,
+      String columnName)
+      throws SQLException {
+    if (database != null) {
+      synchronized (cache) {
+        if (Boolean.TRUE.equals(cache.get(database))) {
+          return true;
+        }
+      }
+    }
+    boolean exists = probeTableColumn(connection, probeCounter, pragmaSql, columnName);
+    if (exists && database != null) {
+      synchronized (cache) {
+        cache.put(database, Boolean.TRUE);
+      }
+    }
+    return exists;
+  }
+
+  private static boolean probeTableColumn(
+      Connection connection, AtomicLong probeCounter, String pragmaSql, String columnName)
+      throws SQLException {
+    probeCounter.incrementAndGet();
     try (var statement = connection.createStatement();
-        var rows = statement.executeQuery("PRAGMA table_info(monster_ground_status)")) {
+        var rows = statement.executeQuery(pragmaSql)) {
       while (rows.next()) {
-        if ("source".equalsIgnoreCase(rows.getString("name"))) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
           return true;
         }
       }

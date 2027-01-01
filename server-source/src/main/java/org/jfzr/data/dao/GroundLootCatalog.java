@@ -7,7 +7,9 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -16,34 +18,209 @@ import java.util.Set;
 import java.util.TreeMap;
 
 final class GroundLootCatalog {
+  static final int MAX_SECTOR_GROUND_LOOT = 512;
+  private static final int STATUS_BATCH_SIZE = 512;
+  private static final String GROUND_BASE_COLUMNS =
+      "id, character_id, run_id, sector_id, npc_serial, item_id, quantity, gold, grade,"
+          + " enhance_level, x, y, z, npc_rank, state";
+
   static List<MonsterLootDao.Ground> ground(MonsterLootDao owner,
       long groundId, String groundKey, String inputGroundKey) {
-    if (!(groundKey != null && inputGroundKey != null)) {
+    if (groundKey == null || inputGroundKey == null) {
       return List.of();
     }
 
-    List entries;
-    try (Connection connection = owner.db.open();
-        PreparedStatement findMonsterGroundLoot =
-            connection.prepareStatement(
-                "SELECT id FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND state='GROUND' ORDER BY id"); ) {
-      findMonsterGroundLoot.setLong(1, groundId);
-      findMonsterGroundLoot.setString(2, groundKey);
-      findMonsterGroundLoot.setString(3, inputGroundKey);
-      ArrayList currentEntries = new ArrayList();
-
-      try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
-        while (rows.next()) {
-          currentEntries.add(load(connection, rows.getLong(1)));
-        }
+    try (Connection connection = owner.db.open()) {
+      boolean withRunSerial = GroundLootPersistence.hasRunSerialColumn(owner.db, connection);
+      List<GroundRow> rows =
+          querySectorGroundRows(connection, groundId, groundKey, inputGroundKey, withRunSerial);
+      if (rows.isEmpty()) {
+        return List.of();
       }
-
-      entries = List.copyOf(currentEntries);
+      List<Long> lootIds = new ArrayList<>(rows.size());
+      for (GroundRow row : rows) {
+        lootIds.add(row.id());
+      }
+      boolean withSource = GroundLootPersistence.hasStatusSourceColumn(owner.db, connection);
+      var valuesByLootId = new HashMap<Long, Map<String, Double>>();
+      var sourcesByLootId = new HashMap<Long, Map<String, String>>();
+      readBatchGroundStatuses(connection, lootIds, withSource, valuesByLootId, sourcesByLootId);
+      return assembleGroundEntries(rows, valuesByLootId, sourcesByLootId);
     } catch (Exception failure) {
       throw new IllegalStateException("Restore current-sector ground loot failed", failure);
     }
-    return entries;
   }
+
+  private static List<GroundRow> querySectorGroundRows(
+      Connection connection,
+      long characterId,
+      String runId,
+      String sectorId,
+      boolean withRunSerial)
+      throws SQLException {
+    String columns = withRunSerial ? GROUND_BASE_COLUMNS + ", run_serial" : GROUND_BASE_COLUMNS;
+    String sql = "SELECT " + columns + " FROM monster_ground_loot"
+        + " WHERE character_id=? AND run_id=? AND sector_id=? AND state='GROUND'"
+        + " ORDER BY id LIMIT ?";
+    var result = new ArrayList<GroundRow>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, runId);
+      query.setString(3, sectorId);
+      query.setInt(4, MAX_SECTOR_GROUND_LOOT);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          result.add(readGroundRowData(rows, withRunSerial));
+        }
+      }
+    }
+    return result;
+  }
+
+  private static GroundRow readGroundRowData(ResultSet rows, boolean withRunSerial)
+      throws SQLException {
+    long id = rows.getLong(1);
+    int runSerial = fallbackRunSerial(id);
+    if (withRunSerial) {
+      int value = rows.getInt(16);
+      if (!rows.wasNull() && value > 0) {
+        runSerial = value;
+      }
+    }
+    return new GroundRow(
+        id,
+        rows.getLong(2),
+        rows.getString(3),
+        rows.getString(4),
+        rows.getInt(5),
+        rows.getString(6),
+        rows.getInt(7),
+        rows.getLong(8),
+        rows.getString(9),
+        rows.getInt(10),
+        rows.getFloat(11),
+        rows.getFloat(12),
+        rows.getFloat(13),
+        rows.getInt(14),
+        rows.getString(15),
+        runSerial);
+  }
+
+  private static void readBatchGroundStatuses(
+      Connection connection,
+      List<Long> lootIds,
+      boolean withSource,
+      Map<Long, Map<String, Double>> valuesByLootId,
+      Map<Long, Map<String, String>> sourcesByLootId)
+      throws SQLException {
+    for (int start = 0; start < lootIds.size(); start += STATUS_BATCH_SIZE) {
+      int end = Math.min(start + STATUS_BATCH_SIZE, lootIds.size());
+      readStatusChunk(connection, lootIds.subList(start, end), withSource,
+          valuesByLootId, sourcesByLootId);
+    }
+  }
+
+  private static void readStatusChunk(
+      Connection connection,
+      List<Long> chunk,
+      boolean withSource,
+      Map<Long, Map<String, Double>> valuesByLootId,
+      Map<Long, Map<String, String>> sourcesByLootId)
+      throws SQLException {
+    String sql = buildBatchStatusSql(chunk.size(), withSource);
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      for (int i = 0; i < chunk.size(); i++) {
+        query.setLong(i + 1, chunk.get(i));
+      }
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          long lootId = rows.getLong(1);
+          String key = rows.getString(2);
+          double value = rows.getDouble(3);
+          String rawSource = withSource ? rows.getString(4) : null;
+          String source = resolveStatusSource(rawSource);
+          valuesByLootId.computeIfAbsent(lootId, unused -> new TreeMap<>()).put(key, value);
+          sourcesByLootId.computeIfAbsent(lootId, unused -> new TreeMap<>()).put(key, source);
+        }
+      }
+    }
+  }
+
+  private static String buildBatchStatusSql(int size, boolean withSource) {
+    String columns = withSource ? "loot_id,status_key,value,source" : "loot_id,status_key,value";
+    var sql = new StringBuilder(64 + size * 2);
+    sql.append("SELECT ").append(columns).append(" FROM monster_ground_status WHERE loot_id IN (");
+    for (int i = 0; i < size; i++) {
+      if (i > 0) {
+        sql.append(',');
+      }
+      sql.append('?');
+    }
+    sql.append(')');
+    return sql.toString();
+  }
+
+  private static List<MonsterLootDao.Ground> assembleGroundEntries(
+      List<GroundRow> rows,
+      Map<Long, Map<String, Double>> valuesByLootId,
+      Map<Long, Map<String, String>> sourcesByLootId) {
+    var entries = new ArrayList<MonsterLootDao.Ground>(rows.size());
+    for (GroundRow row : rows) {
+      Map<String, Double> statuses = valuesByLootId.getOrDefault(row.id(), Map.of());
+      Map<String, String> sources = sourcesByLootId.getOrDefault(row.id(), Map.of());
+      var item = new MonsterLootDao.Item(
+          row.itemId(),
+          row.quantity(),
+          row.gold(),
+          row.grade(),
+          statuses,
+          row.enhanceLevel(),
+          sources);
+      entries.add(new MonsterLootDao.Ground(
+          row.id(),
+          row.characterId(),
+          row.runId(),
+          row.sectorId(),
+          row.npcSerial(),
+          item,
+          row.x(),
+          row.y(),
+          row.z(),
+          row.npcRank(),
+          row.state(),
+          row.runSerial()));
+    }
+    return List.copyOf(entries);
+  }
+
+  private static int fallbackRunSerial(long fallbackId) {
+    return fallbackId > 0L && fallbackId <= MonsterLootDao.MAX_RUN_SERIAL ? (int) fallbackId : 0;
+  }
+
+  private static String resolveStatusSource(String rawSource) {
+    if (rawSource == null || rawSource.isBlank()) {
+      return MonsterLootDao.Item.DEFAULT_STATUS_SOURCE;
+    }
+    return rawSource;
+  }
+
+  private record GroundRow(
+      long id,
+      long characterId,
+      String runId,
+      String sectorId,
+      int npcSerial,
+      String itemId,
+      int quantity,
+      long gold,
+      String grade,
+      int enhanceLevel,
+      float x,
+      float y,
+      float z,
+      int npcRank,
+      String state,
+      int runSerial) {}
 
   static QuestRulesDao.Value npcDefinition(Connection connection, String npcDefinitionKey)
       throws Exception {
