@@ -9,6 +9,8 @@ package org.jfzr.protocol;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,6 +22,7 @@ import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -31,6 +34,8 @@ public final class CombatHandlerExGaugeRegression {
   private static final double PLAYER_MAX_HP = 10000.0;
   private static final double MONSTER_MAX_HP = 50000.0;
   private static final int OPCODE_CHANGE_HP = 59254;
+  private static final int OP_SIMPLE_ACTOR_POS = 43186;
+  private static final long AWAKENING_GAUGE_PER_HIT = 10L;
   private static final double EPS = 1e-9;
 
   public static void main(String[] args) throws Exception {
@@ -65,6 +70,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID)) < EPS,
           "纯怪物打玩家不得增加 EX 能量，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == 0L,
+          "纯怪物打玩家不得增加服务端觉醒槽，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -87,6 +96,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "纯玩家非 EX 打怪应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == AWAKENING_GAUGE_PER_HIT,
+          "纯玩家非 EX 打怪应增加服务端觉醒槽 +10，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -122,6 +135,10 @@ public final class CombatHandlerExGaugeRegression {
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "同包混合仅玩家打怪 1 次应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
       require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == AWAKENING_GAUGE_PER_HIT,
+          "同包混合仅玩家打怪 1 次应增加服务端觉醒槽 +10，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
+      require(
           changeHpTargets.equals(List.of(MONSTER_SERIAL, PLAYER_SERIAL)),
           "包装回调必须保持原有下发帧顺序，实际=" + changeHpTargets);
     } finally {
@@ -149,6 +166,10 @@ public final class CombatHandlerExGaugeRegression {
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - 30.0) < EPS,
           "appliedHits == 0 时已有 EX 能量不得倒扣，实际="
               + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == 0L,
+          "未结算 EX 接触不得增加服务端觉醒槽，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
 
       // 场景 4b：同包内 1 次未结算 EX 接触 + 1 次怪物打玩家（appliedHits == 1, settledPlayerHits == 0 < exHits == 1）。
       long exBeforeMixed = fixture.room.casts.exContactsTaken();
@@ -167,6 +188,10 @@ public final class CombatHandlerExGaugeRegression {
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - 30.0) < EPS,
           "settledPlayerHits < exHits 时 nonExHits 必须归零且不倒扣能量，实际="
               + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == 0L,
+          "未结算 EX 接触与怪物打玩家混合包不得增加服务端觉醒槽，实际="
+              + Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID));
     } finally {
       fixture.close();
     }
@@ -209,11 +234,14 @@ public final class CombatHandlerExGaugeRegression {
   }
 
   private static Fixture createFixture(FormulaTables tables) {
+    Phase8GameplayRouter.clearAwakeningState(CHARACTER_ID);
     EmbeddedChannel channel = new EmbeddedChannel();
     Session session = new Session("combat-ex-gauge-regression", channel, Stage.GAME);
     session.characterId(CHARACTER_ID);
     session.playerSerial(PLAYER_SERIAL);
+    session.identityFrameSent(true);
     session.scenePosition(new float[] {10.0f, 0.0f, 0.0f});
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
     session.lootPosition(MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.lootPosition(UNSETTLED_MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.actorStatusValues(
@@ -228,6 +256,13 @@ public final class CombatHandlerExGaugeRegression {
     StageCombatState room = session.stageRoom().combat();
     room.roleLevel = 1;
     room.damageEngine = new DamageFormulaEngine(tables);
+    Packet movePacket =
+        new Packet(OP_SIMPLE_ACTOR_POS, simpleActorPosBody(PLAYER_SERIAL, 10.0f, 0.0f, 0.0f));
+    room.observeMotion(session, movePacket);
+    room.observeMotion(session, movePacket);
+    require(
+        room.geometry.latestAcceptedPosition(System.nanoTime(), 30_000_000_000L) != null,
+        "夹具必须初始化玩家在 EncounterGeometry 中的合法接受位置");
 
     DamageFormulaEngine.Actor monsterActor =
         new DamageFormulaEngine.Actor(
@@ -269,6 +304,17 @@ public final class CombatHandlerExGaugeRegression {
     Field field = target.getClass().getDeclaredField(name);
     field.setAccessible(true);
     field.set(target, value);
+  }
+
+  private static byte[] simpleActorPosBody(int serial, float x, float y, float z) {
+    byte[] body = new byte[20];
+    ByteBuffer buf = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(0, serial);
+    buf.putFloat(4, x);
+    buf.putFloat(8, y);
+    buf.putFloat(12, z);
+    buf.putInt(16, 0);
+    return body;
   }
 
   private static byte[] buildHitReportPayload(int[][] targetAndAttackerPairs) {
@@ -352,6 +398,7 @@ public final class CombatHandlerExGaugeRegression {
 
   private record Fixture(EmbeddedChannel channel, Session session, StageCombatState room) {
     void close() {
+      Phase8GameplayRouter.clearAwakeningState(CHARACTER_ID);
       channel.finishAndReleaseAll();
     }
   }
