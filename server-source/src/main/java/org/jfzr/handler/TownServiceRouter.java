@@ -15,6 +15,7 @@ import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.feature.DyePointService;
 import org.jfzr.feature.PackageUseService;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.game.EnhanceSync;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
@@ -145,6 +146,8 @@ final class TownServiceRouter {
       clientSession.gate().discard("return village");
     }
     clientSession.leaveStageRoom();
+    var db = (game != null && game.ctx != null) ? game.ctx.database() : null;
+    Phase8GameplayRouter.onSceneLeave(db, clientSession, System.currentTimeMillis());
     clientSession.combatPlayerHp(-1.0);
     clientSession.combatHits(0);
     clientSession.clearWaveAckCounts();

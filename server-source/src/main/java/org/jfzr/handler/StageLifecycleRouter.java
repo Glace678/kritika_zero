@@ -369,6 +369,8 @@ final class StageLifecycleRouter {
         && clientSession.dungeonRunId() == null) {
       clientSession.combatPlayerHp(-1.0);
       clientSession.combatHits(0);
+      Phase8GameplayRouter.onSceneLeave(
+          game.ctx.database(), clientSession, System.currentTimeMillis());
     }
     if (!clientSession.villageEntry()
         || clientSession.dungeonRunId() != null
@@ -395,6 +397,7 @@ final class StageLifecycleRouter {
     clientSession.resetQuestActors();
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
+    Phase8GameplayRouter.clearAwakeningState(clientSession.characterId());
     clientSession.pendingSpawnBodies(null);
     clientSession.monsterDeathOpenedDoor(false);
     StageLoadRouter.clearLoadedMark(clientSession);
