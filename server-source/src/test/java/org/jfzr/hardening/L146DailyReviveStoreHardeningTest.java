@@ -4,11 +4,15 @@
 // 【复核】覆盖合法/非法表名、SQL 注入负载、非法日期输入序列、当日重复刷新阻断、次日正常刷新与遗留损坏日期恢复。
 package org.jfzr.hardening;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.time.LocalDateTime;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 
 public final class L146DailyReviveStoreHardeningTest {
@@ -39,6 +43,8 @@ public final class L146DailyReviveStoreHardeningTest {
           CREATE TABLE game_character(
             id INTEGER PRIMARY KEY,
             account_id INTEGER,
+            gold INTEGER NOT NULL DEFAULT 0,
+            delete_at TEXT,
             revive_stone INTEGER NOT NULL DEFAULT 0,
             revive_stone_daily INTEGER NOT NULL DEFAULT 0,
             revive_stone_pccafe INTEGER NOT NULL DEFAULT 0,
@@ -146,11 +152,17 @@ public final class L146DailyReviveStoreHardeningTest {
         "2026-12-28".equals(readReviveDailyDate(connection, 7)),
         "next valid day must persist canonical ISO date");
     expect(
+        "2026-12-28 06:00:00".equals(owner.dailyTime("game_character", 7)),
+        "next valid day must persist synchronized daily_time");
+    expect(
         owner.refreshDailyRevive(7, 6, " 2026-12-29 ") == 6L,
         "padded next valid day must refresh daily revive");
     expect(
         "2026-12-29".equals(readReviveDailyDate(connection, 7)),
         "padded next valid day must persist normalized ISO date without whitespace");
+    expect(
+        "2026-12-29 06:00:00".equals(owner.dailyTime("game_character", 7)),
+        "padded next valid day must persist synchronized daily_time");
   }
 
   private static void verifyLegacyCorruptedDateRecovery(Connection connection, FeatureDb owner)
@@ -167,6 +179,113 @@ public final class L146DailyReviveStoreHardeningTest {
     expect(
         "2026-12-28".equals(readReviveDailyDate(connection, 8)),
         "recovered legacy row must store canonical ISO date");
+    expect(
+        "2026-12-28 06:00:00".equals(owner.dailyTime("game_character", 8)),
+        "recovered legacy row must synchronize daily_time");
+  }
+
+  private static void verifyDualColumnAndTrimmedMarkers(Connection connection, FeatureDb owner)
+      throws Exception {
+    try (var sql = connection.createStatement()) {
+      sql.execute(
+          "INSERT INTO game_character(id, account_id, revive_stone_daily, revive_daily_date,"
+              + " daily_time) VALUES(9, 77, 1, NULL, '2026-12-27 08:00:00')");
+      sql.execute(
+          "INSERT INTO game_character(id, account_id, revive_stone_daily, revive_daily_date,"
+              + " daily_time) VALUES(10, 77, 2, '2026-12-26', '2026-12-27 08:00:00')");
+      sql.execute(
+          "INSERT INTO game_character(id, account_id, revive_stone_daily, revive_daily_date,"
+              + " daily_time) VALUES(11, 77, 1, ' 2026-12-27 ', NULL)");
+      sql.execute(
+          "INSERT INTO game_character(id, account_id, revive_stone_daily, revive_daily_date,"
+              + " daily_time) VALUES(12, 77, 1, '2026-12-27', '2026-12-28 03:00:00')");
+    }
+
+    expect(
+        owner.refreshDailyRevive(9, 5, "2026-12-27") == 1L,
+        "same-day daily_time with null revive_daily_date must block repeat refresh");
+    expect(
+        readReviveDailyDate(connection, 9) == null,
+        "blocked refresh must keep null revive_daily_date unchanged");
+    expect(
+        owner.refreshDailyRevive(10, 5, "2026-12-27") == 2L,
+        "same-day daily_time with older revive_daily_date must block repeat refresh");
+    expect(
+        "2026-12-26".equals(readReviveDailyDate(connection, 10)),
+        "blocked refresh must keep older revive_daily_date unchanged");
+
+    expect(
+        owner.dailyRevival(11, LocalDateTime.of(2026, 12, 27, 10, 0)) == 1L,
+        "whitespace-padded revive_daily_date must be recognized by dailyRevival");
+    expect(
+        owner.refreshDailyRevive(12, 4, "2026-12-28") == 4L,
+        "daily_time before 06:00 cut belongs to previous business day and must allow refresh");
+    expect(
+        "2026-12-28".equals(readReviveDailyDate(connection, 12))
+            && "2026-12-28 06:00:00".equals(owner.dailyTime("game_character", 12)),
+        "pre-cutover refresh must update both revive_daily_date and daily_time");
+  }
+
+  private static long invokeDailyGrantsWallet(Connection connection, long roleId, int gain)
+      throws Exception {
+    Method wallet =
+        DailyGrants.class.getDeclaredMethod("wallet", Connection.class, long.class, int.class);
+    wallet.setAccessible(true);
+    try {
+      return (Long) wallet.invoke(null, connection, roleId, gain);
+    } catch (InvocationTargetException failure) {
+      if (failure.getCause() instanceof RuntimeException runtime) {
+        throw runtime;
+      }
+      if (failure.getCause() instanceof Exception checked) {
+        throw checked;
+      }
+      throw failure;
+    }
+  }
+
+  private static void verifyWallet64BitBounds(Connection connection, FeatureDb owner)
+      throws Exception {
+    try (var sql = connection.createStatement()) {
+      sql.execute(
+          "INSERT INTO game_character(id, account_id, gold) VALUES(20, 77, 3000000000)");
+      sql.execute(
+          "INSERT INTO game_character(id, account_id, gold) VALUES(21, 77, "
+              + Long.MAX_VALUE
+              + ")");
+    }
+
+    expect(
+        invokeDailyGrantsWallet(connection, 20, 0) == 3_000_000_000L,
+        "64-bit gold wallet must accept zero gain above Integer.MAX_VALUE");
+    expect(
+        invokeDailyGrantsWallet(connection, 20, 500) == 3_000_000_500L,
+        "64-bit gold wallet must add positive gain above Integer.MAX_VALUE");
+    expect(
+        owner.gold(20) == 3_000_000_500L,
+        "persisted 64-bit gold must match returned balance");
+
+    boolean negativeRejected = false;
+    try {
+      invokeDailyGrantsWallet(connection, 20, -1);
+    } catch (IllegalArgumentException expected) {
+      negativeRejected = true;
+    }
+    expect(negativeRejected, "negative gold gain must throw IllegalArgumentException");
+    expect(
+        owner.gold(20) == 3_000_000_500L,
+        "rejected negative gain must not modify persisted gold");
+
+    boolean overflowRejected = false;
+    try {
+      invokeDailyGrantsWallet(connection, 21, 1);
+    } catch (IllegalArgumentException expected) {
+      overflowRejected = true;
+    }
+    expect(overflowRejected, "Long.MAX_VALUE + 1 must throw IllegalArgumentException");
+    expect(
+        owner.gold(21) == Long.MAX_VALUE,
+        "rejected overflow gain must leave Long.MAX_VALUE intact");
   }
 
   public static void main(String[] args) throws Exception {
@@ -179,11 +298,14 @@ public final class L146DailyReviveStoreHardeningTest {
       verifyTableWhitelist(owner);
       verifyFailClosedDateGuard(connection, owner);
       verifyLegacyCorruptedDateRecovery(connection, owner);
+      verifyDualColumnAndTrimmedMarkers(connection, owner);
+      verifyWallet64BitBounds(connection, owner);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(tempDir);
     }
     System.out.println(
-        "PASS L146DailyReviveStoreHardeningTest: table whitelist and fail-closed date guard");
+        "PASS L146DailyReviveStoreHardeningTest: table whitelist, dual-column revive guard,"
+            + " and 64-bit wallet bounds");
   }
 }
