@@ -71,7 +71,7 @@ final class SessionDungeonProgress {
   }
 
   void dungeonRunId(String inputDungeonRunId) {
-    if (!Objects.equals(this.dungeonRunId, inputDungeonRunId)) {
+    if (this.dungeonRunId != null && !Objects.equals(this.dungeonRunId, inputDungeonRunId)) {
       actors.stageRoom().metrics().reset();
       this.clearedSectors.clear();
       this.waveAckCounts.clear();
