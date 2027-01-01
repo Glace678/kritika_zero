@@ -30,6 +30,7 @@ final class P12StockSyncSender {
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
+    private P12StockSaveBridge.CharacterRenameSync characterRename;
     private long equipStatusRefreshTargetId;
 
     void collect(Map<String, Object> overrides) {
@@ -65,6 +66,10 @@ final class P12StockSyncSender {
           instanceof P12StockSaveBridge.VillageTravelSync travel) {
         villageTravel = travel;
       }
+      if (overrides.get(P12StockSaveBridge.CHARACTER_RENAME_SYNC_KEY)
+          instanceof P12StockSaveBridge.CharacterRenameSync rename) {
+        characterRename = rename;
+      }
       collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
     }
 
@@ -91,6 +96,9 @@ final class P12StockSyncSender {
       if (villageTravel != null && context != null && clientSession != null) {
         TownTravelSync.completeVillageTravel(
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
+      }
+      if (characterRename != null && context != null && clientSession != null) {
+        P12CharacterRenameBroadcast.broadcastAfterCommit(context, clientSession, characterRename);
       }
     }
   }

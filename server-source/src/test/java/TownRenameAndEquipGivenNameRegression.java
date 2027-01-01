@@ -3,7 +3,9 @@
 // 【线程模型与不变量】每次运行使用独占临时目录与 Database，所有失败/非法路径必须原子回滚且零脏写。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整改名校验、扣卡顺序或刻名协议偏移后必须运行本回归测试与 P12AllWavesRegression。
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,21 +15,29 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.CharacterAppearanceService;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12TownConvenienceService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.social.community.FriendPushBridge;
 
 public final class TownRenameAndEquipGivenNameRegression {
   private static int assertions;
@@ -56,6 +66,7 @@ public final class TownRenameAndEquipGivenNameRegression {
         testConcurrentUniqueIndexConstraintRollback(fullDb);
         P12WaveRouter.shutdownBatchEngine(fullDb);
       }
+      testOnlineRenamePostCommitBroadcast(tmpDir);
       System.out.println(
           "{\"townRenameAndEquipGivenNameAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
@@ -65,6 +76,13 @@ public final class TownRenameAndEquipGivenNameRegression {
 
   private static void testBindAndUnbindRenameWithRelogin(Database db) throws Exception {
     // Character 1 ("OldHeroA") holds 1 Bind ticket + 2 Unbind tickets.
+    // Verify missing optional tables (pvp_player_channel, mail_currency_meta) do not fail rename.
+    check(queryInt(db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pvp_player_channel'") == 0,
+        "pvp_player_channel absent in minimal town.db");
+    check(queryInt(db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mail_currency_meta'") == 0,
+        "mail_currency_meta absent in minimal town.db");
     // Bind ticket must be consumed first and deleted when stack_count reaches 0.
     Session sessionA = newSession("accA", 1);
     Map<String, Object> res1 =
@@ -692,6 +710,26 @@ public final class TownRenameAndEquipGivenNameRegression {
         "e2_user_reports duplicate conflict deduplicated without unique failure");
     check(queryInt(db, "SELECT COUNT(*) FROM e2_user_reports WHERE target_name='acc_peer'") == 0,
         "e2_user_reports has zero stale old-name rows");
+
+    // Verify the 3 newly added business tables: pvp_player_channel, trade_sessions, mail_currency_meta.
+    check("NewHero".equals(queryString(db, "SELECT player_name FROM pvp_player_channel WHERE character_id=1")),
+        "pvp_player_channel.player_name synced");
+    check("PeerB".equals(queryString(db, "SELECT player_name FROM pvp_player_channel WHERE character_id=2")),
+        "pvp_player_channel other character untouched");
+    check("NewHero".equals(queryString(db, "SELECT target_name FROM trade_sessions WHERE trade_id='tr-hist-1'")),
+        "trade_sessions.target_name synced by partner_id");
+    check("PeerB".equals(queryString(db, "SELECT target_name FROM trade_sessions WHERE trade_id='tr-hist-2'")),
+        "trade_sessions other partner untouched");
+    check("NewHero".equals(queryString(db, "SELECT sender_name FROM mail_currency_meta WHERE mail_id=101")),
+        "mail_currency_meta.sender_name synced by sender_id");
+    check("冒险者协会".equals(queryString(db, "SELECT sender_name FROM mail_currency_meta WHERE mail_id=102")),
+        "mail_currency_meta system sender_id=0 untouched");
+
+    // Audit log tables must NEVER be rewritten.
+    check("acc_peer".equals(queryString(db, "SELECT sender_name FROM chat_audit_log WHERE id=1")),
+        "chat_audit_log.sender_name preserved untouched");
+    check("acc_peer".equals(queryString(db, "SELECT target_name FROM chat_audit_log WHERE id=2")),
+        "chat_audit_log.target_name preserved untouched");
   }
 
   private static void testConcurrentUniqueIndexConstraintRollback(Database db) throws Exception {
@@ -788,6 +826,14 @@ public final class TownRenameAndEquipGivenNameRegression {
                 "CREATE TABLE IF NOT EXISTS p12_betting_round (round_id INTEGER PRIMARY KEY, win_player_name TEXT NOT NULL DEFAULT '')");
             st.execute(
                 "CREATE TABLE IF NOT EXISTS e2_user_reports (report_id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL, target_name TEXT NOT NULL, category INTEGER NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(reporter_id, target_name, category))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS pvp_player_channel (character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', channel_id TEXT NOT NULL DEFAULT 'PVP_CH_1', channel_number INTEGER NOT NULL DEFAULT 1, prev_channel_id TEXT NOT NULL DEFAULT 'PVP_CH_1', updated_at INTEGER NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS trade_sessions (trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, partner_id INTEGER NOT NULL DEFAULT 0, target_name TEXT NOT NULL, status TEXT NOT NULL, first_confirmer_id INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, offer_updated_ms INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS mail_currency_meta (mail_id INTEGER PRIMARY KEY, sender_id INTEGER NOT NULL DEFAULT 0, sender_name TEXT NOT NULL DEFAULT '冒险者协会', dia INTEGER NOT NULL DEFAULT 0, quartz INTEGER NOT NULL DEFAULT 0, mail_kind TEXT NOT NULL DEFAULT 'SYSTEM', claimed_at INTEGER)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS chat_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, sender_char_id INTEGER NOT NULL, sender_name TEXT NOT NULL, target_name TEXT NOT NULL DEFAULT '', message TEXT NOT NULL, design_type TEXT NOT NULL DEFAULT '', delivered_count INTEGER NOT NULL, created_at INTEGER NOT NULL)");
 
             st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) VALUES(1, 1, 0, 'acc_peer', 1, 60, 0, 1000, 0)");
             st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) VALUES(2, 2, 0, 'PeerB', 1, 60, 0, 1000, 0)");
@@ -822,9 +868,561 @@ public final class TownRenameAndEquipGivenNameRegression {
             st.execute("INSERT INTO e2_user_reports(reporter_id, target_name, category, reason, status, created_at) VALUES(2, 'acc_peer', 1, 'spam', 'OPEN', 1000)");
             st.execute("INSERT INTO e2_user_reports(reporter_id, target_name, category, reason, status, created_at) VALUES(3, 'acc_peer', 2, 'dup_old', 'OPEN', 1000)");
             st.execute("INSERT INTO e2_user_reports(reporter_id, target_name, category, reason, status, created_at) VALUES(3, 'NewHero', 2, 'dup_new', 'OPEN', 1000)");
+            st.execute("INSERT INTO pvp_player_channel(character_id, player_name, channel_id, channel_number, prev_channel_id, updated_at) VALUES(1, 'acc_peer', 'PVP_CH_1', 1, 'PVP_CH_1', 1000)");
+            st.execute("INSERT INTO pvp_player_channel(character_id, player_name, channel_id, channel_number, prev_channel_id, updated_at) VALUES(2, 'PeerB', 'PVP_CH_1', 1, 'PVP_CH_1', 1000)");
+            st.execute("INSERT INTO trade_sessions(trade_id, initiator_id, partner_id, target_name, status, first_confirmer_id, version, created_at, updated_at, offer_updated_ms) VALUES('tr-hist-1', 2, 1, 'acc_peer', 'COMMITTED', 2, 2, 1000, 1000, 1000)");
+            st.execute("INSERT INTO trade_sessions(trade_id, initiator_id, partner_id, target_name, status, first_confirmer_id, version, created_at, updated_at, offer_updated_ms) VALUES('tr-hist-2', 1, 2, 'PeerB', 'COMMITTED', 1, 2, 1000, 1000, 1000)");
+            st.execute("INSERT INTO mail_currency_meta(mail_id, sender_id, sender_name, dia, quartz, mail_kind) VALUES(101, 1, 'acc_peer', 10, 0, 'PLAYER')");
+            st.execute("INSERT INTO mail_currency_meta(mail_id, sender_id, sender_name, dia, quartz, mail_kind) VALUES(102, 0, '冒险者协会', 0, 5, 'SYSTEM')");
+            st.execute("INSERT INTO chat_audit_log(id, channel, sender_char_id, sender_name, target_name, message, design_type, delivered_count, created_at) VALUES(1, 'TOWN', 1, 'acc_peer', '', 'hi', '', 1, 1000)");
+            st.execute("INSERT INTO chat_audit_log(id, channel, sender_char_id, sender_name, target_name, message, design_type, delivered_count, created_at) VALUES(2, 'WHISPER', 2, 'PeerB', 'acc_peer', 'hey', '', 1, 1000)");
           }
           return null;
         });
+  }
+
+  private static void testOnlineRenamePostCommitBroadcast(Path tmpDir) throws Exception {
+    Path dbPath = tmpDir.resolve("town-broadcast.db");
+    SoloBalance solo = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    Path realRes = resolveResourceRoot();
+    Path testRes = tmpDir.resolve("broadcast-res");
+    Path formulaDir = testRes.resolve("Common/Script/Formula");
+    Files.createDirectories(formulaDir);
+    try (var stream = Files.list(realRes.resolve("Common/Script/Formula"))) {
+      for (Path p : stream.toList()) {
+        if (Files.isRegularFile(p)) {
+          Files.copy(p, formulaDir.resolve(p.getFileName()),
+              java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+      }
+    }
+    Path dbResDir = testRes.resolve("Common/Database");
+    Files.createDirectories(dbResDir.resolve("Item"));
+    Files.writeString(
+        dbResDir.resolve("Item/AvatarDyeColorInfo.xml"),
+        "<Root><AvatarDyeColorInfo><ColorInfoList>"
+            + "<item><key value=\"0\"/><value value=\"(1.0,1.0,1.0,1.0)\"/></item>"
+            + "</ColorInfoList></AvatarDyeColorInfo></Root>");
+    Files.writeString(
+        dbResDir.resolve("GuildInfo.xml"),
+        "<Root><GuildInfo>"
+            + "<MaxLevel value=\"1\"/>"
+            + "<ConnectionGainGuildXp value=\"1\"/>"
+            + "<SpentFatigueGainGuildXp value=\"1\"/>"
+            + "<SpGainPerLevelUp value=\"1\"/>"
+            + "<XpTable><item value=\"0\"/></XpTable>"
+            + "<Skills><item><Id value=\"GUILD_PASSIVE_0\"/></item></Skills>"
+            + "</GuildInfo></Root>");
+    String resourceRoot = testRes.toAbsolutePath().toString();
+    ServerConfig config =
+        new ServerConfig(
+            "127.0.0.1", 23333, 23332, 23331,
+            dbPath.toString(), resourceRoot, ServerConfig.FrameMode.FRAMED, 4096,
+            "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+            false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+            solo);
+    Database db = new Database(config.databasePath(), solo);
+    GameContext ctx = null;
+    EmbeddedChannel actorCh = new EmbeddedChannel();
+    EmbeddedChannel townPeerCh = new EmbeddedChannel();
+    EmbeddedChannel friendPeerCh = new EmbeddedChannel();
+    EmbeddedChannel guildPeerCh = new EmbeddedChannel();
+    try {
+      db.applySchema();
+      seedBroadcastFixtures(db, resourceRoot);
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+
+      Session actor = registerBroadcastSession(ctx, "acc1", 1, actorCh, "Village_01", true);
+      Session townPeer = registerBroadcastSession(ctx, "acc2", 2, townPeerCh, "Village_01", true);
+      Session friendPeer = registerBroadcastSession(ctx, "acc3", 3, friendPeerCh, "Village_02", true);
+      Session guildPeer = registerBroadcastSession(ctx, "acc4", 4, guildPeerCh, "Village_02", true);
+      check(townPeer.characterId() == 2 && friendPeer.characterId() == 3 && guildPeer.characterId() == 4,
+          "broadcast peer sessions registered");
+
+      RoleBusinessFrames.Scene actorScene =
+          new RoleBusinessFrames.Scene(
+              actor.playerSerial(), 0, 0, "TEAM_PLAYER",
+              10.0F, 0.0F, 20.0F, 1.0F, 0.0F, 0.0F,
+              1.0F, 1.0F, 1.0F, 1, false, true);
+      actor.sceneIdentity(actorScene);
+      actor.scenePosition(new float[] {10.0F, 0.0F, 20.0F});
+      actor.sceneDirection(new float[] {1.0F, 0.0F, 0.0F});
+
+      P12SocialService.setSocialPacketPusher(null);
+      boolean handled =
+          P12WaveRouter.tryHandle(
+              ctx,
+              actor,
+              new Packet(
+                  P12InventoryTransformService.OP_REQUEST_RENAME,
+                  renamePacketBody("FreshHero")));
+      check(handled, "online tryHandle processed 0x9479");
+
+      List<Packet> actorPackets = readOutboundPackets(actorCh);
+      Packet renameReply = requirePacket(actorPackets, 0x36FF);
+      Map<String, Object> replyDecoded =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12InventoryTransformService.OP_REQUEST_RENAME),
+              renameReply.body());
+      check(((Number) replyDecoded.get("Result")).intValue() == 0,
+          "online broadcast rename Result == 0");
+      check("FreshHero".equals(replyDecoded.get("AlterationName")),
+          "online broadcast rename AlterationName == FreshHero");
+      check(hasPacket(actorPackets, 15240), "renaming player received 15240 static info refresh");
+      check(hasPacket(actorPackets, 15724), "renaming player received 15724 dynamic info refresh");
+      check(hasPacket(actorPackets, 32185), "renaming player received 32185 floating guild refresh");
+
+      List<Packet> townPeerPackets = readOutboundPackets(townPeerCh);
+      check(hasPacket(townPeerPackets, 24299),
+          "same-town peer received 24299 (0x5EEB) CreateOtherPlayer refresh");
+      check(hasPacket(townPeerPackets, 32185),
+          "same-town peer received 32185 FloatingUIGuildInfo refresh");
+
+      List<Packet> friendPackets = readOutboundPackets(friendPeerCh);
+      Packet friendPush = requirePacket(friendPackets, FriendPushBridge.OP_S2C_CHANGE_FRIEND_INFO);
+      Map<String, Object> friendDecoded =
+          P12BinaryWireCodec.decodeS2c(FriendPushBridge.OP_S2C_CHANGE_FRIEND_INFO, friendPush.body());
+      check("OldTownHero".equals(friendDecoded.get("FriendName")),
+          "friend push FriendName == oldName (OldTownHero)");
+      check("Rename".equals(friendDecoded.get("ChangeType")),
+          "friend push ChangeType == Rename");
+      check("FreshHero".equals(friendDecoded.get("Value1")),
+          "friend push Value1 == newName (FreshHero)");
+      check(Boolean.TRUE.equals(friendDecoded.get("Value2")),
+          "friend push Value2 == true");
+
+      List<Packet> guildPackets = readOutboundPackets(guildPeerCh);
+      check(hasPacket(guildPackets, 21060), "online guild member received 21060 MyGuild refresh");
+      check(hasPacket(guildPackets, 34327), "online guild member received 34327 MemberList refresh");
+      check(hasPacket(guildPackets, 32185), "online guild member received 32185 FloatingUIGuildInfo refresh");
+
+      // Broadcast failure isolation: throwing SocialPacketPusher must NOT fail or roll back rename.
+      P12SocialService.setSocialPacketPusher(
+          new P12SocialService.SocialPacketPusher() {
+            @Override
+            public void pushToCharacter(int characterId, int opcode, byte[] payload) {
+              throw new RuntimeException("simulated friend push failure");
+            }
+
+            @Override
+            public void pushToAccount(long accountId, int opcode, byte[] payload) {
+              throw new RuntimeException("simulated account push failure");
+            }
+          });
+      boolean handledAfterError =
+          P12WaveRouter.tryHandle(
+              ctx,
+              actor,
+              new Packet(
+                  P12InventoryTransformService.OP_REQUEST_RENAME,
+                  renamePacketBody("SafeAfterFail")));
+      check(handledAfterError, "rename succeeds even when social broadcast throws");
+      List<Packet> actorPackets2 = readOutboundPackets(actorCh);
+      Packet renameReply2 = requirePacket(actorPackets2, 0x36FF);
+      Map<String, Object> replyDecoded2 =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12InventoryTransformService.OP_REQUEST_RENAME),
+              renameReply2.body());
+      check(((Number) replyDecoded2.get("Result")).intValue() == 0,
+          "broadcast failure does not fail rename Result");
+      check("SafeAfterFail".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
+          "broadcast failure does not roll back committed rename");
+    } finally {
+      P12SocialService.setSocialPacketPusher(null);
+      P12WaveRouter.shutdownBatchEngine(db);
+      actorCh.finishAndReleaseAll();
+      townPeerCh.finishAndReleaseAll();
+      friendPeerCh.finishAndReleaseAll();
+      guildPeerCh.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      }
+      db.close();
+    }
+  }
+
+  private static Path resolveResourceRoot() {
+    for (Path candidate :
+        List.of(
+            Path.of("resource-minimal"),
+            Path.of("../resource-minimal"),
+            Path.of("Resource"),
+            Path.of("../Resource"))) {
+      if (Files.isDirectory(candidate.resolve("Common/Script/Formula"))) {
+        return candidate.toAbsolutePath().normalize();
+      }
+    }
+    throw new IllegalStateException("Cannot locate resource-minimal/Common/Script/Formula");
+  }
+
+  private static void seedBroadcastFixtures(Database db, String resourceRoot) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    dao.runAtomic(
+        true,
+        conn -> {
+          P12FriendMentorService.ensureMentorSchema(conn);
+          try (Statement st = conn.createStatement()) {
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS ClassInfo ("
+                    + "row_id INTEGER PRIMARY KEY, ClassType TEXT NOT NULL, Id TEXT NOT NULL, "
+                    + "BaseStatusId TEXT DEFAULT '', ActionListId TEXT DEFAULT 'PC_Warrior', "
+                    + "StageDefaultActionId TEXT DEFAULT 'Stand', "
+                    + "VillageDefaultActionId TEXT DEFAULT 'VillageStand', "
+                    + "DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0, "
+                    + "DefaultQuest TEXT DEFAULT '', Scale REAL DEFAULT 1.0)");
+            st.execute(
+                "INSERT INTO ClassInfo(row_id, ClassType, Id, BaseStatusId, ActionListId, "
+                    + "StageDefaultActionId, VillageDefaultActionId, "
+                    + "DefaultCustomizing_SelectedSkinColorIndex, DefaultQuest, Scale) "
+                    + "VALUES(1, '1', 'WARRIOR', '', 'PC_Warrior', 'Stand', 'VillageStand', 0, '', 1.0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS Skill ("
+                    + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, "
+                    + "IsCatalapisSkill TEXT DEFAULT 'false', src_file TEXT DEFAULT '', "
+                    + "OwnerClassType TEXT DEFAULT '', UsableClassTypeList TEXT DEFAULT '', "
+                    + "SkillDetailInfo_MinLevelToLearn INTEGER DEFAULT 99, "
+                    + "SkillDetailInfo_MaxLevel INTEGER DEFAULT 1, "
+                    + "SkillDetailInfo_SpToLearn INTEGER DEFAULT 1)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_skill ("
+                    + "character_id INTEGER NOT NULL, skill_id TEXT NOT NULL, "
+                    + "level INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, skill_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_equipment ("
+                    + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, "
+                    + "equip_id INTEGER NOT NULL DEFAULT 0, instance_id INTEGER NOT NULL DEFAULT 0, "
+                    + "PRIMARY KEY(character_id, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_fatigue ("
+                    + "character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, "
+                    + "base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS fatigue_rule (id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
+            st.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max) VALUES(1, 70)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS vip_fatigue_rule ("
+                    + "vip_step TEXT, step_level INTEGER, bonus INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "INSERT OR IGNORE INTO vip_fatigue_rule(vip_step, step_level, bonus) VALUES('BRONZE', 1, 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_progression ("
+                    + "character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0, "
+                    + "updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_inventory_expansion ("
+                    + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0, "
+                    + "updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo ("
+                    + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+            st.execute(
+                "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(0, 48, 0, 'GeneralInfo_CN.xml')");
+            st.execute(
+                "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1, 48, 0, 'GeneralInfo_CN.xml')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS role_protocol_inventory_group ("
+                    + "tab_index INTEGER PRIMARY KEY, slot_count INTEGER NOT NULL DEFAULT 0)");
+            for (int t = 0; t < 13; t++) {
+              st.execute("INSERT OR REPLACE INTO role_protocol_inventory_group VALUES(" + t + ", 0)");
+            }
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p4_selected_title ("
+                    + "character_id INTEGER NOT NULL, slot INTEGER NOT NULL, "
+                    + "title_id TEXT NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(character_id, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_quest_title ("
+                    + "character_id INTEGER NOT NULL, oid INTEGER NOT NULL, "
+                    + "title_id TEXT NOT NULL, PRIMARY KEY(character_id, title_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS quest_title_definition ("
+                    + "title_id TEXT PRIMARY KEY, definition_xml TEXT)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS equipment_slot_map ("
+                    + "slot TEXT, equip_tab TEXT, tab_index INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+                    + "inventory_tab TEXT, enabled INTEGER NOT NULL DEFAULT 1, "
+                    + "required_unlock TEXT DEFAULT '', PRIMARY KEY(tab_index, slot_index))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
+                    + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, "
+                    + "name_cn TEXT NOT NULL, evidence TEXT)");
+            st.execute(
+                "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+                    + "(0,'ROLE','EQUIPMENT_TAB','Equip','test'),"
+                    + "(4,'AVATAR','AVATAR_TAB','Avatar','test')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_novice_guild ("
+                    + "character_id INTEGER PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS guild_application ("
+                    + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+                    + "memo TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, "
+                    + "PRIMARY KEY(guild_id, character_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS guild_invitation ("
+                    + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+                    + "inviter_id INTEGER NOT NULL, created_at INTEGER NOT NULL, "
+                    + "PRIMARY KEY(guild_id, character_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS DefaultStatusData ("
+                    + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+            st.execute(
+                "INSERT OR REPLACE INTO DefaultStatusData VALUES"
+                    + "(1,'AttackPower','Float',''),"
+                    + "(2,'CriticalRating','Float',''),"
+                    + "(3,'Strength','Float',''),"
+                    + "(4,'MaxHp','Float',''),"
+                    + "(5,'Defense','Float','')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS account_vip ("
+                    + "account_id INTEGER PRIMARY KEY, vip_point INTEGER DEFAULT 0, membership_expire TEXT)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS vip_level_rule ("
+                    + "level INTEGER PRIMARY KEY, min_point INTEGER, tier TEXT, sub INTEGER)");
+            st.execute("INSERT OR REPLACE INTO vip_level_rule VALUES(0,0,'NONE',0),(1,100,'BRONZE',1)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS vip_effect_status ("
+                    + "vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS vip_scene_step_enum (tier TEXT PRIMARY KEY, wire_value INTEGER)");
+            st.execute("INSERT OR IGNORE INTO vip_scene_step_enum VALUES('NONE',0),('BRONZE',0),('',0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_worn ("
+                    + "character_id INTEGER NOT NULL, tab INTEGER NOT NULL, slot INTEGER NOT NULL, "
+                    + "instance INTEGER NOT NULL UNIQUE, visible INTEGER NOT NULL DEFAULT 1, "
+                    + "PRIMARY KEY(character_id, tab, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_dye ("
+                    + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, "
+                    + "PRIMARY KEY(instance, channel))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_status_revision ("
+                    + "character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_guild_rule ("
+                    + "id INTEGER PRIMARY KEY CHECK(id=1), fatigue INTEGER NOT NULL, "
+                    + "sp INTEGER NOT NULL, skill TEXT NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_guild_level ("
+                    + "level INTEGER PRIMARY KEY, threshold INTEGER NOT NULL UNIQUE)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_guild_skill ("
+                    + "gid INTEGER NOT NULL, skill TEXT NOT NULL, level INTEGER NOT NULL, "
+                    + "expire_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(gid, skill))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_guild_xp ("
+                    + "gid INTEGER PRIMARY KEY, xp INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p3_guild_attendance ("
+                    + "cid INTEGER NOT NULL, day TEXT NOT NULL, PRIMARY KEY(cid, day))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p4_avatar_visibility ("
+                    + "character_id INTEGER, tab INTEGER, slot INTEGER, visible INTEGER, "
+                    + "PRIMARY KEY(character_id, tab, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p4_hidden_equipment ("
+                    + "character_id INTEGER, selector INTEGER, hidden INTEGER, "
+                    + "PRIMARY KEY(character_id, selector))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS tutorial_progress_marker ("
+                    + "tutorial_id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_tutorial_state ("
+                    + "character_id INTEGER, tutorial_id TEXT, PRIMARY KEY(character_id, tutorial_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS ui_tutorial_notice_policy ("
+                    + "tutorial_id TEXT PRIMARY KEY, suppress_notice INTEGER DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS stage_combat_power_setting ("
+                    + "key TEXT PRIMARY KEY, value REAL NOT NULL)");
+            st.execute(
+                "INSERT OR REPLACE INTO stage_combat_power_setting VALUES"
+                    + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+                    + "('primary_step_bonus',0.03),('attack_factor',1.0),"
+                    + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+                    + "('critical_Min',0.0),('critical_Max',6.0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement ("
+                    + "level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+            st.execute("INSERT OR REPLACE INTO stage_combat_power_critical_requirement VALUES(60, 1800.0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS Quest ("
+                    + "row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_quest ("
+                    + "character_id INTEGER, quest_id TEXT, state TEXT, on_notice INTEGER DEFAULT 0, "
+                    + "notice_order INTEGER, PRIMARY KEY(character_id, quest_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS quest_rule_definition ("
+                    + "quest_id TEXT PRIMARY KEY, category TEXT DEFAULT '')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_quest_history ("
+                    + "character_id INTEGER, quest_id TEXT, completed_at TEXT, submitted_at TEXT, "
+                    + "archived_at TEXT, completed_count INTEGER DEFAULT 1, "
+                    + "PRIMARY KEY(character_id, quest_id))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_item_quick_slot ("
+                    + "character_id INTEGER NOT NULL, skill_tab INTEGER NOT NULL DEFAULT 0, "
+                    + "slot INTEGER NOT NULL, item_id TEXT NOT NULL, "
+                    + "PRIMARY KEY(character_id, skill_tab, slot))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_quick_slot_state ("
+                    + "character_id INTEGER PRIMARY KEY, initialized INTEGER NOT NULL DEFAULT 1, "
+                    + "manually_changed INTEGER NOT NULL DEFAULT 0)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat ("
+                    + "character_id INTEGER, status_key TEXT, value REAL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_quest_equip_unlock ("
+                    + "character_id INTEGER NOT NULL, equip_part TEXT NOT NULL, "
+                    + "PRIMARY KEY(character_id, equip_part))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS quest_equip_part_enum ("
+                    + "name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS ItemInfo ("
+                    + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT, "
+                    + "ItemLevel TEXT DEFAULT '1', EquipInfo_MaxDurability REAL DEFAULT 100.0, "
+                    + "EquipInfo_Identified TEXT DEFAULT 'true', EquipInfo_Status_key TEXT DEFAULT '', "
+                    + "EquipInfo_Status_value TEXT DEFAULT '', EquipInfo_SpecificIdentifyTableId TEXT DEFAULT '', "
+                    + "Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1, "
+                    + "MaxPossessionLimit INTEGER DEFAULT 0, src_file TEXT DEFAULT '', "
+                    + "EquipInfo_BaseStatusId TEXT DEFAULT '', EquipInfo_PetInfoId TEXT DEFAULT '', "
+                    + "EquipInfo_EquipmentSetInfoId TEXT DEFAULT '')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS character_inventory ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                    + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+                    + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0, "
+                    + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, "
+                    + "grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100, "
+                    + "stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, "
+                    + "enhance_level INTEGER NOT NULL DEFAULT 0, option_choice TEXT DEFAULT '', "
+                    + "tab INTEGER NOT NULL DEFAULT 0)");
+            for (String alterSql :
+                List.of(
+                    "ALTER TABLE game_character ADD COLUMN revive_stone INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE game_character ADD COLUMN revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE game_character ADD COLUMN revive_stone_pccafe INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE game_character ADD COLUMN daily_time TEXT DEFAULT ''",
+                    "ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT DEFAULT ''")) {
+              try {
+                st.execute(alterSql);
+              } catch (Exception ignored) {
+                // Column already exists in schema.
+              }
+            }
+            st.execute("INSERT INTO account(id, login, password_hash) VALUES(1, 'acc1', 'h1')");
+            st.execute("INSERT INTO account(id, login, password_hash) VALUES(2, 'acc2', 'h2')");
+            st.execute("INSERT INTO account(id, login, password_hash) VALUES(3, 'acc3', 'h3')");
+            st.execute("INSERT INTO account(id, login, password_hash) VALUES(4, 'acc4', 'h4')");
+            st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) VALUES(1, 1, 0, 'OldTownHero', 1, 60, 0, 1000, 0)");
+            st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) VALUES(2, 2, 0, 'TownWatcher', 1, 60, 0, 1000, 0)");
+            st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) VALUES(3, 3, 0, 'FriendWatcher', 1, 60, 0, 1000, 0)");
+            st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) VALUES(4, 4, 0, 'GuildWatcher', 1, 60, 0, 1000, 0)");
+            for (int cid = 1; cid <= 4; cid++) {
+              st.execute("INSERT OR REPLACE INTO character_fatigue VALUES(" + cid + ", '2026-01-01', 0, 0)");
+              st.execute("INSERT OR REPLACE INTO character_progression(character_id, skill_points) VALUES(" + cid + ", 0)");
+            }
+            st.execute("INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) VALUES(1, 1, 10, 0, 9001, 0, 'CN_Ticket_Rename_Character_01_Bind', 1, 1, 0, 0)");
+            st.execute("INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) VALUES(2, 1, 11, 1, 9002, 0, 'CN_Ticket_Rename_Character_01', 2, 1, 0, 0)");
+            // Mutual friend between char 1 (OldTownHero) and char 3 (FriendWatcher)
+            st.execute("INSERT INTO p12_friend_relation(character_id, target_name, relation_type, memo, updated_at) VALUES(1, 'FriendWatcher', 'FRIEND', '', 1000)");
+            st.execute("INSERT INTO p12_friend_relation(character_id, target_name, relation_type, memo, updated_at) VALUES(3, 'OldTownHero', 'FRIEND', '', 1000)");
+            st.execute("CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+            st.execute("INSERT OR REPLACE INTO guild_rule VALUES('novice_leave_level','20','test'),('novice_join_level','1','test')");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id TEXT NOT NULL UNIQUE,"
+                    + "promotion TEXT NOT NULL DEFAULT '',master_character_id INTEGER,level INTEGER NOT NULL DEFAULT 1,"
+                    + "capacity INTEGER NOT NULL,novice INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,"
+                    + "notice_title TEXT NOT NULL DEFAULT '',notice_content TEXT NOT NULL DEFAULT '',"
+                    + "notice_writer TEXT NOT NULL DEFAULT '',notice_time INTEGER NOT NULL DEFAULT 0,"
+                    + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,"
+                    + "grade TEXT NOT NULL,memo TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',"
+                    + "contribution INTEGER NOT NULL DEFAULT 0,coin INTEGER NOT NULL DEFAULT 0,joined_at INTEGER NOT NULL)");
+            st.execute(
+                "INSERT INTO game_guild(id, guild_id, promotion, master_character_id, level, capacity, novice, hidden, notice_writer) "
+                    + "VALUES(1, 'SkyGuild', 'Welcome', 1, 1, 30, 0, 0, 'OldTownHero')");
+            st.execute(
+                "INSERT INTO guild_member(character_id, guild_id, grade, title, memo, joined_at) "
+                    + "VALUES(1, 1, 'MASTER', '', '', 1000)");
+            st.execute(
+                "INSERT INTO guild_member(character_id, guild_id, grade, title, memo, joined_at) "
+                    + "VALUES(4, 1, 'NORMAL', '', '', 1000)");
+          }
+          return null;
+        });
+    org.jfzr.data.RoleProtocolMigration.apply(db, resourceRoot);
+  }
+
+  private static Session registerBroadcastSession(
+      GameContext ctx,
+      String account,
+      int characterId,
+      EmbeddedChannel channel,
+      String stage,
+      boolean inTown) {
+    Session s = newOnlineSession(account, characterId, channel, inTown, 100.0);
+    s.accountId(characterId);
+    s.currentStage(stage);
+    s.identityFrameSent(true);
+    ctx.sessions().add(s);
+    ctx.sessions().claimAccountOwnership(s);
+    return s;
+  }
+
+  private static List<Packet> readOutboundPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    for (Object msg = ch.readOutbound(); msg != null; msg = ch.readOutbound()) {
+      if (msg instanceof Packet p) {
+        out.add(p);
+      } else if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int frameLen = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            if (frameLen < FrameCodec.HEADER_LEN || pos + frameLen > raw.length) {
+              break;
+            }
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            byte[] body = new byte[frameLen - FrameCodec.HEADER_LEN];
+            System.arraycopy(raw, pos + FrameCodec.HEADER_LEN, body, 0, body.length);
+            out.add(new Packet(op, body));
+            pos += frameLen;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  private static boolean hasPacket(List<Packet> packets, int opcode) {
+    for (Packet p : packets) {
+      if (p.opcode() == opcode) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Packet requirePacket(List<Packet> packets, int opcode) {
+    for (Packet p : packets) {
+      if (p.opcode() == opcode) {
+        return p;
+      }
+    }
+    throw new AssertionError(
+        "missing outbound packet opcode=" + opcode
+            + " actual=" + packets.stream().map(Packet::opcode).toList());
   }
 
   private static Session newSession(String account, int characterId) {

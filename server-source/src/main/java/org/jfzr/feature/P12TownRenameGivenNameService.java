@@ -68,6 +68,8 @@ final class P12TownRenameGivenNameService {
 
   private record EquipGivenNameRequest(int serial, String givenName) {}
 
+  private record RenameTxResult(InventorySlotSync syncedSlot, String oldName, String newName) {}
+
   private P12TownRenameGivenNameService() {}
 
   public static void handleCharacterRename(
@@ -97,11 +99,18 @@ final class P12TownRenameGivenNameService {
       return;
     }
     try {
-      InventorySlotSync syncedSlot =
+      RenameTxResult renameResult =
           stateDao.runAtomic(true, conn -> executeRenameTx(conn, characterId, requestedName));
       overrides.put("Result", 0);
-      if (syncedSlot != null) {
-        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(syncedSlot));
+      if (renameResult.syncedSlot() != null) {
+        overrides.put(
+            P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(renameResult.syncedSlot()));
+      }
+      if (clientSession != null && !clientSession.isRevoked()) {
+        overrides.put(
+            P12StockSaveBridge.CHARACTER_RENAME_SYNC_KEY,
+            new P12StockSaveBridge.CharacterRenameSync(
+                characterId, renameResult.oldName(), renameResult.newName()));
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapRejectionCode(rejected.getMessage()));
@@ -228,7 +237,7 @@ final class P12TownRenameGivenNameService {
     return true;
   }
 
-  private static InventorySlotSync executeRenameTx(
+  private static RenameTxResult executeRenameTx(
       Connection conn, int characterId, String newName) throws SQLException {
     String oldName = requireActiveCharacterName(conn, characterId);
     if (newName.equals(oldName)) {
@@ -250,7 +259,7 @@ final class P12TownRenameGivenNameService {
     InventorySlotSync syncedSlot = consumeRenameTicket(conn, characterId);
     updateCharacterName(conn, characterId, newName);
     syncNameReferencedTables(conn, characterId, oldName, newName, System.currentTimeMillis());
-    return syncedSlot;
+    return new RenameTxResult(syncedSlot, oldName, newName);
   }
 
   private static String requireActiveCharacterName(Connection conn, int characterId)
