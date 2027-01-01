@@ -1854,13 +1854,8 @@ public final class RaidInstanceService {
     String terminalState = null;
     RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextOnlineMember(conn, active);
     if (next == null) {
-      if ("IN_PROGRESS".equals(detail.state())) {
-        RaidInstanceStore.failRaidInTx(conn, active, now);
-        terminalState = "FAILED";
-      } else {
-        RaidInstanceStore.disbandRaid(conn, active, now);
-        terminalState = "DISBANDED";
-      }
+      RaidInstanceStore.disbandRaid(conn, active, now);
+      terminalState = "DISBANDED";
     } else if (leaderRemoved) {
       RaidInstanceStore.transferLeader(conn, active, next, now);
       newLeaderId = next.characterId();
@@ -2169,6 +2164,18 @@ public final class RaidInstanceService {
     }
   }
 
+  private static int resolveAuthorizedActiveRaid(
+      Connection conn, int characterId, int requestedSerial) throws SQLException {
+    int active = RaidInstanceStore.findActiveRaid(conn, characterId);
+    if (active <= 0) {
+      return 0;
+    }
+    if (requestedSerial > 0 && requestedSerial != active) {
+      return 0;
+    }
+    return active;
+  }
+
   private static void handleLifecycleOpcode(
       P12WaveStateDao dao, int characterId, int op, byte[] body, Map<String, Object> overrides) {
     RaidWire.SerialReq req = RaidWire.decodeOptionalSerial(body);
@@ -2185,9 +2192,16 @@ public final class RaidInstanceService {
       if (!hasRaidTable(conn)) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "Raid table not initialized");
       }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (active <= 0 && op == OP_UPDATE_STAGE_STATE) {
-        active = RaidInstanceStore.findLatestStageReadableRaid(conn, characterId);
+      int active;
+      if (op == OP_UPDATE_STAGE_STATE) {
+        active = req.raidSerial() > 0
+            ? req.raidSerial()
+            : RaidInstanceStore.findActiveRaid(conn, characterId);
+        if (active <= 0) {
+          active = RaidInstanceStore.findLatestStageReadableRaid(conn, characterId);
+        }
+      } else {
+        active = resolveAuthorizedActiveRaid(conn, characterId, req.raidSerial());
       }
       if (active <= 0) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "No active raid found");
@@ -2516,7 +2530,7 @@ public final class RaidInstanceService {
       if (!hasRaidTable(conn)) {
         return false;
       }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
+      int active = resolveAuthorizedActiveRaid(conn, characterId, req.raidSerial());
       if (active <= 0) {
         return false;
       }
@@ -2577,7 +2591,7 @@ public final class RaidInstanceService {
       if (!hasRaidTable(conn)) {
         return 0L;
       }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
+      int active = resolveAuthorizedActiveRaid(conn, characterId, req.raidSerial());
       if (active <= 0) {
         return 0L;
       }
@@ -2750,7 +2764,7 @@ public final class RaidInstanceService {
           if (!hasRaidTable(conn)) {
             return RaidActionResult.fail(0, COND_INVALID_STATE, "Raid table unavailable");
           }
-          int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
+          int active = resolveAuthorizedActiveRaid(conn, characterId, req.raidSerial());
           RaidInstanceStore.RaidDetail detail = active > 0 ? RaidInstanceStore.loadRaidDetail(conn, active) : null;
           if (detail == null || detail.leaderId() != characterId || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || SoloRaidDirector.normalizeRegionId(detail.regionId()) == null) {
             return RaidActionResult.fail(Math.max(0, active), COND_INVALID_STATE, "Raid is not recruiting");
@@ -2845,8 +2859,7 @@ public final class RaidInstanceService {
           if (!hasRaidTable(conn)) {
             return RaidActionResult.fail(0, COND_INVALID_STATE, "Raid table unavailable");
           }
-          int raidSerial = req.raidSerial() > 0
-              ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
+          int raidSerial = resolveAuthorizedActiveRaid(conn, characterId, req.raidSerial());
           if (raidSerial <= 0) {
             return RaidActionResult.fail(0, COND_INVALID_STATE, "Active raid not found");
           }

@@ -38,12 +38,13 @@ public final class RaidValidationRetryLeaveRegression {
       testRaidFailResetLeaveDisconnectAndRetry(dao);
       testUnifiedLastMemberLeaveSemantics(dao);
       testTerminalStateGuardsRetryCleanupAndDelayedStart(dao);
+      testDepartedLeaderCannotGhostRetryOrFail(dao);
     } finally {
       Files.deleteIfExists(dbWithProfile);
       Files.deleteIfExists(dbMinimal);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 6 suites passed)");
+    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 8 suites passed)");
   }
 
   private static void seedProfileTables(P12WaveStateDao dao) throws Exception {
@@ -60,7 +61,8 @@ public final class RaidValidationRetryLeaveRegression {
       // 105: qualified mate (lvl 65, cp 18000); 106: qualified mate 2 (lvl 68, cp 22000)
       st.execute("INSERT INTO game_character(id, level) VALUES"
           + "(101,70),(102,45),(103,70),(104,70),(105,65),(106,68),"
-          + "(201,70),(202,70),(203,70),(301,70),(302,70),(303,70),(401,70),(402,70),(403,70)");
+          + "(201,70),(202,70),(203,70),(301,70),(302,70),(303,70),"
+          + "(401,70),(402,70),(403,70),(501,70),(502,70),(503,70)");
       st.execute("INSERT INTO rank_combat_power VALUES"
           + "(101,'QualLead',1,70,'G',25000,1),"
           + "(102,'LowLvl',1,45,'G',25000,1),"
@@ -75,7 +77,10 @@ public final class RaidValidationRetryLeaveRegression {
           + "(303,'FailMate2',3,70,'G',30000,1),"
           + "(401,'LeaveProg',1,70,'G',30000,1),"
           + "(402,'LeaveRec',1,70,'G',30000,1),"
-          + "(403,'LeaveTwo',2,70,'G',30000,1)");
+          + "(403,'LeaveTwo',2,70,'G',30000,1),"
+          + "(501,'GhostLead',1,70,'G',30000,1),"
+          + "(502,'GhostMate',2,70,'G',30000,1),"
+          + "(503,'GhostOther',3,70,'G',30000,1)");
     }
   }
 
@@ -399,14 +404,14 @@ public final class RaidValidationRetryLeaveRegression {
 
   private static void testUnifiedLastMemberLeaveSemantics(P12WaveStateDao dao) throws Exception {
     String wk = RaidInstanceService.weekKey(Instant.now());
-    // 1) IN_PROGRESS last member OP_LEAVE_RAID -> FAILED, is_recruit=0 (matches onDisconnect)
+    // 1) IN_PROGRESS last member OP_LEAVE_RAID -> DISBANDED, is_recruit=0
     int progRaid = RaidInstanceService.createRaid(dao, 401, 401L, "LeaveProg", "ProgLeave", "PROG_L", 2);
     check(RaidInstanceService.startRaid(dao, progRaid, 401, wk), "progLeave started");
     check(Integer.valueOf(0).equals(
         sendSimpleOp(dao, 401, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
         "IN_PROGRESS last member OP_LEAVE_RAID succeeded");
-    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + progRaid)),
-        "IN_PROGRESS last member leave sets FAILED");
+    check("DISBANDED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + progRaid)),
+        "IN_PROGRESS last member leave sets DISBANDED");
     check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + progRaid) == 0,
         "IN_PROGRESS last member leave sets is_recruit=0");
 
@@ -519,6 +524,181 @@ public final class RaidValidationRetryLeaveRegression {
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + guardRaid
         + " AND (is_delayed<>0 OR logout_time_ms<>0)") == 0,
         "retry cleared is_delayed and logout_time_ms");
+  }
+
+  private static void testDepartedLeaderCannotGhostRetryOrFail(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    // 1) IN_PROGRESS 单人团本最后成员离队 -> DISBANDED, is_recruit=0, 0 成员, 公开列表不返回
+    int soloRaid = RaidInstanceService.createRaid(
+        dao, 501, 501L, "GhostLead", "SoloDisband", "GHOST_SOLO", 2);
+    check(RaidInstanceService.startRaid(dao, soloRaid, 501, wk), "soloRaid started");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
+        "solo IN_PROGRESS leader OP_LEAVE_RAID succeeded");
+    check("DISBANDED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + soloRaid)),
+        "solo IN_PROGRESS leave transitions to DISBANDED");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + soloRaid) == 0,
+        "solo IN_PROGRESS leave sets is_recruit=0");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + soloRaid) == 0,
+        "solo IN_PROGRESS leave empties raid_member");
+    try (Connection conn = dao.database().open()) {
+      boolean foundInList = RaidInstanceStore.listRaidDetailsReadOnly(conn, "GHOST_SOLO", 0, 50)
+          .stream().anyMatch(d -> d.raidSerial() == soloRaid);
+      check(!foundInList, "DISBANDED empty raid excluded from listRaidDetailsReadOnly");
+    }
+
+    // 2) 离队前队长创建新团后，携旧 raidSerial 调用生命周期与管理操作全部被拒绝，且不影响新团
+    int newRaid = RaidInstanceService.createRaid(
+        dao, 501, 501L, "GhostLead", "NewRoom", "GHOST_NEW", 2);
+    check(newRaid > 0 && newRaid != soloRaid, "departed leader created newRaid");
+    Map<String, Object> oldStart = sendSerialOp(dao, 501, RaidInstanceService.OP_START_RAID, soloRaid);
+    check(Integer.valueOf(1).equals(oldStart.get("Result")), "old raidSerial OP_START_RAID rejected");
+    Map<String, Object> oldFail = sendSerialOp(dao, 501, RaidInstanceService.OP_RAID_FAIL, soloRaid);
+    check(Boolean.FALSE.equals(oldFail.get("IsSuccess")), "old raidSerial OP_RAID_FAIL rejected");
+    Map<String, Object> oldInvite = sendTargetWithSerialOp(
+        dao, 501, RaidInstanceService.OP_INVITE_REQUESTER, 502L, soloRaid);
+    check(Integer.valueOf(1).equals(oldInvite.get("Result")), "old raidSerial OP_INVITE_REQUESTER rejected");
+    Map<String, Object> oldAnswerJoin = sendAnswerJoinWithSerial(dao, 501, soloRaid, 502L, 1);
+    check(Integer.valueOf(1).equals(oldAnswerJoin.get("Result")), "old raidSerial OP_ANSWER_JOIN rejected");
+    Map<String, Object> oldKick = sendTargetWithSerialOp(
+        dao, 501, RaidInstanceService.OP_KICK_MEMBER, 502L, soloRaid);
+    check(Integer.valueOf(1).equals(oldKick.get("Result")), "old raidSerial OP_KICK_MEMBER rejected");
+    Map<String, Object> oldChangeLeader = sendTargetWithSerialOp(
+        dao, 501, RaidInstanceService.OP_CHANGE_LEADER, 502L, soloRaid);
+    check(Integer.valueOf(1).equals(oldChangeLeader.get("Result")), "old raidSerial OP_CHANGE_LEADER rejected");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + newRaid)),
+        "newRaid state unaffected by rejected old-serial calls");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + newRaid) == 1,
+        "newRaid is_recruit unaffected");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
+        "501 left newRaid cleanly");
+
+    // 3) 手工构造历史存量 0 成员 FAILED 团本（leader_id 指向已离队角色 501）
+    int legacyRaid = RaidInstanceService.createRaid(
+        dao, 501, 501L, "GhostLead", "LegacyFailed", "GHOST_LEG", 2);
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM raid_member WHERE raid_serial=" + legacyRaid);
+      st.execute("UPDATE raid_instance SET state='FAILED', is_recruit=0 WHERE raid_serial=" + legacyRaid);
+    }
+    check(!RaidInstanceService.retryFailedRaid(dao, legacyRaid, 501),
+        "direct retryFailedRaid rejected for 0-member legacy FAILED raid");
+    Map<String, Object> legacyStart = sendSerialOp(dao, 501, RaidInstanceService.OP_START_RAID, legacyRaid);
+    check(Integer.valueOf(1).equals(legacyStart.get("Result")),
+        "OP_START_RAID rejected for 0-member legacy FAILED raid");
+    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + legacyRaid)),
+        "legacy 0-member raid remains FAILED");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + legacyRaid) == 0,
+        "legacy 0-member raid keeps is_recruit=0");
+
+    // 4) 手工构造他人已在团但 leader_id 指向非成员的异常团本
+    int abnormalRaid = RaidInstanceService.createRaid(
+        dao, 501, 501L, "GhostLead", "AbnormalRoom", "GHOST_ABN", 2);
+    check(RaidInstanceService.joinRaid(dao, abnormalRaid, 502, 502L, "GhostMate", 2, wk),
+        "502 joined abnormalRaid");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM raid_member WHERE raid_serial=" + abnormalRaid + " AND character_id=501");
+    }
+    check(!RaidInstanceService.failRaid(dao, abnormalRaid, 501),
+        "direct failRaid rejected for non-member leader");
+    Map<String, Object> abnormalFail = sendSerialOp(dao, 501, RaidInstanceService.OP_RAID_FAIL, abnormalRaid);
+    check(Boolean.FALSE.equals(abnormalFail.get("IsSuccess")),
+        "OP_RAID_FAIL rejected for non-member leader");
+    check(!RaidInstanceService.startRaidWithPolicy(
+            dao, abnormalRaid, 501, wk, RaidInstanceService.StartRaidPolicy.LEGACY).success(),
+        "startRaidWithPolicy(LEGACY) rejected for non-member leader");
+    check(!RaidInstanceService.startRaidWithPolicy(
+            dao, abnormalRaid, 501, wk, RaidInstanceService.StartRaidPolicy.STRICT).success(),
+        "startRaidWithPolicy(STRICT) rejected for non-member leader");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 502, RaidInstanceService.OP_LEAVE_RAID).get("Result")),
+        "502 left abnormalRaid cleanly");
+
+    // 5) 正常 2 人以上团本：在团队长 OP_RAID_FAIL 后通过 OP_START_RAID / OP_EDIT_RAID / retryFailedRaid 正常重试与开团
+    int normalRaid = RaidInstanceService.createRaid(
+        dao, 501, 501L, "GhostLead", "NormalRetry", "GHOST_OK", 2);
+    check(RaidInstanceService.joinRaid(dao, normalRaid, 502, 502L, "GhostMate", 2, wk),
+        "502 joined normalRaid");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 502, RaidInstanceService.OP_CHANGE_READY).get("Result")),
+        "502 ready");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 502, RaidInstanceService.OP_JOIN_WAITING).get("Result")),
+        "502 in waiting village");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_START_RAID).get("Result")),
+        "normalRaid started");
+    check(Boolean.TRUE.equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "normalRaid failed by active leader");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_START_RAID).get("Result")),
+        "active leader retried via OP_START_RAID");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + normalRaid)),
+        "OP_START_RAID retry returned to RECRUITING");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + normalRaid) == 1,
+        "OP_START_RAID retry restored is_recruit=1");
+
+    check(Boolean.TRUE.equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "normalRaid failed second time");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_EDIT_RAID).get("Result")),
+        "active leader retried via OP_EDIT_RAID");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + normalRaid)),
+        "OP_EDIT_RAID retry returned to RECRUITING");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + normalRaid) == 1,
+        "OP_EDIT_RAID retry restored is_recruit=1");
+
+    check(Boolean.TRUE.equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "normalRaid failed third time");
+    check(RaidInstanceService.retryFailedRaid(dao, normalRaid, 501),
+        "active leader retried via retryFailedRaid API");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + normalRaid)),
+        "retryFailedRaid returned to RECRUITING");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + normalRaid) == 1,
+        "retryFailedRaid restored is_recruit=1");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 502, RaidInstanceService.OP_CHANGE_READY).get("Result")),
+        "502 ready after retry");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 502, RaidInstanceService.OP_JOIN_WAITING).get("Result")),
+        "502 in waiting village after retry");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 501, RaidInstanceService.OP_START_RAID).get("Result")),
+        "normalRaid restarted after retry and ready");
+  }
+
+  private static Map<String, Object> sendSerialOp(
+      P12WaveStateDao dao, int characterId, int opcode, int raidSerial) {
+    PacketWriter pw = new PacketWriter();
+    pw.u32(raidSerial);
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, characterId, null, new Packet(opcode, pw.toByteArray()), ov);
+    return ov;
+  }
+
+  private static Map<String, Object> sendTargetWithSerialOp(
+      P12WaveStateDao dao, int characterId, int opcode, long targetOid, int raidSerial) {
+    PacketWriter pw = new PacketWriter();
+    pw.u64(targetOid);
+    pw.u32(raidSerial);
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, characterId, null, new Packet(opcode, pw.toByteArray()), ov);
+    return ov;
+  }
+
+  private static Map<String, Object> sendAnswerJoinWithSerial(
+      P12WaveStateDao dao, int leaderId, int raidSerial, long targetOid, int answerType) {
+    PacketWriter pw = new PacketWriter();
+    pw.u32(raidSerial);
+    pw.u64(targetOid);
+    pw.u32(answerType);
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, leaderId, null, new Packet(RaidInstanceService.OP_ANSWER_JOIN, pw.toByteArray()), ov);
+    return ov;
   }
 
   private static Map<String, Object> sendCreateRaid(

@@ -362,7 +362,8 @@ final class RaidInstanceStore {
       }
     }
     String normalizedRegion = SoloRaidDirector.normalizeRegionId(region);
-    if (leaderId != actorId || !"RECRUITING".equals(state) || normalizedRegion == null) {
+    if (leaderId != actorId || !"RECRUITING".equals(state) || normalizedRegion == null
+        || !isMember(conn, raidSerial, actorId)) {
       return RaidInstanceService.RaidActionResult.fail(
           raidSerial, RaidInstanceService.COND_INVALID_STATE,
           "Only leader can start a RECRUITING raid");
@@ -510,11 +511,14 @@ final class RaidInstanceStore {
   static boolean failRaidByLeader(Connection conn, int raidSerial, int actorId, long now)
       throws SQLException {
     String sql = "UPDATE raid_instance SET state='FAILED', is_recruit=0, updated_at=? "
-        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
+        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS') "
+        + "AND EXISTS (SELECT 1 FROM raid_member m WHERE m.raid_serial=raid_instance.raid_serial "
+        + "AND m.character_id=?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, now);
       ps.setInt(2, raidSerial);
       ps.setInt(3, actorId);
+      ps.setInt(4, actorId);
       if (ps.executeUpdate() != 1) {
         return false;
       }
@@ -538,11 +542,14 @@ final class RaidInstanceStore {
   static boolean retryFailedRaid(Connection conn, int raidSerial, int leaderId, long now)
       throws SQLException {
     String sql = "UPDATE raid_instance SET state='RECRUITING', current_phase=0, progress_point=0, "
-        + "is_recruit=1, updated_at=? WHERE raid_serial=? AND leader_id=? AND state='FAILED'";
+        + "is_recruit=1, updated_at=? WHERE raid_serial=? AND leader_id=? AND state='FAILED' "
+        + "AND EXISTS (SELECT 1 FROM raid_member m WHERE m.raid_serial=raid_instance.raid_serial "
+        + "AND m.character_id=?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, now);
       ps.setInt(2, raidSerial);
       ps.setInt(3, leaderId);
+      ps.setInt(4, leaderId);
       if (ps.executeUpdate() != 1) {
         return false;
       }
@@ -700,9 +707,9 @@ final class RaidInstanceStore {
     pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
     NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next == null) {
-      if ("IN_PROGRESS".equals(info.state())) {
-        failRaidInTx(conn, raidSerial, now);
-      } else if ("RECRUITING".equals(info.state()) || "FAILED".equals(info.state())) {
+      if ("IN_PROGRESS".equals(info.state())
+          || "RECRUITING".equals(info.state())
+          || "FAILED".equals(info.state())) {
         disbandRaid(conn, raidSerial, now);
       }
       return;
@@ -714,10 +721,14 @@ final class RaidInstanceStore {
 
   private static boolean isLeader(Connection conn, int raidSerial, int characterId)
       throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT 1 FROM raid_instance WHERE raid_serial=? AND leader_id=?")) {
+    String sql = "SELECT 1 FROM raid_instance r "
+        + "WHERE r.raid_serial=? AND r.leader_id=? "
+        + "AND EXISTS (SELECT 1 FROM raid_member m WHERE m.raid_serial=r.raid_serial "
+        + "AND m.character_id=?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       ps.setInt(2, characterId);
+      ps.setInt(3, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
@@ -731,12 +742,7 @@ final class RaidInstanceStore {
       transferLeader(conn, raidSerial, next, now);
       return;
     }
-    RaidStateInfo info = loadRaidStateInfo(conn, raidSerial);
-    if (info != null && "IN_PROGRESS".equals(info.state())) {
-      failRaidInTx(conn, raidSerial, now);
-    } else {
-      disbandRaid(conn, raidSerial, now);
-    }
+    disbandRaid(conn, raidSerial, now);
   }
 
   record RaidStateInfo(String state, int leaderId) {}
@@ -1164,7 +1170,8 @@ final class RaidInstanceStore {
       throws SQLException {
     RaidStateInfo stateInfo = loadRaidStateInfo(conn, raidSerial);
     if (stateInfo == null || stateInfo.leaderId() != actorLeaderId
-        || (!"RECRUITING".equals(stateInfo.state()) && !"IN_PROGRESS".equals(stateInfo.state()))) {
+        || (!"RECRUITING".equals(stateInfo.state()) && !"IN_PROGRESS".equals(stateInfo.state()))
+        || !isMember(conn, raidSerial, actorLeaderId)) {
       return 0L;
     }
     String sql = "SELECT character_id, account_id FROM raid_member WHERE raid_serial=? "
@@ -1259,11 +1266,7 @@ final class RaidInstanceStore {
       }
       return new LeaveOutcome(true, 0L);
     }
-    if (stateInfo != null && "IN_PROGRESS".equals(stateInfo.state())) {
-      failRaidInTx(conn, raidSerial, now);
-    } else {
-      disbandRaid(conn, raidSerial, now);
-    }
+    disbandRaid(conn, raidSerial, now);
     return new LeaveOutcome(true, 0L);
   }
 
@@ -1333,16 +1336,6 @@ final class RaidInstanceStore {
       ps.executeUpdate();
     }
     clearTransientRaidState(conn, raidSerial);
-  }
-
-  static void failRaidInTx(Connection conn, int raidSerial, long now) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE raid_instance SET state='FAILED', is_recruit=0, updated_at=? WHERE raid_serial=?")) {
-      ps.setLong(1, now);
-      ps.setInt(2, raidSerial);
-      ps.executeUpdate();
-    }
-    resetMembersAfterFail(conn, raidSerial);
   }
 
   static void updateMemberFlag(Connection conn, String col, int raidSerial, int characterId, boolean val)
