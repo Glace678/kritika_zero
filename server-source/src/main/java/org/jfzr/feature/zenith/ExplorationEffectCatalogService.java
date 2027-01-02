@@ -188,11 +188,16 @@ public final class ExplorationEffectCatalogService {
     }
   }
 
+  private static String normalizeLookupKey(String ref) {
+    return ref.strip().replace('\\', '/').toLowerCase(Locale.ROOT);
+  }
+
   private static void remember(Path stage, String reference, Set<String> existing,
       Map<String, String> fallback, List<FallbackBinding> bindings) {
-    String path = reference.replace('\\', '/');
-    String name = path.substring(path.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
-    if (!existing.contains(name) && fallback.putIfAbsent(path, FALLBACK_EFFECT) == null) {
+    String path = reference.strip().replace('\\', '/');
+    String lookupKey = normalizeLookupKey(path);
+    String name = lookupKey.substring(lookupKey.lastIndexOf('/') + 1);
+    if (!existing.contains(name) && fallback.putIfAbsent(lookupKey, FALLBACK_EFFECT) == null) {
       bindings.add(new FallbackBinding(stage.getFileName().toString(), path, FALLBACK_EFFECT));
     }
   }
@@ -205,7 +210,7 @@ public final class ExplorationEffectCatalogService {
     if (requestedRef == null || requestedRef.isBlank()) {
       return FALLBACK_EFFECT;
     }
-    return fallbackByRef.getOrDefault(requestedRef.replace('\\', '/'), requestedRef);
+    return fallbackByRef.getOrDefault(normalizeLookupKey(requestedRef), requestedRef);
   }
 
   public void ensureUnlockSchema(Connection conn) throws SQLException {
