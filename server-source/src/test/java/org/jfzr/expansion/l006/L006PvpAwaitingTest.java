@@ -32,13 +32,17 @@ public final class L006PvpAwaitingTest {
       testIdempotentReplaySkipsBroadcast(dbPath);
       testCooldownAndWindowRateLimit(dbPath);
       testAutoReleaseOnDisconnectAndFinalsEntry(dbPath);
+      testNullSchedulePhaseFailsClosed(dbPath);
+      testSlidingWindowBlocksCrossBoundaryBurst(dbPath);
+      testIneligibleIdempotentFalseAndStaleSeasonCleanup(dbPath);
+      testBilateralTradeSingleReadAndFailClosedGuard(dbPath);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L006PvpAwaitingTest (all 6 deterministic suites passed)");
+    System.out.println("PASS: L006PvpAwaitingTest (all 10 deterministic suites passed)");
   }
 
   private static void resetDb(Path dbPath) throws Exception {
@@ -322,6 +326,196 @@ public final class L006PvpAwaitingTest {
           "onFinalsRoomEntered releases awaiting lock");
       check(!L006PvpAwaitingService.isPvpAwaiting(dao, 1002), "Beta awaiting=false after finals entry");
       check(L006AwaitingMutexGuard.canInitiateTrade(dao, 1002), "Beta trade restored after finals entry");
+    }
+  }
+
+  // 用例 7：无排期行（phase == null）时开启备战 fail-closed 拒绝
+  private static void testNullSchedulePhaseFailsClosed(Path dbPath) throws Exception {
+    resetDb(dbPath);
+    try (Database db = new Database(dbPath.toString())) {
+      seedTournamentSchemaAndPlayers(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM pvp_tournament_schedule WHERE season_id=1");
+      }
+      AwaitingToggleResult missingSchedule =
+          L006PvpAwaitingService.setAwaiting(dao, 1001, 1, 0L, true, BASE_TIME_MS);
+      check(
+          !missingSchedule.accepted()
+              && missingSchedule.resultCode() == L006PvpAwaitingService.ERR_INVALID_SCHEDULE,
+          "null schedule phase rejects enabling awaiting");
+      check(!missingSchedule.broadcastRequired(), "null schedule rejection emits no broadcast");
+      check(!L006PvpAwaitingService.isPvpAwaiting(dao, 1001), "Alpha remains not awaiting");
+    }
+  }
+
+  // 用例 8：真实 60 秒滑动窗口拦截跨边界突发攻击，并按 season_id 自动重置计数
+  private static void testSlidingWindowBlocksCrossBoundaryBurst(Path dbPath) throws Exception {
+    resetDb(dbPath);
+    try (Database db = new Database(dbPath.toString())) {
+      seedTournamentSchemaAndPlayers(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      long[] allowedOffsetsMs = {0L, 51_000L, 52_500L, 54_000L, 55_500L, 57_000L, 60_000L};
+      boolean target = true;
+      for (int i = 0; i < allowedOffsetsMs.length; i++) {
+        AwaitingToggleResult res =
+            L006PvpAwaitingService.setAwaiting(
+                dao, 1002, 1, 0L, target, BASE_TIME_MS + allowedOffsetsMs[i]);
+        check(
+            res.accepted() && res.resultCode() == L006PvpAwaitingService.RESULT_OK,
+            "burst step #" + (i + 1) + " within sliding quota accepted");
+        target = !target;
+      }
+
+      // 51s..60s 内已累计 6 次切换，61.5s..67.5s 的第 7~11 次尝试必须全部被滑动窗口拦截
+      long[] blockedOffsetsMs = {61_500L, 63_000L, 64_500L, 66_000L, 67_500L};
+      for (long offset : blockedOffsetsMs) {
+        AwaitingToggleResult blocked =
+            L006PvpAwaitingService.setAwaiting(dao, 1002, 1, 0L, target, BASE_TIME_MS + offset);
+        check(
+            !blocked.accepted()
+                && blocked.resultCode() == L006PvpAwaitingService.ERR_RATE_LIMITED,
+            "cross-boundary burst at +" + offset + "ms rejected");
+        check(!blocked.broadcastRequired(), "blocked burst emits no broadcast");
+        long expectedRetry = (51_000L + L006PvpAwaitingService.TOGGLE_WINDOW_MS) - offset;
+        check(blocked.retryAfterMs() == expectedRetry, "exact sliding window retryAfterMs");
+      }
+
+      // 51s + 60s = 111s 时最早一条滑出窗口，恢复允许切换
+      AwaitingToggleResult recovered =
+          L006PvpAwaitingService.setAwaiting(dao, 1002, 1, 0L, target, BASE_TIME_MS + 111_000L);
+      check(recovered.accepted() && recovered.broadcastRequired(), "toggle succeeds at 111s");
+
+      // 切换至第 2 赛季后旧赛季计数自动清空
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("UPDATE pvp_season_state SET is_active=0 WHERE season_id=1");
+        st.execute(
+            "INSERT INTO pvp_season_state(season_id, is_ended, ended_at, is_active, started_at) "
+                + "VALUES (2, 0, 0, 1, 2000)");
+        st.execute(
+            "INSERT INTO pvp_tournament_schedule(season_id, phase, updated_at) "
+                + "VALUES (2, 'FINALS', 2000)");
+        st.execute(
+            "INSERT INTO pvp_tournament_entry(season_id, character_id, player_name, state, updated_at) "
+                + "VALUES (2, 1002, 'Beta', 'REGISTERED', 2000)");
+      }
+      AwaitingToggleResult newSeasonToggle =
+          L006PvpAwaitingService.setAwaiting(dao, 1002, 2, 0L, true, BASE_TIME_MS + 111_500L);
+      check(newSeasonToggle.accepted() && newSeasonToggle.seasonId() == 2, "new season resets limit");
+      AwaitingStateSnapshot snap = L006PvpAwaitingService.loadState(dao, 1002);
+      check(snap != null && snap.seasonId() == 2 && snap.toggleCount() == 1, "season 2 count=1");
+    }
+  }
+
+  // 用例 9：未参赛角色发送 false 幂等返回 RESULT_OK；旧赛季残留 awaiting=1 就地清零且 releaseLock 按活跃赛季过滤
+  private static void testIneligibleIdempotentFalseAndStaleSeasonCleanup(Path dbPath)
+      throws Exception {
+    resetDb(dbPath);
+    try (Database db = new Database(dbPath.toString())) {
+      seedTournamentSchemaAndPlayers(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      AwaitingToggleResult unregOff =
+          L006PvpAwaitingService.setAwaiting(dao, 1099, 1, 0L, false, BASE_TIME_MS);
+      check(
+          unregOff.accepted()
+              && unregOff.resultCode() == L006PvpAwaitingService.RESULT_OK
+              && !unregOff.awaiting()
+              && !unregOff.changed()
+              && !unregOff.broadcastRequired(),
+          "unregistered false->false returns idempotent RESULT_OK");
+      check(L006PvpAwaitingService.loadState(dao, 1099) == null, "unregistered false writes no row");
+
+      AwaitingToggleResult elimOff =
+          L006PvpAwaitingService.setAwaiting(dao, 1004, 1, 0L, false, BASE_TIME_MS);
+      check(
+          elimOff.accepted() && elimOff.resultCode() == L006PvpAwaitingService.RESULT_OK,
+          "eliminated false->false returns idempotent RESULT_OK");
+
+      AwaitingToggleResult wrongSeasonOff =
+          L006PvpAwaitingService.setAwaiting(dao, 1099, 99, 0L, false, BASE_TIME_MS);
+      check(
+          !wrongSeasonOff.accepted()
+              && wrongSeasonOff.resultCode() == L006PvpAwaitingService.ERR_SEASON_MISMATCH,
+          "season mismatch still checked before idempotent false");
+
+      // 第 1 赛季开启备战后切换到第 2 赛季：releaseLock 不误放旧赛季行，false 幂等请求就地清零残留
+      check(
+          L006PvpAwaitingService.setAwaiting(dao, 1001, 1, 0L, true, BASE_TIME_MS).accepted(),
+          "Alpha locked in season 1");
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("UPDATE pvp_season_state SET is_active=0 WHERE season_id=1");
+        st.execute(
+            "INSERT INTO pvp_season_state(season_id, is_ended, ended_at, is_active, started_at) "
+                + "VALUES (2, 0, 0, 1, 2000)");
+      }
+      check(!L006PvpAwaitingService.isPvpAwaiting(dao, 1001), "stale season 1 row not active in s2");
+      AwaitingReleaseResult staleRelease = L006AwaitingMutexGuard.onDisconnect(dao, 1001);
+      check(!staleRelease.released(), "releaseLock filters by activeSeason");
+
+      AwaitingToggleResult cleanupOff =
+          L006PvpAwaitingService.setAwaiting(dao, 1001, 2, 0L, false, BASE_TIME_MS + 5000L);
+      check(
+          cleanupOff.accepted()
+              && cleanupOff.resultCode() == L006PvpAwaitingService.RESULT_OK
+              && !cleanupOff.changed()
+              && !cleanupOff.broadcastRequired(),
+          "season 2 false->false returns idempotent RESULT_OK");
+      AwaitingStateSnapshot cleared = L006PvpAwaitingService.loadState(dao, 1001);
+      check(cleared != null && !cleared.awaiting(), "stale season 1 awaiting=1 cleared in place");
+    }
+  }
+
+  // 用例 10：双边交易单事务校验拦截与空 DAO / <=0 参数 fail-closed
+  private static void testBilateralTradeSingleReadAndFailClosedGuard(Path dbPath) throws Exception {
+    resetDb(dbPath);
+    try (Database db = new Database(dbPath.toString())) {
+      seedTournamentSchemaAndPlayers(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 空 DAO 与非法 characterId <= 0 全部 fail-closed
+      check(!L006AwaitingMutexGuard.checkDungeonEntry(null, 1001).allowed(), "null dao blocks dungeon");
+      check(!L006AwaitingMutexGuard.checkDungeonEntry(dao, 0).allowed(), "zero id blocks dungeon");
+      check(!L006AwaitingMutexGuard.checkDungeonEntry(dao, -1).allowed(), "negative id blocks dungeon");
+      check(!L006AwaitingMutexGuard.checkTradeInitiation(null, 1001).allowed(), "null dao blocks trade");
+      check(!L006AwaitingMutexGuard.checkTradeInitiation(dao, 0).allowed(), "zero id blocks trade");
+      check(!L006AwaitingMutexGuard.checkAutoBattleEntry(null, 1001).allowed(), "null dao blocks auto");
+      check(!L006AwaitingMutexGuard.checkAutoBattleEntry(dao, -2).allowed(), "neg id blocks auto");
+      check(
+          !L006AwaitingMutexGuard.checkTradeInitiation(null, 1001, 1002).allowed(),
+          "null dao blocks bilateral trade");
+      check(
+          !L006AwaitingMutexGuard.checkTradeInitiation(dao, 0, 1002).allowed(),
+          "zero initiator blocks bilateral trade");
+      check(
+          !L006AwaitingMutexGuard.checkTradeInitiation(dao, 1001, -9).allowed(),
+          "negative target blocks bilateral trade");
+      check(!L006AwaitingMutexGuard.canInitiateTrade(dao, 1001, 0), "canInitiateTrade fail-closed");
+
+      // 双边正常放行 -> 发起方备战阻断 -> 目标方备战阻断
+      check(
+          L006AwaitingMutexGuard.checkTradeInitiation(dao, 1001, 1002).allowed(),
+          "bilateral trade allowed when both unlocked");
+      check(
+          L006PvpAwaitingService.setAwaiting(dao, 1001, 1, 0L, true, BASE_TIME_MS).accepted(),
+          "Alpha locked");
+      MutexDecision initiatorBlocked =
+          L006AwaitingMutexGuard.checkTradeInitiation(dao, 1001, 1002);
+      check(
+          !initiatorBlocked.allowed()
+              && initiatorBlocked.errorCode() == L006AwaitingMutexGuard.ERR_BLOCKED_BY_PVP_AWAITING,
+          "bilateral trade blocked when initiator awaiting");
+      check(
+          !L006AwaitingMutexGuard.checkTradeInitiation(dao, 1002, 1001).allowed(),
+          "bilateral trade blocked when target awaiting");
+      check(
+          !L006AwaitingMutexGuard.canInitiateTrade(dao, 1002, 1001),
+          "canInitiateTrade delegates to bilateral check");
     }
   }
 

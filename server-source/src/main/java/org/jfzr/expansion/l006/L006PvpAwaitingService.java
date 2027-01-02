@@ -6,7 +6,10 @@ package org.jfzr.expansion.l006;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -114,6 +117,29 @@ public final class L006PvpAwaitingService {
         });
   }
 
+  static boolean isAnyPvpAwaiting(
+      P12WaveStateDao dao, int firstCharacterId, int secondCharacterId) {
+    if (dao == null || firstCharacterId <= 0 || secondCharacterId <= 0) {
+      return true;
+    }
+    return dao.runRead(
+        conn -> {
+          AwaitingRow first = L006PvpAwaitingStore.loadAwaitingRow(conn, firstCharacterId);
+          AwaitingRow second =
+              firstCharacterId == secondCharacterId
+                  ? first
+                  : L006PvpAwaitingStore.loadAwaitingRow(conn, secondCharacterId);
+          boolean firstLocked = first != null && first.awaiting();
+          boolean secondLocked = second != null && second.awaiting();
+          if (!firstLocked && !secondLocked) {
+            return false;
+          }
+          int activeSeason = L006PvpAwaitingStore.readActiveSeasonId(conn);
+          return (firstLocked && first.seasonId() == activeSeason)
+              || (secondLocked && second.seasonId() == activeSeason);
+        });
+  }
+
   public static AwaitingStateSnapshot loadState(P12WaveStateDao dao, int characterId) {
     if (dao == null || characterId <= 0) {
       return null;
@@ -149,20 +175,21 @@ public final class L006PvpAwaitingService {
     return dao.runAtomic(
         true,
         conn -> {
+          int activeSeason = L006PvpAwaitingStore.readActiveSeasonId(conn);
           AwaitingRow existing = L006PvpAwaitingStore.loadAwaitingRow(conn, characterId);
-          if (existing == null || !existing.awaiting()) {
+          if (existing == null || !existing.awaiting() || existing.seasonId() != activeSeason) {
             return new AwaitingReleaseResult(false, characterId, 0, safeReason);
           }
-          boolean released = L006PvpAwaitingStore.releaseAwaitingRow(conn, characterId);
+          boolean released =
+              L006PvpAwaitingStore.releaseAwaitingRow(conn, characterId, activeSeason);
           return new AwaitingReleaseResult(
-              released, characterId, released ? existing.seasonId() : 0, safeReason);
+              released, characterId, released ? activeSeason : 0, safeReason);
         });
   }
 
   private static void ensureSchemaCommitted(P12WaveStateDao dao) {
-    boolean exists =
-        dao.runRead(conn -> L006PvpAwaitingStore.hasTable(conn, L006PvpAwaitingStore.TABLE_AWAITING));
-    if (exists) {
+    boolean ready = dao.runRead(L006PvpAwaitingStore::hasCurrentSchema);
+    if (ready) {
       return;
     }
     dao.runAtomic(
@@ -186,12 +213,21 @@ public final class L006PvpAwaitingService {
     boolean currentAwaiting =
         existing != null && existing.awaiting() && existing.seasonId() == activeSeason;
 
+    if (requestedSeasonId != activeSeason) {
+      return rejected(ERR_SEASON_MISMATCH, activeSeason, currentAwaiting, "SEASON_MISMATCH", 0L);
+    }
+    if (!targetAwaiting && !currentAwaiting) {
+      if (existing != null && existing.awaiting()) {
+        L006PvpAwaitingStore.clearStaleAwaitingRow(conn, characterId);
+      }
+      return new AwaitingToggleResult(
+          true, RESULT_OK, activeSeason, false, false, false, "IDEMPOTENT_NOOP", 0L);
+    }
     AwaitingToggleResult validationFailure =
         validateEligibilityAndSchedule(
             conn,
             characterId,
             activeSeason,
-            requestedSeasonId,
             requestedMatchId,
             targetAwaiting,
             currentAwaiting);
@@ -210,19 +246,15 @@ public final class L006PvpAwaitingService {
       Connection conn,
       int characterId,
       int activeSeason,
-      int requestedSeasonId,
       long requestedMatchId,
       boolean targetAwaiting,
       boolean currentAwaiting)
       throws SQLException {
-    if (requestedSeasonId != activeSeason) {
-      return rejected(ERR_SEASON_MISMATCH, activeSeason, currentAwaiting, "SEASON_MISMATCH", 0L);
-    }
     if (!targetAwaiting && currentAwaiting) {
       return null;
     }
     String phase = L006PvpAwaitingStore.loadTournamentSchedulePhase(conn, activeSeason);
-    if (phase != null && !ACTIVE_SCHEDULE_PHASES.contains(phase)) {
+    if (phase == null || !ACTIVE_SCHEDULE_PHASES.contains(phase)) {
       return rejected(ERR_INVALID_SCHEDULE, activeSeason, currentAwaiting, "SCHEDULE_CLOSED", 0L);
     }
     TournamentEntrySnapshot entry =
@@ -247,7 +279,8 @@ public final class L006PvpAwaitingService {
       boolean targetAwaiting,
       long nowMs)
       throws SQLException {
-    if (existing != null && existing.lastToggleAt() > 0L) {
+    boolean sameSeason = existing != null && existing.seasonId() == activeSeason;
+    if (sameSeason && existing.lastToggleAt() > 0L) {
       long elapsed = nowMs - existing.lastToggleAt();
       if (elapsed < MIN_TOGGLE_COOLDOWN_MS) {
         long retryAfter = elapsed < 0L ? MIN_TOGGLE_COOLDOWN_MS : MIN_TOGGLE_COOLDOWN_MS - elapsed;
@@ -255,23 +288,77 @@ public final class L006PvpAwaitingService {
             ERR_COOLDOWN_ACTIVE, activeSeason, currentAwaiting, "COOLDOWN_ACTIVE", retryAfter);
       }
     }
-    long windowStart = existing == null ? 0L : existing.toggleWindowStart();
-    int windowCount = existing == null ? 0 : existing.toggleCount();
-    if (windowStart <= 0L || nowMs < windowStart || nowMs - windowStart >= TOGGLE_WINDOW_MS) {
-      windowStart = nowMs;
-      windowCount = 0;
-    }
-    if (windowCount >= MAX_TOGGLES_PER_WINDOW) {
-      long retryAfter = Math.max(1L, TOGGLE_WINDOW_MS - (nowMs - windowStart));
+    List<Long> recentToggles =
+        sameSeason ? extractActiveWindowTimestamps(existing, nowMs) : new ArrayList<>();
+    if (recentToggles.size() >= MAX_TOGGLES_PER_WINDOW) {
+      long oldest = recentToggles.get(0);
+      long retryAfter = Math.max(1L, TOGGLE_WINDOW_MS - (nowMs - oldest));
       return rejected(ERR_RATE_LIMITED, activeSeason, currentAwaiting, "RATE_LIMITED", retryAfter);
     }
+    recentToggles.add(nowMs);
+    long windowStart = recentToggles.get(0);
     long lockedAt = targetAwaiting ? nowMs : 0L;
     AwaitingRow updated =
         new AwaitingRow(
-            characterId, activeSeason, targetAwaiting, lockedAt, nowMs, windowStart, windowCount + 1);
+            characterId,
+            activeSeason,
+            targetAwaiting,
+            lockedAt,
+            nowMs,
+            windowStart,
+            recentToggles.size(),
+            formatToggleTimestamps(recentToggles));
     L006PvpAwaitingStore.upsertAwaitingRow(conn, updated);
     return new AwaitingToggleResult(
         true, RESULT_OK, activeSeason, targetAwaiting, true, true, "UPDATED", 0L);
+  }
+
+  private static List<Long> extractActiveWindowTimestamps(AwaitingRow existing, long nowMs) {
+    List<Long> active = new ArrayList<>();
+    String raw = existing.toggleTimestamps();
+    if (raw != null && !raw.isBlank()) {
+      for (String part : raw.split(",")) {
+        long ts = parseTimestamp(part);
+        if (ts > 0L && nowMs - ts < TOGGLE_WINDOW_MS) {
+          active.add(ts);
+        }
+      }
+    } else if (existing.toggleCount() > 0 && existing.toggleWindowStart() > 0L) {
+      long legacyStart = existing.toggleWindowStart();
+      if (nowMs - legacyStart < TOGGLE_WINDOW_MS) {
+        int count = Math.min(existing.toggleCount(), MAX_TOGGLES_PER_WINDOW);
+        for (int i = 0; i < count; i++) {
+          active.add(legacyStart);
+        }
+      }
+    }
+    Collections.sort(active);
+    if (active.size() > MAX_TOGGLES_PER_WINDOW) {
+      return new ArrayList<>(active.subList(active.size() - MAX_TOGGLES_PER_WINDOW, active.size()));
+    }
+    return active;
+  }
+
+  private static long parseTimestamp(String token) {
+    if (token == null || token.isBlank()) {
+      return 0L;
+    }
+    try {
+      return Long.parseLong(token.trim());
+    } catch (NumberFormatException ignored) {
+      return 0L;
+    }
+  }
+
+  private static String formatToggleTimestamps(List<Long> timestamps) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < timestamps.size(); i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      sb.append(timestamps.get(i));
+    }
+    return sb.toString();
   }
 
   private static AwaitingToggleResult rejected(
