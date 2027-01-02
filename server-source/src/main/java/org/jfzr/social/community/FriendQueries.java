@@ -13,8 +13,12 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import org.jfzr.expansion.l009.L009FriendQuotaAndFrameGuard;
 
 public final class FriendQueries {
+  public static final int DEFAULT_INCOMING_APPLY_LIMIT =
+      L009FriendQuotaAndFrameGuard.MAX_INCOMING_PENDING;
+
   private FriendQueries() {}
 
   public record FriendRecord(
@@ -90,6 +94,12 @@ public final class FriendQueries {
 
   public static List<FriendApplyRecord> listIncomingFriendApplies(
       Connection connection, String actorName) throws SQLException {
+    return listIncomingFriendApplies(connection, actorName, DEFAULT_INCOMING_APPLY_LIMIT);
+  }
+
+  public static List<FriendApplyRecord> listIncomingFriendApplies(
+      Connection connection, String actorName, int limit) throws SQLException {
+    int safeLimit = Math.max(1, limit);
     String classExpr = CommunityIdentity.classNameExpression(connection, "sender");
     String sql = "SELECT peer.rowid, sender.account_id, sender.id, sender.name, " + classExpr
         + ", sender.level, peer.updated_at "
@@ -102,8 +112,9 @@ public final class FriendQueries {
         + "    WHERE own.character_id=actor.id AND own.target_name=sender.name"
         + "      AND own.relation_type='FRIEND'"
         + "  ) "
-        + "ORDER BY peer.updated_at DESC, peer.rowid DESC";
-    return queryApplies(connection, sql, actorName);
+        + "ORDER BY peer.updated_at DESC, peer.rowid DESC "
+        + "LIMIT ?";
+    return queryApplies(connection, sql, actorName, safeLimit);
   }
 
   public static List<FriendApplyRecord> listOutgoingFriendApplies(
@@ -270,10 +281,11 @@ public final class FriendQueries {
   }
 
   private static List<FriendApplyRecord> queryApplies(
-      Connection connection, String sql, String param) throws SQLException {
+      Connection connection, String sql, String param, int limit) throws SQLException {
     List<FriendApplyRecord> results = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setString(1, param);
+      statement.setInt(2, limit);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
           results.add(readApplyRow(rows));

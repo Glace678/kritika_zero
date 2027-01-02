@@ -31,6 +31,7 @@ public final class L009FriendQuotaAndFrameGuardTest {
       testIncomingQuotaAndGhostExclusion(conn);
       testTtlPurgePreservesMutualFriends(conn);
       testSlidingWindowRateLimiter(conn);
+      testSameTargetCooldown(conn);
       testStrictIdentityAndMemoValidation();
       testFrameBudgetSlicingAndLegacy600Memo();
       testSafeWstrU16Boundary();
@@ -161,6 +162,39 @@ public final class L009FriendQuotaAndFrameGuardTest {
     // 窗口滑过后应恢复允许
     L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 901, "Peer_4", t0 + 11_000L, 3, 10_000L);
     passedChecks++;
+  }
+
+  private static void testSameTargetCooldown(Connection conn) throws Exception {
+    long t0 = 1_950_000_000_000L;
+    long cooldown = L009FriendQuotaAndFrameGuard.DEFAULT_TARGET_COOLDOWN_MILLIS;
+    // 首次向同目标申请通过
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 902, "VictimHero", t0);
+    passedChecks++;
+
+    // 冷却窗口内重复向同目标申请必须被拦截
+    expectBusinessRejection(
+        () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(
+            conn, 902, "VictimHero", t0 + cooldown - 1L),
+        "friend_apply_target_cooldown",
+        "同目标冷却窗口内重发申请应被拦截");
+
+    // 冷却窗口内向不同目标申请不受影响
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 902, "OtherHero", t0 + 1_000L);
+    passedChecks++;
+
+    // 冷却期满后允许再次向同目标申请
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(conn, 902, "VictimHero", t0 + cooldown);
+    passedChecks++;
+
+    // 即使滑动窗口短于冷却窗口，也不得提前清理冷却记录
+    long t1 = 1_960_000_000_000L;
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(
+        conn, 903, "CooldownPeer", t1, 10, 5_000L, 30_000L);
+    expectBusinessRejection(
+        () -> L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(
+            conn, 903, "CooldownPeer", t1 + 10_000L, 10, 5_000L, 30_000L),
+        "friend_apply_target_cooldown",
+        "滑动窗口短于冷却期时仍应保留同目标冷却拦截");
   }
 
   private static void testStrictIdentityAndMemoValidation() {

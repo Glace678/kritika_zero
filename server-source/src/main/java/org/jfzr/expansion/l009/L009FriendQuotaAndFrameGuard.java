@@ -23,6 +23,7 @@ public final class L009FriendQuotaAndFrameGuard {
   public static final long DEFAULT_PENDING_TTL_MILLIS = 7L * 24L * 60L * 60L * 1000L;
   public static final int DEFAULT_RATE_WINDOW_LIMIT = 20;
   public static final long DEFAULT_RATE_WINDOW_MILLIS = 60_000L;
+  public static final long DEFAULT_TARGET_COOLDOWN_MILLIS = 30_000L;
   public static final int MAX_IDENTITY_CODE_UNITS = 32;
   public static final int MAX_MEMO_UTF16_BYTES = 1_204;
   public static final int MAX_WSTR_CODE_UNITS = 65_535;
@@ -157,6 +158,11 @@ public final class L009FriendQuotaAndFrameGuard {
           CREATE INDEX IF NOT EXISTS idx_l009_friend_apply_rate_sender_time
             ON l009_friend_apply_rate (sender_character_id, created_at)
           """);
+      stmt.execute(
+          """
+          CREATE INDEX IF NOT EXISTS idx_l009_friend_apply_rate_sender_target_time
+            ON l009_friend_apply_rate (sender_character_id, target_name, created_at)
+          """);
     }
   }
 
@@ -169,7 +175,8 @@ public final class L009FriendQuotaAndFrameGuard {
         targetName,
         nowMillis,
         DEFAULT_RATE_WINDOW_LIMIT,
-        DEFAULT_RATE_WINDOW_MILLIS);
+        DEFAULT_RATE_WINDOW_MILLIS,
+        DEFAULT_TARGET_COOLDOWN_MILLIS);
   }
 
   public static void checkAndRecordApplyRate(
@@ -180,14 +187,39 @@ public final class L009FriendQuotaAndFrameGuard {
       int maxAppliesInWindow,
       long windowMillis)
       throws SQLException {
+    checkAndRecordApplyRate(
+        conn,
+        senderCharacterId,
+        targetName,
+        nowMillis,
+        maxAppliesInWindow,
+        windowMillis,
+        DEFAULT_TARGET_COOLDOWN_MILLIS);
+  }
+
+  public static void checkAndRecordApplyRate(
+      Connection conn,
+      int senderCharacterId,
+      String targetName,
+      long nowMillis,
+      int maxAppliesInWindow,
+      long windowMillis,
+      long targetCooldownMillis)
+      throws SQLException {
     Objects.requireNonNull(conn, "connection must not be null");
     requireValidTarget(targetName);
-    if (maxAppliesInWindow <= 0 || windowMillis <= 0L) {
-      throw new IllegalArgumentException("rate window parameters must be positive");
+    if (maxAppliesInWindow <= 0 || windowMillis <= 0L || targetCooldownMillis < 0L) {
+      throw new IllegalArgumentException("rate window parameters must be valid");
     }
     ensureRateLimitSchema(conn);
+    long retainStart = nowMillis - Math.max(windowMillis, targetCooldownMillis);
+    pruneSenderRateWindow(conn, senderCharacterId, retainStart);
+    if (targetCooldownMillis > 0L
+        && hasRecentApplyToTarget(
+            conn, senderCharacterId, targetName, nowMillis - targetCooldownMillis)) {
+      throw new BusinessRejectionException("friend_apply_target_cooldown");
+    }
     long windowStart = nowMillis - windowMillis;
-    pruneSenderRateWindow(conn, senderCharacterId, windowStart);
     int recentCount = countSenderRateWindow(conn, senderCharacterId, windowStart);
     if (recentCount >= maxAppliesInWindow) {
       throw new BusinessRejectionException("friend_apply_rate_limited");
@@ -348,6 +380,22 @@ public final class L009FriendQuotaAndFrameGuard {
       stmt.setInt(1, senderCharacterId);
       stmt.setLong(2, windowStart);
       stmt.executeUpdate();
+    }
+  }
+
+  private static boolean hasRecentApplyToTarget(
+      Connection conn, int senderCharacterId, String targetName, long cooldownCutoff)
+      throws SQLException {
+    String sql =
+        "SELECT 1 FROM l009_friend_apply_rate "
+            + "WHERE sender_character_id = ? AND target_name = ? AND created_at > ? LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, senderCharacterId);
+      stmt.setString(2, targetName);
+      stmt.setLong(3, cooldownCutoff);
+      try (ResultSet rs = stmt.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 

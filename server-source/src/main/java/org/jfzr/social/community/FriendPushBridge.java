@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l009.L009FriendQuotaAndFrameGuard;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
@@ -48,6 +49,7 @@ public final class FriendPushBridge {
   private static final int LAST_UPDATE_DATE_TAG16 = 25232;
   private static final int PRESENT_SEND_DATE_TIME_TAG16 = 26403;
   private static final int DELETED_DATE_TIME_TAG16 = 42008;
+  private static final int CONTAINER_ITEM_HEADER_BYTES = 4;
 
   private static final Logger log = LoggerFactory.getLogger(FriendPushBridge.class);
 
@@ -319,7 +321,7 @@ public final class FriendPushBridge {
           List.of(), List.of()));
     });
     overrides.put("Result", 0);
-    overrides.put("Friends", encodeFriendInfos(snap.friends(), presence));
+    overrides.put("Friends", encodeFriendInfos(snap.friends(), presence, snap.actor().characterId()));
     snap.bestFriend().ifPresent(best -> overrides.put("BestFriend", best));
     pushFriendSnapshots(snap.actor().characterId(), snap.friends(), snap.bestFriend(),
         presence, P12SocialService.socialPacketPusher());
@@ -338,9 +340,7 @@ public final class FriendPushBridge {
           FriendLedger.listIncomingFriendApplies(conn, actor.name());
       List<FriendQueries.FriendApplyRecord> outgoing =
           FriendLedger.listOutgoingFriendApplies(conn, actor.characterId(), actor.name());
-      return Map.of(
-          "ReceivedRequests", encodeFriendApplyInfos(incoming),
-          "SentRequests", encodeFriendApplyInfos(outgoing));
+      return encodeFriendApplyPair(incoming, outgoing, actor.characterId());
     });
     overrides.put("Result", 0);
     overrides.put("SentRequests", data.get("SentRequests"));
@@ -356,14 +356,14 @@ public final class FriendPushBridge {
         return ContainerPayload.arrayOf(List.of(), BLOCKING_INFO_TYPE16);
       }
       List<FriendQueries.BlockingRecord> blocking = FriendLedger.listBlocking(conn, actor.characterId());
-      return encodeBlockingInfos(blocking);
+      return encodeBlockingInfos(blocking, actor.characterId());
     });
     overrides.put("Result", 0);
     overrides.put("BlockingLists", rows);
   }
 
   private static ContainerPayload encodeFriendInfos(
-      List<FriendQueries.FriendRecord> friends, SocialPresenceLookup presence) {
+      List<FriendQueries.FriendRecord> friends, SocialPresenceLookup presence, int characterId) {
     if (friends == null || friends.isEmpty()) {
       return ContainerPayload.arrayOf(List.of(), FRIEND_INFO_TYPE16);
     }
@@ -371,11 +371,14 @@ public final class FriendPushBridge {
     for (FriendQueries.FriendRecord friend : friends) {
       items.add(encodeFriendInfo(friend, presence.findOnlineCharacter(friend.characterId())));
     }
-    return ContainerPayload.arrayOf(items, FRIEND_INFO_TYPE16);
+    List<byte[]> clipped = clipItemsToBudget(
+        items, L009FriendQuotaAndFrameGuard.DEFAULT_SAFE_FRAME_PAYLOAD_BYTES, "Friends", characterId);
+    return ContainerPayload.arrayOf(clipped, FRIEND_INFO_TYPE16);
   }
 
   private static byte[] encodeFriendInfo(
       FriendQueries.FriendRecord friend, Optional<OnlineCharacterPresence> live) {
+    String safeMemo = truncateCodeUnitsSafe(friend.memo(), SocialBody.MAX_ESCAPED_MEMO_CODE_UNITS);
     return new PacketWriter()
         .u64((long) friend.characterId())
         .bytes(RoleListBuilder.wstr(safeText(friend.characterName())))
@@ -383,7 +386,7 @@ public final class FriendPushBridge {
         .bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::channelName).orElse("")))
         .bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::currentStageId).orElse("")))
         .bytes(RoleListBuilder.wstr(safeText(friend.className())))
-        .bytes(RoleListBuilder.wstr(safeText(friend.memo())))
+        .bytes(RoleListBuilder.wstr(safeMemo))
         .u32(friend.level())
         .u8(live.isPresent() ? 1 : 0)
         .u8(live.map(OnlineCharacterPresence::inParty).orElse(false) ? 1 : 0)
@@ -402,10 +405,39 @@ public final class FriendPushBridge {
         .toByteArray();
   }
 
-  private static ContainerPayload encodeFriendApplyInfos(
-      List<FriendQueries.FriendApplyRecord> records) {
+  private static Map<String, ContainerPayload> encodeFriendApplyPair(
+      List<FriendQueries.FriendApplyRecord> incoming,
+      List<FriendQueries.FriendApplyRecord> outgoing,
+      int characterId) {
+    List<byte[]> receivedRaw = encodeFriendApplyItems(incoming);
+    List<byte[]> sentRaw = encodeFriendApplyItems(outgoing);
+    int totalBudget = L009FriendQuotaAndFrameGuard.DEFAULT_SAFE_FRAME_PAYLOAD_BYTES;
+    int receivedBytes = totalWireBytes(receivedRaw);
+    int sentBytes = totalWireBytes(sentRaw);
+    if (receivedBytes + sentBytes <= totalBudget) {
+      return Map.of(
+          "ReceivedRequests", ContainerPayload.arrayOf(receivedRaw, FRIEND_APPLY_INFO_TYPE16),
+          "SentRequests", ContainerPayload.arrayOf(sentRaw, FRIEND_APPLY_INFO_TYPE16));
+    }
+    int halfBudget = totalBudget / 2;
+    int receivedGuaranteed = Math.min(receivedBytes, halfBudget);
+    int sentGuaranteed = Math.min(sentBytes, halfBudget);
+    int remaining = totalBudget - receivedGuaranteed - sentGuaranteed;
+    int receivedExtra = Math.min(receivedBytes - receivedGuaranteed, remaining);
+    int receivedBudget = receivedGuaranteed + receivedExtra;
+    int sentBudget = sentGuaranteed + (remaining - receivedExtra);
+    List<byte[]> receivedClipped =
+        clipItemsToBudget(receivedRaw, receivedBudget, "ReceivedRequests", characterId);
+    List<byte[]> sentClipped =
+        clipItemsToBudget(sentRaw, sentBudget, "SentRequests", characterId);
+    return Map.of(
+        "ReceivedRequests", ContainerPayload.arrayOf(receivedClipped, FRIEND_APPLY_INFO_TYPE16),
+        "SentRequests", ContainerPayload.arrayOf(sentClipped, FRIEND_APPLY_INFO_TYPE16));
+  }
+
+  private static List<byte[]> encodeFriendApplyItems(List<FriendQueries.FriendApplyRecord> records) {
     if (records == null || records.isEmpty()) {
-      return ContainerPayload.arrayOf(List.of(), FRIEND_APPLY_INFO_TYPE16);
+      return List.of();
     }
     List<byte[]> items = new ArrayList<>(records.size());
     for (FriendQueries.FriendApplyRecord item : records) {
@@ -423,15 +455,17 @@ public final class FriendPushBridge {
               .u64(0L)
               .toByteArray());
     }
-    return ContainerPayload.arrayOf(items, FRIEND_APPLY_INFO_TYPE16);
+    return items;
   }
 
-  private static ContainerPayload encodeBlockingInfos(List<FriendQueries.BlockingRecord> blocking) {
+  private static ContainerPayload encodeBlockingInfos(
+      List<FriendQueries.BlockingRecord> blocking, int characterId) {
     if (blocking == null || blocking.isEmpty()) {
       return ContainerPayload.arrayOf(List.of(), BLOCKING_INFO_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(blocking.size());
     for (FriendQueries.BlockingRecord item : blocking) {
+      String safeMemo = truncateCodeUnitsSafe(item.memo(), SocialBody.MAX_ESCAPED_MEMO_CODE_UNITS);
       items.add(
           new PacketWriter()
               .u64(item.oidBlock())
@@ -439,10 +473,58 @@ public final class FriendPushBridge {
               .bytes(RoleListBuilder.wstr(safeText(item.characterName())))
               .bytes(RoleListBuilder.wstr(safeText(item.className())))
               .u32(item.level())
-              .bytes(RoleListBuilder.wstr(safeText(item.memo())))
+              .bytes(RoleListBuilder.wstr(safeMemo))
               .toByteArray());
     }
-    return ContainerPayload.arrayOf(items, BLOCKING_INFO_TYPE16);
+    List<byte[]> clipped = clipItemsToBudget(
+        items, L009FriendQuotaAndFrameGuard.DEFAULT_SAFE_FRAME_PAYLOAD_BYTES, "BlockingLists", characterId);
+    return ContainerPayload.arrayOf(clipped, BLOCKING_INFO_TYPE16);
+  }
+
+  private static int totalWireBytes(List<byte[]> encodedItems) {
+    int total = 0;
+    for (byte[] item : encodedItems) {
+      total += CONTAINER_ITEM_HEADER_BYTES + item.length;
+    }
+    return total;
+  }
+
+  private static List<byte[]> clipItemsToBudget(
+      List<byte[]> encodedItems, int budgetBytes, String listName, int characterId) {
+    if (encodedItems.isEmpty()) {
+      return List.of();
+    }
+    List<byte[]> kept = new ArrayList<>(encodedItems.size());
+    int usedBytes = 0;
+    for (byte[] item : encodedItems) {
+      int itemWireBytes = CONTAINER_ITEM_HEADER_BYTES + item.length;
+      if (usedBytes + itemWireBytes > budgetBytes) {
+        log.warn(
+            "[friend] {} truncated for char={} kept={}/{} usedBytes={} budget={}",
+            listName,
+            characterId,
+            kept.size(),
+            encodedItems.size(),
+            usedBytes,
+            budgetBytes);
+        break;
+      }
+      kept.add(item);
+      usedBytes += itemWireBytes;
+    }
+    return kept;
+  }
+
+  private static String truncateCodeUnitsSafe(String text, int maxCodeUnits) {
+    String safe = safeText(text);
+    if (safe.length() <= maxCodeUnits) {
+      return safe;
+    }
+    int end = maxCodeUnits;
+    if (end > 0 && Character.isHighSurrogate(safe.charAt(end - 1))) {
+      end--;
+    }
+    return safe.substring(0, end);
   }
 
   private static String safeText(String text) {

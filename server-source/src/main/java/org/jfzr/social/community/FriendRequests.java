@@ -28,6 +28,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.expansion.l009.L009FriendQuotaAndFrameGuard;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
@@ -489,6 +490,7 @@ public final class FriendRequests {
     switch (opcode) {
       case OP_ADD_FRIEND -> {
         ledger.requireInvitationsAllowed(target.accountId(), targetCharId);
+        enforceFriendApplyGuards(name);
         long oidApply = ledger.insertOnce(name, FRIEND);
         fields.put("OidFriend_Apply", oidApply);
         postCommitPushes.add(
@@ -527,6 +529,20 @@ public final class FriendRequests {
       }
       default -> throw new BusinessRejectionException("unrecognised friend operation");
     }
+  }
+
+  private void enforceFriendApplyGuards(String targetName) throws SQLException {
+    if (!L009FriendQuotaAndFrameGuard.isEnabled()) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    if (L009FriendQuotaAndFrameGuard.countIncomingPending(connection, targetName)
+        >= L009FriendQuotaAndFrameGuard.MAX_INCOMING_PENDING) {
+      L009FriendQuotaAndFrameGuard.purgeExpiredPendingApplies(connection, now);
+    }
+    L009FriendQuotaAndFrameGuard.checkIncomingPendingQuota(connection, targetName);
+    L009FriendQuotaAndFrameGuard.checkAndRecordApplyRate(
+        connection, actor.characterId(), targetName, now);
   }
 
   private void populateAcceptedFriendInfo(CommunityIdentity target) throws SQLException {
