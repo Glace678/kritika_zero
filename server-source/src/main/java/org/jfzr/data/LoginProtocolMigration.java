@@ -15,58 +15,54 @@ public final class LoginProtocolMigration {
   private LoginProtocolMigration() {}
 
   public static void apply(Database database, String applyKey) {
-    try (Connection connection = database.open()) {
-      connection.setAutoCommit(false);
+    PlayerSetupStep.WORLD.apply(database, applyKey);
+  }
 
-      seedLoginProtocolTables(connection);
+  static void restoreWorld(Connection connection) throws Exception {
+    seedLoginProtocolTables(connection);
 
-      config(
-          connection,
-          "world.id",
-          "local-world",
-          "Service-owned world identity; operator configurable");
-      config(connection, "payments.url", "", "No configured payment provider");
-      config(
-          connection,
-          "portal.id",
-          "",
-          "No external portal integration configured; account publisher is a separate field");
-      config(
-          connection,
-          "default.channel.id",
-          "local-game",
-          "Existing accepted local game channel identity; operator configurable");
-      config(
-          connection,
-          "gateway.channel.id",
-          "local-login",
-          "Existing accepted gateway channel identity; operator configurable");
-      config(
-          connection,
-          "period.event.elapsed.day",
-          "0",
-          "Server-owned current event-cycle cursor; scheduling policy is configurable");
-      String worldName = ServerConfig.load().worldName();
+    config(
+        connection,
+        "world.id",
+        "local-world",
+        "Service-owned world identity; operator configurable");
+    config(connection, "payments.url", "", "No configured payment provider");
+    config(
+        connection,
+        "portal.id",
+        "",
+        "No external portal integration configured; account publisher is a separate field");
+    config(
+        connection,
+        "default.channel.id",
+        "local-game",
+        "Existing accepted local game channel identity; operator configurable");
+    config(
+        connection,
+        "gateway.channel.id",
+        "local-login",
+        "Existing accepted gateway channel identity; operator configurable");
+    config(
+        connection,
+        "period.event.elapsed.day",
+        "0",
+        "Server-owned current event-cycle cursor; scheduling policy is configurable");
+    String worldName = ServerConfig.load().worldName();
 
-      try (PreparedStatement insertLoginChannel =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO"
-                  + " login_channel(id,number,title,capacity,property_id,crowded_low,crowded_high)"
-                  + " VALUES('local-game',1,?,1000,'Type1',500,900)")) {
-        insertLoginChannel.setString(1, worldName);
-        insertLoginChannel.executeUpdate();
-      }
+    try (PreparedStatement insertLoginChannel =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO"
+                + " login_channel(id,number,title,capacity,property_id,crowded_low,crowded_high)"
+                + " VALUES('local-game',1,?,1000,'Type1',500,900)")) {
+      insertLoginChannel.setString(1, worldName);
+      insertLoginChannel.executeUpdate();
+    }
 
-      try (PreparedStatement updateLoginChannel =
-          connection.prepareStatement(
-              "UPDATE login_channel SET title=? WHERE id='local-game' AND title='Local Channel'")) {
-        updateLoginChannel.setString(1, worldName);
-        updateLoginChannel.executeUpdate();
-      }
-
-      connection.commit();
-    } catch (Exception failure) {
-      throw new IllegalStateException("Login business schema migration failed", failure);
+    try (PreparedStatement updateLoginChannel =
+        connection.prepareStatement(
+            "UPDATE login_channel SET title=? WHERE id='local-game' AND title='Local Channel'")) {
+      updateLoginChannel.setString(1, worldName);
+      updateLoginChannel.executeUpdate();
     }
   }
 

@@ -21,66 +21,57 @@ public final class SessionValuesMigration {
   private SessionValuesMigration() {}
 
   public static void apply(Database database, String applyKey) {
-    Path path =
-        applyKey != null && !applyKey.isBlank()
-            ? Path.of(applyKey)
-            : database.file().getParent().resolve("../../Resource");
+    Path root = resourceRoot(database, applyKey);
+    PlayerSetupStep.SESSION.apply(database, root.toString());
+  }
 
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
-      connection.setAutoCommit(false);
+  static Path resourceRoot(Database database, String configured) {
+    return configured == null || configured.isBlank()
+        ? database.file().getParent().resolve("../../Resource") : Path.of(configured);
+  }
 
-      try {
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY CHECK(id=1),base_max"
-                + " INTEGER NOT NULL CHECK(base_max>=0),source TEXT NOT NULL)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT NOT NULL,step_level INTEGER"
-                + " NOT NULL,bonus INTEGER NOT NULL CHECK(bonus>=0),source TEXT NOT NULL,PRIMARY"
-                + " KEY(vip_step,step_level))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY"
-                + " KEY,business_day TEXT NOT NULL,base_spent INTEGER NOT NULL DEFAULT 0"
-                + " CHECK(base_spent>=0),membership_spent INTEGER NOT NULL DEFAULT 0"
-                + " CHECK(membership_spent>=0))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS account_secondary_password_state(account_id INTEGER PRIMARY"
-                + " KEY,is_configured INTEGER NOT NULL DEFAULT 0 CHECK(is_configured IN(0,1)))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS account_dye_point(account_id INTEGER PRIMARY KEY,points"
-                + " INTEGER NOT NULL DEFAULT 0 CHECK(points BETWEEN 0 AND 2147483647))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS dye_point_product(oid_product INTEGER PRIMARY KEY,points"
-                + " INTEGER NOT NULL CHECK(points>0),source TEXT NOT NULL)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS dye_point_purchase(id INTEGER PRIMARY KEY"
-                + " AUTOINCREMENT,account_id INTEGER NOT NULL,oid_product INTEGER NOT"
-                + " NULL,cash_cost INTEGER NOT NULL,points_added INTEGER NOT NULL,old_points"
-                + " INTEGER NOT NULL,new_points INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT"
-                + " CURRENT_TIMESTAMP)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS session_value_import(source TEXT PRIMARY KEY,imported_at"
-                + " TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+  static void restoreValues(Connection connection, Statement statement, Path path) throws Exception {
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY CHECK(id=1),base_max"
+            + " INTEGER NOT NULL CHECK(base_max>=0),source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT NOT NULL,step_level INTEGER"
+            + " NOT NULL,bonus INTEGER NOT NULL CHECK(bonus>=0),source TEXT NOT NULL,PRIMARY"
+            + " KEY(vip_step,step_level))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY"
+            + " KEY,business_day TEXT NOT NULL,base_spent INTEGER NOT NULL DEFAULT 0"
+            + " CHECK(base_spent>=0),membership_spent INTEGER NOT NULL DEFAULT 0"
+            + " CHECK(membership_spent>=0))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS account_secondary_password_state(account_id INTEGER PRIMARY"
+            + " KEY,is_configured INTEGER NOT NULL DEFAULT 0 CHECK(is_configured IN(0,1)))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS account_dye_point(account_id INTEGER PRIMARY KEY,points"
+            + " INTEGER NOT NULL DEFAULT 0 CHECK(points BETWEEN 0 AND 2147483647))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS dye_point_product(oid_product INTEGER PRIMARY KEY,points"
+            + " INTEGER NOT NULL CHECK(points>0),source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS dye_point_purchase(id INTEGER PRIMARY KEY"
+            + " AUTOINCREMENT,account_id INTEGER NOT NULL,oid_product INTEGER NOT"
+            + " NULL,cash_cost INTEGER NOT NULL,points_added INTEGER NOT NULL,old_points"
+            + " INTEGER NOT NULL,new_points INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT"
+            + " CURRENT_TIMESTAMP)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS session_value_import(source TEXT PRIMARY KEY,imported_at"
+            + " TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
 
-        boolean enabled;
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT 1 FROM session_value_import WHERE source='China session business values"
-                    + " v1'")) {
-          enabled = rows.next();
-        }
+    boolean enabled;
+    try (ResultSet rows =
+        statement.executeQuery(
+            "SELECT 1 FROM session_value_import WHERE source='China session business values"
+                + " v1'")) {
+      enabled = rows.next();
+    }
 
-        if (!enabled) {
-          importSessionValues(connection, statement, path);
-        }
-
-        connection.commit();
-      } catch (Exception failure) {
-        connection.rollback();
-        throw failure;
-      }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Migrate session business values failed", currentFailure);
+    if (!enabled) {
+      importSessionValues(connection, statement, path);
     }
   }
 

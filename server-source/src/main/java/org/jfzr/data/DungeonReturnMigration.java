@@ -6,7 +6,6 @@
 
 package org.jfzr.data;
 
-import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.HashSet;
@@ -17,21 +16,18 @@ public final class DungeonReturnMigration {
   private DungeonReturnMigration() {}
 
   public static void apply(Database database) {
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
-      MigrationTransaction.run(connection, () -> {
-        Set<String> members = columns(statement);
+    PlayerSetupStep.DUNGEON_RETURN.apply(database, null);
+  }
 
-        if (members.isEmpty()) {
-          throw new IllegalStateException(
-              "Dungeon-entry schema must exist before return-point migration");
-        }
+  static void restoreColumns(Statement statement) throws java.sql.SQLException {
+    Set<String> members = columns(statement);
 
-        addMissingColumns(statement, members);
-      });
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Migrate dungeon return coordinates failed", currentFailure);
+    if (members.isEmpty()) {
+      throw new IllegalStateException(
+          "Dungeon-entry schema must exist before return-point migration");
     }
+
+    addMissingColumns(statement, members);
   }
 
   private static void addMissingColumns(Statement statement, Set<String> members)

@@ -89,6 +89,7 @@ PvpSchemaStore 管建表和旧赛季迁移；加入与排座在 PvpRoomJoinStore
 SQLite 测试夹具的 longOrZero、longOrMinusOne、intOrMinusOne、textOrNull、textOrEmpty 说的是“无记录”时的结果。返回的条目本身可能含 SQL NULL，不能将其当成无记录，也不能把真正的查询错误转换为零。
 
 ### 启动迁移中的延迟事务
+世界/频道默认值、键位、会话数值、副本返程列、设置和角色数据依次使用 PlayerSetupStep。在同一连接上，每一步单独提交；若副本登记表缺失，前面三个步骤保留，后两个不会执行。单项迁移仍只执行自己的工作。
 迁移步骤已取得连接时，用 MigrationTransaction.run 把原有 SQL 放在一次 JDBC 延迟事务内。成功只提交一次；失败保留原异常后回滚，回滚失败作为附带原因。不要用它替换需要 BEGIN IMMEDIATE 的业务写事务，也不要包住会提前提交或返回的旧迁移。
 
 ### 排行榜为什么保留一个入口

@@ -31,54 +31,51 @@ public final class RoleProtocolMigration {
   }
 
   public static void apply(Database database, String resourceRoot) {
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
-      connection.setAutoCommit(false);
-      createRoleProtocolTables(statement);
-      seedSceneRules(connection);
+    PlayerSetupStep.ROLE.apply(database, resourceRoot);
+  }
 
+  static void restoreRole(Connection connection, Statement statement, String resourceRoot) throws Exception {
+    createRoleProtocolTables(statement);
+    seedSceneRules(connection);
+
+    statement.execute(
+        "INSERT OR IGNORE INTO role_protocol_status_type SELECT Key,StatusType,'DefaultStatusData"
+            + " SDB' FROM DefaultStatusData WHERE Key IS NOT NULL AND StatusType IS NOT NULL");
+    statement.execute(
+        "INSERT OR IGNORE INTO character_protocol_identity(character_id,player_serial,source)"
+            + " SELECT id,id,'game_character primary identity; independent of Actor.Serial' FROM"
+            + " game_character WHERE id>0");
+
+    for (String statusName : List.of("head", "upper", "lower", "hand", "foot", "face", "eye")) {
       statement.execute(
-          "INSERT OR IGNORE INTO role_protocol_status_type SELECT Key,StatusType,'DefaultStatusData"
-              + " SDB' FROM DefaultStatusData WHERE Key IS NOT NULL AND StatusType IS NOT NULL");
-      statement.execute(
-          "INSERT OR IGNORE INTO character_protocol_identity(character_id,player_serial,source)"
-              + " SELECT id,id,'game_character primary identity; independent of Actor.Serial' FROM"
-              + " game_character WHERE id>0");
-
-      for (String statusName : List.of("head", "upper", "lower", "hand", "foot", "face", "eye")) {
-        statement.execute(
-            "INSERT OR IGNORE INTO character_protocol_customizing SELECT id,'"
-                + statusName.toUpperCase(java.util.Locale.ROOT)
-                + "',((COALESCE(color_"
-                + statusName
-                + ",0)>>16)&255),((COALESCE(color_"
-                + statusName
-                + ",0)>>8)&255),(COALESCE(color_"
-                + statusName
-                + ",0)&255),'legacy business-column wire projection; not a resource hash' FROM"
-                + " game_character");
-      }
-
-      statement.execute(
-          "INSERT OR IGNORE INTO role_protocol_equipment_group SELECT"
-              + " 0,COALESCE(MAX(slot_index)+1,0),'equipment_slot_map BASIC bounds' FROM"
-              + " equipment_slot_map WHERE tab_index=0");
-
-      seedEquipmentTabBounds(connection);
-
-      try (PreparedStatement seedPs =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO role_protocol_default VALUES(?,?,?,?,?)")) {
-        seedBatch(seedPs, "Dynamic", "", RoleProtocolDefaults.dynamic());
-        seedBatch(seedPs, "Etc", "", RoleProtocolDefaults.etc());
-        seedPs.executeBatch();
-      }
-      importStatusScript(
-          connection, Path.of(resourceRoot).resolve("Common/Script/Formula/UpdateStatus.lua"));
-      connection.commit();
-    } catch (Exception failure) {
-      throw new IllegalStateException("Role protocol migration failed", failure);
+          "INSERT OR IGNORE INTO character_protocol_customizing SELECT id,'"
+              + statusName.toUpperCase(java.util.Locale.ROOT)
+              + "',((COALESCE(color_"
+              + statusName
+              + ",0)>>16)&255),((COALESCE(color_"
+              + statusName
+              + ",0)>>8)&255),(COALESCE(color_"
+              + statusName
+              + ",0)&255),'legacy business-column wire projection; not a resource hash' FROM"
+              + " game_character");
     }
+
+    statement.execute(
+        "INSERT OR IGNORE INTO role_protocol_equipment_group SELECT"
+            + " 0,COALESCE(MAX(slot_index)+1,0),'equipment_slot_map BASIC bounds' FROM"
+            + " equipment_slot_map WHERE tab_index=0");
+
+    seedEquipmentTabBounds(connection);
+
+    try (PreparedStatement seedPs =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO role_protocol_default VALUES(?,?,?,?,?)")) {
+      seedBatch(seedPs, "Dynamic", "", RoleProtocolDefaults.dynamic());
+      seedBatch(seedPs, "Etc", "", RoleProtocolDefaults.etc());
+      seedPs.executeBatch();
+    }
+    importStatusScript(
+        connection, Path.of(resourceRoot).resolve("Common/Script/Formula/UpdateStatus.lua"));
   }
 
   private static void importStatusScript(Connection connection, Path sourcePath) throws Exception {

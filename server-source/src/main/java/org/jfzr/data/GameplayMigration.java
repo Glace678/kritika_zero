@@ -40,12 +40,7 @@ public final class GameplayMigration {
     VipEffectsMigration.apply(database, resourceRoot);
     ConsumableMigration.apply(database, resourceRoot);
     GameCatalogStep.combat(database, resourceRoot);
-    LoginProtocolMigration.apply(database, resourceRoot);
-    InputCommandMigration.apply(database, resourceRoot);
-    SessionValuesMigration.apply(database, resourceRoot);
-    DungeonReturnMigration.apply(database);
-    LoginConfigurationMigration.apply(database, resourceRoot);
-    RoleProtocolMigration.apply(database, resourceRoot);
+    PlayerSetupStep.applyAll(database, resourceRoot);
     GameCatalogStep.characterGrowth(database, resourceRoot);
     StageProgressMigration.apply(database, resourceRoot);
     GameCatalogStep.playerDefaults(database, resourceRoot);

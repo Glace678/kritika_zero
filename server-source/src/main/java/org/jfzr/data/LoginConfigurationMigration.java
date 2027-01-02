@@ -13,7 +13,6 @@ import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.protocol.EventConfigurationCodec;
 import org.w3c.dom.Element;
@@ -22,54 +21,43 @@ public final class LoginConfigurationMigration {
   private LoginConfigurationMigration() {}
 
   public static void apply(Database database, String applyKey) {
-    try (Connection connection = database.open()) {
-      connection.setAutoCommit(false);
+    PlayerSetupStep.SETTINGS.apply(database, applyKey);
+  }
 
-      try (Statement statement = connection.createStatement()) {
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS login_configuration_source(message_index INTEGER PRIMARY"
-                + " KEY,source_file TEXT NOT NULL,source_sha256 TEXT NOT"
-                + " NULL,repaired_attribute_count INTEGER NOT NULL,row_count INTEGER NOT"
-                + " NULL,imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS login_configuration_definition(message_index INTEGER NOT"
-                + " NULL,ordinal INTEGER NOT NULL,definition_id TEXT NOT NULL,definition_xml TEXT"
-                + " NOT NULL,PRIMARY KEY(message_index,ordinal))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS login_configuration_default(field_path TEXT PRIMARY"
-                + " KEY,kind TEXT NOT NULL,value TEXT NOT NULL,evidence TEXT NOT NULL)");
+  static void restoreDefinitions(Connection connection, Statement statement, String applyKey) throws Exception {
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS login_configuration_source(message_index INTEGER PRIMARY"
+            + " KEY,source_file TEXT NOT NULL,source_sha256 TEXT NOT"
+            + " NULL,repaired_attribute_count INTEGER NOT NULL,row_count INTEGER NOT"
+            + " NULL,imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS login_configuration_definition(message_index INTEGER NOT"
+            + " NULL,ordinal INTEGER NOT NULL,definition_id TEXT NOT NULL,definition_xml TEXT"
+            + " NOT NULL,PRIMARY KEY(message_index,ordinal))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS login_configuration_default(field_path TEXT PRIMARY"
+            + " KEY,kind TEXT NOT NULL,value TEXT NOT NULL,evidence TEXT NOT NULL)");
+
+    var definitions = defaults();
+    try (PreparedStatement insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO login_configuration_default(field_path,kind,value,evidence)"
+            + " VALUES(?,?,?,?)")) {
+      for (var entry : definitions.entrySet()) {
+        var field = entry.getValue();
+        insert.setString(1, entry.getKey());
+        insert.setString(2, field.kind());
+        insert.setString(3, field.value());
+        insert.setString(4, field.evidence());
+        insert.executeUpdate();
       }
-
-      Map lookup = defaults();
-
-      for (Entry entry : (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (lookup.entrySet())) {
-        try (PreparedStatement insertLoginConfigurationDefault =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO login_configuration_default(field_path,kind,value,evidence)"
-                    + " VALUES(?,?,?,?)")) {
-          insertLoginConfigurationDefault.setString(1, (String) entry.getKey());
-          insertLoginConfigurationDefault.setString(
-              2, ((LoginConfigurationDao.Default) entry.getValue()).kind());
-          insertLoginConfigurationDefault.setString(
-              3, ((LoginConfigurationDao.Default) entry.getValue()).value());
-          insertLoginConfigurationDefault.setString(
-              4, ((LoginConfigurationDao.Default) entry.getValue()).evidence());
-          insertLoginConfigurationDefault.executeUpdate();
-        }
-      }
-
-      for (int number : List.of(4, 6, 8, 10, 11)) {
-        refreshLoginDefinitions(connection, applyKey, lookup, number);
-      }
-
-      connection.commit();
-    } catch (Exception failure) {
-      throw new IllegalStateException("Current China login configuration import failed", failure);
+    }
+    for (int number : List.of(4, 6, 8, 10, 11)) {
+      refreshLoginDefinitions(connection, applyKey, definitions, number);
     }
   }
 
   private static Map<String, LoginConfigurationDao.Default> defaults() {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    var orderedLookup = new LinkedHashMap<String, LoginConfigurationDao.Default>();
     addEventHeaderDefaults(orderedLookup);
     addEventDateDefaults(orderedLookup);
     addEventEffectDefaults(orderedLookup);
@@ -90,7 +78,7 @@ public final class LoginConfigurationMigration {
   }
 
   private static void refreshLoginDefinitions(
-      Connection connection, String applyKey, Map lookup, int number) throws Exception {
+      Connection connection, String applyKey, Map<String, LoginConfigurationDao.Default> lookup, int number) throws Exception {
     LoginConfigurationSource.Source source = LoginConfigurationSource.read(applyKey, number);
     boolean enabled = false;
 

@@ -111,45 +111,35 @@ public final class InputCommandMigration {
   }
 
   public static void apply(Database database, String applyKey) {
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
+    PlayerSetupStep.INPUT.apply(database, applyKey);
+  }
 
-      try {
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS input_command_default(ordinal INTEGER PRIMARY"
-                + " KEY,binding_id TEXT NOT NULL,key_name TEXT NOT NULL,command_name TEXT NOT"
-                + " NULL,key_state TEXT NOT NULL,active_state TEXT NOT NULL,with_key TEXT NOT"
-                + " NULL,enabled INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS input_command_default_source(source_file TEXT PRIMARY"
-                + " KEY,sha256 TEXT NOT NULL,command_count INTEGER NOT NULL,imported_at TEXT NOT"
-                + " NULL DEFAULT CURRENT_TIMESTAMP)");
+  static void restoreBindings(Connection connection, Statement statement, String applyKey) throws Exception {
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS input_command_default(ordinal INTEGER PRIMARY"
+            + " KEY,binding_id TEXT NOT NULL,key_name TEXT NOT NULL,command_name TEXT NOT"
+            + " NULL,key_state TEXT NOT NULL,active_state TEXT NOT NULL,with_key TEXT NOT"
+            + " NULL,enabled INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS input_command_default_source(source_file TEXT PRIMARY"
+            + " KEY,sha256 TEXT NOT NULL,command_count INTEGER NOT NULL,imported_at TEXT NOT"
+            + " NULL DEFAULT CURRENT_TIMESTAMP)");
 
-        boolean currentEnabled;
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT 1 FROM input_command_default_source WHERE"
-                    + " source_file='AppleMain/UI2/InputCommand.xml'")) {
-          currentEnabled = rows.next();
-        }
-
-        if (!currentEnabled) {
-          importCommandDefaults(applyKey, connection);
-        }
-
-        String currentCommands = commands(connection);
-
-        normalizeMissingCommands(connection, currentCommands);
-
-        connection.commit();
-      } catch (Exception failure) {
-        connection.rollback();
-        throw failure;
-      }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Input command business migration failed", currentFailure);
+    boolean currentEnabled;
+    try (ResultSet rows =
+        statement.executeQuery(
+            "SELECT 1 FROM input_command_default_source WHERE"
+                + " source_file='AppleMain/UI2/InputCommand.xml'")) {
+      currentEnabled = rows.next();
     }
+
+    if (!currentEnabled) {
+      importCommandDefaults(applyKey, connection);
+    }
+
+    String currentCommands = commands(connection);
+
+    normalizeMissingCommands(connection, currentCommands);
   }
 
   private static void importCommandDefaults(String applyKey, Connection connection)
