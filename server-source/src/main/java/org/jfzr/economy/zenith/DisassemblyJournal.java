@@ -15,10 +15,20 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.FeatureDb;
 
 public final class DisassemblyJournal {
+  private static final String BAG_COUNT_SQL = """
+      SELECT count(*) FROM character_inventory
+      WHERE character_id=? AND COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)),0),id)=?
+      """;
+  private static final String VAULT_COUNT_SQL = """
+      SELECT count(*) FROM p14_salvage_recovery
+      WHERE character_id=? AND ((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?
+      """;
+
   private record Removed(long uid, String key) {}
 
   private final Connection connection;
@@ -50,12 +60,26 @@ public final class DisassemblyJournal {
 
   public void settle(int fee, long wallet, Map<String, Integer> expected, List<FeatureDb.InventoryChange> grants)
       throws Exception {
+    settle(fee, wallet, expected, grants, false);
+  }
+
+  public void settle(
+      int fee,
+      long wallet,
+      Map<String, Integer> expected,
+      List<FeatureDb.InventoryChange> grants,
+      boolean retainedInVault)
+      throws Exception {
     if (scalar(connection, "SELECT gold FROM game_character WHERE id=?", owner) != wallet) {
       throw new IllegalArgumentException("Salvage wallet mismatch");
     }
     ledger.consume(owner, "salvage", "GOLD", 0, fee, wallet);
     for (var input : removed) {
-      StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      if (retainedInVault) {
+        assertRetainedInVault(input.uid());
+      } else {
+        StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      }
       ledger.consume(owner, "salvage", item(input.key()), input.uid(), 1, 0);
     }
     var totals = new HashMap<String, Integer>();
@@ -79,5 +103,13 @@ public final class DisassemblyJournal {
         throw new IllegalArgumentException("Salvage output drift");
       }
     }
+  }
+
+  private void assertRetainedInVault(long uid) throws SQLException {
+    if (scalar(connection, BAG_COUNT_SQL, owner, uid) != 0
+        || scalar(connection, VAULT_COUNT_SQL, owner, uid) != 1) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+    StockIdentity.verify(connection, uid, 1);
   }
 }

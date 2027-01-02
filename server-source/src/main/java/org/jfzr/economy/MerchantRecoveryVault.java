@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
@@ -95,7 +96,7 @@ public final class MerchantRecoveryVault {
         || Math.addExact(EconomyTransaction.wallet(connection, sale.owner()), sale.price()) != wallet) {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
-    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    assertSoldCustody(connection, sale.owner(), saved.id(), entry.legacy(), saved.uid());
     cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)
@@ -103,6 +104,26 @@ public final class MerchantRecoveryVault {
     String item = UnifiedGameLedgerRepository.item(saved.item().itemId());
     pending.ledger.consume(sale.owner(), ACCOUNT, item, saved.uid(), 1, 0);
     pending.ledger.grant(sale.owner(), ACCOUNT, "GOLD", 0, sale.price(), wallet);
+  }
+
+  private static void assertSoldCustody(
+      Connection connection, long owner, long ticket, long legacySale, long uid) throws SQLException {
+    long inBag = SalvageVaultSnapshot.count(connection, """
+        SELECT count(*) FROM character_inventory
+        WHERE character_id=? AND COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)),0),id)=?
+        """, owner, uid);
+    long inVault = SalvageVaultSnapshot.count(connection, """
+        SELECT count(*) FROM p14_salvage_recovery
+        WHERE ticket=? AND character_id=? AND ((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?
+        """, ticket, owner, uid);
+    long inSale = SalvageVaultSnapshot.count(connection, """
+        SELECT count(*) FROM track2_merchant_sale
+        WHERE id=? AND owner=? AND was_full=1 AND ((COALESCE(serial_hi,0)<<32) | (serial_lo & 4294967295))=?
+        """, legacySale, owner, uid);
+    if (inBag != 0 || inVault != 1 || inSale != 1) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+    StockIdentity.verify(connection, uid, 2);
   }
 
   private static void cleanupSoldCompanionRows(Connection connection, long owner, long instanceId)
@@ -246,8 +267,6 @@ public final class MerchantRecoveryVault {
     var ledger = new UnifiedGameLedgerRepository(connection, REBUY, key);
     ledger.consume(owner, ACCOUNT, "GOLD", 0, entry.price(), wallet);
     ledger.grant(owner, ACCOUNT, itemAsset, item.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", entry.ticket(), owner));
     return new BuyBackService.Restored(item.item().id(), item.item().tab(), item.item().slot(), wallet);
   }
 
