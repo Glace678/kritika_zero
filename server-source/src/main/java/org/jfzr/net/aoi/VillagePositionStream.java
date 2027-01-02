@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
@@ -119,6 +120,17 @@ public final class VillagePositionStream {
     long lastWakeNanos = Long.MIN_VALUE;
     long windowStartNanos = Long.MIN_VALUE;
     int windowDelivered;
+    boolean wakePending;
+    ScheduledFuture<?> pendingWakeTask;
+
+    void cancelPendingWake() {
+      wakePending = false;
+      ScheduledFuture<?> task = pendingWakeTask;
+      pendingWakeTask = null;
+      if (task != null) {
+        task.cancel(false);
+      }
+    }
 
     long lastForOpcode(int opcode) {
       if (opcode == OP_POSITION_SYNC) {
@@ -257,7 +269,7 @@ public final class VillagePositionStream {
     pendingGameSessions.remove(session);
     trackedNonGameSessions.remove(session);
     fanoutTimestamps.remove(session);
-    fanoutThrottles.remove(session);
+    clearFanoutThrottle(session);
     motionStates.remove(session);
     allGameSessionsIndexed = false;
     Seat seat = active.remove(session);
@@ -419,6 +431,7 @@ public final class VillagePositionStream {
       return;
     }
     grid.evictFarForActor(actor.slot);
+    cancelPendingWake(session);
     wakeFollowingViewers(actor);
   }
 
@@ -639,7 +652,7 @@ public final class VillagePositionStream {
     }
     if (!state.sameContext(session)) {
       state.resetContext(session, limits);
-      fanoutThrottles.remove(session);
+      clearFanoutThrottle(session);
     }
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
@@ -886,7 +899,7 @@ public final class VillagePositionStream {
     }
     if (!sameCtx) {
       state.resetContext(sender, limits);
-      fanoutThrottles.remove(sender);
+      clearFanoutThrottle(sender);
     }
     return state;
   }
@@ -1094,6 +1107,91 @@ public final class VillagePositionStream {
     return Math.min(fanoutMinIntervalNanos, actionMinIntervalNanos);
   }
 
+  private void cancelPendingWake(Session session) {
+    FanoutThrottle throttle = fanoutThrottles.get(session);
+    if (throttle != null) {
+      throttle.cancelPendingWake();
+    }
+  }
+
+  private void clearFanoutThrottle(Session session) {
+    FanoutThrottle throttle = fanoutThrottles.remove(session);
+    if (throttle != null) {
+      throttle.cancelPendingWake();
+    }
+  }
+
+  private long remainingDeferredWakeNanos(FanoutThrottle throttle, long now) {
+    long aggWindow = aggregateCooldownNanos();
+    if (aggWindow <= 0L) {
+      return 0L;
+    }
+    long remaining = 0L;
+    if (throttle.lastWakeNanos != Long.MIN_VALUE) {
+      remaining = Math.max(remaining, aggWindow - (now - throttle.lastWakeNanos));
+    }
+    if (throttle.windowStartNanos != Long.MIN_VALUE
+        && throttle.windowDelivered >= maxFanoutPeers) {
+      remaining = Math.max(remaining, aggWindow - (now - throttle.windowStartNanos));
+    }
+    return remaining;
+  }
+
+  private void scheduleDeferredWake(Session sender, Seat actor, int opcode) {
+    FanoutThrottle throttle = fanoutThrottles.computeIfAbsent(sender, ignored -> new FanoutThrottle());
+    throttle.wakePending = true;
+    if (throttle.pendingWakeTask != null && !throttle.pendingWakeTask.isDone()) {
+      return;
+    }
+    long now = clock.getAsLong();
+    long remaining = remainingDeferredWakeNanos(throttle, now);
+    long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
+    if (minInterval > 0L) {
+      long last = throttle.lastForOpcode(opcode);
+      if (last != Long.MIN_VALUE) {
+        remaining = Math.max(remaining, minInterval - (now - last));
+      }
+    }
+    scheduleDeferredWakeTask(sender, actor, throttle, remaining);
+  }
+
+  private void scheduleDeferredWakeTask(
+      Session sender, Seat actor, FanoutThrottle throttle, long remainingNanos) {
+    long maxDelay = Math.max(fanoutMinIntervalNanos, aggregateCooldownNanos());
+    long clamped = maxDelay > 0L ? Math.min(remainingNanos, maxDelay) : remainingNanos;
+    long delayNanos = Math.max(1L, clamped);
+    try {
+      throttle.pendingWakeTask =
+          sender.channel().eventLoop().schedule(
+              () -> runDeferredWake(sender, actor), delayNanos, TimeUnit.NANOSECONDS);
+    } catch (RejectedExecutionException closedLoop) {
+      forget(sender);
+    }
+  }
+
+  private synchronized void runDeferredWake(Session sender, Seat expectedActor) {
+    FanoutThrottle throttle = fanoutThrottles.get(sender);
+    if (throttle == null) {
+      return;
+    }
+    throttle.pendingWakeTask = null;
+    if (!throttle.wakePending
+        || existing(sender) != expectedActor
+        || !expectedActor.current(sessions)) {
+      throttle.wakePending = false;
+      return;
+    }
+    long now = clock.getAsLong();
+    long remaining = remainingDeferredWakeNanos(throttle, now);
+    if (remaining > 0L) {
+      scheduleDeferredWakeTask(sender, expectedActor, throttle, remaining);
+      return;
+    }
+    throttle.wakePending = false;
+    throttle.lastWakeNanos = now;
+    wakeFollowingViewers(expectedActor);
+  }
+
   private synchronized int prepareMovementFanout(Session sender, int opcode) {
     indexMovementPeer(sender);
     Seat actor = existing(sender);
@@ -1103,10 +1201,18 @@ public final class VillagePositionStream {
     }
     int budget = remainingFanoutBudget(sender, opcode);
     if (budget <= 0) {
+      if (moved) {
+        scheduleDeferredWake(sender, actor, opcode);
+      }
       return 0;
     }
-    if (moved && canWakeChanged(sender)) {
-      wakeFollowingViewers(actor);
+    if (moved) {
+      if (canWakeChanged(sender)) {
+        cancelPendingWake(sender);
+        wakeFollowingViewers(actor);
+      } else {
+        scheduleDeferredWake(sender, actor, opcode);
+      }
     }
     return budget;
   }
