@@ -6,6 +6,7 @@
 package org.jfzr.physics.geometry;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.jfzr.physics.SweptColliderCCD;
 import org.jfzr.physics.SweptColliderCCD.Box;
@@ -21,25 +22,39 @@ import org.jfzr.physics.geometry.Bounds3.Sweep;
  */
 public final class LegacySweptScene {
     private static final double EXTREME_COORDINATE = 1e150;
+    private static final int[] EMPTY_INT_ARRAY = new int[0];
 
     private final SahBvh tree;
     private final List<List<Box>> singletons;
-    private final boolean extremeBounds;
+    private final int[] normalOriginalIndices;
+    private final int[] extremeOriginalIndices;
 
     public LegacySweptScene(List<Box> obstacles) {
-        List<Bounds3> bounds = new ArrayList<>(obstacles.size());
-        List<List<Box>> entries = new ArrayList<>(obstacles.size());
-        boolean hasExtreme = false;
+        int count = obstacles.size();
+        List<Bounds3> normalBounds = new ArrayList<>(count);
+        List<List<Box>> entries = new ArrayList<>(count);
+        int[] normalIndices = new int[count];
+        int normalCount = 0;
+        int[] extremeIndices = EMPTY_INT_ARRAY;
+        int extremeCount = 0;
+        int index = 0;
         for (Box box : obstacles) {
-            if (isExtreme(box.min()) || isExtreme(box.max())) {
-                hasExtreme = true;
-            }
-            bounds.add(new Bounds3(convert(box.min()), convert(box.max())));
             entries.add(List.of(box));
+            if (isExtreme(box.min()) || isExtreme(box.max())) {
+                extremeIndices = appendIndex(extremeIndices, extremeCount, index);
+                extremeCount++;
+            } else {
+                normalBounds.add(new Bounds3(convert(box.min()), convert(box.max())));
+                normalIndices[normalCount++] = index;
+            }
+            index++;
         }
-        tree = new SahBvh(bounds);
+        tree = new SahBvh(normalBounds);
         singletons = List.copyOf(entries);
-        extremeBounds = hasExtreme;
+        normalOriginalIndices = Arrays.copyOf(normalIndices, normalCount);
+        extremeOriginalIndices = extremeCount == 0
+                ? EMPTY_INT_ARRAY
+                : Arrays.copyOf(extremeIndices, extremeCount);
     }
 
     public Hit first(Vec origin, Vec delta, Vec half) {
@@ -55,15 +70,31 @@ public final class LegacySweptScene {
             throw new IllegalArgumentException("extent");
         }
         LegacySearch search = new LegacySearch(origin, delta, half);
-        if (extremeBounds || isExtreme(origin) || isExtreme(delta) || isExtreme(half)) {
+        if (isExtreme(origin) || isExtreme(delta) || isExtreme(half)) {
             for (int index = 0; index < singletons.size(); index++) {
                 search.test(index);
             }
             return search.best;
         }
         Sweep sweep = new Sweep(convert(origin), convert(delta), convert(half), 1);
-        tree.visitCandidates(sweep, workspace, search::test);
+        if (extremeOriginalIndices.length == 0) {
+            tree.visitCandidates(sweep, workspace, search::test);
+            return search.best;
+        }
+        tree.visitCandidates(sweep, workspace, candidate -> search.test(normalOriginalIndices[candidate]));
+        for (int index : extremeOriginalIndices) {
+            search.test(index);
+        }
         return search.best;
+    }
+
+    private static int[] appendIndex(int[] array, int size, int value) {
+        int[] target = array;
+        if (size == target.length) {
+            target = Arrays.copyOf(target, Math.max(4, target.length * 2));
+        }
+        target[size] = value;
+        return target;
     }
 
     private static boolean isExtreme(Vec vector) {
