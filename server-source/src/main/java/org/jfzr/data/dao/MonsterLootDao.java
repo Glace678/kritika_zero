@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改结算或查询同时检查成功、拒绝和回滚路径，不使用真实存档。
 package org.jfzr.data.dao;
 
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.util.ArrayList;
@@ -25,13 +26,24 @@ public final class MonsterLootDao {
 
   final RandomGenerator random;
 
+  final Path resourceRoot;
+
   public MonsterLootDao(Database inputDb) {
-    this(inputDb, new SecureRandom());
+    this(inputDb, new SecureRandom(), null);
   }
 
   public MonsterLootDao(Database inputDb, RandomGenerator inputRandom) {
+    this(inputDb, inputRandom, null);
+  }
+
+  public MonsterLootDao(Database inputDb, Path inputResourceRoot) {
+    this(inputDb, new SecureRandom(), inputResourceRoot);
+  }
+
+  public MonsterLootDao(Database inputDb, RandomGenerator inputRandom, Path inputResourceRoot) {
     this.db = inputDb;
     this.random = inputRandom;
+    this.resourceRoot = inputResourceRoot;
   }
 
   public List<MonsterLootDao.Ground> ground(long groundId, String groundKey, String inputGroundKey) {

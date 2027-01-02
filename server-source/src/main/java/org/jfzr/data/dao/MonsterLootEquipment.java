@@ -5,6 +5,7 @@
 package org.jfzr.data.dao;
 
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -17,6 +18,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.economy.NativeEquipmentOptions;
@@ -26,8 +28,10 @@ import org.slf4j.LoggerFactory;
 final class MonsterLootEquipment {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootEquipment.class);
   static final String IDENTIFY_STATUS_SOURCE = "p3:SDB-identify";
+  private static final int MAX_WARNED_MISSING_ROOTS = 256;
   private static final ConcurrentHashMap<Path, CachedOptions> OPTION_CACHE =
       new ConcurrentHashMap<>();
+  private static final Set<String> WARNED_MISSING_ROOTS = ConcurrentHashMap.newKeySet();
 
   private record EquipmentMeta(
       boolean identified,
@@ -411,12 +415,15 @@ final class MonsterLootEquipment {
   private static void mergeRandomIdentifyAffixes(
       MonsterLootDao owner, Connection connection, EquipmentMeta meta, String grade,
       TreeMap<String, Double> statuses) throws Exception {
-    Path sdbRoot = resolveIdentifyOptionRoot(owner.db.file());
+    Path dbFile = owner.db == null ? null : owner.db.file();
+    Path explicitRoot = owner.resourceRoot;
+    Path sdbRoot = resolveIdentifyOptionRoot(explicitRoot, dbFile);
+    String warnKey = missingRootWarnKey(dbFile, explicitRoot);
     if (sdbRoot == null) {
-      log.debug("[monster-loot] IdentifyOptionList.xml not found near {}; keeping base statuses",
-          owner.db.file());
+      warnMissingIdentifyOptionRoot(warnKey, dbFile, explicitRoot);
       return;
     }
+    WARNED_MISSING_ROOTS.remove(warnKey);
     NativeEquipmentOptions nativeOptions = loadOptionPoolsCached(sdbRoot);
     if (nativeOptions == null) {
       return;
@@ -509,7 +516,38 @@ final class MonsterLootEquipment {
     }
   }
 
-  private static Path resolveIdentifyOptionRoot(Path dbFile) {
+  private static String missingRootWarnKey(Path dbFile, Path explicitRoot) {
+    String dbKey = dbFile == null ? "" : dbFile.toAbsolutePath().normalize().toString();
+    String rootKey = explicitRoot == null ? "" : explicitRoot.toAbsolutePath().normalize().toString();
+    return dbKey + "|" + rootKey;
+  }
+
+  private static void warnMissingIdentifyOptionRoot(
+      String warnKey, Path dbFile, Path explicitRoot) {
+    if (WARNED_MISSING_ROOTS.size() >= MAX_WARNED_MISSING_ROOTS
+        && !WARNED_MISSING_ROOTS.contains(warnKey)) {
+      WARNED_MISSING_ROOTS.clear();
+    }
+    if (WARNED_MISSING_ROOTS.add(warnKey)) {
+      log.warn(
+          "[monster-loot] IdentifyOptionList.xml not found (db={}, configuredRoot={}); keeping base statuses only",
+          dbFile,
+          explicitRoot);
+    } else {
+      log.debug(
+          "[monster-loot] IdentifyOptionList.xml not found (db={}, configuredRoot={}); keeping base statuses only",
+          dbFile,
+          explicitRoot);
+    }
+  }
+
+  private static Path resolveIdentifyOptionRoot(Path explicitResourceRoot, Path dbFile) {
+    if (explicitResourceRoot != null) {
+      Path found = findOptionRootUnder(explicitResourceRoot.toAbsolutePath().normalize());
+      if (found != null) {
+        return found;
+      }
+    }
     Path dir = dbFile == null ? null : dbFile.toAbsolutePath().normalize().getParent();
     for (int depth = 0; dir != null && depth <= 3; depth++, dir = dir.getParent()) {
       Path found = findOptionRootUnder(dir);
@@ -517,15 +555,26 @@ final class MonsterLootEquipment {
         return found;
       }
     }
-    for (String prop : List.of("jfzr.test.resources", "jfzr.resource.root")) {
-      String configured = System.getProperty(prop);
-      Path found = configured == null || configured.isBlank()
-          ? null : findOptionRootUnder(Path.of(configured).toAbsolutePath().normalize());
+    for (String prop : List.of("jfzr.test.resources", "jfzr.resourceRoot", "jfzr.resource.root")) {
+      Path found = findOptionRootFromProperty(prop);
       if (found != null) {
         return found;
       }
     }
     return null;
+  }
+
+  private static Path findOptionRootFromProperty(String prop) {
+    String configured = System.getProperty(prop);
+    if (configured == null || configured.isBlank()) {
+      return null;
+    }
+    try {
+      return findOptionRootUnder(Path.of(configured.trim()).toAbsolutePath().normalize());
+    } catch (InvalidPathException ex) {
+      log.warn("[monster-loot] Invalid path in system property {}: {}", prop, ex.getMessage());
+      return null;
+    }
   }
 
   private static Path findOptionRootUnder(Path base) {
