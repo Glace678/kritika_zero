@@ -16,6 +16,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L081_PostCommitSyncGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -322,7 +323,17 @@ public final class EconomyPacketRouter {
   private static void handleReassign(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readReassignOption(packet);
-    CraftingSync.reassignNative(ctx, clientSession, req.targetItemSlotIndex(), req.useItemSlotIndex());
+    try {
+      CraftingSync.reassignNative(ctx, clientSession, req.targetItemSlotIndex(), req.useItemSlotIndex());
+    } catch (IllegalStateException postCommitMissing) {
+      if (!"Reforged equipment missing after commit".equals(postCommitMissing.getMessage())) {
+        throw postCommitMissing;
+      }
+      log.warn(
+          "[L081] reassign target moved after commit char={} slot={}; keep 0x6A3B Result=0",
+          owner,
+          req.targetItemSlotIndex());
+    }
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(0));
     }
@@ -347,8 +358,7 @@ public final class EconomyPacketRouter {
                   req.reidentifyItemId(),
                   ThreadLocalRandom.current().nextLong());
       if (EconomySession.same(clientSession, owner)) {
-        publishReidentifyResult(
-            ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
+        L081_PostCommitSyncGuard.publishReidentifyResultSafely(ctx, clientSession, owner, result);
       }
       return;
     }
@@ -393,38 +403,17 @@ public final class EconomyPacketRouter {
         new P12ConditionalS2cCodec.ItemResultData(result, itemData, 0L, 0));
   }
 
-  private static void publishReidentifyResult(
-      GameContext ctx,
-      Session clientSession,
-      int owner,
-      long instanceId,
-      long wallet,
-      List<RewardInventory.Removed> consumed)
-      throws Exception {
-    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed);
-  }
-
   private static void publishAppliedReidentify(
       GameContext ctx,
       Session clientSession,
       int owner,
       long instanceId,
       long wallet,
-      List<RewardInventory.Removed> consumed)
-      throws Exception {
-    publishConsumedRows(ctx, clientSession, consumed);
-    var updated =
-        new FeatureDb(ctx.database())
-            .inventory(owner).stream()
-            .filter(row -> row.id() == instanceId && !row.equipped())
-            .findFirst()
-            .orElseThrow(() -> new IllegalArgumentException("Updated equipment not found in bag"));
-    ctx.sendPacket(
-        clientSession,
-        new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
-    GoldSender.send(ctx, clientSession, wallet);
-    var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
-    ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+      List<RewardInventory.Removed> consumed) {
+    var identification =
+        new RepairAndOptionService.Identification(wallet, instanceId, null, Map.of(), consumed);
+    L081_PostCommitSyncGuard.publishReidentifyResultSafely(
+        ctx, clientSession, owner, identification);
   }
 
   private static Phase8EconomyCodec.ReidentifyRequest readReidentifyAllInOne(Packet packet) {
@@ -495,13 +484,20 @@ public final class EconomyPacketRouter {
   }
 
   private static Map<String, Object> previewCandidateItem(
-      GameContext ctx, int owner, long instanceId, Map<String, Double> candidateOptions)
-      throws Exception {
-    var row =
-        new FeatureDb(ctx.database()).inventory(owner).stream()
-            .filter(invRow -> invRow.id() == instanceId)
-            .findFirst()
-            .orElseThrow(() -> new IllegalArgumentException("Staged equipment not found"));
+      GameContext ctx, int owner, long instanceId, Map<String, Double> candidateOptions) {
+    List<FeatureDb.InvRow> bag = new FeatureDb(ctx.database()).inventory(owner);
+    Optional<FeatureDb.InvRow> rowOpt = L081_PostCommitSyncGuard.findBagRowSafely(bag, instanceId);
+    if (rowOpt.isEmpty()) {
+      rowOpt = bag.stream().filter(invRow -> invRow.id() == instanceId).findFirst();
+    }
+    if (rowOpt.isEmpty()) {
+      log.warn(
+          "[L081] reidentify preview target moved after commit char={} instance={}; degrade preview item",
+          owner,
+          instanceId);
+      return null;
+    }
+    FeatureDb.InvRow row = rowOpt.get();
     var itemMap = new LinkedHashMap<>(InventoryItemBusiness.inventory(row, row.count()));
     var statusEntries = new ArrayList<Map<String, Object>>();
     for (var entry : candidateOptions.entrySet()) {
