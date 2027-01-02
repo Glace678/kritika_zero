@@ -45,13 +45,21 @@ public final class L009MentorLoginHydrator {
         || session.characterId() <= 0) {
       return false;
     }
-    L009MentorSnapshotEncoder.MentorSnapshot snapshot = readOnlineSnapshot(dao, session);
-    if (snapshot == null || !snapshot.hasHydratableState()) {
+    try {
+      L009MentorSnapshotEncoder.MentorSnapshot snapshot = readOnlineSnapshot(dao, session);
+      if (snapshot == null || !snapshot.hasHydratableState()) {
+        return false;
+      }
+      Packet packet = L009MentorSnapshotEncoder.encodeTotalMentoringPacket(snapshot);
+      sender.accept(packet);
+      return true;
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[L009] 上线师徒状态水合发送失败 char={}: {}",
+          session.characterId(),
+          failure.getMessage());
       return false;
     }
-    Packet packet = L009MentorSnapshotEncoder.encodeTotalMentoringPacket(snapshot);
-    sender.accept(packet);
-    return true;
   }
 
   private static L009MentorSnapshotEncoder.MentorSnapshot readOnlineSnapshot(
@@ -60,9 +68,12 @@ public final class L009MentorLoginHydrator {
       long now = clock.instant().getEpochSecond();
       return dao.runRead(
           conn -> {
-            boolean hasBinding = L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_binding");
-            boolean hasPenalty = L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_penalty");
-            if (!hasBinding && !hasPenalty) {
+            boolean hasAnyTable =
+                L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_binding")
+                    || L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_penalty")
+                    || L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_cooldown")
+                    || L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_registration");
+            if (!hasAnyTable) {
               return null;
             }
             CommunityIdentity actor = CommunityIdentity.owner(conn, session);
@@ -75,19 +86,10 @@ public final class L009MentorLoginHydrator {
                 initial.activeBinding().mentorId() == actor.characterId()
                     ? initial.activeBinding().apprenticeId()
                     : initial.activeBinding().mentorId();
-            boolean oppOnline = L009MentorPushBootstrap.isCharacterOnline(oppId);
-            if (!oppOnline) {
+            if (!L009MentorPushBootstrap.isCharacterOnline(oppId)) {
               return initial;
             }
-            return new L009MentorSnapshotEncoder.MentorSnapshot(
-                initial.characterId(),
-                initial.activeBinding(),
-                initial.opponent(),
-                true,
-                initial.penaltyExpireAt(),
-                initial.graduateCount(),
-                initial.graduated(),
-                initial.nowEpochSeconds());
+            return initial.withOpponentOnline(true);
           });
     } catch (RuntimeException failure) {
       log.warn(

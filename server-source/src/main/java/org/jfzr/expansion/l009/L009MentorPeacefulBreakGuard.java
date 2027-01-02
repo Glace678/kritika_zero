@@ -127,6 +127,8 @@ public final class L009MentorPeacefulBreakGuard {
             || requestType == P12FriendMentorService.BREAK_REQUEST_FORCE,
         "invalid_break_request_type");
 
+    L009MentorSchemaGuard.verifySessionOwnerReadOnly(stateDao, clientSession, characterId);
+    L009MentorSchemaGuard.ensureAllSchemasOnce(stateDao);
     long penaltyMicros =
         stateDao.runAtomic(
             true,
@@ -147,6 +149,8 @@ public final class L009MentorPeacefulBreakGuard {
     boolean agree = body.bit();
     body.done();
 
+    L009MentorSchemaGuard.verifySessionOwnerReadOnly(stateDao, clientSession, characterId);
+    L009MentorSchemaGuard.ensureAllSchemasOnce(stateDao);
     AgreeOutcome outcome =
         stateDao.runAtomic(
             true,
@@ -158,8 +162,6 @@ public final class L009MentorPeacefulBreakGuard {
       Connection conn, int characterId, Session clientSession, int requestType, long targetId)
       throws SQLException {
     long oid = verifyActor(conn, characterId, clientSession);
-    P12FriendMentorService.ensureMentorSchema(conn);
-    L009MentorBreakGuardStore.ensureSchema(conn);
     long now = nowEpochSecond();
     ActiveBreakTarget target = findActiveBreakTarget(conn, oid, targetId);
     SocialBody.require(target != null, "active_binding_not_found");
@@ -203,29 +205,19 @@ public final class L009MentorPeacefulBreakGuard {
             target.bindingId());
     SocialBody.require(updated == 1, "active_binding_not_found");
     long penaltyExpireAt = now + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS;
-    exec(
-        conn,
-        "INSERT INTO p12_mentor_penalty(character_id, penalty_expire_at, reason, updated_at) "
-            + "VALUES(?, ?, ?, ?) "
-            + "ON CONFLICT(character_id) DO UPDATE SET "
-            + "penalty_expire_at=excluded.penalty_expire_at, "
-            + "reason=excluded.reason, updated_at=excluded.updated_at",
-        oid,
-        penaltyExpireAt,
-        "FORCE_BREAK",
-        now);
+    long effectivePenaltyExpireAt =
+        L009MentorSchemaGuard.recordMonotonicPenalty(
+            conn, oid, penaltyExpireAt, "FORCE_BREAK", now);
     long cooldownUntil = now + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
     L009MentorBreakGuardStore.recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
     L009MentorBreakGuardStore.recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
-    return toAppleMicros(penaltyExpireAt);
+    return toAppleMicros(effectivePenaltyExpireAt);
   }
 
   private static AgreeOutcome executeBreakAgreeInTxn(
       Connection conn, int characterId, Session clientSession, long bindingId, boolean agree)
       throws SQLException {
     long oid = verifyActor(conn, characterId, clientSession);
-    P12FriendMentorService.ensureMentorSchema(conn);
-    L009MentorBreakGuardStore.ensureSchema(conn);
     long now = nowEpochSecond();
     ActiveBreakTarget target = findActiveBindingById(conn, oid, bindingId);
     SocialBody.require(target != null, "active_binding_not_found");

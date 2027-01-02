@@ -521,6 +521,88 @@ public final class L009MentorBreakGuardTest {
     }
   }
 
+  private static void testUnauthenticatedZeroDdlAndMonotonicPenalty(
+      Path tempDir, Database db, P12WaveStateDao dao, MutableClock clock, Session pupil2)
+      throws Exception {
+    // 1. Fresh DB: unauthenticated session must be rejected before any DDL or write txn
+    Path freshDbPath = tempDir.resolve("guard-unauth-fresh.db");
+    try (Database freshDb = new Database(freshDbPath.toString())) {
+      exec(
+          freshDb,
+          "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT NOT NULL, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(
+          freshDb,
+          "CREATE TABLE IF NOT EXISTS game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 70, delete_at INTEGER)");
+      P12WaveStateDao freshDao = new P12WaveStateDao(freshDb);
+      Session unauth = new Session("unauth-guard", null, null);
+      expectRejectCode(
+          () ->
+              L009MentorPeacefulBreakGuard.handleBreakOpcode(
+                  freshDao,
+                  0,
+                  unauth,
+                  breakPacket(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE, 1L),
+                  new HashMap<>()),
+          "missing selected actor",
+          "unauthenticated 0x1A76 rejected before DDL");
+      Session forged = makeSession(999, 999L, "forged_acc");
+      expectRejectCode(
+          () ->
+              L009MentorPeacefulBreakGuard.handleBreakOpcode(
+                  freshDao,
+                  999,
+                  forged,
+                  agreePacket(L009MentorPeacefulBreakGuard.OP_BREAK_MENTOR_AGREE_ALT, 1L, true),
+                  new HashMap<>()),
+          "account not found",
+          "forged 0x394F rejected before DDL");
+      check(
+          scalar(
+                  freshDb,
+                  "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('p12_mentor_binding','l009_mentor_break_deny_cooldown')")
+              == 0L,
+          "unauthenticated requests create zero mentor/guard tables");
+    } finally {
+      Files.deleteIfExists(freshDbPath);
+      Files.deleteIfExists(Path.of(freshDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(freshDbPath + "-shm"));
+    }
+
+    // 2. Monotonic penalty: shorter force-break penalty never shortens existing longer penalty
+    long longPenalty = clock.epochSec + 10L * 86_400L;
+    exec(
+        db,
+        "INSERT OR REPLACE INTO p12_mentor_penalty(character_id, penalty_expire_at, reason, updated_at) "
+            + "VALUES(204, " + longPenalty + ", 'LONG_PENALTY', " + clock.epochSec + ")");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO p12_mentor_cooldown(character_id, cooldown_until) "
+            + "VALUES(203, " + longPenalty + "), (204, " + longPenalty + ")");
+    long activeBinding =
+        scalar(
+            db,
+            "SELECT id FROM p12_mentor_binding WHERE mentor_id=203 AND apprentice_id=204 AND status='ACTIVE' ORDER BY id DESC LIMIT 1");
+    check(activeBinding > 0L, "active binding exists for monotonic force-break check");
+    check(
+        L009MentorPeacefulBreakGuard.handleBreakOpcode(
+            dao,
+            pupil2.characterId(),
+            pupil2,
+            breakPacket(P12FriendMentorService.BREAK_REQUEST_FORCE, activeBinding),
+            new HashMap<>()),
+        "force break succeeds with existing longer penalty");
+    check(
+        scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=204")
+            == longPenalty,
+        "monotonic penalty preserves existing longer penalty_expire_at");
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=203")
+                == longPenalty
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=204")
+                == longPenalty,
+        "monotonic cooldown preserves existing longer cooldown_until");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("l009-mentor-break-guard-");
     Path dbPath = tempDir.resolve("jfzr.db");
@@ -545,6 +627,7 @@ public final class L009MentorBreakGuardTest {
       exec(db, "DELETE FROM p12_mentor_cooldown WHERE character_id IN (203, 204)");
       exec(db, "DELETE FROM p12_mentor_penalty WHERE character_id IN (203, 204)");
       testRollbackFlagAndDailyDenyLimit(dao, clock, mentor2, pupil2);
+      testUnauthenticatedZeroDdlAndMonotonicPenalty(tempDir, db, dao, clock, pupil2);
 
       System.out.println(
           "L009MentorBreakGuardTest PASSED (" + assertions + " assertions)");

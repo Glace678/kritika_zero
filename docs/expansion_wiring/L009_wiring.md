@@ -539,7 +539,7 @@ org.jfzr.expansion.l009.L009ExtensionRegistrar.bootstrapHooks(ctx);
 
 - 效果：
   - 绑定 `GameContext` 到 `L009ExtensionRegistrar`。
-  - 调用存量公开方法 `P12FriendMentorService.setPushHook(...)`，将师徒推送桥接到 `ctx.sessions()` 与 `ctx.sendPacket(...)`（角色离线时安全丢弃并记 `DEBUG` 日志，绝不抛异常）。
+  - 调用存量公开方法 `P12FriendMentorService.setPushHook(...)` 与 `L009SocialPushBootstrap.install(ctx)`，将师徒与社交推送桥接到 `ctx.sessions()` 与 `ctx.sendPacket(...)`（角色离线时安全丢弃并记 `DEBUG` 日志，绝不抛异常）。
 
 ### (3) 角色上线水合（可选同行联动）
 
@@ -549,7 +549,13 @@ org.jfzr.expansion.l009.L009ExtensionRegistrar.bootstrapHooks(ctx);
 org.jfzr.expansion.l009.L009ExtensionRegistrar.onCharacterOnline(ctx, session);
 ```
 
-- 效果：纯只读查询 `p12_mentor_binding` 与 `p12_mentor_penalty`，存在有效绑定、未过期待审 `BreakRequest` 或未过期强解惩罚时下发一条 `0xBCA0`（`TotalMentoringInfoChange`，Apple 微秒时间）覆盖 `RoleCreatedProjection` 的静态空占位；无状态时零下发。
+- 效果：
+  - 首次绑定 `BOUND_CONTEXT` 或推送钩子未就绪时自动补齐 `L009MentorPushBootstrap` 与 `L009SocialPushBootstrap` 装配。
+  - 纯只读查询 `p12_mentor_binding`、`p12_mentor_registration`、`p12_mentor_penalty` 与 `p12_mentor_cooldown`，存在有效绑定、未过期待审 `BreakRequest`、招募卡（`Enrollment` 字段 20-31）、待审拜师申请（`ApplyRequestInfos` 字段 32）、已出师记录（`GraduateMentorName`/`GraduateDateTime_37`）或未过期惩罚/冷却时下发完整 `0xBCA0`（`TotalMentoringInfoChange`，Apple 微秒时间）覆盖 `RoleCreatedProjection` 的静态空占位；编码与发送均纳入 `try-catch` 保护，无状态时零下发。
+- 安全与并发不变量：
+  - `L009MentorBreakRouter` 与 `L009MentorPeacefulBreakGuard` 先完成 `Session` 与 `CommunityIdentity.owner` 只读鉴权，再按 `Database` 实例维度执行一次性惰性建表（未鉴权会话零写事务、零 DDL）。
+  - 拒绝和平解约（`agree=false`）时向发起方推送 `0xDEE7` + `0xBCA0`，并同步向响应方推送最新 `0xBCA0` 以解除待确认弹窗。
+  - `p12_mentor_penalty.penalty_expire_at` 与 `p12_mentor_cooldown.cooldown_until` 写入统一采用 `MAX(old, excluded)` 单调语义，永不缩短已有更长惩罚或冷却。
 
 ## 2. 运行时开关与 `0x3DD6` 哈希碰撞核验
 
