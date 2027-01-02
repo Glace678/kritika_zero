@@ -190,7 +190,7 @@ final class PartyWireDispatcher {
   private static void onPartyInfo(
       PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
     int serial = readOptI32(r);
-    PartySnapshot info = service.getPartyInfo(serial);
+    PartySnapshot info = service.getPartyInfoFor(sender, serial);
     boolean mine = info != null && info.members().stream()
         .anyMatch(member -> member.characterId() == sender.characterId());
     sink.accept(sender, PartyModels.encodePartyInfoResult(info, mine));

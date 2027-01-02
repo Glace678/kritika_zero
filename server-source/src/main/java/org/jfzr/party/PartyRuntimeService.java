@@ -216,7 +216,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         disconnectGraceMs, clockNs, clockMs, null);
   }
 
-  PartyRuntimeService(
+  public PartyRuntimeService(
       SessionManager sessions,
       RoomInviteLobbyService roomInvites,
       Predicate<String> knownStage,
@@ -2382,6 +2382,67 @@ public final class PartyRuntimeService implements AutoCloseable {
 
   public List<MemberSnapshot> listPlayersForInvite(int requesterCharId) {
     return PartyDirectoryOps.listPlayersForInvite(state, requesterCharId);
+  }
+
+  public PartySnapshot getPartyInfoFor(Session session, int partySerial) {
+    List<Session> memberSessions = null;
+    PartySnapshot snap = null;
+    LeaderReconcile expired = LeaderReconcile.NONE;
+    synchronized (state) {
+      if (!PartyState.isActiveGameSession(session) || partySerial <= 0) {
+        return null;
+      }
+      MutableParty p = state.parties.get(partySerial);
+      if (p == null) {
+        return null;
+      }
+      if (!p.members.containsKey(session.characterId())) {
+        return canInspectNonMemberLocked(session, p) ? p.snapshot() : null;
+      }
+      if (!state.hasProfileResolver()) {
+        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+        MutableParty after = state.parties.get(partySerial);
+        if (after != null && after.members.containsKey(session.characterId())) {
+          snap = after.snapshot();
+        }
+      } else {
+        memberSessions = collectMemberSessionsLocked(p);
+      }
+    }
+    if (memberSessions == null) {
+      state.broadcastLeaderReconcile(expired);
+      return snap;
+    }
+    Map<Integer, MemberProfile> refreshed = resolveMemberProfiles(memberSessions);
+    return finishMemberPartyInfo(partySerial, session.characterId(), refreshed);
+  }
+
+  private boolean canInspectNonMemberLocked(Session session, MutableParty p) {
+    InviteRecord inv = state.pendingInvites.get(PartyState.inviteKey(session));
+    if (inv != null && inv.partySerial() == p.serial
+        && state.isInviteActiveLocked(inv, state.nowNs())) {
+      return true;
+    }
+    return p.password.isEmpty() && !state.dungeonSync.hasActiveRun(p.serial);
+  }
+
+  private PartySnapshot finishMemberPartyInfo(
+      int partySerial, int callerCharId, Map<Integer, MemberProfile> refreshed) {
+    PartySnapshot snap = null;
+    LeaderReconcile expired = LeaderReconcile.NONE;
+    synchronized (state) {
+      MutableParty p = state.parties.get(partySerial);
+      if (p != null && p.members.containsKey(callerCharId)) {
+        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+        MutableParty after = state.parties.get(partySerial);
+        if (after != null && after.members.containsKey(callerCharId)) {
+          applyRefreshedProfilesLocked(after, refreshed);
+          snap = after.snapshot();
+        }
+      }
+    }
+    state.broadcastLeaderReconcile(expired);
+    return snap;
   }
 
   public PartySnapshot getPartyInfo(int partySerial) {
