@@ -29,14 +29,24 @@ public final class StagePracticeControl {
     }
   }
 
+  private static boolean checkRoomInvariants(StageCombatState room, Database db, Session actor) {
+    return actor.stageRoom().combat() == room
+        && actor.channel() != null
+        && actor.channel().isActive()
+        && actor.channel().eventLoop().inEventLoop()
+        && db != null
+        && db == room.combatDb
+        && !room.settlement.read().limitsCombat();
+  }
+
+  private static boolean checkPracticePermission(StageCombatState room, Database db, Session actor) {
+    return room.towerSession.current == null
+        && room.formulas != null
+        && room.casts.permitsPractice(db, actor);
+  }
+
   private static boolean checkAuthorizedPractice(StageCombatState room, Database db, Session actor) {
-    if (actor.stageRoom().combat() != room || actor.channel() == null
-        || !actor.channel().isActive() || !actor.channel().eventLoop().inEventLoop()
-        || db != room.combatDb || room.towerSession.current != null
-        || room.settlement.read().limitsCombat() || room.formulas == null) {
-      return false;
-    }
-    return room.casts.permitsPractice(db, actor);
+    return checkRoomInvariants(room, db, actor) && checkPracticePermission(room, db, actor);
   }
 
   public static boolean reduceCooldowns(
@@ -54,8 +64,10 @@ public final class StagePracticeControl {
 
   private static boolean reduceCooldownsLocked(
       StageCombatState room, Database db, Session actor, boolean gmPrivileged, long reduceMs) {
-    boolean allowed = checkAuthorizedPractice(room, db, actor) || gmPrivileged;
-    if (!allowed) {
+    if (!checkRoomInvariants(room, db, actor)) {
+      return false;
+    }
+    if (!gmPrivileged && !checkPracticePermission(room, db, actor)) {
       return false;
     }
     long reduceNanos = reduceMs <= 0L ? 0L : Math.min(reduceMs, 3_600_000L) * 1_000_000L;
@@ -92,6 +104,27 @@ public final class StagePracticeControl {
     return true;
   }
 
+  public static boolean clearPracticeStatus(StageCombatState room, Database db, Session actor) {
+    if (room == null || actor == null || db == null) {
+      return false;
+    }
+    if (!room.detached) {
+      return clearPracticeStatusLocked(room, db, actor);
+    }
+    synchronized (room) {
+      return clearPracticeStatusLocked(room, db, actor);
+    }
+  }
+
+  private static boolean clearPracticeStatusLocked(
+      StageCombatState room, Database db, Session actor) {
+    if (!checkAuthorizedPractice(room, db, actor)) {
+      return false;
+    }
+    room.modifiers.putPermanent("practice_status", Map.of());
+    return true;
+  }
+
   public static Map<String, Double> effectiveStatusPanel(StageCombatState room, Session actor) {
     if (room == null || actor == null) {
       return Map.of();
@@ -114,8 +147,10 @@ public final class StagePracticeControl {
 
   private static double changeMpLocked(
       StageCombatState room, Database db, Session actor, boolean gmPrivileged, int deltaMp) {
-    boolean allowed = checkAuthorizedPractice(room, db, actor) || gmPrivileged;
-    if (!allowed) {
+    if (!checkRoomInvariants(room, db, actor)) {
+      return Double.NaN;
+    }
+    if (!gmPrivileged && !checkPracticePermission(room, db, actor)) {
       return Double.NaN;
     }
     double maxMp = actor.actorStatusValues().getOrDefault("MaxMp", 0.0);

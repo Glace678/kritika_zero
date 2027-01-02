@@ -170,6 +170,52 @@ public final class PracticeResetGateAndGmGuardsRegression {
               dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, unknownKeyBody).isEmpty(),
               "practice 0x92D2 rejects non-whitelisted status key");
 
+          // 0x92D2 trailing dirty bytes rejected & suppressed
+          byte[] dirty1Body = new byte[validStatusBody.length + 1];
+          System.arraycopy(validStatusBody, 0, dirty1Body, 0, validStatusBody.length);
+          dirty1Body[validStatusBody.length] = 0x7F;
+          check(
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, dirty1Body).isEmpty(),
+              "practice 0x92D2 rejects payload with 1 trailing dirty byte");
+          byte[] dirty4Body = new byte[validStatusBody.length + 4];
+          System.arraycopy(validStatusBody, 0, dirty4Body, 0, validStatusBody.length);
+          check(
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, dirty4Body).isEmpty(),
+              "practice 0x92D2 rejects payload with 4 trailing dirty bytes");
+
+          // 0x92D2 empty body clears previously applied practice_status modifiers
+          List<Packet> emptyClearReplies =
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, new byte[0]);
+          check(emptyClearReplies.size() == 1, "practice 0x92D2 empty body emits reply");
+          check(
+              P12BinaryWireCodec.decodeFixedMapS2c(
+                      P12CombatStageService.OP_APPLY_PRACTICE_STATUS, emptyClearReplies.get(0).body(), 4, 8)
+                  .isEmpty(),
+              "practice 0x92D2 empty body returns empty Statuses");
+          Map<String, Double> clearedByEmpty = StagePracticeControl.effectiveStatusPanel(room, practiceUser);
+          check(
+              Math.abs(clearedByEmpty.getOrDefault("AttackPower", 0.0) - 1000.0) < 0.001,
+              "practice 0x92D2 empty body clears AttackPower modifier from effectiveStatusPanel");
+
+          // Re-apply and verify 3-byte native trailer-only packet also clears practice_status
+          check(
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, validStatusBody).size() == 1,
+              "practice 0x92D2 re-applies AttackPower before trailer-only clear");
+          check(
+              Math.abs(StagePracticeControl.effectiveStatusPanel(room, practiceUser).getOrDefault("AttackPower", 0.0) - 1500.0) < 0.001,
+              "practice 0x92D2 re-applied AttackPower is active");
+          List<Packet> trailerClearReplies =
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, appendNativeTrailer(new byte[0]));
+          check(trailerClearReplies.size() == 1, "practice 0x92D2 3B trailer-only emits reply");
+          check(
+              Math.abs(StagePracticeControl.effectiveStatusPanel(room, practiceUser).getOrDefault("AttackPower", 0.0) - 1000.0) < 0.001,
+              "practice 0x92D2 3B trailer-only clears AttackPower modifier");
+
+          // Re-apply so 0xDBCD RenewPractice below still verifies modifier reset
+          check(
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, validStatusBody).size() == 1,
+              "practice 0x92D2 re-applies AttackPower for RenewPractice check");
+
           // 2. 0xEE0B RequestChangeMp in practice room
           byte[] mpMinus =
               new PacketWriter().u32(practiceUser.playerSerial()).u32(-250).u32(1).u8(1).toByteArray();
@@ -442,7 +488,8 @@ public final class PracticeResetGateAndGmGuardsRegression {
       stmt.execute(
           "INSERT OR REPLACE INTO p12_dice_reforge_state(character_id, instance_id, option_slot, event_option_id, reforge_count, updated_at) "
               + "VALUES (101, 5001, 0, '1001', 1, 1700000000), "
-              + "(102, 5002, 0, '2002', 1, 1700000000)");
+              + "(102, 5002, 0, '2002', 1, 1700000000), "
+              + "(101, 5003, 0, '1003', 1, 1700000000)");
     }
 
     // Minimal test DB without character_inventory falls back to p12_dice_reforge_state only
@@ -471,7 +518,8 @@ public final class PracticeResetGateAndGmGuardsRegression {
       stmt.execute(
           "INSERT OR REPLACE INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5001, 101, 0, 0, 5001, 'TestSword', 1, 1, 0), "
-              + "(5002, 102, 0, 0, 5002, 'OtherSword', 1, 1, 0)");
+              + "(5002, 102, 0, 0, 5002, 'OtherSword', 1, 1, 0), "
+              + "(5003, 101, 0, 1, 5003, 'BagSword', 1, 0, 0)");
     }
 
     onLoop(
@@ -511,6 +559,11 @@ public final class PracticeResetGateAndGmGuardsRegression {
           assertVerifyEventOptionResult(
               db, practiceUser, otherOption, new byte[] {0}, "0x2765 rejects other character reforge option");
 
+          // Unequipped bag item (equipped = 0) rejected by 0x2765
+          byte[] unequippedOption = appendNativeTrailer(new PacketWriter().u32(1003).toByteArray());
+          assertVerifyEventOptionResult(
+              db, practiceUser, unequippedOption, new byte[] {0}, "0x2765 rejects unequipped bag item option");
+
           // Native 3-byte trailer compatibility on 0x92D2 and 0x961B
           byte[] nativeStatusBody =
               appendNativeTrailer(
@@ -519,6 +572,20 @@ public final class PracticeResetGateAndGmGuardsRegression {
               dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, nativeStatusBody);
           check(nativeStatusReplies.size() == 1, "0x92D2 accepts native payload with 3B trailer");
           dispatch(db, practiceUser, P12CombatStageService.OP_RENEW_PRACTICE, new byte[0]);
+          return null;
+        });
+
+    // Equip item 5003 (equipped = 1) and verify 0x2765 now accepts 1003
+    try (var conn = db.open();
+        var stmt = conn.createStatement()) {
+      stmt.execute("UPDATE character_inventory SET equipped = 1 WHERE id = 5003 AND character_id = 101");
+    }
+    onLoop(
+        practiceUser.channel(),
+        () -> {
+          byte[] equippedOption = appendNativeTrailer(new PacketWriter().u32(1003).toByteArray());
+          assertVerifyEventOptionResult(
+              db, practiceUser, equippedOption, new byte[] {1}, "0x2765 accepts option after item equipped");
           return null;
         });
 
@@ -634,6 +701,53 @@ public final class PracticeResetGateAndGmGuardsRegression {
               dispatch(db, gmUser, P12CombatStageService.OP_REQUEST_CHANGE_MP, mpBody);
           check(mpReplies.size() == 1, "GM 0xEE0B allowed in ordinary dungeon");
           check(Math.abs(gmUser.combatPlayerMp() - 700.0) < 0.001, "GM 0xEE0B updates MP to 700");
+
+          // Seed a cooldown before testing off-event-loop and settled-room GM guards
+          check(room.verifySkillCooldown(gmUser.playerSerial(), 654, now, 60_000L), "GM seed cd for guard check");
+          return null;
+        });
+
+    // Off-event-loop thread: GM cannot bypass inEventLoop() invariant
+    StageCombatState gmRoom = gmUser.stageRoom().combat();
+    check(
+        !StagePracticeControl.reduceCooldowns(gmRoom, db, gmUser, true, 0L),
+        "GM reduceCooldowns blocked off event loop");
+    check(
+        Double.isNaN(StagePracticeControl.changeMp(gmRoom, db, gmUser, true, -100)),
+        "GM changeMp blocked off event loop");
+    check(
+        Math.abs(gmUser.combatPlayerMp() - 700.0) < 0.001,
+        "GM off-event-loop changeMp leaves MP unchanged");
+
+    // Settled room: GM cannot bypass limitsCombat() invariant even on event loop
+    onLoop(
+        gmUser.channel(),
+        () -> {
+          long now = System.currentTimeMillis();
+          check(
+              !gmRoom.verifySkillCooldown(gmUser.playerSerial(), 654, now + 10L, 60_000L),
+              "GM off-event-loop reduceCooldowns left cooldown intact");
+
+          int bossSerial = 900777;
+          gmRoom.setBossSerial(bossSerial);
+          gmRoom.monsterHp(bossSerial, 0.0);
+          gmRoom.onMonsterDeath(gmUser, bossSerial);
+
+          check(
+              !StagePracticeControl.reduceCooldowns(gmRoom, db, gmUser, true, 0L),
+              "GM reduceCooldowns blocked in settled room");
+          dispatch(db, gmUser, P12CombatStageService.OP_REDUCE_COOLDOWNS, new byte[0]);
+          check(
+              !gmRoom.verifySkillCooldown(gmUser.playerSerial(), 654, now + 20L, 60_000L),
+              "GM 0x961B blocked in settled room");
+          byte[] mpBody =
+              new PacketWriter().u32(gmUser.playerSerial()).u32(-200).u32(1).u8(1).toByteArray();
+          List<Packet> settledMpReplies =
+              dispatch(db, gmUser, P12CombatStageService.OP_REQUEST_CHANGE_MP, mpBody);
+          check(settledMpReplies.isEmpty(), "GM 0xEE0B suppressed in settled room");
+          check(
+              Math.abs(gmUser.combatPlayerMp() - 700.0) < 0.001,
+              "GM 0xEE0B in settled room leaves MP unchanged");
           return null;
         });
   }
