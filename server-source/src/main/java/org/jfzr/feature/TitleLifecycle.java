@@ -173,13 +173,22 @@ public final class TitleLifecycle {
     }
   }
 
+  public static long readStoredExpiry(ResultSet rows, int valueColumn, int typeColumn)
+      throws SQLException {
+    String storageType = rows.getString(typeColumn);
+    if (!"integer".equals(storageType)) {
+      return MISSING_TIMED_EXPIRY;
+    }
+    return rows.getLong(valueColumn);
+  }
+
   static MetaRow readMeta(Connection connection, boolean hasMeta, long owner, String titleId)
       throws SQLException {
     if (!hasMeta) {
       return MetaRow.EMPTY;
     }
     String sql =
-        "SELECT event_options,expires_at FROM character_quest_title_meta"
+        "SELECT event_options,expires_at,typeof(expires_at) FROM character_quest_title_meta"
             + " WHERE character_id=? AND title_id=?";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, owner);
@@ -191,7 +200,7 @@ public final class TitleLifecycle {
         String raw = rows.getString(1);
         List<String> events =
             raw == null || raw.isBlank() ? List.of() : List.of(raw.split("\\|"));
-        return new MetaRow(true, events, rows.getLong(2));
+        return new MetaRow(true, events, readStoredExpiry(rows, 2, 3));
       }
     }
   }
