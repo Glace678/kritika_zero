@@ -64,30 +64,26 @@ final class RoleSelection {
     return currentCharacter != null ? currentCharacter.name() : null;
   }
 
-  static GameHandler.EntryRoute resolveEntryRoute(GameHandler game, CharacterDao.Character inputCharacter) {
+  static GameHandler.EntryRoute resolveEntryRoute(
+      GameHandler game, CharacterDao.Character inputCharacter) {
     String setting = game.ctx.stageInfos().setting("default_village");
-    CharacterProgressDao.Progress progress = null;
-    if (inputCharacter != null) {
-      progress = game.ctx.progress().find(inputCharacter.id());
-      if (progress != null
-          && progress.currentVillage() != null
-          && !progress.currentVillage().isBlank()) {
-        setting = progress.currentVillage();
-      }
+    CharacterProgressDao.Progress progress =
+        inputCharacter != null ? game.ctx.progress().find(inputCharacter.id()) : null;
+    if (progress != null
+        && progress.currentVillage() != null
+        && !progress.currentVillage().isBlank()) {
+      setting = progress.currentVillage();
     }
 
     String property = System.getProperty("jfzr.entryRoute", "tutorial");
     boolean forceStage = "stage".equalsIgnoreCase(property);
-    boolean tutorialDone = progress != null && progress.tutorialDone();
-
     if ("village".equalsIgnoreCase(property)) {
-      log.info(
-          "[Game]   \u8fdb\u573a\u8def\u7ebf=village\uff08\u5f3a\u5236\uff09\u2192 {}", setting);
+      log.info("[Game]   \u8fdb\u573a\u8def\u7ebf=village\uff08\u5f3a\u5236\uff09\u2192 {}", setting);
       return new GameHandler.EntryRoute(
           setting, game.ctx.stageInfos().startingSector(setting), true);
     }
 
-    if (!forceStage && tutorialDone) {
+    if (!forceStage && progress != null && progress.tutorialDone()) {
       log.info(
           "[Game]   进场路线=tutorial（教程已完成）→ 城镇 {}（角色 '{}'）",
           setting,
@@ -96,26 +92,14 @@ final class RoleSelection {
           setting, game.ctx.stageInfos().startingSector(setting), true);
     }
 
-    String text;
-    if (progress != null
-        && progress.tutorialStage() != null
-        && !progress.tutorialStage().isBlank()) {
-      text = progress.tutorialStage();
-    } else if (inputCharacter != null) {
-      text = game.ctx.defaultStageOf(inputCharacter.classId());
-    } else {
-      text = null;
-    }
-
+    String text = resolveDefaultStage(game, inputCharacter, progress);
     if (text == null || text.isBlank()) {
       throw new IllegalStateException("ClassInfo has no valid default stage");
     }
 
     if (forceStage) {
-      log.info(
-          "[Game]   \u8fdb\u573a\u8def\u7ebf=stage\uff08\u5f3a\u5236\uff09\u2192 {}", text);
-      return new GameHandler.EntryRoute(
-          text, game.ctx.stageInfos().startingSector(text), false);
+      log.info("[Game]   \u8fdb\u573a\u8def\u7ebf=stage\uff08\u5f3a\u5236\uff09\u2192 {}", text);
+      return new GameHandler.EntryRoute(text, game.ctx.stageInfos().startingSector(text), false);
     }
 
     log.info(
@@ -126,8 +110,19 @@ final class RoleSelection {
           inputCharacter == null ? -1 : inputCharacter.classId(),
           progress == null ? "NULL" : progress.tutorialStage()
         });
-    return new GameHandler.EntryRoute(
-        text, game.ctx.stageInfos().startingSector(text), false);
+    return new GameHandler.EntryRoute(text, game.ctx.stageInfos().startingSector(text), false);
+  }
+
+  private static String resolveDefaultStage(
+      GameHandler game,
+      CharacterDao.Character inputCharacter,
+      CharacterProgressDao.Progress progress) {
+    if (progress != null
+        && progress.tutorialStage() != null
+        && !progress.tutorialStage().isBlank()) {
+      return progress.tutorialStage();
+    }
+    return inputCharacter != null ? game.ctx.defaultStageOf(inputCharacter.classId()) : null;
   }
 
   static void onSelectPlayer(GameHandler game, Session clientSession, Packet packet) {
@@ -156,21 +151,21 @@ final class RoleSelection {
           clientSession.account());
       return;
     }
-    if (rejectSuspendedCharacter(game, clientSession, currentCharacter)) {
+    if (rejectSuspendedCharacter(game, clientSession, currentCharacter)
+        || rejectStaleOwner(game, clientSession)
+        || rejectDeletedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
-    if (rejectStaleOwner(game, clientSession)) {
-      return;
-    }
-
-    if (rejectDeletedCharacter(game, clientSession, currentCharacter)) {
-      return;
-    }
-
     if (clientSession.characterId() > 0) {
       SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
     }
 
+    long observedOwner = bindSelectedCharacter(game, clientSession, currentCharacter);
+    sendSelectedRoleBurst(game, clientSession, observedOwner);
+  }
+
+  private static long bindSelectedCharacter(
+      GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
     game.ctx
@@ -192,8 +187,7 @@ final class RoleSelection {
           currentCharacter.classId(),
           currentCharacter.level()
         });
-
-    sendSelectedRoleBurst(game, clientSession, observedOwner);
+    return observedOwner;
   }
 
   private static boolean rejectSuspendedCharacter(
@@ -325,16 +319,15 @@ final class RoleSelection {
   }
 
   static String firstWString(byte[] payload) {
-    if (payload != null && payload.length >= 4) {
-      try {
-        int number = payload[0] & 255 | (payload[1] & 255) << 8;
-        return number > 0 && 2 + number * 2 <= payload.length
-            ? new String(payload, 2, number * 2, StandardCharsets.UTF_16LE).replace("\u0000", "")
-            : "";
-      } catch (RuntimeException runtimeException) {
-        return "";
-      }
-    } else {
+    if (payload == null || payload.length < 4) {
+      return "";
+    }
+    try {
+      int number = payload[0] & 255 | (payload[1] & 255) << 8;
+      return number > 0 && 2 + number * 2 <= payload.length
+          ? new String(payload, 2, number * 2, StandardCharsets.UTF_16LE).replace("\u0000", "")
+          : "";
+    } catch (RuntimeException runtimeException) {
       return "";
     }
   }
