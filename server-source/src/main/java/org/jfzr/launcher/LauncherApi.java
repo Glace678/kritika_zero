@@ -294,14 +294,29 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
-  private String issueTicket(String account) {
+  private String issueTicketForSession(
+      String sessionToken, LauncherApi.Credential expectedCredential) {
+    if (sessionToken == null || expectedCredential == null) {
+      return null;
+    }
+    String account = expectedCredential.account();
     String canonical = normalizeAccount(account);
     synchronized (this.credentialLock) {
+      long now = System.currentTimeMillis();
+      LauncherApi.Credential current = this.sessions.get(sessionToken);
+      if (current != expectedCredential
+          || current.expires() < now
+          || !sessionToken.equals(this.accountSessions.get(canonical))) {
+        if (current != null && current.expires() < now) {
+          this.sessions.remove(sessionToken, current);
+          this.accountSessions.remove(normalizeAccount(current.account()), sessionToken);
+        }
+        return null;
+      }
       String previousTicket = this.localLaunches.remove(canonical);
       if (previousTicket != null) {
         this.tickets.remove(previousTicket);
       }
-      long now = System.currentTimeMillis();
       this.tickets.entrySet().removeIf(entry -> entry.getValue().expires() < now);
       this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
       if (this.tickets.size() >= MAX_CREDENTIALS) {
@@ -807,7 +822,11 @@ public final class LauncherApi implements AutoCloseable {
       reply(httpExchange, 403, "error", "账号已停用或被封禁");
       return;
     }
-    String currentIssue = this.issueTicket(credential.account());
+    String currentIssue = this.issueTicketForSession(sessionToken, credential);
+    if (currentIssue == null) {
+      reply(httpExchange, 401, "error", "登录已过期，请重新登录");
+      return;
+    }
     reply(httpExchange, 200, "ticket", currentIssue);
   }
 
