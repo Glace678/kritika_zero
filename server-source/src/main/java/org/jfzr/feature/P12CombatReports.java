@@ -673,9 +673,9 @@ public final class P12CombatReports {
       return;
     }
     int targetSerial = (int) reader.u32();
-    boolean detachGlobal = reader.u8() != 0;
+    reader.u8(); // Consume wire-protocol includeGlobal byte; client uplinks cannot clear global buffs
     if (isOwnedBySession(session, targetSerial)) {
-      state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+      state.buffDetachCount += buffs.detachAll(targetSerial, false, nowMs);
     } else {
       warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
