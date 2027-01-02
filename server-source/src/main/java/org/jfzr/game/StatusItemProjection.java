@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -43,6 +44,12 @@ final class StatusItemProjection {
   private final Map<Long, Set<String>> equipmentKeys = new HashMap<>();
   private final Set<String> enhancementWarnings = new HashSet<>();
   private final Set<String> skipped = new HashSet<>();
+
+  static final String SOURCE_JEWEL_SOCKETS = "p12_item_jewel_sockets";
+  static final String SOURCE_STAR_ENGRAVE = "p12_item_star_engrave";
+  static final String SOURCE_DICE_REFORGE = "p12_dice_reforge_state";
+
+  record P12SourceBonus(String source, String stat, float value) {}
 
   record P12Context(
       Map<Long, JewelSocketService.ItemSocketState> sockets,
@@ -198,14 +205,41 @@ final class StatusItemProjection {
     }
   }
 
-  private Map<String, Float> collectItemP12Bonuses(EquipmentSnapshot.Item item, P12Context p12) {
+  List<P12SourceBonus> collectItemP12SourceBonuses(EquipmentSnapshot.Item item, P12Context p12) {
     if (item == null || item.inventoryId() <= 0L || p12 == null) {
+      return List.of();
+    }
+    List<P12SourceBonus> result = new ArrayList<>();
+    Map<String, Float> jewelBonuses = new LinkedHashMap<>();
+    addJewelBonuses(jewelBonuses, p12.sockets().get(item.inventoryId()), p12.jewelRules());
+    appendSourceBonuses(result, SOURCE_JEWEL_SOCKETS, jewelBonuses);
+
+    Map<String, Float> starBonuses = new LinkedHashMap<>();
+    addStarEngraveBonuses(starBonuses, p12.starEngraves().get(item.inventoryId()), p12.starRules());
+    appendSourceBonuses(result, SOURCE_STAR_ENGRAVE, starBonuses);
+
+    Map<String, Float> diceBonuses = new LinkedHashMap<>();
+    addDiceOptionBonuses(diceBonuses, p12.diceOptions().get(item.inventoryId()));
+    appendSourceBonuses(result, SOURCE_DICE_REFORGE, diceBonuses);
+    return List.copyOf(result);
+  }
+
+  private static void appendSourceBonuses(
+      List<P12SourceBonus> out, String source, Map<String, Float> bonuses) {
+    for (var entry : bonuses.entrySet()) {
+      out.add(new P12SourceBonus(source, entry.getKey(), entry.getValue()));
+    }
+  }
+
+  private Map<String, Float> collectItemP12Bonuses(EquipmentSnapshot.Item item, P12Context p12) {
+    List<P12SourceBonus> sourced = collectItemP12SourceBonuses(item, p12);
+    if (sourced.isEmpty()) {
       return Map.of();
     }
     Map<String, Float> bonuses = new LinkedHashMap<>();
-    addJewelBonuses(bonuses, p12.sockets().get(item.inventoryId()), p12.jewelRules());
-    addStarEngraveBonuses(bonuses, p12.starEngraves().get(item.inventoryId()), p12.starRules());
-    addDiceOptionBonuses(bonuses, p12.diceOptions().get(item.inventoryId()));
+    for (P12SourceBonus bonus : sourced) {
+      bonuses.merge(bonus.stat(), bonus.value(), Float::sum);
+    }
     return bonuses;
   }
 
