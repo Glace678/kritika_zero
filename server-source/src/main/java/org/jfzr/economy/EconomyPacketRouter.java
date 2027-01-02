@@ -337,7 +337,7 @@ public final class EconomyPacketRouter {
         !req.protectorItemId().isBlank()
             || !req.evaluationItemId().isBlank()
             || !req.changeOptions().isEmpty();
-    if (!hasModifiers) {
+    if (!hasModifiers && packet.opcode() != 0xD73C) {
       var result =
           optionService(ctx)
               .reidentifyBag(
@@ -348,13 +348,21 @@ public final class EconomyPacketRouter {
                   ThreadLocalRandom.current().nextLong());
       if (EconomySession.same(clientSession, owner)) {
         publishReidentifyResult(
-            ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
+            ctx,
+            clientSession,
+            owner,
+            result.instance(),
+            result.wallet(),
+            result.consumed(),
+            packet.opcode());
       }
       return;
     }
     var modifiers =
-        new RepairAndOptionService.ReidentifyModifiers(
-            req.protectorItemId(), req.evaluationItemId(), req.changeOptions());
+        hasModifiers
+            ? new RepairAndOptionService.ReidentifyModifiers(
+                req.protectorItemId(), req.evaluationItemId(), req.changeOptions())
+            : new RepairAndOptionService.ReidentifyModifiers("", "", Map.of());
     var staged =
         optionService(ctx)
             .reidentifyWithModifiers(
@@ -371,14 +379,15 @@ public final class EconomyPacketRouter {
                 ? reidentifyAllInOneReply(0, itemMap)
                 : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
         ctx.sendPacket(clientSession, reply);
-      } else if (packet.opcode() == 0xD73C) {
-        publishConsumedRows(ctx, clientSession, staged.consumed());
-        GoldSender.send(ctx, clientSession, staged.wallet());
-        var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
-        ctx.sendPacket(clientSession, reidentifyAllInOneReply(0, itemMap));
       } else {
         publishAppliedReidentify(
-            ctx, clientSession, owner, staged.instance(), staged.wallet(), staged.consumed());
+            ctx,
+            clientSession,
+            owner,
+            staged.instance(),
+            staged.wallet(),
+            staged.consumed(),
+            packet.opcode());
       }
     }
   }
@@ -399,9 +408,10 @@ public final class EconomyPacketRouter {
       int owner,
       long instanceId,
       long wallet,
-      List<RewardInventory.Removed> consumed)
+      List<RewardInventory.Removed> consumed,
+      int requestOpcode)
       throws Exception {
-    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed);
+    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed, requestOpcode);
   }
 
   private static void publishAppliedReidentify(
@@ -410,7 +420,8 @@ public final class EconomyPacketRouter {
       int owner,
       long instanceId,
       long wallet,
-      List<RewardInventory.Removed> consumed)
+      List<RewardInventory.Removed> consumed,
+      int requestOpcode)
       throws Exception {
     publishConsumedRows(ctx, clientSession, consumed);
     var updated =
@@ -424,7 +435,11 @@ public final class EconomyPacketRouter {
         new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
     GoldSender.send(ctx, clientSession, wallet);
     var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
-    ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+    Packet reply =
+        requestOpcode == 0xD73C
+            ? reidentifyAllInOneReply(0, itemMap)
+            : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
+    ctx.sendPacket(clientSession, reply);
   }
 
   private static Phase8EconomyCodec.ReidentifyRequest readReidentifyAllInOne(Packet packet) {
