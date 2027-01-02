@@ -34,6 +34,7 @@ public final class FairPlayBanStore {
   private static final String FAIL_CLOSED_PROP = "jfzr.p9.banCheckFailClosed";
   private static final String LIVE_RECHECK_MS_PROP = "jfzr.p9.liveBanRecheckMs";
   private static final long DEFAULT_LIVE_RECHECK_MS = 30_000L;
+  private static final long EXTERNAL_CONN_WRITE_WINDOW_MS = 2_000L;
   private static final Map<String, Object> STORE_UNAVAILABLE_BAN =
       Map.of(
           "id", -1L,
@@ -55,6 +56,7 @@ public final class FairPlayBanStore {
   private static final CopyOnWriteArrayList<Consumer<String>> ACCOUNT_BAN_LISTENERS =
       new CopyOnWriteArrayList<>();
   private static final AtomicLong GLOBAL_BAN_EPOCH = new AtomicLong(0L);
+  private static final AtomicLong LAST_EXTERNAL_CONN_WRITE_MS = new AtomicLong(0L);
   private static final AtomicLong LIVE_RECHECK_DB_LOOKUPS = new AtomicLong(0L);
   private static final Map<Database, AtomicLong> BAN_EPOCHS = new WeakHashMap<>();
   private static final ConcurrentHashMap<Session, LiveBanRecheckState> LIVE_RECHECK_STATES =
@@ -224,13 +226,31 @@ public final class FairPlayBanStore {
     }
   }
 
+  private static boolean withinExternalConnWriteWindow(long nowMs) {
+    long lastWriteMs = LAST_EXTERNAL_CONN_WRITE_MS.get();
+    return lastWriteMs > 0L && (nowMs - lastWriteMs) < EXTERNAL_CONN_WRITE_WINDOW_MS;
+  }
+
+  private static boolean isUncommittedTransaction(Connection connection) {
+    if (WriteTxn.onRollback(unused -> {})) {
+      return true;
+    }
+    try {
+      return !connection.getAutoCommit();
+    } catch (SQLException failure) {
+      log.debug("[FairPlay] failed to inspect connection autoCommit state", failure);
+      return true;
+    }
+  }
+
   public static Map<String, Object> checkLiveSessionBan(Database db, Session session) {
     if (db == null || session == null) {
       return null;
     }
     String account = session.account();
+    long accountId = session.accountId();
     long characterId = Math.max(0L, session.characterId());
-    if ((account == null || account.isBlank()) && characterId <= 0L) {
+    if ((account == null || account.isBlank()) && accountId <= 0L && characterId <= 0L) {
       return null;
     }
     LiveBanRecheckState state =
@@ -239,12 +259,14 @@ public final class FairPlayBanStore {
     long nowMs = System.currentTimeMillis();
     long intervalMs = Long.getLong(LIVE_RECHECK_MS_PROP, DEFAULT_LIVE_RECHECK_MS);
     if (state.lastEpoch == currentEpoch
-        && (intervalMs <= 0L || (nowMs - state.lastCheckMs) < intervalMs)) {
+        && intervalMs > 0L
+        && (nowMs - state.lastCheckMs) < intervalMs
+        && !withinExternalConnWriteWindow(nowMs)) {
       return null;
     }
     String remoteIp = extractSessionIp(session);
     LIVE_RECHECK_DB_LOOKUPS.incrementAndGet();
-    Map<String, Object> active = activeBan(db, account, characterId, remoteIp);
+    Map<String, Object> active = activeBan(db, account, accountId, characterId, remoteIp);
     state.lastEpoch = currentEpoch;
     state.lastCheckMs = nowMs;
     if (active != null) {
@@ -371,8 +393,27 @@ public final class FairPlayBanStore {
     ensureSchema(connection);
     long banId = banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
     notifyAccountBanned(targetType, targetValue);
+    if (isUncommittedTransaction(connection)) {
+      LAST_EXTERNAL_CONN_WRITE_MS.set(System.currentTimeMillis());
+    }
     bumpBanEpoch(null);
     return banId;
+  }
+
+  private static String normalizeCharacterTarget(String raw) {
+    if (raw == null) {
+      return "";
+    }
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty()) {
+      return "";
+    }
+    try {
+      long characterId = Long.parseLong(trimmed);
+      return characterId > 0L ? Long.toString(characterId) : "";
+    } catch (NumberFormatException ignored) {
+      return "";
+    }
   }
 
   private static long banInTxn(
@@ -388,6 +429,8 @@ public final class FairPlayBanStore {
     String val = targetValue == null ? "" : targetValue.trim();
     if ("ACCOUNT".equals(type)) {
       val = val.toLowerCase(Locale.ROOT);
+    } else if ("CHARACTER".equals(type)) {
+      val = normalizeCharacterTarget(val);
     } else if ("IP".equals(type)) {
       val = normalizeIp(val);
     }
@@ -552,6 +595,11 @@ public final class FairPlayBanStore {
 
   public static Map<String, Object> activeBan(
       Database db, String account, long characterId, String ip) {
+    return activeBan(db, account, 0L, characterId, ip);
+  }
+
+  private static Map<String, Object> activeBan(
+      Database db, String account, long accountId, long characterId, String ip) {
     if (db == null) {
       return null;
     }
@@ -561,12 +609,13 @@ public final class FairPlayBanStore {
       if (!hasBanTable(db, connection)) {
         return null;
       }
-      return queryActiveBan(connection, account, characterId, ip, now());
+      return queryActiveBan(connection, account, accountId, characterId, ip, now());
     } catch (Exception failure) {
       boolean failClosed = isFailClosed();
       log.error(
-          "[FairPlay] activeBan lookup failed account={} characterId={} ip={} failClosed={}",
+          "[FairPlay] activeBan lookup failed account={} accountId={} characterId={} ip={} failClosed={}",
           account,
+          accountId,
           characterId,
           ip,
           failClosed,
@@ -575,20 +624,42 @@ public final class FairPlayBanStore {
     }
   }
 
+  private static Map<String, Object> queryActiveAccountBan(
+      Connection connection, String normalizedAccount, long now) throws SQLException {
+    var hit =
+        rows(
+            connection,
+            "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)=? "
+                + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+            normalizedAccount,
+            now);
+    return hit.isEmpty() ? null : hit.getFirst();
+  }
+
   private static Map<String, Object> queryActiveBan(
-      Connection connection, String account, long characterId, String ip, long now)
+      Connection connection,
+      String account,
+      long accountId,
+      long characterId,
+      String ip,
+      long now)
       throws SQLException {
-    if (account != null && !account.isBlank()) {
-      var hit =
-          rows(
-              connection,
-              "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
-                  + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)=? "
-                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
-              account.trim().toLowerCase(Locale.ROOT),
-              now);
-      if (!hit.isEmpty()) {
-        return hit.getFirst();
+    String normalizedAccount =
+        (account == null || account.isBlank()) ? "" : account.trim().toLowerCase(Locale.ROOT);
+    if (!normalizedAccount.isEmpty()) {
+      var hit = queryActiveAccountBan(connection, normalizedAccount, now);
+      if (hit != null) {
+        return hit;
+      }
+    }
+    if (accountId > 0L) {
+      String accountIdValue = Long.toString(accountId);
+      if (!accountIdValue.equals(normalizedAccount)) {
+        var hit = queryActiveAccountBan(connection, accountIdValue, now);
+        if (hit != null) {
+          return hit;
+        }
       }
     }
     if (characterId > 0) {
@@ -1013,12 +1084,21 @@ public final class FairPlayBanStore {
   }
 
   public static int kickMatching(SessionManager sessions, String targetType, String targetValue) {
-    if (sessions == null || targetType == null || targetValue == null) {
+    if (targetType == null || targetValue == null) {
+      return 0;
+    }
+    bumpBanEpoch(null);
+    if (sessions == null) {
       return 0;
     }
 
     String type = targetType.trim().toUpperCase(Locale.ROOT);
-    String val = "IP".equals(type) ? normalizeIp(targetValue) : targetValue.trim();
+    String val =
+        switch (type) {
+          case "IP" -> normalizeIp(targetValue);
+          case "CHARACTER" -> normalizeCharacterTarget(targetValue);
+          default -> targetValue.trim();
+        };
     if (val.isEmpty()) {
       return 0;
     }
@@ -1026,8 +1106,10 @@ public final class FairPlayBanStore {
     for (Session clientSession : sessions.all()) {
       boolean match =
           switch (type) {
-            case "ACCOUNT" -> val.equalsIgnoreCase(Objects.toString(clientSession.account(), ""));
-            case "CHARACTER" -> Long.toString(clientSession.characterId()).equals(val);
+            case "ACCOUNT" -> matchesSessionAccount(clientSession, val);
+            case "CHARACTER" ->
+                clientSession.characterId() > 0L
+                    && Long.toString(clientSession.characterId()).equals(val);
             case "IP" -> matchesSessionIp(clientSession, val);
             default -> false;
           };
@@ -1040,6 +1122,14 @@ public final class FairPlayBanStore {
       }
     }
     return kicked;
+  }
+
+  private static boolean matchesSessionAccount(Session clientSession, String val) {
+    if (val.equalsIgnoreCase(Objects.toString(clientSession.account(), ""))) {
+      return true;
+    }
+    long accountId = clientSession.accountId();
+    return accountId > 0L && Long.toString(accountId).equals(val);
   }
 
   private static boolean matchesSessionIp(Session clientSession, String normalizedTargetIp) {
@@ -1072,18 +1162,17 @@ public final class FairPlayBanStore {
         enforceActive
             && (decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
                 || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND);
-    String targetType = (account != null && !account.isBlank()) ? "ACCOUNT" : "CHARACTER";
-    String targetVal =
-        (account != null && !account.isBlank())
-            ? account.trim()
-            : Long.toString(decision.owner());
-    long banId = 0;
     String normalizedIp = normalizeIp(ip);
+    String[] target = resolveEnforceTarget(account, decision.owner(), normalizedIp);
+    String targetType = target[0];
+    String targetVal = target[1];
+    boolean persistBan = shouldBan && !targetType.isEmpty();
+    long banId = 0;
     synchronized (writeLock(db)) {
       initOnce(db);
       try (var connection = db.open();
           var txn = WriteTxn.withFiveSecondWait(connection)) {
-        if (shouldBan) {
+        if (persistBan) {
           long duration =
               decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND ? 0L : 1800L;
           String reason =
@@ -1100,7 +1189,7 @@ public final class FairPlayBanStore {
     }
 
     SessionObservations.add(db, decision);
-    if (shouldBan) {
+    if (persistBan) {
       notifyAccountBanned(targetType, targetVal);
       bumpBanEpoch(db);
       Set<SessionManager> targets = new LinkedHashSet<>(boundSessions(db));
@@ -1115,5 +1204,18 @@ public final class FairPlayBanStore {
       }
     }
     return banId;
+  }
+
+  private static String[] resolveEnforceTarget(String account, long owner, String normalizedIp) {
+    if (account != null && !account.isBlank()) {
+      return new String[] {"ACCOUNT", account.trim()};
+    }
+    if (owner > 0L) {
+      return new String[] {"CHARACTER", Long.toString(owner)};
+    }
+    if (!normalizedIp.isEmpty()) {
+      return new String[] {"IP", normalizedIp};
+    }
+    return new String[] {"", ""};
   }
 }
