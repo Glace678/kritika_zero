@@ -471,7 +471,15 @@ public final class Phase9Auction {
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
-    TradeModels.insertRestoredItem(conn, buyerId, resolved);
+    try {
+      TradeModels.insertRestoredItem(conn, buyerId, resolved);
+    } catch (org.jfzr.data.dao.RewardInventory.Full bagFull) {
+      EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listingId, resolved);
+      MailService.deliverEscrowedItem(
+          conn, buyerId, "auction:buyout-item:" + listingId, "拍卖购买到货",
+          "背包已满，您在拍卖行一口价购买的物品已通过系统邮件寄出，请及时查收。",
+          0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
+    }
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
         listingId, listing.buyoutPrice(), fee, net, nowSec);
