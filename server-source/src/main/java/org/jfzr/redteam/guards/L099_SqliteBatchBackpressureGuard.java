@@ -352,8 +352,15 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
     boolean offered = enqueueWithMetrics(work);
     if (!offered) {
       bad.increment();
-      work.future.completeExceptionally(
-          new RejectedExecutionException("WAL queue backpressure timeout"));
+      String reason =
+          (stopped.get() || workerExited.get())
+              ? "WAL batch engine closed"
+              : "WAL queue backpressure timeout";
+      work.future.completeExceptionally(new RejectedExecutionException(reason));
+      return work.future;
+    }
+    if ((stopped.get() || workerExited.get()) && queue.remove(work)) {
+      rejectAsClosed(work);
     }
     return work.future;
   }
@@ -364,7 +371,12 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
       return true;
     }
     backpressureWaits.increment();
-    boolean ok = offerWithBackpressure(queue, work, stopped::get, config.maxBackpressureWaitMs());
+    boolean ok =
+        offerWithBackpressure(
+            queue,
+            work,
+            () -> stopped.get() || workerExited.get(),
+            config.maxBackpressureWaitMs());
     if (ok) {
       recordQueueDepth();
     }
@@ -402,6 +414,9 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
     }
     permits.acquire();
     try {
+      if (stopped.get()) {
+        throw new IllegalStateException("closed");
+      }
       Connection connection = borrowReader();
       try {
         return fn.run(connection);
@@ -418,10 +433,18 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
     if (connection != null && !connection.isClosed()) {
       return connection;
     }
+    retireReader(connection);
+    if (stopped.get()) {
+      throw new IllegalStateException("closed");
+    }
     return openReader();
   }
 
   private void returnReader(Connection connection) {
+    if (stopped.get()) {
+      retireReader(connection);
+      return;
+    }
     try {
       if (connection != null && !connection.isClosed()) {
         readers.add(connection);
@@ -430,6 +453,7 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
     } catch (SQLException failure) {
       log.debug("Reader health check failed", failure);
     }
+    retireReader(connection);
     if (!stopped.get()) {
       try {
         readers.add(openReader());
@@ -437,6 +461,16 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
         log.warn("Could not rebuild SQLite reader connection", failure);
       }
     }
+  }
+
+  private void retireReader(Connection connection) {
+    if (connection == null) {
+      return;
+    }
+    synchronized (leases) {
+      leases.removeIf(lease -> lease == connection);
+    }
+    closeQuietly(connection);
   }
 
   private Connection openReader() throws SQLException {
@@ -465,47 +499,72 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
       failWorker(batch, fatal);
     } finally {
       workerExited.set(true);
+      drainPendingAsRejected();
     }
   }
 
   private boolean runNextBatch(List<Work<?>> batch) {
     batch.clear();
     try {
-      Work<?> first = queue.take();
-      if (first == shutdown) {
+      Work<?> first = stopped.get() ? queue.poll() : queue.take();
+      if (first == null || first == shutdown) {
         return false;
       }
-      collectBatch(batch, first);
+      boolean sawShutdown = collectBatch(batch, first);
       applyWithRetryAndSplit(batch);
+      return !sawShutdown;
     } catch (InterruptedException interrupted) {
       if (!batch.isEmpty()) {
         applyWithRetryAndSplit(batch);
       }
+      return !(stopped.get() && queue.isEmpty());
     }
-    return true;
   }
 
-  private void collectBatch(List<Work<?>> batch, Work<?> first) throws InterruptedException {
+  private boolean collectBatch(List<Work<?>> batch, Work<?> first) throws InterruptedException {
     batch.add(first);
     Work<?> last = first;
     long until = System.nanoTime() + config.windowMs() * 1_000_000L;
     while (batch.size() < config.maxBatchSize() && !last.urgent && !stopped.get()) {
       long remaining = until - System.nanoTime();
       if (remaining <= 0L) {
-        return;
+        return false;
       }
       last = queue.poll(remaining, TimeUnit.NANOSECONDS);
-      if (last == null || last == shutdown) {
-        return;
+      if (last == null) {
+        return false;
+      }
+      if (last == shutdown) {
+        return true;
       }
       batch.add(last);
     }
     while (stopped.get() && batch.size() < config.maxBatchSize()) {
       Work<?> next = queue.poll();
-      if (next == null || next == shutdown) {
-        return;
+      if (next == null) {
+        return false;
+      }
+      if (next == shutdown) {
+        return true;
       }
       batch.add(next);
+    }
+    return false;
+  }
+
+  private void drainPendingAsRejected() {
+    Work<?> item;
+    while ((item = queue.poll()) != null) {
+      if (item != shutdown) {
+        rejectAsClosed(item);
+      }
+    }
+  }
+
+  private void rejectAsClosed(Work<?> item) {
+    if (item.future.completeExceptionally(
+        new RejectedExecutionException("WAL batch engine closed"))) {
+      bad.increment();
     }
   }
 
@@ -755,6 +814,7 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
       }
       queue.offer(shutdown);
       awaitWorker();
+      drainPendingAsRejected();
       permits.acquireUninterruptibly(config.readerCount());
       try {
         SQLException failure = closeConnections(null);
@@ -771,7 +831,10 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
     boolean interrupted = false;
     while (worker.isAlive()) {
       try {
-        worker.join();
+        worker.join(20L);
+        if (worker.isAlive()) {
+          queue.offer(shutdown);
+        }
       } catch (InterruptedException duringDrain) {
         interrupted = true;
       }
