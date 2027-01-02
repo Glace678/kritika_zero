@@ -6,14 +6,15 @@
 
 package org.jfzr.hardening;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.List;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
@@ -33,6 +34,7 @@ public final class L147StockPetCatalogHardeningTest {
     verifyOnlineCannotBypassStockShopConstraintsViaContentShop();
     verifyOnlineRejectsContentShopOnlyPet();
     verifyOnlineValidStockPetAdoptionSucceeds();
+    verifyCrestPriceUsesTheSpecifiedRoleTab();
     verifyEmptyAndNullAllowedShopFiltersAreRejectedWithoutSqlException();
     verifyOfflineContentShopFallbackAndExplicitShopWhitelist();
     System.out.println("L147StockPetCatalogHardeningTest PASS: 全部在线宠物目录权威与空过滤集合加固断言通过");
@@ -51,13 +53,13 @@ public final class L147StockPetCatalogHardeningTest {
           "在线低等级角色不得借 p12_content_shop_item 绕过 RequiredLevelRange");
 
       // 2. Raise level to 65, but mismatched class (ROGUE=2 vs WARRIOR) must be rejected
-      exec(db, "UPDATE game_character SET level = 65, class_id = 2 WHERE id = 1");
+      executeSql(db, "UPDATE game_character SET level = 65, class_id = 2 WHERE id = 1");
       assertBusinessRejection(
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, List.of(10), 2000L, true),
           "在线不匹配职业不得借 p12_content_shop_item 绕过 VisibleClassType");
 
       // 3. Match class (WARRIOR=1), but low tierAttackPower (500 < 1000) must be rejected
-      exec(db, "UPDATE game_character SET class_id = 1 WHERE id = 1");
+      executeSql(db, "UPDATE game_character SET class_id = 1 WHERE id = 1");
       assertBusinessRejection(
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, List.of(10), 500L, true),
           "在线低战力角色不得借 p12_content_shop_item 绕过 RequiredTierAttackPowerRange");
@@ -67,10 +69,39 @@ public final class L147StockPetCatalogHardeningTest {
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, List.of(99), 2000L, true),
           "在线非可见商店 NPC 不得借 p12_content_shop_item 绕过 allowedShopRowIds");
 
-      require(queryLong(db, "SELECT gold FROM game_character WHERE id = 1") == 1_000_000L, "拒绝后金币不变");
-      require(queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id = 1") == 0L, "拒绝后背包不变");
+      require(longOrZero(db, "SELECT gold FROM game_character WHERE id = 1") == 1_000_000L, "拒绝后金币不变");
+      require(longOrZero(db, "SELECT count(*) FROM character_inventory WHERE character_id = 1") == 0L, "拒绝后背包不变");
     } finally {
       deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyCrestPriceUsesTheSpecifiedRoleTab() throws Exception {
+    Path file = Files.createTempFile("pet-crest-shop-", ".db");
+    try (Database db = openStockShopDatabase(file, 65, 1)) {
+      seedStockShopPet(db, 202, "Pet_Quoted", 10, 0, "(1,150)", "(0,9999)", "");
+      executeSql(db, "INSERT INTO inventory_tab_map VALUES(3,'MATERIAL_TAB','ROLE')");
+      executeSql(db, "INSERT INTO ItemInfo(row_id,Id,InventoryTab) VALUES(404,'Insignia','MATERIAL_TAB')");
+      executeSql(db, "CREATE TABLE CrestInfo_(row_id INTEGER,_parent_table TEXT,_parent_row_id TEXT,"
+          + "_ordinal TEXT,Id TEXT,Count TEXT)");
+      executeSql(db, "INSERT INTO CrestInfo_ VALUES(1,'SellItem','1202','0','Insignia','30')");
+      executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,stack_count,tab)"
+          + " VALUES(1,91,1,901,'Insignia',14,3),(1,92,2,902,'Insignia',25,3),(1,93,3,903,'Insignia',90,1)");
+      int pet = ItemHash.of("Pet_Quoted");
+      StockActionResult sale = invokeAdoptPet(db, CHAR_ID, pet, List.of(10), 0, true);
+      require(sale.applied() && sale.syncedSlots().size() == 3, "两格材料与宠物格均应刷新");
+      require(longOrZero(db, "SELECT SUM(stack_count) FROM character_inventory WHERE tab=3") == 9,
+          "按报价跨格扣除 14+16 个徽记");
+      require(longOrZero(db, "SELECT stack_count FROM character_inventory WHERE item_serial=903") == 90
+              && longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == 1_000_000L,
+          "其他物品栏及金币保持不变");
+      assertBusinessRejection(() -> invokeAdoptPet(db, CHAR_ID, pet, List.of(10), 0, true),
+          "其余材料不足不能扣除错误栏的同名物品");
+      require(longOrZero(db, "SELECT COUNT(*) FROM p19_pet_instance") == 1
+              && longOrZero(db, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE reason_opcode=0xAFE6") == 6,
+          "未完成的再次购买不能多发宠物或多写分录");
+    } finally {
+      deleteDbFiles(file);
     }
   }
 
@@ -96,10 +127,10 @@ public final class L147StockPetCatalogHardeningTest {
 
       StockActionResult result = invokeAdoptPet(db, CHAR_ID, petHash, List.of(10), 2000L, true);
       require(result.applied(), "符合全部在线约束的正规宠物领养应成功");
-      require(queryLong(db, "SELECT gold FROM game_character WHERE id = 1") == 999_200L,
+      require(longOrZero(db, "SELECT gold FROM game_character WHERE id = 1") == 999_200L,
           "在线领养必须按 SellItem 权威价 800 扣款，而非内容店 100");
       require(
-          queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id = 1 AND item_id = 'Pet_ValidOnline' AND tab = 6")
+          longOrZero(db, "SELECT count(*) FROM character_inventory WHERE character_id = 1 AND item_id = 'Pet_ValidOnline' AND tab = 6")
               == 1L,
           "正规宠物应落入 PET_TAB=6");
     } finally {
@@ -139,9 +170,9 @@ public final class L147StockPetCatalogHardeningTest {
       seedContentShopPet(db, "pet:47", "P12_Pet_47", 500);
       StockActionResult result = invokeAdoptPet(db, CHAR_ID, 47, null, 0L, false);
       require(result.applied(), "online=false 且 allowedShopRowIds=null 且无静态商店表时应回退内容店并领养成功");
-      require(queryLong(db, "SELECT gold FROM game_character WHERE id = 1") == 999_500L, "离线内容店回退应扣款 500");
+      require(longOrZero(db, "SELECT gold FROM game_character WHERE id = 1") == 999_500L, "离线内容店回退应扣款 500");
       require(
-          queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id = 1 AND item_id = 'P12_Pet_47' AND tab = 6")
+          longOrZero(db, "SELECT count(*) FROM character_inventory WHERE character_id = 1 AND item_id = 'P12_Pet_47' AND tab = 6")
               == 1L,
           "离线内容店回退应发放 P12_Pet_47 至 PET_TAB=6");
     } finally {
@@ -278,28 +309,28 @@ public final class L147StockPetCatalogHardeningTest {
   private static Database openMinimalOfflineDatabase(Path dbPath) throws Exception {
     Database db = new Database(dbPath.toString(), SoloBalance.VANILLA);
     P12ContentCatalogDao.applyContentSchema(db);
-    exec(
+    executeSql(
         db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT, account_id INTEGER NOT NULL, "
             + "level INTEGER NOT NULL DEFAULT 60, class_id INTEGER NOT NULL DEFAULT 1, "
             + "gold INTEGER NOT NULL, dia INTEGER NOT NULL, updated_at TEXT, delete_at TEXT)");
-    exec(
+    executeSql(
         db,
         "INSERT INTO game_character(id, name, account_id, level, class_id, gold, dia) "
             + "VALUES (1, 'OfflineAlice', 101, 60, 1, 1000000, 10000)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, "
             + "paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, "
             + "CashInventoryNumber INTEGER, src_file TEXT)");
-    exec(
+    executeSql(
         db,
         "INSERT INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) "
             + "VALUES (1, 32, 0, 'GeneralInfo_CN.xml')");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
             + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
@@ -307,23 +338,23 @@ public final class L147StockPetCatalogHardeningTest {
             + "grade TEXT NOT NULL DEFAULT 'RARE', durability REAL NOT NULL DEFAULT 100.0, "
             + "stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, "
             + "tab INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
-    exec(db, "INSERT INTO inventory_tab_map(tab_value, code, scope) VALUES (6, 'PET_TAB', 'ROLE')");
+    executeSql(db, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
+    executeSql(db, "INSERT INTO inventory_tab_map(tab_value, code, scope) VALUES (6, 'PET_TAB', 'ROLE')");
     return db;
   }
 
   private static Database openStockShopDatabase(Path dbPath, int level, int classId) throws Exception {
     Database db = openMinimalOfflineDatabase(dbPath);
-    exec(db, "UPDATE game_character SET level = " + level + ", class_id = " + classId + " WHERE id = 1");
-    exec(db, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT)");
-    exec(db, "INSERT INTO ClassInfo(row_id, ClassType, Id) VALUES (1, 1, 'WARRIOR'), (2, 2, 'ROGUE')");
-    exec(db, "CREATE TABLE ShopInfo(row_id INTEGER PRIMARY KEY, Id TEXT, IsCanonical INTEGER)");
-    exec(db, "INSERT INTO ShopInfo(row_id, Id, IsCanonical) VALUES (10, 'CanonPetShop', 1), (99, 'OtherShop', 1)");
-    exec(
+    executeSql(db, "UPDATE game_character SET level = " + level + ", class_id = " + classId + " WHERE id = 1");
+    executeSql(db, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT)");
+    executeSql(db, "INSERT INTO ClassInfo(row_id, ClassType, Id) VALUES (1, 1, 'WARRIOR'), (2, 2, 'ROGUE')");
+    executeSql(db, "CREATE TABLE ShopInfo(row_id INTEGER PRIMARY KEY, Id TEXT, IsCanonical INTEGER)");
+    executeSql(db, "INSERT INTO ShopInfo(row_id, Id, IsCanonical) VALUES (10, 'CanonPetShop', 1), (99, 'OtherShop', 1)");
+    executeSql(
         db,
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT, "
             + "Grade TEXT, MaxStackCount INTEGER, MaxPossessionLimit INTEGER)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE SellItem("
             + "row_id INTEGER PRIMARY KEY, Shop_row_id INTEGER, RowKind TEXT, SellItemRef_row_id INTEGER, "
@@ -338,7 +369,7 @@ public final class L147StockPetCatalogHardeningTest {
 
   private static void seedContentShopPet(Database db, String entryId, String itemId, long price)
       throws Exception {
-    exec(
+    executeSql(
         db,
         "INSERT INTO p12_content_shop_item(shop_entry_id, shop_id, output_item_id, category, price, stack_count, source_xml) "
             + "VALUES ('"
@@ -360,36 +391,25 @@ public final class L147StockPetCatalogHardeningTest {
       String tierRange,
       String visibleClasses)
       throws Exception {
-    exec(
-        db,
-        "INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, MaxPossessionLimit) "
-            + "VALUES ("
-            + itemRowId
-            + ", '"
-            + itemId
-            + "', 'PET_TAB', 'EPIC', 1, 0)");
-    exec(
-        db,
-        "INSERT INTO SellItem(row_id, Shop_row_id, RowKind, SellItemRef_row_id, OutputItemId, Price_Gold, "
-            + "RegisterTime, UnRegisterTime, RequiredGuildLevelRange, RequiredKirenosLevel, "
-            + "RequiredLevelRange, RequiredTierAttackPowerRange, VisibleClassType, "
-            + "Price_FriendPoint, Price_GuildCoin, Price_ImprintingCoin, Price_WarPoint, "
-            + "Price_MemberSiegeCoin, Price_DestinyPoint, Price_MentorPoint, Price_MenteePoint, Price_Mileage) "
-            + "VALUES ("
-            + (1000 + itemRowId)
-            + ", "
-            + shopRowId
-            + ", 'GOODS', NULL, '"
-            + itemId
-            + "', '"
-            + priceGold
-            + "', '', '', '', '0', '"
-            + levelRange
-            + "', '"
-            + tierRange
-            + "', '"
-            + visibleClasses
-            + "', '0', '0', '0', '0', '0', '0', '0', '0', '0')");
+    try (var connection = db.open();
+        var item = connection.prepareStatement(
+            "INSERT INTO ItemInfo(row_id,Id,InventoryTab,Grade,MaxStackCount,MaxPossessionLimit) "
+                + "VALUES(?,?,'PET_TAB','EPIC',1,0)");
+        var sale = connection.prepareStatement(
+            "INSERT INTO SellItem(row_id,Shop_row_id,RowKind,OutputItemId,Price_Gold,RequiredLevelRange,"
+                + "RequiredTierAttackPowerRange,VisibleClassType) VALUES(?,?,'GOODS',?,?,?,?,?)")) {
+      item.setInt(1, itemRowId);
+      item.setString(2, itemId);
+      item.executeUpdate();
+      sale.setInt(1, 1000 + itemRowId);
+      sale.setInt(2, shopRowId);
+      sale.setString(3, itemId);
+      sale.setInt(4, priceGold);
+      sale.setString(5, levelRange);
+      sale.setString(6, tierRange);
+      sale.setString(7, visibleClasses);
+      sale.executeUpdate();
+    }
   }
 
   @FunctionalInterface
@@ -409,21 +429,6 @@ public final class L147StockPetCatalogHardeningTest {
           "预期抛出 BusinessRejectionException 却抛出 " + other.getClass().getName() + ": " + message, other);
     }
     throw new AssertionError("预期抛出 BusinessRejectionException 但未抛出: " + message);
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
-  private static long queryLong(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement();
-        ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
-    }
   }
 
   private static void require(boolean condition, String message) {

@@ -14,6 +14,9 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleException;
@@ -92,20 +95,41 @@ final class PetInventoryCosts {
 
   static List<P12StockSaveBridge.InventorySlotSync> takeItems(
       Connection connection, long characterId, String itemId, int requiredCount) throws SQLException {
+    return consume(connection, characterId, itemId, requiredCount, null, null);
+  }
+
+  static List<P12StockSaveBridge.InventorySlotSync> takeShopCrest(Connection connection, int characterId,
+      PetShopCrests.Cost cost, UnifiedGameLedgerRepository journal) throws SQLException {
+    try {
+      return consume(connection, characterId, cost.item(), cost.count(), cost.tab(), journal);
+    } catch (LifecycleException ex) {
+      if (ex.reason() == Reason.INSUFFICIENT_ITEM) {
+        throw new BusinessRejectionException(ex.getMessage());
+      }
+      throw ex;
+    }
+  }
+
+  private static List<P12StockSaveBridge.InventorySlotSync> consume(Connection connection, long characterId,
+      String itemId, int requiredCount, Integer requiredTab, UnifiedGameLedgerRepository journal) throws SQLException {
     String expireClause = PetRosterInventory.expiry(connection);
-    String tabExpr =
-        hasColumn(connection, "character_inventory", "tab") ? "tab" : "0";
+    boolean withTab = requiredTab != null || hasColumn(connection, "character_inventory", "tab");
+    String tabExpr = withTab ? "tab" : "0";
     String querySql =
         "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory"
             + " WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0"
             + " AND stack_count > 0"
             + expireClause
+            + (requiredTab == null ? "" : " AND tab=?")
             + " ORDER BY slot_index ASC, id ASC";
     List<InventoryStack> stacks = new ArrayList<>();
     long totalAvailable = 0L;
     try (PreparedStatement ps = connection.prepareStatement(querySql)) {
       ps.setLong(1, characterId);
       ps.setString(2, itemId);
+      if (requiredTab != null) {
+        ps.setInt(3, requiredTab);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           int count = rs.getInt(4);
@@ -126,7 +150,15 @@ final class PetInventoryCosts {
         break;
       }
       int take = Math.min(remaining, stack.stackCount());
+      long uid = requiredTab == null ? 0 : StockIdentity.owned(connection, characterId, stack.rowId());
       consumeStack(connection, characterId, stack, take, expireClause);
+      if (requiredTab != null) {
+        int left = stack.stackCount() - take;
+        StockIdentity.assertStack(connection, characterId, uid, itemId, left);
+        if (journal != null) {
+          journal.consume(characterId, "shop", UnifiedGameLedgerRepository.item(itemId), uid, take, left);
+        }
+      }
       syncedSlots.add(new P12StockSaveBridge.InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
     }
