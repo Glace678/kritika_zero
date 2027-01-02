@@ -1725,6 +1725,7 @@ public final class PhaseDProgressionRegression {
       testReforgeCatalystJournal(tempDir);
       testProgressionExpiryAndDisassembleHardening(tempDir);
       testReforgeBagTxAndConsumeTabGuards(tempDir);
+      testTradeEscrowBlocksCraftingAndDisassembly(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.verifyImprintingExpiryGuards(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
       System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
@@ -1924,6 +1925,163 @@ public final class PhaseDProgressionRegression {
       } finally {
         channel.finishAndReleaseAll();
       }
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void expectIllegalArgMessage(ThrowingAction action, String expectedSubstring, String label)
+      throws Exception {
+    try {
+      action.run();
+    } catch (IllegalArgumentException ex) {
+      check(ex.getMessage() != null && ex.getMessage().contains(expectedSubstring),
+          label + " (actual message: " + ex.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("FAIL: " + label);
+  }
+
+  @FunctionalInterface
+  private interface ThrowingAction {
+    void run() throws Exception;
+  }
+
+  private static void invokeExecutePetUnchecked(
+      DisassembleService svc, long owner, List<DisassembleService.Slot> slots) throws Exception {
+    var method = DisassembleService.class.getDeclaredMethod("executePet", long.class, List.class);
+    method.setAccessible(true);
+    try {
+      method.invoke(svc, owner, slots);
+    } catch (java.lang.reflect.InvocationTargetException ex) {
+      if (ex.getCause() instanceof Exception cause) {
+        throw cause;
+      }
+      throw new AssertionError(ex.getCause());
+    }
+  }
+
+  private static void testTradeEscrowBlocksCraftingAndDisassembly(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("trade-escrow-progression.db");
+    Path res = tempDir.resolve("trade-escrow-res");
+    Path dbDir = res.resolve("Common/Database");
+    Path formulaDir = res.resolve("Common/Script/Formula");
+    Files.createDirectories(dbDir);
+    Files.createDirectories(formulaDir);
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><MaxCraftAndBuyCount value=\"10\"/></item></root>");
+    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
+        "<root><list><item value=\"/Database/ShopEscrow.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("ShopEscrow.xml"),
+        "<root><list><item><Id type=\"wstring\" value=\"SHOP_ESCROW\"/><CraftItems type=\"array\">"
+            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Event_Bind_EnhanceStone\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"2\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></list></root>");
+    Files.writeString(formulaDir.resolve("PriceTable.lua"), "-- empty\n");
+    Files.writeString(formulaDir.resolve("GetPrice.lua"), "function GetSellPrice(l, g) return 100 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l, g) return 100 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleOutputId.lua"), "function GetDisassembleOutputId(l, g) return 'Break_Test' end\n");
+
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT)");
+      exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      exec(db, "CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
+      exec(db, "CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, Disassemblable TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+      exec(db, "CREATE TABLE ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+      exec(db, "CREATE TABLE DisassemblyOutput(row_id INTEGER PRIMARY KEY, _parent_row_id INT, _parent_table TEXT, _ordinal INT, ItemId TEXT, QuantityRange TEXT)");
+      exec(db, "CREATE TABLE p12_trade_escrow(trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, partner_id INTEGER NOT NULL, gold_a INTEGER NOT NULL DEFAULT 0, gold_b INTEGER NOT NULL DEFAULT 0, dia_a INTEGER NOT NULL DEFAULT 0, dia_b INTEGER NOT NULL DEFAULT 0, items_a TEXT NOT NULL DEFAULT '', items_b TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+      exec(db, "INSERT INTO FixedNpcInfo VALUES('NPC_Smith','ShopInfo',1)");
+      exec(db, "INSERT INTO ShopInfo VALUES(1,'SHOP_ESCROW',1)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Disasm','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','true'),"
+          + "(2,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','false'),"
+          + "(3,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','false')");
+      exec(db, "INSERT INTO ItemDisassemblyInfo VALUES(1,'Break_Test')");
+      exec(db, "INSERT INTO DisassemblyOutput VALUES(1,1,'ItemDisassemblyInfo',1,'Material_Ore','(2,2)')");
+      exec(db, "INSERT INTO game_character VALUES(1, 40, 50000), (2, 40, 50000), (3, 40, 50000)");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+          + "(101,1,0,0,9101,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(102,1,1,1,9102,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(103,1,0,0,9103,0,'Material_Ore',2,'LOW',0.0,10,0,3,0,NULL),"
+          + "(201,2,0,0,9201,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(202,2,0,0,9202,0,'Material_Ore',2,'LOW',0.0,10,0,3,0,NULL),"
+          + "(301,3,0,0,9301,0,'Sword_Disasm',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(302,3,0,0,9302,0,'Material_Ore',2,'LOW',0.0,10,0,3,0,NULL)");
+
+      var craftSvc = new CraftingService(db, res);
+      var disasmSvc = new DisassembleService(db, new SalvageFormulas(res), new Random(1));
+
+      // 1. initiator_id in state='OPEN' must be blocked on craft, execute, executePet, and EnhanceService delegation.
+      exec(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,state,updated_at) VALUES('trade-1',1,2,'OPEN',1000)");
+      System.setProperty("jfzr.p14.nativePetDisassembly", "true");
+      try {
+        expectIllegalArgMessage(() -> craftSvc.craft(1L, "NPC_Smith", 1, 1, 0.0),
+            "Active trade escrow blocks crafting", "OPEN initiator must be blocked from crafting");
+        expectIllegalArgMessage(() -> disasmSvc.execute(1L, List.of(new DisassembleService.Slot(0, 0))),
+            "Active trade escrow blocks disassembly", "OPEN initiator must be blocked from disassembly");
+        expectIllegalArgMessage(() -> invokeExecutePetUnchecked(disasmSvc, 1L, List.of(new DisassembleService.Slot(0, 0))),
+            "Active trade escrow blocks disassembly", "OPEN initiator must be blocked from pet disassembly");
+        try (Connection conn = db.open()) {
+          expectIllegalArgMessage(() -> org.jfzr.balance.EnhanceService.assertNoActiveTradeEscrow(conn, 1L),
+              "Active trade escrow blocks enhancement", "EnhanceService delegation must preserve enhancement message");
+        }
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == 50000
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=103") == 10
+            && queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Sword_Disasm'") == 2
+            && queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Event_Bind_EnhanceStone'") == 0,
+            "OPEN initiator rejections must leave gold, materials, equipment, and outputs untouched");
+
+        // 2. partner_id in state='LOCKED' must be blocked on craft, execute, and executePet; unrelated char 3 unaffected.
+        exec(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='trade-1'");
+        expectIllegalArgMessage(() -> craftSvc.craft(2L, "NPC_Smith", 1, 1, 0.0),
+            "Active trade escrow blocks crafting", "LOCKED partner must be blocked from crafting");
+        expectIllegalArgMessage(() -> disasmSvc.execute(2L, List.of(new DisassembleService.Slot(0, 0))),
+            "Active trade escrow blocks disassembly", "LOCKED partner must be blocked from disassembly");
+        expectIllegalArgMessage(() -> invokeExecutePetUnchecked(disasmSvc, 2L, List.of(new DisassembleService.Slot(0, 0))),
+            "Active trade escrow blocks disassembly", "LOCKED partner must be blocked from pet disassembly");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=2") == 50000
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=202") == 10
+            && queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_id='Sword_Disasm'") == 1
+            && queryLong(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_id='Event_Bind_EnhanceStone'") == 0,
+            "LOCKED partner rejections must leave gold, materials, equipment, and outputs untouched");
+      } finally {
+        System.clearProperty("jfzr.p14.nativePetDisassembly");
+      }
+
+      var char3Craft = craftSvc.craft(3L, "NPC_Smith", 1, 1, 0.0);
+      var char3Disasm = disasmSvc.execute(3L, List.of(new DisassembleService.Slot(0, 0)));
+      check(char3Craft.fee() == 500 && char3Disasm.removed().size() == 1,
+          "unrelated third character must craft and disassemble normally during another active trade");
+
+      // 3. PENDING, COMMITTED, and ROLLED_BACK must allow crafting and disassembly.
+      exec(db, "UPDATE p12_trade_escrow SET state='PENDING' WHERE trade_id='trade-1'");
+      check(craftSvc.craft(1L, "NPC_Smith", 1, 1, 0.0).fee() == 500, "PENDING escrow must allow crafting");
+      exec(db, "UPDATE p12_trade_escrow SET state='COMMITTED' WHERE trade_id='trade-1'");
+      check(disasmSvc.execute(1L, List.of(new DisassembleService.Slot(0, 0))).removed().size() == 1,
+          "COMMITTED escrow must allow disassembly");
+      exec(db, "UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='trade-1'");
+      check(craftSvc.craft(2L, "NPC_Smith", 1, 1, 0.0).fee() == 500
+          && disasmSvc.execute(2L, List.of(new DisassembleService.Slot(0, 0))).removed().size() == 1,
+          "ROLLED_BACK escrow must allow crafting and disassembly");
+
+      // 4. Legacy database without p12_trade_escrow table must remain compatible.
+      exec(db, "DROP TABLE p12_trade_escrow");
+      check(craftSvc.craft(1L, "NPC_Smith", 1, 1, 0.0).fee() == 500
+          && disasmSvc.execute(1L, List.of(new DisassembleService.Slot(0, 1))).removed().size() == 1,
+          "missing p12_trade_escrow table must allow crafting and disassembly");
+      System.out.println("PASS trade escrow guard blocks crafting and disassembly in OPEN/LOCKED and preserves compatibility");
     } finally {
       Files.deleteIfExists(dbPath);
     }
