@@ -446,7 +446,7 @@ final class ContractLuckyEngine {
       payment = chargeActionInTx(conn, characterId, cfg, opcode, "REROLL_AFFIX", actionCfg);
       P12EntitlementTransactions.incrementProgressionInTx(conn, characterId, "lucky_reroll_count", 1);
       rerolls = prev.rerollCount() + 1;
-      slots = rerollUnlockedSlots(characterId, slots, lockMask, rerolls, rerollType);
+      slots = rerollUnlockedSlots(slots, lockMask);
       boolean[] hits = evaluateAffixJackpots(slots);
       recvStage = recvStage || hits[0];
       recvLevel = recvLevel || hits[1];
@@ -790,51 +790,21 @@ final class ContractLuckyEngine {
         ? loadItemMetaInTx(conn, reward.itemId())
         : null;
     if (meta == null) {
-      recordRewardLedgerInTx(conn, characterId, roundId, opcode, drawnNumber, reward, "LEDGER_ONLY", nowEpoch);
-      return List.of();
+      throw new BusinessRejectionException("reward_item_unavailable: " + reward.itemId());
     }
-    if (hasItemDefinitionInTx(conn, reward.itemId())) {
-      try {
-        List<FeatureDb.InventoryChange> granted =
-            RewardInventory.give(conn, characterId, reward.itemId(), reward.quantity());
-        recordLuckyRewardGrantInTx(conn, characterId, roundId, opcode, drawnNumber, granted, true);
-        recordRewardLedgerInTx(
-            conn, characterId, roundId, opcode, drawnNumber, reward, "REWARD_INVENTORY", nowEpoch);
-        return granted;
-      } catch (RewardInventory.Full full) {
-        return handleInventoryFullFallbackInTx(conn, characterId, roundId, opcode, drawnNumber, reward, meta, nowEpoch);
-      } catch (SQLException sqlFailure) {
-        throw sqlFailure;
-      } catch (Exception failure) {
-        throw new SQLException("RewardInventory grant failed for " + reward.itemId(), failure);
-      }
-    }
-    StockInventoryTransactions.GrantedItem grantedItem =
-        StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            conn, characterId, reward.itemId(), meta.rowId(), "RARE", reward.quantity());
-    FeatureDb.InvRow invRow = new FeatureDb.InvRow(
-        grantedItem.uid(), grantedItem.slot(), grantedItem.tab(), meta.rowId(),
-        reward.itemId(), reward.quantity(), false, null);
-    List<FeatureDb.InventoryChange> granted =
-        List.of(new FeatureDb.InventoryChange(invRow, reward.quantity()));
-    recordLuckyRewardGrantInTx(conn, characterId, roundId, opcode, drawnNumber, granted, false);
-    recordRewardLedgerInTx(
-        conn, characterId, roundId, opcode, drawnNumber, reward, "STOCK_INVENTORY", nowEpoch);
-    return granted;
-  }
-
-  private static boolean hasItemDefinitionInTx(Connection conn, String itemId) throws SQLException {
-    if (!TradeModels.tableExists(conn, "ItemInfo")
-        || !TradeModels.tableExists(conn, "inventory_tab_map")) {
-      return false;
-    }
-    String sql = "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m ON m.code = i.InventoryTab"
-        + " AND m.code <> 'PENDING' WHERE i.Id = ? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, itemId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
+    try {
+      List<FeatureDb.InventoryChange> granted =
+          RewardInventory.give(conn, characterId, reward.itemId(), reward.quantity());
+      recordLuckyRewardGrantInTx(conn, characterId, roundId, opcode, drawnNumber, granted);
+      recordRewardLedgerInTx(
+          conn, characterId, roundId, opcode, drawnNumber, reward, "REWARD_INVENTORY", nowEpoch);
+      return granted;
+    } catch (RewardInventory.Full full) {
+      return handleInventoryFullFallbackInTx(conn, characterId, roundId, opcode, drawnNumber, reward, meta, nowEpoch);
+    } catch (SQLException sqlFailure) {
+      throw sqlFailure;
+    } catch (Exception failure) {
+      throw new SQLException("RewardInventory grant failed for " + reward.itemId(), failure);
     }
   }
 
@@ -844,8 +814,7 @@ final class ContractLuckyEngine {
       int roundId,
       int opcode,
       long drawnNumber,
-      List<FeatureDb.InventoryChange> granted,
-      boolean rowIdBased)
+      List<FeatureDb.InventoryChange> granted)
       throws SQLException {
     if (granted.isEmpty()
         || !UnifiedGameLedgerRepository.enabled()
@@ -857,7 +826,7 @@ final class ContractLuckyEngine {
     var ledger = new UnifiedGameLedgerRepository(conn, opcode, requestKey);
     for (FeatureDb.InventoryChange change : granted) {
       FeatureDb.InvRow row = change.item();
-      long uid = rowIdBased ? StockIdentity.owned(conn, characterId, row.id()) : row.id();
+      long uid = StockIdentity.owned(conn, characterId, row.id());
       StockIdentity.assertStack(conn, characterId, uid, row.itemId(), row.count());
       ledger.grant(
           characterId,
@@ -1100,16 +1069,17 @@ final class ContractLuckyEngine {
         roundId, defaultAffixSlots(characterId, roundId), 0, 0, 0, false, false, false, 0, 0L);
   }
 
-  private static int[] rerollUnlockedSlots(
-      int characterId, int[] current, int lockMask, int rerollCount, int arg) {
+  private static int[] rerollUnlockedSlots(int[] current, int lockMask) {
     int[] next = current.clone();
     for (int i = 0; i < AFFIX_SLOT_COUNT; i++) {
       if ((lockMask & (1 << i)) != 0) {
         continue;
       }
-      int roll = deterministicRoll(characterId, rerollCount * 37 + i * 13 + arg, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX);
-      int candidate = 1001 + (roll % 90);
-      next[i] = candidate == current[i] ? (candidate >= 1090 ? 1001 : candidate + 1) : candidate;
+      int candidate = 1001 + LUCKY_RNG.nextInt(89);
+      if (candidate >= current[i]) {
+        candidate++;
+      }
+      next[i] = candidate;
     }
     return next;
   }

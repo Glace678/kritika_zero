@@ -293,7 +293,8 @@ public final class P12LuckyWave2E2ERegression {
         // 5. 0xCD42 RerollAffixBoard x5: locked slots 0,2 preserved 100%, IsFixed stays true, unlocked slots refresh
         int lockedSlot0 = -1;
         int lockedSlot2 = -1;
-        boolean firstRerollStageJackpot = false;
+        int prevUnlocked1 = -1;
+        int prevUnlocked3 = -1;
         for (int iter = 1; iter <= 5; iter++) {
           Packet rerollReply = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
           PacketReader rr = new PacketReader(rerollReply.body());
@@ -303,20 +304,25 @@ public final class P12LuckyWave2E2ERegression {
           check(board.length == 4, "0xCD42 BoardData has 4 slots");
           check(board[0][2] == 1 && board[1][2] == 0 && board[2][2] == 1 && board[3][2] == 0,
               "0xCD42 BoardData locked flags match mask 0b0101");
+          for (int s = 0; s < 4; s++) {
+            check(board[s][1] >= 1001 && board[s][1] <= 1090,
+                "0xCD42 iter " + iter + " slot " + s + " in [1001,1090]");
+          }
           if (iter == 1) {
             lockedSlot0 = board[0][1];
             lockedSlot2 = board[2][1];
           } else {
             check(board[0][1] == lockedSlot0 && board[2][1] == lockedSlot2,
                 "0xCD42 iter " + iter + " preserves locked slots 0 & 2 verbatim");
+            check(board[1][1] != prevUnlocked1 && board[3][1] != prevUnlocked3,
+                "0xCD42 iter " + iter + " refreshes unlocked slots 1 & 3");
           }
+          prevUnlocked1 = board[1][1];
+          prevUnlocked3 = board[3][1];
           check(rr.u16() == TAG_BOARD_INFO && rr.u16() == TYPE_BOARD_INFO, "0xCD42 BoardInfo struct_hdr");
           check(rr.u8() == 1, "0xCD42 iter " + iter + " preserves IsFixed=true");
           rr.u8(); // IsReceiveBothJackpot
-          boolean stageJackpot = rr.u8() == 1;
-          if (iter == 1) {
-            firstRerollStageJackpot = stageJackpot;
-          }
+          rr.u8(); // IsReceiveStageJackpot
           rr.u8(); // IsReceiveLevelJackpot
           check(rr.u32() == (long) iter, "0xCD42 RerollCount=" + iter);
           check(rr.u32() == (long) iter, "0xCD42 RewardRerollCount=" + iter);
@@ -326,7 +332,6 @@ public final class P12LuckyWave2E2ERegression {
           check(readU32Map(rr, TAG_REWARD_DATA) == 1, "0xCD42 RewardData non-empty");
           check(rr.remaining() == 0, "0xCD42 0 unread bytes");
         }
-        check(!firstRerollStageJackpot, "first 0xCD42 does not unconditionally force IsReceiveStageJackpot=true");
         check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger"
             + " WHERE character_id=101 AND opcode=52546 AND grant_mode='REWARD_INVENTORY'") == 5L,
             "0xCD42 granted 5 real reroll rewards via RewardInventory");
@@ -427,6 +432,8 @@ public final class P12LuckyWave2E2ERegression {
         verifyEmptyDbSchemaAndFailClosed(tempDir);
         verifyZeroByteFixNotFreeAndDailyReset(tempDir);
         verifySingleEngineParity(db, alice);
+        verifyAffixRerollRngAntiEnumeration(tempDir);
+        verifyRewardUnavailableFailClosedRollback(tempDir);
 
         System.out.println("{\"p12LuckyWave2E2EAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
@@ -480,6 +487,25 @@ public final class P12LuckyWave2E2ERegression {
       exec(rdb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
           + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
           + " delete_at TEXT, updated_at TEXT)");
+      exec(rdb, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT,"
+          + " code TEXT UNIQUE, name_cn TEXT, evidence TEXT)");
+      exec(rdb, "INSERT INTO inventory_tab_map VALUES(1, 'CHAR', 'CONSUME_TAB', '消耗品', 'test')");
+      exec(rdb, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL,"
+          + " InventoryTab TEXT NOT NULL, MaxStackCount INTEGER NOT NULL DEFAULT 99,"
+          + " MaxPossessionLimit INTEGER NOT NULL DEFAULT 0, Grade TEXT NOT NULL DEFAULT 'RARE',"
+          + " EquipInfo_MaxDurability REAL NOT NULL DEFAULT 0)");
+      exec(rdb, "INSERT INTO ItemInfo VALUES"
+          + "(9001, 'Lucky_Draw_Coin', 'CONSUME_TAB', 99, 0, 'NORMAL', 0),"
+          + "(9002, 'Lucky_Draw_Rare_Stone', 'CONSUME_TAB', 99, 0, 'RARE', 0),"
+          + "(9003, 'Lucky_Draw_Jackpot_Box', 'CONSUME_TAB', 99, 0, 'EPIC', 0)");
+      exec(rdb, "CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT NOT NULL DEFAULT 'RARE', durability REAL NOT NULL DEFAULT 0,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL DEFAULT 1, option_choice TEXT)");
       exec(rdb, "INSERT INTO game_character VALUES(301, 1, 'PoorHero', 0, 0, NULL, 'now'),"
           + "(302, 2, 'DailyHero', 10000, 0, NULL, 'now')");
       exec(rdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
@@ -528,5 +554,166 @@ public final class P12LuckyWave2E2ERegression {
     int[][] board = readAffixBoardMap(rr, TAG_BOARD_DATA);
     check(board.length == 4 && board[0][2] == 1 && board[1][2] == 1 && board[2][2] == 0 && board[3][2] == 0,
         "P12WaveRouter 0xCD42 shares exact affix_lock_mask=0b0011 with handleLuckyOp");
+  }
+
+  private static void verifyAffixRerollRngAntiEnumeration(Path tempDir) throws Exception {
+    Path rngDbPath = tempDir.resolve("affix-rng-anti-enum.db");
+    try (Database rdb = new Database(rngDbPath.toString())) {
+      seedFullStockSchema(rdb);
+      exec(rdb, "INSERT INTO game_character VALUES(7001, 1, 'ProbeHero', 500000, 0, NULL, 'now')");
+      long now = 1_780_010_000L;
+      int[] probeRerollTypes = {644, 620, 570, 546, 496};
+      int bothJackpotHits = 0;
+      List<Integer> prevSlots = null;
+      for (int i = 0; i < probeRerollTypes.length; i++) {
+        int rType = probeRerollTypes[i];
+        var res = ContractAndLuckyService.handlePacket(
+            rdb, 7001L,
+            new Packet(ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new PacketWriter().u32(rType).toByteArray()),
+            now + i);
+        check(res.accepted(), "probe 0xCD42 iter " + i + " accepted");
+        check(Long.valueOf(rType).equals(res.fields().get("Type")),
+            "probe 0xCD42 iter " + i + " echoes Type=" + rType);
+        @SuppressWarnings("unchecked")
+        List<Integer> curSlots = (List<Integer>) res.fields().get("AffixSlots");
+        check(curSlots != null && curSlots.size() == 4, "probe 0xCD42 returns 4 slots");
+        for (int s = 0; s < 4; s++) {
+          int val = curSlots.get(s);
+          check(val >= 1001 && val <= 1090, "probe 0xCD42 slot " + s + " in [1001,1090]");
+          if (prevSlots != null) {
+            check(val != prevSlots.get(s), "probe 0xCD42 unlocked slot " + s + " changes each reroll");
+          }
+        }
+        prevSlots = curSlots;
+        if ("Lucky_Affix_Jackpot_Box".equals(res.fields().get("RewardItemId"))) {
+          bothJackpotHits++;
+        }
+      }
+      check(bothJackpotHits < probeRerollTypes.length,
+          "probe rerollTypes no longer force 5/5 deterministic double jackpot");
+
+      // Control batch: 10 fresh characters with identical lockMask=0b0101 and identical rerollType=644
+      int stageHits = 0;
+      int identicalBoardPairs = 0;
+      List<Integer> firstTrialSlots = null;
+      for (int c = 0; c < 10; c++) {
+        int cid = 7100 + c;
+        exec(rdb, "INSERT INTO game_character VALUES(" + cid + ", 1, 'Ctrl" + c + "', 50000, 0, NULL, 'now')");
+        var fix = ContractAndLuckyService.handlePacket(
+            rdb, cid,
+            new Packet(ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(0b0101).toByteArray()),
+            now + 100 + c);
+        check(fix.accepted(), "control char " + cid + " lock 0b0101 accepted");
+        @SuppressWarnings("unchecked")
+        List<Integer> lockedBefore = (List<Integer>) fix.fields().get("AffixSlots");
+        var reroll = ContractAndLuckyService.handlePacket(
+            rdb, cid,
+            new Packet(ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new PacketWriter().u32(644).toByteArray()),
+            now + 200 + c);
+        check(reroll.accepted(), "control char " + cid + " reroll accepted");
+        @SuppressWarnings("unchecked")
+        List<Integer> after = (List<Integer>) reroll.fields().get("AffixSlots");
+        check(after.get(0).equals(lockedBefore.get(0)) && after.get(2).equals(lockedBefore.get(2)),
+            "control char " + cid + " preserves locked slots 0 & 2");
+        check(!after.get(1).equals(lockedBefore.get(1)) && !after.get(3).equals(lockedBefore.get(3)),
+            "control char " + cid + " changes unlocked slots 1 & 3");
+        if (Boolean.TRUE.equals(reroll.fields().get("IsReceiveStageJackpot"))) {
+          stageHits++;
+        }
+        if (firstTrialSlots == null) {
+          firstTrialSlots = after;
+        } else if (after.equals(firstTrialSlots)) {
+          identicalBoardPairs++;
+        }
+      }
+      check(stageHits < 10, "multi-trial first 0xCD42 does not unconditionally force IsReceiveStageJackpot=true");
+      check(identicalBoardPairs < 9, "identical rerollType produces non-deterministic SecureRandom boards");
+    }
+  }
+
+  private static void verifyRewardUnavailableFailClosedRollback(Path tempDir) throws Exception {
+    // Case 1: ItemInfo missing target reward items + economy_ledger_tx present
+    Path missingItemDbPath = tempDir.resolve("fail-closed-missing-item.db");
+    try (Database fdb = new Database(missingItemDbPath.toString())) {
+      seedFullStockSchema(fdb);
+      ContractAndLuckyService.ensureSchema(fdb);
+      exec(fdb, "DELETE FROM ItemInfo WHERE Id IN ('Lucky_Draw_Coin','Lucky_Draw_Rare_Stone','Lucky_Draw_Jackpot_Box',"
+          + "'Lucky_Lantern_Token','Lucky_Lantern_Charm','Lucky_Lantern_Jackpot_Box',"
+          + "'Lucky_Affix_Reroll_Bonus','Lucky_Affix_Jackpot_Box')");
+      exec(fdb, "INSERT INTO game_character VALUES(8001, 1, 'RollbackHero', 50000, 0, NULL, 'now')");
+      assertAllLuckyOpsFailClosedAndRollback(fdb, 8001, 50000L, "missing ItemInfo");
+
+      // Case 2: p12_lucky_reward_pool points to an item mapped to PENDING tab
+      exec(fdb, "INSERT INTO inventory_tab_map VALUES(99, 'CHAR', 'PENDING', '待定', 'test')");
+      exec(fdb, "INSERT INTO ItemInfo VALUES(9999, 'Pending_Reward_Item', 'PENDING', 99, 0, 'RARE', 0)");
+      exec(fdb, "INSERT INTO p12_lucky_reward_pool(round_id, opcode, item_id, quantity, tier_code, active)"
+          + " VALUES(50, 0, 'Pending_Reward_Item', 1, 1, 1)");
+      assertAllLuckyOpsFailClosedAndRollback(fdb, 8001, 50000L, "PENDING InventoryTab");
+
+      // Case 2b: token-cost mode (e2_lucky_config) with missing reward item rolls back token deduction
+      exec(fdb, "INSERT INTO ItemInfo VALUES(9998, 'Lucky_Test_Token', 'CONSUME_TAB', 99, 0, 'NORMAL', 0)");
+      exec(fdb, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab)"
+          + " VALUES(8001, 1, 0, 88001, 'Lucky_Test_Token', 9998, 5, 0, 1)");
+      exec(fdb, "INSERT INTO e2_lucky_config(config_key, token_item_id, token_cost, reward_item_id, reward_qty, reward_gold) VALUES"
+          + "('DRAW', 'Lucky_Test_Token', 1, 'Missing_Token_Reward', 1, 0),"
+          + "('LANTERN', 'Lucky_Test_Token', 1, 'Missing_Token_Reward', 1, 0),"
+          + "('REROLL_AFFIX', 'Lucky_Test_Token', 1, 'Missing_Token_Reward', 1, 0)");
+      assertAllLuckyOpsFailClosedAndRollback(fdb, 8001, 50000L, "token-mode missing ItemInfo");
+      check(queryLong(fdb, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory"
+          + " WHERE character_id=8001 AND item_id='Lucky_Test_Token'") == 5L,
+          "token-mode fail-closed rollback leaves token count untouched");
+    }
+
+    // Case 3: Minimal DB without character_inventory table
+    Path noInvDbPath = tempDir.resolve("fail-closed-no-inv.db");
+    try (Database ndb = new Database(noInvDbPath.toString())) {
+      ContractAndLuckyService.ensureSchema(ndb);
+      exec(ndb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      exec(ndb, "INSERT INTO game_character VALUES(8002, 1, 'NoInvHero', 50000, 0, NULL, 'now')");
+      exec(ndb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+          + " VALUES(50, 1, 100, 100, 200, 100, 1)");
+      assertAllLuckyOpsFailClosedAndRollback(ndb, 8002, 50000L, "missing character_inventory");
+    }
+  }
+
+  private static void assertAllLuckyOpsFailClosedAndRollback(
+      Database db, int charId, long expectedGold, String label) throws Exception {
+    long now = 1_780_020_000L;
+    int[] ops = {
+      ContractAndLuckyService.OP_LUCKY_DRAW,
+      ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN,
+      ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
+    };
+    for (int op : ops) {
+      byte[] body = op == ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
+          ? new PacketWriter().u32(644).toByteArray()
+          : new byte[0];
+      var res = ContractAndLuckyService.handlePacket(db, charId, new Packet(op, body), now);
+      check(!res.accepted(), label + " op=0x" + Integer.toHexString(op) + " rejected");
+      check(Integer.valueOf(1).equals(res.fields().get("Result")),
+          label + " op=0x" + Integer.toHexString(op) + " Result=1");
+      check(res.reason() != null && res.reason().startsWith("reward_item_unavailable"),
+          label + " op=0x" + Integer.toHexString(op) + " reason starts with reward_item_unavailable");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=?", charId) == expectedGold,
+          label + " op=0x" + Integer.toHexString(op) + " gold untouched");
+      check(queryLong(db, "SELECT COALESCE(SUM(play_count),0) FROM p12_event_daily_participation WHERE character_id=?", charId) == 0L,
+          label + " op=0x" + Integer.toHexString(op) + " daily quota untouched");
+      check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_state WHERE character_id=?", charId) == 0L,
+          label + " op=0x" + Integer.toHexString(op) + " e2_lucky_state rolled back");
+      check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_affix_state WHERE character_id=?", charId) == 0L,
+          label + " op=0x" + Integer.toHexString(op) + " e2_lucky_affix_state rolled back");
+      check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_history WHERE character_id=?", charId) == 0L,
+          label + " op=0x" + Integer.toHexString(op) + " e2_lucky_history empty");
+      check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE character_id=? AND grant_mode='LEDGER_ONLY'", charId) == 0L,
+          label + " op=0x" + Integer.toHexString(op) + " zero LEDGER_ONLY rows");
+      check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE character_id=?", charId) == 0L,
+          label + " op=0x" + Integer.toHexString(op) + " e2_lucky_reward_ledger empty");
+      if (queryLong(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 1L) {
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE character_id=?", charId) == 0L,
+            label + " op=0x" + Integer.toHexString(op) + " economy_ledger_tx empty");
+      }
+    }
   }
 }
