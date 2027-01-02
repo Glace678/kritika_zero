@@ -308,12 +308,12 @@ java -Xmx2g -cp "/tmp/test-classes:server-source/build/classes:app/lib/*" \
 
 本模块位于独占包 `org.jfzr.expansion.l025`，包含：
 
-- `L025ParallelMazeEntryGuard`：单人与组队共用的平行迷宫零信任准入校验、持久化 `MaxClearStep` 读取与 `RandomSector_Enable` 豁免判定。
+- `L025ParallelMazeEntryGuard`：单人与组队共用的平行迷宫零信任准入校验、基于有序配置层索引的 `max_unlocked_step` 单调持久化读写（区分超时与时限内奖励跳层）及 `RandomSector_Enable` 豁免判定。
 - `L025PartyMazeAtomicStarter`：组队全员 `setReady` 后的二次权威战力复核、单事务全队原子扣费（疲劳/金币/门票）与 `run_id` 路线/词缀锁。
 
 ## 2. 启动期 Schema 幂等初始化（必须在写事务外部）
 
-在 `GameContext` 或服务端启动引导阶段（**禁止**置于 `WriteTxn` 内）调用一次：
+在 `GameContext` 或服务端启动引导阶段（**禁止**置于 `WriteTxn` 内）调用一次（同时幂等补齐旧表 `l025_character_maze_progress.max_unlocked_step` 列）：
 
 ```java
 L025PartyMazeAtomicStarter.ensureSchema(ctx.database());
@@ -321,7 +321,7 @@ L025PartyMazeAtomicStarter.ensureSchema(ctx.database());
 
 ## 3. 挂载至 `PartyRuntimeService` 默认资格提供器
 
-替换 `PartyRuntimeService.java:L243-L251` 中硬编码 `MemberMazeEligibility.UNLIMITED_STEP` 的默认提供器，改为从数据库读取持久化 `max_clear_step` 并计算服务端权威战力：
+替换 `PartyRuntimeService.java:L243-L251` 中硬编码 `MemberMazeEligibility.UNLIMITED_STEP` 的默认提供器，改为从数据库读取持久化 `max_unlocked_step`（历史仅存 `max_clear_step` 行自动保守推进 1 个配置层索引）并计算服务端权威战力：
 
 ```java
 private static Function<Session, MemberMazeEligibility> buildDefaultEligibility(GameContext ctx) {
@@ -331,12 +331,13 @@ private static Function<Session, MemberMazeEligibility> buildDefaultEligibility(
 }
 ```
 
-并在 `PartyRuntimeService.validateMazeEntryLocked`（`L922-L960`）中将 `if (maze == null) return null;` 的 fail-open 逻辑替换为调用 `L025ParallelMazeEntryGuard.verifyEntryStrict(...)`：
+并在 `PartyRuntimeService.validateMazeEntryLocked`（`L922-L960`）中将 `if (maze == null) return null;` 的 fail-open 逻辑替换为调用 `L025ParallelMazeEntryGuard.readMaxUnlockedStep(...)` 与 `verifyEntryWithUnlockedStep(...)`：
 
 ```java
-int persistedMaxClear = L025ParallelMazeEntryGuard.readMaxClearStep(db, m.charId);
-var decision = L025ParallelMazeEntryGuard.verifyEntryStrict(
-    state.maze, p.stageId, parallelMazeStep, elig.combatPower(), persistedMaxClear);
+int persistedMaxUnlocked =
+    L025ParallelMazeEntryGuard.readMaxUnlockedStep(db, state.maze, m.charId);
+var decision = L025ParallelMazeEntryGuard.verifyEntryWithUnlockedStep(
+    state.maze, p.stageId, parallelMazeStep, elig.combatPower(), persistedMaxUnlocked);
 if (!decision.allowed()) {
   return new ActionResult(
       Status.INVALID_STATE, 9, "MAZE_ENTRY_DENIED:" + decision.code(), p.snapshot());
@@ -366,11 +367,14 @@ if (!outcome.started()) {
 // outcome.lockedRoute().runId() 与路线/词缀已原子落库，随后同步注册至 PartyDungeonSync
 ```
 
-副本正常通关或中止时，回调：
+副本正常通关或中止时，回调状态更新；若为正常通关，在结算写事务内同步调用 5 参 `recordClearStep(..., withinTimeLimit)` 单调推进全员 `max_unlocked_step`（超时仅推进 1 个配置层索引，不赠送 `bonusSteps`）：
 
 ```java
 starter.updateRunLockStatus(runId, L025PartyMazeAtomicStarter.STATUS_COMPLETED);
 // 或 STATUS_ABORTED
+// 正常通关结算写事务内（对每位通关成员）：
+L025ParallelMazeEntryGuard.recordClearStep(
+    conn, state.maze, memberCharId, clearedStep, withinTimeLimit);
 ```
 
 ## 5. 挂载至单人入口 `DungeonEntry` 与 `RandomSector_Enable` 豁免
@@ -388,14 +392,21 @@ if (blockRandom) {
 }
 ```
 
-2. 在 `DungeonEntry.java:L409-L419` 的 `verifyMaze` 中切换为 `L025ParallelMazeEntryGuard.verifyEntryStrict(...)`：
+2. 在 `DungeonEntry.java:L409-L419` 的 `verifyMaze` 中切换为 `readMaxUnlockedStep(...)` + `verifyEntryWithUnlockedStep(...)`：
 
 ```java
-int persistedMaxClear = L025ParallelMazeEntryGuard.readMaxClearStep(
-    game.database(), character.id());
-var decision = L025ParallelMazeEntryGuard.verifyEntryStrict(
-    maze, stageId, request.parallelMazeStep(), combatPower, persistedMaxClear);
+int persistedMaxUnlocked = L025ParallelMazeEntryGuard.readMaxUnlockedStep(
+    game.database(), maze, character.id());
+var decision = L025ParallelMazeEntryGuard.verifyEntryWithUnlockedStep(
+    maze, stageId, request.parallelMazeStep(), combatPower, persistedMaxUnlocked);
 return decision.toLegacyEntryCheck();
+```
+
+3. 单人平行迷宫通关结算时，在写事务内调用 5 参 `recordClearStep` 传入真实超时判定 `withinTimeLimit`：
+
+```java
+L025ParallelMazeEntryGuard.recordClearStep(
+    conn, maze, character.id(), clearedStep, withinTimeLimit);
 ```
 
 ## 6. 必须保留的既有安全防线
@@ -412,10 +423,14 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 javac --release 21 -encoding UTF-8 \
   -cp "server-source/build/server.jar:app/lib/*" \
   -d /tmp/l025_test_classes \
-  server-source/src/test/java/org/jfzr/expansion/l025/L025ParallelMazeEntryGuardTest.java
+  server-source/src/test/java/org/jfzr/expansion/l025/L025ParallelMazeEntryGuardTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L025ParallelMazeStepUnlockTest.java
 LC_ALL=C.UTF-8 java -Xmx512m \
   -cp "/tmp/l025_test_classes:server-source/build/server.jar:app/lib/*" \
   org.jfzr.expansion.l025.L025ParallelMazeEntryGuardTest
+LC_ALL=C.UTF-8 java -Xmx512m \
+  -cp "/tmp/l025_test_classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L025ParallelMazeStepUnlockTest
 ```
 
 ---

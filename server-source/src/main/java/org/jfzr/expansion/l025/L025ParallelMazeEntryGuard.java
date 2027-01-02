@@ -10,6 +10,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.function.Function;
 import org.jfzr.combat.ChaosTower;
@@ -41,7 +44,12 @@ public final class L025ParallelMazeEntryGuard {
       "CREATE TABLE IF NOT EXISTS l025_character_maze_progress("
           + "character_id INTEGER PRIMARY KEY,"
           + "max_clear_step INTEGER NOT NULL DEFAULT 0,"
+          + "max_unlocked_step INTEGER NOT NULL DEFAULT 0,"
           + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+
+  private static final String ADD_MAX_UNLOCKED_COLUMN_SQL =
+      "ALTER TABLE l025_character_maze_progress "
+          + "ADD COLUMN max_unlocked_step INTEGER NOT NULL DEFAULT 0";
 
   private L025ParallelMazeEntryGuard() {}
 
@@ -59,14 +67,56 @@ public final class L025ParallelMazeEntryGuard {
   }
 
   /**
-   * 零信任校验平行迷宫准入条件：缺配置 fail-closed、阶梯进度锁、权威战力门禁。
+   * 权威准入入口：基于持久化解锁上限、缺配置 fail-closed 与权威战力门禁校验平行迷宫准入。
    */
+  public static StrictEntryDecision verifyEntryWithUnlockedStep(
+      StageReferences.Maze maze,
+      String stageId,
+      int requestedStep,
+      long authoritativePower,
+      int persistedMaxUnlockedStep) {
+    StrictEntryDecision envelope = validateEntryEnvelope(
+        maze, stageId, requestedStep, authoritativePower, persistedMaxUnlockedStep, "persistedMaxUnlockedStep");
+    if (envelope != null) {
+      return envelope;
+    }
+    int maxAllowed = Math.max(initialUnlockedStep(maze), persistedMaxUnlockedStep);
+    return verifyConfiguredMazeStep(
+        maze, requestedStep, authoritativePower, maxAllowed, "unlocked=" + persistedMaxUnlockedStep);
+  }
+
+  /**
+   * 零信任校验平行迷宫准入条件：缺配置 fail-closed、阶梯进度锁、权威战力门禁。
+   *
+   * @deprecated 请改用 {@link #verifyEntryWithUnlockedStep} 配合 {@link #readMaxUnlockedStep} 以区分超时与时限内通关。
+   */
+  @Deprecated
   public static StrictEntryDecision verifyEntryStrict(
       StageReferences.Maze maze,
       String stageId,
       int requestedStep,
       long authoritativePower,
       int persistedMaxClearStep) {
+    StrictEntryDecision envelope = validateEntryEnvelope(
+        maze, stageId, requestedStep, authoritativePower, persistedMaxClearStep, "persistedMaxClearStep");
+    if (envelope != null) {
+      return envelope;
+    }
+    int initial = initialUnlockedStep(maze);
+    int maxAllowed = persistedMaxClearStep == 0
+        ? initial
+        : Math.max(initial, nextUnlockedStep(maze, persistedMaxClearStep, true));
+    return verifyConfiguredMazeStep(
+        maze, requestedStep, authoritativePower, maxAllowed, "cleared=" + persistedMaxClearStep);
+  }
+
+  private static StrictEntryDecision validateEntryEnvelope(
+      StageReferences.Maze maze,
+      String stageId,
+      int requestedStep,
+      long authoritativePower,
+      int progressValue,
+      String progressLabel) {
     if (stageId == null || stageId.isBlank()) {
       return deny(CODE_INVALID_STAGE_ID, "stageId must not be blank", 0, 0L);
     }
@@ -76,8 +126,8 @@ public final class L025ParallelMazeEntryGuard {
     if (authoritativePower < 0L) {
       return deny(CODE_NEGATIVE_POWER, "authoritativePower=" + authoritativePower, 0, 0L);
     }
-    if (persistedMaxClearStep < 0) {
-      return deny(CODE_INVALID_PROGRESS, "persistedMaxClearStep=" + persistedMaxClearStep, 0, 0L);
+    if (progressValue < 0) {
+      return deny(CODE_INVALID_PROGRESS, progressLabel + "=" + progressValue, 0, 0L);
     }
     if (maze == null) {
       return verifyWhenCatalogMissing(stageId, requestedStep);
@@ -93,7 +143,7 @@ public final class L025ParallelMazeEntryGuard {
     if (!exactMazeStage) {
       return deny(CODE_MAZE_STAGE_MISMATCH, "expected=" + maze.id() + " actual=" + stageId, 0, 0L);
     }
-    return verifyConfiguredMazeStep(maze, requestedStep, authoritativePower, persistedMaxClearStep);
+    return null;
   }
 
   private static StrictEntryDecision verifyWhenCatalogMissing(String stageId, int requestedStep) {
@@ -111,7 +161,8 @@ public final class L025ParallelMazeEntryGuard {
       StageReferences.Maze maze,
       int requestedStep,
       long authoritativePower,
-      int persistedMaxClearStep) {
+      int maxAllowed,
+      String progressDetail) {
     if (requestedStep <= 0 || !maze.steps().contains(requestedStep)) {
       return deny(CODE_UNCONFIGURED_STEP, "step=" + requestedStep, 0, 0L);
     }
@@ -119,11 +170,10 @@ public final class L025ParallelMazeEntryGuard {
     if (stepRule == null) {
       return deny(CODE_UNCONFIGURED_STEP, "missing step rules for step=" + requestedStep, 0, 0L);
     }
-    int maxAllowed = maxAllowedStep(maze.rules(), persistedMaxClearStep);
     if (requestedStep > maxAllowed) {
       return deny(
           CODE_STEP_LOCKED,
-          "requested=" + requestedStep + " maxAllowed=" + maxAllowed + " cleared=" + persistedMaxClearStep,
+          "requested=" + requestedStep + " maxAllowed=" + maxAllowed + " " + progressDetail,
           maxAllowed,
           stepRule.requiredDps());
     }
@@ -136,6 +186,61 @@ public final class L025ParallelMazeEntryGuard {
     }
     return new StrictEntryDecision(
         true, CODE_OK, "authorized", stepRule, requestedStep, maxAllowed, stepRule.requiredDps());
+  }
+
+  /**
+   * 基于有序配置层推导角色初始解锁层：baseClearStep <= 0 返回最小配置层，否则返回 <= baseClearStep 且不低于最小层的最大配置层。
+   */
+  public static int initialUnlockedStep(StageReferences.Maze maze) {
+    List<Integer> sortedSteps = sortedSteps(maze);
+    if (sortedSteps.isEmpty()) {
+      return 0;
+    }
+    int minStep = sortedSteps.getFirst();
+    int baseClearStep = maze.rules() == null ? 0 : maze.rules().baseClearStep();
+    if (baseClearStep <= 0) {
+      return minStep;
+    }
+    int best = minStep;
+    for (int step : sortedSteps) {
+      if (step > baseClearStep) {
+        break;
+      }
+      best = step;
+    }
+    return best;
+  }
+
+  /**
+   * 基于有序配置层索引推导通关后的下一解锁层，支持双段不连续层号跨越、超时惩罚与历史删层兜底。
+   */
+  public static int nextUnlockedStep(
+      StageReferences.Maze maze, int clearedStep, boolean withinTimeLimit) {
+    List<Integer> sortedSteps = sortedSteps(maze);
+    if (sortedSteps.isEmpty()) {
+      return 0;
+    }
+    if (clearedStep <= 0) {
+      return initialUnlockedStep(maze);
+    }
+    int bonus = 0;
+    if (withinTimeLimit && maze.rules() != null) {
+      bonus = Math.max(0, maze.rules().bonusSteps());
+    }
+    int idx = Collections.binarySearch(sortedSteps, clearedStep);
+    int baseIdx = idx >= 0 ? idx : -(idx + 1) - 1;
+    long targetIdx = (long) baseIdx + 1L + bonus;
+    int clampedIdx = targetIdx >= sortedSteps.size() ? sortedSteps.size() - 1 : (int) targetIdx;
+    return sortedSteps.get(clampedIdx);
+  }
+
+  private static List<Integer> sortedSteps(StageReferences.Maze maze) {
+    if (maze == null || maze.steps().isEmpty()) {
+      return List.of();
+    }
+    List<Integer> sorted = new ArrayList<>(maze.steps());
+    Collections.sort(sorted);
+    return sorted;
   }
 
   /**
@@ -205,7 +310,7 @@ public final class L025ParallelMazeEntryGuard {
   }
 
   /**
-   * 幂等初始化平行迷宫进度表，必须在写事务外部调用。
+   * 幂等初始化平行迷宫进度表并补齐 max_unlocked_step 列，必须在写事务外部调用。
    */
   public static void ensureSchema(Database db) throws SQLException {
     if (db == null) {
@@ -213,6 +318,59 @@ public final class L025ParallelMazeEntryGuard {
     }
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(CREATE_PROGRESS_TABLE_SQL);
+      if (!hasColumn(conn, "l025_character_maze_progress", "max_unlocked_step")) {
+        st.execute(ADD_MAX_UNLOCKED_COLUMN_SQL);
+      }
+    }
+  }
+
+  private static boolean hasColumn(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    String sql = "PRAGMA table_info(" + tableName + ")";
+    try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  public static int readMaxUnlockedStep(
+      Database db, StageReferences.Maze maze, long characterId) throws SQLException {
+    if (db == null || maze == null || characterId <= 0L) {
+      return 0;
+    }
+    try (Connection conn = db.open()) {
+      return readMaxUnlockedStep(conn, maze, characterId);
+    }
+  }
+
+  public static int readMaxUnlockedStep(
+      Connection conn, StageReferences.Maze maze, long characterId) throws SQLException {
+    if (conn == null || maze == null || characterId <= 0L) {
+      return 0;
+    }
+    int initial = initialUnlockedStep(maze);
+    String sql =
+        "SELECT max_clear_step, max_unlocked_step FROM l025_character_maze_progress WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return initial;
+        }
+        int maxClear = Math.max(0, rs.getInt(1));
+        int maxUnlocked = Math.max(0, rs.getInt(2));
+        if (maxUnlocked > 0) {
+          return Math.max(initial, maxUnlocked);
+        }
+        if (maxClear > 0) {
+          return Math.max(initial, nextUnlockedStep(maze, maxClear, false));
+        }
+        return initial;
+      }
     }
   }
 
@@ -238,6 +396,32 @@ public final class L025ParallelMazeEntryGuard {
         }
         return Math.max(0, rs.getInt(1));
       }
+    }
+  }
+
+  public static void recordClearStep(
+      Connection conn,
+      StageReferences.Maze maze,
+      long characterId,
+      int clearedStep,
+      boolean withinTimeLimit) throws SQLException {
+    if (conn == null || maze == null || characterId <= 0L || clearedStep < 0) {
+      throw new IllegalArgumentException("Invalid maze clear step update");
+    }
+    int nextUnlocked = nextUnlockedStep(maze, clearedStep, withinTimeLimit);
+    String sql =
+        "INSERT INTO l025_character_maze_progress("
+            + "character_id,max_clear_step,max_unlocked_step,updated_at) "
+            + "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "max_clear_step=MAX(l025_character_maze_progress.max_clear_step, excluded.max_clear_step), "
+            + "max_unlocked_step=MAX(l025_character_maze_progress.max_unlocked_step, excluded.max_unlocked_step), "
+            + "updated_at=CURRENT_TIMESTAMP";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, clearedStep);
+      ps.setInt(3, nextUnlocked);
+      ps.executeUpdate();
     }
   }
 
@@ -277,8 +461,7 @@ public final class L025ParallelMazeEntryGuard {
     }
     long power = resolveAuthoritativePower(ctx, session);
     try {
-      int maxClear = readMaxClearStep(ctx.database(), session.characterId());
-      int maxAllowed = maxAllowedStep(maze.rules(), maxClear);
+      int maxAllowed = readMaxUnlockedStep(ctx.database(), maze, session.characterId());
       return new PartyRuntimeService.MemberMazeEligibility(power, maxAllowed);
     } catch (SQLException failure) {
       return new PartyRuntimeService.MemberMazeEligibility(0L, 0);
