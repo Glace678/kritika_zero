@@ -226,40 +226,48 @@ public final class ReforgeDiceService {
   private static TargetDice resolveTargetDice(
       Connection connection, int characterId, ReforgeRequest request) throws SQLException {
     String expireClause = unexpiredClause(connection);
+    boolean hasTabColumn = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    String equipTabClause = hasTabColumn ? " AND (tab = 0 OR equipped = 1)" : "";
+    TargetDice target;
     if (request.instanceId() > 0L) {
       String sql =
           "SELECT id, item_id FROM character_inventory "
-              + "WHERE id = ? AND character_id = ? AND stack_count > 0"
+              + "WHERE id = ? AND character_id = ? AND stack_count = 1"
+              + equipTabClause
               + expireClause
               + " LIMIT 1";
       try (PreparedStatement query = connection.prepareStatement(sql)) {
         query.setLong(1, request.instanceId());
         query.setInt(2, characterId);
-        return readSingleTargetDice(query);
+        target = readSingleTargetDice(query);
+      }
+    } else {
+      boolean hasTab = request.tabIndex() >= 0 && hasTabColumn;
+      String sql =
+          hasTab
+              ? "SELECT id, item_id FROM character_inventory "
+                  + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND stack_count = 1"
+                  + equipTabClause
+                  + expireClause
+                  + " LIMIT 2"
+              : "SELECT id, item_id FROM character_inventory "
+                  + "WHERE character_id = ? AND slot_index = ? AND stack_count = 1"
+                  + equipTabClause
+                  + expireClause
+                  + " LIMIT 2";
+      try (PreparedStatement query = connection.prepareStatement(sql)) {
+        query.setInt(1, characterId);
+        if (hasTab) {
+          query.setInt(2, request.tabIndex());
+          query.setInt(3, request.slotIndex());
+        } else {
+          query.setInt(2, request.slotIndex());
+        }
+        target = readSingleTargetDice(query);
       }
     }
-    boolean hasTab =
-        request.tabIndex() >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
-    String sql =
-        hasTab
-            ? "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND stack_count > 0"
-                + expireClause
-                + " LIMIT 2"
-            : "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND stack_count > 0"
-                + expireClause
-                + " LIMIT 2";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      if (hasTab) {
-        query.setInt(2, request.tabIndex());
-        query.setInt(3, request.slotIndex());
-      } else {
-        query.setInt(2, request.slotIndex());
-      }
-      return readSingleTargetDice(query);
-    }
+    ReforgeDiceSchema.verifyEquipmentCatalogIfPresent(connection, target.itemId());
+    return target;
   }
 
   private static String unexpiredClause(Connection connection) throws SQLException {

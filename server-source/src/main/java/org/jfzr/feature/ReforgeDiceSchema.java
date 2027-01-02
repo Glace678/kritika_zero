@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 
 final class ReforgeDiceSchema {
@@ -95,5 +96,26 @@ final class ReforgeDiceSchema {
       result.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
     }
     return Collections.unmodifiableMap(result);
+  }
+
+  static void verifyEquipmentCatalogIfPresent(Connection connection, String itemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
+        || !TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipPart")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM ItemInfo WHERE Id = ? "
+            + "AND InventoryTab = 'EQUIPMENT_TAB' "
+            + "AND COALESCE(trim(EquipInfo_EquipPart), '') <> '' LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Target item is not catalog equipment: " + itemId);
+        }
+      }
+    }
   }
 }

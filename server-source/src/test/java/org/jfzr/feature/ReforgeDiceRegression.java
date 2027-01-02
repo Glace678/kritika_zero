@@ -94,6 +94,8 @@ public final class ReforgeDiceRegression {
         verifyMalformed0xC843Rejection(db, player1);
         verifyUnknownNonEmptyContainersStillFailClosed();
         verifyExpiryAndZeroStackGuards(dbPath.getParent().resolve("dice-expiry-test.db"));
+        verifySingleStackAndEquipmentCatalogGuards(
+            dbPath.getParent().resolve("dice-stack-equip-test.db"));
         verifyMissingXmlFailClosed(db, resourceDir, player1);
         verifyCashExchange0xC843Intact(db, player1);
         verifyInventorySlotSyncAndWire60812(dbPath.getParent().resolve("dice-sync.db"), resourceDir);
@@ -502,6 +504,170 @@ public final class ReforgeDiceRegression {
     }
   }
 
+  static void verifySingleStackAndEquipmentCatalogGuards(Path guardDbPath) throws Exception {
+    try (Database db = new Database(guardDbPath.toString())) {
+      try {
+        seedEquipmentCatalogGuardSchema(db);
+        Session player = makeSession(101, 10001, "DiceTester1");
+        long goldBefore = readGold(db, 101);
+        int matBefore = readMaterialCount(db, 101, "Mat_Dice_Stone");
+
+        // 1. MATERIAL_TAB stacked item (stack_count=5) matching ItemPrefix="Dice_" -> rejected.
+        DecodedReforgeReply matStackById =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 1, 5, 3001L);
+        check(matStackById.result() != 0 && matStackById.options().isEmpty(),
+            "MATERIAL_TAB stack_count=5 target by instanceId rejected");
+        DecodedReforgeReply matStackBySlot =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 1, 5, 0L);
+        check(matStackBySlot.result() != 0 && matStackBySlot.options().isEmpty(),
+            "MATERIAL_TAB stack_count=5 target by tab+slot rejected");
+        check(readReforgeCount(db, 101, 3001L) == 0,
+            "MATERIAL_TAB stack_count=5 writes 0 p12_dice_reforge_state rows");
+
+        // 2. EQUIPMENT_TAB item with stack_count=2 -> rejected.
+        DecodedReforgeReply equipStack2ById =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 10, 3002L);
+        check(equipStack2ById.result() != 0 && equipStack2ById.options().isEmpty(),
+            "EQUIPMENT_TAB stack_count=2 target by instanceId rejected");
+        DecodedReforgeReply equipStack2BySlot =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 10, 0L);
+        check(equipStack2BySlot.result() != 0 && equipStack2BySlot.options().isEmpty(),
+            "EQUIPMENT_TAB stack_count=2 target by tab+slot rejected");
+        check(readReforgeCount(db, 101, 3002L) == 0,
+            "EQUIPMENT_TAB stack_count=2 writes 0 p12_dice_reforge_state rows");
+
+        // 3. ItemInfo fail-closed checks on tab=0 stack_count=1 items.
+        DecodedReforgeReply missingCatalog =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 11, 3003L);
+        check(missingCatalog.result() != 0 && missingCatalog.options().isEmpty(),
+            "missing ItemInfo entry rejected fail-closed");
+        check(readReforgeCount(db, 101, 3003L) == 0,
+            "missing ItemInfo entry writes 0 p12_dice_reforge_state rows");
+
+        DecodedReforgeReply blankPart =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 12, 3004L);
+        check(blankPart.result() != 0 && blankPart.options().isEmpty(),
+            "blank EquipInfo_EquipPart rejected fail-closed");
+        check(readReforgeCount(db, 101, 3004L) == 0,
+            "blank EquipInfo_EquipPart writes 0 p12_dice_reforge_state rows");
+
+        DecodedReforgeReply wrongCatalogTab =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 13, 3005L);
+        check(wrongCatalogTab.result() != 0 && wrongCatalogTab.options().isEmpty(),
+            "non-EQUIPMENT_TAB ItemInfo entry in tab=0 rejected fail-closed");
+        check(readReforgeCount(db, 101, 3005L) == 0,
+            "non-EQUIPMENT_TAB ItemInfo entry writes 0 p12_dice_reforge_state rows");
+
+        // Verify zero currency/material mutations across all invalid targets.
+        check(readGold(db, 101) == goldBefore, "invalid targets leave gold unchanged");
+        check(readMaterialCount(db, 101, "Mat_Dice_Stone") == matBefore,
+            "invalid targets leave material unchanged");
+
+        // 4. Valid single-stack (stack_count=1) equipment dice succeeds (unequipped & equipped).
+        DecodedReforgeReply validBag =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 14, 3006L);
+        check(validBag.result() == 0 && validBag.options().size() == 2,
+            "valid single-stack bag dice equipment succeeds");
+        check(readReforgeCount(db, 101, 3006L) == 1,
+            "valid single-stack bag dice persists p12_dice_reforge_state");
+
+        DecodedReforgeReply validEquipped =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 15, 3007L);
+        check(validEquipped.result() == 0 && validEquipped.options().size() == 2,
+            "valid single-stack equipped dice equipment succeeds");
+        check(readReforgeCount(db, 101, 3007L) == 1,
+            "valid single-stack equipped dice persists p12_dice_reforge_state");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+    verifyMinimalSchemaWithoutTabAndItemInfo(
+        guardDbPath.getParent().resolve("dice-minimal-no-tab.db"));
+  }
+
+  private static void seedEquipmentCatalogGuardSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE)");
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at TEXT)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+              + "tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1, "
+              + "equipped INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE ItemInfo("
+              + "Id TEXT PRIMARY KEY, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+      st.execute("INSERT INTO account VALUES (1, 'DiceTester1')");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 1, 'DiceTester1', 50000, 0, datetime('now'))");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES "
+              + "('Dice_Mat_Stack', 'MATERIAL_TAB', ''), "
+              + "('Dice_Equip_Valid', 'EQUIPMENT_TAB', 'DICE'), "
+              + "('Dice_Blank_Part', 'EQUIPMENT_TAB', '   '), "
+              + "('Dice_Wrong_Catalog_Tab', 'MATERIAL_TAB', 'DICE')");
+      st.execute(
+          "INSERT INTO character_inventory VALUES "
+              + "(3001, 101, 1, 5, 'Dice_Mat_Stack', 5, 0), "
+              + "(3002, 101, 0, 10, 'Dice_Equip_Valid', 2, 0), "
+              + "(3003, 101, 0, 11, 'Dice_Missing_Catalog', 1, 0), "
+              + "(3004, 101, 0, 12, 'Dice_Blank_Part', 1, 0), "
+              + "(3005, 101, 0, 13, 'Dice_Wrong_Catalog_Tab', 1, 0), "
+              + "(3006, 101, 0, 14, 'Dice_Equip_Valid', 1, 0), "
+              + "(3007, 101, 0, 15, 'Dice_Equip_Valid', 1, 1), "
+              + "(2001, 101, 1, 0, 'Mat_Dice_Stone', 20, 0)");
+    }
+  }
+
+  private static void verifyMinimalSchemaWithoutTabAndItemInfo(Path minimalDbPath)
+      throws Exception {
+    try (Database db = new Database(minimalDbPath.toString())) {
+      try {
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE)");
+          st.execute(
+              "CREATE TABLE game_character("
+                  + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, "
+                  + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+                  + "updated_at TEXT)");
+          st.execute(
+              "CREATE TABLE character_inventory("
+                  + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+                  + "slot_index INTEGER NOT NULL, item_id TEXT NOT NULL, "
+                  + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0)");
+          st.execute("INSERT INTO account VALUES (1, 'DiceTester1')");
+          st.execute(
+              "INSERT INTO game_character VALUES "
+                  + "(101, 1, 'DiceTester1', 50000, 0, datetime('now'))");
+          st.execute(
+              "INSERT INTO character_inventory VALUES "
+                  + "(4001, 101, 1, 'Dice_Equip_Valid', 1, 0), "
+                  + "(4002, 101, 2, 'Dice_Equip_Valid', 2, 0), "
+                  + "(4003, 101, 3, 'Mat_Dice_Stone', 10, 0)");
+        }
+        Session player = makeSession(101, 10001, "DiceTester1");
+        DecodedReforgeReply stackedRejected =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 2, 4002L);
+        check(stackedRejected.result() != 0 && stackedRejected.options().isEmpty(),
+            "minimal schema still rejects stack_count=2");
+        DecodedReforgeReply singleOk =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 1, 4001L);
+        check(singleOk.result() == 0 && singleOk.options().size() == 2,
+            "minimal schema without tab/ItemInfo still allows valid stack_count=1 dice");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
   private static int readRowStack(Database db, long rowId) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps =
@@ -649,6 +815,19 @@ public final class ReforgeDiceRegression {
             <MaterialCount value="1"/>
             <GoldCost value="2000"/>
             <OptionSlotCount value="1"/>
+            <AllowLock value="false"/>
+            <MaxLockCount value="0"/>
+            <EventOptionPool>
+              <Option EventOptionId="EVT_OPT_ATK_01" Weight="50"/>
+              <Option EventOptionId="EVT_OPT_CRIT_02" Weight="50"/>
+            </EventOptionPool>
+          </DiceInfo>
+          <DiceInfo>
+            <ItemPrefix value="Dice_"/>
+            <MaterialItemId value="Mat_Dice_Stone"/>
+            <MaterialCount value="1"/>
+            <GoldCost value="1000"/>
+            <OptionSlotCount value="2"/>
             <AllowLock value="false"/>
             <MaxLockCount value="0"/>
             <EventOptionPool>
