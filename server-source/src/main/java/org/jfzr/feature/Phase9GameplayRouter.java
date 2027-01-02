@@ -350,7 +350,10 @@ public final class Phase9GameplayRouter {
     var handler = new Phase9Expansion(game);
     try {
       value = handler.execute(request, world, actor, nanos);
-    } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
+    } catch (IllegalArgumentException
+        | ArithmeticException
+        | P12WaveStateDao.BusinessRejectionException
+        | org.jfzr.data.dao.RewardInventory.Full rejected) {
       status = 1;
     } catch (IllegalStateException rejected) {
       if ("Market".equals(request.shape().system())
