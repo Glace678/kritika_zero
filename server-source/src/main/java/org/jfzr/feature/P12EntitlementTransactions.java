@@ -2027,9 +2027,12 @@ final class P12EntitlementTransactions {
     }
     PendingScheduleRow row =
         findNextClaimablePeriod(
-            connection, buyer.accountId(), characterId, oidProduct, requestedPeriod, today);
+            connection, buyer.accountId(), characterId, oidProduct, requestedPeriod, today, now, true);
     if (row == null) {
-      return CLAIM_ERR_NO_PENDING_PERIOD;
+      PendingScheduleRow expiredRow =
+          findNextClaimablePeriod(
+              connection, buyer.accountId(), characterId, oidProduct, requestedPeriod, today, now, false);
+      return expiredRow != null ? CLAIM_ERR_EXPIRED : CLAIM_ERR_NO_PENDING_PERIOD;
     }
     long expiresAt =
         readEntitlementExpiresAt(connection, characterId, "period_package:" + row.oidProduct());
@@ -2069,8 +2072,13 @@ final class P12EntitlementTransactions {
       int characterId,
       long oidProduct,
       int requestedPeriod,
-      String today)
+      String today,
+      long now,
+      boolean activeOnly)
       throws SQLException {
+    if (activeOnly && !TradeModels.tableExists(connection, "p12_cashshop_entitlement")) {
+      return null;
+    }
     StringBuilder sql =
         new StringBuilder(
             "SELECT s.id, s.oid_product, s.period_index, s.reward_spec"
@@ -2084,6 +2092,14 @@ final class P12EntitlementTransactions {
                 + "     AND s2.oid_product = s.oid_product"
                 + "   ORDER BY s2.created_at DESC, s2.id DESC LIMIT 1"
                 + " )");
+    if (activeOnly) {
+      sql.append(
+          " AND EXISTS ("
+              + " SELECT 1 FROM p12_cashshop_entitlement e"
+              + " WHERE e.character_id = s.character_id"
+              + "   AND e.product_key = ('period_package:' || s.oid_product)"
+              + "   AND e.expires_at > ?)");
+    }
     if (oidProduct > 0L) {
       sql.append(" AND s.oid_product = ?");
     }
@@ -2096,6 +2112,9 @@ final class P12EntitlementTransactions {
       stmt.setLong(idx++, accountId);
       stmt.setInt(idx++, characterId);
       stmt.setString(idx++, today);
+      if (activeOnly) {
+        stmt.setLong(idx++, now);
+      }
       if (oidProduct > 0L) {
         stmt.setLong(idx++, oidProduct);
       }
