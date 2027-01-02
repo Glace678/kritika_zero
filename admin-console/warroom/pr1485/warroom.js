@@ -218,6 +218,20 @@ function renderViewport4(state) {
   renderBanLedger(state.bans);
 }
 
+function formatVerifyStatusText(result) {
+  if (result.verified) {
+    return `验真通过 · [${result.status}] ${result.label}`;
+  }
+  if (
+    result.status === 'TAMPERED_DIGEST'
+    || result.status === 'DIGEST_INVALID'
+    || result.status === 'CRYPTO_UNAVAILABLE'
+  ) {
+    return `篡改/阻断告警 · [${result.status}] ${result.label}`;
+  }
+  return `未完全验真 · [${result.status}] ${result.label}`;
+}
+
 async function openEvidenceDrawer(state, alertList, id) {
   const entry = state.fairplay.find(item => String(item.id) === String(id));
   if (!entry) {
@@ -247,9 +261,13 @@ async function openEvidenceDrawer(state, alertList, id) {
 
   setText($('drawer-prev-hash'), entry.previous || '缺失（SQLite p9_fairplay_evidence 回退视图未返回 previous）');
   setText($('drawer-curr-hash'), entry.digest || 'N/A');
-  setText($('drawer-verify-status'), '正在执行浏览器端 WebCrypto SHA-256 校验…');
+  const statusEl = $('drawer-verify-status');
+  setText(statusEl, '正在执行浏览器端 WebCrypto SHA-256 校验…');
   const result = await verifyEvidenceChain(entry, state.fairplay);
-  setText($('drawer-verify-status'), `[${result.status}] ${result.label}`);
+  if (state.selectedAlertId !== entry.id) {
+    return;
+  }
+  setText(statusEl, formatVerifyStatusText(result));
 }
 
 function createAlertList(state) {
