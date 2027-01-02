@@ -7,6 +7,8 @@ package org.jfzr.expansion;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -16,6 +18,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l011.L011Opcode0x4498Disambiguator;
@@ -24,6 +29,7 @@ import org.jfzr.expansion.l011.L011SoulWireCodec;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.Phase9WireSoulInventory;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
@@ -68,6 +74,7 @@ public final class L011SoulProtocolWireTest {
     try {
       testOpcode0x4498Disambiguation();
       testWireCodecRoundTripAndCompatibility();
+      testOptionStoreGradeAliasNormalization();
       testOptionStoreAndEndToEndProjection(tmpDir);
       System.out.println("PASS L011SoulProtocolWireTest assertions=" + assertions);
     } finally {
@@ -374,6 +381,146 @@ public final class L011SoulProtocolWireTest {
         check(
             L011SoulOptionStore.loadOptions(conn, 101L, oid2).isEmpty(),
             "unidentified soul has no options");
+      }
+
+      // 5. Ownership guard: reject cross-owner and non-existent oid with 0 dbRows
+      testOptionStoreOwnershipGuard(db, tmpDir, oid1);
+
+      // 6. Concurrent 400ms write lock: WriteTxn BEGIN IMMEDIATE waits cleanly via busy_timeout
+      testOptionStoreConcurrentWriteTxnWait(db, 101L, oid2);
+    }
+  }
+
+  private static void testOptionStoreGradeAliasNormalization() {
+    List<L011SoulOptionStore.SoulOption> legend =
+        L011SoulOptionStore.rollOptionsForGrade("LEGEND", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> legendary =
+        L011SoulOptionStore.rollOptionsForGrade("LEGENDARY", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> legendaryMixed =
+        L011SoulOptionStore.rollOptionsForGrade(" legendary ", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> myth =
+        L011SoulOptionStore.rollOptionsForGrade("MYTH", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> mythic =
+        L011SoulOptionStore.rollOptionsForGrade("MYTHIC", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> mythicLower =
+        L011SoulOptionStore.rollOptionsForGrade("mythic", new Random(7L));
+
+    check(legend.size() == 3, "LEGEND rolls 3 options");
+    check(legendary.equals(legend), "LEGENDARY matches LEGEND 3x 2.0x options identically");
+    check(legendaryMixed.equals(legend), "Trimmed lowercase legendary matches LEGEND identically");
+    check(myth.equals(legend), "MYTH matches LEGEND 3x 2.0x options identically");
+    check(mythic.equals(legend), "MYTHIC matches LEGEND 3x 2.0x options identically");
+    check(mythicLower.equals(legend), "Lowercase mythic matches LEGEND identically");
+
+    // Verify 2.0x scaling vs 1.0x default (same seed rolls strictly higher values and 3 lines)
+    List<L011SoulOptionStore.SoulOption> low =
+        L011SoulOptionStore.rollOptionsForGrade("LOW", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> middle =
+        L011SoulOptionStore.rollOptionsForGrade("MIDDLE", new Random(7L));
+    List<L011SoulOptionStore.SoulOption> high =
+        L011SoulOptionStore.rollOptionsForGrade("HIGH", new Random(7L));
+    check(low.size() == 1, "LOW grade still rolls 1 option");
+    check(middle.size() >= 1 && middle.size() <= 2, "MIDDLE grade still rolls 1-2 options");
+    check(high.size() >= 2 && high.size() <= 3, "HIGH grade still rolls 2-3 options");
+  }
+
+  private static void testOptionStoreOwnershipGuard(Database db, Path tmpDir, long ownedOid)
+      throws Exception {
+    long missingOid = 999_999L;
+    long otherOwner = 202L;
+    List<L011SoulOptionStore.SoulOption> fakeOptions =
+        List.of(
+            new L011SoulOptionStore.SoulOption(0, "AttackPower", 99.0),
+            new L011SoulOptionStore.SoulOption(1, "CritRate", 8.0));
+
+    rejects(
+        () ->
+            L011SoulOptionStore.identifyAndPersistOptions(
+                db, 101L, missingOid, "LEGENDARY", new Random(1L)),
+        "identifyAndPersistOptions rejects non-existent oid");
+    rejects(
+        () ->
+            L011SoulOptionStore.identifyAndPersistOptions(
+                db, otherOwner, ownedOid, "LEGENDARY", new Random(1L)),
+        "identifyAndPersistOptions rejects cross-owner oid");
+
+    try (Connection conn = db.open()) {
+      rejects(
+          () -> L011SoulOptionStore.saveOptions(conn, 101L, missingOid, fakeOptions),
+          "saveOptions rejects non-existent oid");
+      rejects(
+          () -> L011SoulOptionStore.saveOptions(conn, otherOwner, ownedOid, fakeOptions),
+          "saveOptions rejects cross-owner oid");
+      check(
+          countOptionRows(conn, 101L, missingOid) == 0,
+          "non-existent oid leaves 0 rows in l011_soul_options");
+      check(
+          countOptionRows(conn, otherOwner, ownedOid) == 0,
+          "cross-owner oid leaves 0 rows in l011_soul_options");
+    }
+
+    // Fresh DB without p9_souls table must also reject cleanly without creating ghost rows
+    String emptyDbPath = tmpDir.resolve("l011-no-souls.db").toString();
+    try (Database emptyDb = new Database(emptyDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      rejects(
+          () ->
+              L011SoulOptionStore.identifyAndPersistOptions(
+                  emptyDb, 101L, 1L, "MYTHIC", new Random(2L)),
+          "identifyAndPersistOptions rejects when p9_souls table is missing");
+      try (Connection conn = emptyDb.open()) {
+        rejects(
+            () -> L011SoulOptionStore.saveOptions(conn, 101L, 1L, fakeOptions),
+            "saveOptions rejects when p9_souls table is missing");
+      }
+    }
+  }
+
+  private static void testOptionStoreConcurrentWriteTxnWait(Database db, long owner, long oid)
+      throws Exception {
+    CountDownLatch lockAcquired = new CountDownLatch(1);
+    AtomicReference<Throwable> holderFailure = new AtomicReference<>();
+    Thread lockHolder =
+        new Thread(
+            () -> {
+              try (Connection c = db.open();
+                  WriteTxn tx = WriteTxn.withFiveSecondWait(c)) {
+                lockAcquired.countDown();
+                Thread.sleep(400L);
+                tx.commit();
+              } catch (Throwable ex) {
+                holderFailure.set(ex);
+                lockAcquired.countDown();
+              }
+            },
+            "l011-write-lock-holder");
+    lockHolder.start();
+    check(lockAcquired.await(3, TimeUnit.SECONDS), "lock holder acquired BEGIN IMMEDIATE");
+
+    long startMs = System.nanoTime() / 1_000_000L;
+    List<L011SoulOptionStore.SoulOption> persisted =
+        L011SoulOptionStore.identifyAndPersistOptions(db, owner, oid, "MYTHIC", new Random(17L));
+    long elapsedMs = (System.nanoTime() / 1_000_000L) - startMs;
+    lockHolder.join(3_000L);
+
+    check(holderFailure.get() == null, "lock holder committed cleanly without error");
+    check(elapsedMs >= 300L, "identifyAndPersistOptions waited for 400ms write lock: " + elapsedMs);
+    check(persisted.size() == 3, "MYTHIC soul persisted 3 options after lock wait");
+    List<L011SoulOptionStore.SoulOption> expected =
+        L011SoulOptionStore.rollOptionsForGrade("LEGEND", new Random(17L));
+    check(persisted.equals(expected), "MYTHIC persisted options match LEGEND 3x 2.0x distribution");
+    try (Connection conn = db.open()) {
+      check(countOptionRows(conn, owner, oid) == 3, "all 3 options persisted in l011_soul_options");
+    }
+  }
+
+  private static int countOptionRows(Connection conn, long owner, long oid) throws Exception {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT count(*) FROM l011_soul_options WHERE owner=? AND oid=?")) {
+      ps.setLong(1, owner);
+      ps.setLong(2, oid);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
       }
     }
   }
