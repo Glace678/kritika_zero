@@ -50,6 +50,7 @@ public final class Session {
   private final Object ownershipLock = new Object();
   private SessionManager ownedManager;
   private String ownedAccountKey;
+  private final AtomicBoolean pendingOwnershipCleanup = new AtomicBoolean(false);
   private final AtomicBoolean sharedStateCleaned = new AtomicBoolean(false);
   private final Object detachLock = new Object();
   private final AtomicBoolean characterDetachClaimed = new AtomicBoolean(true);
@@ -513,8 +514,10 @@ public final class Session {
         this.ownedAccountKey = null;
       }
     }
-    if (managerToRelease != null && keyToRelease != null) {
-      managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
+    if (managerToRelease != null
+        && keyToRelease != null
+        && managerToRelease.releaseAccountOwnershipKey(keyToRelease, this)) {
+      markPendingOwnershipCleanup();
     }
   }
 
@@ -561,6 +564,14 @@ public final class Session {
       this.ownedAccountKey = null;
       return key;
     }
+  }
+
+  void markPendingOwnershipCleanup() {
+    this.pendingOwnershipCleanup.set(true);
+  }
+
+  boolean consumePendingOwnershipCleanup() {
+    return this.pendingOwnershipCleanup.compareAndSet(true, false);
   }
 
   public boolean tryMarkSharedStateCleaned() {

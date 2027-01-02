@@ -195,13 +195,15 @@ public final class SessionManager {
     if (!currentKey.isEmpty() && !currentKey.equals(boundKey)) {
       removed = this.activeGameByAccount.remove(currentKey, closing) || removed;
     }
-    return removed;
+    boolean pending = closing.consumePendingOwnershipCleanup();
+    return removed || pending;
   }
 
-  void releaseAccountOwnershipKey(String normalizedKey, Session session) {
+  boolean releaseAccountOwnershipKey(String normalizedKey, Session session) {
     if (normalizedKey != null && !normalizedKey.isEmpty() && session != null) {
-      this.activeGameByAccount.remove(normalizedKey, session);
+      return this.activeGameByAccount.remove(normalizedKey, session);
     }
+    return false;
   }
 
   public int revokeAccountSessions(String account) {
@@ -217,11 +219,14 @@ public final class SessionManager {
     }
     Session owner = this.activeGameByAccount.remove(key);
     if (owner != null) {
+      owner.markPendingOwnershipCleanup();
       targets.add(owner);
     }
     for (Session session : targets) {
       session.revoke();
-      this.activeGameByAccount.remove(key, session);
+      if (this.activeGameByAccount.remove(key, session)) {
+        session.markPendingOwnershipCleanup();
+      }
       closeChannelQuietly(session);
     }
     return targets.size();
@@ -314,11 +319,12 @@ public final class SessionManager {
       return false;
     }
     session.revoke();
-    releaseAccountOwnership(session);
     session.leaveStageRoom();
     Channel channel = session.channel();
     if (channel != null && channel.isOpen()) {
       channel.close();
+    } else {
+      session.consumePendingOwnershipCleanup();
     }
     return true;
   }
