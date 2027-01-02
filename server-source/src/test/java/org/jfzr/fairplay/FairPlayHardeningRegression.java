@@ -18,6 +18,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.net.aoi.VillagePositionStream;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.SweptColliderCCD;
+import org.jfzr.physics.Vec;
+import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 /**
@@ -39,6 +46,8 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyMovementLagRecoveryWindowBoundsAndPhysics();
+    verifyLagRecoveryEndToEndAndCheaterPullback();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -460,6 +469,345 @@ public final class FairPlayHardeningRegression {
           FairPlayRiskRegistry.size(fullDb) == 1,
           "all idle entries including high-risk are evicted after idleTtlMs");
     } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyMovementLagRecoveryWindowBoundsAndPhysics() {
+    var bounds =
+        new MovementConsistencyValidator.Bounds(
+            new Vec(-100_000, -10_000, -100_000), new Vec(100_000, 10_000, 100_000));
+    var auth =
+        new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+    var openWorld = new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
+
+    // 1) 3.1s lag stall at <= 1200 cm/s -> accepted, anchor advances, budget zeroed.
+    var v = new MovementConsistencyValidator(openWorld, bounds);
+    check(
+        v.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        "lag recovery anchor init");
+    check(
+        v.observe(
+                3100L,
+                3100L,
+                new Vec(3600.0, 0.0, 0.0),
+                0.0,
+                auth,
+                MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "3.1s lag stall within legal average speed accepted");
+    check(
+        Math.abs(v.lastAccepted().x() - 3600.0) < 1e-6,
+        "anchor advanced to (3600, 0, 0) on lag recovery");
+    // Budget must be zeroed so a 200cm step in 100ms (> 128cm = 1280*0.1) is rejected as SPEED.
+    Signal burstAfterLag =
+        v.observe(
+            3200L,
+            3200L,
+            new Vec(3800.0, 0.0, 0.0),
+            0.0,
+            auth,
+            MovementConsistencyValidator.Transition.NONE);
+    check(
+        burstAfterLag.kind() == Signal.Kind.SPEED && !burstAfterLag.allowedEvent(),
+        "lag recovery zeros sprint budget to prevent post-lag burst hoarding");
+    // Normal 10cm / 100ms steps continue smoothly.
+    for (int i = 1; i <= 6; i++) {
+      Signal step =
+          v.observe(
+              3100L + i * 100L,
+              3100L + i * 100L,
+              new Vec(3600.0 + i * 10.0, 0.0, 0.0),
+              0.0,
+              auth,
+              MovementConsistencyValidator.Transition.NONE);
+      check(step == Signal.OK, "normal post-lag step " + i + " returns OK");
+    }
+
+    // 2) > 8.0s lag window still rejected even if average speed <= limit.
+    var overWindow = new MovementConsistencyValidator(openWorld, bounds);
+    overWindow.observe(
+        0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY);
+    Signal tooLate =
+        overWindow.observe(
+            8500L,
+            8500L,
+            new Vec(8000.0, 0.0, 0.0),
+            0.0,
+            auth,
+            MovementConsistencyValidator.Transition.NONE);
+    check(!tooLate.allowedEvent(), "realDt > 8.0s is not eligible for lag recovery");
+    check(
+        overWindow.lastAccepted().equals(Vec.ZERO),
+        "anchor stays at origin when realDt > 8.0s rejected");
+
+    // 3) Average speed over limit (6000cm in 3.1s -> 1935 cm/s > 1280 cm/s) still rejected.
+    var speedCheat = new MovementConsistencyValidator(openWorld, bounds);
+    speedCheat.observe(
+        0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY);
+    Signal cheatSig =
+        speedCheat.observe(
+            3100L,
+            3100L,
+            new Vec(6000.0, 0.0, 0.0),
+            0.0,
+            auth,
+            MovementConsistencyValidator.Transition.NONE);
+    check(
+        !cheatSig.allowedEvent()
+            && (cheatSig.kind() == Signal.Kind.DISCONTINUITY
+                || cheatSig.kind() == Signal.Kind.SPEED),
+        "6000cm in 3.1s rejected as SPEED or DISCONTINUITY");
+    check(
+        speedCheat.lastAccepted().equals(Vec.ZERO),
+        "anchor stays at origin on 3.1s speed cheat");
+
+    // 4) Wall collision and flight checks still enforced during lag recovery.
+    var walledWorld =
+        new ServerPhysicsWorld(
+            true,
+            List.of(new SweptColliderCCD.Box(1, new Vec(1000, -10, -100), new Vec(1010, 500, 100))),
+            List.of(),
+            false,
+            ignored -> {});
+    var wallCheck = new MovementConsistencyValidator(walledWorld, bounds);
+    wallCheck.observe(
+        0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY);
+    Signal wallSig =
+        wallCheck.observe(
+            3100L,
+            3100L,
+            new Vec(3600.0, 0.0, 0.0),
+            0.0,
+            auth,
+            MovementConsistencyValidator.Transition.NONE);
+    check(wallSig.kind() == Signal.Kind.GEOMETRY, "wall clip during lag recovery rejected");
+    check(wallCheck.lastAccepted().equals(Vec.ZERO), "anchor unchanged on lag wall clip");
+
+    var flightCheck = new MovementConsistencyValidator(openWorld, bounds);
+    flightCheck.observe(
+        0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY);
+    Signal flightSig =
+        flightCheck.observe(
+            3100L,
+            3100L,
+            new Vec(3600.0, 900.0, 0.0),
+            0.0,
+            auth,
+            MovementConsistencyValidator.Transition.NONE);
+    check(flightSig.kind() == Signal.Kind.FLIGHT, "illegal altitude during lag recovery rejected");
+    check(flightCheck.lastAccepted().equals(Vec.ZERO), "anchor unchanged on lag flight");
+  }
+
+  private static void verifyLagRecoveryEndToEndAndCheaterPullback() throws Exception {
+    Path dir = Files.createTempDirectory("fp-lag-pullback-");
+    Path dbPath = dir.resolve("lag-pullback.sqlite");
+    String prevEnforceBan = System.getProperty(FairPlayReportBridge.FAIRPLAY_ENFORCE_PROP);
+    String prevEnforceReports = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    EmbeddedChannel legitCh = new EmbeddedChannel();
+    EmbeddedChannel cheatCh = new EmbeddedChannel();
+    EmbeddedChannel townCh = new EmbeddedChannel();
+    EmbeddedChannel graceCh = new EmbeddedChannel();
+    Session legitSession = newSession("fp-legit-lag", 701, "legit_lag_user", 5001, legitCh);
+    Session cheatSession = newSession("fp-cheat-lag", 702, "cheat_lag_user", 5002, cheatCh);
+    Session townSession = newSession("fp-town-pullback", 703, "town_pullback_user", 5003, townCh);
+    Session graceSession = newSession("fp-grace-pullback", 704, "grace_pullback_user", 5004, graceCh);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty(FairPlayReportBridge.FAIRPLAY_ENFORCE_PROP, "true");
+      System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+
+      // Seed baseline anchors for legit and 3.1s cheater simultaneously to share one 3.1s sleep.
+      legitSession.scenePosition(new float[] {0f, 0f, 0f});
+      cheatSession.scenePosition(new float[] {0f, 0f, 0f});
+      check(
+          FairPlayReportBridge.checkPosition(db, legitSession, new float[] {0f, 0f, 0f}, 1000L)
+              == Signal.OK,
+          "legit baseline anchor OK");
+      Packet cheatInit = VillagePositionStream.encodePositionSync(5002, new float[] {0f, 0f, 0f}, 1000);
+      List<Packet> cheatPullbacks = new ArrayList<>();
+      P12CombatReports.handle(
+          db,
+          cheatSession,
+          cheatInit,
+          null,
+          (op, body) -> cheatPullbacks.add(new Packet(op, body)));
+      check(cheatPullbacks.isEmpty(), "cheater baseline emits no pullback");
+
+      Thread.sleep(3100L);
+
+      // Path A: legitimate player syncs to (3600, 0, 0) after 3.1s lag, then 6 steps of 10cm/100ms.
+      Signal legitAfterLag =
+          FairPlayReportBridge.checkPosition(db, legitSession, new float[] {3600f, 0f, 0f}, 4100L);
+      check(legitAfterLag == Signal.OK, "legit 3.1s lag sync returns Signal.OK");
+      for (int i = 1; i <= 6; i++) {
+        Thread.sleep(100L);
+        Signal step =
+            FairPlayReportBridge.checkPosition(
+                db, legitSession, new float[] {3600f + i * 10f, 0f, 0f}, 4100L + i * 100L);
+        check(step == Signal.OK, "legit post-lag normal step " + i + " returns Signal.OK");
+      }
+      var legitEngine =
+          FairPlayRiskRegistry.engineFor(
+              db, legitSession.account(), legitSession.characterId(), FairPlayReportBridge.policyFor(db));
+      check(
+          legitEngine.currentScoreSnapshot(System.currentTimeMillis()) == 0.0,
+          "legit lag recovery has zero risk score");
+      check(!legitSession.isRevoked() && legitCh.isOpen(), "legit player not revoked and channel open");
+      check(
+          !FairPlayBanStore.isBanned(db, legitSession.account(), legitSession.characterId(), ""),
+          "legit player has no ban record");
+
+      // Path B1: attacker moves 6000cm in 3.1s via P12CombatReports -> rejected + pullback emitted.
+      Packet cheatJump =
+          VillagePositionStream.encodePositionSync(5002, new float[] {6000f, 0f, 0f}, 4100);
+      P12CombatReports.handle(
+          db,
+          cheatSession,
+          cheatJump,
+          null,
+          (op, body) -> cheatPullbacks.add(new Packet(op, body)));
+      Signal cheatSig = FairPlayReportBridge.lastMovementSignal(cheatSession);
+      check(
+          !cheatSig.allowedEvent()
+              && (cheatSig.kind() == Signal.Kind.DISCONTINUITY
+                  || cheatSig.kind() == Signal.Kind.SPEED),
+          "3.1s 6000cm cheater rejected as SPEED/DISCONTINUITY");
+      float[] cheatAnchor = FairPlayReportBridge.lastAcceptedPosition(cheatSession);
+      check(
+          cheatAnchor != null
+              && Math.abs(cheatAnchor[0]) < 1e-3f
+              && Math.abs(cheatAnchor[2]) < 1e-3f,
+          "cheater anchor stays at (0,0,0)");
+      check(cheatPullbacks.size() == 1, "P12CombatReports emits pullback packet under fairplayEnforce");
+      var decodedCheatPb = VillagePositionStream.decodePositionSync(cheatPullbacks.get(0).body());
+      check(
+          decodedCheatPb.serial() == 5002 && Math.abs(decodedCheatPb.x()) < 1e-3f,
+          "P12CombatReports pullback encodes lastAccepted (0,0,0)");
+
+      // Path B2: GameHandler village movement pullback enabled by fairplayEnforceEnabled() + cooldown.
+      townSession.scenePosition(new float[] {0f, 0f, 0f});
+      List<Packet> townPullbacks = new ArrayList<>();
+      Packet townInit = VillagePositionStream.encodePositionSync(5003, new float[] {0f, 0f, 0f}, 1000);
+      check(
+          GameHandler.checkAndDispatchAoiMovement(
+              db, townSession, townInit, null, (s, pkt) -> townPullbacks.add(pkt)),
+          "town baseline accepted");
+      Thread.sleep(500L);
+      Packet townSpeed1 =
+          VillagePositionStream.encodePositionSync(5003, new float[] {2000f, 0f, 0f}, 1500);
+      check(
+          !GameHandler.checkAndDispatchAoiMovement(
+              db, townSession, townSpeed1, null, (s, pkt) -> townPullbacks.add(pkt)),
+          "town speed cheat rejected under fairplayEnforce=true");
+      check(townPullbacks.size() == 1, "GameHandler emits pullback under fairplayEnforce=true");
+      Packet townSpeed2 =
+          VillagePositionStream.encodePositionSync(5003, new float[] {2010f, 0f, 0f}, 1550);
+      check(
+          !GameHandler.checkAndDispatchAoiMovement(
+              db, townSession, townSpeed2, null, (s, pkt) -> townPullbacks.add(pkt)),
+          "second town speed frame rejected");
+      check(
+          townPullbacks.size() == 1,
+          "GameHandler rate-limits repeated SPEED pullback within 200ms cooldown");
+
+      // Path C: Pullback via channel + in-flight RTT grace suppression + escalation after grace expires.
+      graceSession.scenePosition(new float[] {0f, 0f, 0f});
+      Packet graceInit = VillagePositionStream.encodePositionSync(5004, new float[] {0f, 0f, 0f}, 1000);
+      P12CombatReports.handle(db, graceSession, graceInit, null, null);
+      Thread.sleep(500L);
+      Packet graceCheat1 =
+          VillagePositionStream.encodePositionSync(5004, new float[] {2000f, 0f, 0f}, 1500);
+      P12CombatReports.handle(db, graceSession, graceCheat1, null, null);
+      check(
+          FairPlayReportBridge.lastMovementSignal(graceSession).kind() == Signal.Kind.SPEED,
+          "first speed violation triggers SPEED(34)");
+      Object outbound = graceCh.readOutbound();
+      check(outbound instanceof Packet, "P12CombatReports writes pullback packet directly to channel");
+      Packet pbPkt = (Packet) outbound;
+      check(
+          pbPkt.opcode() == VillagePositionStream.OP_POSITION_SYNC,
+          "channel pullback opcode is OP_POSITION_SYNC");
+      var pbDecoded = VillagePositionStream.decodePositionSync(pbPkt.body());
+      check(
+          pbDecoded.serial() == 5004 && Math.abs(pbDecoded.x()) < 1e-3f,
+          "channel pullback encodes authoritative anchor (0,0,0)");
+      var graceEngine =
+          FairPlayRiskRegistry.engineFor(
+              db, graceSession.account(), graceSession.characterId(), FairPlayReportBridge.policyFor(db));
+      double scoreAfterFirst = graceEngine.currentScoreSnapshot(System.currentTimeMillis());
+      check(scoreAfterFirst >= 30.0 && scoreAfterFirst < 60.0, "initial SPEED score recorded once");
+
+      // Send 3 in-flight packets with legal 10cm steps within 400ms RTT grace window -> no duplicate score.
+      for (int i = 1; i <= 3; i++) {
+        Thread.sleep(50L);
+        Packet inFlight =
+            VillagePositionStream.encodePositionSync(
+                5004, new float[] {2000f + i * 10f, 0f, 0f}, 1500 + i * 50);
+        P12CombatReports.handle(db, graceSession, inFlight, null, null);
+      }
+      double scoreDuringGrace = graceEngine.currentScoreSnapshot(System.currentTimeMillis());
+      check(
+          scoreDuringGrace < 60.0 && !graceSession.isRevoked() && graceCh.isOpen(),
+          "in-flight packets during RTT grace window do not stack duplicate SPEED penalties");
+
+      // Sleep past RTT grace window -> attacker ignores pullback -> resumes scoring to AUTO_SUSPEND & kick.
+      Thread.sleep(350L);
+      for (int i = 4; i <= 6 && !graceSession.isRevoked(); i++) {
+        Thread.sleep(50L);
+        Packet persistentCheat =
+            VillagePositionStream.encodePositionSync(
+                5004, new float[] {2000f + i * 10f, 0f, 0f}, 2000 + i * 50);
+        P12CombatReports.handle(db, graceSession, persistentCheat, null, null);
+      }
+      check(
+          graceSession.isRevoked() && !graceCh.isOpen(),
+          "ignoring pullback past RTT grace window triggers AUTO_SUSPEND and kick");
+      check(
+          FairPlayBanStore.isBanned(db, graceSession.account(), graceSession.characterId(), ""),
+          "persistent speed cheater receives active ban record");
+
+      // Path D: Safe skip contract on null session / invalid serial / NaN geometry rejection.
+      check(
+          FairPlayReportBridge.tryClaimPullbackAnchor(
+                  null, Signal.issue(Signal.Kind.SPEED, 34, 100, 10), new float[] {1f, 0f, 0f})
+              == null,
+          "null session safely skips pullback");
+      Session noSerial = newSession("fp-no-serial", 705, "no_serial", 0, new EmbeddedChannel());
+      try {
+        check(
+            FairPlayReportBridge.tryClaimPullbackAnchor(
+                    noSerial, Signal.issue(Signal.Kind.SPEED, 34, 100, 10), new float[] {1f, 0f, 0f})
+                == null,
+            "playerSerial <= 0 safely skips pullback");
+        Signal nanSig =
+            FairPlayReportBridge.checkPosition(
+                db, noSerial, new float[] {Float.NaN, 0f, 0f}, 100L);
+        check(nanSig.kind() == Signal.Kind.GEOMETRY, "non-finite coordinates still reject as GEOMETRY");
+      } finally {
+        FairPlayReportBridge.clear(noSerial);
+      }
+    } finally {
+      FairPlayReportBridge.clear(legitSession);
+      FairPlayReportBridge.clear(cheatSession);
+      FairPlayReportBridge.clear(townSession);
+      FairPlayReportBridge.clear(graceSession);
+      P12CombatReports.clearState(cheatSession);
+      P12CombatReports.clearState(graceSession);
+      legitCh.close();
+      cheatCh.close();
+      townCh.close();
+      graceCh.close();
+      if (prevEnforceBan == null) {
+        System.clearProperty(FairPlayReportBridge.FAIRPLAY_ENFORCE_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.FAIRPLAY_ENFORCE_PROP, prevEnforceBan);
+      }
+      if (prevEnforceReports == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforceReports);
+      }
       deleteTree(dir);
     }
   }

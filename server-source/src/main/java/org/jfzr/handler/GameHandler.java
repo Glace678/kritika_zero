@@ -719,16 +719,18 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (validDecode) {
       org.jfzr.fairplay.Signal signal =
           org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
-      if (!signal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
-        float[] lastValid = session.scenePosition();
-        if (pullbackSender != null
-            && lastValid != null
-            && lastValid.length >= 3
-            && session.playerSerial() > 0) {
-          pullbackSender.accept(
-              session,
-              org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
-                  session.playerSerial(), lastValid, (int) Math.max(0L, clientTs)));
+      if (!signal.allowedEvent()
+          && (org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()
+              || org.jfzr.fairplay.FairPlayReportBridge.fairplayEnforceEnabled())) {
+        if (pullbackSender != null && session.playerSerial() > 0) {
+          float[] lastValid =
+              org.jfzr.fairplay.FairPlayReportBridge.tryClaimPullbackAnchor(session, signal, pos);
+          if (lastValid != null) {
+            pullbackSender.accept(
+                session,
+                org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+                    session.playerSerial(), lastValid, (int) Math.max(0L, clientTs)));
+          }
         }
         return false;
       }

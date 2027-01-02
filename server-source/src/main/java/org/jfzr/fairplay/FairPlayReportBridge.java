@@ -47,9 +47,13 @@ import org.slf4j.LoggerFactory;
 public final class FairPlayReportBridge {
   private static final Logger log = LoggerFactory.getLogger(FairPlayReportBridge.class);
   public static final String ENFORCE_REPORTS_PROP = "jfzr.p9.enforceReports";
+  public static final String FAIRPLAY_ENFORCE_PROP = "jfzr.p9.fairplayEnforce";
   public static final String TELEMETRY_SAMPLING_PROP = "jfzr.p9.telemetrySampling";
   public static final String COOLDOWN_JITTER_PROP = "jfzr.p9.cooldownJitterMs";
   private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
+  private static final long PULLBACK_COOLDOWN_MS = 200L;
+  private static final long PULLBACK_RTT_GRACE_MS = 400L;
+  private static final double IN_FLIGHT_MIN_DT_SEC = 0.05;
   public static final String TELEMETRY_SAMPLING_ALIAS_PROP = "jfzr.fairplay.telemetrySampling";
   public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
@@ -199,6 +203,18 @@ public final class FairPlayReportBridge {
     volatile Signal lastSignal = Signal.OK;
     volatile Signal lastMovementSignal = Signal.OK;
     volatile long lastMovementViolationMs = 0L;
+    long lastPullbackSentMs;
+    long pullbackGraceUntilMs;
+    Vec lastPullbackClientPos;
+    long lastPullbackClientAtMs;
+    Signal.Kind lastPullbackKind;
+
+    void clearPullbackGrace() {
+      this.pullbackGraceUntilMs = 0L;
+      this.lastPullbackClientPos = null;
+      this.lastPullbackClientAtMs = 0L;
+      this.lastPullbackKind = null;
+    }
 
     SessionState(long nowMs) {
       this.lastAccessMs = nowMs;
@@ -247,6 +263,110 @@ public final class FairPlayReportBridge {
 
   public static boolean enforceReportsEnabled() {
     return Boolean.getBoolean(ENFORCE_REPORTS_PROP);
+  }
+
+  public static boolean fairplayEnforceEnabled() {
+    return Boolean.getBoolean(FAIRPLAY_ENFORCE_PROP);
+  }
+
+  public static float[] lastAcceptedPosition(Session session) {
+    if (session == null) {
+      return null;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state != null) {
+      synchronized (state) {
+        float[] accepted = acceptedAnchorLocked(state, session);
+        if (accepted != null) {
+          return accepted;
+        }
+      }
+    }
+    float[] fallback = session.scenePosition();
+    return validPosition(fallback) ? fallback.clone() : null;
+  }
+
+  public static float[] tryClaimPullbackAnchor(
+      Session session, Signal signal, float[] rejectedPos) {
+    if (session == null || session.playerSerial() <= 0 || !isMovementViolationSignal(signal)) {
+      return null;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return null;
+    }
+    synchronized (state) {
+      float[] anchor = acceptedAnchorLocked(state, session);
+      if (anchor == null) {
+        return null;
+      }
+      long nowMs = nextServerMs(state);
+      if (state.lastPullbackSentMs > 0L
+          && (nowMs - state.lastPullbackSentMs) < PULLBACK_COOLDOWN_MS
+          && state.lastPullbackKind == signal.kind()) {
+        return null;
+      }
+      state.lastPullbackSentMs = nowMs;
+      state.lastPullbackKind = signal.kind();
+      if (state.pullbackGraceUntilMs == 0L && validPosition(rejectedPos)) {
+        state.pullbackGraceUntilMs = nowMs + PULLBACK_RTT_GRACE_MS;
+        state.lastPullbackClientPos =
+            new Vec(rejectedPos[0], rejectedPos[1], rejectedPos[2]);
+        state.lastPullbackClientAtMs = nowMs;
+      }
+      return anchor;
+    }
+  }
+
+  private static float[] acceptedAnchorLocked(SessionState state, Session session) {
+    if (state.movement != null) {
+      Vec accepted = state.movement.lastAccepted();
+      if (accepted != null) {
+        float[] pos =
+            new float[] {(float) accepted.x(), (float) accepted.y(), (float) accepted.z()};
+        if (validPosition(pos)) {
+          return pos;
+        }
+      }
+    }
+    float[] fallback = session.scenePosition();
+    return validPosition(fallback) ? fallback.clone() : null;
+  }
+
+  private static boolean isInFlightAfterPullbackLocked(
+      SessionState state,
+      Signal signal,
+      Vec currentPos,
+      long nowMs,
+      MovementConsistencyValidator.Authority authority) {
+    if (signal == null || signal.allowedEvent()) {
+      return false;
+    }
+    if (signal.kind() != Signal.Kind.SPEED && signal.kind() != Signal.Kind.DISCONTINUITY) {
+      return false;
+    }
+    if (state.pullbackGraceUntilMs <= 0L
+        || nowMs > state.pullbackGraceUntilMs
+        || state.lastPullbackClientPos == null) {
+      return false;
+    }
+    double stepDt = Math.max(IN_FLIGHT_MIN_DT_SEC, (nowMs - state.lastPullbackClientAtMs) * 0.001);
+    double planarStep = currentPos.minus(state.lastPullbackClientPos).planar();
+    if (planarStep > authority.limit() * stepDt + 1.0) {
+      return false;
+    }
+    double verticalStep = Math.abs(currentPos.y() - state.lastPullbackClientPos.y());
+    double verticalCap = Math.max(MAX_SLOPE_STEP_Y, authority.jump() * stepDt) + 1.0;
+    if (verticalStep > verticalCap) {
+      return false;
+    }
+    ServerPhysicsWorld world = state.physicsWorld;
+    if (world != null && world.blocked(state.lastPullbackClientPos, currentPos)) {
+      return false;
+    }
+    state.lastPullbackClientPos = currentPos;
+    state.lastPullbackClientAtMs = nowMs;
+    return true;
   }
 
   public static boolean telemetrySamplingEnabled() {
@@ -542,6 +662,7 @@ public final class FairPlayReportBridge {
         }
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
+        state.clearPullbackGrace();
       }
     } catch (Exception ex) {
       log.warn("[fairplay] warp baseline sync failed: {}", ex.getMessage());
@@ -558,6 +679,7 @@ public final class FairPlayReportBridge {
         return recordGeometryViolation(db, session);
       }
       SessionState state = stateOf(session);
+      boolean suppressDuplicatePenalty = false;
       synchronized (state) {
         MovementConsistencyValidator validator = movementOf(state, session);
         long nowMs = nextServerMs(state);
@@ -585,14 +707,18 @@ public final class FairPlayReportBridge {
           } else {
             updateGroundedY(state, prevAccepted, vec, ground);
           }
+          state.clearPullbackGrace();
         } else {
           state.highRisk = true;
+          suppressDuplicatePenalty =
+              isInFlightAfterPullbackLocked(state, signal, vec, nowMs, authority);
         }
         if (telemetrySamplingEnabled() || state.highRisk) {
           Signal telemetrySignal = samplePositionTelemetry(session, state, vec, nowMs);
           if (!telemetrySignal.allowedEvent() && signal.allowedEvent()) {
             signal = telemetrySignal;
             state.highRisk = true;
+            suppressDuplicatePenalty = false;
           }
         }
         state.lastSignal = signal;
@@ -601,7 +727,7 @@ public final class FairPlayReportBridge {
           state.lastMovementViolationMs = nowMs;
         }
       }
-      if (!signal.allowedEvent()) {
+      if (!signal.allowedEvent() && !suppressDuplicatePenalty) {
         recordSignal(db, session, state, signal);
       }
       return signal;
@@ -1312,7 +1438,7 @@ public final class FairPlayReportBridge {
       FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
       FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
       boolean enforceBan =
-          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+          fairplayEnforceEnabled()
               && ServerTuning.factor(db, "enforce") >= 0.5;
       String remoteIp = extractRemoteIp(session);
       enforceOrFallback(db, session, owner, decision, remoteIp, enforceBan);
@@ -1920,6 +2046,7 @@ public final class FairPlayReportBridge {
       if (worldChanged) {
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
+        state.clearPullbackGrace();
         state.continuousSlopeGainY = 0.0;
         state.healWindow.clear();
         state.mpWindow.clear();
