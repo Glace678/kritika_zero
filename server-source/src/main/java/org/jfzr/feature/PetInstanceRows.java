@@ -97,4 +97,14 @@ final class PetInstanceRows {
         row.getInt(13),
         row.getLong(14));
   }
+
+  static boolean hasSerial(Connection connection, long petSerial) throws SQLException {
+    String sql = "SELECT 1 FROM p19_pet_instance WHERE pet_serial = ? LIMIT 1";
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, petSerial);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
 }

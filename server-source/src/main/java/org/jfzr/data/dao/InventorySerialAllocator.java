@@ -10,7 +10,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import org.jfzr.economy.zenith.StockIdentity;
+import java.util.HashSet;
+import java.util.Set;
 
 public final class InventorySerialAllocator {
   private static final long BASE_FLOOR = 0L;
@@ -86,12 +87,16 @@ public final class InventorySerialAllocator {
   }
 
   public static long nextLowSerial(Connection connection) throws SQLException {
+    return nextLowSerial(connection, Catalog.read(connection));
+  }
+
+  private static long nextLowSerial(Connection connection, Catalog catalog) throws SQLException {
     ensureSchema(connection);
     Long current = readCurrent(connection);
     if (current == null) {
       throw new SQLException("Inventory serial sequence row missing");
     }
-    long liveFloor = computeLiveNext(connection);
+    long liveFloor = computeLiveNext(connection, catalog);
     long serial = Math.max(current, liveFloor);
     if (serial <= 0L || serial > MAX_LOW_SERIAL) {
       throw new IllegalArgumentException("Inventory serial limit");
@@ -109,16 +114,18 @@ public final class InventorySerialAllocator {
   }
 
   public static long allocateUniqueLowSerial(Connection connection) throws SQLException {
-    long serial = nextLowSerial(connection);
-    if (isUidOccupied(connection, 0L, serial)) {
+    Catalog catalog = Catalog.read(connection);
+    long serial = nextLowSerial(connection, catalog);
+    if (occupied(connection, catalog, 0L, serial, -1L)) {
       throw new IllegalStateException("Inventory serial already occupied: " + serial);
     }
     return serial;
   }
 
   public static long peekNextLowSerial(Connection connection) throws SQLException {
-    long liveFloor = computeLiveNext(connection);
-    Long current = StockIdentity.table(connection, "item_serial_seq") ? readCurrent(connection) : null;
+    Catalog catalog = Catalog.read(connection);
+    long liveFloor = computeLiveNext(connection, catalog);
+    Long current = catalog.tables.contains("item_serial_seq") ? readCurrent(connection) : null;
     long candidate = current == null ? Math.max(BASE_FLOOR + 1L, liveFloor) : Math.max(current, liveFloor);
     if (candidate <= 0L || candidate > MAX_LOW_SERIAL) {
       throw new IllegalArgumentException("Inventory serial limit");
@@ -134,38 +141,53 @@ public final class InventorySerialAllocator {
   public static boolean isUidOccupied(
       Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
       throws SQLException {
-    if (inventoryOccupied(connection, serialHi, serialLo)
-        || existsByPair(connection, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)
-        || existsInMerchantSale(connection, serialHi, serialLo, excludeMerchantSaleId)) {
+    return occupied(connection, Catalog.read(connection), serialHi, serialLo, excludeMerchantSaleId);
+  }
+
+  private static boolean occupied(Connection connection, Catalog catalog, long serialHi,
+      long serialLo, long excludeMerchantSaleId) throws SQLException {
+    if (inventoryOccupied(connection, catalog.inventory, serialHi, serialLo)
+        || existsByPair(connection, catalog, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)
+        || existsInMerchantSale(connection, catalog, serialHi, serialLo, excludeMerchantSaleId)) {
       return true;
     }
     long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
-    return existsByUid(connection, "economy_auction_escrow", ESCROW_UID_EXISTS_SQL, uid)
-        || existsByUid(connection, "mail_attachments", MAIL_ATTACHMENT_UID_EXISTS_SQL, uid)
-        || existsByUid(connection, "trade_escrow_items", TRADE_ESCROW_UID_EXISTS_SQL, uid)
-        || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
+    return existsByUid(connection, catalog, "economy_auction_escrow", ESCROW_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, catalog, "mail_attachments", MAIL_ATTACHMENT_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, catalog, "trade_escrow_items", TRADE_ESCROW_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, catalog, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
   }
 
   private enum InventoryLayout { ABSENT, SINGLE_SERIAL, SPLIT_SERIAL }
 
-  private static InventoryLayout inventoryLayout(Connection connection) throws SQLException {
-    String sql = """
-        SELECT count(*), max(name COLLATE NOCASE = 'item_serial_hi')
-        FROM pragma_table_info('character_inventory')
-        WHERE EXISTS (SELECT 1 FROM sqlite_schema
-                      WHERE type='table' AND name COLLATE NOCASE='character_inventory')
-        """;
-    try (var query = connection.createStatement(); var row = query.executeQuery(sql)) {
-      row.next();
-      if (row.getInt(1) == 0) {
-        return InventoryLayout.ABSENT;
+  // Local to this API call and its existing transaction: another save/DDL sees its own layout.
+  private record Catalog(InventoryLayout inventory, Set<String> tables) {
+    static Catalog read(Connection connection) throws SQLException {
+      String sql = """
+          SELECT name, CASE WHEN name COLLATE NOCASE='character_inventory' THEN
+              EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name COLLATE NOCASE='item_serial_hi')
+            ELSE 0 END
+          FROM sqlite_master m WHERE type='table' AND (name COLLATE NOCASE='character_inventory'
+            OR name IN ('p14_salvage_recovery','economy_auction_escrow','mail_attachments',
+                        'trade_escrow_items','auction_listings','track2_merchant_sale','item_serial_seq'))
+          """;
+      var tables = new HashSet<String>();
+      InventoryLayout inventory = InventoryLayout.ABSENT;
+      try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
+        while (rows.next()) {
+          String name = rows.getString(1);
+          tables.add(name);
+          if (name.equalsIgnoreCase("character_inventory")) {
+            inventory = rows.getBoolean(2) ? InventoryLayout.SPLIT_SERIAL : InventoryLayout.SINGLE_SERIAL;
+          }
+        }
       }
-      return row.getBoolean(2) ? InventoryLayout.SPLIT_SERIAL : InventoryLayout.SINGLE_SERIAL;
+      return new Catalog(inventory, tables);
     }
   }
 
-  private static boolean inventoryOccupied(Connection connection, long high, long low) throws SQLException {
-    return switch (inventoryLayout(connection)) {
+  private static boolean inventoryOccupied(Connection connection, InventoryLayout layout, long high, long low) throws SQLException {
+    return switch (layout) {
       case ABSENT -> false;
       case SINGLE_SERIAL -> {
         String sql = "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE item_serial=?)";
@@ -180,18 +202,18 @@ public final class InventorySerialAllocator {
     };
   }
 
-  private static long inventoryMaximum(Connection connection) throws SQLException {
-    return switch (inventoryLayout(connection)) {
+  private static long inventoryMaximum(Connection connection, InventoryLayout layout) throws SQLException {
+    return switch (layout) {
       case ABSENT -> 0L;
-      case SINGLE_SERIAL -> queryMax(connection, "SELECT COALESCE(MAX(item_serial),0) FROM character_inventory");
+      case SINGLE_SERIAL -> queryMax(connection, "SELECT COALESCE(MAX(item_serial),0) FROM character_inventory WHERE item_serial BETWEEN 0 AND 4294967295");
       case SPLIT_SERIAL -> queryMax(connection, MAX_INVENTORY);
     };
   }
 
   private static boolean existsByPair(
-      Connection connection, String table, String sql, long serialHi, long serialLo)
+      Connection connection, Catalog catalog, String table, String sql, long serialHi, long serialLo)
       throws SQLException {
-    if (!StockIdentity.table(connection, table)) {
+    if (!catalog.tables.contains(table)) {
       return false;
     }
     return pairOccupied(connection, sql, serialHi, serialLo);
@@ -209,9 +231,9 @@ public final class InventorySerialAllocator {
   }
 
   private static boolean existsInMerchantSale(
-      Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
+      Connection connection, Catalog catalog, long serialHi, long serialLo, long excludeMerchantSaleId)
       throws SQLException {
-    if (!StockIdentity.table(connection, "track2_merchant_sale")) {
+    if (!catalog.tables.contains("track2_merchant_sale")) {
       return false;
     }
     boolean exclude = excludeMerchantSaleId > 0L;
@@ -228,9 +250,9 @@ public final class InventorySerialAllocator {
     }
   }
 
-  private static boolean existsByUid(Connection connection, String table, String sql, long uid)
+  private static boolean existsByUid(Connection connection, Catalog catalog, String table, String sql, long uid)
       throws SQLException {
-    if (!StockIdentity.table(connection, table)) {
+    if (!catalog.tables.contains(table)) {
       return false;
     }
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -249,26 +271,26 @@ public final class InventorySerialAllocator {
   }
 
   private static long computeInitialNext(Connection connection) throws SQLException {
-    return Math.max(BASE_FLOOR + 1L, computeLiveNext(connection));
+    return Math.max(BASE_FLOOR + 1L, computeLiveNext(connection, Catalog.read(connection)));
   }
 
-  private static long computeLiveNext(Connection connection) throws SQLException {
-    long maxExisting = inventoryMaximum(connection);
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "p14_salvage_recovery", MAX_SALVAGE));
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "economy_auction_escrow", MAX_AUCTION));
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "mail_attachments", MAX_MAIL_ATTACHMENTS));
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "trade_escrow_items", MAX_TRADE_ESCROW));
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "auction_listings", MAX_AUCTION_LISTINGS));
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "track2_merchant_sale", MAX_MERCHANT_SALE));
+  private static long computeLiveNext(Connection connection, Catalog catalog) throws SQLException {
+    long maxExisting = inventoryMaximum(connection, catalog.inventory);
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, catalog, "p14_salvage_recovery", MAX_SALVAGE));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, catalog, "economy_auction_escrow", MAX_AUCTION));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, catalog, "mail_attachments", MAX_MAIL_ATTACHMENTS));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, catalog, "trade_escrow_items", MAX_TRADE_ESCROW));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, catalog, "auction_listings", MAX_AUCTION_LISTINGS));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, catalog, "track2_merchant_sale", MAX_MERCHANT_SALE));
     if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
       return MAX_LOW_SERIAL + 1L;
     }
     return maxExisting + 1L;
   }
 
-  private static long maxIfTableExists(Connection connection, String table, String sql)
+  private static long maxIfTableExists(Connection connection, Catalog catalog, String table, String sql)
       throws SQLException {
-    if (!StockIdentity.table(connection, table)) {
+    if (!catalog.tables.contains(table)) {
       return 0L;
     }
     return queryMax(connection, sql);

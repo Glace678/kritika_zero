@@ -138,4 +138,164 @@ record PetRosterInventory(String where, boolean needsIndividualCheck) {
   static String expiry(boolean hasExpiry) {
     return hasExpiry ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))" : "";
   }
+
+  static String expiry(Connection connection) throws SQLException {
+    return expiry(TradeModels.columnExists(connection, "character_inventory", "expire_time"));
+  }
+
+  static boolean ownsServant(
+      Connection connection, long characterId, String servantId, long servantSerial)
+      throws SQLException {
+    if (matchesOwnedPetInstance(connection, characterId, servantId, servantSerial)) {
+      return true;
+    }
+    if (PetInstanceRows.hasSerial(connection, servantSerial)
+        || characterHasPetInstance(connection, characterId, servantId)) {
+      return false;
+    }
+    long accountId = lookupAccountId(connection, characterId);
+    if (accountId <= 0L) {
+      return false;
+    }
+    if (hasAccountCollectionEntry(connection, accountId, servantId)) {
+      return matchesInventorySerialOrCollectionOnly(
+          connection, characterId, servantId, servantSerial);
+    }
+    return hasPermanentVehicleEntry(connection, accountId, servantId);
+  }
+
+  private static boolean matchesOwnedPetInstance(
+      Connection connection, long characterId, String servantId, long servantSerial)
+      throws SQLException {
+    String petSql =
+        """
+        SELECT 1
+          FROM p19_pet_instance
+         WHERE pet_serial = ? AND character_id = ? AND pet_id = ?
+         LIMIT 1
+        """;
+    boolean matched;
+    try (var ps = connection.prepareStatement(petSql)) {
+      ps.setLong(1, servantSerial);
+      ps.setLong(2, characterId);
+      ps.setString(3, servantId);
+      try (var rs = ps.executeQuery()) {
+        matched = rs.next();
+      }
+    }
+    return matched && PetAndServantLifecycleService.isPetInventoryAliveInTx(connection, characterId, servantSerial);
+  }
+
+  private static boolean characterHasPetInstance(
+      Connection connection, long characterId, String petId) throws SQLException {
+    String sql =
+        """
+        SELECT 1
+          FROM p19_pet_instance
+         WHERE character_id = ? AND pet_id = ?
+         LIMIT 1
+        """;
+    return hasOwnedName(connection, sql, characterId, petId);
+  }
+
+  private static boolean hasAccountCollectionEntry(
+      Connection connection, long accountId, String servantId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p4_account_collection")) {
+      return false;
+    }
+    String collectionSql =
+        """
+        SELECT 1
+          FROM p4_account_collection
+         WHERE account_id = ? AND collection_id = ? AND category IN ('SERVANT', 'PET', 'VEHICLE')
+         LIMIT 1
+        """;
+    return hasOwnedName(connection, collectionSql, accountId, servantId);
+  }
+
+  private static boolean matchesInventorySerialOrCollectionOnly(
+      Connection connection, long characterId, String servantId, long servantSerial)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
+      return true;
+    }
+    boolean hasSerialHi = TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String existsPredicate =
+        hasSerialHi
+            ? "(item_serial > 0 OR COALESCE(item_serial_hi, 0) > 0)"
+            : "item_serial > 0";
+    String existsSql =
+        "SELECT 1 FROM character_inventory"
+            + " WHERE character_id = ? AND item_id = ? AND "
+            + existsPredicate
+            + " LIMIT 1";
+    if (!hasOwnedName(connection, existsSql, characterId, servantId)) {
+      return true;
+    }
+    String serialClause =
+        hasSerialHi
+            ? "((COALESCE(item_serial_hi, 0) = 0 AND item_serial = ?)"
+                + " OR ((COALESCE(item_serial_hi, 0) << 32) | (item_serial & 4294967295)) = ?)"
+            : "item_serial = ?";
+    String matchSql =
+        "SELECT 1 FROM character_inventory"
+            + " WHERE character_id = ? AND item_id = ? AND "
+            + serialClause
+            + " AND slot_index >= 0 AND stack_count > 0"
+            + expiry(connection)
+            + " LIMIT 1";
+    try (var ps = connection.prepareStatement(matchSql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, servantId);
+      ps.setLong(3, servantSerial);
+      if (hasSerialHi) {
+        ps.setLong(4, servantSerial);
+      }
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasPermanentVehicleEntry(
+      Connection connection, long accountId, String servantId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p14_permanent_vehicle")) {
+      return false;
+    }
+    String vehicleSql =
+        """
+        SELECT 1
+          FROM p14_permanent_vehicle
+         WHERE account_id = ? AND vehicle_id = ?
+         LIMIT 1
+        """;
+    return hasOwnedName(connection, vehicleSql, accountId, servantId);
+  }
+
+  private static long lookupAccountId(Connection connection, long characterId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      return -1L;
+    }
+    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL";
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return -1L;
+        }
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static boolean hasOwnedName(Connection connection, String sql, long owner, String name)
+      throws SQLException {
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, name);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
+    }
+  }
 }

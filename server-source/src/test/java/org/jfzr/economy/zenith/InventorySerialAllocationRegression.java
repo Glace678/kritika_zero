@@ -57,6 +57,10 @@ public final class InventorySerialAllocationRegression {
       require(InventorySerialAllocator.peekNextLowSerial(db) == 12000L, "low-only stock IDs set the floor");
       require(InventorySerialAllocator.isUidOccupied(db, 0, 6002L), "existing low word is occupied");
       require(!InventorySerialAllocator.isUidOccupied(db, 1, 6002L), "high word is a distinct ID");
+      sql.execute("INSERT INTO character_inventory VALUES(3,4294974299)");
+      require(InventorySerialAllocator.isUidOccupied(db, 1, 7003L), "historical packed UID is occupied");
+      require(!InventorySerialAllocator.isUidOccupied(db, 0, 7003L), "packed high word is not the low UID");
+      require(InventorySerialAllocator.peekNextLowSerial(db) == 12000L, "packed nonzero-high UID cannot exhaust low IDs");
       try (var tx = new WriteTxn(db)) {
         require(InventorySerialAllocator.allocateUniqueLowSerial(db) == 12000L, "reserved low ID");
       }
@@ -65,7 +69,7 @@ public final class InventorySerialAllocationRegression {
         tx.commit();
       }
       require(InventorySerialAllocator.peekNextLowSerial(db) == 12001L, "committed ID stays reserved");
-      return 6;
+      return 9;
     }
   }
 
