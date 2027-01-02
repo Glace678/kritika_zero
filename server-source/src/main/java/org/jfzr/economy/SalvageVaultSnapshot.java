@@ -50,7 +50,8 @@ final class SalvageVaultSnapshot {
       new TableRef("pending_reidentify_options", "instance_id"));
 
   private record TableRef(String table, String idColumn) {}
-  record Ticket(long id, long owner, long uid, int fee, FeatureDb.InvRow item, byte[] nativeBytes) {}
+  record Ticket(
+      long id, long owner, long uid, int fee, FeatureDb.InvRow item, byte[] nativeBytes, int bound) {}
 
   private SalvageVaultSnapshot() {}
 
@@ -66,7 +67,7 @@ final class SalvageVaultSnapshot {
             item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, grade TEXT, durability REAL,
             stack_count INTEGER NOT NULL CHECK(stack_count=1), equipped INTEGER NOT NULL CHECK(equipped=0),
             enhance_level INTEGER NOT NULL, created_at TEXT, option_choice TEXT, expire_time TEXT,
-            tab INTEGER NOT NULL
+            tab INTEGER NOT NULL, is_bound INTEGER NOT NULL DEFAULT 0 CHECK(is_bound IN(0,1))
           ) STRICT
           """);
       sql.execute("""
@@ -94,6 +95,16 @@ final class SalvageVaultSnapshot {
           ) STRICT, WITHOUT ROWID
           """);
       makeExtendedTables(sql);
+    }
+    ensureBoundColumn(connection);
+  }
+
+  private static void ensureBoundColumn(Connection connection) throws SQLException {
+    if (!TradeModels.columnExists(connection, "p14_salvage_recovery", "is_bound")) {
+      try (var sql = connection.createStatement()) {
+        sql.execute(
+            "ALTER TABLE p14_salvage_recovery ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0 CHECK(is_bound IN(0,1))");
+      }
     }
   }
 
@@ -140,7 +151,12 @@ final class SalvageVaultSnapshot {
         }
       }
     }
-    Set<String> expectedColumns = hasExpireTime(connection) ? COLUMNS : LEGACY_COLUMNS;
+    boolean hasExpireTime = hasExpireTime(connection);
+    boolean hasIsBound = hasIsBound(connection);
+    var expectedColumns = new HashSet<>(hasExpireTime ? COLUMNS : LEGACY_COLUMNS);
+    if (hasIsBound) {
+      expectedColumns.add("is_bound");
+    }
     if (!expectedColumns.equals(columns)) {
       throw new IllegalArgumentException("Inventory fields not yet certified for recovery");
     }
@@ -165,14 +181,17 @@ final class SalvageVaultSnapshot {
   }
 
   static long capture(Connection connection, long owner, long instance, int fee) throws SQLException {
+    ensureBoundColumn(connection);
     boolean hasExpireTime = hasExpireTime(connection);
+    boolean hasIsBound = hasIsBound(connection);
     FeatureDb.InvRow item = inventoryRow(connection, owner, instance, hasExpireTime);
     long uid = StockIdentity.owned(connection, owner, instance);
     byte[] nativeBytes = nativeEncoding(connection, item, hasExpireTime);
     rejectReferenced(connection, instance, uid);
-    String selectFields = hasExpireTime ? FIELDS : LEGACY_SELECT_FIELDS;
-    String insert = "INSERT INTO p14_salvage_recovery(uid,fee,native_bytes," + FIELDS
-        + ") SELECT ?,?,?," + selectFields + " FROM character_inventory WHERE id=? AND character_id=? AND "
+    String baseSelect = hasExpireTime ? FIELDS : LEGACY_SELECT_FIELDS;
+    String boundSelect = hasIsBound ? ",COALESCE(is_bound,0)" : ",0";
+    String insert = "INSERT INTO p14_salvage_recovery(uid,fee,native_bytes," + FIELDS + ",is_bound"
+        + ") SELECT ?,?,?," + baseSelect + boundSelect + " FROM character_inventory WHERE id=? AND character_id=? AND "
         + "((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?";
     requireOne(EconomyTransaction.change(connection, insert, uid, fee, nativeBytes, instance, owner, uid));
     long ticket = EconomyTransaction.lastId(connection);
@@ -284,7 +303,8 @@ final class SalvageVaultSnapshot {
   }
 
   static Ticket stored(Connection connection, long owner, long ticket) throws SQLException {
-    String sql = "SELECT uid,fee,id,slot_index,tab,item_row_id,item_id,option_choice,native_bytes "
+    ensureBoundColumn(connection);
+    String sql = "SELECT uid,fee,id,slot_index,tab,item_row_id,item_id,option_choice,native_bytes,is_bound "
         + "FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
     try (var read = connection.prepareStatement(sql)) {
       read.setLong(1, ticket);
@@ -295,14 +315,15 @@ final class SalvageVaultSnapshot {
         }
         var item = new FeatureDb.InvRow(row.getLong(3), row.getInt(4), row.getInt(5),
             row.getLong(6), row.getString(7), 1, false, row.getString(8));
-        return new Ticket(ticket, owner, row.getLong(1), row.getInt(2), item, row.getBytes(9));
+        return new Ticket(
+            ticket, owner, row.getLong(1), row.getInt(2), item, row.getBytes(9), row.getInt(10));
       }
     }
   }
 
   static void checkDestination(Connection connection, Ticket stored) throws Exception {
     var item = stored.item();
-    StockIdentity.verify(connection, stored.uid(), 0);
+    StockIdentity.verify(connection, stored.uid(), 1);
     rejectReferenced(connection, item.id(), stored.uid());
     if (item.slot() < 0 || item.slot() >= InventoryCapacityDao.capacity(connection, stored.owner(), item.tab())
         || count(connection, "SELECT count(*) FROM character_inventory WHERE id=?", item.id()) != 0
@@ -322,8 +343,15 @@ final class SalvageVaultSnapshot {
   }
 
   static void restore(Connection connection, Ticket stored) throws SQLException {
+    ensureBoundColumn(connection);
     boolean hasExpireTime = hasExpireTime(connection);
-    String restoreFields = hasExpireTime ? FIELDS : LEGACY_FIELDS;
+    boolean hasIsBound = hasIsBound(connection);
+    if (!hasIsBound && stored.bound() != 0) {
+      throw new IllegalStateException(
+          "Cannot restore bound recovery item: character_inventory.is_bound column is missing");
+    }
+    String baseFields = hasExpireTime ? FIELDS : LEGACY_FIELDS;
+    String restoreFields = hasIsBound ? baseFields + ",is_bound" : baseFields;
     String insert = "INSERT INTO character_inventory(" + restoreFields + ") SELECT " + restoreFields
         + " FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
     requireOne(EconomyTransaction.change(connection, insert, stored.id(), stored.owner()));
@@ -334,7 +362,14 @@ final class SalvageVaultSnapshot {
     restorePity(connection, stored);
     restoreEnchants(connection, stored);
     restoreSockets(connection, stored);
-    StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
+    StockIdentity.verify(connection, stored.uid(), 2);
+    if (count(connection, """
+        SELECT count(*) FROM character_inventory
+        WHERE character_id=? AND id=? AND stack_count=1 AND item_id=?
+          AND COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)),0),id)=?
+        """, stored.owner(), stored.item().id(), stored.item().itemId(), stored.uid()) != 1) {
+      throw new IllegalArgumentException("Restored recovery item identity diverged");
+    }
     if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item(), hasExpireTime))) {
       throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
     }
@@ -520,15 +555,11 @@ final class SalvageVaultSnapshot {
   }
 
   static boolean hasExpireTime(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement();
-        var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
-      while (rows.next()) {
-        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return TradeModels.columnExists(connection, "character_inventory", "expire_time");
+  }
+
+  static boolean hasIsBound(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "is_bound");
   }
 
   static long count(Connection connection, String sql, Object... args) throws SQLException {
