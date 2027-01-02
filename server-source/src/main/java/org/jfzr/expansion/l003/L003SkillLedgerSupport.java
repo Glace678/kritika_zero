@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.ClassSkillDao;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Reason;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Rejected;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Request;
@@ -236,10 +237,10 @@ final class L003SkillLedgerSupport {
                 + " WHERE s.Id=sp.skill_id ORDER BY s.row_id LIMIT 1), 0)"
             : "0";
     String sql =
-        "SELECT sp.id, sp.old_level, sp.new_level, sp.sp_cost, "
+        "SELECT sp.id, sp.skill_id, sp.old_level, sp.new_level, sp.sp_cost, "
             + apExpr
             + " FROM character_skill_spending sp"
-            + " WHERE sp.character_id=? AND sp.id>? AND sp.skill_id NOT LIKE 'RoleSkill_%'"
+            + " WHERE sp.character_id=? AND sp.id>?"
             + " ORDER BY sp.id";
     int spRefund = 0;
     int apRefund = 0;
@@ -250,10 +251,14 @@ final class L003SkillLedgerSupport {
       try (ResultSet rows = ps.executeQuery()) {
         while (rows.next()) {
           highId = Math.max(highId, rows.getLong(1));
-          int oldLevel = rows.getInt(2);
-          int newLevel = rows.getInt(3);
-          int spCost = rows.getInt(4);
-          int apPerLevel = rows.getInt(5);
+          String skillId = rows.getString(2);
+          if (ClassSkillDao.isSystemSkill(skillId)) {
+            continue;
+          }
+          int oldLevel = rows.getInt(3);
+          int newLevel = rows.getInt(4);
+          int spCost = rows.getInt(5);
+          int apPerLevel = rows.getInt(6);
           if (oldLevel < 0 || newLevel < oldLevel || spCost < 0 || apPerLevel < 0) {
             throw new IllegalStateException("Corrupt character_skill_spending row");
           }

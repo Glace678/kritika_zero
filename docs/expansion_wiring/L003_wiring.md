@@ -134,6 +134,7 @@ java -Xmx256m \
 - `server-source/src/main/java/org/jfzr/expansion/l003/L003SkillLedgerSupport.java`
 - `server-source/src/main/java/org/jfzr/expansion/l003/L003SkillStateSupport.java`
 - `server-source/src/test/java/org/jfzr/expansion/L003SkillRefundAndConcurrencyTest.java`
+- `server-source/src/test/java/org/jfzr/expansion/L003SystemSkillPreservationTest.java`
 
 ## 2. 上游接入方式（转职券 / 跨职切换服务）
 
@@ -173,7 +174,7 @@ L003SkillMigrationEngine.Result result = migrationEngine.migrate(request);
 3. **删除旧技能前** 读取 `last_id = COALESCE(character_skill_reset_mark.last_id, 0)`：
    - 汇总 `character_skill_spending (id > last_id)` 的 `SUM(sp_cost)` 写回 `character_progression.skill_points`。
    - 联表 `Skill` 按 `(new_level - old_level) * SkillDetailInfo_AwakeningPointToLearn` 汇总 `refundAp`，若 `> 0` 调用公开方法 `AwakeningProgressionDao.addAwakeningPoints(conn, cid, refundAp)`。
-4. 剥离非 `RoleSkill_%` 旧技能行，同步清理 `character_skill`、`character_protocol_skill`、`character_skill_event`，并清理 `character_item_quick_slot` 中与新职业默认快捷栏冲突或背包已不存在的失效条目。
+4. 基于 `ClassSkillDao.isSystemSkill` 精确过滤并按 `skill_id` 批量剥离非系统旧技能，同步清理 `character_skill`、`character_protocol_skill`、`character_skill_event`（保留 `RoleSkill_*`、`BurstCharge`、`NormalAtkMastery`、`NonOvercomeMastery`，且账本反算同步对齐该判定），并清理 `character_item_quick_slot` 中与新职业默认快捷栏冲突或背包已不存在的失效条目。
 5. 执行 CAS `UPDATE game_character SET class_id=?, updated_at=? WHERE id=? AND class_id=?`（断言影响行数 == 1），并向 `character_class_change` 插入唯一 `l003:voucher:<uid>`，借既有 `skill_reset_on_promotion` 触发器原子推进 `character_skill_reset_mark.last_id`（并读回校验水位线已推进）。
 6. 写入新职业默认/初始技能（合并 `promotion_default_skill`、`ClassInfo.InitialSkills`、`ClassInfo.DefaultSkills` 与 `promotion_default_quick_slot`），调用 `SkillGrowthDao.synchronize(conn, cid)` 与 `SkillInstanceDao.value(conn, cid, skillId, level)` 补齐免费自动成长被动与协议 OID/事件。
 7. 提交事务；任一步骤抛出异常均由 `WriteTxn.close()` 自动整笔回滚。
@@ -190,8 +191,10 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 CP="server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')"
 javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java -cp "$CP" -d /tmp/tc \
   server-source/src/test/java/org/jfzr/expansion/L003SkillRefundAndConcurrencyTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L003SystemSkillPreservationTest.java \
   server-source/src/test/java/org/jfzr/feature/SkillRefundLedgerRegression.java \
   server-source/src/test/java/org/jfzr/data/dao/AwakeningAndSecondPromotionRegression.java
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/tc:$CP" org.jfzr.expansion.L003SystemSkillPreservationTest
 LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/tc:$CP" org.jfzr.expansion.L003SkillRefundAndConcurrencyTest
 LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/tc:$CP" org.jfzr.feature.SkillRefundLedgerRegression /tmp/l003_verify_refund.db
 LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/tc:$CP" org.jfzr.data.dao.AwakeningAndSecondPromotionRegression
