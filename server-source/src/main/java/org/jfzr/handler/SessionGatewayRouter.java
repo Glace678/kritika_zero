@@ -46,7 +46,7 @@ final class SessionGatewayRouter {
   static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.positioned("gateway.switch", SessionGatewayRouter::requestChannel, OP_REQUEST_SWITCH_CHANNEL);
     index.positioned("gateway.selection",
-        (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p, () -> detachCharacterRuntime(h, s)),
+        SessionGatewayRouter::handleGatewaySelection,
         OP_GATEWAY_SELECTION_D102, OP_GATEWAY_SELECTION_F707);
     index.game("gateway.enter", SessionGatewayRouter::onSwitchChannel, OP_SWITCH_CHANNEL);
     index.game("gateway.list", SessionGatewayRouter::onListPlayers, OP_LIST_PLAYERS);
@@ -56,7 +56,7 @@ final class SessionGatewayRouter {
     index.game("gateway.delete", CharacterLifecycle::onDeletePlayer, OP_DELETE_PLAYER);
     index.game("gateway.clock", SessionGatewayRouter::onRequestServerTime, OP_REQUEST_SERVER_TIME);
     index.game("gateway.confirm", SessionGatewayRouter::onSecondPassword, OP_SECOND_PASSWORD);
-    index.game("gateway.command", (h, s, p) -> h.ctx.loginFrames().clearInputCommandReset(s, p), OP_GATEWAY_COMMAND);
+    index.game("gateway.command", SessionGatewayRouter::handleGatewayCommand, OP_GATEWAY_COMMAND);
     index.game("gateway.logoff", SessionGatewayRouter::onLogOff, OP_LOGOFF);
   }
 
@@ -87,12 +87,19 @@ final class SessionGatewayRouter {
     game.onDisconnect(clientSession);
   }
 
-  static void onGatewaySelection(GameHandler game, Session clientSession, Packet packet) {
-    if (packet.opcode() == OP_GATEWAY_SELECTION_D102
-        && (packet.bodyLength() == 0 || packet.bodyLength() == 3)) {
-      game.partyService.onCharacterUnbind(clientSession);
+  static void handleGatewaySelection(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "gatewaySelection")) {
+      return;
     }
-    SessionSelectionSync.onPacket(game.ctx, clientSession, packet);
+    SessionSelectionSync.onPacket(
+        game.ctx, clientSession, packet, () -> detachCharacterRuntime(game, clientSession));
+  }
+
+  static void handleGatewayCommand(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "gatewayCommand")) {
+      return;
+    }
+    game.ctx.loginFrames().clearInputCommandReset(clientSession, packet);
   }
 
   private static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
