@@ -30,6 +30,7 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
     total += testFivePercentTaxAndRounding();
     total += testFullWalletCurrencyMailFallback();
     total += testFullBagCancelItemMailFallback();
+    total += testPossessionLimitCancelItemMailFallback();
     total += testExpiredItemMailSettlementAndLiquidation();
     total += testConcurrentBuyAndCancelMutex();
     System.out.printf("PASS AuctionEscrowTaxAndMailFallbackRegression checks=%d%n", total);
@@ -163,6 +164,8 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
       fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "p9_trades 挂单配额立即释放");
       fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0L, "托管记录立即清空");
       long mailId = fx.value("SELECT mail_id FROM mail_attachments WHERE item_uid=73001 AND state='HELD'");
+      fx.check(StockIdentity.countActiveCustody(fx.observer, 73001L) == 1L,
+          "满包撤单转邮后 7 表活跃持有计数应为 1");
       fx.check(fx.value("SELECT stack_count FROM mail_attachments WHERE mail_id=? AND item_uid=73001", mailId) == 5L,
           "邮件附件应保留原 UID 与数量 5");
       fx.check(fx.value("SELECT count(*) FROM mail_currency_meta WHERE mail_id=? AND mail_kind='AUCTION'", mailId) == 1L,
@@ -201,6 +204,39 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
         }
         fx.check(rejectedReplay, "已领取撤单物品邮件重放 bookedEscrow 应被拒绝");
       }
+      assertBalancedJournal(fx);
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testPossessionLimitCancelItemMailFallback() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.exec("UPDATE ItemInfo SET MaxPossessionLimit=6 WHERE row_id=1");
+      fx.insert(1, 3, 0, 73101L, 1, 5);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 200L, 0, 5) == 0, "持有上限用例挂牌 5 个材料成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+
+      // 材料页签仍有 31 个空位，但背包已持有 3 个，撤回 5 个将超出 MaxPossessionLimit=6
+      fx.insert(1, 3, 1, 73102L, 1, 3);
+      fx.check(fx.market(fx.marketA, 0x9E6C, -oid) == 0, "触及持有上限撤单应成功并走邮件兜底");
+      fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "触及持有上限撤单后 p9_trades 应立即释放");
+      fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0L, "触及持有上限撤单后托管记录应清空");
+      long mailId = fx.value("SELECT mail_id FROM mail_attachments WHERE item_uid=73101 AND state='HELD'");
+      fx.check(mailId > 0L, "触及持有上限撤单应生成 HELD 邮件附件");
+      fx.check(StockIdentity.countActiveCustody(fx.observer, 73101L) == 1L,
+          "触及持有上限撤单转邮后 7 表活跃持有计数应为 1");
+      fx.check(fx.value("SELECT stack_count FROM mail_attachments WHERE mail_id=? AND item_uid=73101", mailId) == 5L,
+          "触及持有上限撤单邮件附件数量应为 5");
+
+      // 腾出持有上限额度后可正常领邮恢复至背包
+      fx.exec("DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=1");
+      var claim = new MailService(fx.db).claim(1L, mailId);
+      fx.check(claim.grants().size() == 1 && claim.grants().getFirst().added() == 5, "释放上限后领取撤单邮件应恢复 5 个材料");
+      StockIdentity.assertStack(fx.observer, 1L, 73101L, LedgerFixture.MATERIAL, 5);
+      fx.check(StockIdentity.countActiveCustody(fx.observer, 73101L) == 1L,
+          "领邮恢复背包后 7 表活跃持有计数仍应为 1");
       assertBalancedJournal(fx);
       fx.audit();
       return fx.checks();
