@@ -599,12 +599,12 @@ final class StageProjectileContact {
       return;
     }
     long owner = clientSession.characterId();
-    Map<String, Double> tuningSnapshot = org.jfzr.admin.ServerTuning.snapshot(room.combatDb);
-    var policy = FairPlayReportBridge.policyFromSnapshot(tuningSnapshot);
     String remoteIp = extractRemoteIp(clientSession);
     org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision = null;
     boolean shouldKick = false;
     try {
+      Map<String, Double> tuningSnapshot = org.jfzr.admin.ServerTuning.snapshot(room.combatDb);
+      var policy = FairPlayReportBridge.policyFromSnapshot(tuningSnapshot);
       var scorer =
           org.jfzr.fairplay.FairPlayRiskRegistry.engineFor(
               room.combatDb, clientSession.account(), owner, policy);
