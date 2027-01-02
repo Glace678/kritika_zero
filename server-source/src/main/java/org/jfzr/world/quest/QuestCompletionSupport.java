@@ -50,6 +50,9 @@ public final class QuestCompletionSupport {
     if ("EnhanceItems".equals(name)) {
       return meaningful(field) && QuestEnhancementObjective.read(rule) == null ? name : "";
     }
+    if ("Items".equals(name)) {
+      return hasInvalidItems(field) ? name : "";
+    }
     if ("NpcConditions".equals(name)) {
       return unsupportedNpcConditions(rule, field);
     }
@@ -121,6 +124,12 @@ public final class QuestCompletionSupport {
   private static String unsupportedStageValue(QuestRulesDao.Value stageValue) {
     for (QuestRulesDao.Value field : stageValue.children()) {
       String name = field.name();
+      if ("Multikills".equals(name) || "Chains".equals(name)) {
+        if (hasInvalidPositiveIntPairs(field)) {
+          return name;
+        }
+        continue;
+      }
       if ("GotHitBySpecificNpcs".equals(name)) {
         if (hasSpecificNpcHitCondition(field)) {
           return name;
@@ -134,14 +143,71 @@ public final class QuestCompletionSupport {
     return "";
   }
 
+  private static boolean hasInvalidItems(QuestRulesDao.Value items) {
+    for (QuestRulesDao.Value child : items.children()) {
+      String key = child.value("key");
+      if (!"pair".equals(child.type())
+          || key.isBlank()
+          || key.indexOf(0) >= 0
+          || !isPositiveInt(child.value("value"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasInvalidPositiveIntPairs(QuestRulesDao.Value mapField) {
+    for (QuestRulesDao.Value child : mapField.children()) {
+      if (!"pair".equals(child.type())
+          || !isPositiveInt(child.value("key"))
+          || !isPositiveInt(child.value("value"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static boolean hasSpecificNpcHitCondition(QuestRulesDao.Value gotHit) {
     for (QuestRulesDao.Value condition : gotHit.children()) {
       boolean globalCap = condition.value("Type").equalsIgnoreCase("NONE")
-          && condition.value("Key").isBlank();
+          && condition.value("Key").isBlank()
+          && isPositiveInt(condition.value("GotHitCount"))
+          && !hasUnexpectedHitField(condition);
       if (!globalCap) {
         return true;
       }
     }
     return false;
+  }
+
+  private static boolean hasUnexpectedHitField(QuestRulesDao.Value condition) {
+    for (QuestRulesDao.Value child : condition.children()) {
+      String name = child.name();
+      if ("Type".equals(name) || "Key".equals(name) || "GotHitCount".equals(name)) {
+        continue;
+      }
+      if (meaningful(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isPositiveInt(String raw) {
+    if (raw == null || raw.isEmpty()) {
+      return false;
+    }
+    long value = 0L;
+    for (int i = 0; i < raw.length(); i++) {
+      char ch = raw.charAt(i);
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      value = value * 10L + (ch - '0');
+      if (value > Integer.MAX_VALUE) {
+        return false;
+      }
+    }
+    return value > 0L;
   }
 }
