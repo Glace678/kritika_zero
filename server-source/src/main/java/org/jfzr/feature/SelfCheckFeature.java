@@ -13,7 +13,6 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 
 public final class SelfCheckFeature {
-  private static final long TEST_CHAR = -999001L;
   private static final long TEST_ACC = -999001L;
   private int pass;
   private int fail;
