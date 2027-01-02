@@ -41,12 +41,10 @@ final class FeatureCatalogRequests {
 
   boolean onSmartShopRequest(
       Session clientSession, Packet packet, int onSmartShopRequestIndex) {
-    List entries = this.buildElements(this.db.productsFeatured(FeatureConfig.SHOP_LIST_LIMIT, 0));
+    List<CashProductCodec.Element> entries =
+        this.buildElements(this.db.productsFeatured(FeatureConfig.SHOP_LIST_LIMIT, 0));
     byte[] newProductList = CashProductCodec.newProductList(0, entries, this.db.countFeatured());
     int number = FeatureConfig.SMART_REPLY_OP;
-    if (onSmartShopRequestIndex == 60597) {
-      number = FeatureConfig.SMART_REPLY_OP;
-    }
 
     this.ctx.sendPacket(clientSession, new Packet(number, newProductList));
     log.info(
@@ -62,10 +60,10 @@ final class FeatureCatalogRequests {
   }
 
   void onRequestNewList(Session clientSession, Packet packet) {
-    List entries = this.buildElements(this.db.productsNew(FeatureConfig.SHOP_LIST_LIMIT, 0));
+    List<CashProductCodec.Element> entries =
+        this.buildElements(this.db.productsNew(FeatureConfig.SHOP_LIST_LIMIT, 0));
 
-    for (CashProductCodec.Element element :
-        (java.lang.Iterable<CashProductCodec.Element>) (java.lang.Iterable<?>) (entries)) {
+    for (CashProductCodec.Element element : entries) {
       element.productTag = 4;
     }
 
@@ -93,7 +91,7 @@ final class FeatureCatalogRequests {
       for (int currentNumber : this.db.allCategoryIds()) {
         String categoryName = this.db.categoryName(currentNumber);
         if (categoryName != null) {
-          List currentEntries =
+          List<CashProductCodec.Element> currentEntries =
               this.buildElements(this.db.productsByCategoryId(currentNumber, 9, true, 0));
           byte[] productList =
               CashProductCodec.productList(
@@ -111,7 +109,7 @@ final class FeatureCatalogRequests {
   }
 
   private List<CashProductCodec.Element> buildElements(List<FeatureDb.Product> productList) {
-    ArrayList entries = new ArrayList();
+    List<CashProductCodec.Element> entries = new ArrayList<>();
 
     for (FeatureDb.Product currentProduct : productList) {
       CashProductCodec.Element element = new CashProductCodec.Element();
@@ -185,21 +183,8 @@ final class FeatureCatalogRequests {
     byte[] payload;
     String text = number > 0 ? this.db.categoryName(number) : null;
     List<FeatureDb.Product> pageProducts = catalogPageProducts(number, number2, offset, text);
-    List entries = this.buildElements(pageProducts);
-    String currentText = "ALL_ITEM";
-    if (number > 0) {
-      String categoryName = this.db.categoryName(number);
-      if (categoryName != null) {
-        currentText = categoryName;
-      }
-    }
-
-    if (number > 0) {
-      String currentCategoryName = this.db.categoryName(number);
-      if (currentCategoryName != null) {
-        currentText = currentCategoryName;
-      }
-    }
+    List<CashProductCodec.Element> entries = this.buildElements(pageProducts);
+    String currentText = text != null ? text : "ALL_ITEM";
 
     int number4 = number == 601 ? this.db.countFeatured() : this.db.countByCategoryId(number);
     boolean enabled = number3 != 64256;
