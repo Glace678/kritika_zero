@@ -16,7 +16,6 @@ public final class InventoryActionCodec {
   public static final int SORT_RESULT = 17233;
   public static final int REMOVE_REQUEST = 51357;
   public static final int REMOVE_RESULT = 64462;
-  private static final int DROP_REASON = 2;
 
   private InventoryActionCodec() {}
 

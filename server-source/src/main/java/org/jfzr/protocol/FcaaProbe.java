@@ -7,8 +7,6 @@
 package org.jfzr.protocol;
 
 public final class FcaaProbe {
-  private static final int PAYLOAD_LEN = 6;
-
   private FcaaProbe() {}
 
   public static byte[] build() {

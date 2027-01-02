@@ -18,7 +18,6 @@ public final class StageSettlementCodec {
   public static final int REWARD = OpcodeHash.hash16("dfaaf8a1f9b84f14172a64c8eb308760");
   public static final int REQUEST = 6941;
   public static final int CARD_COUNT = 4;
-  private static final int ARRAY = 14652;
 
   private StageSettlementCodec() {}
 

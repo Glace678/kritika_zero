@@ -19,7 +19,6 @@ import java.util.Map.Entry;
 public final class StatusBundleCodec {
   public static final int OPCODE = 8730;
   public static final int STATUS_BUNDLE_FIELD = 18230;
-  private static final int ASSOCIATIVE_ARRAY = 52878;
 
   private StatusBundleCodec() {}
 
