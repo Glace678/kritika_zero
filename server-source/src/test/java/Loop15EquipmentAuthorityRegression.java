@@ -428,6 +428,202 @@ public final class Loop15EquipmentAuthorityRegression {
     System.out.println("PASS: minimal schema graceful degradation");
   }
 
+  private static void verifyInv5PartConditionAndIdentifyAdmission(
+      Path tempDir, Path resourceRoot) throws Exception {
+    Path dbPath = tempDir.resolve("inv5-admission-filter.db");
+    try (Database db = openSoloDb(dbPath)) {
+      seedFullSchema(db);
+      attachDummyCatalog(db);
+      exec(
+          db,
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_EquipPart TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN StatusCondition_key TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Identified TEXT",
+          "ALTER TABLE character_inventory ADD COLUMN option_choice TEXT",
+          "INSERT INTO item_detail VALUES"
+              + "(201,'UNID_SWORD',30,'RARE',120.0,NULL),"
+              + "(202,'EXEMPT_TRUE_RING',30,'RARE',NULL,NULL),"
+              + "(203,'EXEMPT_NULL_NECK',30,'RARE',NULL,NULL),"
+              + "(204,'EXEMPT_BLANK_HEAD',30,'RARE',NULL,NULL),"
+              + "(205,'WRONG_SLOT_SWORD',30,'RARE',200.0,NULL),"
+              + "(206,'COND_LOCKED_SWORD',30,'RARE',180.0,NULL),"
+              + "(207,'VALID_SWORD',30,'RARE',150.0,NULL)",
+          "INSERT INTO weapon_display_config VALUES"
+              + "(201,160.0),(205,260.0),(206,240.0),(207,210.0)",
+          "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_Status_key,EquipInfo_Status_value,"
+              + "EquipInfo_BaseStatusId,EquipInfo_MaxDurability,EquipInfo_EquipCategory,"
+              + "EquipInfo_LimitLevel,EquipInfo_EquipPart,StatusCondition_key,EquipInfo_Identified)"
+              + " VALUES"
+              + "(201,'UNID_SWORD',NULL,'Strength','40.0',NULL,100.0,'SWORD','(1,70)',"
+              + "'MAIN_WEAPON','','False'),"
+              + "(202,'EXEMPT_TRUE_RING',NULL,'CriticalRating','15.0',NULL,100.0,'RING_CAT',"
+              + "'(1,70)','FINGER','','True'),"
+              + "(203,'EXEMPT_NULL_NECK',NULL,'CriticalRating','10.0',NULL,100.0,'RING_CAT',"
+              + "'(1,70)','NECK',NULL,NULL),"
+              + "(204,'EXEMPT_BLANK_HEAD',NULL,'Strength','12.0',NULL,100.0,'HELM','(1,70)',"
+              + "'HEAD','   ',''),"
+              + "(205,'WRONG_SLOT_SWORD',NULL,'Strength','50.0',NULL,100.0,'SWORD','(1,70)',"
+              + "'MAIN_WEAPON','','True'),"
+              + "(206,'COND_LOCKED_SWORD',NULL,'Strength','60.0',NULL,100.0,'SWORD','(1,70)',"
+              + "'MAIN_WEAPON','QUEST_LOCK','True'),"
+              + "(207,'VALID_SWORD',NULL,'Strength','35.0',NULL,100.0,'SWORD','(1,70)',"
+              + "'MAIN_WEAPON','','True')");
+
+      EquipmentDao eqDao = new EquipmentDao(db, resourceRoot.toString());
+      PlayerStatusCalculator calc = new PlayerStatusCalculator(db, resourceRoot.toString());
+
+      Map<String, Double> baseStats = calc.calculate("DEFAULT", 30, eqDao.snapshot(1L)).values();
+      double baseAtk = baseStats.getOrDefault("AttackPower", 0.0);
+      double baseStr = baseStats.getOrDefault("Strength", 0.0);
+      double baseCrit = baseStats.getOrDefault("CriticalRating", 0.0);
+
+      // 1) Unidentified weapon (EquipInfo_Identified='False', option_choice='' / NULL) is filtered.
+      exec(
+          db,
+          "INSERT INTO character_inventory VALUES"
+              + "(2001,1,4,-1,0,5001,0,'UNID_SWORD',201,'RARE',100.0,1,1,0,NULL,'')",
+          "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',201,2001,'test')",
+          "UPDATE p3_status_revision SET revision=2 WHERE character_id=1");
+      EquipmentSnapshot snapUnidEmpty = eqDao.snapshot(1L);
+      check(snapUnidEmpty.items().isEmpty(),
+          "INV-5.1: unidentified weapon with empty option_choice must be filtered");
+      double atkUnidEmpty = calc.calculate("DEFAULT", 30, snapUnidEmpty)
+          .values().getOrDefault("AttackPower", 0.0);
+      check(Math.abs(atkUnidEmpty - baseAtk) < 1e-6,
+          "INV-5.1: unidentified weapon must add 0.0 AttackPower, got " + (atkUnidEmpty - baseAtk));
+
+      exec(
+          db,
+          "UPDATE character_inventory SET option_choice=NULL WHERE id=2001",
+          "UPDATE p3_status_revision SET revision=3 WHERE character_id=1");
+      EquipmentSnapshot snapUnidNull = eqDao.snapshot(1L);
+      check(snapUnidNull.items().isEmpty(),
+          "INV-5.1: unidentified weapon with NULL option_choice must be filtered");
+      double atkUnidNull = calc.calculate("DEFAULT", 30, snapUnidNull)
+          .values().getOrDefault("AttackPower", 0.0);
+      check(Math.abs(atkUnidNull - baseAtk) < 1e-6,
+          "INV-5.1: unidentified weapon (NULL option_choice) must add 0.0 AttackPower, got "
+              + (atkUnidNull - baseAtk));
+
+      // 2) Identifying the same weapon admits it; True / NULL / blank EquipInfo_Identified load without marker.
+      exec(
+          db,
+          "UPDATE character_inventory SET option_choice='p3:SDB-identify' WHERE id=2001",
+          "INSERT INTO character_inventory VALUES"
+              + "(2002,1,4,-1,0,5002,0,'EXEMPT_TRUE_RING',202,'RARE',100.0,1,1,0,NULL,''),"
+              + "(2003,1,4,-1,0,5003,0,'EXEMPT_NULL_NECK',203,'RARE',100.0,1,1,0,NULL,NULL),"
+              + "(2004,1,4,-1,0,5004,0,'EXEMPT_BLANK_HEAD',204,'RARE',100.0,1,1,0,NULL,'')",
+          "INSERT INTO character_equipment VALUES"
+              + "(1,'FINGER',202,2002,'test'),"
+              + "(1,'NECK',203,2003,'test'),"
+              + "(1,'HEAD',204,2004,'test')",
+          "UPDATE p3_status_revision SET revision=4 WHERE character_id=1");
+      EquipmentSnapshot snapIdentified = eqDao.snapshot(1L);
+      check(snapIdentified.items().size() == 4,
+          "INV-5.2: identified weapon + True/NULL/blank exempt items must all load, got "
+              + snapIdentified.items().size());
+      EquipmentSnapshot.Item loadedWeapon = snapIdentified.items().stream()
+          .filter(it -> "MAIN_WEAPON".equals(it.slot()))
+          .findFirst()
+          .orElseThrow(() -> new AssertionError("INV-5.2: MAIN_WEAPON missing after identification"));
+      check(loadedWeapon.panelAttackPower() != null
+              && Math.abs(loadedWeapon.panelAttackPower() - 160.0) < 1e-6,
+          "INV-5.2: identified weapon panelAttackPower must be 160.0, got "
+              + loadedWeapon.panelAttackPower());
+      Map<String, Double> statsIdentified = calc.calculate("DEFAULT", 30, snapIdentified).values();
+      check(Math.abs((statsIdentified.getOrDefault("AttackPower", 0.0) - baseAtk) - 160.0) < 1e-6,
+          "INV-5.2: identified weapon must add +160.0 AttackPower (panel_attack_power), got "
+              + (statsIdentified.getOrDefault("AttackPower", 0.0) - baseAtk));
+      check(Math.abs((statsIdentified.getOrDefault("Strength", 0.0) - baseStr) - 52.0) < 1e-6,
+          "INV-5.2: identified weapon + blank-flag head must add +52.0 Strength, got "
+              + (statsIdentified.getOrDefault("Strength", 0.0) - baseStr));
+      check(Math.abs((statsIdentified.getOrDefault("CriticalRating", 0.0) - baseCrit) - 25.0) < 1e-6,
+          "INV-5.2: True/NULL exempt accessories must add +25.0 CriticalRating, got "
+              + (statsIdentified.getOrDefault("CriticalRating", 0.0) - baseCrit));
+
+      // 3) Main weapon mounted in wrong slots (FINGER / EAR) is filtered and does not stack dual-weapon attack.
+      exec(
+          db,
+          "DELETE FROM character_equipment WHERE character_id=1",
+          "DELETE FROM character_inventory WHERE character_id=1",
+          "INSERT INTO character_inventory VALUES"
+              + "(2010,1,4,-1,0,5010,0,'VALID_SWORD',207,'RARE',100.0,1,1,0,NULL,''),"
+              + "(2011,1,4,-1,0,5011,0,'WRONG_SLOT_SWORD',205,'RARE',100.0,1,1,0,NULL,''),"
+              + "(2012,1,4,-1,0,5012,0,'WRONG_SLOT_SWORD',205,'RARE',100.0,1,1,0,NULL,'')",
+          "INSERT INTO character_equipment VALUES"
+              + "(1,'MAIN_WEAPON',207,2010,'test'),"
+              + "(1,'FINGER',205,2011,'test'),"
+              + "(1,'EAR',205,2012,'test')",
+          "UPDATE p3_status_revision SET revision=5 WHERE character_id=1");
+      EquipmentSnapshot snapWrongSlot = eqDao.snapshot(1L);
+      check(snapWrongSlot.items().size() == 1
+              && "MAIN_WEAPON".equals(snapWrongSlot.items().get(0).slot())
+              && snapWrongSlot.items().get(0).inventoryId() == 2010L,
+          "INV-5.3: weapons mounted in FINGER/EAR must be filtered, got "
+              + snapWrongSlot.items().stream().map(EquipmentSnapshot.Item::slot).toList());
+      double atkWrongSlot = calc.calculate("DEFAULT", 30, snapWrongSlot)
+          .values().getOrDefault("AttackPower", 0.0);
+      check(Math.abs((atkWrongSlot - baseAtk) - 210.0) < 1e-6,
+          "INV-5.3: wrong-slot weapons must not stack AttackPower, got " + (atkWrongSlot - baseAtk));
+
+      // 4) Non-empty StatusCondition_key is filtered even when part and identification are valid.
+      exec(
+          db,
+          "DELETE FROM character_equipment WHERE character_id=1",
+          "DELETE FROM character_inventory WHERE character_id=1",
+          "INSERT INTO character_inventory VALUES"
+              + "(2020,1,4,-1,0,5020,0,'COND_LOCKED_SWORD',206,'RARE',100.0,1,1,0,NULL,'')",
+          "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',206,2020,'test')",
+          "UPDATE p3_status_revision SET revision=6 WHERE character_id=1");
+      EquipmentSnapshot snapCond = eqDao.snapshot(1L);
+      check(snapCond.items().isEmpty(),
+          "INV-5.4: item with non-empty StatusCondition_key must be filtered");
+      double atkCond = calc.calculate("DEFAULT", 30, snapCond)
+          .values().getOrDefault("AttackPower", 0.0);
+      check(Math.abs(atkCond - baseAtk) < 1e-6,
+          "INV-5.4: status-conditioned weapon must add 0.0 AttackPower, got " + (atkCond - baseAtk));
+
+      // 5) Same instance_id in lexicographically earlier illegal slot EAR and legal MAIN_WEAPON keeps MAIN_WEAPON.
+      exec(
+          db,
+          "DELETE FROM character_equipment WHERE character_id=1",
+          "DELETE FROM character_inventory WHERE character_id=1",
+          "INSERT INTO character_inventory VALUES"
+              + "(2030,1,4,-1,0,5030,9,'VALID_SWORD',207,'RARE',100.0,1,1,0,NULL,'')",
+          "INSERT INTO character_equipment VALUES"
+              + "(1,'EAR',207,2030,'test'),"
+              + "(1,'MAIN_WEAPON',207,2030,'test')",
+          "UPDATE p3_status_revision SET revision=7 WHERE character_id=1");
+      EquipmentSnapshot snapSameInstance = eqDao.snapshot(1L);
+      check(snapSameInstance.items().size() == 1
+              && "MAIN_WEAPON".equals(snapSameInstance.items().get(0).slot())
+              && snapSameInstance.items().get(0).inventoryId() == 2030L,
+          "INV-5.5: illegal EAR row must be filtered before instance_id dedup so MAIN_WEAPON survives, got "
+              + snapSameInstance.items().stream().map(EquipmentSnapshot.Item::slot).toList());
+
+      // 6) Distinct instance_ids sharing nonzero 64-bit itemSerial in EAR (illegal) and MAIN_WEAPON (legal) keeps MAIN_WEAPON.
+      exec(
+          db,
+          "DELETE FROM character_equipment WHERE character_id=1",
+          "DELETE FROM character_inventory WHERE character_id=1",
+          "INSERT INTO character_inventory VALUES"
+              + "(2040,1,4,-1,0,6040,77,'VALID_SWORD',207,'RARE',100.0,1,1,0,NULL,''),"
+              + "(2041,1,4,-1,0,6040,77,'VALID_SWORD',207,'RARE',100.0,1,1,0,NULL,'')",
+          "INSERT INTO character_equipment VALUES"
+              + "(1,'EAR',207,2040,'test'),"
+              + "(1,'MAIN_WEAPON',207,2041,'test')",
+          "UPDATE p3_status_revision SET revision=8 WHERE character_id=1");
+      EquipmentSnapshot snapSameSerial = eqDao.snapshot(1L);
+      check(snapSameSerial.items().size() == 1
+              && "MAIN_WEAPON".equals(snapSameSerial.items().get(0).slot())
+              && snapSameSerial.items().get(0).inventoryId() == 2041L,
+          "INV-5.6: illegal EAR row must be filtered before itemSerial dedup so MAIN_WEAPON survives, got "
+              + snapSameSerial.items().stream().map(EquipmentSnapshot.Item::slot).toList());
+    }
+    System.out.println(
+        "PASS: INV-5 equip part, status condition, identification admission and pre-dedup ordering");
+  }
+
   private static void deleteRecursively(Path root) throws Exception {
     if (!Files.exists(root)) {
       return;
@@ -449,6 +645,7 @@ public final class Loop15EquipmentAuthorityRegression {
       verifyInv2ZeroDurability(tempDir, resourceRoot);
       verifyInv3DuplicateUidAndSerial(tempDir, resourceRoot);
       verifyInv4SlotAndClassAdmission(tempDir, resourceRoot);
+      verifyInv5PartConditionAndIdentifyAdmission(tempDir, resourceRoot);
       verifyMinimalSchemaDegradation(tempDir, resourceRoot);
       System.out.println("ALL PASS: Loop15EquipmentAuthorityRegression");
     } finally {
