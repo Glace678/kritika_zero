@@ -346,9 +346,7 @@ public final class BuffTickScheduler implements AutoCloseable {
       }
       pruneEmptyActor(actorSerial, map);
     }
-    if (!changes.isEmpty()) {
-      emitBuffChanges(actorSerial, changes);
-    }
+    emitBuffChanges(actorSerial, changes);
     return changes.size();
   }
 
@@ -501,9 +499,7 @@ public final class BuffTickScheduler implements AutoCloseable {
       for (TickEffect effect : dispatch.effects()) {
         notifyHpDelta(effect);
       }
-      if (!dispatch.wireUpdates().isEmpty()) {
-        emitBuffChanges(dispatch.actorSerial(), dispatch.wireUpdates());
-      }
+      emitBuffChanges(dispatch.actorSerial(), dispatch.wireUpdates());
     }
     return List.copyOf(effects);
   }
