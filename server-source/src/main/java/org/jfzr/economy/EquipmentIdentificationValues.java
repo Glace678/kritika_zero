@@ -886,10 +886,11 @@ final class EquipmentIdentificationValues {
     var catalyst = findCatalyst(connection, owner, gear, details, null, null, catalystItemId);
     consumedOut.add(decrementRow(connection, owner, catalyst.before(), journal, opcode));
     var locked = lockOptionsAndConsume(
-        connection, owner, gear, details, existing, changeOptions, lockedIndicesOut, consumedOut);
+        connection, owner, gear, details, existing, changeOptions, journal, opcode,
+        lockedIndicesOut, consumedOut);
     if (!protectorId.isBlank()) {
       consumedOut.add(consumeEligibleItem(
-          connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, false, 0,
+          connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, journal, opcode,
           "Missing eligible reidentify protector"));
     }
     if (!evaluationId.isBlank()) {
@@ -929,6 +930,8 @@ final class EquipmentIdentificationValues {
       Base details,
       Map<String, Double> existing,
       Map<Integer, String> changeOptions,
+      boolean journal,
+      int opcode,
       List<Integer> lockedIndicesOut,
       List<RewardInventory.Removed> consumedOut)
       throws SQLException {
@@ -946,7 +949,7 @@ final class EquipmentIdentificationValues {
       String rawVal = entry.getValue();
       String lockItemId = target.getKey().equals(rawVal) ? null : rawVal;
       consumedOut.add(consumeEligibleItem(
-          connection, owner, gear, details, lockItemId, LOCK_EFFECTS, false, 0,
+          connection, owner, gear, details, lockItemId, LOCK_EFFECTS, journal, opcode,
           "Missing eligible reidentify lock stone"));
       locked.put(target.getKey(), target.getValue());
       lockedIndicesOut.add(idx);
