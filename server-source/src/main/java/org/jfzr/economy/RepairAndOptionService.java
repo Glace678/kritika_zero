@@ -290,7 +290,7 @@ public final class RepairAndOptionService {
   public Identification identify(long owner, long instance, Long catalyst, long seed)
       throws Exception {
     var ref = catalyst == null ? null : new CatalystRef(catalyst, null, null);
-    return identify(owner, instance, null, null, ref, seed, false);
+    return identify(owner, instance, null, null, ref, seed, 0xDAFF);
   }
 
   public Identification identify(long owner, long instance, String catalystItemId, long seed)
@@ -298,27 +298,33 @@ public final class RepairAndOptionService {
     if (catalystItemId == null || catalystItemId.isBlank()) {
       throw new IllegalArgumentException("Missing reforge catalyst itemId");
     }
-    return identify(owner, instance, null, null, new CatalystRef(null, null, catalystItemId), seed, false);
+    return identify(owner, instance, null, null, new CatalystRef(null, null, catalystItemId), seed, 0xDAFF);
   }
 
   public Identification reassignNative(long owner, long instance, long catalyst, long seed)
       throws Exception {
-    return identify(owner, instance, null, null, new CatalystRef(catalyst, null, null), seed, true);
+    return identify(owner, instance, null, null, new CatalystRef(catalyst, null, null), seed, 0xCA0C);
   }
 
   public Identification identifyBag(long owner, int tab, int slot, long seed) throws Exception {
     if (tab < 0 || slot < 0) {
       throw new IllegalArgumentException("Invalid bag location");
     }
-    return identify(owner, 0L, tab, slot, null, seed, false);
+    return identify(owner, 0L, tab, slot, null, seed, 0xDAFF);
   }
 
   public Identification reidentifyBag(
       long owner, int tab, int slot, String catalystItemId, long seed) throws Exception {
+    return reidentifyBag(owner, tab, slot, catalystItemId, seed, 0xDAFF);
+  }
+
+  public Identification reidentifyBag(
+      long owner, int tab, int slot, String catalystItemId, long seed, int opcode)
+      throws Exception {
     if (tab < 0 || slot < 0 || catalystItemId == null || catalystItemId.isBlank()) {
       throw new IllegalArgumentException("Invalid reidentify bag request");
     }
-    return identify(owner, 0L, tab, slot, new CatalystRef(null, null, catalystItemId), seed, false);
+    return identify(owner, 0L, tab, slot, new CatalystRef(null, null, catalystItemId), seed, opcode);
   }
 
   public PendingReidentify reidentifyWithModifiers(
@@ -513,12 +519,12 @@ public final class RepairAndOptionService {
       throw new IllegalArgumentException("Missing eligible reforge catalyst");
     }
     var ref = new CatalystRef(null, catalystSlot, hasItemId ? catalystItemId : null);
-    return identify(owner, 0L, targetTab, targetSlot, ref, seed, reassign);
+    return identify(owner, 0L, targetTab, targetSlot, ref, seed, reassign ? 0xCA0C : 0xDAFF);
   }
 
   private Identification identify(
       long owner, long instance, Integer tab, Integer slot,
-      CatalystRef catalyst, long seed, boolean reassign) throws Exception {
+      CatalystRef catalyst, long seed, int opcode) throws Exception {
     return EconomyTransaction.write(
         db,
         connection -> {
@@ -541,7 +547,7 @@ public final class RepairAndOptionService {
               selected != null && selected.goodPool(), seed);
           var consumed = new ArrayList<RewardInventory.Removed>();
           int fee = selected != null
-              ? consumeReforgeCatalyst(connection, owner, selected.before(), reassign, consumed)
+              ? consumeReforgeCatalyst(connection, owner, selected.before(), opcode, consumed)
               : chargeIdentifyMaterials(connection, owner, currentGear, consumed);
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
@@ -557,9 +563,8 @@ public final class RepairAndOptionService {
 
   private int consumeReforgeCatalyst(
       Connection connection, long owner, org.jfzr.feature.FeatureDb.InvRow before,
-      boolean reassign, List<RewardInventory.Removed> consumed) throws SQLException {
+      int opcode, List<RewardInventory.Removed> consumed) throws SQLException {
     boolean journal = UnifiedGameLedgerRepository.enabled();
-    int opcode = reassign ? 0xCA0C : 0xDAFF;
     try {
       consumed.add(
           EquipmentIdentificationValues.decrementRow(connection, owner, before, journal, opcode));

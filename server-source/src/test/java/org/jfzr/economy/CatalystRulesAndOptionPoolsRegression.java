@@ -181,13 +181,25 @@ public final class CatalystRulesAndOptionPoolsRegression {
       req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C) == 1,
           "reidentifyWithModifiers with 0xD73C must record opcode 0xD73C in ReforgeCatalystJournal");
 
-      // REIDENTIFY (segmented) with segmented protector -> OptionDetails only, staged pending.
+      // REIDENTIFY (segmented) with segmented protector -> OptionDetails only, staged pending, both catalyst and protector journaled.
       var normalStaged = svc.reidentifyWithModifiers(
           1L, 0, 0, "Cat_NormalSingle",
           new RepairAndOptionService.ReidentifyModifiers("Prot_Limited", "", java.util.Map.of()), 32L, 0xDAFF);
       req(normalStaged.pending() && normalStaged.candidateOptions().containsKey("NormalOpt")
           && !normalStaged.candidateOptions().containsKey("GoodOpt"),
           "REIDENTIFY with segmented protector must stage OptionDetails only");
+      req(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode="
+              + 0xDAFF + " AND asset_type='ITEM:Cat_NormalSingle' AND side=-1") == 1,
+          "staged 0xDAFF must journal catalyst debit in economy_double_entry_journal");
+      req(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode="
+              + 0xDAFF + " AND asset_type='ITEM:Prot_Limited' AND side=-1") == 1,
+          "staged 0xDAFF must journal protector debit in economy_double_entry_journal");
+
+      // Unmodified reidentifyBag with 0xD73C -> records reason_opcode=0xD73C in ReforgeCatalystJournal.
+      long d73cTxBefore = queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C);
+      svc.reidentifyBag(1L, 0, 0, "Cat_NormalSingle", 321L, 0xD73C);
+      req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C) == d73cTxBefore + 1,
+          "reidentifyBag with 0xD73C must record opcode 0xD73C in economy_ledger_tx");
 
       // REIDENTIFY_GOOD (segmented) without protector -> GoodOptionDetails, direct apply, clears pending.
       var goodDirect = svc.reidentifyWithModifiers(
