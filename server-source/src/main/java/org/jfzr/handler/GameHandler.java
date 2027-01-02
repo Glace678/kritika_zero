@@ -16,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.EquipmentActions;
@@ -83,6 +84,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   static final String MAX_CONSECUTIVE_ROUTE_FAILURES_PROP =
       "jfzr.game.maxConsecutiveRouteFailures";
   private static final int DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES = 5;
+  static final String ACCOUNT_BAN_RECHECK_MS_PROP = "jfzr.game.accountBanRecheckMs";
+  private static final long DEFAULT_ACCOUNT_BAN_RECHECK_MS = 3000L;
+  private static final String BAN_CHECK_FAIL_CLOSED_PROP = "jfzr.p9.banCheckFailClosed";
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
@@ -118,6 +122,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, AtomicInteger> consecutiveRouteFailures =
       new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Long> lastAccountBanCheckMs = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
@@ -220,9 +225,40 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         remoteIp,
         activeBan.get("id"),
         activeBan.get("reason"));
-    clientSession.revoke();
-    closeChannelQuietly(clientSession);
+    revokeBannedAccountSession(
+        clientSession, "fairplay_switch", "ip=" + remoteIp + " banId=" + activeBan.get("id"));
     return true;
+  }
+
+  static boolean isBanCheckFailClosed() {
+    return !"false".equalsIgnoreCase(System.getProperty(BAN_CHECK_FAIL_CLOSED_PROP, "true").trim());
+  }
+
+  void clearAccountBanRecheck(Session session) {
+    if (session != null && session.id() != null) {
+      this.lastAccountBanCheckMs.remove(session.id());
+    }
+  }
+
+  void revokeBannedAccountSession(Session session, String reasonTag, String detail) {
+    if (session == null) {
+      return;
+    }
+    String account = session.account();
+    log.warn(
+        "[Game] revoking banned account session reason={} account='{}' session={} detail={}",
+        reasonTag,
+        account,
+        session.id(),
+        detail);
+    SessionGatewayRouter.detachCharacterRuntime(this, session, false);
+    session.revoke();
+    if (account != null && !account.isBlank() && this.ctx != null) {
+      this.ctx.loginFrames().revokeSwitchTickets(account);
+      this.ctx.sessions().revokeAccountSessions(account);
+    }
+    closeChannelQuietly(session);
+    clearAccountBanRecheck(session);
   }
 
   private static String extractRemoteIp(Session clientSession) {
@@ -917,8 +953,13 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           packet.opcodeHex(),
           activeBan.get("id"),
           activeBan.get("reason"));
-      session.revoke();
-      closeChannelQuietly(session);
+      revokeBannedAccountSession(
+          session,
+          "fairplay",
+          "route=" + target.name() + " op=" + packet.opcodeHex() + " banId=" + activeBan.get("id"));
+      return false;
+    }
+    if (!checkLiveAccountBan(session, target, packet)) {
       return false;
     }
     if (target.requiresCharacter() && session.characterId() <= 0) {
@@ -962,6 +1003,87 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       handleRouteFailure(session, packet, target, loadingOpen, failure);
       return false;
     }
+  }
+
+  private boolean checkLiveAccountBan(
+      Session session, Target<GameHandler> target, Packet packet) {
+    if (session == null || this.ctx == null || this.ctx.accounts() == null) {
+      return true;
+    }
+    long accountId = session.accountId();
+    String account = session.account();
+    if (accountId <= 0L && (account == null || account.isBlank())) {
+      return true;
+    }
+    long intervalMs = Long.getLong(ACCOUNT_BAN_RECHECK_MS_PROP, DEFAULT_ACCOUNT_BAN_RECHECK_MS);
+    long nowMs = System.currentTimeMillis();
+    String sid = session.id();
+    if (intervalMs > 0L && sid != null) {
+      Long lastCheck = this.lastAccountBanCheckMs.get(sid);
+      if (lastCheck != null && nowMs - lastCheck < intervalMs) {
+        return true;
+      }
+    }
+    return evaluateLiveAccountBan(session, target, packet, accountId, account, nowMs, sid);
+  }
+
+  private boolean evaluateLiveAccountBan(
+      Session session,
+      Target<GameHandler> target,
+      Packet packet,
+      long accountId,
+      String account,
+      long nowMs,
+      String sid) {
+    AccountDao.AccountBanState state;
+    try {
+      state = this.ctx.accounts().checkBanState(accountId, account);
+    } catch (IllegalStateException failure) {
+      if (isBanCheckFailClosed()) {
+        log.error(
+            "[Game] account ban recheck failed (fail-closed) account='{}' accountId={} route={} op={} session={}",
+            account,
+            accountId,
+            target.name(),
+            packet.opcodeHex(),
+            sid,
+            failure);
+        SessionGatewayRouter.detachCharacterRuntime(this, session, false);
+        session.revoke();
+        closeChannelQuietly(session);
+        clearAccountBanRecheck(session);
+        return false;
+      }
+      log.error(
+          "[Game] account ban recheck failed (fail-open) account='{}' accountId={} route={} op={} session={}",
+          account,
+          accountId,
+          target.name(),
+          packet.opcodeHex(),
+          sid,
+          failure);
+      return true;
+    }
+    if (state == AccountDao.AccountBanState.BANNED
+        || (accountId > 0L && state == AccountDao.AccountBanState.MISSING)) {
+      log.warn(
+          "[Game] disconnected banned/missing account session account='{}' accountId={} state={} route={} op={} session={}",
+          account,
+          accountId,
+          state,
+          target.name(),
+          packet.opcodeHex(),
+          sid);
+      revokeBannedAccountSession(
+          session,
+          "account_db",
+          "state=" + state + " route=" + target.name() + " op=" + packet.opcodeHex());
+      return false;
+    }
+    if (sid != null) {
+      this.lastAccountBanCheckMs.put(sid, nowMs);
+    }
+    return true;
   }
 
   private void handleRouteFailure(
@@ -1286,6 +1408,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   @Override
   public void onDisconnect(Session session) {
     clearConsecutiveRouteFailures(session);
+    clearAccountBanRecheck(session);
     org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(session);
     if (session == null) {
       SessionGatewayRouter.onDisconnect(this, null, false);

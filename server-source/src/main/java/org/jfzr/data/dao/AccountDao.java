@@ -135,6 +135,53 @@ public final class AccountDao {
     }
   }
 
+  public AccountBanState checkBanState(long accountId, String login) {
+    if (accountId <= 0L && (login == null || login.isBlank())) {
+      return AccountBanState.MISSING;
+    }
+    try (Connection connection = this.db.open()) {
+      return accountId > 0L
+          ? checkBanStateById(connection, accountId)
+          : checkBanStateByLogin(connection, login);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Account ban check failed", failure);
+    }
+  }
+
+  private static AccountBanState checkBanStateById(Connection connection, long accountId)
+      throws java.sql.SQLException {
+    try (PreparedStatement select =
+        connection.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+      select.setLong(1, accountId);
+      return readBanState(select);
+    }
+  }
+
+  private static AccountBanState checkBanStateByLogin(Connection connection, String login)
+      throws java.sql.SQLException {
+    try (PreparedStatement select =
+        connection.prepareStatement("SELECT banned FROM account WHERE LOWER(login) = ? LIMIT 1")) {
+      select.setString(1, login.trim().toLowerCase(Locale.ROOT));
+      return readBanState(select);
+    }
+  }
+
+  private static AccountBanState readBanState(PreparedStatement select)
+      throws java.sql.SQLException {
+    try (ResultSet rows = select.executeQuery()) {
+      if (!rows.next()) {
+        return AccountBanState.MISSING;
+      }
+      return rows.getInt(1) != 0 ? AccountBanState.BANNED : AccountBanState.ACTIVE;
+    }
+  }
+
+  public enum AccountBanState {
+    ACTIVE,
+    BANNED,
+    MISSING
+  }
+
   public static record Account(
       long id, String login, String publisher, boolean banned, int cashPoint) {}
 }

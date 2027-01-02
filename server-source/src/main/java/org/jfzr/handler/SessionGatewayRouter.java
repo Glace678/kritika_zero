@@ -46,7 +46,12 @@ final class SessionGatewayRouter {
   static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.positioned("gateway.switch", SessionGatewayRouter::requestChannel, OP_REQUEST_SWITCH_CHANNEL);
     index.positioned("gateway.selection",
-        (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p, () -> detachCharacterRuntime(h, s)),
+        (h, s, p) -> {
+          if (rejectIfBanned(h, s, "gateway.selection")) {
+            return;
+          }
+          SessionSelectionSync.onPacket(h.ctx, s, p, () -> detachCharacterRuntime(h, s));
+        },
         OP_GATEWAY_SELECTION_D102, OP_GATEWAY_SELECTION_F707);
     index.game("gateway.enter", SessionGatewayRouter::onSwitchChannel, OP_SWITCH_CHANNEL);
     index.game("gateway.list", SessionGatewayRouter::onListPlayers, OP_LIST_PLAYERS);
@@ -88,6 +93,9 @@ final class SessionGatewayRouter {
   }
 
   static void onGatewaySelection(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "gateway.selection")) {
+      return;
+    }
     if (packet.opcode() == OP_GATEWAY_SELECTION_D102
         && (packet.bodyLength() == 0 || packet.bodyLength() == 3)) {
       game.partyService.onCharacterUnbind(clientSession);
@@ -95,12 +103,35 @@ final class SessionGatewayRouter {
     SessionSelectionSync.onPacket(game.ctx, clientSession, packet);
   }
 
-  private static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
+  static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
     if (session == null || game == null || game.ctx == null) {
       return true;
     }
-    if (game.ctx.loginFrames().resolveActiveAccount(session) != null) {
-      return false;
+    try {
+      if (game.ctx.loginFrames().resolveActiveAccount(session) != null) {
+        return false;
+      }
+    } catch (IllegalStateException failure) {
+      if (!GameHandler.isBanCheckFailClosed()) {
+        log.error(
+            "[Game] dual ban check failed (fail-open) at {} account='{}' session={}",
+            entry,
+            session.account(),
+            session.id(),
+            failure);
+        return false;
+      }
+      log.error(
+          "[Game] dual ban check failed (fail-closed) at {} account='{}' session={}",
+          entry,
+          session.account(),
+          session.id(),
+          failure);
+      detachCharacterRuntime(game, session, false);
+      session.revoke();
+      GameHandler.closeChannelQuietly(session);
+      game.clearAccountBanRecheck(session);
+      return true;
     }
     String account = session.account();
     log.warn(
@@ -108,15 +139,7 @@ final class SessionGatewayRouter {
         entry,
         account,
         session.id());
-    detachCharacterRuntime(game, session, false);
-    session.revoke();
-    if (account != null && !account.isBlank()) {
-      game.ctx.loginFrames().revokeSwitchTickets(account);
-      game.ctx.sessions().revokeAccountSessions(account);
-    }
-    if (session.channel() != null) {
-      session.channel().close();
-    }
+    game.revokeBannedAccountSession(session, "dual_ban_guard", "entry=" + entry);
     return true;
   }
 
