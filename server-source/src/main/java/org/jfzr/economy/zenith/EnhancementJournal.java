@@ -67,8 +67,29 @@ public final class EnhancementJournal {
   }
 
   public int prior(int level, int legacy) throws SQLException {
+    return reconcilePrior(connection, owner, row, gearUid, level, legacy);
+  }
+
+  public static int reconcilePrior(
+      Connection connection, long owner, long row, int level, int legacy) throws SQLException {
     if (level < 0 || level > 20 || legacy < 0 || legacy > 10) {
       throw new IllegalArgumentException("Inconsistent pity progress");
+    }
+    if (!StockIdentity.table(connection, "economy_enhance_pity")) {
+      return legacy;
+    }
+    long gearUid = StockIdentity.owned(connection, owner, row);
+    return reconcilePrior(connection, owner, row, gearUid, level, legacy);
+  }
+
+  private static int reconcilePrior(
+      Connection connection, long owner, long row, long gearUid, int level, int legacy)
+      throws SQLException {
+    if (level < 0 || level > 20 || legacy < 0 || legacy > 10) {
+      throw new IllegalArgumentException("Inconsistent pity progress");
+    }
+    if (!StockIdentity.table(connection, "economy_enhance_pity")) {
+      return legacy;
     }
     long value = scalar(connection, """
         SELECT coalesce((SELECT misses FROM economy_enhance_pity
@@ -83,7 +104,7 @@ public final class EnhancementJournal {
     if (value < legacy) {
       int maxMisses = level < 15 ? EnhancementPrd.profile(level).cap() - 1 : 100;
       int reconciled = Math.min((int) Math.max(value, legacy), maxMisses);
-      writePity(level, reconciled);
+      writePity(connection, row, gearUid, level, reconciled);
       log.warn(
           "Reconciled enhancement pity upward: owner={}, instanceId={}, itemUid={}, level={}, "
               + "pity={}, legacy={}, reconciled={}",
@@ -126,6 +147,11 @@ public final class EnhancementJournal {
   }
 
   private void writePity(int level, int misses) throws SQLException {
+    writePity(connection, row, gearUid, level, misses);
+  }
+
+  private static void writePity(
+      Connection connection, long row, long gearUid, int level, int misses) throws SQLException {
     if (update(connection, """
         INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES(?,?,?,?)
         ON CONFLICT(instance_id) DO UPDATE SET

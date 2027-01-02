@@ -12,6 +12,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
@@ -24,6 +26,7 @@ import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StageGoldJournal;
 import org.jfzr.economy.zenith.TradeJournal;
 import org.jfzr.feature.P12SocialService.TradeEscrowState;
+import org.jfzr.game.EnhanceSync;
 
 public final class L135PrdAndJournalGuardsTest {
   private static final Random ALWAYS_MISS = new Random(0) {
@@ -42,6 +45,7 @@ public final class L135PrdAndJournalGuardsTest {
       verifyPrdMonotonicityAndHardPity();
       verifyCrossItemEquipRestartIsolation(dbPath);
       verifyPitySelfHealingAndGoldReceipt(dbPath);
+      verifyRuneEnhancementPitySelfHealing(dbPath);
       verifyStageGoldJournalGuards(dbPath);
       verifyTradeJournalGuards(dbPath);
       System.out.println("L135_PRD_AND_JOURNAL_GUARDS_OK");
@@ -173,6 +177,58 @@ public final class L135PrdAndJournalGuardsTest {
       check(queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=101") == 10L,
           "solo_enhance_blessing mirror must sync to Math.min(15, 10)=10");
     }
+  }
+
+  private static void verifyRuneEnhancementPitySelfHealing(Path dbPath) throws Exception {
+    try (var db = openSoloDb(dbPath)) {
+      exec(db, "INSERT OR IGNORE INTO ItemInfo VALUES(3, 'RubyRune', '1', '', 'FALSE', 'RARE', 'CONSUME_TAB')");
+      exec(db, "INSERT OR REPLACE INTO character_inventory VALUES(202, 1, 1, 21, '1:21', 3, 'RubyRune', 9004, 0, 10, 0, 0, 'RARE')");
+      exec(db, "UPDATE character_inventory SET enhance_level=14 WHERE id=101");
+
+      // 方向 1：pity=5、legacy=0，符文强化保留高位不降级并推进至 6
+      exec(db, "UPDATE economy_enhance_pity SET level=14, misses=5 WHERE instance_id=101");
+      exec(db, "UPDATE solo_enhance_blessing SET misses=0 WHERE instance_id=101");
+      var highWater = applyRubyRune(db);
+      check(!highWater.attempt().improved() && highWater.attempt().losses() == 6,
+          "rune enhance must preserve pity=5 over legacy=0 and advance to 6");
+      check(queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=101") == 6L
+          && queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=101") == 6L,
+          "rune enhance must persist and sync pity=6");
+
+      // 方向 2：pity=0、legacy=1，符文强化向上对账至 1 并推进至 2
+      exec(db, "UPDATE economy_enhance_pity SET level=14, misses=0 WHERE instance_id=101");
+      exec(db, "UPDATE solo_enhance_blessing SET misses=1 WHERE instance_id=101");
+      var upward = applyRubyRune(db);
+      check(!upward.attempt().improved() && upward.attempt().losses() == 2,
+          "rune enhance must reconcile pity=0 upward to legacy=1 and advance to 2");
+      check(queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=101") == 2L
+          && queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=101") == 2L,
+          "rune enhance must persist and sync reconciled pity=2");
+
+      // 越界保护：legacy < 0、legacy > 10、value > 100 仍抛 IllegalArgumentException 且回滚不扣资源
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long runesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=202");
+      exec(db, "UPDATE solo_enhance_blessing SET misses=-1 WHERE instance_id=101");
+      expectThrows(IllegalArgumentException.class, () -> applyRubyRune(db), "reject legacy < 0");
+      exec(db, "UPDATE solo_enhance_blessing SET misses=11 WHERE instance_id=101");
+      expectThrows(IllegalArgumentException.class, () -> applyRubyRune(db), "reject legacy > 10");
+      exec(db, "UPDATE solo_enhance_blessing SET misses=2 WHERE instance_id=101");
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("PRAGMA ignore_check_constraints = ON");
+        exec(conn, "UPDATE economy_enhance_pity SET level=14, misses=101 WHERE instance_id=101");
+        st.execute("PRAGMA ignore_check_constraints = OFF");
+      }
+      expectThrows(IllegalArgumentException.class, () -> applyRubyRune(db), "reject pity value > 100");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=202") == runesBefore,
+          "rejected rune enhance attempts must not deduct gold or runes");
+      exec(db, "UPDATE economy_enhance_pity SET level=14, misses=2 WHERE instance_id=101");
+    }
+  }
+
+  private static EnhanceSync.RuneEnhanceResult applyRubyRune(Database db) throws SQLException {
+    return EnhanceSync.applyWithRunes(
+        db, 1L, 0, 0, false, 1, 20, EnhanceService.MATERIAL, Map.of(21, 1), false, ALWAYS_MISS, List.of());
   }
 
   private static void verifyStageGoldJournalGuards(Path dbPath) throws Exception {
