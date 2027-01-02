@@ -460,6 +460,7 @@ final class P12EntitlementCatalogGuard {
         + colOrDefault(cols, "is_buyable_vip", "0") + ", "
         + colOrDefault(cols, "sale_period_start", "''") + ", "
         + colOrDefault(cols, "sale_period_end", "''") + ", "
+        + colOrDefault(cols, "sale_period_micros", "0") + ", "
         + colOrDefault(cols, "limit_week", "''") + ", "
         + colOrDefault(cols, "limit_time", "''") + ", "
         + colOrDefault(cols, "purchase_limit", "0") + ", "
@@ -522,8 +523,8 @@ final class P12EntitlementCatalogGuard {
     return new CatalogOffer(
         new EntitlementOffer(productId, effective, cashUsable),
         category, rows.getInt(7), rows.getInt(8), rows.getInt(9), rows.getInt(10),
-        rows.getString(11), rows.getString(12), 0L, rows.getString(13), rows.getString(14),
-        rows.getInt(15), rows.getInt(16), rows.getInt(17), rows.getInt(18),
+        rows.getString(11), rows.getString(12), rows.getLong(13), rows.getString(14), rows.getString(15),
+        rows.getInt(16), rows.getInt(17), rows.getInt(18), rows.getInt(19),
         cols.contains("sold_count"), cols.contains("limit_product_count"),
         fromDirectPurchase, oidProduct);
   }
