@@ -17,10 +17,8 @@ import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
-import org.slf4j.LoggerFactory;
 
 final class ChatAudience {
-  private static final org.slf4j.Logger log = LoggerFactory.getLogger(ChatAudience.class);
   record ScopeKey(boolean town, String area, Object room) {}
 
   private static volatile PartyMemberResolver partyResolver;
@@ -190,8 +188,8 @@ final class ChatAudience {
         }
       }
     } catch (SQLException ex) {
-      log.warn("[Chat] Guild lookup failed for char={}: {}", characterId, ex.getMessage());
-      return Set.of();
+      throw new IllegalStateException(
+          "Failed to query guild members for character " + characterId, ex);
     }
     return out;
   }
