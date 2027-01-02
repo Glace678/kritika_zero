@@ -18,7 +18,7 @@ import {
   verifyEvidenceHashChain,
 } from "./l121_forensics_contract.js";
 import { generateMockForensicsFeed } from "./mock_feed.js";
-import { createTopologyEngine } from "./topology.js";
+import { createTopologyEngine, mountTopology } from "./topology.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXPORTER_SCRIPT = path.join(__dirname, "l121_sqlite_readonly_exporter.py");
@@ -278,12 +278,242 @@ pconn.close()
   }
 }
 
+function createMockCanvasAndWindow(initialRect, initialDpr = 1) {
+  let rect = { ...initialRect };
+  let renderDraws = 0;
+  const noop = () => {};
+  const ctx = {
+    save: noop,
+    restore: noop,
+    setTransform: noop,
+    fillRect: () => {
+      renderDraws += 1;
+    },
+    translate: noop,
+    scale: noop,
+    beginPath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    stroke: noop,
+    rect: noop,
+    arc: noop,
+    fill: noop,
+    fillText: noop,
+  };
+  const winListeners = new Map();
+  const mockWindow = {
+    devicePixelRatio: initialDpr,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) {
+        winListeners.set(type, new Set());
+      }
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of winListeners.get(type) || []) {
+        fn();
+      }
+    },
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ctx,
+    getBoundingClientRect: () => ({ ...rect }),
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  return {
+    canvas,
+    mockWindow,
+    setRect(next) {
+      rect = { ...next };
+    },
+    getRenderDraws: () => renderDraws,
+  };
+}
+
+function testSleepingResizeAndDegradedRedraw(bundle) {
+  const prevWindow = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  let nextRafCb = null;
+  let rafSeq = 0;
+  let fakeNow = 1000;
+
+  const { canvas, mockWindow, setRect, getRenderDraws } = createMockCanvasAndWindow(
+    { width: 800, height: 600, left: 0, top: 0 },
+    1
+  );
+  globalThis.window = mockWindow;
+  globalThis.requestAnimationFrame = (cb) => {
+    rafSeq += 1;
+    nextRafCb = cb;
+    return rafSeq;
+  };
+  globalThis.cancelAnimationFrame = () => {
+    nextRafCb = null;
+  };
+
+  const tick = (dtMs = 16.6) => {
+    fakeNow += dtMs;
+    const cb = nextRafCb;
+    nextRafCb = null;
+    assert.ok(typeof cb === "function", "expected scheduled rAF callback");
+    cb(fakeNow);
+  };
+
+  let mounted = null;
+  try {
+    mounted = mountTopology(canvas, bundle);
+    mounted.engine.state.sleeping = true;
+    tick(); // flush initial dirty=true render
+    const afterInit = getRenderDraws();
+    assert.equal(afterInit, 1, "initial frame should render once");
+
+    tick(); // idle sleeping frame should not render
+    assert.equal(getRenderDraws(), afterInit, "idle sleeping frame should skip render");
+
+    // (a1) Window resize with changed dimensions must schedule redraw even while sleeping
+    setRect({ width: 1280, height: 720, left: 0, top: 0 });
+    mockWindow.dispatch("resize");
+    tick();
+    assert.equal(getRenderDraws(), afterInit + 1, "resize while sleeping must trigger redraw on next rAF");
+    assert.equal(canvas.width, 1280);
+    assert.equal(canvas.height, 720);
+
+    // (a2) No-op resize (same size & DPR) must preserve zero-redraw sleeping behavior
+    mockWindow.dispatch("resize");
+    tick();
+    assert.equal(getRenderDraws(), afterInit + 1, "no-op resize while sleeping must not redraw");
+
+    // (a3) DPR change must schedule redraw even when CSS size is unchanged
+    mockWindow.devicePixelRatio = 2;
+    mockWindow.dispatch("resize");
+    tick();
+    assert.equal(getRenderDraws(), afterInit + 2, "DPR change while sleeping must trigger redraw");
+
+    // (a4) Temporarily hidden container (0x0) clamps to 1x1 and redraws when restored
+    setRect({ width: 0, height: 0, left: 0, top: 0 });
+    mockWindow.dispatch("resize");
+    assert.equal(canvas.width, 1);
+    assert.equal(canvas.height, 1);
+    tick();
+    setRect({ width: 1024, height: 640, left: 0, top: 0 });
+    mockWindow.dispatch("resize");
+    tick();
+    assert.equal(getRenderDraws(), afterInit + 4, "restoring visible size from 0x0 must redraw");
+
+    // (a5) Degraded state flip while sleeping must mark dirty and redraw on next rAF
+    const beforeFlip = getRenderDraws();
+    for (let i = 0; i < 15; i += 1) {
+      mounted.engine.recordFrameDuration(16.6, 5);
+    }
+    for (let i = 0; i < 10; i += 1) {
+      mounted.engine.recordFrameDuration(16.6, 25);
+    }
+    assert.equal(mounted.engine.getMetrics().degraded, true);
+    tick(); // detects degraded false->true flip and marks dirty
+    tick(); // redraws with degraded=true
+    assert.equal(getRenderDraws(), beforeFlip + 1, "degraded activation while sleeping must trigger redraw");
+
+    for (let i = 0; i < 30; i += 1) {
+      mounted.engine.recordFrameDuration(16.6, 6);
+    }
+    assert.equal(mounted.engine.getMetrics().degraded, false);
+    tick(); // detects degraded true->false flip and marks dirty
+    tick(); // redraws full edges & arrows
+    assert.equal(getRenderDraws(), beforeFlip + 2, "degraded recovery while sleeping must trigger redraw");
+
+    console.log("[PASS] Sleeping resize/DPR dirty-flag linkage & degraded-flip redraw");
+  } finally {
+    if (mounted) {
+      mounted.destroy();
+    }
+    globalThis.window = prevWindow;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+}
+
+function testWorkMsDegradationAndHysteresisRecovery(bundle) {
+  const engine = createTopologyEngine(bundle);
+  const baseSleepThreshold = engine.state.sleepThreshold;
+
+  // (b) 15 frames of 30Hz low load must not trigger degraded
+  for (let i = 0; i < 15; i += 1) {
+    engine.recordFrameDuration(33.3, 0.05);
+  }
+  const lowLoadMetrics = engine.getMetrics();
+  assert.equal(lowLoadMetrics.degraded, false, "30Hz low-load frames must not trigger degradation");
+  assert.ok(lowLoadMetrics.fps >= 28 && lowLoadMetrics.fps <= 32, `expected ~30 FPS, got ${lowLoadMetrics.fps}`);
+
+  // (c) 10 consecutive high-load workMs frames trigger degraded & raise sleepThreshold to 0.25
+  for (let i = 0; i < 9; i += 1) {
+    engine.recordFrameDuration(16.6, 25);
+  }
+  assert.equal(engine.getMetrics().degraded, false, "9 slow frames must not degrade yet");
+  engine.recordFrameDuration(16.6, 25);
+  assert.equal(engine.getMetrics().degraded, true, "10 consecutive slow workMs frames must degrade");
+  assert.equal(engine.state.sleepThreshold, 0.25, "degraded mode must raise sleepThreshold to 0.25");
+
+  // Hysteresis deadband (12 < workMs <= 20) must not recover
+  for (let i = 0; i < 10; i += 1) {
+    engine.recordFrameDuration(16.6, 15);
+  }
+  assert.equal(engine.getMetrics().degraded, true, "deadband workMs=15 must not recover from degraded");
+
+  // 30 consecutive light-load workMs <= 12 frames recover degraded & restore sleepThreshold
+  for (let i = 0; i < 29; i += 1) {
+    engine.recordFrameDuration(16.6, 6);
+  }
+  assert.equal(engine.getMetrics().degraded, true, "29 fast frames must not recover yet");
+  engine.recordFrameDuration(16.6, 6);
+  assert.equal(engine.getMetrics().degraded, false, "30 consecutive light workMs frames must recover");
+  assert.equal(
+    engine.state.sleepThreshold,
+    baseSleepThreshold,
+    "recovery must restore initial sleepThreshold"
+  );
+
+  // Edge cases: NaN, Infinity, and huge background-tab dt > 1000ms must not pollute metrics or false-degrade
+  engine.recordFrameDuration(NaN, NaN);
+  engine.recordFrameDuration(Infinity, Infinity);
+  engine.recordFrameDuration(5000, 0.5);
+  const edgeMetrics = engine.getMetrics();
+  assert.equal(Number.isFinite(edgeMetrics.avgFrameMs), true, "avgFrameMs must remain finite");
+  assert.ok(edgeMetrics.avgFrameMs <= 100, "avgFrameMs must stay clamped");
+  assert.equal(edgeMetrics.degraded, false, "clamped background dt with low workMs must not degrade");
+
+  // Single-argument backward compatibility (workMs defaults to frameMs)
+  const singleArgEngine = createTopologyEngine(bundle);
+  for (let i = 0; i < 10; i += 1) {
+    singleArgEngine.recordFrameDuration(10);
+  }
+  for (let i = 0; i < 10; i += 1) {
+    singleArgEngine.recordFrameDuration(25);
+  }
+  assert.equal(singleArgEngine.getMetrics().degraded, true, "single-arg slow frames must degrade");
+  for (let i = 0; i < 30; i += 1) {
+    singleArgEngine.recordFrameDuration(8);
+  }
+  assert.equal(singleArgEngine.getMetrics().degraded, false, "single-arg fast frames must recover");
+  assert.equal(singleArgEngine.state.sleepThreshold, baseSleepThreshold);
+
+  console.log("[PASS] WorkMs degradation guard, 30Hz immunity, hysteresis recovery & single-arg compatibility");
+}
+
 async function main() {
   const { bundle, groundTruth } = await generateMockForensicsFeed({ nodeCount: 2000, edgeCount: 5000 });
   await testContractAndHashChain(bundle);
   const engine = createTopologyEngine(bundle);
   testPatternsAndFilters(engine, groundTruth);
   testLayoutBenchmarkAndSpatialPick(engine);
+  testSleepingResizeAndDegradedRedraw(bundle);
+  testWorkMsDegradationAndHysteresisRecovery(bundle);
   await testReadonlySqliteExporter();
   console.log("[ALL PASS] Warroom Canvas 2D topology & offline forensics gates succeeded.");
 }

@@ -170,8 +170,10 @@ export function createTopologyEngine(rawBundle, options = {}) {
   let filter = { taintThreshold: 0, accountId: "", hops: 1, onlyPatterns: false };
   let selectedIdx = -1;
   let hoveredIdx = -1;
+  const baseSleepThreshold = state.sleepThreshold;
   let degraded = false;
   let slowFrameStreak = 0;
+  let fastFrameStreak = 0;
   let totalFrames = 0;
   let fps = 60;
   let avgFrameMs = 8;
@@ -267,8 +269,8 @@ export function createTopologyEngine(rawBundle, options = {}) {
 
   function recordFrameDuration(frameMs, workMs = frameMs) {
     totalFrames += 1;
-    const effective = Math.max(1, Math.min(100, Math.max(frameMs, workMs)));
-    frameSamples.push(effective);
+    const sampleMs = Number.isFinite(frameMs) ? Math.max(1, Math.min(100, frameMs)) : avgFrameMs;
+    frameSamples.push(sampleMs);
     if (frameSamples.length > 36) {
       frameSamples.shift();
     }
@@ -278,14 +280,32 @@ export function createTopologyEngine(rawBundle, options = {}) {
     }
     avgFrameMs = sum / frameSamples.length;
     fps = avgFrameMs > 0 ? Math.min(120, Math.round(1000 / Math.max(avgFrameMs, 8.33))) : 60;
-    if (totalFrames > 10 && effective > 20) {
+    if (!Number.isFinite(workMs)) {
+      return;
+    }
+    const workCost = Math.max(0, Math.min(100, workMs));
+    if (totalFrames > 10 && workCost > 20) {
       slowFrameStreak += 1;
+      fastFrameStreak = 0;
       if (slowFrameStreak >= 10 && !degraded) {
         degraded = true;
         state.sleepThreshold = 0.25;
       }
-    } else if (effective <= 20) {
+      return;
+    }
+    if (workCost <= 20) {
       slowFrameStreak = 0;
+    }
+    if (degraded && workCost <= 12) {
+      fastFrameStreak += 1;
+      if (fastFrameStreak >= 30) {
+        degraded = false;
+        slowFrameStreak = 0;
+        fastFrameStreak = 0;
+        state.sleepThreshold = baseSleepThreshold;
+      }
+    } else {
+      fastFrameStreak = 0;
     }
   }
 
@@ -373,6 +393,8 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
   const ctx = canvas.getContext("2d", { alpha: false });
   const engine = createTopologyEngine(rawBundle, callbacks.options || {});
   let dirty = true;
+  let lastDpr = 0;
+  let lastDegraded = false;
   let rafId = 0;
   let dragging = false;
   let draggedNode = -1;
@@ -405,9 +427,15 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(rect.width * dpr));
     const h = Math.max(1, Math.round(rect.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
+    const sizeChanged = canvas.width !== w || canvas.height !== h;
+    const dprChanged = dpr !== lastDpr;
+    if (sizeChanged) {
       canvas.width = w;
       canvas.height = h;
+    }
+    if (sizeChanged || dprChanged) {
+      lastDpr = dpr;
+      dirty = true;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
@@ -481,8 +509,13 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
     }
     const workMs = performance.now() - workStart;
     engine.recordFrameDuration(dt, workMs);
+    const metrics = engine.getMetrics();
+    if (metrics.degraded !== lastDegraded) {
+      lastDegraded = metrics.degraded;
+      dirty = true;
+    }
     if (typeof callbacks.onMetrics === "function") {
-      callbacks.onMetrics(engine.getMetrics());
+      callbacks.onMetrics(metrics);
     }
     rafId = requestAnimationFrame(frame);
   }
