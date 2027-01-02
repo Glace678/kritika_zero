@@ -274,10 +274,12 @@ public final class GatewayHandler
       rejectLogOn(clientSession, account, "duplicate logon while authentication in progress");
       return;
     }
+    clientSession.pendingAccount(canonicalAccount);
     try {
       this.authExecutor.execute(
           () -> executeAsyncLogOn(clientSession, account, canonicalAccount, loginKey, remoteIp));
     } catch (RejectedExecutionException rejected) {
+      clientSession.pendingAccount("");
       this.authInFlight.remove(clientSession);
       rejectLogOn(clientSession, account, "authentication queue full");
     }
@@ -290,6 +292,7 @@ public final class GatewayHandler
       String loginKey,
       String remoteIp) {
     if (!isSessionActiveForLogOn(clientSession)) {
+      clientSession.pendingAccount("");
       this.authInFlight.remove(clientSession);
       return;
     }
@@ -303,6 +306,9 @@ public final class GatewayHandler
         return;
       }
       String resolvedCanonical = resolveCanonicalLogin(this.ctx.database(), accountId, canonicalAccount);
+      if (!resolvedCanonical.equals(canonicalAccount) && !clientSession.isRevoked()) {
+        clientSession.pendingAccount(resolvedCanonical);
+      }
       Map<String, Object> postAuthBan = findPostAuthBan(resolvedCanonical, accountId, remoteIp);
       if (postAuthBan != null) {
         finishOnEventLoop(
@@ -311,7 +317,9 @@ public final class GatewayHandler
       }
       finishOnEventLoop(
           clientSession,
-          () -> completeAuthenticatedLogOn(clientSession, account, resolvedCanonical, accountId));
+          () ->
+              completeAuthenticatedLogOn(
+                  clientSession, account, resolvedCanonical, accountId, remoteIp));
     } catch (Throwable failure) {
       log.warn("[Gateway] 异步认证异常 account='{}': {}", account, failure.toString());
       finishOnEventLoop(
@@ -340,6 +348,7 @@ public final class GatewayHandler
           try {
             completion.run();
           } finally {
+            clientSession.pendingAccount("");
             this.authInFlight.remove(clientSession);
           }
         };
@@ -350,6 +359,7 @@ public final class GatewayHandler
     try {
       channel.eventLoop().execute(wrapped);
     } catch (RejectedExecutionException rejected) {
+      clientSession.pendingAccount("");
       this.authInFlight.remove(clientSession);
       clientSession.revoke();
       closeChannelQuietly(clientSession);
@@ -357,8 +367,21 @@ public final class GatewayHandler
   }
 
   private void completeAuthenticatedLogOn(
-      Session clientSession, String account, String canonicalAccount, long accountId) {
+      Session clientSession,
+      String account,
+      String canonicalAccount,
+      long accountId,
+      String remoteIp) {
     if (!isSessionActiveForLogOn(clientSession)) {
+      return;
+    }
+    if (!isAccountActiveInDb(this.ctx.database(), accountId)) {
+      rejectLogOn(clientSession, canonicalAccount, "account banned or inactive before logon completion");
+      return;
+    }
+    Map<String, Object> finalBan = findPostAuthBan(canonicalAccount, accountId, remoteIp);
+    if (finalBan != null) {
+      rejectBannedLogOn(clientSession, canonicalAccount, remoteIp, finalBan);
       return;
     }
     this.loginRateLimiter.recordSuccess(canonicalAccount);
@@ -386,11 +409,31 @@ public final class GatewayHandler
   }
 
   private static boolean isSessionActiveForLogOn(Session clientSession) {
-    if (clientSession == null || clientSession.isRevoked()) {
+    if (clientSession == null || clientSession.isRevoked() || clientSession.shutdownRequested()) {
       return false;
     }
     Channel channel = clientSession.channel();
     return channel != null && channel.isActive();
+  }
+
+  private static boolean isAccountActiveInDb(Database database, long accountId) {
+    if (database == null || accountId <= 0L) {
+      return false;
+    }
+    try (Connection connection = database.open();
+        PreparedStatement select =
+            connection.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+      select.setLong(1, accountId);
+      try (ResultSet rows = select.executeQuery()) {
+        return rows.next() && rows.getInt(1) == 0;
+      }
+    } catch (SQLException | RuntimeException failure) {
+      log.warn(
+          "[Gateway] final account ban recheck failed accountId={}: {}",
+          accountId,
+          failure.getMessage());
+      return false;
+    }
   }
 
   private static void rejectBannedLogOn(
@@ -757,6 +800,7 @@ public final class GatewayHandler
 
   @Override
   public void onDisconnect(Session clientSession) {
+    clientSession.pendingAccount("");
     this.authInFlight.remove(clientSession);
     org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(clientSession);
     log.info("[Gateway] \u65ad\u5f00 account='{}'", clientSession.account());
