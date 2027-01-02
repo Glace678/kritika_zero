@@ -97,7 +97,7 @@ public final class CharacterProgressDao {
                 (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
               VALUES (?, 1, ?, datetime('now'), 1, datetime('now'))
               ON CONFLICT(character_id) DO UPDATE SET
-                enter_count = character_progress.enter_count + 1,
+                enter_count = MIN(2147483647, MAX(0, character_progress.enter_count) + 1),
                 current_village = excluded.current_village,
                 last_enter_at = excluded.last_enter_at,
                 tutorial_done = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
@@ -110,7 +110,7 @@ public final class CharacterProgressDao {
                 (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
               VALUES (?, 1, ?, datetime('now'), 0, NULL)
               ON CONFLICT(character_id) DO UPDATE SET
-                enter_count = character_progress.enter_count + 1,
+                enter_count = MIN(2147483647, MAX(0, character_progress.enter_count) + 1),
                 current_village = excluded.current_village,
                 last_enter_at = excluded.last_enter_at
               """;
