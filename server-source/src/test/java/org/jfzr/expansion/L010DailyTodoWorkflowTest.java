@@ -31,15 +31,18 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.expansion.l010.L010DailyTodoConfig;
 import org.jfzr.expansion.l010.L010DailyTodoResetService;
 import org.jfzr.expansion.l010.L010DailyTodoResetService.PaymentMode;
+import org.jfzr.expansion.l010.L010DailyTodoResetService.PaymentUsed;
 import org.jfzr.expansion.l010.L010DailyTodoResetService.RejectReason;
 import org.jfzr.expansion.l010.L010DailyTodoResetService.ResetOutcome;
 import org.jfzr.expansion.l010.L010DailyTodoWireCodec;
 import org.jfzr.expansion.l010.L010DailyTodoWireCodec.ConditionSnapshot;
+import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.DailyMissionWire;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -72,8 +75,10 @@ public final class L010DailyTodoWorkflowTest {
     verifyConcurrentResetLimitAndFunds();
     verifyPaidResetPreservesClaimedAndPushesSequence();
     verifyBidirectionalLaneAndProgressPush();
+    verifyHighGoldClaimAndOverflowGuard();
+    verifyPaidResetSyncPackets();
     System.out.println(
-        "PASS L010DailyTodoWorkflowTest: 0x0E58 wire, concurrency, paid reset, 0xD3DA lanes");
+        "PASS L010DailyTodoWorkflowTest: 0x0E58 wire, concurrency, paid reset, 0xD3DA lanes, 64-bit gold & sync");
   }
 
   private static void verify0x0E58WireAlignment() {
@@ -152,9 +157,12 @@ public final class L010DailyTodoWorkflowTest {
       seedUnclaimed(h.db, h.owner, "2026-12-24", List.of("Daily_Stage_B", "Daily_Stage_C"));
       expect(svc.tryHandle(h.context, h.session, checkedEnvelope(0x4719, new byte[0])), "0x4719 handled");
       var pkts = drain(h.channel);
-      expect(pkts.size() == 3 && pkts.get(0).opcode() == 0x8671 && pkts.get(1).opcode() == 0x0069
-          && pkts.get(2).opcode() == 0x0E58, "reset packet order 0x8671 -> 0x0069 -> 0x0E58");
+      expect(pkts.size() == 4 && pkts.get(0).opcode() == 0x8671 && pkts.get(1).opcode() == 0x0069
+          && pkts.get(2).opcode() == 0x0E58 && pkts.get(3).opcode() == 0x2465,
+          "reset packet order 0x8671 -> 0x0069 -> 0x0E58 -> 0x2465");
       expect(new PacketReader(pkts.get(0).body()).u32() == 0L, "0x8671 resultCode == 0");
+      expect("200".equals(NativeScalarCodec.decode(pkts.get(3)).get("Value")),
+          "0x2465 carries updated gold 200");
 
       var decoded = L010DailyTodoWireCodec.decodeActiveDailyTodoChanged(pkts.get(2));
       expect("L010Hero".equals(decoded.playerId()), "0x0E58 PlayerId matches character");
@@ -169,7 +177,10 @@ public final class L010DailyTodoWorkflowTest {
       }
       expect(svc.tryHandle(h.context, h.session, checkedEnvelope(0x4719, new byte[0])), "ticket reset");
       var ticketPkts = drain(h.channel);
-      expect(ticketPkts.size() == 3 && ticketPkts.get(2).opcode() == 0x0E58, "ticket reset pushes 0x0E58");
+      expect(ticketPkts.size() == 4 && ticketPkts.get(0).opcode() == 0x8671
+          && ticketPkts.get(1).opcode() == 0x0069 && ticketPkts.get(2).opcode() == 0x0E58
+          && ticketPkts.get(3).opcode() == 60812,
+          "ticket reset pushes 0x8671 -> 0x0069 -> 0x0E58 -> 60812");
       expect(readGold(h.db, h.owner) == 200L && itemCount(h.db, h.owner, "Daily_Reset_Ticket") == 0L,
           "ticket consumed without gold deduction");
     }
@@ -207,6 +218,100 @@ public final class L010DailyTodoWorkflowTest {
       expect(decodeCompleteIds(findPacket(lane1Pkts, 0x5584)).equals(List.of("Once_Level_1")),
           "lane 1 rejects GROUP/DailyBox");
       expect(findPacket(lane1Pkts, 0x0E58) != null, "lane 1 pushes 0x0E58");
+    }
+  }
+
+  private static void verifyHighGoldClaimAndOverflowGuard() throws Exception {
+    long startGold = 3_000_000_000L;
+    try (var h = createHarness("l010-high-gold-", startGold)) {
+      var svc = newService(h);
+      svc.recordProgress(h.owner, "ev_zero", DailyMissionRules.Event.STAGE_CLEAR, "Stage_Zero");
+      var zeroOut = svc.claimBatch(h.owner, 2, List.of("Daily_ZeroGold_Stage"));
+      expect(zeroOut.completedIds().equals(List.of("Daily_ZeroGold_Stage")),
+          "high-gold character claims 0-gold daily mission");
+      expect(readGold(h.db, h.owner) == startGold, "0-gold claim preserves 3,000,000,000 gold");
+
+      svc.recordProgress(h.owner, "ev_stage_a_hi", DailyMissionRules.Event.STAGE_CLEAR, "Stage_A");
+      var posOut = svc.claimBatch(h.owner, 2, List.of("Daily_Stage_A"));
+      expect(posOut.completedIds().equals(List.of("Daily_Stage_A")),
+          "high-gold character claims +50 gold daily mission");
+      expect(readGold(h.db, h.owner) == startGold + 50L, "gold becomes 3,000,000,050");
+    }
+
+    long nearMax = Long.MAX_VALUE - 10L;
+    try (var h = createHarness("l010-overflow-", nearMax)) {
+      var svc = newService(h);
+      svc.recordProgress(h.owner, "ev_stage_a_ovf", DailyMissionRules.Event.STAGE_CLEAR, "Stage_A");
+      var ovfOut = svc.claimBatch(h.owner, 2, List.of("Daily_Stage_A"));
+      expect(ovfOut.completedIds().isEmpty(), "64-bit gold overflow claim must be rejected");
+      expect(readGold(h.db, h.owner) == nearMax, "overflow rejection preserves original gold");
+      expect(unclaimedMissions(h.db, h.owner, "2026-12-24").contains("Daily_Stage_A"),
+          "savepoint rollback leaves Daily_Stage_A unclaimed");
+
+      svc.recordProgress(h.owner, "ev_zero_ovf", DailyMissionRules.Event.STAGE_CLEAR, "Stage_Zero");
+      var zeroNearMax = svc.claimBatch(h.owner, 2, List.of("Daily_ZeroGold_Stage"));
+      expect(zeroNearMax.completedIds().equals(List.of("Daily_ZeroGold_Stage")),
+          "0-gold claim still succeeds near Long.MAX_VALUE");
+      expect(readGold(h.db, h.owner) == nearMax, "0-gold claim near Long.MAX_VALUE keeps gold unchanged");
+    }
+  }
+
+  private static void verifyPaidResetSyncPackets() throws Exception {
+    try (var h = createHarness("l010-gold-sync-", 250L)) {
+      seedUnclaimed(h.db, h.owner, "2026-12-24", List.of("Daily_Stage_B", "Daily_Stage_C"));
+      var svc = newService(h);
+      var goldOut = svc.handleResetDailyTodo(h.context, h.session, h.owner, PaymentMode.GOLD_ONLY);
+      expect(goldOut.success() && goldOut.paymentUsed() == PaymentUsed.GOLD, "GOLD_ONLY reset succeeded");
+      expect(goldOut.consumedItems().isEmpty(), "GOLD_ONLY consumedItems is empty");
+      var pkts = drain(h.channel);
+      expect(pkts.size() == 4 && pkts.get(0).opcode() == 0x8671 && pkts.get(1).opcode() == 0x0069
+          && pkts.get(2).opcode() == 0x0E58 && pkts.get(3).opcode() == 0x2465,
+          "GOLD_ONLY packet sequence 0x8671 -> 0x0069 -> 0x0E58 -> 0x2465");
+      expect("150".equals(NativeScalarCodec.decode(pkts.get(3)).get("Value")),
+          "0x2465 carries exact post-deduction gold 150");
+    }
+
+    try (var h = createHarness("l010-ticket-sync-", 50L)) {
+      seedUnclaimed(h.db, h.owner, "2026-12-24", List.of("Daily_Stage_B", "Daily_Stage_C"));
+      var svc = newService(h);
+      var rejectOut = svc.handleResetDailyTodo(h.context, h.session, h.owner, PaymentMode.TICKET_ONLY);
+      expect(!rejectOut.success() && rejectOut.reason() == RejectReason.INSUFFICIENT_FUNDS,
+          "ticket reset rejected when no tickets");
+      var rejectPkts = drain(h.channel);
+      expect(rejectPkts.size() == 2 && rejectPkts.get(0).opcode() == 0x8671
+          && rejectPkts.get(1).opcode() == 0x0069,
+          "rejected reset sends only 0x8671 and 0x0069");
+
+      try (var conn = h.db.open()) {
+        RewardInventory.give(conn, h.owner, "Daily_Reset_Ticket", 2);
+      }
+      var partOut = svc.handleResetDailyTodo(h.context, h.session, h.owner, PaymentMode.TICKET_ONLY);
+      expect(partOut.success() && partOut.paymentUsed() == PaymentUsed.TICKET
+          && partOut.consumedItems().size() == 1 && partOut.consumedItems().get(0).after() != null,
+          "2 -> 1 ticket reset records partial removal");
+      var partPkts = drain(h.channel);
+      expect(partPkts.size() == 4 && partPkts.get(0).opcode() == 0x8671
+          && partPkts.get(1).opcode() == 0x0069 && partPkts.get(2).opcode() == 0x0E58
+          && partPkts.get(3).opcode() == 60812,
+          "2 -> 1 ticket reset pushes 60812");
+      var afterRow = partOut.consumedItems().get(0).after();
+      expect(afterRow.count() == 1 && Arrays.equals(partPkts.get(3).body(),
+          BackpackSender.buildDefinition(afterRow, afterRow.count())),
+          "2 -> 1 60812 packet matches BackpackSender.buildDefinition");
+
+      var delOut = svc.handleResetDailyTodo(h.context, h.session, h.owner, PaymentMode.TICKET_ONLY);
+      expect(delOut.success() && delOut.paymentUsed() == PaymentUsed.TICKET
+          && delOut.consumedItems().size() == 1 && delOut.consumedItems().get(0).after() == null,
+          "1 -> 0 ticket reset records full slot depletion");
+      var delPkts = drain(h.channel);
+      expect(delPkts.size() == 4 && delPkts.get(0).opcode() == 0x8671
+          && delPkts.get(1).opcode() == 0x0069 && delPkts.get(2).opcode() == 0x0E58
+          && delPkts.get(3).opcode() == 60812,
+          "1 -> 0 ticket reset pushes 60812");
+      var beforeRow = delOut.consumedItems().get(0).before();
+      expect(beforeRow.count() == 1 && Arrays.equals(delPkts.get(3).body(),
+          BackpackSender.buildDelete(beforeRow, beforeRow.count())),
+          "1 -> 0 60812 packet matches BackpackSender.buildDelete");
     }
   }
 
@@ -286,6 +391,12 @@ public final class L010DailyTodoWorkflowTest {
           + "EquipInfo_Status_key TEXT DEFAULT '',EquipInfo_Status_value REAL DEFAULT 0)");
       sql.execute("INSERT OR REPLACE INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,MaxPossessionLimit,Grade,EquipInfo_MaxDurability)"
           + " VALUES(1,'Daily_Reset_Ticket','CONSUME',99,0,'NORMAL',0),(2,'Reward_Potion','CONSUME',99,0,'NORMAL',0)");
+      sql.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY,"
+          + "item_def_id TEXT,item_level INTEGER,grade TEXT,equip_category TEXT,"
+          + "equip_part TEXT,base_status_id TEXT,attack_power REAL,src_file TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL,"
+          + "kind TEXT NOT NULL,status_key TEXT NOT NULL,value REAL NOT NULL,source TEXT NOT NULL,"
+          + "PRIMARY KEY(instance_id,kind,status_key))");
       sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + "character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
           + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,"
@@ -314,6 +425,7 @@ public final class L010DailyTodoWorkflowTest {
           <item><Id value="Daily_Stage_C"/><MissionType value="GROUP"/><ResetType value="DAILY"/><AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition><ExcludeCondition><Enable value="false"/></ExcludeCondition><CompleteCondition><DetailConditionCompleteType value="OR"/><StageClearCount value="1"/><StageConditions><item><key value="Stage_C"/><value><ClearCount value="1"/></value></item></StageConditions></CompleteCondition><CompleteReward><Gold value="30"/><DailyTodoAchievementPoint value="1"/></CompleteReward></item>
           <item><Id value="Daily_Stage_D"/><MissionType value="GROUP"/><ResetType value="DAILY"/><AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition><ExcludeCondition><Enable value="false"/></ExcludeCondition><CompleteCondition><DetailConditionCompleteType value="OR"/><StageClearCount value="1"/><StageConditions><item><key value="Stage_D"/><value><ClearCount value="1"/></value></item></StageConditions></CompleteCondition><CompleteReward><Gold value="30"/><DailyTodoAchievementPoint value="1"/></CompleteReward></item>
           <item><Id value="Daily_Stage_E"/><MissionType value="GROUP"/><ResetType value="DAILY"/><AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition><ExcludeCondition><Enable value="false"/></ExcludeCondition><CompleteCondition><DetailConditionCompleteType value="OR"/><StageClearCount value="1"/><StageConditions><item><key value="Stage_E"/><value><ClearCount value="1"/></value></item></StageConditions></CompleteCondition><CompleteReward><Gold value="30"/><DailyTodoAchievementPoint value="1"/></CompleteReward></item>
+          <item><Id value="Daily_ZeroGold_Stage"/><MissionType value="GROUP"/><ResetType value="DAILY"/><AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition><ExcludeCondition><Enable value="false"/></ExcludeCondition><CompleteCondition><DetailConditionCompleteType value="OR"/><StageClearCount value="1"/><StageConditions><item><key value="Stage_Zero"/><value><ClearCount value="1"/></value></item></StageConditions></CompleteCondition><CompleteReward><Gold value="0"/><DailyTodoAchievementPoint value="1"/></CompleteReward></item>
           <item><Id value="Daily_Enhance_1"/><MissionType value="GROUP"/><ResetType value="DAILY"/><AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition><ExcludeCondition><Enable value="false"/></ExcludeCondition><CompleteCondition><AttemptEnhanceCount value="1"/></CompleteCondition><CompleteReward><Gold value="40"/><DailyTodoAchievementPoint value="2"/></CompleteReward></item>
           <item><Id value="Daily_Inherit_1"/><MissionType value="GROUP"/><ResetType value="DAILY"/><AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition><ExcludeCondition><Enable value="false"/></ExcludeCondition><CompleteCondition><InheritEnhanceCount value="1"/></CompleteCondition><CompleteReward><Gold value="45"/><DailyTodoAchievementPoint value="2"/></CompleteReward></item>
         </DailyTodoInfo></allm>
