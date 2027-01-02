@@ -138,29 +138,35 @@ public final class JewelImprintCraftFuzzTest_PR1160 {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Session session = makeSession(CHAR_ID, "RedteamProbe");
 
-      // 复现 1：已穿戴时装 (tab=4, equipped=1, AVATAR_TAB + EquipInfo_EquipPart) 绕过现役校验
+      // 防回归 1：已穿戴时装 (tab=4, equipped=1, AVATAR_TAB + EquipInfo_EquipPart) 被严格守卫拒绝
       Map<String, Object> avatarOut = invokeMakePiece(dao, session, ROW_EQUIPPED_AVATAR);
       check(
-          Integer.valueOf(0).equals(avatarOut.get("Result")),
-          "repro: unpatched StarEngraveService allows equipped avatar (Result=0)");
+          Integer.valueOf(1).equals(avatarOut.get("Result")),
+          "patched StarEngraveService rejects equipped avatar (Result=1)");
       check(
-          hasStarEngraveRow(db, CHAR_ID, ROW_EQUIPPED_AVATAR),
-          "repro: equipped avatar persisted into p12_item_star_engrave");
+          !hasStarEngraveRow(db, CHAR_ID, ROW_EQUIPPED_AVATAR),
+          "patched: equipped avatar not persisted into p12_item_star_engrave");
 
-      // 复现 2：已穿戴宠物 (tab=3, equipped=1, PET_TAB + EquipInfo_EquipPart) 绕过现役校验
+      // 防回归 2：已穿戴宠物 (tab=3, equipped=1, PET_TAB + EquipInfo_EquipPart) 被严格守卫拒绝
       Map<String, Object> petOut = invokeMakePiece(dao, session, ROW_EQUIPPED_PET);
       check(
-          Integer.valueOf(0).equals(petOut.get("Result")),
-          "repro: unpatched StarEngraveService allows equipped pet (Result=0)");
+          Integer.valueOf(1).equals(petOut.get("Result")),
+          "patched StarEngraveService rejects equipped pet (Result=1)");
       check(
-          hasStarEngraveRow(db, CHAR_ID, ROW_EQUIPPED_PET),
-          "repro: equipped pet persisted into p12_item_star_engrave");
+          !hasStarEngraveRow(db, CHAR_ID, ROW_EQUIPPED_PET),
+          "patched: equipped pet not persisted into p12_item_star_engrave");
 
-      // 复现 3：无部位 EQUIPMENT_TAB 杂物 (tab=0, equipped=0, EquipInfo_EquipPart='') 绕过现役校验
+      // 防回归 3：无部位 EQUIPMENT_TAB 杂物 (tab=0, equipped=0, EquipInfo_EquipPart='') 被严格守卫拒绝
       Map<String, Object> junkOut = invokeMakePiece(dao, session, ROW_PARTLESS_EQUIP_TAB);
       check(
-          Integer.valueOf(0).equals(junkOut.get("Result")),
-          "repro: unpatched StarEngraveService allows partless EQUIPMENT_TAB item (Result=0)");
+          Integer.valueOf(1).equals(junkOut.get("Result")),
+          "patched StarEngraveService rejects partless EQUIPMENT_TAB item (Result=1)");
+      check(
+          !hasStarEngraveRow(db, CHAR_ID, ROW_PARTLESS_EQUIP_TAB),
+          "patched: partless EQUIPMENT_TAB item not persisted into p12_item_star_engrave");
+      check(
+          countStarEngraveRows(db) == 0,
+          "patched: invalid targets wrote 0 rows into p12_item_star_engrave");
 
       // 对照：正常已穿戴装备与背包装备均可正常刻印
       Map<String, Object> weaponOut = invokeMakePiece(dao, session, ROW_EQUIPPED_WEAPON);
@@ -362,6 +368,14 @@ public final class JewelImprintCraftFuzzTest_PR1160 {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
+    }
+  }
+
+  private static int countStarEngraveRows(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM p12_item_star_engrave")) {
+      return rs.next() ? rs.getInt(1) : 0;
     }
   }
 

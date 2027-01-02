@@ -836,6 +836,12 @@ public final class StarEngraveServiceRegression {
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
+            "INSERT INTO ItemInfo (Id, InventoryTab, EquipInfo_EquipPart) VALUES "
+                + "('TEST_AVATAR_HAIR', 'AVATAR_TAB', 'AVATAR_HAIR'),"
+                + "('TEST_PET_COMPANION', 'PET_TAB', 'PET'),"
+                + "('TEST_EQUIP_MISC_NOPART', 'EQUIPMENT_TAB', ''),"
+                + "('TEST_ARMOR_BAG', 'EQUIPMENT_TAB', 'ARMOR')");
+        st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
                 + "(51001, 1001, 0, 0, 'TEST_WEAPON_A', 1, 0, datetime('now', '-1 hour')),"
@@ -843,28 +849,45 @@ public final class StarEngraveServiceRegression {
                 + "(51003, 1001, 1, 2, 'TEST_WEAPON_A', 1, 0, NULL),"
                 + "(51004, 1001, 0, 3, 'TEST_POTION_A', 1, 0, NULL),"
                 + "(51005, 1001, 0, 4, 'TEST_WEAPON_A', 1, 0, datetime('now', '+1 day')),"
-                + "(61010, 1001, 2, 0, 'TEST_STAR_PIECE_MAT', 10, 0, NULL)");
+                + "(51006, 1001, 4, -1, 'TEST_AVATAR_HAIR', 1, 1, NULL),"
+                + "(51007, 1001, 3, -1, 'TEST_PET_COMPANION', 1, 1, NULL),"
+                + "(51008, 1001, 0, 5, 'TEST_EQUIP_MISC_NOPART', 1, 0, NULL),"
+                + "(51009, 1001, 0, -1, 'TEST_WEAPON_A', 1, 1, NULL),"
+                + "(51010, 1001, 0, 6, 'TEST_ARMOR_BAG', 1, 0, NULL),"
+                + "(61010, 1001, 2, 0, 'TEST_STAR_PIECE_MAT', 20, 0, NULL),"
+                + "(61011, 1001, 2, 1, 'TEST_STAR_UP_MAT', 10, 0, NULL)");
       }
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Session session = makeSession(CHAR_A, "TesterA");
-      long[] invalidTargets = {51001L, 51002L, 51003L, 51004L};
+      long[] invalidTargets = {51001L, 51002L, 51003L, 51004L, 51006L, 51007L, 51008L};
       String[] labels = {
         "expired equipment target",
         "stack_count>1 target",
         "non-equipment tab target",
-        "non-equipment ItemInfo target"
+        "non-equipment ItemInfo target",
+        "equipped avatar target",
+        "equipped pet target",
+        "partless EQUIPMENT_TAB misc target"
       };
       for (int i = 0; i < invalidTargets.length; i++) {
-        Map<String, Object> out = new LinkedHashMap<>();
+        Map<String, Object> pieceOut = new LinkedHashMap<>();
         StarEngraveService.makePiece(
             dao, CHAR_A, session,
             new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
                 StarEngraveService.encodeMakePieceRequest(invalidTargets[i], 0)),
-            out);
-        check(Integer.valueOf(1).equals(out.get("Result")), labels[i] + " rejected");
+            pieceOut);
+        check(Integer.valueOf(1).equals(pieceOut.get("Result")), labels[i] + " 0x1BF1 rejected");
+        Map<String, Object> levelUpOut = new LinkedHashMap<>();
+        StarEngraveService.levelUp(
+            dao, CHAR_A, session,
+            new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+                StarEngraveService.encodeLevelUpRequest(invalidTargets[i])),
+            levelUpOut);
+        check(Integer.valueOf(1).equals(levelUpOut.get("Result")), labels[i] + " 0xD7DA rejected");
       }
       check(queryGold(db, CHAR_A) == 20000L, "invalid targets left gold untouched");
-      check(queryRowStack(db, 61010L) == 10, "invalid targets left materials untouched");
+      check(queryRowStack(db, 61010L) == 20, "invalid targets left piece materials untouched");
+      check(queryRowStack(db, 61011L) == 10, "invalid targets left level-up materials untouched");
       try (Connection conn = db.open()) {
         check(countRows(conn, "p12_item_star_engrave") == 0, "invalid targets wrote 0 star rows");
         check(countRows(conn, "p12_item_star_engrave_pieces") == 0, "invalid targets wrote 0 piece rows");
@@ -878,11 +901,38 @@ public final class StarEngraveServiceRegression {
               StarEngraveService.encodeMakePieceRequest(51005L, 0)),
           validOut);
       check(Integer.valueOf(0).equals(validOut.get("Result")), "valid unexpired equipment succeeds");
+
+      // Valid equipped weapon (tab=0, equipped=1) and backpack armor (tab=0, equipped=0) complete engrave + levelUp.
+      assertCompleteEngraveAndLevelUp(dao, session, 51009L, "equipped weapon (tab=0, equipped=1)");
+      assertCompleteEngraveAndLevelUp(dao, session, 51010L, "backpack armor (tab=0, equipped=0)");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();
       deleteTree(dir);
     }
+  }
+
+  private static void assertCompleteEngraveAndLevelUp(
+      P12WaveStateDao dao, Session session, long itemRowId, String label) {
+    for (int slot = 0; slot < 2; slot++) {
+      Map<String, Object> out = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(itemRowId, slot)),
+          out);
+      check(Integer.valueOf(0).equals(out.get("Result")), label + " makePiece slot " + slot + " succeeds");
+    }
+    Map<String, Object> upOut = new LinkedHashMap<>();
+    StarEngraveService.levelUp(
+        dao, CHAR_A, session,
+        new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+            StarEngraveService.encodeLevelUpRequest(itemRowId)),
+        upOut);
+    check(Integer.valueOf(0).equals(upOut.get("Result")), label + " levelUp succeeds");
+    check(
+        StarEngraveService.loadStarEngraveData(dao, CHAR_A, itemRowId).level() == 1,
+        label + " reached starLevel=1");
   }
 
   private static void verifyCircuitBreakerSessionMismatchAndZeroGoldUnknownChar() throws Exception {
