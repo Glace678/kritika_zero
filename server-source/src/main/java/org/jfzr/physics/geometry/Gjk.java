@@ -32,6 +32,7 @@ public final class Gjk {
 
     private static final int MAX_ITERATIONS = 64;
     private static final double RELATIVE_ULP_GUARD = 16.0 * Math.ulp(1.0);
+    private static final double SAFE_DOT_SCALE_LIMIT = 1e150;
 
     private Gjk() {
     }
@@ -64,30 +65,28 @@ public final class Gjk {
             Vec3 point = projected.point();
             double upper = point.norm();
             if (!Double.isFinite(upper)) {
-                return new Result(State.UNRESOLVED, upper, bestLower,
-                        bestNormal, projected.feature(), iteration);
+                return unresolved(upper, bestLower, bestNormal, projected.feature(), iteration);
             }
             if (upper <= tolerance) {
-                return new Result(State.NEAR_OR_INTERSECTING, upper, 0,
-                        Vec3.ZERO, projected.feature(), iteration);
+                return new Result(State.NEAR_OR_INTERSECTING, upper, 0, Vec3.ZERO, projected.feature(), iteration);
             }
             Vec3 normal = point.normalized();
             Vec3 next = support.sample(normal.times(-1));
-            double gap = normal.dot(next);
+            double gap = dotUnitSafe(normal, next);
+            if (!Double.isFinite(gap)) {
+                return unresolved(upper, Math.min(bestLower, upper), bestNormal, projected.feature(), iteration);
+            }
             if (gap > bestLower) {
                 bestLower = gap;
                 bestNormal = normal;
             }
             double lower = Math.min(bestLower, upper);
-            double effectiveTolerance = Math.max(tolerance,
-                    Math.max(1.0, upper) * RELATIVE_ULP_GUARD);
-            if (Double.isFinite(upper) && lower > 0 && upper - lower <= effectiveTolerance) {
-                return new Result(State.SEPARATED, upper, lower,
-                        bestNormal, projected.feature(), iteration);
+            double effectiveTolerance = Math.max(tolerance, Math.max(1.0, upper) * RELATIVE_ULP_GUARD);
+            if (lower > 0 && upper - lower <= effectiveTolerance) {
+                return new Result(State.SEPARATED, upper, lower, bestNormal, projected.feature(), iteration);
             }
             if (upper >= previousDistance || visited.contains(next) || iteration == MAX_ITERATIONS) {
-                return new Result(State.UNRESOLVED, upper, lower,
-                        bestNormal, projected.feature(), iteration);
+                return unresolved(upper, lower, bestNormal, projected.feature(), iteration);
             }
             previousDistance = upper;
             visited.add(next);
@@ -96,5 +95,30 @@ public final class Gjk {
             candidates.add(next);
         }
         throw new AssertionError("unreachable GJK iteration guard");
+    }
+
+    private static Result unresolved(double upper, double lower, Vec3 normal,
+                                     List<Vec3> feature, int iteration) {
+        return new Result(State.UNRESOLVED, upper, lower, normal, feature, iteration);
+    }
+
+    /** Overflow-safe dot product for a unit normal against an arbitrary-scale vector. */
+    static double dotUnitSafe(Vec3 unitNormal, Vec3 vector) {
+        double maxAbs = vector.maxAbsComponent();
+        if (maxAbs <= SAFE_DOT_SCALE_LIMIT) {
+            double raw = unitNormal.dot(vector);
+            if (Double.isFinite(raw)) {
+                return raw;
+            }
+        }
+        if (maxAbs == 0.0) {
+            return 0.0;
+        }
+        int shift = -Math.getExponent(maxAbs);
+        double sx = Math.scalb(vector.x(), shift);
+        double sy = Math.scalb(vector.y(), shift);
+        double sz = Math.scalb(vector.z(), shift);
+        double scaledDot = (unitNormal.x() * sx + unitNormal.y() * sy) + unitNormal.z() * sz;
+        return Math.scalb(scaledDot, -shift);
     }
 }

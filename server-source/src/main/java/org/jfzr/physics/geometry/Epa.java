@@ -210,8 +210,8 @@ public final class Epa {
             for (int iteration = 0; iteration <= MAX_EXPANSIONS; iteration++) {
                 Face nearest = nearestFace();
                 Vec3 point = support.sample(nearest.normal);
-                double supportProjection = point.dot(nearest.normal);
-                if (Double.isNaN(supportProjection)) {
+                double supportProjection = Gjk.dotUnitSafe(nearest.normal, point);
+                if (!Double.isFinite(supportProjection)) {
                     return result(State.UNRESOLVED, nearest, Double.POSITIVE_INFINITY);
                 }
                 double upper = Math.max(nearest.distance, supportProjection);
@@ -376,12 +376,27 @@ public final class Epa {
 
         private Face face(int first, int second, int third) {
             Vec3 anchor = vertices.get(first);
-            Vec3 normal = vertices.get(second).minus(anchor).cross(vertices.get(third).minus(anchor));
+            Vec3 b = vertices.get(second);
+            Vec3 c = vertices.get(third);
+            double maxAbs = Math.max(maxComponentAbs(anchor),
+                    Math.max(maxComponentAbs(b), maxComponentAbs(c)));
+            Vec3 edgeOne;
+            Vec3 edgeTwo;
+            if (maxAbs > 1e150) {
+                int shift = -Math.getExponent(maxAbs);
+                Vec3 sa = scaleVector(anchor, shift);
+                edgeOne = scaleVector(b, shift).minus(sa);
+                edgeTwo = scaleVector(c, shift).minus(sa);
+            } else {
+                edgeOne = b.minus(anchor);
+                edgeTwo = c.minus(anchor);
+            }
+            Vec3 normal = edgeOne.cross(edgeTwo);
             if (!(normal.normSquared() > 0)) {
                 return null;
             }
             Vec3 unit = normal.normalized();
-            return new Face(first, second, third, unit, unit.dot(anchor));
+            return new Face(first, second, third, unit, Gjk.dotUnitSafe(unit, anchor));
         }
 
         private Result result(State state, Face face, double upper) {
