@@ -214,6 +214,7 @@ final class PartyState {
     this.maze = maze;
     this.profileResolver = profileResolver;
     this.dungeonSync = new PartyDungeonSync(this.clockNs);
+    this.dungeonSync.configureSessionLookup(this::findSessionByCharId);
     this.dungeonSync.configureMazeContext(maze, this.stageIdToHash, stageGraphLookup, this.clockMs);
   }
 
@@ -578,7 +579,7 @@ final class PartyState {
         }
         continue;
       }
-      if (active != null || (!runEnded && nowMs < entry.getValue())) {
+      if (!runEnded && nowMs < entry.getValue()) {
         continue;
       }
       it.remove();
@@ -597,6 +598,27 @@ final class PartyState {
     if (expired.isEmpty()) {
       return LeaderReconcile.NONE;
     }
+    return finalizeExpiredEvictionLocked(p, expired);
+  }
+
+  LeaderReconcile evictExpiredMemberLocked(MutableParty p, int charId) {
+    if (p == null) {
+      return LeaderReconcile.NONE;
+    }
+    p.disconnectedMembers.remove(charId);
+    dungeonSync.removeDisconnectedMember(p.serial, charId);
+    MutableMember removed = p.members.remove(charId);
+    if (removed == null) {
+      return LeaderReconcile.NONE;
+    }
+    byMember.remove(charId, p);
+    clearPendingForMemberInParty(p.serial, charId);
+    bridgeLeaveRoom(charId);
+    return finalizeExpiredEvictionLocked(p, List.of(removed.snapshot()));
+  }
+
+  private LeaderReconcile finalizeExpiredEvictionLocked(
+      MutableParty p, List<MemberSnapshot> expired) {
     boolean allDisconnected = !p.members.isEmpty()
         && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
     if (p.members.isEmpty() || allDisconnected) {
@@ -621,7 +643,9 @@ final class PartyState {
     }
     PartySnapshot after = p.snapshot();
     dungeonSync.syncPartyState(p.serial, after);
-    return new LeaderReconcile(after, expired, leaderChanged);
+    PartyDungeonSync.RunTermination runTerm =
+        dungeonSync.reconcileRunIfStaleLocked(p.serial, nowNs(), 0L);
+    return new LeaderReconcile(after, expired, leaderChanged, runTerm);
   }
 
   int pickNextLeaderLocked(MutableParty p) {
