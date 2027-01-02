@@ -64,6 +64,7 @@ public final class LoopG11BettingClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -829,11 +830,7 @@ public final class LoopG11BettingClosureRegression {
     P12EconomyService.openBettingRound(dao, 106, System.currentTimeMillis() + 60_000L, 0);
     EmbeddedChannel ch = new EmbeddedChannel();
     try {
-      Session onlineAlice = new Session("g11-online-101", ch, null);
-      onlineAlice.characterId(101);
-      onlineAlice.accountId(1L);
-      onlineAlice.playerSerial(1010);
-      onlineAlice.account("Alice");
+      Session onlineAlice = makeOnlineSession(ch, 101, 1L, "Alice");
       byte[] p8 = new PacketWriter().u32(1).u32(100).toByteArray();
       byte[] p12 = new PacketWriter().u32(1).u32(0).u32(200).toByteArray();
       byte[] p16 = new PacketWriter().u32(1).u32(0).u64(300L).toByteArray();
@@ -1022,6 +1019,197 @@ public final class LoopG11BettingClosureRegression {
     }
   }
 
+  private static void verifyNativeArrayElementPayloads(Database db, P12WaveStateDao dao) throws Exception {
+    P12EconomyService.openBettingRound(dao, 301, System.currentTimeMillis() + 60_000L, 0);
+    Session alice = makeSession(101, 1L, "Alice");
+    long aliceBefore = goldOf(db, 101);
+
+    // 合法原生数组元素体：16B (1x u32)、20B (2x u32)、28B (2x u64)
+    byte[] arr16 = new PacketWriter().u32(1).u16(1).u16(14652).u32(1).u32(11).toByteArray();
+    byte[] arr20 = new PacketWriter().u32(1).u16(1).u16(14652).u32(2).u32(21).u32(22).toByteArray();
+    byte[] arr28 = new PacketWriter().u32(1).u16(1).u16(14652).u32(2).u64(31L).u64(32L).toByteArray();
+    check(arr16.length == 16 && arr20.length == 20 && arr28.length == 28,
+        "native array payloads have exact 16B/20B/28B lengths");
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, arr16)) == 0,
+        "16B native array (1x u32) accepted");
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, arr20)) == 0,
+        "20B native array (2x u32) accepted");
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, arr28)) == 0,
+        "28B native array (2x u64) accepted");
+    check(goldOf(db, 101) == aliceBefore - 500L, "16B/20B/28B native array bets deducted exact 500 gold");
+
+    // 在线 3B 信封包裹版 (19B / 23B / 31B)
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session onlineCarol = makeOnlineSession(ch, 103, 3L, "Carol");
+      long carolBefore = goldOf(db, 103);
+      check(resultCode(dispatch(db, onlineCarol, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, arr16, 1))) == 0,
+          "online 16B+3B native array accepted");
+      check(resultCode(dispatch(db, onlineCarol, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, arr20, 2))) == 0,
+          "online 20B+3B native array accepted");
+      check(resultCode(dispatch(db, onlineCarol, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, arr28, 3))) == 0,
+          "online 28B+3B native array accepted");
+      check(goldOf(db, 103) == carolBefore - 500L, "online wrapped native array bets deducted exact 500 gold");
+    } finally {
+      ch.finishAndReleaseAll();
+    }
+
+    // 非法数组与尾随垃圾载荷必须 100% 拒绝且 0 扣款
+    long aliceMid = goldOf(db, 101);
+    long ticketsMid = queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 301");
+    byte[][] malformed = {
+        new PacketWriter().u32(1).u16(1).u16(14652).u32(2).u32(11).toByteArray(),
+        new PacketWriter().u32(1).u16(1).u16(14652).u32(1).bytes(new byte[] {1, 2, 3}).toByteArray(),
+        new PacketWriter().u32(1).u16(1).u16(14652).u32(1).bytes(new byte[] {1, 2, 3, 4, 5}).toByteArray(),
+        new PacketWriter().u32(1).u16(1).u16(14652).u32(0).toByteArray(),
+        new PacketWriter().u32(1).u16(1).u16(14652).u32(1001).toByteArray(),
+        new PacketWriter().u32(1).u16(0).u16(0).u64(100L).u32(999).toByteArray(),
+        new byte[10]
+    };
+    for (int i = 0; i < malformed.length; i++) {
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, malformed[i])) == 1,
+          "malformed array/trailing payload #" + i + " rejected");
+    }
+    check(goldOf(db, 101) == aliceMid, "malformed array payloads deduct 0 gold");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 301") == ticketsMid,
+        "malformed array payloads create 0 tickets");
+
+    P12EconomyService.settleBettingRound(dao, 301, 1, "ArrayChamp");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "round 301 Alice claimed cleanly");
+    check(Boolean.TRUE.equals(dispatch(db, makeSession(103, 3L, "Carol"), P12EconomyService.OP_BETTING_REWARD,
+        new byte[0]).get("IsSucceeded")), "round 301 Carol claimed cleanly");
+    verifyJournalBalanced(db);
+  }
+
+  private static void verifyHistoricalLossDoesNotBlockZeroWinnerRefund(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session carol = makeSession(103, 3L, "Carol");
+
+    // 历史败局 Round 302：Alice 押 1 输，暂不触发 0xAB57 清理
+    P12EconomyService.openBettingRound(dao, 302, System.currentTimeMillis() + 60_000L, 0);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(100).toByteArray())) == 0, "Alice bets 100 opt1 in round 302");
+    check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(100).toByteArray())) == 0, "Carol bets 100 opt2 in round 302");
+    P12EconomyService.settleBettingRound(dao, 302, 2, "Round302Carol");
+
+    // 较新流局 Round 303：无人押中 opt9，settled_win_pool = 0, settled_total_pool > 0
+    P12EconomyService.openBettingRound(dao, 303, System.currentTimeMillis() + 60_000L, 500);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(250).toByteArray())) == 0, "Alice bets 250 opt1 in round 303");
+    check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(150).toByteArray())) == 0, "Carol bets 150 opt1 in round 303");
+    P12EconomyService.settleBettingRound(dao, 303, 9, "Round303NoWinner");
+
+    long aliceBeforeClaim = goldOf(db, 101);
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "first 0xAB57 prioritizes zero-winner refund over historical loss");
+    check(goldOf(db, 101) == aliceBeforeClaim + 250L, "first 0xAB57 refunds exact 250 principal");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 303 AND character_id = 101"
+        + " AND status = 'REFUNDED'") == 1L, "round 303 Alice ticket marked REFUNDED");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 302 AND character_id = 101"
+        + " AND status = 'PLACED'") == 1L, "historical loss round 302 ticket still PLACED before second claim");
+
+    // 第二次 0xAB57 独立清理历史败局 Round 302
+    check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "second 0xAB57 cleans historical loss with IsSucceeded=false");
+    check(goldOf(db, 101) == aliceBeforeClaim + 250L, "cleaning historical loss does not alter gold");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 302 AND character_id = 101"
+        + " AND status = 'LOST'") == 1L, "historical loss round 302 ticket marked LOST");
+
+    // 清理 Carol 在 302/303 的票据
+    check(Boolean.TRUE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Carol claims round 302 win");
+    check(Boolean.TRUE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Carol claims round 303 refund");
+    verifyJournalBalanced(db);
+  }
+
+  private static void verifyMergedCharacterMultiTicketPayoutAndZeroStrandedPool(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    Session carol = makeSession(103, 3L, "Carol");
+
+    // 场景 A：单角色单轮 3 票各押 100（赢家池 300，可分配奖池 1000），预告与实发严格等于 1000 且托管池归零
+    P12EconomyService.openBettingRound(dao, 304, System.currentTimeMillis() + 60_000L, 0);
+    for (int i = 0; i < 3; i++) {
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+          new PacketWriter().u32(1).u32(100).toByteArray())) == 0, "Alice round 304 ticket #" + (i + 1));
+    }
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(700).toByteArray())) == 0, "Bob bets 700 opt2 in round 304");
+    P12EconomyService.settleBettingRound(dao, 304, 1, "MergedSingleWinner");
+
+    Map<String, Object> preview304 = decodeBettingInfoReply(
+        dispatchRaw(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]).body());
+    long previewReward304 = ((Number) preview304.get("RewardTicketCount")).longValue();
+    check(previewReward304 == 1000L, "0xBCE9 preview reports exact 1000 for 3x100 winning tickets");
+    long aliceBefore304 = goldOf(db, 101);
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "0xAB57 claims merged multi-ticket reward");
+    long actual304 = goldOf(db, 101) - aliceBefore304;
+    check(actual304 == previewReward304 && actual304 == 1000L,
+        "0xAB57 payout matches 0xBCE9 preview exactly (1000 == 1000)");
+    long round304Net = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "betting:round:304", "betting:round:304");
+    check(round304Net == 0L, "betting:round:304 has 0 stranded remainder after single-winner multi-ticket claim");
+    check(Boolean.FALSE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Bob losing ticket in round 304 settles cleanly as LOST");
+
+    // 场景 B：多角色多票（Alice 3x100=300, Carol 4x100=400, Bob 300 败；总池 1000，赢家池 700）
+    P12EconomyService.openBettingRound(dao, 305, System.currentTimeMillis() + 60_000L, 0);
+    for (int i = 0; i < 3; i++) {
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+          new PacketWriter().u32(1).u32(100).toByteArray())) == 0, "Alice round 305 ticket #" + (i + 1));
+    }
+    for (int i = 0; i < 4; i++) {
+      check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+          new PacketWriter().u32(1).u32(100).toByteArray())) == 0, "Carol round 305 ticket #" + (i + 1));
+    }
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(300).toByteArray())) == 0, "Bob bets 300 opt2 in round 305");
+    P12EconomyService.settleBettingRound(dao, 305, 1, "MergedMultiWinner");
+
+    long alicePreview305 = ((Number) decodeBettingInfoReply(
+        dispatchRaw(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]).body())
+        .get("RewardTicketCount")).longValue();
+    long carolPreview305 = ((Number) decodeBettingInfoReply(
+        dispatchRaw(db, carol, P12EconomyService.OP_BETTING_INFO, new byte[0]).body())
+        .get("RewardTicketCount")).longValue();
+    check(alicePreview305 == 428L && carolPreview305 == 571L,
+        "multi-winner 0xBCE9 previews match floor(300*1000/700)=428 and floor(400*1000/700)=571");
+
+    long aliceBefore305 = goldOf(db, 101);
+    long carolBefore305 = goldOf(db, 103);
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Alice claims merged multi-winner payout");
+    check(Boolean.TRUE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Carol claims merged multi-winner payout");
+    long aliceActual305 = goldOf(db, 101) - aliceBefore305;
+    long carolActual305 = goldOf(db, 103) - carolBefore305;
+    check(aliceActual305 == alicePreview305 && carolActual305 == carolPreview305,
+        "multi-winner 0xAB57 payouts match 0xBCE9 previews exactly");
+    long round305Net = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "betting:round:305", "betting:round:305");
+    check(aliceActual305 + carolActual305 + round305Net == 1000L && round305Net == 1L,
+        "round 305 conserves 1000 pool exactly (999 paid + 1 indivisible cross-winner remainder)");
+    check(Boolean.FALSE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Bob losing ticket in round 305 settles cleanly as LOST");
+    verifyJournalBalanced(db);
+  }
+
   private static void verifyRoundImmutabilityAndSoftDeleteGuard(Database db, P12WaveStateDao dao)
       throws Exception {
     boolean reopenRejected = false;
@@ -1077,6 +1265,10 @@ public final class LoopG11BettingClosureRegression {
         verifyOnlineEnvelopeAndReplayProtection(db, dao);
         verifyCrossPathUnifiedPoolFallbackAndIdempotency(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
+        exec(db, "UPDATE game_character SET delete_at = NULL WHERE id = 103");
+        verifyNativeArrayElementPayloads(db, dao);
+        verifyHistoricalLossDoesNotBlockZeroWinnerRefund(db, dao);
+        verifyMergedCharacterMultiTicketPayoutAndZeroStrandedPool(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
