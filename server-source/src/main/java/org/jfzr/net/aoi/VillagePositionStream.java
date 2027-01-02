@@ -640,6 +640,8 @@ public final class VillagePositionStream {
     if (!state.sameContext(session)) {
       state.resetContext(session, limits);
       fanoutThrottles.remove(session);
+    } else {
+      state.setBudgets(limits.burstMetres(), limits.climbBurstMetres(), limits.fallBurstMetres());
     }
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
@@ -650,6 +652,7 @@ public final class VillagePositionStream {
     Seat actor = existing(session);
     if (actor != null && refresh(actor)) {
       grid.evictFarForActor(actor.slot);
+      wakeFollowingViewers(actor);
     }
   }
 
