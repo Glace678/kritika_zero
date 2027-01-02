@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.InventoryItemBusiness;
@@ -311,12 +312,21 @@ final class SalvageVaultSnapshot {
             """, stored.owner(), item.tab(), item.slot()) != 0) {
       throw new IllegalArgumentException("Original bag slot or identity is no longer free");
     }
-    if (count(connection, """
-        SELECT count(*) FROM ItemInfo i WHERE i.row_id=? AND i.Id=?
-          AND (COALESCE(CAST(i.MaxPossessionLimit AS INTEGER),0)<=0 OR
-            (SELECT COALESCE(SUM(v.stack_count),0) FROM character_inventory v
-             WHERE v.character_id=? AND v.item_id=i.Id)<CAST(i.MaxPossessionLimit AS INTEGER))
-        """, item.itemRowId(), item.itemId(), stored.owner()) != 1) {
+    long maxPossessionLimit;
+    try (var query = connection.prepareStatement(
+        "SELECT COALESCE(CAST(i.MaxPossessionLimit AS INTEGER),0) FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")) {
+      query.setLong(1, item.itemRowId());
+      query.setString(2, item.itemId());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Original item definition is no longer exact");
+        }
+        maxPossessionLimit = rows.getLong(1);
+      }
+    }
+    if (maxPossessionLimit > 0
+        && Math.addExact(RewardInventory.totalCount(connection, stored.owner(), item.itemId()), item.count())
+            > maxPossessionLimit) {
       throw new IllegalArgumentException("Original item definition is no longer exact");
     }
   }
