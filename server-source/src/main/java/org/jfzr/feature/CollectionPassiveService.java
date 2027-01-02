@@ -25,6 +25,7 @@ import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
@@ -277,22 +278,32 @@ public final class CollectionPassiveService {
       return List.of();
     }
 
+    try (Connection connection = db.open()) {
+      if (!TradeModels.tableExists(connection, "p4_account_collection")
+          || !TradeModels.tableExists(connection, "game_character")) {
+        return List.of();
+      }
+      return queryUnlockedCollections(connection, characterId);
+    } catch (SQLException ex) {
+      throw new IllegalStateException(
+          "Failed to load unlocked collections for character: " + characterId, ex);
+    }
+  }
+
+  private static List<String> queryUnlockedCollections(Connection connection, long characterId)
+      throws SQLException {
     var out = new java.util.ArrayList<String>();
-    try (Connection connection = db.open();
-        PreparedStatement ps =
-            connection.prepareStatement(
-                "SELECT col.category, col.collection_id FROM p4_account_collection col "
-                    + "JOIN game_character ch ON ch.account_id = col.account_id "
-                    + "WHERE ch.id = ? ORDER BY col.category, col.collection_id")) {
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT col.category, col.collection_id FROM p4_account_collection col "
+                + "JOIN game_character ch ON ch.account_id = col.account_id "
+                + "WHERE ch.id = ? ORDER BY col.category, col.collection_id")) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           out.add(rs.getString(1) + ":" + rs.getString(2));
         }
       }
-    } catch (SQLException ex) {
-      // Table may not exist in older minimal test fixtures.
-      return List.of();
     }
     return out;
   }

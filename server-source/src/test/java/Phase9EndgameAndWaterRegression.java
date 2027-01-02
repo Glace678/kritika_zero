@@ -258,6 +258,65 @@ public final class Phase9EndgameAndWaterRegression {
         "PASS online backup, rotation, corruption quarantine, verified latest and previous fallback");
   }
 
+  private static void checkSqlFailFast(Operation op) throws Exception {
+    try {
+      op.run();
+    } catch (IllegalStateException ex) {
+      check(ex.getCause() instanceof SQLException);
+      return;
+    }
+    throw new AssertionError("Should fail fast with IllegalStateException " + (count + 1));
+  }
+
+  private static void collectionSqlFailFast(Path dir) throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty("singleplayer.rebalance.enabled", "true");
+    SoloBalance solo = SoloBalance.from(properties);
+
+    try (var missingColDb = new Database(dir.resolve("col-missing.sqlite").toString(), solo)) {
+      try (var connection = missingColDb.open();
+          var statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER)");
+      }
+      check(CollectionPassiveService.unlockedForCharacter(missingColDb, 1).isEmpty());
+      check(CollectionPassiveService.bonuses(missingColDb, dir.toString(), 1).isEmpty());
+    }
+
+    try (var missingCharDb = new Database(dir.resolve("char-missing.sqlite").toString(), solo)) {
+      try (var connection = missingCharDb.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE p4_account_collection(account_id INTEGER,category TEXT,collection_id TEXT)");
+      }
+      check(CollectionPassiveService.unlockedForCharacter(missingCharDb, 1).isEmpty());
+      check(CollectionPassiveService.bonuses(missingCharDb, dir.toString(), 1).isEmpty());
+    }
+
+    try (var emptyDb = new Database(dir.resolve("col-empty.sqlite").toString(), solo)) {
+      try (var connection = emptyDb.open();
+          var statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER)");
+        statement.execute("INSERT INTO game_character(id,account_id) VALUES(1,10)");
+        statement.execute(
+            "CREATE TABLE p4_account_collection(account_id INTEGER,category TEXT,collection_id TEXT)");
+      }
+      check(CollectionPassiveService.unlockedForCharacter(emptyDb, 1).isEmpty());
+      check(CollectionPassiveService.bonuses(emptyDb, dir.toString(), 1).isEmpty());
+    }
+
+    try (var brokenDb = new Database(dir.resolve("col-broken.sqlite").toString(), solo)) {
+      try (var connection = brokenDb.open();
+          var statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER)");
+        statement.execute("INSERT INTO game_character(id,account_id) VALUES(1,10)");
+        statement.execute("CREATE TABLE p4_account_collection(account_id INTEGER,category TEXT)");
+      }
+      checkSqlFailFast(() -> CollectionPassiveService.unlockedForCharacter(brokenDb, 1));
+      checkSqlFailFast(() -> CollectionPassiveService.bonuses(brokenDb, dir.toString(), 1));
+    }
+    System.out.println("PASS collection missing-table guard and SQL fail-fast");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-only");
     Path file = dir.resolve("test.sqlite");
@@ -267,6 +326,7 @@ public final class Phase9EndgameAndWaterRegression {
       prepare(dir, db);
       lifecycle(dir, db, new TestClock());
     }
+    collectionSqlFailFast(dir);
     guard(file);
     count += Phase9RoundTwoRegression.run();
     Phase9ForceToleranceRollbackRegression.runAll();
