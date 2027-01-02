@@ -18,12 +18,19 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L081_PostCommitSyncGuard;
 import org.jfzr.session.Session;
 import org.jfzr.util.InventoryTabIndex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class EnhanceSync {
+  private static final Logger log = LoggerFactory.getLogger(EnhanceSync.class);
   private static final int MAX_RUNE_ENTRIES = 8;
   private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
+  private static final String MSG_REJECT = "强化条件不满足，请检查装备、金币、强化石或符文。";
+  private static final String MSG_CAS_CONFLICT = "装备或强化材料状态已变动，请稍后重试。";
+  private static final String MSG_DB_ERROR = "强化服务暂时异常，请稍后重试。";
 
   public record ConsumedRune(long inventoryId, int tab, int slot, String itemId, int usedCount, int remaining) {}
 
@@ -130,12 +137,12 @@ public final class EnhanceSync {
   }
 
   private static void executeRequest(GameContext ctx, Session clientSession, ParsedRequest req) {
+    int owner = clientSession.characterId();
+    EnhanceService.Attempt attempt;
+    List<ConsumedRune> consumedRunes = List.of();
+    boolean downgraded;
     try {
-      int owner = clientSession.characterId();
       var grades = QuestGradeOrder.forContext(ctx);
-      EnhanceService.Attempt attempt;
-      List<ConsumedRune> consumedRunes = List.of();
-      boolean downgraded = false;
       if (req.runeIndexes().isEmpty() && !req.protectFlag()) {
         var service = new EnhanceService(ctx.database(), ThreadLocalRandom.current(), grades);
         attempt = req.worn()
@@ -151,18 +158,72 @@ public final class EnhanceSync {
         consumedRunes = res.consumedRunes();
         downgraded = res.downgraded();
       }
-      var inv = new FeatureDb(ctx.database()).inventory(owner);
-      publishTarget(ctx, clientSession, attempt, inv);
-      publishConsumedRunes(ctx, clientSession, consumedRunes, inv);
-      publishMaterialAndResult(ctx, clientSession, attempt, inv, downgraded);
-      new QuestSync(ctx).publishCommittedQuestChanges(clientSession, owner, attempt.changedQuests());
     } catch (IllegalArgumentException ex) {
       // Send safe FAILED (1) 0x18AE frame without mutating gear/slots so the client unlocks its enhance UI.
-      ctx.sendPacket(clientSession, buildEnhanceResultPacket(1, 0, 0));
-      ctx.sendPacket(
-          clientSession, new Packet(3695, RoleListBuilder.wstr("强化条件不满足，请检查装备、金币、强化石或符文。")));
+      sendRejectedUnlock(ctx, clientSession, MSG_REJECT);
+      return;
+    } catch (IllegalStateException ex) {
+      if (hasSqlCause(ex)) {
+        log.error("[Enhance] local enhancement transaction database error char={}", owner, ex);
+        sendRejectedUnlock(ctx, clientSession, MSG_DB_ERROR);
+        throw ex;
+      }
+      log.warn(
+          "[Enhance] concurrent CAS conflict char={} worn={} tab={} slot={}: {}",
+          owner, req.worn(), req.tab(), req.slot(), ex.getMessage());
+      sendRejectedUnlock(ctx, clientSession, MSG_CAS_CONFLICT);
+      return;
     } catch (SQLException sqlFailure) {
+      log.error("[Enhance] local enhancement transaction database error char={}", owner, sqlFailure);
+      sendRejectedUnlock(ctx, clientSession, MSG_DB_ERROR);
       throw new IllegalStateException("Local enhancement transaction failed", sqlFailure);
+    }
+    publishCommittedAttempt(ctx, clientSession, owner, attempt, consumedRunes, downgraded);
+  }
+
+  private static void sendRejectedUnlock(GameContext ctx, Session clientSession, String message) {
+    ctx.sendPacket(clientSession, buildEnhanceResultPacket(1, 0, 0));
+    ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(message)));
+  }
+
+  private static boolean hasSqlCause(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 16; depth++) {
+      if (current instanceof SQLException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
+  private static void publishCommittedAttempt(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      EnhanceService.Attempt attempt,
+      List<ConsumedRune> consumedRunes,
+      boolean downgraded) {
+    var inv = new FeatureDb(ctx.database()).inventory(owner);
+    L081_PostCommitSyncGuard.runSafePostCommitPublish(
+        "enhance.publishTarget",
+        () -> L081_PostCommitSyncGuard.publishEnhanceTargetSafely(ctx, clientSession, attempt, inv),
+        () -> {
+          publishConsumedRunes(ctx, clientSession, consumedRunes, inv);
+          publishMaterialAndResult(ctx, clientSession, attempt, inv, downgraded);
+          publishQuestChangesSafely(ctx, clientSession, owner, attempt.changedQuests());
+        });
+  }
+
+  private static void publishQuestChangesSafely(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      java.util.Set<String> changedQuests) {
+    try {
+      new QuestSync(ctx).publishCommittedQuestChanges(clientSession, owner, changedQuests);
+    } catch (RuntimeException ex) {
+      log.warn("[L081] enhance quest sync degraded after commit char={}: {}", owner, ex.toString());
     }
   }
 
