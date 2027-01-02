@@ -153,6 +153,14 @@ public final class P12FriendMentorService {
     return clock.instant().getEpochSecond();
   }
 
+  static long registExpireCutoff(long nowEpochSecond) {
+    return nowEpochSecond - MENTOR_REGIST_EXPIRE_SECONDS;
+  }
+
+  static long applyExpireCutoff(long nowEpochSecond) {
+    return nowEpochSecond - MENTOR_APPLY_EXPIRE_SECONDS;
+  }
+
   public static void ensureMentorSchema(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
       st.execute(
@@ -799,13 +807,16 @@ public final class P12FriendMentorService {
           SocialBody.require(mentor.accountId() != apprentice.accountId(), "same_account_mentor_apply");
           requireApprenticeNotGraduated(conn, apprenticeId);
           requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
-          requireActiveMentorRegistration(conn, registId, mentorId);
+          requireActiveMentorRegistration(conn, registId, mentorId, now);
           long effectiveRegistId =
-              registId > 0 ? registId : MentorReadModel.queryActiveRegistrationId(conn, mentorId);
+              registId > 0
+                  ? registId
+                  : MentorReadModel.queryActiveRegistrationId(conn, mentorId, now);
           requireNotBlockedByMentor(conn, mentor.accountId(), apprentice.accountId());
-          validateMentorApplication(conn, mentorId, apprenticeId);
+          validateMentorApplication(conn, mentorId, apprenticeId, now);
           requireNotInPenalty(conn, apprenticeId, now);
           requireNotInPenalty(conn, mentorId, now);
+          expireStalePendingPair(conn, mentorId, apprenticeId, now);
           exec(
               conn,
               "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,"
@@ -891,11 +902,39 @@ public final class P12FriendMentorService {
   }
 
   private static void requireActiveMentorRegistration(
-      Connection conn, long registId, long mentorId) throws SQLException {
-    long matched = registId > 0
-        ? scalar(conn, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=? AND character_id=? AND active=1", registId, mentorId)
-        : scalar(conn, "SELECT COUNT(*) FROM p12_mentor_registration WHERE character_id=? AND active=1", mentorId);
+      Connection conn, long registId, long mentorId, long now) throws SQLException {
+    long cutoff = registExpireCutoff(now);
+    long matched =
+        registId > 0
+            ? scalar(
+                conn,
+                "SELECT COUNT(*) FROM p12_mentor_registration "
+                    + "WHERE id=? AND character_id=? AND active=1 AND updated_at>?",
+                registId,
+                mentorId,
+                cutoff)
+            : scalar(
+                conn,
+                "SELECT COUNT(*) FROM p12_mentor_registration "
+                    + "WHERE character_id=? AND active=1 AND updated_at>?",
+                mentorId,
+                cutoff);
     SocialBody.require(matched > 0, "inactive_mentor_registration");
+  }
+
+  private static void expireStalePendingPair(
+      Connection conn, long mentorId, long apprenticeId, long now) throws SQLException {
+    exec(
+        conn,
+        "UPDATE p12_mentor_binding SET status='BROKEN',updated_at=? "
+            + "WHERE status='PENDING' AND updated_at<=? "
+            + "AND ((mentor_id=? AND apprentice_id=?) OR (mentor_id=? AND apprentice_id=?))",
+        now,
+        applyExpireCutoff(now),
+        mentorId,
+        apprenticeId,
+        apprenticeId,
+        mentorId);
   }
 
 
@@ -917,7 +956,7 @@ public final class P12FriendMentorService {
               long now = nowEpochSecond();
               long apprenticeId = 0L;
               if (accept) {
-                apprenticeId = findPendingApprenticeId(conn, applyId, mentorId);
+                apprenticeId = findPendingApprenticeId(conn, applyId, mentorId, now);
                 if (apprenticeId <= 0 || !hasActiveMentorRoom(conn, mentorId, apprenticeId)) {
                   return -1L;
                 }
@@ -939,13 +978,24 @@ public final class P12FriendMentorService {
                 }
               }
               int n =
-                  exec(
-                      conn,
-                      "UPDATE p12_mentor_binding SET status=?,updated_at=? WHERE id=? AND mentor_id=? AND status='PENDING'",
-                      next,
-                      now,
-                      applyId,
-                      mentorId);
+                  accept
+                      ? exec(
+                          conn,
+                          "UPDATE p12_mentor_binding SET status=?,updated_at=? "
+                              + "WHERE id=? AND mentor_id=? AND status='PENDING' AND updated_at>?",
+                          next,
+                          now,
+                          applyId,
+                          mentorId,
+                          applyExpireCutoff(now))
+                      : exec(
+                          conn,
+                          "UPDATE p12_mentor_binding SET status=?,updated_at=? "
+                              + "WHERE id=? AND mentor_id=? AND status='PENDING'",
+                          next,
+                          now,
+                          applyId,
+                          mentorId);
               return n == 1 ? apprenticeId : -1L;
             });
     if (acceptedApprenticeId < 0L) {
@@ -959,8 +1009,8 @@ public final class P12FriendMentorService {
     return true;
   }
 
-  private static void validateMentorApplication(Connection conn, long mentorId, long apprenticeId)
-      throws SQLException {
+  private static void validateMentorApplication(
+      Connection conn, long mentorId, long apprenticeId, long now) throws SQLException {
     ActiveCharacter mentor = activeCharacter(conn, mentorId);
     ActiveCharacter apprentice = activeCharacter(conn, apprenticeId);
     if (mentor.accountId() == apprentice.accountId()) {
@@ -968,12 +1018,15 @@ public final class P12FriendMentorService {
     }
     requireApprenticeNotGraduated(conn, apprenticeId);
     requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
-    requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, nowEpochSecond());
+    requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, now);
+    long applyCutoff = applyExpireCutoff(now);
     long existingPair =
         scalar(
             conn,
-            "SELECT COUNT(*) FROM p12_mentor_binding WHERE status IN ('PENDING','ACTIVE','GRADUATED') "
+            "SELECT COUNT(*) FROM p12_mentor_binding "
+                + "WHERE (status IN ('ACTIVE','GRADUATED') OR (status='PENDING' AND updated_at>?)) "
                 + "AND ((mentor_id=? AND apprentice_id=?) OR (mentor_id=? AND apprentice_id=?))",
+            applyCutoff,
             mentorId,
             apprenticeId,
             apprenticeId,
@@ -981,7 +1034,12 @@ public final class P12FriendMentorService {
     if (existingPair > 0) {
       throw new BusinessRejectionException("mentor_pair_already_bound");
     }
-    if (scalar(conn, "SELECT COUNT(*) FROM p12_mentor_binding WHERE apprentice_id=? AND status='PENDING'", apprenticeId)
+    if (scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_binding "
+                + "WHERE apprentice_id=? AND status='PENDING' AND updated_at>?",
+            apprenticeId,
+            applyCutoff)
         >= MAX_PENDING_MENTOR_APPLICATIONS) {
       throw new BusinessRejectionException("mentor_pending_limit_reached");
     }
@@ -990,12 +1048,15 @@ public final class P12FriendMentorService {
     }
   }
 
-  private static long findPendingApprenticeId(Connection conn, long applyId, long mentorId)
-      throws SQLException {
-    String sql = "SELECT apprentice_id FROM p12_mentor_binding WHERE id=? AND mentor_id=? AND status='PENDING'";
+  private static long findPendingApprenticeId(
+      Connection conn, long applyId, long mentorId, long now) throws SQLException {
+    String sql =
+        "SELECT apprentice_id FROM p12_mentor_binding "
+            + "WHERE id=? AND mentor_id=? AND status='PENDING' AND updated_at>?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, applyId);
       ps.setLong(2, mentorId);
+      ps.setLong(3, applyExpireCutoff(now));
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
