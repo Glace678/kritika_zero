@@ -2130,11 +2130,111 @@ final class PvpMatchStore {
         + "updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
-      ps.setString(2, winnerId > 0 ? "ENDED" : "FINALS");
+      ps.setString(2, winnerId > 0 ? "ENDED" : "PRELIM");
       ps.setInt(3, round);
       ps.setInt(4, winnerId);
       ps.setString(5, winnerName == null ? "" : winnerName);
       ps.setLong(6, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static void closeTournamentPrelimPhase(Connection conn, int seasonId, long now)
+      throws SQLException {
+    String sql = "INSERT INTO pvp_tournament_schedule("
+        + "season_id,phase,prelim_end_at,updated_at) VALUES(?,'FINALS',?,?) "
+        + "ON CONFLICT(season_id) DO UPDATE SET "
+        + "phase=CASE WHEN phase IN ('ENDED','CANCELLED') THEN phase ELSE 'FINALS' END, "
+        + "prelim_end_at=CASE WHEN prelim_end_at>0 AND prelim_end_at<excluded.prelim_end_at "
+        + "THEN prelim_end_at ELSE excluded.prelim_end_at END, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setLong(2, now);
+      ps.setLong(3, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static void updateTournamentPrelimWindow(
+      Connection conn, int seasonId, long prelimStartAt, long prelimEndAt, long now)
+      throws SQLException {
+    String sql = "INSERT INTO pvp_tournament_schedule("
+        + "season_id,phase,prelim_start_at,prelim_end_at,updated_at) "
+        + "VALUES(?,'PRELIM',?,?,?) ON CONFLICT(season_id) DO UPDATE SET "
+        + "prelim_start_at=excluded.prelim_start_at, "
+        + "prelim_end_at=excluded.prelim_end_at, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setLong(2, prelimStartAt);
+      ps.setLong(3, prelimEndAt);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static int countUnsettledFinalsMatches(Connection conn, int seasonId) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM pvp_tournament_match "
+        + "WHERE season_id=? AND state IN ('SCHEDULED','PENDING','IN_ROOM')";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static int countTournamentEntriesByState(Connection conn, int seasonId, String state)
+      throws SQLException {
+    String sql = "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=? AND state=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setString(2, state);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static int countUnsettledPrelimRooms(Connection conn, int seasonId) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM pvp_room r "
+        + "WHERE r.mode=? AND r.state<>'SETTLED' AND EXISTS ("
+        + "SELECT 1 FROM pvp_room_member m "
+        + "JOIN pvp_tournament_entry e ON e.character_id=m.character_id "
+        + "WHERE m.room_serial=r.room_serial AND e.season_id=?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, PvpMatchService.MODE_TOURN_PRELIM);
+      ps.setInt(2, seasonId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static List<TournamentEntry> listQualifiedFinalists(Connection conn, int seasonId)
+      throws SQLException {
+    String sql = "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
+        + "reward_claimed,finals_round,finals_rank,room_serial,updated_at "
+        + "FROM pvp_tournament_entry WHERE season_id=? AND state='QUALIFIED_FINALS' "
+        + "ORDER BY finals_round DESC, prelim_wins DESC, prelim_losses ASC, "
+        + "updated_at ASC, character_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      return OrderedResults.read(ps, (row, pos) -> readTournamentEntry(row));
+    }
+  }
+
+  static void updateFinalsRound(
+      Connection conn, int seasonId, int characterId, int finalsRound, long now)
+      throws SQLException {
+    String sql = "UPDATE pvp_tournament_entry SET finals_round=?, room_serial=0, updated_at=? "
+        + "WHERE season_id=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, finalsRound);
+      ps.setLong(2, now);
+      ps.setInt(3, seasonId);
+      ps.setInt(4, characterId);
       ps.executeUpdate();
     }
   }
