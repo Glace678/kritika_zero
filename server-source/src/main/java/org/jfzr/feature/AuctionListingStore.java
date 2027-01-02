@@ -6,6 +6,7 @@ package org.jfzr.feature;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.feature.Phase9Auction.Listing;
 
@@ -70,17 +71,15 @@ final class AuctionListingStore {
   }
 
   static EscrowedItemSpec loadListingSpec(Connection conn, long listingId) throws SQLException {
-    String sql = "SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,"
-        + "enhance_level,option_choice,tab,origin_slot FROM auction_listings WHERE listing_id=?";
+    String sql = "SELECT " + TradeModels.ESCROW_SPEC_COLUMNS
+        + " FROM auction_listings WHERE listing_id=?";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, listingId);
       try (ResultSet rows = stmt.executeQuery()) {
         if (!rows.next()) {
           throw new SQLException("Auction listing escrow missing: " + listingId);
         }
-        return new EscrowedItemSpec(rows.getLong(1), rows.getLong(2), rows.getString(3),
-            rows.getLong(4), rows.getString(5), rows.getDouble(6), rows.getInt(7),
-            rows.getInt(8), rows.getString(9), rows.getInt(10), rows.getInt(11));
+        return TradeModels.readEscrowedItemSpec(rows);
       }
     }
   }

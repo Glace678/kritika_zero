@@ -259,15 +259,13 @@ final class MailRows {
         s.optionChoice(), s.tab(), s.originSlot()) != 1) {
       throw new SQLException("Mail attachment was not stored");
     }
-    try (var query = conn.prepareStatement("""
-        SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,
-          enhance_level,option_choice,tab,origin_slot FROM mail_attachments
-        WHERE mail_id=? AND item_uid=? AND state='HELD'
-        """)) {
+    try (var query = conn.prepareStatement(
+        "SELECT " + TradeModels.ESCROW_SPEC_COLUMNS
+            + " FROM mail_attachments WHERE mail_id=? AND item_uid=? AND state='HELD'")) {
       query.setLong(1, mailId);
       query.setLong(2, s.itemUid());
       try (var row = query.executeQuery()) {
-        if (!row.next() || !s.equals(escrowedItem(row)) || row.next()) {
+        if (!row.next() || !s.equals(TradeModels.readEscrowedItemSpec(row)) || row.next()) {
           throw new SQLException("Mail attachment differs from its original item");
         }
       }
@@ -283,24 +281,17 @@ final class MailRows {
       boolean heldOnly) throws SQLException {
     var out = new ArrayList<EscrowedItemSpec>();
     String state = heldOnly ? " AND state='HELD'" : "";
-    String sql = "SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,"
-        + "enhance_level,option_choice,tab,origin_slot FROM mail_attachments "
+    String sql = "SELECT " + TradeModels.ESCROW_SPEC_COLUMNS + " FROM mail_attachments "
         + "WHERE mail_id=?" + state + " ORDER BY attach_id";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, mailId);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
-          out.add(escrowedItem(rows));
+          out.add(TradeModels.readEscrowedItemSpec(rows));
         }
       }
     }
     return List.copyOf(out);
-  }
-
-  private static EscrowedItemSpec escrowedItem(ResultSet row) throws SQLException {
-    return new EscrowedItemSpec(row.getLong(1), row.getLong(2), row.getString(3),
-        row.getLong(4), row.getString(5), row.getDouble(6), row.getInt(7),
-        row.getInt(8), row.getString(9), row.getInt(10), row.getInt(11));
   }
 
   static void markAttachmentsClaimed(Connection conn, long mailId, List<EscrowedItemSpec> expected)
