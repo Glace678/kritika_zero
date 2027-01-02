@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行前先执行 server-source/build.py，再用 JDK 21 编译运行本测试类。
 package org.jfzr.loadlab;
 
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -14,8 +15,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard;
@@ -31,6 +35,8 @@ public final class L099_BatchBackpressureGuardTest {
       testExactPerItemErrorCounting(workDir);
       testSavepointBusyRetryAndHelpers(workDir);
       testSharedEngineSingletonReuse(workDir);
+      testSharedEngineRefCountPreventsPrematureClose(workDir);
+      testCreateEngineOffLoopInterruptedNoLeak(workDir);
       System.out.println("L099_GUARD_TEST_ALL_PASS");
     } finally {
       deleteTree(workDir);
@@ -288,24 +294,131 @@ public final class L099_BatchBackpressureGuardTest {
 
     try (Database db1 = new Database(canonical.toString());
         Database db2 = new Database(alias.toString())) {
-      SqliteWriteBatchEngine e1 = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db1, 5, 2);
-      SqliteWriteBatchEngine e2 = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db2, 8, 3);
-      assertTrue(e1 == e2, "sharedEngineFor must return the same engine for normalized DB path");
-      assertEquals(1, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), "Expected 1 entry");
+      int acquired = 0;
+      try {
+        SqliteWriteBatchEngine e1 = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db1, 5, 2);
+        acquired++;
+        SqliteWriteBatchEngine e2 = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db2, 8, 3);
+        acquired++;
+        assertTrue(e1 == e2, "sharedEngineFor must return the same engine for normalized DB path");
+        assertEquals(1, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), "Expected 1 entry");
 
-      e1.write(true, L099_BatchBackpressureGuardTest::createLedgerSchema);
-      e2.write(true, conn -> insertLedgerRow(conn, 42));
-      long[] stats = e1.read(L099_BatchBackpressureGuardTest::queryLedgerStats);
-      assertEquals(42L, stats[1], "Shared engine write/read mismatch");
-      System.out.printf(
-          "[D5-SharedRegistry] sameInstance=%s sharedCount=%d dbSum=%d%n",
-          e1 == e2, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), stats[1]);
-    } finally {
-      try (Database dbCleanup = new Database(canonical.toString())) {
-        L099_SqliteBatchBackpressureGuard.releaseSharedEngine(dbCleanup);
+        e1.write(true, L099_BatchBackpressureGuardTest::createLedgerSchema);
+        e2.write(true, conn -> insertLedgerRow(conn, 42));
+        long[] stats = e1.read(L099_BatchBackpressureGuardTest::queryLedgerStats);
+        assertEquals(42L, stats[1], "Shared engine write/read mismatch");
+        System.out.printf(
+            "[D5-SharedRegistry] sameInstance=%s sharedCount=%d dbSum=%d%n",
+            e1 == e2, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), stats[1]);
+      } finally {
+        for (int i = 0; i < acquired; i++) {
+          L099_SqliteBatchBackpressureGuard.releaseSharedEngine(db1);
+        }
       }
+      assertEquals(0, db1.openLeaseCounts()[0], "db1 leases must be 0 after paired release");
     }
     assertEquals(0, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), "Registry must be empty");
+  }
+
+  private static void testSharedEngineRefCountPreventsPrematureClose(Path workDir)
+      throws Exception {
+    Path dbPath = workDir.resolve("shared-refcount.db");
+    try (Database db = new Database(dbPath.toString())) {
+      SqliteWriteBatchEngine callerA = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db, 5, 2);
+      SqliteWriteBatchEngine callerB = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db, 5, 2);
+      assertTrue(callerA == callerB, "Caller A and B must share the same batch engine");
+      assertEquals(1, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), "Expected 1 entry");
+
+      callerA.write(true, L099_BatchBackpressureGuardTest::createLedgerSchema);
+      L099_SqliteBatchBackpressureGuard.releaseSharedEngine(db);
+      assertEquals(
+          1,
+          L099_SqliteBatchBackpressureGuard.sharedEngineCount(),
+          "Engine must stay registered while caller B still holds a reference");
+
+      callerB.write(true, conn -> insertLedgerRow(conn, 99));
+      long[] stats = callerB.read(L099_BatchBackpressureGuardTest::queryLedgerStats);
+      assertEquals(99L, stats[1], "Caller B must still be able to write/read after A releases");
+
+      L099_SqliteBatchBackpressureGuard.releaseSharedEngine(db);
+      assertEquals(
+          0,
+          L099_SqliteBatchBackpressureGuard.sharedEngineCount(),
+          "Registry must be empty after last reference releases");
+      assertEquals(0, db.openLeaseCounts()[0], "Checked-out leases must drop to 0 after close");
+
+      boolean rejectedAfterFinalRelease = false;
+      try {
+        callerB.write(true, conn -> insertLedgerRow(conn, 1));
+      } catch (RejectedExecutionException expected) {
+        rejectedAfterFinalRelease = true;
+      }
+      assertTrue(rejectedAfterFinalRelease, "Engine must be closed after final release");
+      System.out.printf(
+          "[D6-SharedRefCount] sharedCount=%d openLeases=%d rejectedAfterClose=%s%n",
+          L099_SqliteBatchBackpressureGuard.sharedEngineCount(),
+          db.openLeaseCounts()[0],
+          rejectedAfterFinalRelease);
+    }
+  }
+
+  private static void testCreateEngineOffLoopInterruptedNoLeak(Path workDir) throws Exception {
+    Path dbPath = workDir.resolve("offloop-interrupted.db");
+    DefaultEventExecutorGroup group = new DefaultEventExecutorGroup(1);
+    try (Database db = new Database(dbPath.toString())) {
+      AtomicReference<Throwable> thrown = new AtomicReference<>();
+      AtomicBoolean interruptPreserved = new AtomicBoolean(false);
+      group
+          .next()
+          .submit(
+              () -> {
+                Thread.currentThread().interrupt();
+                try {
+                  L099_SqliteBatchBackpressureGuard.sharedEngineFor(db, 5, 3);
+                } catch (Throwable ex) {
+                  thrown.set(ex);
+                } finally {
+                  interruptPreserved.set(Thread.interrupted());
+                }
+              })
+          .get(10, TimeUnit.SECONDS);
+
+      assertTrue(
+          thrown.get() instanceof SQLException,
+          "Interrupted off-loop sharedEngineFor must throw SQLException, got: " + thrown.get());
+      assertTrue(interruptPreserved.get(), "Caller thread interrupt flag must be preserved");
+      awaitNoNamedThreads("l099-wal-init", 5_000L);
+      awaitNoNamedThreads("p9-WAL-writer", 5_000L);
+
+      int openLeases = db.openLeaseCounts()[0];
+      int sharedCount = L099_SqliteBatchBackpressureGuard.sharedEngineCount();
+      int aliveWalWriters = countAliveThreads("p9-WAL-writer");
+      System.out.printf(
+          "[D7-OffLoopInterrupted] thrown=%s sharedCount=%d openLeases=%d aliveWalWriters=%d%n",
+          thrown.get().getClass().getSimpleName(), sharedCount, openLeases, aliveWalWriters);
+      assertEquals(0, sharedCount, "Interrupted init must not leave entry in SHARED_ENGINES");
+      assertEquals(0, openLeases, "Interrupted init must not leak checked-out DB leases");
+      assertEquals(0, aliveWalWriters, "Interrupted init must not leak p9-WAL-writer threads");
+    } finally {
+      group.shutdownGracefully(0, 2, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void awaitNoNamedThreads(String name, long timeoutMs) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    while (countAliveThreads(name) > 0 && System.nanoTime() < deadline) {
+      Thread.sleep(20L);
+    }
+  }
+
+  private static int countAliveThreads(String name) {
+    int count = 0;
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if (thread.isAlive() && name.equals(thread.getName())) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static void initLedgerTable(SqliteWriteBatchEngine engine) throws Exception {
