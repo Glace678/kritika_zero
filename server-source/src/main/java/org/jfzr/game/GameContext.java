@@ -174,9 +174,6 @@ public final class GameContext implements AutoCloseable {
   public void sendInventoryDefinition(Session clientSession, byte[] payload) {
     delivery.sendInventoryDefinition(clientSession, payload);
   }
-  private void sendPacket(Session clientSession, Packet inputPacket, boolean allowInventory) {
-    delivery.sendPacket(clientSession, inputPacket, allowInventory);
-  }
   public void sendWorldStatus(Session clientSession) { delivery.sendWorldStatus(clientSession); }
   public void startKeepAlive(Session session) { delivery.startKeepAlive(session); }
 
@@ -409,31 +406,31 @@ public final class GameContext implements AutoCloseable {
   }
 
   public void startAutoAdvance(Session clientSession) {
-    if (this.config.autoAdvanceEnabled()) {
-      long autoAdvanceSec = (long) this.config.autoAdvanceSec();
-      clientSession
-          .channel()
-          .eventLoop()
-          .schedule(
-              () -> {
-                if (clientSession.channel().isActive()) {
-                  if (!clientSession.shutdownRequested()) {
-                    if (clientSession.switchChannelRequested()) {
-                      log.info("[AutoAdvance] 客户端已自行请求切频道 —— 无需推进");
-                    } else {
-                      Packet currentPacket = this.loginFrames.allowSwitchChannel(clientSession);
-                      log.info(
-                          "[AutoAdvance] ★客户端 {}s 内未请求切频道 → 主动下发 AllowSwitchChannel(0x706C)"
-                              + " 引导进入游戏服",
-                          autoAdvanceSec);
-                      this.sendPacket(clientSession, currentPacket);
-                    }
-                  }
-                }
-              },
-              autoAdvanceSec,
-              TimeUnit.SECONDS);
+    if (!this.config.autoAdvanceEnabled()) {
+      return;
     }
+    long autoAdvanceSec = (long) this.config.autoAdvanceSec();
+    clientSession
+        .channel()
+        .eventLoop()
+        .schedule(
+            () -> {
+              if (!clientSession.channel().isActive() || clientSession.shutdownRequested()) {
+                return;
+              }
+              if (clientSession.switchChannelRequested()) {
+                log.info("[AutoAdvance] 客户端已自行请求切频道 —— 无需推进");
+              } else {
+                Packet currentPacket = this.loginFrames.allowSwitchChannel(clientSession);
+                log.info(
+                    "[AutoAdvance] ★客户端 {}s 内未请求切频道 → 主动下发 AllowSwitchChannel(0x706C)"
+                        + " 引导进入游戏服",
+                    autoAdvanceSec);
+                this.sendPacket(clientSession, currentPacket);
+              }
+            },
+            autoAdvanceSec,
+            TimeUnit.SECONDS);
   }
 
   @Override
