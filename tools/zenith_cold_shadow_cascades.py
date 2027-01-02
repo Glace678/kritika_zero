@@ -19,7 +19,7 @@ import numpy as np
 from zenith_anti_shortcut_gatekeeper import fingerprint
 from zenith_cold_book import authentic
 from zenith_cold_inputs import digest, require
-from zenith_cold_run import write
+from zenith_cold_run import check_receipt, write
 
 CODE = "GV-109"
 BUILD = "clean/build.json"
@@ -249,9 +249,10 @@ def cli():
     require(source=={side:fingerprint(path) for side, path in roots.items()}, "dirty source")
     result=evaluate(context, preview=args.capture_preview)
     canon=authentic(context.read(INDEX))[CODE]["sha256"]
-    receipt=dict(pid=runs[0]["pid"], start_ns=runs[0]["start_ns"], end_ns=runs[-1]["end_ns"],
-                 name=CODE, contract=canon, source=source, build=proof[BUILD], exit=0, measured=True,
-                 values=result, evidence_hashes={name:proof[name] for name in EVIDENCE})
+    receipt = check_receipt(
+        runs[0]["pid"], runs[0]["start_ns"], runs[-1]["end_ns"], CODE, canon, source, proof[BUILD],
+        result, {name: proof[name] for name in EVIDENCE},
+    )
     if args.capture_preview:
         receipt["formal_acceptance"]=False
         print(json.dumps(receipt, sort_keys=True))

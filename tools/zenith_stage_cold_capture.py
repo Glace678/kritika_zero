@@ -14,7 +14,7 @@ from zenith_camera_cold_capture import bind
 from zenith_cold_book import authentic
 from zenith_cold_inputs import require
 from zenith_cold_matrix import Context, measure
-from zenith_cold_run import resolve, write
+from zenith_cold_run import check_receipt, resolve, write
 
 
 INDEX = "clean/requirements.json"
@@ -39,9 +39,10 @@ def capture(roots, base, resources, static, expected):
     require(source == {name: fingerprint(root) for name, root in roots.items()}, "source drift")
     results = stage.evaluate(context)
     proof_bytes = {name: proof[name] for name in stage.EVIDENCE}
-    row = dict(pid=raw["runs"][0]["pid"], start_ns=start, end_ns=time.monotonic_ns(), exit=0,
-               name=stage.CODE, contract=requirement["sha256"], source=source, build=expected,
-               measured=True, values=results, evidence_hashes=proof_bytes)
+    row = check_receipt(
+        raw["runs"][0]["pid"], start, time.monotonic_ns(), stage.CODE, requirement["sha256"],
+        source, expected, results, proof_bytes,
+    )
     write(base / OBS, row)
     proof.update(bind(base, (OBS,)))
     measure(stage.CODE, requirement, expected, context)

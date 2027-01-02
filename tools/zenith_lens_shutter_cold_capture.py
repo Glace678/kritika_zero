@@ -17,7 +17,7 @@ from zenith_cold_book import read_catalog
 from zenith_cold_inputs import digest, original, require
 from zenith_cold_matrix import Context
 import zenith_cold_lens as lens
-from zenith_cold_run import write
+from zenith_cold_run import check_receipt, write
 import zenith_cold_shutter as shutter
 
 
@@ -84,9 +84,10 @@ def check(context, module, rows, spec, build):
         values = shutter.evaluate(locality)
     number = module.CODE
     contract = read_catalog(spec)["rows"][number]
-    result = dict(name=number, contract=contract["sha256"], source=context.source, build=build, exit=0,
-                  measured=True, pid=rows[0]["pid"], start_ns=rows[0]["start_ns"], end_ns=rows[-1]["end_ns"],
-                  evidence_hashes=raw, values=values)
+    result = check_receipt(
+        rows[0]["pid"], rows[0]["start_ns"], rows[-1]["end_ns"], number, contract["sha256"],
+        context.source, build, values, raw,
+    )
     write(context.base / "clean/checks" / (number + ".json"), result)
 
 

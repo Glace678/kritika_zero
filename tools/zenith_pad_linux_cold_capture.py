@@ -18,7 +18,7 @@ from zenith_cold_contact import COLD_FILES
 from zenith_cold_inputs import original, require
 from zenith_cold_matrix import Context, measure
 import zenith_cold_pad_linux as pad
-from zenith_cold_run import write
+from zenith_cold_run import check_receipt, write
 
 
 BUILD = COLD_FILES[0]
@@ -77,9 +77,11 @@ def main():
     context = Context(base, roots, bind(base, (*COLD_FILES, pad.INDEX)), source, {})
     rows = capture(context)
     clause = authentic(context.read(pad.INDEX))[pad.CODE]
-    row = dict(name=pad.CODE, contract=clause["sha256"], source=source, build=context.proof[BUILD],
-               measured=True, exit=0, pid=rows[0]["pid"], start_ns=rows[0]["start_ns"], end_ns=rows[-1]["end_ns"],
-               values=pad.evaluate(context), evidence_hashes={key: context.proof[key] for key in pad.EVIDENCE})
+    row = check_receipt(
+        rows[0]["pid"], rows[0]["start_ns"], rows[-1]["end_ns"], pad.CODE, clause["sha256"],
+        source, context.proof[BUILD], pad.evaluate(context),
+        {key: context.proof[key] for key in pad.EVIDENCE},
+    )
     write(base / CHECK, row)
     context.proof.update(bind(base, (CHECK,)))
     verified = {side: fingerprint(root) for side, root in roots.items()}
