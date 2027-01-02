@@ -27,6 +27,7 @@ public final class L038EpaCrashGuardTest {
         testHugeScale1e80OverlapNoNpe();
         testMidExpansionTopologyDegradationRollsBackCleanly();
         testNormalOverlapStillConvergesAccurately();
+        testMicroScaleSpherePenetrationConvergesAccurately();
         System.out.println("L038EpaCrashGuardTest OK");
     }
 
@@ -145,6 +146,29 @@ public final class L038EpaCrashGuardTest {
         require(result.state() == Epa.State.CONVERGED, "normal overlap must converge");
         require(Math.abs(result.lowerDepth() - 0.25) < 1e-6, "expected depth 0.25, got " + result.lowerDepth());
         require(Math.abs(result.normal().norm() - 1.0) < 1e-12, "normal must be unit length");
+    }
+
+    private static void testMicroScaleSpherePenetrationConvergesAccurately() {
+        double[] scales = {1e-8, 1e-10, 1e-12};
+        for (double s : scales) {
+            Convex sphere = new Convex.Capsule(Vec3.ZERO, Vec3.ZERO, s);
+            Motion first = Motion.fixed(sphere, Vec3.ZERO);
+            Motion second = Motion.fixed(sphere, new Vec3(0.5 * s, 0, 0));
+            Gjk.Support support = Gjk.difference(first, second, 0);
+            Gjk.Result gjk = Gjk.distance(support, s * 1e-9);
+            Epa.Result result = Epa.penetration(support, gjk, s * 1e-6);
+            String label = "micro-sphere-" + s;
+            assertResultContract(result, label);
+            require(result.state() == Epa.State.CONVERGED,
+                    label + ": expected CONVERGED, got " + result.state());
+            double expected = 1.5 * s;
+            double lowerRelErr = Math.abs(result.lowerDepth() - expected) / expected;
+            double upperRelErr = Math.abs(result.upperDepth() - expected) / expected;
+            require(lowerRelErr < 1e-4 && upperRelErr < 1e-4,
+                    label + ": expected relative error < 1e-4, got lower=" + lowerRelErr + ", upper=" + upperRelErr);
+            require(result.expansions() > 0 && result.expansions() <= 256,
+                    label + ": expected bounded non-zero expansions, got " + result.expansions());
+        }
     }
 
     private static void assertResultContract(Epa.Result result, String label) {

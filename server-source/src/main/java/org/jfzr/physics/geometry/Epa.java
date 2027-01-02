@@ -215,7 +215,7 @@ public final class Epa {
                     return result(State.UNRESOLVED, nearest, Double.POSITIVE_INFINITY);
                 }
                 double upper = Math.max(nearest.distance, supportProjection);
-                double scale = Math.max(1.0, upper);
+                double scale = Double.isFinite(upper) ? Math.max(0.0, upper) : 0.0;
                 double effectiveTolerance = Math.max(tolerance, REL_EPS * scale);
                 if (upper - nearest.distance <= effectiveTolerance
                         || supportProjection - nearest.distance <= STAGNATION_EPS * scale) {
