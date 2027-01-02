@@ -38,6 +38,7 @@ from l113_channel_models import (
     EnchantReforgeRule,
     EnhancePlan,
     NpcShopOffer,
+    item_node,
 )
 from l113_enhance_markov import (
     cumulative_chain_expectation,
@@ -325,6 +326,90 @@ class TestCrossChannelAndScale(unittest.TestCase):
         self.assertLessEqual(arb_report.elapsed_seconds, 5.0)
         expected_roi = (500.0 - (100.0 + 101.0 + 10.0)) / (100.0 + 101.0 + 10.0)
         self.assertAlmostEqual(arb_report.cycles[0].net_roi, expected_roi, places=6)
+
+    def test_multi_input_pure_material_2x_duplication_and_conservation_control(self) -> None:
+        """验证多输入纯材料 2x 复制回路检出与 1:1 守恒对照组零误报。"""
+        dup_snap = EconomySnapshot(
+            solo_mode=False,
+            craft_recipes=(
+                CraftRecipe("BIND_FORGE", 501, "Bind_M3", 2, {"Bind_M1": 1, "Bind_M2": 1}, required_gold=0.0),
+            ),
+            disassemble_rules=(
+                DisassembleRule(
+                    "Dis_Bind_M3",
+                    "Bind_M3",
+                    fee_gold=0.0,
+                    outputs=(
+                        DisassembleOutputEntry("Bind_M1", 1, 1, probability=1.0),
+                        DisassembleOutputEntry("Bind_M2", 1, 1, probability=1.0),
+                    ),
+                ),
+            ),
+        )
+        dup_report = audit_economy(dup_snap)
+        self.assertTrue(dup_report.has_arbitrage)
+        self.assertEqual(dup_report.cycles[0].detector, "hypergraph_lp")
+        self.assertGreater(dup_report.cycles[0].unit_net_profit, 0.0)
+        self.assertTrue({CHANNEL_CRAFTING, CHANNEL_DISASSEMBLE}.issubset(set(dup_report.cycles[0].channels)))
+
+        conserved_snap = EconomySnapshot(
+            solo_mode=False,
+            craft_recipes=(
+                CraftRecipe("BIND_FORGE", 502, "Bind_M3", 1, {"Bind_M1": 1, "Bind_M2": 1}, required_gold=0.0),
+            ),
+            disassemble_rules=(
+                DisassembleRule(
+                    "Dis_Bind_M3_Fair",
+                    "Bind_M3",
+                    fee_gold=0.0,
+                    outputs=(
+                        DisassembleOutputEntry("Bind_M1", 1, 1, probability=1.0),
+                        DisassembleOutputEntry("Bind_M2", 1, 1, probability=1.0),
+                    ),
+                ),
+            ),
+        )
+        conserved_report = audit_economy(conserved_snap)
+        self.assertFalse(conserved_report.has_arbitrage)
+
+    def test_dia_multi_output_direct_purchase_package_arbitrage_and_fair(self) -> None:
+        """验证 DIA 多产物直购礼包 +20% 回路检出、精确 ROI 与调价修复。"""
+        tiers = (
+            CashExchangeTier("EX_TA_DIA", item_node("TokenA"), NODE_DIA, rate=60.0),
+            CashExchangeTier("EX_TB_DIA", item_node("TokenB"), NODE_DIA, rate=60.0),
+        )
+        arb_pkg = (
+            DirectPurchaseOffer(
+                oid_product=9001,
+                product_id="PackA",
+                currency_node=NODE_DIA,
+                price=100.0,
+                package_items={"TokenA": 1, "TokenB": 1},
+            ),
+        )
+        arb_report = audit_economy(
+            EconomySnapshot(solo_mode=False, direct_purchases=arb_pkg, cash_exchange_tiers=tiers)
+        )
+        self.assertTrue(arb_report.has_arbitrage)
+        cycle = arb_report.cycles[0]
+        self.assertEqual(cycle.detector, "hypergraph_lp")
+        self.assertLess(abs(cycle.net_roi - 0.20), 1e-6)
+        price_fix = next(s for s in cycle.repair_suggestions if s.field == "effective_price")
+        self.assertAlmostEqual(price_fix.suggested_value, 120.0, places=6)
+
+        fair_pkg = (
+            DirectPurchaseOffer(
+                oid_product=9001,
+                product_id="PackA",
+                currency_node=NODE_DIA,
+                price=price_fix.suggested_value,
+                package_items={"TokenA": 1, "TokenB": 1},
+            ),
+        )
+        fair_report = audit_economy(
+            EconomySnapshot(solo_mode=False, direct_purchases=fair_pkg, cash_exchange_tiers=tiers)
+        )
+        self.assertFalse(fair_report.has_arbitrage)
 
 
 if __name__ == "__main__":

@@ -14,12 +14,13 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from l113_channel_models import NODE_GOLD, HyperEdge
+from l113_channel_models import NODE_CASH, NODE_DIA, NODE_GOLD, HyperEdge
 
 
 LP_TOL = 1e-9
 PIVOT_TOL = 1e-11
 MAX_PIVOTS = 50_000
+SECONDARY_CURRENCIES = (NODE_CASH, NODE_DIA)
 
 
 @dataclass(frozen=True)
@@ -249,7 +250,7 @@ def _has_farkas_certificate(
     flagged: list[HyperEdge] = []
     for edge in hyper_edges:
         net = edge.net_vector()
-        if any(a not in prices for a in net):
+        if any(prices.get(a, 0.0) <= LP_TOL for a in net):
             flagged.append(edge)
             continue
         profit = sum(qty * prices[asset] for asset, qty in net.items())
@@ -335,84 +336,148 @@ def _prune_unproducible(edges: list[HyperEdge]) -> list[HyperEdge]:
 
 
 def _build_and_solve_subproblem(
-    edges: list[HyperEdge], unit_activity_norm: bool
+    edges: list[HyperEdge],
+    unit_activity_norm: bool,
+    target_asset: str | None = NODE_GOLD,
 ) -> _SimplexResult:
     net_vecs = [edge.net_vector() for edge in edges]
     assets = sorted(
-        {a for vec in net_vecs for a in vec if a != NODE_GOLD}
+        {a for vec in net_vecs for a in vec if target_asset is None or a != target_asset}
     )
     asset_idx = {asset: i for i, asset in enumerate(assets)}
     num_vars = len(edges)
     constraints = [[0.0] * num_vars for _ in range(len(assets) + 1)]
     rhs = [0.0] * len(assets) + [1.0]
     objective = [0.0] * num_vars
+    scales = (
+        {a: max(abs(vec.get(a, 0.0)) for vec in net_vecs) for a in assets}
+        if target_asset is None
+        else {}
+    )
     for j, vec in enumerate(net_vecs):
-        gold_net = vec.get(NODE_GOLD, 0.0)
-        objective[j] = gold_net
         for asset, qty in vec.items():
-            if asset != NODE_GOLD:
+            if asset in asset_idx:
                 constraints[asset_idx[asset]][j] = -qty
-        if unit_activity_norm:
+        if target_asset is None:
+            objective[j] = sum(qty / scales[a] for a, qty in vec.items())
             constraints[len(assets)][j] = 1.0
         else:
-            constraints[len(assets)][j] = max(0.0, -gold_net)
+            target_net = vec.get(target_asset, 0.0)
+            objective[j] = target_net
+            constraints[len(assets)][j] = 1.0 if unit_activity_norm else max(0.0, -target_net)
+    if all(abs(c) <= LP_TOL for c in objective):
+        return _SimplexResult("optimal", 0.0, tuple([0.0] * num_vars))
     return solve_lp_max(constraints, rhs, objective)
 
 
 def _extract_solution(
-    edges: list[HyperEdge], values: tuple[float, ...]
+    edges: list[HyperEdge],
+    values: tuple[float, ...],
+    target_asset: str | None = NODE_GOLD,
 ) -> HypergraphSolution | None:
-    active_pairs = [
-        (edges[j], val) for j, val in enumerate(values) if val > LP_TOL
-    ]
+    active_pairs = [(edges[j], val) for j, val in enumerate(values) if val > LP_TOL]
     if not active_pairs:
         return None
-    gold_in = 0.0
-    net_gold = 0.0
+    net_totals: dict[str, float] = {}
     for edge, val in active_pairs:
-        gold_delta = edge.net_vector().get(NODE_GOLD, 0.0)
-        net_gold += gold_delta * val
-        if gold_delta < 0.0:
-            gold_in += (-gold_delta) * val
-    if net_gold <= LP_TOL:
+        for asset, qty in edge.net_vector().items():
+            net_totals[asset] = net_totals.get(asset, 0.0) + qty * val
+    if target_asset is None:
+        return _extract_aggregate_solution(active_pairs, net_totals)
+    if any(v < -LP_TOL for a, v in net_totals.items() if a != target_asset):
         return None
-    if gold_in > LP_TOL:
-        scale = 1.0 / gold_in
-        scaled = tuple((edge, val * scale) for edge, val in active_pairs)
-        unit_profit = net_gold * scale
-        return HypergraphSolution(
-            activities=scaled,
-            unit_gold_in=1.0,
-            unit_net_profit=unit_profit,
-            net_roi=unit_profit,
-        )
-    return HypergraphSolution(
-        activities=tuple(active_pairs),
-        unit_gold_in=0.0,
-        unit_net_profit=net_gold,
-        net_roi=float("inf"),
+    net_target = net_totals.get(target_asset, 0.0)
+    if net_target <= LP_TOL:
+        return None
+    target_in = sum(
+        (-delta) * val
+        for edge, val in active_pairs
+        for delta in (edge.net_vector().get(target_asset, 0.0),)
+        if delta < 0.0
     )
+    if target_in > LP_TOL:
+        scale = 1.0 / target_in
+        scaled = tuple((edge, val * scale) for edge, val in active_pairs)
+        unit_profit = net_target * scale
+        return HypergraphSolution(scaled, 1.0, unit_profit, unit_profit)
+    return HypergraphSolution(tuple(active_pairs), 0.0, net_target, float("inf"))
+
+
+def _extract_aggregate_solution(
+    active_pairs: list[tuple[HyperEdge, float]],
+    net_totals: dict[str, float],
+) -> HypergraphSolution | None:
+    if any(val < -LP_TOL for val in net_totals.values()):
+        return None
+    surplus = {a: val for a, val in net_totals.items() if val > LP_TOL}
+    if not surplus:
+        return None
+    total_surplus = sum(surplus.values())
+    surplus_in = sum(
+        edge.inputs.get(asset, 0.0) * val
+        for edge, val in active_pairs
+        for asset in surplus
+    )
+    if surplus_in > LP_TOL:
+        scale = 1.0 / surplus_in
+        scaled = tuple((edge, val * scale) for edge, val in active_pairs)
+        unit_profit = total_surplus * scale
+        return HypergraphSolution(scaled, 0.0, unit_profit, unit_profit)
+    min_act = min(val for _, val in active_pairs)
+    scale = 1.0 / min_act if min_act > LP_TOL else 1.0
+    scaled = tuple((edge, val * scale) for edge, val in active_pairs)
+    return HypergraphSolution(scaled, 0.0, total_surplus * scale, float("inf"))
+
+
+def _solve_component_for_target(
+    pool: list[HyperEdge],
+    target_asset: str | None,
+    max_new: int,
+    seen_edge_sets: set[frozenset[str]],
+) -> list[HypergraphSolution]:
+    solutions: list[HypergraphSolution] = []
+    excluded: set[str] = set()
+    max_iters = max_new + len(seen_edge_sets) + 2
+    for _ in range(max_iters):
+        if len(solutions) >= max_new:
+            break
+        current = [edge for edge in pool if edge.edge_id not in excluded]
+        if not current:
+            break
+        result = _build_and_solve_subproblem(
+            current, unit_activity_norm=(target_asset is None), target_asset=target_asset
+        )
+        if result.status == "unbounded" and target_asset is not None:
+            result = _build_and_solve_subproblem(current, unit_activity_norm=True, target_asset=target_asset)
+        if result.status != "optimal" or result.objective <= LP_TOL:
+            break
+        sol = _extract_solution(current, result.values, target_asset=target_asset)
+        if sol is None:
+            break
+        sig = frozenset(edge.edge_id for edge, _ in sol.activities)
+        if sig not in seen_edge_sets:
+            seen_edge_sets.add(sig)
+            solutions.append(sol)
+        excluded.add(_choose_bottleneck_edge(sol.activities))
+    return solutions
 
 
 def _solve_component(
     pool: list[HyperEdge], max_circuits: int
 ) -> list[HypergraphSolution]:
+    comp_assets = {a for edge in pool for a in edge.net_vector()}
+    targets: list[str | None] = [NODE_GOLD]
+    for cur in SECONDARY_CURRENCIES:
+        if cur in comp_assets:
+            targets.append(cur)
+    targets.append(None)
     solutions: list[HypergraphSolution] = []
-    excluded: set[str] = set()
-    for _ in range(max_circuits):
-        current = [edge for edge in pool if edge.edge_id not in excluded]
-        if not current:
+    seen_edge_sets: set[frozenset[str]] = set()
+    for target in targets:
+        remaining = max_circuits - len(solutions)
+        if remaining <= 0:
             break
-        result = _build_and_solve_subproblem(current, unit_activity_norm=False)
-        if result.status == "unbounded":
-            result = _build_and_solve_subproblem(current, unit_activity_norm=True)
-        if result.status != "optimal" or result.objective <= LP_TOL:
-            break
-        sol = _extract_solution(current, result.values)
-        if sol is None:
-            break
-        solutions.append(sol)
-        excluded.add(_choose_bottleneck_edge(sol.activities))
+        solutions.extend(_solve_component_for_target(pool, target, remaining, seen_edge_sets))
     return solutions
 
 
