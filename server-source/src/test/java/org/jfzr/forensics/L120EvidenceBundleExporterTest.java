@@ -27,6 +27,8 @@ public final class L120EvidenceBundleExporterTest {
     testDeterminismAcrossInsertionOrders();
     testSingleCharTamperPinpointing();
     testHmacKeyVerificationAndOptionalMode();
+    testFailClosedWhenHmacKeyOmitted();
+    testIntegrityWhitelistAndSchemaVersionBinding();
     testNumericNormalizationAndEscaping();
     testMalformedJsonAndGuardrails();
     testLatencyBudget();
@@ -111,6 +113,64 @@ public final class L120EvidenceBundleExporterTest {
         L120BundleIntegrity.verifyBundle(unsigned.canonicalJson(), TEST_HMAC_KEY);
     check(!unsignedMissingHmac.valid(), "unsigned bundle must fail when verifier requires HMAC key");
     check(unsignedMissingHmac.errorMessage().contains("hmac"), "missing hmac must report hmac failure");
+  }
+
+  private static void testFailClosedWhenHmacKeyOmitted() {
+    SealedBundle signed = L120BundleIntegrity.sealBundle(buildSampleSections(false), TEST_HMAC_KEY);
+    String flippedHmac = flipFirstHexChar(signed.hmacSha256());
+    String tamperedJson = replaceOnce(signed.canonicalJson(), signed.hmacSha256(), flippedHmac);
+
+    VerificationResult tamperedNoKey = L120BundleIntegrity.verifyBundle(tamperedJson, (String) null);
+    check(!tamperedNoKey.valid(), "tampered signed bundle without key must fail closed");
+    check(!tamperedNoKey.integrityValid(), "tampered signed bundle without key must mark integrityValid=false");
+    check(!tamperedNoKey.hmacChecked() && !tamperedNoKey.hmacVerified(), "hmac flags must stay false without key");
+    check(tamperedNoKey.tamperedSections().equals(List.of("integrity")), "must pinpoint integrity section");
+    check("hmac_key_required".equals(tamperedNoKey.errorMessage()), "expected hmac_key_required");
+
+    VerificationResult intactNoKey = L120BundleIntegrity.verifyBundle(signed.canonicalJson(), (String) null);
+    check(!intactNoKey.valid(), "intact signed bundle without key must fail closed");
+    check(!intactNoKey.integrityValid(), "intact signed bundle without key must mark integrityValid=false");
+    check(intactNoKey.tamperedSections().equals(List.of("integrity")), "must pinpoint integrity section");
+    check("hmac_key_required".equals(intactNoKey.errorMessage()), "expected hmac_key_required");
+
+    String emptyHmacJson = replaceOnce(signed.canonicalJson(), "\"" + signed.hmacSha256() + "\"", "\"\"");
+    VerificationResult emptyHmacNoKey = L120BundleIntegrity.verifyBundle(emptyHmacJson, (String) null);
+    check(!emptyHmacNoKey.valid() && !emptyHmacNoKey.integrityValid(), "empty hmacSha256 without key must fail closed");
+    check(emptyHmacNoKey.tamperedSections().equals(List.of("integrity")), "empty hmacSha256 must pinpoint integrity");
+    check("hmac_key_required".equals(emptyHmacNoKey.errorMessage()), "empty hmacSha256 expected hmac_key_required");
+  }
+
+  private static void testIntegrityWhitelistAndSchemaVersionBinding() {
+    SealedBundle signed = L120BundleIntegrity.sealBundle(buildSampleSections(false), TEST_HMAC_KEY);
+    String signedJson = signed.canonicalJson();
+
+    String injectedIntegrityKey =
+        replaceOnce(signedJson, "\"hmacSha256\":", "\"forgedNote\":\"injected\",\"hmacSha256\":");
+    VerificationResult unknownKeyRes = L120BundleIntegrity.verifyBundle(injectedIntegrityKey, TEST_HMAC_KEY);
+    check(!unknownKeyRes.valid() && !unknownKeyRes.integrityValid(), "unknown integrity key must fail");
+    check(unknownKeyRes.tamperedSections().equals(List.of("integrity")), "unknown integrity key must pinpoint integrity");
+
+    String injectedSectionHashKey =
+        replaceOnce(signedJson, "\"sectionHashes\":{", "\"sectionHashes\":{\"fakeSection\":\"deadbeef\",");
+    VerificationResult extraHashRes = L120BundleIntegrity.verifyBundle(injectedSectionHashKey, TEST_HMAC_KEY);
+    check(!extraHashRes.valid() && !extraHashRes.integrityValid(), "extra sectionHashes key must fail");
+    check(extraHashRes.tamperedSections().equals(List.of("integrity")), "extra sectionHashes key must pinpoint integrity");
+
+    String metaHash = signed.sectionHashes().get("meta");
+    String nonStringHashJson = replaceOnce(signedJson, "\"meta\":\"" + metaHash + "\"", "\"meta\":12345");
+    VerificationResult nonStringHashRes = L120BundleIntegrity.verifyBundle(nonStringHashJson, TEST_HMAC_KEY);
+    check(!nonStringHashRes.valid() && !nonStringHashRes.integrityValid(), "non-string sectionHash must fail");
+    check(nonStringHashRes.tamperedSections().equals(List.of("integrity")), "non-string sectionHash must pinpoint integrity");
+
+    SealedBundle unsigned = L120BundleIntegrity.sealBundle(buildSampleSections(false), (String) null);
+    String tamperedVersionJson =
+        replaceOnce(
+            unsigned.canonicalJson(),
+            "\"integrity\":{\"rootChainHash\":\"" + unsigned.rootChainHash() + "\",\"schemaVersion\":\"l120.evidence.v1\"",
+            "\"integrity\":{\"rootChainHash\":\"" + unsigned.rootChainHash() + "\",\"schemaVersion\":\"l120.evidence.v9\"");
+    VerificationResult versionMismatch = L120BundleIntegrity.verifyBundle(tamperedVersionJson, (String) null);
+    check(!versionMismatch.valid() && !versionMismatch.integrityValid(), "tampered integrity.schemaVersion must fail");
+    check(versionMismatch.tamperedSections().equals(List.of("integrity")), "schemaVersion tamper must pinpoint integrity");
   }
 
   private static void testNumericNormalizationAndEscaping() {
