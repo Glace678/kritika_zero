@@ -359,8 +359,8 @@ final class Phase9Expansion {
       throws Exception {
     int cube = request.i(0), lockedSlot = request.i(1), locked = request.i(2);
     require(one(connection, "SELECT count(*) FROM p9_force WHERE owner=?", owner) > 0);
-    // CLEAN_ROOM_XML/CUSTOM：复用 Phase9ForceActivities 绑定规则，未绑定槽位自动分配首个闲置力量方块。
-    Phase9ForceActivities.ensureCubeBoundInTxn(connection, owner, cube);
+    // CLEAN_ROOM_XML/CUSTOM：复用 Phase9ForceActivities 绑定规则，未绑定槽位按阶数顺序分配首个闲置力量方块。
+    Phase9ForceActivities.ensureCubeBoundInTxn(connection, owner, cube, catalog);
     if (locked != 0 && lockedSlot != cube) {
       require(
           one(connection, "SELECT count(*) FROM p9_cubes WHERE owner=? AND slot=?", owner, lockedSlot)

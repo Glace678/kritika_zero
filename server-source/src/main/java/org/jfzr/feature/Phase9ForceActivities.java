@@ -132,17 +132,57 @@ public final class Phase9ForceActivities {
 
   static void ensureCubeBoundInTxn(Connection connection, long owner, int cube)
       throws SQLException {
+    ensureCubeBoundInTxn(connection, owner, cube, null);
+  }
+
+  static void ensureCubeBoundInTxn(
+      Connection connection, long owner, int cube, Phase9ForceCatalog catalog)
+      throws SQLException {
     if (one(connection, "SELECT count(*) FROM p9_force WHERE owner=? AND cube=?", owner, cube)
         > 0) {
       return;
     }
-    int idleKey =
-        (int)
-            one(
-                connection,
-                "SELECT k FROM p9_force WHERE owner=? AND cube<0 ORDER BY k LIMIT 1",
-                owner);
+    Integer idleKey = selectFirstUnboundForceKey(connection, owner, catalog);
+    if (idleKey == null) {
+      return;
+    }
     bindCubeInTxn(connection, owner, idleKey, cube);
+  }
+
+  private static Integer selectFirstUnboundForceKey(
+      Connection connection, long owner, Phase9ForceCatalog catalog) throws SQLException {
+    String sql = "SELECT k FROM p9_force WHERE owner=? AND cube<0 ORDER BY k";
+    Integer bestKey = null;
+    int bestStage = Integer.MAX_VALUE;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int key = rs.getInt(1);
+          int stage = resolveForceStage(key, catalog);
+          if (bestKey == null || stage < bestStage) {
+            bestKey = key;
+            bestStage = stage;
+          }
+        }
+      }
+    }
+    return bestKey;
+  }
+
+  private static int resolveForceStage(int key, Phase9ForceCatalog catalog) {
+    if (catalog != null) {
+      Phase9ForceCatalog.Force force = catalog.findByKey(key);
+      if (force != null) {
+        return force.stage();
+      }
+    }
+    for (int stage = 1; stage <= 7; stage++) {
+      if ((int) OpcodeHash.hash("Force0" + stage) == key) {
+        return stage;
+      }
+    }
+    return Integer.MAX_VALUE;
   }
 
   public static void change(Phase9Endgame ctx, int hash, int opt) throws Exception {
@@ -154,9 +194,9 @@ public final class Phase9ForceActivities {
     var entry = catalog.resolve(hash);
     var option = catalog.resolve(entry, opt);
     ctx.write(connection -> {
-      // 洗练双槽状态机：先校验方块已激活并同事务扣减消耗，再写入暂存槽 opt 与 pending，不改 saved/applied。
+      // 洗练双槽状态机：先校验方块已解锁并同事务扣减消耗，再写入暂存槽 opt 与 pending，不改 saved/applied。
       Phase9Endgame.require(
-          exec(connection, "UPDATE p9_force SET opt=? WHERE owner=? AND k=? AND cube>=0",
+          exec(connection, "UPDATE p9_force SET opt=? WHERE owner=? AND k=?",
               OpcodeHash.hash(option.id()), ctx.who, entry.key())
               == 1);
       if (option.goldCost() > 0) {
@@ -176,7 +216,7 @@ public final class Phase9ForceActivities {
       // CUSTOM：确认保留时禁止在无暂存词条（opt==0）下直接覆盖，确认后必须清空暂存槽 opt=0。
       Phase9Endgame.require(
           exec(connection,
-              "UPDATE p9_force SET saved=opt,opt=0 WHERE owner=? AND k=? AND cube>=0 AND opt<>0",
+              "UPDATE p9_force SET saved=opt,opt=0 WHERE owner=? AND k=? AND opt<>0",
               ctx.who, key)
               == 1);
       exec(connection, "UPDATE p9_force_stats SET applied=pending WHERE owner=? AND k=?", ctx.who,
@@ -193,7 +233,7 @@ public final class Phase9ForceActivities {
     ctx.write(connection -> {
       Phase9Endgame.require(
           exec(connection,
-              "UPDATE p9_force SET opt=0 WHERE owner=? AND k=? AND cube>=0 AND opt<>0",
+              "UPDATE p9_force SET opt=0 WHERE owner=? AND k=? AND opt<>0",
               ctx.who, key)
               == 1);
       clearPendingStats(connection, ctx.who, key);
@@ -462,21 +502,13 @@ public final class Phase9ForceActivities {
       Phase9ForceCatalog catalog,
       boolean legacyKeys)
       throws SQLException {
-    Map<String, Double> totals = new TreeMap<>();
-    Set<Integer> activeCubes = new HashSet<>();
-    for (ForceEntryState force : forces) {
-      if (force.cube() >= 0) {
-        activeCubes.add(force.cube());
-      }
-    }
-    if (activeCubes.isEmpty()) {
+    if (forces.isEmpty()) {
       return Map.of();
     }
+    Map<String, Double> totals = new TreeMap<>();
     addActiveForceStats(conn, owner, catalog, totals);
     for (CubeState cube : cubes) {
-      if (activeCubes.contains(cube.slot())
-          && !cube.statName().isBlank()
-          && cube.statValue() != 0.0f) {
+      if (!cube.statName().isBlank() && cube.statValue() != 0.0f) {
         String key = legacyKeys ? ("cube." + cube.statName()) : normalizeCubeStatKey(cube.statName());
         totals.merge(key, (double) cube.statValue(), Double::sum);
       }
@@ -511,7 +543,7 @@ public final class Phase9ForceActivities {
     String sql =
         "SELECT s.k,s.name,s.applied FROM p9_force_stats s"
             + " INNER JOIN p9_force f ON f.owner=s.owner AND f.k=s.k"
-            + " WHERE s.owner=? AND f.cube>=0";
+            + " WHERE s.owner=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       try (ResultSet rs = ps.executeQuery()) {
