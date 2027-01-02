@@ -35,14 +35,18 @@ final class PartyDirectoryOps {
 
   static ActionResult requestJoin(
       PartyState state, Session requester, String targetLeaderName, String password) {
+    int requesterCharId = requester == null ? -1 : requester.characterId();
     Session target = state.findSessionByName(targetLeaderName);
     if (target == null) {
       return rejectJoin(state, requester, Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE");
     }
+    int targetCharId = target.characterId();
     MemberProfile requesterProfile = state.resolveProfile(requester);
     JoinAttempt attempt;
     synchronized (state) {
-      attempt = requestJoinLocked(state, requester, requesterProfile, target, password);
+      attempt =
+          requestJoinLocked(
+              state, requester, requesterCharId, requesterProfile, targetCharId, password);
     }
     state.broadcastLeaderReconcile(attempt.reconcile());
     state.dungeonSync.notifyRunTermination(attempt.staleRun());
@@ -50,9 +54,12 @@ final class PartyDirectoryOps {
       state.broadcast(attempt.timedOutWaiting(), PartyModels.encodeCancelWaiting(), -1);
     }
     if (attempt.rejected() != null) {
-      state.sink.accept(
-          requester,
-          PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, attempt.rejected().code()));
+      if (requester != null) {
+        state.sink.accept(
+            requester,
+            PartyModels.encodeIntResult(
+                PartyModels.OP_S2C_JOIN_PARTY_RESULT, attempt.rejected().code()));
+      }
       return attempt.rejected();
     }
     state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 0));
@@ -69,11 +76,16 @@ final class PartyDirectoryOps {
   private static JoinAttempt requestJoinLocked(
       PartyState state,
       Session requester,
+      int requesterCharId,
       MemberProfile requesterProfile,
-      Session target,
+      int targetCharId,
       String password) {
-    MutableParty p = state.byMember.get(target.characterId());
-    if (p == null || state.byMember.containsKey(requester.characterId())) {
+    if (!state.isActiveBoundGameSessionLocked(requester, requesterCharId)) {
+      var rej = new ActionResult(Status.INVALID_STATE, 9, "SESSION_INACTIVE", null);
+      return new JoinAttempt(rej, null, null, null, false, LeaderReconcile.NONE, null, null);
+    }
+    MutableParty p = state.byMember.get(targetCharId);
+    if (p == null || state.byMember.containsKey(requesterCharId)) {
       int code = p == null ? 1 : 5;
       var reason = p == null ? Status.PARTY_NOT_FOUND : Status.ALREADY_IN_PARTY;
       return new JoinAttempt(
@@ -81,7 +93,7 @@ final class PartyDirectoryOps {
           null, null, null, false, LeaderReconcile.NONE, null, null);
     }
     LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
-    if (p.members.isEmpty() || p.leaderCharId != target.characterId()) {
+    if (p.members.isEmpty() || p.leaderCharId != targetCharId) {
       var rej = new ActionResult(Status.INVALID_TARGET, 6, "TARGET_NOT_LEADER", null);
       return new JoinAttempt(rej, null, null, null, false, reconcile, null, null);
     }
@@ -149,20 +161,31 @@ final class PartyDirectoryOps {
 
   private static ActionResult rejectJoin(
       PartyState state, Session requester, Status status, int code, String message) {
-    state.sink.accept(
-        requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, code));
+    if (requester != null) {
+      state.sink.accept(
+          requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, code));
+    }
     return new ActionResult(status, code, message, null);
   }
 
   static ActionResult acceptJoin(
       PartyState state, Session leader, String requesterName, boolean accepted) {
+    int leaderCharId = leader == null ? -1 : leader.characterId();
     Session candidate = accepted ? state.findSessionByName(requesterName) : null;
     int candidateCharId = candidate == null ? -1 : candidate.characterId();
     MemberProfile candidateProfile = candidate == null ? null : state.resolveProfile(candidate);
     AcceptAttempt attempt;
     synchronized (state) {
       attempt =
-          acceptJoinLocked(state, leader, requesterName, accepted, candidateCharId, candidateProfile);
+          acceptJoinLocked(
+              state,
+              leader,
+              leaderCharId,
+              requesterName,
+              accepted,
+              candidate,
+              candidateCharId,
+              candidateProfile);
     }
     state.broadcastLeaderReconcile(attempt.reconcile());
     state.dungeonSync.notifyRunTermination(attempt.staleRun());
@@ -170,10 +193,12 @@ final class PartyDirectoryOps {
       state.broadcast(attempt.timedOutWaiting(), PartyModels.encodeCancelWaiting(), -1);
     }
     if (attempt.rejected() != null) {
-      state.sink.accept(
-          leader,
-          PartyModels.encodeIntResult(
-              PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, attempt.rejected().code()));
+      if (leader != null) {
+        state.sink.accept(
+            leader,
+            PartyModels.encodeIntResult(
+                PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, attempt.rejected().code()));
+      }
       return attempt.rejected();
     }
     return finishAcceptJoin(
@@ -183,17 +208,23 @@ final class PartyDirectoryOps {
   private static AcceptAttempt acceptJoinLocked(
       PartyState state,
       Session leader,
+      int leaderCharId,
       String requesterName,
       boolean accepted,
+      Session candidate,
       int candidateCharId,
       MemberProfile candidateProfile) {
-    MutableParty p = state.byMember.get(leader.characterId());
+    if (!state.isActiveBoundGameSessionLocked(leader, leaderCharId)) {
+      var rej = new ActionResult(Status.INVALID_STATE, 9, "SESSION_INACTIVE", null);
+      return new AcceptAttempt(rej, null, null, null, null, null, null, LeaderReconcile.NONE);
+    }
+    MutableParty p = state.byMember.get(leaderCharId);
     if (p == null) {
       var rej = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       return new AcceptAttempt(rej, null, null, null, null, null, null, LeaderReconcile.NONE);
     }
     LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
-    ActionResult error = PartyRuntimeService.requireLeaderLocked(p, leader.characterId());
+    ActionResult error = PartyRuntimeService.requireLeaderLocked(p, leaderCharId);
     if (error != null) {
       return new AcceptAttempt(error, null, null, null, null, null, null, reconcile);
     }
@@ -219,20 +250,21 @@ final class PartyDirectoryOps {
       return new AcceptAttempt(null, p.snapshot(), req, null, null, timedOut, staleRun, reconcile);
     }
     return tryAcceptJoinMemberLocked(
-        state, p, req, candidateCharId, candidateProfile, timedOut, staleRun, reconcile);
+        state, p, req, candidate, candidateCharId, candidateProfile, timedOut, staleRun, reconcile);
   }
 
   private static AcceptAttempt tryAcceptJoinMemberLocked(
       PartyState state,
       MutableParty p,
       JoinRequestRecord req,
+      Session candidate,
       int candidateCharId,
       MemberProfile candidateProfile,
       PartySnapshot timedOut,
       PartyDungeonSync.RunTermination staleRun,
       LeaderReconcile reconcile) {
     Session joiner = state.findSessionByCharId(req.requesterCharId());
-    if (joiner == null) {
+    if (!state.isActiveBoundGameSessionLocked(joiner, req.requesterCharId())) {
       var fail = new ActionResult(Status.TARGET_OFFLINE, 2, "OFFLINE", p.snapshot());
       return new AcceptAttempt(null, p.snapshot(), req, null, fail, timedOut, staleRun, reconcile);
     }
@@ -244,7 +276,8 @@ final class PartyDirectoryOps {
       var fail = new ActionResult(Status.PARTY_FULL, 4, "FULL", p.snapshot());
       return new AcceptAttempt(null, p.snapshot(), req, null, fail, timedOut, staleRun, reconcile);
     }
-    MemberProfile profile = joiner.characterId() == candidateCharId ? candidateProfile : null;
+    MemberProfile profile =
+        joiner == candidate && joiner.characterId() == candidateCharId ? candidateProfile : null;
     MutableMember m = state.memberFromProfile(joiner, profile);
     p.members.put(m.charId, m);
     state.byMember.put(m.charId, p);
