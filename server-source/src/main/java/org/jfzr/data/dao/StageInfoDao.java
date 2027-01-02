@@ -257,8 +257,8 @@ public final class StageInfoDao {
         """
         SELECT m._ordinal,m.NpcId,m.Position,m.Direction,coalesce(m.DefaultActionId,'')
         FROM CreateMonsterInfo m JOIN SectorSpecificEventInfo e
-          ON m._parent_table='SectorSpecificEventInfo' AND CAST(m._parent_row_id AS INTEGER)=e.row_id
-        WHERE e._parent_table='Sector' AND CAST(e._parent_row_id AS INTEGER)=? AND e.Id=?
+          ON m._parent_table='SectorSpecificEventInfo' AND m._parent_row_id=CAST(e.row_id AS TEXT)
+        WHERE e._parent_table='Sector' AND e._parent_row_id=CAST(? AS TEXT) AND e.Id=?
         ORDER BY CAST(m._ordinal AS INTEGER),m.row_id
         """;
     try (var query = connection.prepareStatement(sql)) {
