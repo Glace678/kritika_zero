@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.world.quest.QuestCompletionSupport;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
@@ -68,17 +69,35 @@ final class QuestObjectiveStore {
 
   static boolean unresolved(List<QuestDao.Objective> goals) {
     for (var goal : goals) {
-      if ("ID".equals(goal.type()) && (goal.approvedStages() == null || goal.approvedStages().isBlank())) {
+      if (goal.summon() != null) {
+        continue;
+      }
+      String type = goal.type();
+      if (isEmptyOrNoneType(type)) {
         return true;
       }
-      if (goal.type() != null && !goal.type().isBlank()
-          && !"NONE".equalsIgnoreCase(goal.type())
-          && !"Id".equals(goal.type())
-          && !org.jfzr.world.quest.QuestCompletionSupport.isSupportedNpcType(goal.type())) {
+      if ("ID".equals(type) && (goal.approvedStages() == null || goal.approvedStages().isBlank())) {
+        return true;
+      }
+      if ("ID".equalsIgnoreCase(type) && !"ID".equals(type) && !"Id".equals(type)) {
+        return true;
+      }
+      if (!"Id".equals(type) && !QuestCompletionSupport.isSupportedNpcType(type)) {
         return true;
       }
     }
     return false;
+  }
+
+  private static boolean isEmptyOrNoneType(String type) {
+    return type == null || type.isBlank() || "NONE".equalsIgnoreCase(type);
+  }
+
+  private static boolean isTrivialPlaceholder(String key, String value) {
+    boolean trivialKey = key == null || key.isBlank()
+        || "0".equals(key.trim()) || "NONE".equalsIgnoreCase(key.trim());
+    boolean trivialValue = value == null || value.isBlank() || "0".equals(value.trim());
+    return trivialKey && trivialValue;
   }
 
   static boolean unsafeAlias(
@@ -102,7 +121,10 @@ final class QuestObjectiveStore {
       query.setString(1, Long.toString(def.rowId()));
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          entries.add(readObjective(connection, def, rows));
+          var objective = readObjective(connection, def, rows);
+          if (objective != null) {
+            entries.add(objective);
+          }
         }
       }
       return List.copyOf(entries);
@@ -117,10 +139,20 @@ final class QuestObjectiveStore {
     if (special.isPresent()) {
       return new QuestDao.Objective(special.get());
     }
-    int number = Integer.parseInt(row.getString(3));
+    String rawType = row.getString(1);
+    String rawKey = row.getString(2);
+    String rawValue = row.getString(3);
     String stages = row.getString(4);
-    return new QuestDao.Objective(row.getString(1), row.getString(2), number, number,
-        stages == null ? def.stageIds() : stages);
+    String resolvedStages = stages == null ? def.stageIds() : stages;
+    if (isEmptyOrNoneType(rawType)) {
+      if (isTrivialPlaceholder(rawKey, rawValue)) {
+        return null;
+      }
+      int parsed = rawValue != null && rawValue.matches("[1-9][0-9]*") ? Integer.parseInt(rawValue) : 0;
+      return new QuestDao.Objective(rawType, rawKey, parsed, parsed, resolvedStages);
+    }
+    int number = Integer.parseInt(rawValue);
+    return new QuestDao.Objective(rawType, rawKey, number, number, resolvedStages);
   }
 
   static boolean accept(QuestDao owner, long character, QuestDao.Def definition) {
@@ -209,13 +241,21 @@ final class QuestObjectiveStore {
           insertSummonCounter(connection, character, quest, objective.summon(), completed);
           continue;
         }
+        String rawType = objective.type();
+        String upperType = rawType == null ? null : rawType.toUpperCase(Locale.ROOT);
+        boolean supported = QuestCompletionSupport.isSupportedNpcType(upperType);
+        String persistedType = supported ? upperType : rawType;
+        String approvedStages = objective.approvedStages();
+        if (approvedStages == null && supported && !"ID".equals(upperType)) {
+          approvedStages = "";
+        }
         insert.setLong(1, character);
         insert.setString(2, quest);
-        insert.setString(3, "Id".equals(objective.type()) ? "ID" : objective.type());
+        insert.setString(3, persistedType);
         insert.setString(4, objective.key());
         insert.setInt(5, objective.required());
         insert.setInt(6, completed ? 0 : objective.required());
-        insert.setString(7, objective.approvedStages());
+        insert.setString(7, approvedStages);
         insert.executeUpdate();
       }
     }
