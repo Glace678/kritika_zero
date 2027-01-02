@@ -146,7 +146,8 @@ public final class L009MentorBreakRouter {
       boolean agree = body.bit();
       body.done();
 
-      ensureMentorSchemaCommitted(dao);
+      L009MentorSchemaGuard.verifySessionOwnerReadOnly(dao, session, 0);
+      L009MentorSchemaGuard.ensureMentorSchemaOnce(dao);
       BreakAgreeCommit committed = executeBreakAgreeTxn(dao, session, bindingId, agree);
       replySender.accept(encodeBreakAgreeReply(0));
       emitBreakAgreePushes(committed);
@@ -170,7 +171,8 @@ public final class L009MentorBreakRouter {
               || requestType == P12FriendMentorService.BREAK_REQUEST_FORCE,
           "invalid_break_request_type");
 
-      ensureMentorSchemaCommitted(dao);
+      L009MentorSchemaGuard.verifySessionOwnerReadOnly(dao, session, 0);
+      L009MentorSchemaGuard.ensureMentorSchemaOnce(dao);
       BreakRequestCommit committed = executeBreakRequestTxn(dao, session, requestType, targetId);
       Map<String, Object> replyFields = new LinkedHashMap<>();
       replyFields.put("Result", 0);
@@ -287,21 +289,13 @@ public final class L009MentorBreakRouter {
             target.bindingId());
     SocialBody.require(updated == 1, "active_binding_not_found");
     long penaltyExpireAt = now + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS;
-    exec(
-        conn,
-        "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
-            + "VALUES(?,?,?,?) "
-            + "ON CONFLICT(character_id) DO UPDATE SET "
-            + "penalty_expire_at=excluded.penalty_expire_at,"
-            + "reason=excluded.reason,updated_at=excluded.updated_at",
-        actorId,
-        penaltyExpireAt,
-        "FORCE_BREAK",
-        now);
+    long effectivePenaltyExpireAt =
+        L009MentorSchemaGuard.recordMonotonicPenalty(
+            conn, actorId, penaltyExpireAt, "FORCE_BREAK", now);
     long cooldownUntil = now + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
-    recordCooldown(conn, target.mentorId(), cooldownUntil);
-    recordCooldown(conn, target.apprenticeId(), cooldownUntil);
-    return L009MentorSnapshotEncoder.toAppleMicros(penaltyExpireAt);
+    L009MentorSchemaGuard.recordMonotonicCooldown(conn, target.mentorId(), cooldownUntil);
+    L009MentorSchemaGuard.recordMonotonicCooldown(conn, target.apprenticeId(), cooldownUntil);
+    return L009MentorSnapshotEncoder.toAppleMicros(effectivePenaltyExpireAt);
   }
 
   private static void emitBreakAgreePushes(BreakAgreeCommit committed) {
@@ -315,11 +309,21 @@ public final class L009MentorBreakRouter {
           "BROKEN:" + committed.bindingId());
       return;
     }
+    boolean requesterIsMentor = committed.requesterId() == committed.mentorId();
     Map<String, Object> requesterSnap =
-        committed.requesterId() == committed.mentorId()
-            ? committed.mentorSnapshot()
-            : committed.apprenticeSnapshot();
+        requesterIsMentor ? committed.mentorSnapshot() : committed.apprenticeSnapshot();
     L009MentorPushBootstrap.pushBreakDenied(committed.requesterId(), requesterSnap);
+    long responderCharId = requesterIsMentor ? committed.apprenticeId() : committed.mentorId();
+    Map<String, Object> responderSnap =
+        requesterIsMentor ? committed.apprenticeSnapshot() : committed.mentorSnapshot();
+    if (responderCharId > 0L
+        && responderCharId != committed.requesterId()
+        && responderSnap != null) {
+      L009MentorPushBootstrap.emitPush(
+          responderCharId,
+          L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+          responderSnap);
+    }
   }
 
   private static void emitBreakRequestPushes(BreakRequestCommit committed) {
@@ -344,15 +348,6 @@ public final class L009MentorBreakRouter {
     boolean online = L009MentorPushBootstrap.isCharacterOnline(characterId);
     var snapshot = L009MentorSnapshotEncoder.querySnapshot(conn, characterId, now, online);
     return L009MentorSnapshotEncoder.buildTotalMentoringFields(snapshot);
-  }
-
-  private static void ensureMentorSchemaCommitted(P12WaveStateDao dao) {
-    dao.runAtomic(
-        true,
-        conn -> {
-          P12FriendMentorService.ensureMentorSchema(conn);
-          return null;
-        });
   }
 
   private static ActiveBreakTarget findActiveBreakTarget(
@@ -399,16 +394,6 @@ public final class L009MentorBreakRouter {
             rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5));
       }
     }
-  }
-
-  private static void recordCooldown(Connection conn, long characterId, long cooldownUntil)
-      throws SQLException {
-    exec(
-        conn,
-        "INSERT INTO p12_mentor_cooldown(character_id, cooldown_until) VALUES(?,?) "
-            + "ON CONFLICT(character_id) DO UPDATE SET cooldown_until=excluded.cooldown_until",
-        characterId,
-        cooldownUntil);
   }
 
   private static int exec(Connection conn, String sql, Object... args) throws SQLException {

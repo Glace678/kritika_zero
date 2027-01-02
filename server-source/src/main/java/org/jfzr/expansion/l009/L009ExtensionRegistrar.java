@@ -38,11 +38,19 @@ public final class L009ExtensionRegistrar {
     Objects.requireNonNull(ctx, "ctx");
     BOUND_CONTEXT.set(ctx);
     L009MentorPushBootstrap.install(ctx);
+    L009SocialPushBootstrap.install(ctx);
   }
 
   public static boolean onCharacterOnline(GameContext ctx, Session session) {
     if (ctx != null) {
-      BOUND_CONTEXT.compareAndSet(null, ctx);
+      boolean newlyBound = BOUND_CONTEXT.compareAndSet(null, ctx);
+      if ((newlyBound || !L009MentorPushBootstrap.isInstalled())
+          && L009MentorBreakRouter.isEnabled()) {
+        if (!L009MentorPushBootstrap.isInstalled()) {
+          L009MentorPushBootstrap.install(ctx);
+        }
+        L009SocialPushBootstrap.install(ctx);
+      }
     }
     GameContext effective = ctx != null ? ctx : BOUND_CONTEXT.get();
     return L009MentorLoginHydrator.onCharacterOnline(effective, session);
@@ -51,6 +59,8 @@ public final class L009ExtensionRegistrar {
   public static void resetForTest() {
     BOUND_CONTEXT.set(null);
     L009MentorPushBootstrap.uninstall();
+    L009SocialPushBootstrap.uninstall();
+    L009MentorSchemaGuard.resetForTest();
   }
 
   private static void dispatchBoundRoute(Session session, Packet packet) {

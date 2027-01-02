@@ -41,6 +41,7 @@ public final class L009MentorPushBootstrap {
     boundSessions = sessions;
     installedHook = hook;
     P12FriendMentorService.setPushHook(hook);
+    L009MentorPeacefulBreakGuard.setPushHook(hook);
     log.info("[L009] 师徒推送钩子已装配 (0xDEE7/0xBCA0/0xEBEA)");
   }
 
@@ -48,6 +49,7 @@ public final class L009MentorPushBootstrap {
     installedHook = null;
     boundSessions = null;
     P12FriendMentorService.setPushHook(null);
+    L009MentorPeacefulBreakGuard.setPushHook(null);
   }
 
   public static boolean isInstalled() {
