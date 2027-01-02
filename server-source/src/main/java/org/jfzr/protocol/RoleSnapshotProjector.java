@@ -26,6 +26,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.TitleLifecycle;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageCombatPowerCalculator;
@@ -190,13 +191,14 @@ public final class RoleSnapshotProjector {
       throws SQLException {
     String sql =
         hasMeta
-            ? "SELECT t.oid, t.title_id, d.definition_xml, m.expires_at"
+            ? "SELECT t.oid, t.title_id, d.definition_xml, m.title_id IS NOT NULL,"
+                + " m.expires_at, typeof(m.expires_at)"
                 + " FROM character_quest_title t"
                 + " JOIN quest_title_definition d ON d.title_id = t.title_id"
                 + " LEFT JOIN character_quest_title_meta m"
                 + " ON m.character_id = t.character_id AND m.title_id = t.title_id"
                 + " WHERE t.character_id = ? ORDER BY t.oid"
-            : "SELECT t.oid, t.title_id, d.definition_xml, NULL"
+            : "SELECT t.oid, t.title_id, d.definition_xml, 0, NULL, NULL"
                 + " FROM character_quest_title t"
                 + " JOIN quest_title_definition d ON d.title_id = t.title_id"
                 + " WHERE t.character_id = ? ORDER BY t.oid";
@@ -223,8 +225,8 @@ public final class RoleSnapshotProjector {
     long oid = rows.getLong(1);
     String titleId = rows.getString(2);
     String xml = rows.getString(3);
-    long rawExpiry = rows.getLong(4);
-    Long metaExpiresAt = rows.wasNull() ? null : rawExpiry;
+    boolean hasMetaRow = rows.getInt(4) != 0;
+    Long metaExpiresAt = hasMetaRow ? TitleLifecycle.readStoredExpiry(rows, 5, 6) : null;
     TitleSelection.TitleEvaluation eval =
         TitleSelection.evaluateTitle(xml, metaExpiresAt, nowEpochSec);
     if (!eval.active()) {
