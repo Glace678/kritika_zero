@@ -183,6 +183,36 @@ public final class PartyAndRankReadOnlyRegression {
     }
   }
 
+  private static void testRankOfOnlyActorDuringUpdates(Path dir) throws Exception {
+    Path file = dir.resolve("single_actor.db");
+    try (Database reader = new Database(file.toString()); Database writer = new Database(file.toString())) {
+      var reads = new P12WaveStateDao(reader);
+      var writes = new P12WaveStateDao(writer);
+      PartyAndRankActivity.addActivityScore(writes, "SOLO", 7, "Solo", 100);
+      var firstCommit = new CountDownLatch(1);
+      var updates = CompletableFuture.runAsync(() -> {
+        for (int next = 1; next <= 24; next++) {
+          PartyAndRankActivity.addActivityScore(writes, "SOLO", 7, "", 1);
+          firstCommit.countDown();
+        }
+      });
+      try {
+        check(firstCommit.await(10, TimeUnit.SECONDS), "ordinary writer committed its first update");
+        for (int sample = 0; sample < 48; sample++) {
+          var current = PartyAndRankActivity.queryMyActivityRank(reads, "SOLO", 7);
+          check(current != null && current.rank() == 1 && current.actorName().equals("Solo")
+              && current.score() >= 101 && current.score() <= 124, "one actor cannot rank behind itself");
+        }
+      } finally {
+        updates.get(30, TimeUnit.SECONDS);
+      }
+    }
+    try (Database db = new Database(file.toString())) {
+      var stored = PartyAndRankActivity.queryMyActivityRank(new P12WaveStateDao(db), "SOLO", 7);
+      check(stored != null && stored.rank() == 1 && stored.score() == 124, "all committed points survived reopen");
+    }
+  }
+
   private static void insertExactRow(
       Database db, String activityId, int characterId, String name, long score, long updatedAt)
       throws Exception {
@@ -206,6 +236,7 @@ public final class PartyAndRankReadOnlyRegression {
       testDirectWalWriteLockDoesNotBlockReads(tmpDir);
       testBatchEngineBusyWriterUsesReadPool(tmpDir);
       testRankingOrderingTiesConsistencyAndLimitCap(tmpDir);
+      testRankOfOnlyActorDuringUpdates(tmpDir);
       System.out.println("PartyAndRankReadOnlyRegression PASSED (" + assertions + " assertions)");
     } finally {
       try (var walk = Files.walk(tmpDir)) {
