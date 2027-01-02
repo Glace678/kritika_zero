@@ -36,6 +36,9 @@ public final class BuffTickScheduler implements AutoCloseable {
   private static final int MAX_FLOORS = 4096;
   private static final int MAX_FLOORS_PER_OWNER = 64;
   public static final long MAX_FLOOR_DURATION_MS = 600_000L;
+  public static final int MAX_BUFFS_PER_ACTOR = 64;
+  public static final int MAX_GLOBAL_BUFFS = 8192;
+  public static final int MAX_TRACKED_ACTORS = 8192;
   private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
 
   public record BuffSpec(
@@ -212,8 +215,11 @@ public final class BuffTickScheduler implements AutoCloseable {
     return running.get();
   }
 
-  public void setActorHp(int actorSerial, double hp, double maxHp) {
+  public synchronized void setActorHp(int actorSerial, double hp, double maxHp) {
     if (!Double.isFinite(maxHp) || maxHp <= 0.0) {
+      return;
+    }
+    if (!actorHps.containsKey(actorSerial) && !ensureTrackedActorCapacity(actorSerial)) {
       return;
     }
     double clamped = Math.clamp(Double.isFinite(hp) ? hp : 0.0, 0.0, maxHp);
@@ -234,23 +240,22 @@ public final class BuffTickScheduler implements AutoCloseable {
     BuffSnapshot snapshot;
     synchronized (this) {
       observeNow(nowMs);
-      Map<Integer, ActiveBuff> map =
-          actorBuffs.computeIfAbsent(actorSerial, ignored -> new LinkedHashMap<>());
-      ActiveBuff existing = findById(map, spec.buffId());
-      if (existing != null && nowMs >= existing.endTimeMs) {
+      Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
+      ActiveBuff existing = map == null ? null : findById(map, spec.buffId());
+      if (existing != null && isExpired(existing, nowMs)) {
         map.remove(existing.buffSerial);
+        pruneEmptyActor(actorSerial, map);
         existing = null;
       }
       ActiveBuff target;
       if (existing != null) {
-        if (existing.stacks < existing.spec.maxStacks()) {
-          existing.stacks++;
-        }
-        if (existing.spec.refreshOnStack() && spec.durationMs() > 0L) {
-          existing.endTimeMs = saturatingAdd(nowMs, spec.durationMs());
-        }
+        refreshExistingBuff(existing, spec, nowMs);
         target = existing;
       } else {
+        if (!ensureBuffCapacity(actorSerial, spec.buffId(), nowMs)) {
+          return null;
+        }
+        map = actorBuffs.computeIfAbsent(actorSerial, ignored -> new LinkedHashMap<>());
         int serial = nextBuffSerial.getAndIncrement();
         target = new ActiveBuff(actorSerial, serial, casterSerial, spec, nowMs);
         map.put(serial, target);
@@ -267,6 +272,15 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public int detachById(int actorSerial, String buffId, int count, long nowMs) {
+    return detachByIdInternal(actorSerial, buffId, count, nowMs, false);
+  }
+
+  public int detachClientOwnedById(int actorSerial, String buffId, int count, long nowMs) {
+    return detachByIdInternal(actorSerial, buffId, count, nowMs, true);
+  }
+
+  private int detachByIdInternal(
+      int actorSerial, String buffId, int count, long nowMs, boolean clientInitiated) {
     int removedStacks;
     P12ConditionalS2cCodec.BuffDurationEntry wireEntry;
     synchronized (this) {
@@ -279,7 +293,7 @@ public final class BuffTickScheduler implements AutoCloseable {
         return 0;
       }
       ActiveBuff buff = findById(map, buffId);
-      if (buff == null) {
+      if (buff == null || (clientInitiated && !isClientSelfDetachable(buff))) {
         return 0;
       }
       removedStacks = Math.min(buff.stacks, count);
@@ -297,6 +311,15 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public boolean detachBySerial(int actorSerial, int buffSerial, long nowMs) {
+    return detachBySerialInternal(actorSerial, buffSerial, nowMs, false);
+  }
+
+  public boolean detachClientOwnedBySerial(int actorSerial, int buffSerial, long nowMs) {
+    return detachBySerialInternal(actorSerial, buffSerial, nowMs, true);
+  }
+
+  private boolean detachBySerialInternal(
+      int actorSerial, int buffSerial, long nowMs, boolean clientInitiated) {
     P12ConditionalS2cCodec.BuffDurationEntry wireEntry;
     synchronized (this) {
       observeNow(nowMs);
@@ -304,12 +327,13 @@ public final class BuffTickScheduler implements AutoCloseable {
       if (map == null) {
         return false;
       }
-      ActiveBuff removed = map.remove(buffSerial);
-      if (removed == null) {
+      ActiveBuff target = map.get(buffSerial);
+      if (target == null || (clientInitiated && !isClientSelfDetachable(target))) {
         return false;
       }
+      map.remove(buffSerial);
       pruneEmptyActor(actorSerial, map);
-      wireEntry = removed.wireEntry(nowMs, true);
+      wireEntry = target.wireEntry(nowMs, true);
     }
     emitBuffChanges(actorSerial, List.of(wireEntry));
     return true;
@@ -323,6 +347,105 @@ public final class BuffTickScheduler implements AutoCloseable {
       return 0;
     }
     return detachMatching(actorSerial, buff -> category.equalsIgnoreCase(buff.spec.category()), nowMs);
+  }
+
+  public int detachClientOwnedByCategory(int actorSerial, String category, long nowMs) {
+    if (category == null || category.isBlank()) {
+      synchronized (this) {
+        observeNow(nowMs);
+      }
+      return 0;
+    }
+    return detachMatching(
+        actorSerial,
+        buff -> isClientSelfDetachable(buff) && category.equalsIgnoreCase(buff.spec.category()),
+        nowMs);
+  }
+
+  private static boolean isClientSelfDetachable(ActiveBuff buff) {
+    return !buff.spec.global()
+        && buff.casterSerial == buff.actorSerial
+        && buff.spec.dotPerStack() == 0.0;
+  }
+
+  private static boolean isExpired(ActiveBuff buff, long nowMs) {
+    return buff.endTimeMs != Long.MAX_VALUE && nowMs >= buff.endTimeMs;
+  }
+
+  private static void refreshExistingBuff(ActiveBuff existing, BuffSpec incoming, long nowMs) {
+    if (existing.stacks < existing.spec.maxStacks()) {
+      existing.stacks++;
+    }
+    if (!existing.spec.refreshOnStack() || existing.spec.durationMs() <= 0L) {
+      return;
+    }
+    long refreshDurationMs =
+        incoming.durationMs() > 0L
+            ? Math.min(existing.spec.durationMs(), incoming.durationMs())
+            : existing.spec.durationMs();
+    existing.endTimeMs = saturatingAdd(nowMs, refreshDurationMs);
+  }
+
+  private boolean ensureBuffCapacity(int actorSerial, String buffId, long nowMs) {
+    Map<Integer, ActiveBuff> map = actorBuffs.get(actorSerial);
+    if (map != null && map.size() >= MAX_BUFFS_PER_ACTOR) {
+      pruneExpiredBuffsForActor(actorSerial, map, nowMs);
+      if (map.size() >= MAX_BUFFS_PER_ACTOR) {
+        log.warn(
+            "[buff] Actor {} buff quota {} reached; dropping buff {}",
+            actorSerial, MAX_BUFFS_PER_ACTOR, buffId);
+        return false;
+      }
+    }
+    if (countTotalBuffs() >= MAX_GLOBAL_BUFFS) {
+      pruneExpiredBuffs(nowMs);
+      if (countTotalBuffs() >= MAX_GLOBAL_BUFFS) {
+        log.warn(
+            "[buff] Global buff capacity {} reached; dropping buff {} for actor {}",
+            MAX_GLOBAL_BUFFS, buffId, actorSerial);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private boolean ensureTrackedActorCapacity(int actorSerial) {
+    if (actorHps.size() < MAX_TRACKED_ACTORS) {
+      return true;
+    }
+    pruneExpiredBuffs(effectiveNowMs());
+    actorHps.entrySet().removeIf(
+        entry -> entry.getValue().hp() <= 0.0 && !actorBuffs.containsKey(entry.getKey()));
+    if (actorHps.size() >= MAX_TRACKED_ACTORS) {
+      log.warn(
+          "[buff] Tracked actor HP capacity {} reached; rejecting actor {}",
+          MAX_TRACKED_ACTORS, actorSerial);
+      return false;
+    }
+    return true;
+  }
+
+  private void pruneExpiredBuffsForActor(int actorSerial, Map<Integer, ActiveBuff> map, long nowMs) {
+    if (map == null || map.isEmpty()) {
+      pruneEmptyActor(actorSerial, map);
+      return;
+    }
+    map.values().removeIf(buff -> isExpired(buff, nowMs));
+    pruneEmptyActor(actorSerial, map);
+  }
+
+  private void pruneExpiredBuffs(long nowMs) {
+    for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
+      pruneExpiredBuffsForActor(entry.getKey(), entry.getValue(), nowMs);
+    }
+  }
+
+  private int countTotalBuffs() {
+    int total = 0;
+    for (Map<Integer, ActiveBuff> map : actorBuffs.values()) {
+      total += map.size();
+    }
+    return total;
   }
 
   private int detachMatching(int actorSerial, Predicate<ActiveBuff> matcher, long nowMs) {
