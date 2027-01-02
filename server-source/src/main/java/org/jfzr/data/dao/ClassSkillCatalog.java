@@ -7,6 +7,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -160,6 +161,16 @@ final class ClassSkillCatalog {
     return entries;
   }
 
+  private static boolean hasSkillTable(Connection connection) throws SQLException {
+    try (PreparedStatement check =
+            connection.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'Skill'"
+                    + " LIMIT 1");
+        ResultSet rows = check.executeQuery()) {
+      return rows.next();
+    }
+  }
+
   String findSpecialFromSkillTable(String classId, String kind) {
     if (classId == null || classId.isBlank()) {
       return null;
@@ -174,15 +185,21 @@ final class ClassSkillCatalog {
     }
     String sql = "SELECT Id FROM Skill WHERE OwnerClassType = ? AND Id LIKE ? ORDER BY "
         + "CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER), LENGTH(Id) DESC LIMIT 1";
-    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setString(1, classId);
-      query.setString(2, pattern);
-      try (var rows = query.executeQuery()) {
-        return rows.next() ? rows.getString(1) : null;
+    try (Connection connection = db.open()) {
+      if (!hasSkillTable(connection)) {
+        return null;
       }
-    } catch (java.sql.SQLException unavailable) {
-      LOG.debug("Optional special-skill definition query unavailable", unavailable);
-      return null;
+      try (PreparedStatement query = connection.prepareStatement(sql)) {
+        query.setString(1, classId);
+        query.setString(2, pattern);
+        try (ResultSet rows = query.executeQuery()) {
+          return rows.next() ? rows.getString(1) : null;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "\u8bfb\u7279\u6b8a\u6280\u80fd\u5b9a\u4e49\u5931\u8d25: " + classId + "/" + kind,
+          failure);
     }
   }
 
@@ -225,15 +242,20 @@ final class ClassSkillCatalog {
     if (skillId == null || skillId.isBlank()) {
       return null;
     }
-    try (var connection = db.open();
-        var query = connection.prepareStatement("SELECT OwnerClassType FROM Skill WHERE Id = ?")) {
-      query.setString(1, skillId);
-      try (var rows = query.executeQuery()) {
-        return rows.next() ? rows.getString(1) : null;
+    try (Connection connection = db.open()) {
+      if (!hasSkillTable(connection)) {
+        return null;
       }
-    } catch (java.sql.SQLException unavailable) {
-      LOG.debug("Optional skill owner query unavailable", unavailable);
-      return null;
+      try (PreparedStatement query =
+          connection.prepareStatement("SELECT OwnerClassType FROM Skill WHERE Id = ?")) {
+        query.setString(1, skillId);
+        try (ResultSet rows = query.executeQuery()) {
+          return rows.next() ? rows.getString(1) : null;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "\u8bfb\u6280\u80fd\u5f52\u5c5e\u804c\u4e1a\u5931\u8d25: " + skillId, failure);
     }
   }
 
