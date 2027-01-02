@@ -283,7 +283,11 @@ public final class RewardInventory {
       List<FeatureDb.InventoryChange> all, List<FeatureDb.InventoryChange> created) {}
 
   private record StackCandidate(
-      FeatureDb.InvRow row, String grade, int enhanceLevel, boolean hasInstanceStatus) {}
+      FeatureDb.InvRow row,
+      String grade,
+      int enhanceLevel,
+      boolean hasInstanceStatus,
+      boolean bound) {}
 
   private record RewardDefinition(
       long rowId, int tab, int maxStack, int maxPossession, String grade, double durability) {}
@@ -332,8 +336,13 @@ public final class RewardInventory {
         tableExists(connection, "equipment_instance_status")
             ? "EXISTS(SELECT 1 FROM equipment_instance_status eis WHERE eis.instance_id=ci.id)"
             : "0";
+    String boundExpr =
+        TradeModels.columnExists(connection, "character_inventory", "is_bound")
+            ? "COALESCE(ci.is_bound,0)"
+            : "0";
     String sql = "SELECT ci.id,ci.slot_index,ci.tab,ci.item_row_id,ci.item_id,ci.stack_count,"
         + "ci.equipped,ci.option_choice," + gradeExpr + "," + enhanceExpr + "," + statusExpr
+        + "," + boundExpr
         + " FROM character_inventory ci WHERE ci.character_id=? AND ci.item_id=? AND "
         + expiryPredicate
         + " ORDER BY ci.tab,ci.slot_index,ci.id";
@@ -346,7 +355,9 @@ public final class RewardInventory {
           var row = new FeatureDb.InvRow(
               rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getLong(4),
               rs.getString(5), rs.getInt(6), rs.getInt(7) != 0, rs.getString(8));
-          entries.add(new StackCandidate(row, rs.getString(9), rs.getInt(10), rs.getInt(11) != 0));
+          entries.add(
+              new StackCandidate(
+                  row, rs.getString(9), rs.getInt(10), rs.getInt(11) != 0, rs.getInt(12) != 0));
         }
       }
     }
@@ -391,6 +402,7 @@ public final class RewardInventory {
         && row.count() < reward.maxStack()
         && (row.optionChoice() == null || row.optionChoice().isBlank())
         && !candidate.hasInstanceStatus()
+        && !candidate.bound()
         && candidate.enhanceLevel() == target.enhanceLevel()
         && normalizeGrade(candidate.grade(), reward.grade()).equalsIgnoreCase(target.grade());
   }
