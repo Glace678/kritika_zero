@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】保留第一次读取前后的 schema_version 和失败后重试。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -751,12 +753,6 @@ public final class ProgressionReaderRegression {
     try (var statement = conn.createStatement(); var rows = statement.executeQuery(sql)) {
       rows.next();
       return rows.getString(1);
-    }
-  }
-
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
     }
   }
 

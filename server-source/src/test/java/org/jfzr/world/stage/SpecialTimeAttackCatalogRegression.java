@@ -6,6 +6,8 @@
 
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
@@ -194,12 +196,6 @@ public final class SpecialTimeAttackCatalogRegression {
           </SpecialTimeAttackInfo>
         </allm>
         """;
-  }
-
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
   }
 
   private static void expectThrows(Class<? extends Throwable> type, ThrowingRunnable action, String message) {

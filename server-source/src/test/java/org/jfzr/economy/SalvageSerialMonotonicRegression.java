@@ -6,6 +6,8 @@
 
 package org.jfzr.economy;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -436,9 +438,4 @@ public final class SalvageSerialMonotonicRegression {
     }
   }
 
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

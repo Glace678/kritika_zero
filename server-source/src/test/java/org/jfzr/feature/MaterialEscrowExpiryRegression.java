@@ -4,6 +4,8 @@
 // 【验证】编译后运行 org.jfzr.feature.MaterialEscrowExpiryRegression，全部断言通过即 PASS。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -253,9 +255,4 @@ public final class MaterialEscrowExpiryRegression {
   }
 
 
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -4,6 +4,8 @@
 // 【安全修改指南】固定中高等级正反对照，不用改位置、时间或直接写入怪物状态。
 package org.jfzr.feature.dojo;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.io.BufferedReader;
 import java.io.StringReader;
 import java.lang.reflect.InvocationTargetException;
@@ -180,9 +182,4 @@ public final class DojoStaggerSightRegression {
         + " stationaryTicks=11 resumedAt=" + (room.tick - interruptedAt));
   }
 
-  private static void require(boolean valid, String message) {
-    if (!valid) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -4,6 +4,8 @@
 // 【复核】验证正常金币与绑定点券、缺失记录、缺表/缺列/关闭库 SQL 失败与 boundCashPoint 旧库兼容路径。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -199,9 +201,4 @@ public final class CharacterWalletStoreRegression {
     }
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

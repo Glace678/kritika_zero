@@ -5,6 +5,8 @@
 
 package org.jfzr.balance;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -299,9 +301,4 @@ public final class LootProgressionMetricsGuardsRegression {
     throw new AssertionError(message + " (no exception thrown)");
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

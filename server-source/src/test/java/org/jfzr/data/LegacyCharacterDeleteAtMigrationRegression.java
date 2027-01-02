@@ -5,6 +5,8 @@
  */
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -249,9 +251,4 @@ public final class LegacyCharacterDeleteAtMigrationRegression {
     Files.deleteIfExists(Path.of(dbFile + "-shm"));
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

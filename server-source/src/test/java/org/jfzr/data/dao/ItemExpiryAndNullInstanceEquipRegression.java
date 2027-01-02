@@ -5,6 +5,8 @@
  */
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -283,12 +285,6 @@ public final class ItemExpiryAndNullInstanceEquipRegression {
       for (String s : statements) {
         st.execute(s);
       }
-    }
-  }
-
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
     }
   }
 

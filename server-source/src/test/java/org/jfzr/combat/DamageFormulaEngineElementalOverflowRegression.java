@@ -5,6 +5,8 @@
 
 package org.jfzr.combat;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -62,11 +64,6 @@ public final class DamageFormulaEngineElementalOverflowRegression {
       for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
         Files.deleteIfExists(path);
       }
-    }
-  }
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
     }
   }
 

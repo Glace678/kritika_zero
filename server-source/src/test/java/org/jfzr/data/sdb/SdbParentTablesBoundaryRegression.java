@@ -4,6 +4,8 @@
 // 【修改指南】不操作任意既有数据库，真实副本需固定私有目录和静态文件名。
 package org.jfzr.data.sdb;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -12,12 +14,6 @@ import org.jfzr.data.Database;
 public final class SdbParentTablesBoundaryRegression {
   private static final String META = "row_id INTEGER PRIMARY KEY,src_file TEXT,"
       + "_parent_type TEXT,_parent_row_id TEXT,_ordinal TEXT";
-
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static void execute(Database database, String... sql) throws SQLException {
     try (var connection = database.open();

@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】测试主动写入已验证的增量，不代表掌握了输入、授权或治疗节拍。
 package org.jfzr.combat;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -157,9 +159,4 @@ public final class PetFloorDamageRegression {
     }
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

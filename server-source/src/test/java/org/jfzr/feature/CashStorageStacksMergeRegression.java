@@ -4,6 +4,8 @@
 // 【复核】运行本地编译并执行本回归与 InventoryCreditRegression。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -278,9 +280,4 @@ public final class CashStorageStacksMergeRegression {
     }
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

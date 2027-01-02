@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】同时复跑 Phase8PlayabilityRegression 和首关正常施法 TCP 测试。
 package org.jfzr.combat;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -136,12 +138,6 @@ public final class ZenithCastBoundaryRegression {
       """;
 
   private ZenithCastBoundaryRegression() {}
-
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static void checkEnvelope() {
     byte[] frame = HexFormat.of().parseHex(NORMAL);

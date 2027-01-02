@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】先查两条独立权威来源再更新脚本；不能只凭装备强弱改初始物品。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -12,12 +14,6 @@ import java.sql.SQLException;
 
 public final class ZenithStarterWeaponRegression {
   private ZenithStarterWeaponRegression() {}
-
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static void seed(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {

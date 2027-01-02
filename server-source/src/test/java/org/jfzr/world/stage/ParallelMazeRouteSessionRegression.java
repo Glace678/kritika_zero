@@ -6,6 +6,8 @@
 
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -167,12 +169,6 @@ public final class ParallelMazeRouteSessionRegression {
   private static StageGraph.Sector sector(String id, boolean boss) {
     return new StageGraph.Sector(
         id, "TestMap", boss, null, null, Map.of(), List.of(), Map.of(), null);
-  }
-
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
   }
 
   private static void expectIllegalArgument(Runnable action, String message) {

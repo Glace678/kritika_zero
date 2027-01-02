@@ -4,6 +4,8 @@
 // 【修改指南】原交易、关卡、出生、结算规则查询逐项比较；仅为查询组件、非整机或在线验收。
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.io.DataOutputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -36,12 +38,6 @@ final class StageIdentityIndexRegression {
       "SELECT StageType FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1",
       "SELECT COALESCE(ClearExp,0), COALESCE(ClearGold,0), '', '' FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1");
   private StageIdentityIndexRegression() {}
-
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 
   private static Path station(Path input) throws Exception {
     Path path = input.toAbsolutePath().normalize();

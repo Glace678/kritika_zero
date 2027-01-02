@@ -30,8 +30,17 @@ def unique(values, label):
 
 
 def matching_formula_hashes(formula, comparison):
-    hashes = {name: digest(formula / name) for name in SCRIPT_NAMES}
-    different = [name for name, stamp in hashes.items() if digest(comparison / name) != stamp]
+    hashes, different, shared = {}, [], []
+    for name in SCRIPT_NAMES:
+        original, runtime = formula / name, comparison / name
+        if original.samefile(runtime):
+            shared.append(name)
+            continue
+        hashes[name] = digest(original)
+        if digest(runtime) != hashes[name]:
+            different.append(name)
+    if shared:
+        raise ValueError("Original and comparison point to the same physical formula: " + ", ".join(shared))
     if different:
         raise ValueError("Original baseline and runtime formula digests differ: " + ", ".join(different))
     return hashes
@@ -222,9 +231,9 @@ def build(db_path, resource, comparison):
     wal = db_path.with_name(db_path.name + "-wal")
     if wal.is_file() and wal.stat().st_size:
         raise ValueError("Use a checkpointed static database, never an active WAL")
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     cfg = resource / "Common/Database/GeneralInfo_CN.xml"
     tree = ET.parse(cfg)
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
 
     def setting(key):
         return unique((float(node.get("value")) for node in tree.iter(key)), key)

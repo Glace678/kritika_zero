@@ -5,6 +5,8 @@
  */
 package org.jfzr.data.sdb;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -192,9 +194,4 @@ public final class RelationBuilderViewFailureRegression {
         phase + " 后存在未释放数据库连接租约: " + Arrays.toString(counts));
   }
 
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 }

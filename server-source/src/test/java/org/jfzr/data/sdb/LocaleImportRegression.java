@@ -5,6 +5,8 @@
  */
 package org.jfzr.data.sdb;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -423,9 +425,4 @@ public final class LocaleImportRegression {
     return result;
   }
 
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 }

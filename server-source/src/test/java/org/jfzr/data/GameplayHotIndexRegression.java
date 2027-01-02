@@ -4,6 +4,8 @@
 // 【复核】冷建/重复、实际 SEARCH 计划、两个错误布局与唯一/他表名控制。
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -156,9 +158,4 @@ public final class GameplayHotIndexRegression {
     }
   }
 
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 }

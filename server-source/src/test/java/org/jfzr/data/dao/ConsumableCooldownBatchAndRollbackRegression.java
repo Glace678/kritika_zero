@@ -5,6 +5,8 @@
  */
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -291,12 +293,6 @@ public final class ConsumableCooldownBatchAndRollbackRegression {
     try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
       require(rs.next(), "missing scalar result for: " + sql);
       return rs.getLong(1);
-    }
-  }
-
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
     }
   }
 

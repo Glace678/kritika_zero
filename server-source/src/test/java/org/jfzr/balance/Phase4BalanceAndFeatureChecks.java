@@ -4,6 +4,8 @@
  * 【安全修改指南】不要把隔离静态库和人工角色换成线上存档。 */
 package org.jfzr.balance;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,11 +28,6 @@ import org.jfzr.game.PlayerStatusCalculator;
  * collection passives & solo endgame policy against real SDB + isolated DB.
  */
 public final class Phase4BalanceAndFeatureChecks {
-  private static void require(boolean cond, String msg) {
-    if (!cond) {
-      throw new AssertionError(msg);
-    }
-  }
 
   private static void npcSnapshot(String[] args) throws Exception {
     var tables = FormulaTables.load(Path.of(args[1]));

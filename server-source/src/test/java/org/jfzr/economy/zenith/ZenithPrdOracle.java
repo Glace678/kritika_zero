@@ -6,6 +6,8 @@
 
 package org.jfzr.economy.zenith;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import java.io.BufferedWriter;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
@@ -64,12 +66,6 @@ public final class ZenithPrdOracle {
 
   private static BufferedWriter file(Path output, String name) throws Exception {
     return Files.newBufferedWriter(output.resolve(name), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
-  }
-
-  private static void require(boolean value, String message) {
-    if (!value) {
-      throw new AssertionError(message);
-    }
   }
 
   private static int rejectInvalid() {

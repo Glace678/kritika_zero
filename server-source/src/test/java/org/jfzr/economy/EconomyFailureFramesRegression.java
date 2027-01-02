@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更鉴定/修理/回购失败回包或入参校验后须重跑本回归。
 package org.jfzr.economy;
 
+import static org.jfzr.testing.GameAssertions.require;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
@@ -366,9 +368,4 @@ public final class EconomyFailureFramesRegression {
     return result;
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }
