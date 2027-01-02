@@ -27,6 +27,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L065_TownAliveGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -116,7 +117,8 @@ public final class EquipSlotUnlockService {
   private static boolean isAuthoritativeEntryAllowed(int characterId, Session clientSession) {
     return P12StockSaveBridge.isEnabled()
         && clientSession != null
-        && clientSession.characterId() == characterId;
+        && clientSession.characterId() == characterId
+        && L065_TownAliveGuard.isOnlineTownAliveOrOfflineTest(clientSession);
   }
 
   private static void executeAuthoritativeUnlock(

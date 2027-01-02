@@ -22,6 +22,7 @@ import org.jfzr.feature.BaseStatusXmlCatalog.BaseStatusRule;
 import org.jfzr.feature.BaseStatusXmlCatalog.OverrideRule;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L065_TownAliveGuard;
 import org.jfzr.session.Session;
 
 final class BaseStatusProgressionService {
@@ -50,6 +51,10 @@ final class BaseStatusProgressionService {
       Packet packet,
       Map<String, Object> overrides) {
     if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (!L065_TownAliveGuard.isOnlineTownAliveOrOfflineTest(clientSession)) {
       overrides.put("Result", 1);
       return;
     }
@@ -82,6 +87,10 @@ final class BaseStatusProgressionService {
       Packet packet,
       Map<String, Object> overrides) {
     if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (!L065_TownAliveGuard.isOnlineTownAliveOrOfflineTest(clientSession)) {
       overrides.put("Result", 1);
       return;
     }
@@ -123,6 +132,10 @@ final class BaseStatusProgressionService {
       String safeId = statusId.isEmpty() ? "STR" : statusId;
       overrides.put("ChangedBaseStatusId", safeId);
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
+      return;
+    }
+    if (!L065_TownAliveGuard.isOnlineTownAliveOrOfflineTest(clientSession)) {
+      overrides.put("Result", 1);
       return;
     }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
