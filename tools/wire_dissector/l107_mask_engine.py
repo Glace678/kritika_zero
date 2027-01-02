@@ -16,10 +16,13 @@ from l107_format_guards import MaskGuardViolation, run_guard
 from l107_wire_primitives import (
     DATETIME_TYPE_TAG,
     FRAME_HEADER_LEN,
+    TRAILER_BYTES,
     build_frame,
     parse_frame,
     read_narrow_string,
     read_wstring,
+    recompute_c2s_frame_trailer,
+    verify_c2s_trailer,
 )
 
 SCALAR_WIDTHS: dict[str, int] = {
@@ -311,6 +314,31 @@ def _apply_positional(
     return [_apply_value_action(body, pos, width, rule, opcode, normalizer)]
 
 
+def _has_valid_c2s_trailer(opcode: int, raw_body: bytes, stream_hash: int) -> bool:
+    """Detect and validate 3-byte native C2S trailer; raise MaskGuardViolation on bad CRC."""
+    if len(raw_body) < TRAILER_BYTES:
+        return False
+    if opcode == 0xB685:
+        try:
+            payload_end = _advance_layout(raw_body, 0, ["wstring", "wstring", "wstring"])
+        except ValueError:
+            return False
+        remaining = len(raw_body) - payload_end
+        if remaining != TRAILER_BYTES:
+            return False
+        if not verify_c2s_trailer(opcode, raw_body, stream_hash):
+            raise MaskGuardViolation(
+                opcode=opcode,
+                rule_id=f"c2s_0x{opcode:04X}_crc16_trailer",
+                offset=len(raw_body) - 2,
+                length=2,
+                guard_kind="c2s_crc16_trailer",
+                message="C2S frame carries 3-byte trailer structure with invalid CRC-16/IBM",
+            )
+        return True
+    return verify_c2s_trailer(opcode, raw_body, stream_hash)
+
+
 class DynamicMaskEngine:
     """Applies declarative field-aware masks and computes full-frame SHA-256 digests."""
 
@@ -340,15 +368,27 @@ class DynamicMaskEngine:
         normalizer: ItemSerialNormalizer | None = None,
     ) -> MaskResult:
         """Mask declared dynamic intervals after guard validation, then SHA-256 full frame."""
+        norm_dir = direction.upper()
         total_len, stream_hash, opcode, raw_body = parse_frame(frame)
         body = bytearray(raw_body)
         applied: list[MaskedSpan] = []
-        for rule in self.rules_for(direction, opcode):
+        for rule in self.rules_for(norm_dir, opcode):
             applied.extend(self._apply_rule(body, rule, opcode, normalizer))
         masked_frame = build_frame(opcode, bytes(body), stream_hash)
+        if norm_dir == "C2S" and applied and _has_valid_c2s_trailer(opcode, raw_body, stream_hash):
+            masked_frame = recompute_c2s_frame_trailer(masked_frame)
+            applied.append(
+                MaskedSpan(
+                    rule_id=f"c2s_0x{opcode:04X}_crc16_trailer",
+                    offset=len(body) - 2,
+                    length=2,
+                    action="recompute_c2s_crc16",
+                    reason="Recompute C2S CRC-16/IBM trailer over masked payload for deterministic SHA-256",
+                )
+            )
         digest = hashlib.sha256(masked_frame).hexdigest()
         return MaskResult(
-            direction=direction.upper(),
+            direction=norm_dir,
             opcode=opcode,
             original_len=total_len,
             masked_frame=masked_frame,

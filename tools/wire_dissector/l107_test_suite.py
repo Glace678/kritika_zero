@@ -129,8 +129,8 @@ def _make_dynamic_info_frame(reset_dt: datetime, item_serial: int, gold: int = 9
     return build_frame(0x3D6C, b"".join(parts))
 
 
-def _make_who_are_you_frame(dt: datetime) -> bytes:
-    body = struct.pack("<IIIHQH", 2, 0xF8F2F2F8, 0xF8F2F2F8, 63730, apple_microseconds(dt), 70)
+def _make_who_are_you_frame(dt: datetime, *, gst: int = 2) -> bytes:
+    body = struct.pack("<IIIHHQ", gst, 0xF8F2F2F8, 0xF8F2F2F8, 63730, DATETIME_TYPE_TAG, apple_microseconds(dt))
     return build_frame(0x945D, body)
 
 
@@ -144,9 +144,13 @@ def test_catalog_coverage_is_100_percent() -> None:
     report = compute_coverage_report(doc, DEFAULT_CATALOG)
     assert report["l107_s2c_dynamic_mask_coverage_pct"] == 100.0
     assert report["missing_opcodes"] == []
-    assert report["datetime_opcodes"] == 145
+    assert report["datetime_opcodes"] == 146
     assert report["item_serial_opcodes"] == 3
     assert report["random_opcodes"] == 7
+    who_rules = [r for r in doc["rules"] if r["opcode_id"] == 0x945D]
+    assert len(who_rules) == 1
+    assert who_rules[0]["rule_id"] == "core_0x945D_WhoAreYou_ServerTime"
+    assert who_rules[0]["kind"] == "datetime_tag"
 
 
 @pytest.mark.parametrize("opcode", [0xFF7A, 0x5BC5, 0xF6BC])
@@ -258,6 +262,61 @@ def test_format_guards_reject_corrupted_dynamic_fields(mask_engine: DynamicMaskE
         mask_engine.mask_frame(neg_serial, "S2C")
     with pytest.raises(MaskGuardViolation):
         mask_engine.mask_frame(_make_allow_switch_frame(str(uuid.uuid4()), game_port=0), "S2C")
+
+
+def test_who_are_you_real_wire_layout_and_guards(mask_engine: DynamicMaskEngine) -> None:
+    real_body = bytes.fromhex("01000000f8f2f2f8f8f2f2f8f2f8d97698983fbf36444600")
+    real_frame = build_frame(0x945D, real_body)
+    res_real = mask_engine.mask_frame(real_frame, "S2C")
+    assert len(res_real.applied_spans) == 1
+    span = res_real.applied_spans[0]
+    assert span.rule_id == "core_0x945D_WhoAreYou_ServerTime"
+    assert (span.offset, span.length) == (16, 8)
+    assert parse_frame(res_real.masked_frame)[3][16:24] == b"\x00" * 8
+
+    alt_frame = _make_who_are_you_frame(datetime(2026, 12, 30, 12, 34, 56), gst=1)
+    assert alt_frame != real_frame
+    assert mask_engine.mask_frame(alt_frame, "S2C").sha256_hex == res_real.sha256_hex
+
+    for bad_ts in (0, 0xFFFFFFFFFFFFFFFF):
+        bad_body = struct.pack("<IIIHHQ", 1, 0xF8F2F2F8, 0xF8F2F2F8, 63730, DATETIME_TYPE_TAG, bad_ts)
+        with pytest.raises(MaskGuardViolation):
+            mask_engine.mask_frame(build_frame(0x945D, bad_body), "S2C")
+
+    missing_hdr = struct.pack("<IIIHHQ", 1, 0xF8F2F2F8, 0xF8F2F2F8, 0, DATETIME_TYPE_TAG, apple_microseconds(datetime(2026, 1, 1)))
+    with pytest.raises(MaskGuardViolation):
+        mask_engine.mask_frame(build_frame(0x945D, missing_hdr), "S2C")
+    _assert_every_unmasked_byte_detects_1bit_flip(mask_engine, real_frame, direction="S2C")
+
+
+def test_c2s_switch_channel_crc16_recompute_and_tamper_guards(mask_engine: DynamicMaskEngine) -> None:
+    f1 = _make_switch_channel_c2s_frame("CH_01", "tester01", str(uuid.uuid4()), seq_byte=7, with_trailer=True)
+    f2 = _make_switch_channel_c2s_frame("CH_01", "tester01", str(uuid.uuid4()), seq_byte=7, with_trailer=True)
+    assert f1 != f2
+    r1 = mask_engine.mask_frame(f1, "C2S")
+    r2 = mask_engine.mask_frame(f2, "C2S")
+    assert r1.sha256_hex == r2.sha256_hex
+    assert len(r1.applied_spans) == 2
+    _, stream_hash, op, masked_body = parse_frame(r1.masked_frame)
+    assert verify_c2s_trailer(op, masked_body, stream_hash)
+    assert masked_body[-3] == 7
+    assert r1.applied_spans[1].rule_id == "c2s_0xB685_crc16_trailer"
+    assert r1.applied_spans[1].action == "recompute_c2s_crc16"
+    assert (r1.applied_spans[1].offset, r1.applied_spans[1].length) == (len(masked_body) - 2, 2)
+
+    for crc_idx in (-1, -2):
+        tampered = bytearray(f1)
+        tampered[crc_idx] ^= 0x01
+        with pytest.raises(MaskGuardViolation) as exc_info:
+            mask_engine.mask_frame(bytes(tampered), "C2S")
+        assert exc_info.value.guard_kind == "c2s_crc16_trailer"
+
+    bare1 = _make_switch_channel_c2s_frame("CH_01", "tester01", str(uuid.uuid4()), with_trailer=False)
+    bare2 = _make_switch_channel_c2s_frame("CH_01", "tester01", str(uuid.uuid4()), with_trailer=False)
+    rb1 = mask_engine.mask_frame(bare1, "C2S")
+    rb2 = mask_engine.mask_frame(bare2, "C2S")
+    assert rb1.sha256_hex == rb2.sha256_hex and len(rb1.applied_spans) == 1
+    _assert_every_unmasked_byte_detects_1bit_flip(mask_engine, f1, direction="C2S")
 
 
 def test_session_backfill_unit_and_crc16_recalculation() -> None:
