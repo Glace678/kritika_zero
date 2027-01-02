@@ -12,9 +12,12 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
@@ -31,6 +34,8 @@ public final class L099_BatchBackpressureGuardTest {
       testExactPerItemErrorCounting(workDir);
       testSavepointBusyRetryAndHelpers(workDir);
       testSharedEngineSingletonReuse(workDir);
+      testConcurrentSubmitAndCloseNoHungFutures(workDir);
+      testConcurrentReadAndCloseNoConnectionLeak(workDir);
       System.out.println("L099_GUARD_TEST_ALL_PASS");
     } finally {
       deleteTree(workDir);
@@ -306,6 +311,164 @@ public final class L099_BatchBackpressureGuardTest {
       }
     }
     assertEquals(0, L099_SqliteBatchBackpressureGuard.sharedEngineCount(), "Registry must be empty");
+  }
+
+  private static void testConcurrentSubmitAndCloseNoHungFutures(Path workDir) throws Exception {
+    final int rounds = 50;
+    final int submitters = 6;
+    final int perThreadSubmits = 64;
+    int totalFutures = 0;
+    int totalHung = 0;
+    int totalLeftover = 0;
+
+    for (int round = 0; round < rounds; round++) {
+      Path dbPath = workDir.resolve("d6-submit-close-" + round + ".db");
+      L099_SqliteBatchBackpressureGuard.Config cfg =
+          new L099_SqliteBatchBackpressureGuard.Config(16, 2, 2, 8, 50L, 4, 5L, 40L);
+      try (Database db = new Database(dbPath.toString())) {
+        L099_SqliteBatchBackpressureGuard guard = L099_SqliteBatchBackpressureGuard.open(db, cfg);
+        guard.write(true, L099_BatchBackpressureGuardTest::createLedgerSchema);
+        Queue<CompletableFuture<Integer>> futures = new ConcurrentLinkedQueue<>();
+        CountDownLatch ready = new CountDownLatch(submitters);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Thread> workers =
+            startSubmitterThreads(guard, submitters, perThreadSubmits, ready, go, futures);
+        assertTrue(ready.await(5, TimeUnit.SECONDS), "submitter threads did not become ready");
+        go.countDown();
+        Thread.sleep(round % 3);
+        guard.close();
+        joinAll(workers);
+
+        int hung = countIncompleteFutures(futures);
+        int leftover = guard.queued();
+        totalFutures += futures.size();
+        totalHung += hung;
+        totalLeftover += leftover;
+        assertEquals(0, hung, "Round " + round + " left hung CompletableFutures after close");
+        assertEquals(0, leftover, "Round " + round + " left queued items after close");
+      }
+    }
+    System.out.printf(
+        "[D6-ConcurrentSubmitClose] rounds=%d totalFutures=%d hung=%d leftover=%d%n",
+        rounds, totalFutures, totalHung, totalLeftover);
+  }
+
+  private static List<Thread> startSubmitterThreads(
+      L099_SqliteBatchBackpressureGuard guard,
+      int submitters,
+      int perThreadSubmits,
+      CountDownLatch ready,
+      CountDownLatch go,
+      Queue<CompletableFuture<Integer>> futures) {
+    List<Thread> threads = new ArrayList<>(submitters);
+    for (int t = 0; t < submitters; t++) {
+      Thread worker =
+          Thread.ofPlatform()
+              .name("l099-submit-race-" + t)
+              .daemon(true)
+              .start(
+                  () -> {
+                    ready.countDown();
+                    awaitQuietly(go);
+                    for (int i = 0; i < perThreadSubmits; i++) {
+                      futures.add(guard.submit(false, conn -> insertLedgerRow(conn, 1)));
+                    }
+                  });
+      threads.add(worker);
+    }
+    return threads;
+  }
+
+  private static int countIncompleteFutures(Queue<CompletableFuture<Integer>> futures) {
+    int hung = 0;
+    for (CompletableFuture<Integer> future : futures) {
+      if (!future.isDone()) {
+        hung++;
+      }
+    }
+    return hung;
+  }
+
+  private static void testConcurrentReadAndCloseNoConnectionLeak(Path workDir) throws Exception {
+    final int rounds = 50;
+    final int readerThreads = 8;
+    int maxLeaked = 0;
+
+    for (int round = 0; round < rounds; round++) {
+      Path dbPath = workDir.resolve("d7-read-close-" + round + ".db");
+      L099_SqliteBatchBackpressureGuard.Config cfg =
+          new L099_SqliteBatchBackpressureGuard.Config(32, 2, 2, 16, 100L, 4, 5L, 40L);
+      try (Database db = new Database(dbPath.toString())) {
+        L099_SqliteBatchBackpressureGuard guard = L099_SqliteBatchBackpressureGuard.open(db, cfg);
+        guard.write(true, L099_BatchBackpressureGuardTest::createLedgerSchema);
+        guard.write(true, conn -> insertLedgerRow(conn, 7));
+
+        AtomicBoolean stop = new AtomicBoolean(false);
+        CountDownLatch ready = new CountDownLatch(readerThreads);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Thread> readers = startReaderThreads(guard, readerThreads, ready, go, stop);
+        assertTrue(ready.await(5, TimeUnit.SECONDS), "reader threads did not become ready");
+        go.countDown();
+        Thread.sleep(round % 4 + 1);
+        guard.close();
+        stop.set(true);
+        joinAll(readers);
+
+        int leaked = db.openLeaseCounts()[0];
+        maxLeaked = Math.max(maxLeaked, leaked);
+        assertEquals(0, leaked, "Round " + round + " leaked physical SQLite reader connections");
+      }
+    }
+    System.out.printf(
+        "[D7-ConcurrentReadClose] rounds=%d maxLeakedConnections=%d%n", rounds, maxLeaked);
+  }
+
+  private static List<Thread> startReaderThreads(
+      L099_SqliteBatchBackpressureGuard guard,
+      int readerThreads,
+      CountDownLatch ready,
+      CountDownLatch go,
+      AtomicBoolean stop) {
+    List<Thread> threads = new ArrayList<>(readerThreads);
+    for (int t = 0; t < readerThreads; t++) {
+      Thread worker =
+          Thread.ofPlatform()
+              .name("l099-read-race-" + t)
+              .daemon(true)
+              .start(
+                  () -> {
+                    ready.countDown();
+                    awaitQuietly(go);
+                    while (!stop.get()) {
+                      try {
+                        guard.read(L099_BatchBackpressureGuardTest::queryLedgerStats);
+                      } catch (IllegalStateException closed) {
+                        return;
+                      } catch (Exception ignored) {
+                        if (stop.get()) {
+                          return;
+                        }
+                      }
+                    }
+                  });
+      threads.add(worker);
+    }
+    return threads;
+  }
+
+  private static void awaitQuietly(CountDownLatch latch) {
+    try {
+      latch.await(5, TimeUnit.SECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static void joinAll(List<Thread> threads) throws InterruptedException {
+    for (Thread thread : threads) {
+      thread.join(10_000L);
+      assertTrue(!thread.isAlive(), "Worker thread did not terminate: " + thread.getName());
+    }
   }
 
   private static void initLedgerTable(SqliteWriteBatchEngine engine) throws Exception {
