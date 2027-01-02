@@ -17,19 +17,23 @@ final class MonsterSpatialSlotter {
       Point requested,
       double radius,
       double height) {
+    if (!Double.isFinite(radius) || radius <= 0 || radius > 16) {
+      throw new IllegalStateException("no unoccupied practice slot");
+    }
     if (fits(mobs, space, requested, requested, radius, height, -1)) {
       return requested;
     }
     for (int ring = 1; ring <= 8; ring++) {
+      double dist = ring * (radius * 2 + .06);
+      if (!Double.isFinite(dist)) {
+        break;
+      }
       int n = 8 * ring;
       for (int j = 0; j < n; j++) {
         double angle = 2 * Math.PI * j / n;
         Point p =
             requested.add(
-                new Point(
-                    Math.cos(angle) * ring * (radius * 2 + .06),
-                    0,
-                    Math.sin(angle) * ring * (radius * 2 + .06)));
+                new Point(Math.cos(angle) * dist, 0, Math.sin(angle) * dist));
         if (fits(mobs, space, p, p, radius, height, -1)) {
           return p;
         }
@@ -46,7 +50,7 @@ final class MonsterSpatialSlotter {
       double radius,
       double height,
       int skip) {
-    if (!room.free(from, p, radius)) {
+    if (!Double.isFinite(height) || height <= 0 || !room.free(from, p, radius)) {
       return false;
     }
     for (var other : mobs) {

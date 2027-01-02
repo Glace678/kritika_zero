@@ -53,9 +53,15 @@ final class TieredMonsterBrain {
       var grouped = new LinkedHashMap<Integer, List<Choice>>();
       var distances = new LinkedHashMap<Integer, Double>();
       for (var opt : actor.options()) {
+        if (opt.probability() == null) {
+          throw new IllegalArgumentException("missing registered NPC probability field");
+        }
         double weight = Double.parseDouble(opt.probability());
         if (!Double.isFinite(weight) || weight < 0) {
           throw new IllegalArgumentException("unusable original probability");
+        }
+        if (opt.action() == null || opt.action().isBlank()) {
+          throw new IllegalArgumentException("missing registered NPC action field");
         }
         grouped
             .computeIfAbsent(opt.band(), key -> new ArrayList<>())

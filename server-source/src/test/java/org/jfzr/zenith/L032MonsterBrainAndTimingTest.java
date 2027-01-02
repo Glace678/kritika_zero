@@ -4,17 +4,20 @@
 // 【修改指南】编译服务端后运行 org.jfzr.zenith.L032MonsterBrainAndTimingTest 复核三项回归。
 package org.jfzr.zenith;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.admin.AdminSupport;
 import org.jfzr.combat.NativeNpcActionClock;
 import org.jfzr.feature.dojo.SparringRoom;
 import org.jfzr.feature.dojo.StockNpcDecisionBook.ActionFile;
 import org.jfzr.feature.dojo.StockNpcDecisionBook.Actor;
 import org.jfzr.feature.dojo.StockNpcDecisionBook.Condition;
+import org.jfzr.feature.dojo.StockNpcInspector;
 
 public final class L032MonsterBrainAndTimingTest {
   private L032MonsterBrainAndTimingTest() {}
@@ -23,6 +26,10 @@ public final class L032MonsterBrainAndTimingTest {
     verifyOverflowWeightsNormalized();
     verifyDistanceBandsSortedAscending();
     verifyZeroLaunchNativeWindupFloor();
+    verifyNullChoiceFieldsRejected();
+    verifyInspectorAllowsNullReferencePath();
+    verifySpatialSlotterLargeRadiusGuard();
+    verifySpatialSlotterHeightGuard();
     System.out.println("PASS L032MonsterBrainAndTimingTest");
   }
 
@@ -155,6 +162,130 @@ public final class L032MonsterBrainAndTimingTest {
     } finally {
       deleteRecursively(tempDb);
     }
+  }
+
+  private static void verifyNullChoiceFieldsRejected() throws Exception {
+    var nullProbActor =
+        actor("NullProb", List.of(new Condition(0, "5", 0, "StrikeA", null)), List.of());
+    expectProfileIae(nullProbActor, "missing registered NPC probability field");
+
+    var nullActionActor =
+        actor("NullAction", List.of(new Condition(0, "5", 0, null, "1")), List.of());
+    expectProfileIae(nullActionActor, "missing registered NPC action field");
+
+    var blankActionActor =
+        actor("BlankAction", List.of(new Condition(0, "5", 0, "   ", "1")), List.of());
+    expectProfileIae(blankActionActor, "missing registered NPC action field");
+  }
+
+  private static void verifyInspectorAllowsNullReferencePath() throws Exception {
+    var actorWithNullPath =
+        actor(
+            "NullPathActionList",
+            List.of(new Condition(0, "5", 0, "StrikeA", "1")),
+            List.of(new ActionFile(null, null, false, "explicit_tag")));
+    Method describe = StockNpcInspector.class.getDeclaredMethod("describe", Actor.class);
+    describe.setAccessible(true);
+    Object described = describe.invoke(null, actorWithNullPath);
+    String json = AdminSupport.json(described);
+    require(json.contains("\"action_file_registrations\""), "inspector JSON missing registrations");
+    require(json.contains("\"path\":null"), "inspector JSON must serialize null path: " + json);
+  }
+
+  private static void verifySpatialSlotterLargeRadiusGuard() throws Exception {
+    var hugeRadiusActor =
+        new Actor(
+            "l032-fixture", 1, "HugeRadiusNpc", "NORMAL", "HugeRadius", "Idle",
+            "20", "1e308", "1.0", List.of(new Condition(0, "5", 0, "StrikeA", "1")), List.of());
+    var room = new SparringRoom(70, SparringRoom.Mode.AUTHORED_PRACTICE);
+    room.initialPlayer(0, 0, 0);
+    boolean threwIllegalState = false;
+    try {
+      room.spawn(hugeRadiusActor, false, 0, 0, 0);
+    } catch (IllegalStateException expected) {
+      threwIllegalState = "no unoccupied practice slot".equals(expected.getMessage());
+    }
+    require(threwIllegalState, "radius=1e308 must throw IllegalStateException");
+
+    Class<?> slotterClass = Class.forName("org.jfzr.feature.dojo.MonsterSpatialSlotter");
+    Class<?> spaceClass = Class.forName("org.jfzr.feature.dojo.DojoSpace");
+    Class<?> pointClass = Class.forName("org.jfzr.feature.dojo.DojoSpace$Point");
+    Object space = newDojoSpace(spaceClass);
+    Object origin = newDojoPoint(pointClass, 0.0, 0.0, 0.0);
+    Method spawn =
+        slotterClass.getDeclaredMethod(
+            "spawn", List.class, spaceClass, pointClass, double.class, double.class);
+    spawn.setAccessible(true);
+    for (double badRadius : new double[] {1e308, 16.01, 0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY}) {
+      expectSlotterIllegalState(spawn, space, origin, badRadius, 1.0);
+    }
+  }
+
+  private static void verifySpatialSlotterHeightGuard() throws Exception {
+    Class<?> slotterClass = Class.forName("org.jfzr.feature.dojo.MonsterSpatialSlotter");
+    Class<?> spaceClass = Class.forName("org.jfzr.feature.dojo.DojoSpace");
+    Class<?> pointClass = Class.forName("org.jfzr.feature.dojo.DojoSpace$Point");
+    Object space = newDojoSpace(spaceClass);
+    Object origin = newDojoPoint(pointClass, 0.0, 0.0, 0.0);
+    Method fits =
+        slotterClass.getDeclaredMethod(
+            "fits",
+            List.class,
+            spaceClass,
+            pointClass,
+            pointClass,
+            double.class,
+            double.class,
+            int.class);
+    fits.setAccessible(true);
+    require(!(Boolean) fits.invoke(null, List.of(), space, origin, origin, 0.4, 0.0, -1),
+        "fits must reject zero height");
+    require(!(Boolean) fits.invoke(null, List.of(), space, origin, origin, 0.4, -1.0, -1),
+        "fits must reject negative height");
+    require(!(Boolean) fits.invoke(null, List.of(), space, origin, origin, 0.4, Double.NaN, -1),
+        "fits must reject NaN height");
+  }
+
+  private static Object newDojoSpace(Class<?> spaceClass) throws Exception {
+    var ctor = spaceClass.getDeclaredConstructor();
+    ctor.setAccessible(true);
+    return ctor.newInstance();
+  }
+
+  private static Object newDojoPoint(Class<?> pointClass, double x, double y, double z)
+      throws Exception {
+    var ctor = pointClass.getDeclaredConstructor(double.class, double.class, double.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(x, y, z);
+  }
+
+  private static void expectSlotterIllegalState(
+      Method spawn, Object space, Object origin, double radius, double height) throws Exception {
+    try {
+      spawn.invoke(null, List.of(), space, origin, radius, height);
+    } catch (InvocationTargetException failure) {
+      Throwable cause = failure.getCause();
+      require(
+          cause instanceof IllegalStateException
+              && "no unoccupied practice slot".equals(cause.getMessage()),
+          "expected IllegalStateException for radius=" + radius + ", got: " + cause);
+      return;
+    }
+    throw new AssertionError("expected IllegalStateException for radius=" + radius);
+  }
+
+  private static void expectProfileIae(Actor actor, String expectedMessage) throws Exception {
+    try {
+      profileFrom(actor);
+    } catch (InvocationTargetException failure) {
+      Throwable cause = failure.getCause();
+      require(
+          cause instanceof IllegalArgumentException
+              && expectedMessage.equals(cause.getMessage()),
+          "expected IllegalArgumentException(" + expectedMessage + "), got: " + cause);
+      return;
+    }
+    throw new AssertionError("expected IllegalArgumentException(" + expectedMessage + ")");
   }
 
   private static String zeroLaunchXml() {

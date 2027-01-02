@@ -38,16 +38,12 @@ public final class StockNpcInspector {
     row.put("options", opts);
     var refs = new ArrayList<Map<String, Object>>();
     for (var file : actor.references()) {
-      refs.add(
-          Map.of(
-              "path",
-              file.path(),
-              "explicit_tag",
-              file.explicitTag(),
-              "loose_exact",
-              file.looseExact(),
-              "link_kind",
-              file.linkKind()));
+      var item = new LinkedHashMap<String, Object>();
+      item.put("path", file.path());
+      item.put("explicit_tag", file.explicitTag());
+      item.put("loose_exact", file.looseExact());
+      item.put("link_kind", file.linkKind());
+      refs.add(item);
     }
     row.put("action_file_registrations", refs);
     row.put("verified_damage_windows", List.of());
