@@ -1042,17 +1042,32 @@ public final class RankingPersistenceService {
 
   private static PastQueryParams parsePastQueryParams(byte[] rawBody) {
     byte[] body = rawBody == null ? new byte[0] : rawBody;
-    if (isValidNonEmptyWideStringAt(body, 0)) {
-      String seasonKey = tryReadWideStringAt(body, 0).trim();
-      int next = nextWideStringOffset(body, 0);
-      int page = next >= 0 && next + 4 <= body.length ? readIntAt(body, next) : 1;
-      int cls = next >= 0 && next + 8 <= body.length ? Math.max(0, readIntAt(body, next + 4)) : 0;
-      return new PastQueryParams(seasonKey, -1, page, cls);
+    PastQueryParams explicit = tryParseExplicitPastQuery(body);
+    if (explicit != null) {
+      return explicit;
     }
     int page = body.length >= 4 ? readIntAt(body, 0) : 1;
     int seasonOffset = body.length >= 8 ? readIntAt(body, 4) : 0;
     int cls = body.length >= 12 ? Math.max(0, readIntAt(body, 8)) : 0;
     return new PastQueryParams("", seasonOffset, page, cls);
+  }
+
+  private static PastQueryParams tryParseExplicitPastQuery(byte[] body) {
+    if (!isValidNonEmptyWideStringAt(body, 0)) {
+      return null;
+    }
+    int next = nextWideStringOffset(body, 0);
+    int trailing = next >= 0 ? body.length - next : -1;
+    if (trailing != 0 && trailing != 4 && trailing != 8) {
+      return null;
+    }
+    String seasonKey = tryReadWideStringAt(body, 0).trim();
+    if (seasonKey.isEmpty()) {
+      return null;
+    }
+    int page = trailing >= 4 ? readIntAt(body, next) : 1;
+    int cls = trailing >= 8 ? Math.max(0, readIntAt(body, next + 4)) : 0;
+    return new PastQueryParams(seasonKey, -1, page, cls);
   }
 
   private static String resolveArchivedSeasonKey(
@@ -1490,7 +1505,20 @@ public final class RankingPersistenceService {
     if (codeUnits < 2 || end > body.length) {
       return false;
     }
-    return body[end - 2] == 0 && body[end - 1] == 0;
+    if (body[end - 2] != 0 || body[end - 1] != 0) {
+      return false;
+    }
+    boolean hasVisibleChar = false;
+    for (int pos = offset + 2; pos < end - 2; pos += 2) {
+      char ch = (char) readU16At(body, pos);
+      if (ch == '\0' || Character.isISOControl(ch)) {
+        return false;
+      }
+      if (!Character.isWhitespace(ch)) {
+        hasVisibleChar = true;
+      }
+    }
+    return hasVisibleChar;
   }
 
   private static <T> T withReadSnapshot(
