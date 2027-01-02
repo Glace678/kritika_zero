@@ -81,38 +81,20 @@ public record Bounds3(Vec3 min, Vec3 max) {
         // Test the stationary slabs first: a parallel miss needs no divisions.
         double xLow = min.x() - sweep.halfExtent.x() - sweep.origin.x();
         double xHigh = max.x() + sweep.halfExtent.x() - sweep.origin.x();
-        double rawVx = sweep.velocity.x();
-        double vx = rawVx;
-        if (!Double.isFinite(xLow) || !Double.isFinite(xHigh)) {
-            xLow = min.x() * 0.25 - sweep.halfExtent.x() * 0.25 - sweep.origin.x() * 0.25;
-            xHigh = max.x() * 0.25 + sweep.halfExtent.x() * 0.25 - sweep.origin.x() * 0.25;
-            vx = rawVx * 0.25;
-        }
-        if (outsideStationary(xLow, xHigh, rawVx)) {
+        double vx = sweep.velocity.x();
+        if (outsideStationary(xLow, xHigh, min.x(), max.x(), sweep.halfExtent.x(), sweep.origin.x(), vx)) {
             return Double.POSITIVE_INFINITY;
         }
         double yLow = min.y() - sweep.halfExtent.y() - sweep.origin.y();
         double yHigh = max.y() + sweep.halfExtent.y() - sweep.origin.y();
-        double rawVy = sweep.velocity.y();
-        double vy = rawVy;
-        if (!Double.isFinite(yLow) || !Double.isFinite(yHigh)) {
-            yLow = min.y() * 0.25 - sweep.halfExtent.y() * 0.25 - sweep.origin.y() * 0.25;
-            yHigh = max.y() * 0.25 + sweep.halfExtent.y() * 0.25 - sweep.origin.y() * 0.25;
-            vy = rawVy * 0.25;
-        }
-        if (outsideStationary(yLow, yHigh, rawVy)) {
+        double vy = sweep.velocity.y();
+        if (outsideStationary(yLow, yHigh, min.y(), max.y(), sweep.halfExtent.y(), sweep.origin.y(), vy)) {
             return Double.POSITIVE_INFINITY;
         }
         double zLow = min.z() - sweep.halfExtent.z() - sweep.origin.z();
         double zHigh = max.z() + sweep.halfExtent.z() - sweep.origin.z();
-        double rawVz = sweep.velocity.z();
-        double vz = rawVz;
-        if (!Double.isFinite(zLow) || !Double.isFinite(zHigh)) {
-            zLow = min.z() * 0.25 - sweep.halfExtent.z() * 0.25 - sweep.origin.z() * 0.25;
-            zHigh = max.z() * 0.25 + sweep.halfExtent.z() * 0.25 - sweep.origin.z() * 0.25;
-            vz = rawVz * 0.25;
-        }
-        if (outsideStationary(zLow, zHigh, rawVz)) {
+        double vz = sweep.velocity.z();
+        if (outsideStationary(zLow, zHigh, min.z(), max.z(), sweep.halfExtent.z(), sweep.origin.z(), vz)) {
             return Double.POSITIVE_INFINITY;
         }
         double entry = Math.max(0, Math.max(
@@ -131,8 +113,16 @@ public record Bounds3(Vec3 min, Vec3 max) {
         return entry;
     }
 
-    private static boolean outsideStationary(double low, double high, double speed) {
-        return speed == 0 && (low > 0 || high < 0);
+    private static boolean outsideStationary(double low, double high, double minBound, double maxBound,
+                                             double half, double origin, double speed) {
+        if (speed != 0) {
+            return false;
+        }
+        if (!Double.isFinite(low) || !Double.isFinite(high)) {
+            low = minBound * 0.25 - half * 0.25 - origin * 0.25;
+            high = maxBound * 0.25 + half * 0.25 - origin * 0.25;
+        }
+        return low > 0 || high < 0;
     }
 
     private static double entryAxis(double low, double high, double minBound, double maxBound,
@@ -164,15 +154,7 @@ public record Bounds3(Vec3 min, Vec3 max) {
         // 三个有限操作数按精确 2 的幂 0.25 缩放，确保 |scaledDiff| <= 0.75 * Double.MAX_VALUE 不溢出。
         double scaledDiff = bound * 0.25 + signedHalf * 0.25 - origin * 0.25;
         double scaledSpeed = speed * 0.25;
-        if (scaledSpeed != 0.0) {
-            return scaledDiff / scaledSpeed;
-        }
-        if (scaledDiff == 0.0) {
-            return 0.0;
-        }
-        return (scaledDiff > 0.0) == (speed > 0.0)
-                ? Double.POSITIVE_INFINITY
-                : Double.NEGATIVE_INFINITY;
+        return safeDivide(scaledDiff, scaledSpeed, speed);
     }
 
     static double safeDivide(double numerator, double denominator, double rawDenominator) {
