@@ -3,7 +3,7 @@
 【线程模型与不变量】单线程，只读；从两套实现完整快照取末字段，对照固定生产回放输入。
 【安全修改指南（供人类与轻量 AI 阅读）】不能借此把未接线的其他物理算子或线上 PvP 算为通过。
 """
-from zenith_cold_duel_parity import ACTOR, EVIDENCE, HEADER, INPUT, MODES, PINNED, ROOT, SIZE, scan_inputs, verify
+from zenith_cold_duel_parity import ACTOR, HEADER, INPUT, MODES, PINNED, ROOT, SIZE, scan_inputs, verify
 from zenith_cold_inputs import require
 
 
