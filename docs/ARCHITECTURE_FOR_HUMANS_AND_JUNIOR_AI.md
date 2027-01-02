@@ -143,6 +143,7 @@ Database.executeStatements 只供自有脚本调用，沿用 SqlScript 对引号
 SqlScript 只在识别语句前三个词或触发器内分句边界时生成大写关键字；SQL 原文、引号、注释和触发器正文都不改写。PetAndServantLifecycleService 决定物品、费用和进化条件，再把同一事务交给 PetAppearanceStore 更新外观、百分比或天赋；不要从库层另开连接，也不要把旧表的基础外观和投影表的缺省策略混为一谈。
 
 ### 任务原表和物理验收入口
+宠物离开库存后的远征保留状态使用 PetExpeditionBindings.bySerial，现役表只认 ACTIVE，没有 state 的旧表不臆造结束记录。乘骑写入、解除与读取归 ServantRideStore，沿用原事务与权限判断。
 城镇木桩由 VillageTrainingDps 决定已验证战力，WaveCharacterState 在同一事务写当前值和峰值，提交后发布缓存；重置同理。SQLite 导出从 L120SqliteEvidenceExporter 进入，与内存导出复用 L120EvidenceBundleModels 和 L120EvidenceBundleCodec。
 StageLobbyStateStore 保留公开入口与三种 record；按场景识别、业务选择、重挑战、怪物变身、乱入、训练木桩和表结构分别维护。变身在同一 SQLite 事务写场次形态与现役进度标志；提交后才修改存活怪的血量与形态，原任务击杀归属不变。
 观战从城镇的 OP_WATCH_STAGE 进入；实名会话所有权与当前角色校验仍由原路由负责。StageWatchRooms 管持久化，StageWatchRoster 管成员；只有关房写入提交成功，才移除成员并通知对应观众。GameHandler 只在当前拥有连接断开时释放它自己的观战登记。

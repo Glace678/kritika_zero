@@ -51,7 +51,6 @@ public final class PetAndServantLifecycleService {
   private static final String TABLE_PET_TRANSFORM_STATE = "p19_pet_transform_state";
   private static final String TABLE_PET_INVENTORY_LINK = "p19_pet_inventory_link";
   private static final String TABLE_SERVANT_RIDE_STATE = "p19_servant_ride_state";
-  private static final String TABLE_EXPLORE_PET_BINDING = "p9_explore_pet_binding";
   private static final String TABLE_PERMANENT_VEHICLE = "p14_permanent_vehicle";
   private static final String TABLE_CHARACTER_VEHICLE = "p14_character_vehicle";
   static final Pattern SAFE_ITEM_ID_PATTERN =
@@ -1635,7 +1634,7 @@ public final class PetAndServantLifecycleService {
 
   public static boolean isPetInExpeditionInTx(Connection connection, long petSerial)
       throws SQLException {
-    return petSerial > 0L && isPetInExpedition(connection, petSerial);
+    return petSerial > 0L && PetExpeditionBindings.bySerial(connection, petSerial);
   }
 
   public static boolean isPetInExpeditionInTx(
@@ -1939,7 +1938,7 @@ public final class PetAndServantLifecycleService {
     if (pet.isEmpty() || pet.get().summoned()) {
       return false;
     }
-    if (isPetRiding(connection, characterId, pet.get().petId(), petSerial)) {
+    if (ServantRideStore.isRiding(connection, characterId, pet.get().petId(), petSerial)) {
       return false;
     }
     return !isPetInExpedition(connection, characterId, pet.get().petId(), petSerial);
@@ -1985,29 +1984,7 @@ public final class PetAndServantLifecycleService {
           Reason.SERVANT_NOT_AUTHORIZED,
           "Character " + characterId + " is not authorized to mount servant " + servantId);
     }
-    String sql =
-        """
-        INSERT INTO p19_servant_ride_state (
-          character_id, servant_id, servant_serial, riding, updated_at
-        ) VALUES (?, ?, ?, 1, ?)
-        ON CONFLICT(character_id) DO UPDATE SET
-          servant_id = excluded.servant_id,
-          servant_serial = excluded.servant_serial,
-          riding = 1,
-          updated_at = excluded.updated_at
-        """;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setString(2, servantId);
-      ps.setLong(3, servantSerial);
-      ps.setLong(4, now);
-      if (ps.executeUpdate() != 1) {
-        throw new LifecycleException(
-            Reason.DATABASE_ERROR,
-            "Failed to persist servant ride state for character " + characterId);
-      }
-    }
-    return new ServantRideState(characterId, servantId, servantSerial, true, now);
+    return ServantRideStore.mount(connection, characterId, servantId, servantSerial, now);
   }
 
   public ServantRideState dismountServant(long characterId) {
@@ -2019,27 +1996,7 @@ public final class PetAndServantLifecycleService {
     Objects.requireNonNull(connection, "connection");
     requirePositive(characterId, "characterId");
     long now = nowEpochSeconds();
-    Optional<ServantRideState> existing = findServantRideState(connection, characterId);
-    if (existing.isEmpty()) {
-      return new ServantRideState(characterId, "", 0L, false, now);
-    }
-    String sql =
-        """
-        UPDATE p19_servant_ride_state
-           SET riding = 0, updated_at = ?
-         WHERE character_id = ?
-        """;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, now);
-      ps.setLong(2, characterId);
-      if (ps.executeUpdate() != 1) {
-        throw new LifecycleException(
-            Reason.DATABASE_ERROR,
-            "Failed to dismount servant for character " + characterId);
-      }
-    }
-    ServantRideState prior = existing.get();
-    return new ServantRideState(characterId, prior.servantId(), prior.servantSerial(), false, now);
+    return ServantRideStore.dismount(connection, characterId, now);
   }
 
   public Optional<ServantRideState> getServantRideState(long characterId) {
@@ -2055,7 +2012,7 @@ public final class PetAndServantLifecycleService {
     if (!tableExists(connection, TABLE_SERVANT_RIDE_STATE)) {
       return Optional.empty();
     }
-    return findServantRideState(connection, characterId);
+    return ServantRideStore.find(connection, characterId);
   }
 
   public MountStatus getMountStatus(long characterId, int townVehicleHash) {
@@ -2110,68 +2067,9 @@ public final class PetAndServantLifecycleService {
     return new LevelProgress(level, exp);
   }
 
-  private static boolean isPetInExpedition(Connection connection, long petSerial)
-      throws SQLException {
-    if (petSerial <= 0L || !tableExists(connection, TABLE_EXPLORE_PET_BINDING)) {
-      return false;
-    }
-    if (tableExists(connection, TABLE_PET_INSTANCE)) {
-      String instanceSql =
-          "SELECT character_id, pet_id FROM p19_pet_instance WHERE pet_serial = ? LIMIT 1";
-      try (PreparedStatement ps = connection.prepareStatement(instanceSql)) {
-        ps.setLong(1, petSerial);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            return isPetInExpedition(connection, rs.getLong(1), rs.getString(2), petSerial);
-          }
-        }
-      }
-    }
-    String fallbackSql =
-        "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ? LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(fallbackSql)) {
-      ps.setLong(1, petSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
   private static boolean isPetInExpedition(
       Connection connection, long characterId, String petId, long petSerial) throws SQLException {
     return PetExpeditionBindings.read(connection).contains(connection, characterId, petId, petSerial);
-  }
-
-  private static boolean isPetRiding(
-      Connection connection, long characterId, String petId, long petSerial) throws SQLException {
-    if (!tableExists(connection, TABLE_SERVANT_RIDE_STATE)) {
-      return false;
-    }
-    String sql =
-        """
-        SELECT 1
-          FROM p19_servant_ride_state
-         WHERE character_id = ? AND riding = 1
-           AND (servant_id = ? OR (servant_serial > 0 AND servant_serial = ?))
-         LIMIT 1
-        """;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setString(2, petId);
-      ps.setLong(3, petSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static void requireNotInExpedition(Connection connection, long petSerial)
-      throws SQLException {
-    if (isPetInExpedition(connection, petSerial)) {
-      throw new LifecycleException(
-          Reason.PET_ON_EXPEDITION,
-          "Pet is currently bound to an active expedition: " + petSerial);
-    }
   }
 
   private static void requireNotInExpedition(
@@ -2204,32 +2102,6 @@ public final class PetAndServantLifecycleService {
       Connection connection, long characterId, long petSerial) throws SQLException {
     return PetInstanceRows.owned(
         connection, characterId, petSerial, rules.transformRules().defaultStatusPercentage());
-  }
-
-  private static Optional<ServantRideState> findServantRideState(
-      Connection connection, long characterId) throws SQLException {
-    String sql =
-        """
-        SELECT character_id, servant_id, servant_serial, riding, updated_at
-          FROM p19_servant_ride_state
-         WHERE character_id = ?
-         LIMIT 1
-        """;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return Optional.empty();
-        }
-        return Optional.of(
-            new ServantRideState(
-                rs.getLong(1),
-                rs.getString(2),
-                rs.getLong(3),
-                rs.getInt(4) != 0,
-                rs.getLong(5)));
-      }
-    }
   }
 
   @FunctionalInterface

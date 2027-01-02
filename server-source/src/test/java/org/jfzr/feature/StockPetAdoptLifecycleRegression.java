@@ -122,6 +122,16 @@ public final class StockPetAdoptLifecycleRegression {
               && pets.listPetProjectionsInTx(connection, CHAR_ID).isEmpty()
               && pets.queryPetProjectionInTx(connection, CHAR_ID, serial).isEmpty(),
           "物品已离开而绑定仍在时，普通与远征名单都不能显示旧宠物");
+      // An expedition may outlive its inventory item. A closed row is history, not an active reservation.
+      try (var remove = connection.prepareStatement("DELETE FROM p19_pet_instance WHERE pet_serial=?")) {
+        remove.setLong(1, serial);
+        require(remove.executeUpdate() == 1, "最后一只宠物实例应能在当前测试事务移除");
+      }
+      require(!PetAndServantLifecycleService.isPetInExpeditionInTx(connection, serial),
+          "已结束的历史远征不应占用离开主人背包的宠物序列");
+      statement.execute("UPDATE p9_explore_pet_binding SET state='ACTIVE'");
+      require(PetAndServantLifecycleService.isPetInExpeditionInTx(connection, serial),
+          "尚在活动的远征保留有来源的序列绑定");
       connection.rollback();
     }
   }

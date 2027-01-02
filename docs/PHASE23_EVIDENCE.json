@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP093",
+  "checkpoint": "CP094",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T14:25:53.103731+00:00",
+  "utc": "2027-01-02T14:38:09.660068+00:00",
   "parents": {
-    "kritika_zero": "76a86553a589cf3f9d52f962dd2d6271896049ed",
-    "kritika123": "b282fa493a2ff971d4df52faaac8a505a1d89a4d"
+    "kritika_zero": "5332828528275cb240614671af62acf6e86932fb",
+    "kritika123": "7812bed8806261b9292cd6faed0f18ce7e8febb5"
   },
   "previous_index": {
-    "server_commit": "76a86553a589cf3f9d52f962dd2d6271896049ed",
+    "server_commit": "5332828528275cb240614671af62acf6e86932fb",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "cb347eb0aa42563cf9e1c3d844c39ece1eeb488749867eab41966d65fc3ce5d9"
+    "sha256": "8bf3298dd0067e9fa5a3a23085725ff1818e5cc2a938926a9a811de2e0c5d46a"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,292 +19,273 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Atomically store village training scores; consolidate exact exporter forks; restore the real Windows fabric audit and record unsupported versus failed cases separately.",
+  "scope": "Closed vs active orphan pet reservations; independently traced real shop currencies; clean native garment rebind after moving, same fixed-FPS simulation inputs and truthfully unsupported exact SIMD witness.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP093 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP094 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "76a86553a589cf3f9d52f962dd2d6271896049ed",
+      "source_tree": "5332828528275cb240614671af62acf6e86932fb",
       "groups": {
         "main": {
-          "files": 1986,
-          "sloc": 477277,
-          "physical_lines": 539521,
+          "files": 1987,
+          "sloc": 477288,
+          "physical_lines": 539540,
           "over_450_sloc": 130,
-          "ordered_count_list_sha256": "ef93b2644b1a866af3d6810a48f7bfc1c4a45b9a2b9c691bccbe5ae28884f652"
+          "ordered_count_list_sha256": "b0c2cd13a85fe16751a5bb8aba691f15f8dbaee51f925df8c12ded68bf2d8a20"
         },
         "test": {
           "files": 1427,
-          "sloc": 513157,
-          "physical_lines": 576173,
+          "sloc": 513166,
+          "physical_lines": 576183,
           "over_450_sloc": 251,
-          "ordered_count_list_sha256": "155e6a5d3bc39986d661d30a7f867fa4e495e351954be964387be5a52693c086"
+          "ordered_count_list_sha256": "f6e2a676617d57cbc3cb1e6d043db86fd37695792ab246bfb9154d79b971cacb"
         }
       }
     },
-    "change_since_frozen_CP092": {
-      "main": -573,
-      "test": 52
+    "change_since_frozen_CP093": {
+      "main": 11,
+      "test": 9
     },
-    "Stage7_DPS_rollback_and_identical_export_forks": {
+    "Stage7_pet_reservation_and_servant_storage": {
       "complete": true,
-      "when": "2027-01-02T14:21:49.485236+00:00",
-      "parent": "76a86553a589cf3f9d52f962dd2d6271896049ed",
+      "utc": "2027-01-02T14:33:55.051952+00:00",
+      "parent": "5332828528275cb240614671af62acf6e86932fb",
       "files": {
-        "server-source/src/main/java/org/jfzr/forensics/L120EvidenceBundleModels_PR1444.java": null,
-        "server-source/src/main/java/org/jfzr/forensics/L120EvidenceBundleCodec_PR1444.java": null,
-        "server-source/src/main/java/org/jfzr/forensics/L120SqliteEvidenceExporter.java": "c8549ac66b4768a2b6fff1087494961959aa1e7f3acc130824fee3ca3c9e8ad4",
-        "server-source/src/main/java/org/jfzr/forensics/L120EvidenceBundleExporter_PR1444.java": null,
-        "server-source/src/main/java/org/jfzr/data/dao/WaveCharacterState.java": "8cdd7857577d3191777c92ac40dcf17d036e9a5a70920f4452728c94bd1f6b0c",
-        "server-source/src/main/java/org/jfzr/feature/VillageTrainingDps.java": "dc281e4b18c3f2987a89265da613bc87bbbb159dabaa575497b944e7b55985c4",
-        "server-source/src/main/java/org/jfzr/feature/P12CombatStageService.java": "2332c25933e996da1ef7be48c0678c80492223bd07139200eda2dd6a5a1bdec5",
-        "server-source/src/test/java/org/jfzr/forensics/L120SqliteEvidenceExportTest.java": "bd730238b1d9caa4bde51d3b4185d8b7bf4a7b66be37d4b1c0a8a2bdb230e903",
-        "server-source/src/test/java/org/jfzr/forensics/L120EvidenceBundleExporterTest_PR1444.java": null,
-        "server-source/src/test/java/VillageDpsAndMonsterWaveRegression.java": "314c6b0ee75723aa32bf0b7662f2db80a9b0aada0e6bb8673ffb4f892da4179d"
+        "server-source/src/main/java/org/jfzr/feature/PetAndServantLifecycleService.java": "ebc5e58fb021bc6c37c9575de0af39091a3ab132811607076afb8fbd48ec20d3",
+        "server-source/src/main/java/org/jfzr/feature/PetExpeditionBindings.java": "a530afb73b0d6decb210f80beada1004d6864d705075870fd757c01039d7e94d",
+        "server-source/src/main/java/org/jfzr/feature/ServantRideStore.java": "e01e87ec77ef8f584867dd178ace633e6766dea17d837be4e146313c3b5105fb",
+        "server-source/src/test/java/org/jfzr/feature/StockPetAdoptLifecycleRegression.java": "ae23dc48ad8aa29983f6d7f64b11602fad311460c29adaefccc46bcb3c2661af"
       },
-      "duplicate_whole_text": {
-        "L120EvidenceBundleModels": {
-          "old": "a2b859c7c723a776d0373b5d52e5bb9df548274e1774f6ad97219eb6fecf33d1",
-          "canonical": "e2b57b7612078e1be3d2d86cb1da69dc53b3fcf58beb20bfc7c32330e3d8f06b",
-          "all_text_including_strings_and_comments_identical_after_removing_PR1444": true,
-          "physical_lines": 373
-        },
-        "L120EvidenceBundleCodec": {
-          "old": "9f491c73c091fbac7b66dbb809cbef01f33061cfcde4e47c33e1cdb8dc4dc613",
-          "canonical": "b523ac21f4eb9a49878e5a2dd76fa00bf2f0fec68544bf87b9c2a827f094f3a3",
-          "all_text_including_strings_and_comments_identical_after_removing_PR1444": true,
-          "physical_lines": 284
-        }
-      },
-      "raw_matrix": "6216d7a7a064a919dc0e6309a9711bead03e0c5a10fb6185f88f5746b73ab72a",
-      "live_build": {
-        "exit": 0,
-        "log": "actual-normal-build.log",
-        "sha": "6e9db5b06bf8f55bee56094014a8c55d01e24411c3a060a48c540e7d09eb659b"
-      },
-      "jar": "c72c840e71905623634a8022632e0eee4eddc14783dd4372f26b99ff52361d63",
-      "current_full_town_suite": {
-        "exit": 1,
-        "log": "actual-registered-town.log",
-        "sha": "48e76ae1026296bc22eb3b024ee7fd64c904b67533941dc68609f0342ec9cbab",
-        "real_failure": "allback triggered: reason=missing_critical_requirement:level=60, classId=Warrior, level=60, fallbackPower=246.0\n22:21:49.412 WARN  [main] o.j.p.TownCombatPowerSync - [town-combat-power] authoritative calculation unavailable char=802: Authoritative combat power requires complete native tables (classId=Warrior, level=60, fallbackReasons=[missing_critical_requirement:level=60])\n22:21:49.413 INFO  [main] o.j.game.GameContext - 关闭上下文\nException in thread \"main\" java.lang.AssertionError: ����ľ׮�벨�ΰ�ع�ʧ��: ���� 0x140C ��Ȩ�������쳣ʱ�����׳�δ�����쳣\n\tat VillageDpsAndMonsterWaveRegression.check(VillageDpsAndMonsterWaveRegression.java:42)\n\tat VillageDpsAndMonsterWaveRegression.verifyOnlineAuthoritativeUnavailableFallback(VillageDpsAndMonsterWaveRegression.java:474)\n\tat VillageDpsAndMonsterWaveRegression.main(VillageDpsAndMonsterWaveRegression.java:505)\n"
-      },
-      "live_ordinary": {
-        "update": {
-          "exit": 0,
-          "log": "real-update.log",
-          "sha": "7e08594bbb33c74c77c4a0a20bb447de9e88d5f73f2800d4252a330c583fdfb8",
-          "observed": null
-        },
-        "reset": {
-          "exit": 0,
-          "log": "real-reset.log",
-          "sha": "a5b14a62f4baba93cec7a73a30719692e40a34c42d6994df90fd763a92828aa5",
-          "observed": null
-        },
-        "export": {
-          "exit": 0,
-          "log": "real-export.log",
-          "sha": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402",
-          "bytes_by_case": {
-            "HASHED-10000.json": 45372,
-            "HASHED-23.json": 5831,
-            "MASKED-10000.json": 45116,
-            "MASKED-23.json": 5575,
-            "NONE-10000.json": 45138,
-            "NONE-23.json": 5597
-          },
-          "output_sha": {
-            "HASHED-10000.json": "a07b9d4cce0c309e1d0df4ae2faf395afa908427725a5d4ceef575d173eef29c",
-            "HASHED-23.json": "21945f06236fa9701d315f43b347b3ed61897c12dbf0aa33d363eb40314ca886",
-            "MASKED-10000.json": "55dfd577efc96e2ad1427881fe65dbde3c63113c16b6d4db7589f73fe9373b58",
-            "MASKED-23.json": "a7159dfa9695eff8ba3ae7936460dd45a379316384ecb8d18e12d54f50b20bbd",
-            "NONE-10000.json": "9f65815699a323a0a23e990aee7c644fa858dd85b0bf46b7a841aba4bd90923d",
-            "NONE-23.json": "619232662ed6242bd0a8c31788c90d09a3213b1e39d7c8685abdf155ab32f738"
-          }
-        },
-        "registered_export": {
-          "exit": 0,
-          "log": "real-registered.log",
-          "sha": "3db11fe9525dca121f5307fabf50842b0cfb5fa49f46c5c7a6750de5073bbaf8",
-          "metrics": [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=5.71 ms, p95=7.08 ms, max=8.19 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
-        }
-      },
-      "stock_rollback": {
-        "update": "Caused by: java.lang.AssertionError: ����ľ׮�벨�ΰ�ع�ʧ��: DPS rollback split: reset=false cache=7246 current=7246 peak=91",
-        "reset": "Caused by: java.lang.AssertionError: ����ľ׮�벨�ΰ�ع�ʧ��: DPS rollback split: reset=true cache=0 current=0 peak=91"
-      },
-      "registered_50ms_exit_each": [
-        [
-          "A",
-          0,
-          [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=6.03 ms, p95=8.11 ms, max=9.40 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
+      "physical": {
+        "server-source/src/main/java/org/jfzr/feature/PetAndServantLifecycleService.java": [
+          2275,
+          2147
         ],
-        [
-          "B",
-          0,
-          [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=5.11 ms, p95=7.05 ms, max=7.47 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
+        "server-source/src/main/java/org/jfzr/feature/PetExpeditionBindings.java": [
+          92,
+          121
         ],
-        [
-          "B",
+        "server-source/src/main/java/org/jfzr/feature/ServantRideStore.java": [
           0,
-          [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=5.44 ms, p95=7.16 ms, max=8.70 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
+          118
         ],
-        [
-          "A",
-          0,
-          [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=6.14 ms, p95=7.21 ms, max=9.66 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
-        ],
-        [
-          "A",
-          0,
-          [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=5.07 ms, p95=7.57 ms, max=8.27 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
-        ],
-        [
-          "B",
-          0,
-          [
-            "L120 Benchmark (500 signals + 10 bans + 4 extensions): median=5.18 ms, p95=6.97 ms, max=8.02 ms",
-            "ALL L120 TESTS PASSED (264 assertions)"
-          ]
+        "server-source/src/test/java/org/jfzr/feature/StockPetAdoptLifecycleRegression.java": [
+          352,
+          362
         ]
-      ],
-      "test_database_stayed_byte_identical": true,
-      "test_db_sha": "5d3d0353415221d20c0ef82710522d5a91e7b68d4c669ad6ed90d2ff8ee188de",
-      "boundary": "Two deprecated PR-suffix internal record/codec Java names are retired; the distinct SQLite exporter is now explicitly named. Canonical public record source and codec byte-for-byte unchanged; all six normal export JSONs physically identical. No external Java consumer of retired names was verified; external callers must use canonical names. No new full M03 or M14 proof."
-    },
-    "old_full_town_matched_failure": {
-      "parent": "76a86553a589cf3f9d52f962dd2d6271896049ed",
-      "class": "VillageDpsAndMonsterWaveRegression",
-      "exit": 1,
-      "log_sha": "98604069032bc09533d98612c0e50a1c370d856767025668f18182205cdbbd41",
-      "failed_method": "verifyOnlineAuthoritativeUnavailableFallback",
-      "actual_candidate": 1,
-      "scope": "Original CP092 test and JAR without newly added transactional cases; no active account admission performed by this embedded fixture. A rejected unregistered session is not a real authenticated failing player."
-    },
-    "Stage7_registered_Windows_fabric_oracle": {
-      "complete": true,
-      "time": "2027-01-02T14:23:56.299210+00:00",
-      "parent": "b282fa493a2ff971d4df52faaac8a505a1d89a4d",
-      "files": {
-        "tools/zenith_physics_tests/l162_fabric_gate.py": "85ffcab8d9707c6657006d7c99cbcd4ec0225b1319d4438574f70b9c9b3e7362",
-        "tools/zenith_physics_tests/l162_fabric_oracle_probe.cpp": "add7d7c50ec13e858aa0f927960fb29447bde497b81be0c7f5044fd299ba05ef",
-        "tools/zenith_physics_tests/fabric_oracle.cpp": "7efc47f2223fdaae7730f3a5dea20aa2bb4161ecefa985d1b65f61a02bb5f11b"
       },
-      "stock_full_gate_success": 0,
-      "candidate_full_gate_success": 0,
-      "candidate_complete_native_receipts": 3,
-      "current": {
-        "exit": 77,
-        "log": "live.log",
-        "log_sha": "1738aa8b548a77e65dffa496cf4da8c43232eeb4bce72d77701b4c373bb98060",
-        "commands": {
-          "build-fabric-support.command.json": 0,
-          "build-inertia-witness.command.json": 0,
-          "build-oracle-probe.command.json": 0,
-          "run-fabric-support-seed-1.command.json": 0,
-          "run-fabric-support.command.json": 0,
-          "run-inertia-witness.command.json": 77,
-          "run-oracle-probe.command.json": 0
+      "normal_jar": "3ebcf1bf15ab64b6b3a117a592488810a7488980a1fd446770d8fb0bc9d241da",
+      "normal_build": {
+        "exit": 0,
+        "raw": "final-normal-build.log",
+        "sha": "5e5a52a840b4a5074d019c7fa5a90eac1f102515277daf5e902b806889f7ab1a"
+      },
+      "public_entry_actual": {
+        "score": {
+          "existing_known_digest": -8138181403692894395,
+          "warm": -1142223807802721306,
+          "elapsed_ms": 78.7598,
+          "instrumented_reads": 384,
+          "statements": 1536,
+          "metadata": 768,
+          "finished": false,
+          "active": true,
+          "null_state": false,
+          "absent": false,
+          "finished_no_instance_table": false,
+          "active_no_instance_table": true,
+          "legacy_no_status_column": true
         },
-        "generated_pe": [
-          "fabric_inertia_witness.exe",
-          "fabric_support_check.exe",
-          "l162_fabric_oracle_probe.exe"
-        ],
-        "receipt": "cp093-fabric-diagnostics/live-artifacts/l162_fabric_receipt.json",
-        "receipt_sha": "53cfe5b068e732d010f01bad58fc7d5f324067f9f7a3da47299d0a287e90ff76",
-        "gates": {
-          "fabric_support": true,
-          "fabric_oracle": true,
-          "fabric_inertia_witness": false,
-          "readonly_solver_nan_baseline_recorded": true
+        "sql": {
+          "exit": 0,
+          "raw": "real-SQL.log",
+          "sha": "c572b3c2f674638f07fbd7a6bb036ab0557af55a693548a7e56fdc8dd586ac08"
         },
-        "probes": {
-          "sweep_project_zero_delta": {
-            "source": "zenith/physics/swept_body.hpp::Sweep::project",
-            "observed": "finite",
-            "is_nan": false,
-            "is_finite": true,
-            "signbit": false,
-            "status": "finite_observed"
-          },
-          "constraint_pass_shear_zero_length": {
-            "source": "zenith/physics/material_rods.hpp::ConstraintPass::shear",
-            "observed": "-nan",
-            "is_nan": true,
-            "is_finite": false,
-            "signbit": true,
-            "status": "nonfinite_observed"
-          }
-        },
-        "support": {
-          "seeds": 10000,
-          "negative": 10000,
-          "boxes": 140000,
-          "links": 595,
-          "collapses": 20000,
-          "angle_error": 4.443059973708341e-17
-        },
-        "oracle": {
-          "one_ulp_controls_total": 8,
-          "one_ulp_controls_detected": 8,
-          "nan_cases_total": 22,
-          "nan_cases_rejected": 22,
-          "control_seeds": 5000,
-          "grazing_seeds": 5000,
-          "crossing_seeds": 5000
-        },
-        "inertia": {
-          "exit": 77,
-          "supported": false,
-          "raw": "SKIP: requires exact AVX2 runner",
-          "clamp_cases": null,
-          "signed_zero": null,
-          "same_bits": null
+        "adopt": {
+          "exit": 0,
+          "raw": "real-adopt.log",
+          "sha": "3d21d813e51ea88b848d4d08f4c3f873755b4c02c8892915338afb2031546875"
         }
       },
-      "matrix_sha": "6e008c8d112e1a922a4df6565a65a8a48fc80035d4568f0b4b36f9894179e972",
-      "scope": "Real owned Windows registered CLI and native kernels; truthful exit 77 for the consciously disabled Windows GNU four-lane AVX2 implementation, without claiming the inertia witness. Collection success is not zero-NaN proof: stationary sweep finite, zero-rest unconstrained shear still nonfinite. Solver and numerical thresholds unchanged, no original client or universal physics pass."
-    },
-    "M12_previous_terminal": {
-      "old_attempt": "CP092 serial enrollment; process ended, no formal trials from that run",
-      "admission_sha": "c18abb90db53c805f5c2442cb004deb3858ab59673219b18aee904bea61f0b64",
-      "driver_sha": "6261bbe24e8f848f52f15ec12c7b36814bf14fad47a7e2a9f1f9b8d057960a0d",
-      "trace_end": ":\n  File \"D:\\KritikaWork\\p23-validation\\cp092-ten-session-recovery\\enroll.py\", line 56, in <module>\n    if any(Path(str(private_world)+suffix).exists()for suffix in ['-wal','-journal']):raise RuntimeError('private enrollment DB still has an active journal')\n                                                                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: private enrollment DB still has an active journal\n",
-      "persisted_rows_distinct_owners": [
-        10,
-        10
-      ],
-      "sidecar_bytes_at_fresh_read": {
-        "-wal": 0,
-        "-shm": 32768
+      "registered_actual": {
+        "PetAndServantLifecycleRegression": {
+          "exit": 0,
+          "raw": "real-PetAndServantLifecycleRegression.log",
+          "sha": "028367926f59be852e1bef8591dab26a7c816edd7553b8e0249babd0aa05d777"
+        },
+        "PetAutoFeedRegression": {
+          "exit": 0,
+          "raw": "real-PetAutoFeedRegression.log",
+          "sha": "364daeb76d6987d48a2ba14038cd39e82bd3432dbca0f105336c43633fe8a754"
+        },
+        "PetExpeditionMutexRegression": {
+          "exit": 0,
+          "raw": "real-PetExpeditionMutexRegression.log",
+          "sha": "8473899e9ae0ba70d34e8a225b3eb4af1ec0a478b43c1f988c1543a721b0555e"
+        },
+        "ServantRideRouteExclusionRegression": {
+          "exit": 0,
+          "raw": "real-ServantRideRouteExclusionRegression.log",
+          "sha": "566e1bc618e437d11c2d03a746f7beff275b4c1ecea9a6f5b00093800945537b"
+        }
       },
-      "historic_CP072": {
-        "official_backup_identical_module_sha": "d638cd035f2958c544dc2059dbeea43d4c1dccfe96a84440eacc51b61f8ca6f6",
-        "six_completed_at_CP083": "2027-01-02T11:22:08.645365+00:00"
-      },
-      "current": "Fresh legitimate enrolment required; old in-memory credentials are not recoverable/reused."
+      "matrix_sha": "ac788f1d37ed8bd75b8c5fb45d0076af29eece4458a7cf29e95635edd3f3c8a6",
+      "scope": "Owned Java SQLite; original single and details flags on normal ACTIVE, FINISHED, null, no-state legacy, sold/orphan pet and absence, with and without p19 instance table. Default region binding and original ride eligibility unchanged. No authentication substitutes or real pet TCP claim."
     },
-    "M12_historical_six_arm": {
+    "original_pet_price_audit": {
+      "counts": {
+        "eligible_database_pet_goods": 16,
+        "positive_gold": 0,
+        "zero_or_empty_gold_with_independently_matched_crest_costs": 16
+      },
+      "source_xml": {
+        "NpcList/22_FixedNpc/ShopInfo_Cont_CN.xml": "ce9f24cf5c2ec28198f74af5e24cccd3c57b8b4a1e0b823dbf64edaa51d98970",
+        "NpcList/22_FixedNpc/ShopInfo_EventBanner_CN.xml": "443f84392a519e8bb7b606715f45532e7a5eaa59331369a8c5119a65655438d6"
+      },
+      "static_db": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757",
+      "all_prices_in_original_xml_and_SQLite": true,
+      "scope": "Normal production requires strictly positive gold. All sixteen original catalog offers have other real inventory currencies. No test-source price or free/gold substitution, no normal network purchase completed, no merchant visibility/ownership assumed."
+    },
+    "pet_queries": {
+      "fixed_identical_lookup_count": 384,
+      "per_arm": {
+        "A": {
+          "ms": [
+            87.0538,
+            87.8866,
+            85.3338
+          ],
+          "median_ms": 87.0538,
+          "metadata": 1152,
+          "statements": 1920
+        },
+        "B": {
+          "ms": [
+            86.6087,
+            94.3399,
+            84.4863
+          ],
+          "median_ms": 86.6087,
+          "metadata": 768,
+          "statements": 1536
+        }
+      },
+      "scope": "Normal permanent actor/PET state is identical on all three A/B pairs. No >5% elapsed win or global M14 claim; schema calls remain. Correctness independently established in missing-instance/closed versus ACTIVE rows."
+    },
+    "Stage7_native_normal_rebind": {
+      "complete": true,
+      "utc": "2027-01-02T14:37:00.464183+00:00",
+      "parent": "7812bed8806261b9292cd6faed0f18ce7e8febb5",
+      "files": {
+        "zenith/physics/fabric_solver.hpp": "f80bbd12f4eedba0671a00a5c70c8e57ebd262fa2f89cc0db2bd0c0ce8f03e3f",
+        "zenith/physics/l161_material_rods_test.cpp": "2aae4591c70bfc8f2394fdb597e0ea878f9059307fb5e1715b777bd9443eda8c",
+        "tools/zenith_physics_tests/l162_fabric_oracle_probe.cpp": "9a2204140fbaad1a352f42e48f914581001a9329db4a629e7b27cf6648cef1ad",
+        "tools/zenith_physics_tests/l162_fabric_gate.py": "ffdd3e1c1a8ffe7c7c3db35e705ca70a59d65139ca1884d81d211168af97c636",
+        "tools/zenith_physics_tests/fabric_oracle.cpp": "2c44c62ad3392fb6fe2692bf4bd7430f523e6ca5ab801cb8cdd4506d7fce73c6",
+        "tools/zenith_physics_tests/fabric_oracle_inputs.hpp": "4c896e277cac63e13d855944354475c45a303bcb9626c7772d290982c84079dc"
+      },
+      "physical": {
+        "zenith/physics/fabric_solver.hpp": [
+          217,
+          224
+        ],
+        "zenith/physics/l161_material_rods_test.cpp": [
+          185,
+          197
+        ],
+        "tools/zenith_physics_tests/l162_fabric_oracle_probe.cpp": [
+          324,
+          336
+        ],
+        "tools/zenith_physics_tests/l162_fabric_gate.py": [
+          204,
+          206
+        ],
+        "tools/zenith_physics_tests/fabric_oracle.cpp": [
+          473,
+          440
+        ],
+        "tools/zenith_physics_tests/fabric_oracle_inputs.hpp": [
+          0,
+          45
+        ]
+      },
+      "actual": {
+        "rebind": {
+          "exit": 0,
+          "log": "live-evolved-rebind.log",
+          "sha": "52d2d73615617e0ec8a9751370ef60b0e113a416dce8d89962960e729e822150"
+        },
+        "cli": {
+          "sweep": {
+            "exit": 0,
+            "log": "live-sweep.log",
+            "sha": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+          },
+          "cloth-30": {
+            "exit": 0,
+            "log": "live-cloth-30.log",
+            "sha": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+          },
+          "cloth-60": {
+            "exit": 0,
+            "log": "live-cloth-60.log",
+            "sha": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+          },
+          "cloth-144": {
+            "exit": 0,
+            "log": "live-cloth-144.log",
+            "sha": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+          },
+          "cloth-240": {
+            "exit": 0,
+            "log": "live-cloth-240.log",
+            "sha": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+          }
+        },
+        "registered_fabric": {
+          "exit": 77,
+          "log": "live-registered-fabric.log",
+          "sha": "dd16d85660f28770e8508c1e51deab46a5a52c7251382efb376c8cb62bdefb93",
+          "receipt": "cp094-cloth-rebind/live-fabric-audit/l162_fabric_receipt.json",
+          "receipt_sha": "8a292298a39e6b611ca38717e2c0154a34f9bcac3e52458ed303faa743a7fe8b",
+          "collapse_rejected": true,
+          "minimum_rest": 0.05102857142857142,
+          "ulp": 8,
+          "nan": 22,
+          "inertia": "unsupported 77"
+        }
+      },
+      "current_build": {
+        "complete_build": {
+          "exit": 0,
+          "log": "live-normal-default-ultra.log",
+          "sha": "3471b54d06579283dd5e79b4a13f95370df060b6ce00e81b5ce1fdcbb62f9ff1"
+        },
+        "dll": "03fbc219774de0095f34db42089f7d6786ea68e5b479e291340bd0ac570dc141",
+        "witness_build": {
+          "exit": 0,
+          "log": "live-witness-build.log",
+          "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "witness": "93b63e5ccb410160b371dc5b3ddddb4fadfeff17c95c410d40ac6869c417959e"
+      },
+      "matrix_sha": "bc5de7c4e749a3260fe5d35c68967fa9026c5db23056e7309cd5df7e15912e5c",
+      "scope": "Real default Windows x64 owned physics library, identical 30/60/144/240 FPS functional playback, direct registered core rebind regression after the first completed simulation step, genuine finite-input and intentionally unsupported inertia diagnostics. No frame-rate or AVX2 Windows claims."
+    },
+    "M12_new_ordinary_six_arm": {
+      "registered": 9,
+      "official_db_backup_complete": false,
+      "condition": "enrolling official QA users",
+      "trials_started": 0,
+      "fixture_hash": null,
+      "refs": {
+        "A": "c76e293b7c4418ee9f28afb345869eede2877633",
+        "B": "76a86553a589cf3f9d52f962dd2d6271896049ed"
+      },
+      "last_enrolled": "2027-01-02T14:37:11.943545+00:00"
+    },
+    "M12_existing_six_arm": {
       "medians_MiB": {
         "A": {
           "empty_summary": 142.125,
@@ -327,43 +308,27 @@
       },
       "end": "2027-01-02T11:22:08.645365+00:00"
     },
-    "M12_new_ordinary_seed_and_formal": {
-      "registered": 3,
-      "started": "2027-01-02T14:19:27.830717+00:00",
-      "last_update": "2027-01-02T14:24:07.184226+00:00",
-      "status": "enrolling official QA users",
-      "paired_trials_started": 0,
-      "jars": {
-        "A": "4b5e622d56baac1e94d753429684d0cb927c6e498572531d1641a56258c794bd",
-        "B": "998952e99b0a5c6683cd0cd9f4d3708f36a50041b0125e1c96c341c23944ad14"
-      },
-      "references": {
-        "A": "c76e293b7c4418ee9f28afb345869eede2877633",
-        "B": "76a86553a589cf3f9d52f962dd2d6271896049ed"
-      },
-      "seed": "Original CP072 fixtures.py byte-for-byte; official SQLite backup, integrity_check, page count parity and ten role rows parity. No fabricated certificates."
-    },
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
-    "formal_limits": "In progress; GNU Windows intentionally disables exact four-lane rods. Support and oracle green do not mean the unsupported inertia or zero-rest shear passed. No full-game, Stage7, M12 or global gate closure.",
+    "formal_limits": "Ordinary owned native software and SQLite only. Exact four-lane Windows witness is still unsupported; a low-level unbound/free zero-length diagnostic remains nonfinite, while genuine public pose binding rejects collapsed height. No final gate or hardware claim.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "76a86553a589cf3f9d52f962dd2d6271896049ed",
+          "sha": "5332828528275cb240614671af62acf6e86932fb",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP092.bundle",
-          "bundle_sha256": "a77e15431523cce548fee26ec705c128b793d0ad010c86c91d4f5a6b0bb74f86",
-          "remote_readback_at": "2027-01-02T14:08:12.129462+00:00"
+          "bundle": "kritika_zero-CP093.bundle",
+          "bundle_sha256": "75124792d55b76aa6bd882a4f7458b5cbaf21f68b858f5beda0eee8e27d1b35d",
+          "remote_readback_at": "2027-01-02T14:26:04.652176+00:00"
         },
         "kritika123": {
-          "sha": "b282fa493a2ff971d4df52faaac8a505a1d89a4d",
+          "sha": "7812bed8806261b9292cd6faed0f18ce7e8febb5",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP092.bundle",
-          "bundle_sha256": "a76df0b5420a11a662fb32c7649fd1b22c91a5898a5da7b01ebaf23210f20667",
-          "remote_readback_at": "2027-01-02T14:08:09.946126+00:00"
+          "bundle": "kritika123-CP093.bundle",
+          "bundle_sha256": "bc9fee3d8de40498ea6707872287e491f0ccf3b06c16ff948e954f80b5cabbc9",
+          "remote_readback_at": "2027-01-02T14:26:15.120514+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP093\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP094\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -439,609 +404,17 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP092"
+      "last_fully_verified_parent_checkpoint": "CP093"
     }
   },
   "receipts": {
-    "checkpoints/CP092/kritika123-exact-status.json": {
+    "checkpoints/CP093/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "65720b13d0da15e00cdf8fb95cdedfc04bb4cf88f4e58fda05b2c524d312ab8b"
-    },
-    "checkpoints/CP092/kritika_zero-exact-status.json": {
-      "bytes": 1512,
-      "sha256": "7b81dd255d127c3153810e30d745b65a6f5a6150a10f6cbc4d835973fdeef783"
-    },
-    "cp072-ten-session-endurance/run.json": {
-      "bytes": 161002,
-      "sha256": "c28e0d2d80de202a579a6255b6b8d7d678271fe1e31276787b307c3b63c934e2"
-    },
-    "cp093-dps-and-export/1-A-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/1-A-registered.log": {
-      "bytes": 497,
-      "sha256": "d3f5575ddc9db5aa74c37a6926adef76bc7d39b4f24c04989f792384b76c876f"
-    },
-    "cp093-dps-and-export/1-A-reset.log": {
-      "bytes": 1054,
-      "sha256": "078bb2e7ae157bca07d65bc258844712183bd78d2cfabf7b2eb18a5b4c979906"
-    },
-    "cp093-dps-and-export/1-A-update.log": {
-      "bytes": 1205,
-      "sha256": "038c933feeede03da6b15898f55d8f7a9fde273d5099d91b348d2216d4990051"
-    },
-    "cp093-dps-and-export/1-B-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/1-B-registered.log": {
-      "bytes": 497,
-      "sha256": "e2f48fc946c091fe19822e070a7a0fdfe55c4287ffa8f27a3212182e09ec2949"
-    },
-    "cp093-dps-and-export/1-B-reset.log": {
-      "bytes": 535,
-      "sha256": "5073c1b17652343d394d91fe0fcc89bf9dbb8260f76c4e13bc9d93786ec4e96e"
-    },
-    "cp093-dps-and-export/1-B-update.log": {
-      "bytes": 538,
-      "sha256": "c57e4e52db341c626edba4cbd4d2293257986cf9c3405edb9217961f35438716"
-    },
-    "cp093-dps-and-export/2-A-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/2-A-registered.log": {
-      "bytes": 499,
-      "sha256": "a1524ccc52e7488e3388a63d9ab6f7dcc3d7d97b6f34626c60a2b6cb8d4b094f"
-    },
-    "cp093-dps-and-export/2-A-reset.log": {
-      "bytes": 1054,
-      "sha256": "ba301839655a38521fe16abef95fe9b45d77ad1602e770eea2a5a5e5beb3dd5d"
-    },
-    "cp093-dps-and-export/2-A-update.log": {
-      "bytes": 1205,
-      "sha256": "c36755c483e6ec39ef76b4ec57b1ef95de59d2cefb8447606a1734fc04143164"
-    },
-    "cp093-dps-and-export/2-B-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/2-B-registered.log": {
-      "bytes": 497,
-      "sha256": "eac76214797df2f492f16192b55f9a7218b17345d2c0631c468f416344d4b06c"
-    },
-    "cp093-dps-and-export/2-B-reset.log": {
-      "bytes": 535,
-      "sha256": "b959456a3d848e6ec8e88efeb9ceec1c933a6b3d9d3c560f1cf165f2bc984226"
-    },
-    "cp093-dps-and-export/2-B-update.log": {
-      "bytes": 538,
-      "sha256": "2247fba0e3ee725d90f9e755bb997c8819fba3618a5387ea9c44531f0552995a"
-    },
-    "cp093-dps-and-export/3-A-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/3-A-registered.log": {
-      "bytes": 499,
-      "sha256": "03275742c59e5b16785cc49dace1f097d83a082ba0aff695259b1f925612f494"
-    },
-    "cp093-dps-and-export/3-A-reset.log": {
-      "bytes": 1054,
-      "sha256": "bedf2b5c06844328db0b2ebe66933037544f56eb9a7970c0246c1a5ed408b0fc"
-    },
-    "cp093-dps-and-export/3-A-update.log": {
-      "bytes": 1205,
-      "sha256": "ee4aa8e218a400eb4d64aa27ba0d7826fc800c0674b51ad7f00aa33dcd569d3a"
-    },
-    "cp093-dps-and-export/3-B-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/3-B-registered.log": {
-      "bytes": 499,
-      "sha256": "f179f2ac124dba02748141c86b1801e5c8e8123adf4a6076bc54217854f396a0"
-    },
-    "cp093-dps-and-export/3-B-reset.log": {
-      "bytes": 535,
-      "sha256": "280c551d2b5917089fc6fcfe3428ca5ab9c7b6d51c4e1007d25b6c13b68d0985"
-    },
-    "cp093-dps-and-export/3-B-update.log": {
-      "bytes": 538,
-      "sha256": "c3d6a4898b77e2a8f336589c995e4ba0fcb735d0ea2f261eab2723337f58fec7"
-    },
-    "cp093-dps-and-export/VillageScoreCases.java": {
-      "bytes": 917,
-      "sha256": "9f7a0de49417e63f22c06352adac622b8e69626bc3b94bf66bbffbcacc790400"
-    },
-    "cp093-dps-and-export/actual-normal-build.log": {
-      "bytes": 114,
-      "sha256": "6e9db5b06bf8f55bee56094014a8c55d01e24411c3a060a48c540e7d09eb659b"
-    },
-    "cp093-dps-and-export/actual-registered-town.log": {
-      "bytes": 3841,
-      "sha256": "48e76ae1026296bc22eb3b024ee7fd64c904b67533941dc68609f0342ec9cbab"
-    },
-    "cp093-dps-and-export/build.json": {
-      "bytes": 2145,
-      "sha256": "113a676f02c968c811efc4486a6a0cda3acbd8f6ccf16efff6e23429a4723503"
-    },
-    "cp093-dps-and-export/build.py": {
-      "bytes": 2570,
-      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
-    },
-    "cp093-dps-and-export/decision.json": {
-      "bytes": 7553,
-      "sha256": "37587938606d411a82197e7100162261283b543af4009206aa6e370415410058"
-    },
-    "cp093-dps-and-export/matrix.json": {
-      "bytes": 12486,
-      "sha256": "6216d7a7a064a919dc0e6309a9711bead03e0c5a10fb6185f88f5746b73ab72a"
-    },
-    "cp093-dps-and-export/normal-build.log": {
-      "bytes": 149,
-      "sha256": "cd7f049311d6c95f66373b879b0dc5d7dffad164f3a096fe26320ab3fd894aa8"
-    },
-    "cp093-dps-and-export/prepare.py": {
-      "bytes": 7750,
-      "sha256": "4bed0c5ea40d3ef5b5ed99a4606cea9732e283e4ebf107f16f5605f7f44a2564"
-    },
-    "cp093-dps-and-export/private-build-driver.log": {
-      "bytes": 1988,
-      "sha256": "b16d5bd37b1436492e81fec1296bb507842ddb11e0e04380d40e6cd38f941411"
-    },
-    "cp093-dps-and-export/production-plan.json": {
-      "bytes": 4432,
-      "sha256": "18fb61406af7094bf6b4803fd9629332b2eb3030bac015d8ff3541d58416b46d"
-    },
-    "cp093-dps-and-export/real-export.log": {
-      "bytes": 93,
-      "sha256": "756d8c1b6408cacf0ae5b841af43c2a4dd9566a100d12e6785d5fde13a4bf402"
-    },
-    "cp093-dps-and-export/real-registered.log": {
-      "bytes": 497,
-      "sha256": "3db11fe9525dca121f5307fabf50842b0cfb5fa49f46c5c7a6750de5073bbaf8"
-    },
-    "cp093-dps-and-export/real-reset.log": {
-      "bytes": 537,
-      "sha256": "a5b14a62f4baba93cec7a73a30719692e40a34c42d6994df90fd763a92828aa5"
-    },
-    "cp093-dps-and-export/real-update.log": {
-      "bytes": 540,
-      "sha256": "7e08594bbb33c74c77c4a0a20bb447de9e88d5f73f2800d4252a330c583fdfb8"
-    },
-    "cp093-dps-and-export/test-plan.json": {
-      "bytes": 661,
-      "sha256": "9744310e65e930eedc214264cc607e435392903402f13a77e9d70604468af1df"
-    },
-    "cp093-dps-and-export/tests.py": {
-      "bytes": 3926,
-      "sha256": "c7ff18a5419e22d2cecb87f163907fc410a0ccaf01eedea4f9b6df102ad2d327"
-    },
-    "cp093-dps-and-export/verify-driver.log": {
-      "bytes": 6627,
-      "sha256": "03215c782a4aef7187ebe09cb550b29aa222837b88b568ebc7fb8d8322ee8f69"
-    },
-    "cp093-dps-and-export/verify.py": {
-      "bytes": 7548,
-      "sha256": "7c32ff53bb15349eae3700c80b764ea7f14d0566bc4b4657595d824e6410bbea"
-    },
-    "cp093-e2e-compare/original-registered.log": {
-      "bytes": 3456,
-      "sha256": "98604069032bc09533d98612c0e50a1c370d856767025668f18182205cdbbd41"
-    },
-    "cp093-e2e-compare/stock-result.json": {
-      "bytes": 524,
-      "sha256": "0f92d3843ddb00db40584f47b203700788e26871ca3c72cfd85b8e95694535b8"
-    },
-    "cp093-fabric-diagnostics/1-A-artifacts/build-fabric-support.command.json": {
-      "bytes": 739,
-      "sha256": "3b8d8fb9011a1ffe2e163de99e812e0bd468738cce49c0afb7b60936930d7ef4"
-    },
-    "cp093-fabric-diagnostics/1-A-artifacts/build-fabric-support.stderr": {
-      "bytes": 3357,
-      "sha256": "56372d102d070390b15459fd36d5d0b52018c564f494513ffee0ea22099824ff"
-    },
-    "cp093-fabric-diagnostics/1-A.log": {
-      "bytes": 2958,
-      "sha256": "16875549ee9d7e2d8c24189a693160f5f369f8b6e418708e0443f2bf05b3ea05"
-    },
-    "cp093-fabric-diagnostics/actual1-A-artifacts/build-fabric-support.command.json": {
-      "bytes": 745,
-      "sha256": "a94dcb0c636cbc74d1d0b5b7798c4dce982e2e7082db352f398a264295aeb6b2"
-    },
-    "cp093-fabric-diagnostics/actual1-A-artifacts/build-fabric-support.stderr": {
-      "bytes": 3357,
-      "sha256": "56372d102d070390b15459fd36d5d0b52018c564f494513ffee0ea22099824ff"
-    },
-    "cp093-fabric-diagnostics/actual1-A.log": {
-      "bytes": 2958,
-      "sha256": "16875549ee9d7e2d8c24189a693160f5f369f8b6e418708e0443f2bf05b3ea05"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/build-fabric-support.command.json": {
-      "bytes": 749,
-      "sha256": "126490fe6721d5c377b34205fb2f74a17519006ca88144669eb76ba7f85c74f3"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/build-inertia-witness.command.json": {
-      "bytes": 637,
-      "sha256": "c5e1b074f3d36ea68d495426cddca7c956850cd7428a037387917c71226453e6"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/build-oracle-probe.command.json": {
-      "bytes": 757,
-      "sha256": "29fec80c7a454f47f24d544a0f27a9f4c6365ad3e50b768a2a047a8ddf42883d"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-fabric-support-seed-1.command.json": {
-      "bytes": 170,
-      "sha256": "78fd0e8d33a087259e8f95e9fbb02f6168109ac50449ff7ccc562e72b4068061"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-fabric-support-seed-1.stdout": {
-      "bytes": 207,
-      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-fabric-support.command.json": {
-      "bytes": 147,
-      "sha256": "9824895d1ce858086cb507ef8e95c95e6d0bf5e47a6aa2d3c2f36ab8cfba7246"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-fabric-support.stdout": {
-      "bytes": 243,
-      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-inertia-witness.command.json": {
-      "bytes": 150,
-      "sha256": "b545fb0d81a9987df2821e4ffde18de418f2b2b1bfe31a50381817238b7a8cae"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-inertia-witness.stdout": {
-      "bytes": 34,
-      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-oracle-probe.command.json": {
-      "bytes": 151,
-      "sha256": "9f727fefdf669e8c5f50a66b1e294cc4e1c6687e6a5df66a90515de852d7a228"
-    },
-    "cp093-fabric-diagnostics/actual1-B-artifacts/run-oracle-probe.stdout": {
-      "bytes": 779,
-      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
-    },
-    "cp093-fabric-diagnostics/actual1-B.log": {
-      "bytes": 976,
-      "sha256": "52a640abc32ed91100a82c997c1798a99c721e3e6fcf46537bf6c17cf41e406b"
-    },
-    "cp093-fabric-diagnostics/compiler-repaired-only-artifacts/build-fabric-support.command.json": {
-      "bytes": 802,
-      "sha256": "0f5f3995ec159100562f49a9aedc729ae2e5e86acc280d93707529fbaefe6051"
-    },
-    "cp093-fabric-diagnostics/compiler-repaired-only-artifacts/run-fabric-support-seed-1.command.json": {
-      "bytes": 179,
-      "sha256": "3b5568b0e0749132ecee7afa16ba1e59a81abaaec82574a6aff48802f8675ab3"
-    },
-    "cp093-fabric-diagnostics/compiler-repaired-only-artifacts/run-fabric-support-seed-1.stdout": {
-      "bytes": 207,
-      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
-    },
-    "cp093-fabric-diagnostics/compiler-repaired-only-artifacts/run-fabric-support.command.json": {
-      "bytes": 156,
-      "sha256": "ce812fe9b79322bc2c88f28db59fd390456533f5460c8cb5bcc3fe21710347b5"
-    },
-    "cp093-fabric-diagnostics/compiler-repaired-only-artifacts/run-fabric-support.stdout": {
-      "bytes": 243,
-      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
-    },
-    "cp093-fabric-diagnostics/compiler-repaired-only.log": {
-      "bytes": 1332,
-      "sha256": "02791534e708117d8cdd6eee0e9c961dbbf0fcf399f53adfac95cd8dedc7b8e3"
-    },
-    "cp093-fabric-diagnostics/decision.json": {
-      "bytes": 3329,
-      "sha256": "57fa7c0bdb913f29a472f3c75147ab5d808e9ca2fb3003765abb4253f1199963"
-    },
-    "cp093-fabric-diagnostics/driver-final.log": {
-      "bytes": 2793,
-      "sha256": "348cc486e97f3af86d5762ff28988bb7121ec859c62662e1b8158ba8f406e3b3"
-    },
-    "cp093-fabric-diagnostics/driver-oracle.log": {
-      "bytes": 2062,
-      "sha256": "72edf44df867777dc5862dcfa0ac525d8ccfedd37d968893a8b7828761c94acf"
-    },
-    "cp093-fabric-diagnostics/driver.log": {
-      "bytes": 1863,
-      "sha256": "4b645a3f6c74ee8f63cd7a48a3f0fc6d8ce4c09238859bbf4cfacfe8a31920d1"
-    },
-    "cp093-fabric-diagnostics/final1-A-artifacts/build-fabric-support.command.json": {
-      "bytes": 744,
-      "sha256": "40cde2a8506698dfcabdbf8c84fc5fffcd2500bbe536e2825e70f9b57c646dea"
-    },
-    "cp093-fabric-diagnostics/final1-A-artifacts/build-fabric-support.stderr": {
-      "bytes": 3357,
-      "sha256": "56372d102d070390b15459fd36d5d0b52018c564f494513ffee0ea22099824ff"
-    },
-    "cp093-fabric-diagnostics/final1-A.log": {
-      "bytes": 2958,
-      "sha256": "16875549ee9d7e2d8c24189a693160f5f369f8b6e418708e0443f2bf05b3ea05"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/build-fabric-support.command.json": {
-      "bytes": 748,
-      "sha256": "2da6609518f4975676b6269055be26ccdaf4cbddf4f17b2f7af2ff9323b10525"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/build-inertia-witness.command.json": {
-      "bytes": 636,
-      "sha256": "56e0523dd6dc2d3d84f7c3fe819a7e86a931f28b3f6792dc65dfb97442c7254b"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/build-oracle-probe.command.json": {
-      "bytes": 756,
-      "sha256": "d8426f42ebc61be42a3c2cd550b068370c60fa9a5d994dd2dbec6ef626d2bd83"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/l162_fabric_receipt.json": {
-      "bytes": 3090,
-      "sha256": "863d7c8b49ead3f7c305a143504a525f74086dd63e1001b6fa1128ac25fc8676"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-fabric-support-seed-1.command.json": {
-      "bytes": 169,
-      "sha256": "abd25090d8dea6fcb9643e4604014f12d5c96ab7fbd68af362dc56597c5fb88a"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-fabric-support-seed-1.stdout": {
-      "bytes": 207,
-      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-fabric-support.command.json": {
-      "bytes": 146,
-      "sha256": "d4373907d6091a1392b035e681e98c1a6a3295efccf868c4ebdaec380cbb8df4"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-fabric-support.stdout": {
-      "bytes": 243,
-      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-inertia-witness.command.json": {
-      "bytes": 149,
-      "sha256": "21226f8c67105a55093dcd77fd2eccb9060ba58be3fd5eb4f0808d4cf63b7b7b"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-inertia-witness.stdout": {
-      "bytes": 34,
-      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-oracle-probe.command.json": {
-      "bytes": 150,
-      "sha256": "6f47124292d87296bdbe46a3e90b0eb6b3a1566d735e06c6994e7e51642d3ec9"
-    },
-    "cp093-fabric-diagnostics/final1-B-artifacts/run-oracle-probe.stdout": {
-      "bytes": 779,
-      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
-    },
-    "cp093-fabric-diagnostics/final1-B.log": {
-      "bytes": 373,
-      "sha256": "84b66ec4380c0a9fd7c6b1ba4795946b2885f00e8107800827a04ad18337f930"
-    },
-    "cp093-fabric-diagnostics/final2-A-artifacts/build-fabric-support.command.json": {
-      "bytes": 744,
-      "sha256": "3f5c543f38a5adf0756b0079784237ef495a728919eaba2f0679ddebe0be4ad2"
-    },
-    "cp093-fabric-diagnostics/final2-A-artifacts/build-fabric-support.stderr": {
-      "bytes": 3357,
-      "sha256": "56372d102d070390b15459fd36d5d0b52018c564f494513ffee0ea22099824ff"
-    },
-    "cp093-fabric-diagnostics/final2-A.log": {
-      "bytes": 2958,
-      "sha256": "16875549ee9d7e2d8c24189a693160f5f369f8b6e418708e0443f2bf05b3ea05"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/build-fabric-support.command.json": {
-      "bytes": 748,
-      "sha256": "0f4f74b74a4681bfe9dfabaa45034bc06a4a86f984b38617a784022c66631b19"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/build-inertia-witness.command.json": {
-      "bytes": 636,
-      "sha256": "f6ca9184abd40d235eb5f263027303416b4611948fb8bc55928c21e1cb4b5559"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/build-oracle-probe.command.json": {
-      "bytes": 756,
-      "sha256": "87d92d0f20c72fde99335b2db3af81be6b41257d0b705de4b0a800b0df7cbb13"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/l162_fabric_receipt.json": {
-      "bytes": 3090,
-      "sha256": "16bbf5bcc92312a3226cb2ea0f6f73b703247aac30fe83c10d983fb4f02d8d34"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-fabric-support-seed-1.command.json": {
-      "bytes": 169,
-      "sha256": "5ce11c05f0ab09b0481e0f5f14b83f8a37eff628d5ace0ddbaddc72f9abc5634"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-fabric-support-seed-1.stdout": {
-      "bytes": 207,
-      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-fabric-support.command.json": {
-      "bytes": 146,
-      "sha256": "b7925f84aa8ab49688e433d222fee45fe4d0d75883af2276e170ee8d0e43e03a"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-fabric-support.stdout": {
-      "bytes": 243,
-      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-inertia-witness.command.json": {
-      "bytes": 149,
-      "sha256": "76c7d1ec56a7b9d60f87c4f35185f69963ca2cd8010c741885fb4d4f7488de30"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-inertia-witness.stdout": {
-      "bytes": 34,
-      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-oracle-probe.command.json": {
-      "bytes": 150,
-      "sha256": "cf3e09145c7340e2dac5e87f6defdc2f1967bd91f28756cdbe1aa24142a04e54"
-    },
-    "cp093-fabric-diagnostics/final2-B-artifacts/run-oracle-probe.stdout": {
-      "bytes": 779,
-      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
-    },
-    "cp093-fabric-diagnostics/final2-B.log": {
-      "bytes": 373,
-      "sha256": "7e7f0fabe06920885e2ed3c1491ca67ca350e5c8579e2d7bb2a110b1c1b2c6e6"
-    },
-    "cp093-fabric-diagnostics/final3-A-artifacts/build-fabric-support.command.json": {
-      "bytes": 744,
-      "sha256": "307c2da23707647696b1c862b8627c72aa0d83d15beab8cf38b86b92b460c4e6"
-    },
-    "cp093-fabric-diagnostics/final3-A-artifacts/build-fabric-support.stderr": {
-      "bytes": 3357,
-      "sha256": "56372d102d070390b15459fd36d5d0b52018c564f494513ffee0ea22099824ff"
-    },
-    "cp093-fabric-diagnostics/final3-A.log": {
-      "bytes": 2958,
-      "sha256": "16875549ee9d7e2d8c24189a693160f5f369f8b6e418708e0443f2bf05b3ea05"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/build-fabric-support.command.json": {
-      "bytes": 748,
-      "sha256": "32384c2380c75b3cd69f741a382c3372dff76fd96ba0f66caf54acb149fbfec8"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/build-inertia-witness.command.json": {
-      "bytes": 636,
-      "sha256": "5da2956935c085e3c3f6ae78691e3e2d5ec97052289f76946da81606bdce81a9"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/build-oracle-probe.command.json": {
-      "bytes": 756,
-      "sha256": "1af68300858083740f673484360b62966a52b6400627133d1a4f56b91df99d43"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/l162_fabric_receipt.json": {
-      "bytes": 3090,
-      "sha256": "0f9af7f9de8d759fcc62e18fb08a4aad33ddfb67ea28d6a211bd8a8bbc9a926b"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-fabric-support-seed-1.command.json": {
-      "bytes": 169,
-      "sha256": "28ee4891dffad497d40b7c763ad6ac89b6ae49f63996535934fbfbaf65c447d5"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-fabric-support-seed-1.stdout": {
-      "bytes": 207,
-      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-fabric-support.command.json": {
-      "bytes": 146,
-      "sha256": "76f9b7dbfac0f3869a5a3154e546c34670237993f7a2027b91714a24740528e4"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-fabric-support.stdout": {
-      "bytes": 243,
-      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-inertia-witness.command.json": {
-      "bytes": 149,
-      "sha256": "5979c1df410f45386129f2c8cc9ea247704220d85334a7b710190f1b679dda4e"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-inertia-witness.stdout": {
-      "bytes": 34,
-      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-oracle-probe.command.json": {
-      "bytes": 150,
-      "sha256": "e4d07dde379fb913424079b5e002a8600beaec4440711416435fe0330f0e458e"
-    },
-    "cp093-fabric-diagnostics/final3-B-artifacts/run-oracle-probe.stdout": {
-      "bytes": 779,
-      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
-    },
-    "cp093-fabric-diagnostics/final3-B.log": {
-      "bytes": 373,
-      "sha256": "c300b36a33b0352df53ddbc4294cbeafef7720f1a6b336e744155ced4aa5179a"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/build-fabric-support.command.json": {
-      "bytes": 616,
-      "sha256": "824cc3b035e6120c9d09dff02d9d4b2b071598c7650247a9a8bfbcfa135df9ed"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/build-inertia-witness.command.json": {
-      "bytes": 536,
-      "sha256": "698a1da01f8aad819cf545fd385ad251ed30092fba9009c7b66e54ecd1dc564d"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/build-oracle-probe.command.json": {
-      "bytes": 624,
-      "sha256": "5856b44d2347d5f9b3cab8b6fe15c38afcee72ba621a847375836c3b99080967"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/l162_fabric_receipt.json": {
-      "bytes": 3090,
-      "sha256": "53cfe5b068e732d010f01bad58fc7d5f324067f9f7a3da47299d0a287e90ff76"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-fabric-support-seed-1.command.json": {
-      "bytes": 165,
-      "sha256": "64ff0645ca476e041aad402482fc40226b8918ad5da6e080d5a547b1bf2aae57"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-fabric-support-seed-1.stdout": {
-      "bytes": 207,
-      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-fabric-support.command.json": {
-      "bytes": 142,
-      "sha256": "cb4766b50e7ebb0c1073d7c0b232763ecb9067ede9321cb14896fff9f5443870"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-fabric-support.stdout": {
-      "bytes": 243,
-      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-inertia-witness.command.json": {
-      "bytes": 145,
-      "sha256": "70adcdcc8f8ce7ddda6c44d5e5f25f9e53f92360d5e53f9459a29a63a2e2349c"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-inertia-witness.stdout": {
-      "bytes": 34,
-      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-oracle-probe.command.json": {
-      "bytes": 146,
-      "sha256": "7113f5bee49b43eba0f12efa4bdadda4ecd76664f9da1e877479bfe197c29720"
-    },
-    "cp093-fabric-diagnostics/live-artifacts/run-oracle-probe.stdout": {
-      "bytes": 779,
-      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
-    },
-    "cp093-fabric-diagnostics/live.log": {
-      "bytes": 369,
-      "sha256": "1738aa8b548a77e65dffa496cf4da8c43232eeb4bce72d77701b4c373bb98060"
-    },
-    "cp093-fabric-diagnostics/matrix-final.json": {
-      "bytes": 13238,
-      "sha256": "6e008c8d112e1a922a4df6565a65a8a48fc80035d4568f0b4b36f9894179e972"
-    },
-    "cp093-fabric-diagnostics/matrix-oracle.json": {
-      "bytes": 3297,
-      "sha256": "db4dd3c5ea00d06003465ab11a79f1175447038181e62cfbe24dd0f5a8224521"
-    },
-    "cp093-fabric-diagnostics/matrix.json": {
-      "bytes": 1544,
-      "sha256": "1d0c4a738f27b78533673a01b3da053d1ff6b55977bb859e8817055d1f3cbb80"
-    },
-    "cp093-fabric-diagnostics/plan-oracle.json": {
-      "bytes": 871,
-      "sha256": "05d5fcf7c5a033a9b60f479c415efcc7a9534ff7fa74d10dc457ab325331df54"
-    },
-    "cp093-fabric-diagnostics/plan-unsupported.json": {
-      "bytes": 871,
-      "sha256": "82800123981e6d99a37720418ede9f0f8af65a6894e2074eecd15e5fee96b7b5"
-    },
-    "cp093-fabric-diagnostics/plan.json": {
-      "bytes": 640,
-      "sha256": "9f51c972ddc9961e8936ac29455705ef8e6e8c51665398ba2f849611ec222f1d"
-    },
-    "cp093-fabric-diagnostics/prepare.py": {
-      "bytes": 4483,
-      "sha256": "0d5f9a5508afd9c10742a4e8ea42813f5e160592a861c726c14379d5c530e5ba"
-    },
-    "cp093-fabric-diagnostics/verify-final.py": {
-      "bytes": 4234,
-      "sha256": "b83bda6ff2e9328bcd6c00a2b2021f8b956eccdaa8161c4a799074a31ce417b5"
-    },
-    "cp093-fabric-diagnostics/verify-oracle.py": {
-      "bytes": 3918,
-      "sha256": "a9ca2932596f850b234fc2c02efb477ff40f1f2805aeb1831a9e8f9212003943"
-    },
-    "cp093-fabric-diagnostics/verify.py": {
-      "bytes": 3543,
-      "sha256": "bf619a84021f8b5838d758d2f97f5130ca4699e5b4e72363741d1d6eca8fa907"
-    },
-    "cp093-freeze-inputs.json": {
-      "bytes": 1492,
-      "sha256": "ad81a0098a9eef0d42cf741e499a60a3051ed070060e384e7a75b831a05cacdb"
-    },
-    "cp093-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "ae254ab75256b22c3f21b09e8b2e33f3581ef59fec7971ceb64daf7c7b386191"
-    },
-    "cp093-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "31f1ea38762152f1f85c607722ce1765dc98003d7d971e3a12d36777e6fc86f4"
+      "sha256": "f42ddd368e8f9f1a81a1b7f8d4e1fdb4038d4e5dc77e77adcb5d57c957ec5f42"
+    },
+    "checkpoints/CP093/kritika_zero-exact-status.json": {
+      "bytes": 1362,
+      "sha256": "dbbf7ae682e2029f21856bf2540e5af5125943202f0e64418f4aded1ef07a30a"
     },
     "cp093-ten-session-snapshot/fixtures.py": {
       "bytes": 2765,
@@ -1051,9 +424,753 @@
       "bytes": 11651,
       "sha256": "ad9b2a972bdf22341a23e955a783627864a2fb451212d1a1e0971df6f04f0e04"
     },
-    "cp093-ten-session-snapshot/prior-terminal.json": {
-      "bytes": 1234,
-      "sha256": "b8d92b68e89a7f098cf3f0febe2f30507a642cf36bec323aad922039c3a0e5e1"
+    "cp094-cloth-rebind/1A-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/1A-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/1A-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/1A-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/1A-evolved-rebind.log": {
+      "bytes": 38,
+      "sha256": "9cec96766ff3c4ba0cb5ffe8324375f48beafe049a1417ca6d4f1d19560f2fc2"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 715,
+      "sha256": "91473aeb5b7c577533bf237c014f42535b28827611174e08011cef34e10652ac"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 609,
+      "sha256": "001fff8ef9e7920bc6cbb2e9ed6cfa4ea0c6b704dfca469f7a835352db724c34"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 723,
+      "sha256": "de3e10124bf7565b6e61e3eb23975fee952c1e8b6223871b55aadf9680a1b098"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3090,
+      "sha256": "bea55713612a868cb563189b6d7619c5fe9a19cbcf8ce02912f14e6aa454b7d4"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 160,
+      "sha256": "a65c391bb2b063036e24a65a993da4fefdb26086d9b4d59e57075469cca0e723"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 137,
+      "sha256": "8d176621dcfce108f4f346caf451d2b668b7eb05af30d05c1dbfe67abe01d4b5"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 140,
+      "sha256": "d1e65b0e3c3d4187e803f8922cae2ba6ff3b128ec8e34dedd2872118b903765e"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 141,
+      "sha256": "5fb4ae4ed232365cf9baa4694ab38db944782c473a27468616d1ef2b4fcc6801"
+    },
+    "cp094-cloth-rebind/1A-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 779,
+      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
+    },
+    "cp094-cloth-rebind/1A-registered-fabric.log": {
+      "bytes": 364,
+      "sha256": "b20e77f9a6617c5521d1ab05dde1688289fe33a235338612d541cf4576ffd143"
+    },
+    "cp094-cloth-rebind/1A-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/1B-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/1B-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/1B-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/1B-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/1B-evolved-rebind.log": {
+      "bytes": 54,
+      "sha256": "52d2d73615617e0ec8a9751370ef60b0e113a416dce8d89962960e729e822150"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 715,
+      "sha256": "e341894f14dc0ad8b9d494eedd2b467a706481da8722cb38aceaba438e4851b3"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 609,
+      "sha256": "f6f93d0a1c0ceccde526f93c2dfc5d787c58011f4ea73af1454d34332e2ea5b1"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 723,
+      "sha256": "b875d56f9a737bde79bdf1a92187ebb65191364af74eb7abbbb5a9e272eb0b47"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3182,
+      "sha256": "8a292298a39e6b611ca38717e2c0154a34f9bcac3e52458ed303faa743a7fe8b"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 160,
+      "sha256": "3ec44905f4c150c59207265031127f1812c4bad1e47c73e96415d0aba2ed7fae"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 137,
+      "sha256": "e987e8edd8bc3718b8efd7af533c64d530455b473d2ee70b6749fd5ff4b53bca"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 140,
+      "sha256": "2e073fd8dad2ef1ded61264966eaeb4e72ed5c5d4758f51d6e2753415da939ba"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 141,
+      "sha256": "04f267aaf276fcc6b91df0651633bfa5c0d530b8297d2bf0c7e3922b41f34270"
+    },
+    "cp094-cloth-rebind/1B-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 860,
+      "sha256": "80039069c670232484bacba26a0c4cbbf0c874f7f42c4cd9fdd240a14ee9cac4"
+    },
+    "cp094-cloth-rebind/1B-registered-fabric.log": {
+      "bytes": 364,
+      "sha256": "80ac9de1b3efbbfdccaa1f9c7f1cbea9392b21825594778e552ae6bb09435aef"
+    },
+    "cp094-cloth-rebind/1B-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/2A-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/2A-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/2A-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/2A-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/2A-evolved-rebind.log": {
+      "bytes": 38,
+      "sha256": "9cec96766ff3c4ba0cb5ffe8324375f48beafe049a1417ca6d4f1d19560f2fc2"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 715,
+      "sha256": "83601a3ba043ba17a1e265a5d500cd31a537a380d2b0a81d9cd2d9977534c557"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 609,
+      "sha256": "274e812cd1f8128dd03fa38ebf98a0dd3c847290f2f02eaedd8aeb114538b5d2"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 723,
+      "sha256": "0ed1134f5f1b998b3b31931651353811f782b7db895ee6c76b2e5a0c3c2b06d7"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3090,
+      "sha256": "bea55713612a868cb563189b6d7619c5fe9a19cbcf8ce02912f14e6aa454b7d4"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 160,
+      "sha256": "e3dbca7fd8fbb7a938ee0e33957c3e2145adfc4381c16068b2c02f622a955b46"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 137,
+      "sha256": "aa5b5b5f04f13dceec5ab707a570acac1f80c4759f3021c5b281693d4264ab9d"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 140,
+      "sha256": "571df91283c11e0352f95bc9f046d752a82dad8069523406b1c2dc8564528f63"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 141,
+      "sha256": "ac714afac3b56df338d587fbd1d5a669d7ea7f49bb8a5cb7ef859e2175049742"
+    },
+    "cp094-cloth-rebind/2A-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 779,
+      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
+    },
+    "cp094-cloth-rebind/2A-registered-fabric.log": {
+      "bytes": 364,
+      "sha256": "341fe534471e1b393129a9d30fd16ef90b6e178ffaacaa2222b332479ec9ee01"
+    },
+    "cp094-cloth-rebind/2A-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/2B-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/2B-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/2B-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/2B-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/2B-evolved-rebind.log": {
+      "bytes": 54,
+      "sha256": "52d2d73615617e0ec8a9751370ef60b0e113a416dce8d89962960e729e822150"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 715,
+      "sha256": "3c4a8f4d15379c6421f814cb2faaadd09cee68884ddfa960db6f3544c2fc7d82"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 609,
+      "sha256": "aa72d4cc15ca0917e1a5512606b7b95076fdda97ca22d037ea8108951af91eb1"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 723,
+      "sha256": "cdfa340ea675fc6e0d16cb6b0b956292c15d2e6ede4b9e439b127dbca61bd22c"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3182,
+      "sha256": "8a292298a39e6b611ca38717e2c0154a34f9bcac3e52458ed303faa743a7fe8b"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 160,
+      "sha256": "8397e64a9098fccb48ed7378046019a93d2ebb65f01dc87bdeeb3969a827e6bf"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 137,
+      "sha256": "895ed70ea1201204e7c4f0c52835e1d090a3be9dee6c1060a2e3a4b516891834"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 140,
+      "sha256": "74e7781f44be20ec9a5b089a3abad8793c33604f0ac016c91d442fa1f649dc24"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 141,
+      "sha256": "199fbb34234d77bdc09ab168875b48bd2b3de3b69bfaff5d5b8cbfeec97a5311"
+    },
+    "cp094-cloth-rebind/2B-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 860,
+      "sha256": "80039069c670232484bacba26a0c4cbbf0c874f7f42c4cd9fdd240a14ee9cac4"
+    },
+    "cp094-cloth-rebind/2B-registered-fabric.log": {
+      "bytes": 364,
+      "sha256": "2e0fb004c19f05a812368601aa81825f28896e21e60d2a9d0e39c470dea10051"
+    },
+    "cp094-cloth-rebind/2B-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/3A-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/3A-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/3A-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/3A-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/3A-evolved-rebind.log": {
+      "bytes": 38,
+      "sha256": "9cec96766ff3c4ba0cb5ffe8324375f48beafe049a1417ca6d4f1d19560f2fc2"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 715,
+      "sha256": "b028cb474fda0529534b32fbff1f0c5a0424627ac228c61f74e559dcfb0e39ec"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 609,
+      "sha256": "8a6364d4a2215cabf4fc1524a648aab2a91cb724a6ed81ca415c4bf874974f98"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 723,
+      "sha256": "c3ac50d3aeed5680b1237555ac72062200e9e922c7cdee02735546e76f404bf7"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3090,
+      "sha256": "bea55713612a868cb563189b6d7619c5fe9a19cbcf8ce02912f14e6aa454b7d4"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 160,
+      "sha256": "fc1daccea6735b827ae0b8bd0a069d9c5597f1545e62c1454b89c66729925fec"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 137,
+      "sha256": "c5a6f92ee0d37f216ef807139d78e40e1bb2354d7bcbebe1b24871cf685172ef"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 140,
+      "sha256": "0a139a1a5df8ff794cd0346538482d671bdd51ac26d426c8785e9b8ea8f24b4b"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 141,
+      "sha256": "95537661a414817057f66bcf5a99ed5df193855ae7c528dc8132541d48947a97"
+    },
+    "cp094-cloth-rebind/3A-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 779,
+      "sha256": "28f8df2e15851b389a4a20730c592002de8e41b7d139137561a3cfb4b819ecc5"
+    },
+    "cp094-cloth-rebind/3A-registered-fabric.log": {
+      "bytes": 364,
+      "sha256": "0971b311f4a3bc45fd8824a426f664b384e54d6ec6de4a75fe29e9c04bebae7e"
+    },
+    "cp094-cloth-rebind/3A-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/3B-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/3B-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/3B-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/3B-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/3B-evolved-rebind.log": {
+      "bytes": 54,
+      "sha256": "52d2d73615617e0ec8a9751370ef60b0e113a416dce8d89962960e729e822150"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 715,
+      "sha256": "e9d720817c6d96af26d832ab1c255178e31810b87cc1b12493aa7d2564f97d6c"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 609,
+      "sha256": "a41a0acaca3413aab3efc890bd0bc21cfde48ba865da1fc3f5abc3a865bfe992"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 723,
+      "sha256": "80426de772a4b1f2771093e5044ec0976b85f8b5a488835283880a25ed349dea"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3182,
+      "sha256": "8a292298a39e6b611ca38717e2c0154a34f9bcac3e52458ed303faa743a7fe8b"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 160,
+      "sha256": "1a3d45bde69130323f937bb95b22e6b18bdc4cf37dd8c6a1e12b4bd6686716b2"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 137,
+      "sha256": "08aa82f26bac20c8ceaf8de7c8e4b6fdaabffa4bd2a016422a681ea10312d3eb"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 140,
+      "sha256": "47879697a4112c1e44839ac5f3f8f9b04eb5b3fcb9ae967e314e95a702a7c1b2"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 141,
+      "sha256": "df356abe53bf213ed2b9eb7a39ca2776506ac72e72287a1639bebf142f47274d"
+    },
+    "cp094-cloth-rebind/3B-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 860,
+      "sha256": "80039069c670232484bacba26a0c4cbbf0c874f7f42c4cd9fdd240a14ee9cac4"
+    },
+    "cp094-cloth-rebind/3B-registered-fabric.log": {
+      "bytes": 364,
+      "sha256": "82d0bb676d1764f08d7a12dad5609a3d58bf506c5b5196e968484a94594a2c79"
+    },
+    "cp094-cloth-rebind/3B-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/A-normal-default-ultra.log": {
+      "bytes": 1197,
+      "sha256": "d7914e305dec7475935af23f4f1d7931ae0537deccdcc8ce3a969f6069fc75e2"
+    },
+    "cp094-cloth-rebind/B-normal-default-ultra.log": {
+      "bytes": 1197,
+      "sha256": "738f8d7b4342b560e87844b23904f60e043fc3133df15f25a917616b4b2558e3"
+    },
+    "cp094-cloth-rebind/decision.json": {
+      "bytes": 3912,
+      "sha256": "ad212fc46ace66bbcd86da9eeb6391d82d679b38cddd447e141fa0e4a33e0b41"
+    },
+    "cp094-cloth-rebind/live-cloth-144.log": {
+      "bytes": 10554,
+      "sha256": "499e62fa6424092aaeafd6ea372cd4d8250751953437604b952711db402f057f"
+    },
+    "cp094-cloth-rebind/live-cloth-240.log": {
+      "bytes": 10572,
+      "sha256": "e901bf720dfa11272721166fa9c8bf3b493cb0dcccb2b8114804759544bdae7a"
+    },
+    "cp094-cloth-rebind/live-cloth-30.log": {
+      "bytes": 10529,
+      "sha256": "0113fd34bdf598e549a58322da49178c56ed52b70af19bb51378f98903b5616f"
+    },
+    "cp094-cloth-rebind/live-cloth-60.log": {
+      "bytes": 10535,
+      "sha256": "2bbf3ba9b07fcf818cbe5bf3d364ae484057c96fb55e9918f82352e852273e72"
+    },
+    "cp094-cloth-rebind/live-diff.log": {
+      "bytes": 545,
+      "sha256": "43644bc64bbd3a8b266a0f9757bb8b2438be5f108a8ba1090dcf8910423574e5"
+    },
+    "cp094-cloth-rebind/live-evolved-rebind.log": {
+      "bytes": 54,
+      "sha256": "52d2d73615617e0ec8a9751370ef60b0e113a416dce8d89962960e729e822150"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/build-fabric-support.command.json": {
+      "bytes": 613,
+      "sha256": "7d731a017996de76db2521cfa45dd1fe5099a31c5a75ac6b3fd20207fa0fefcc"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/build-inertia-witness.command.json": {
+      "bytes": 533,
+      "sha256": "876a77af35b2f93159b48188755098b188e046fefde07465dd992697ee26f6f5"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/build-oracle-probe.command.json": {
+      "bytes": 621,
+      "sha256": "4943b4a44b3cc095aece06ed141841e7ec8ea0a16067f054524345d330cf51b2"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/l162_fabric_receipt.json": {
+      "bytes": 3182,
+      "sha256": "8a292298a39e6b611ca38717e2c0154a34f9bcac3e52458ed303faa743a7fe8b"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-fabric-support-seed-1.command.json": {
+      "bytes": 162,
+      "sha256": "75b74ad5e589591e1121eff8c567e846e678730f0389f08fbc0c1efafc462d6c"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-fabric-support-seed-1.stdout": {
+      "bytes": 207,
+      "sha256": "64833cfa9568b7d8c5bb60228ab652090d79aebc4a3502f7cfd4899600a92721"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-fabric-support.command.json": {
+      "bytes": 139,
+      "sha256": "8bdf815f791f9efba8cc1dd71684c61c390f9fcb56da6011bdfd5d168129502c"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-fabric-support.stdout": {
+      "bytes": 243,
+      "sha256": "13bb0df2c223bee01ff732fc596a519eea0b2fcb6f99827e372b6633aff889ed"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-inertia-witness.command.json": {
+      "bytes": 142,
+      "sha256": "8071decafcdf067fd9fa674d453eed68e624087668fb107ea53077cef35f9733"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-inertia-witness.stdout": {
+      "bytes": 34,
+      "sha256": "24f22dfa3f5f3437c3acbc03d6fbfffb43722ef25300ef4036a25f5aeacd20b3"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-oracle-probe.command.json": {
+      "bytes": 143,
+      "sha256": "8b9b1fdfa3d44b52a5d16c2ec1a7b1a531bdf5f587d389f078ecbcf51e0965f7"
+    },
+    "cp094-cloth-rebind/live-fabric-audit/run-oracle-probe.stdout": {
+      "bytes": 860,
+      "sha256": "80039069c670232484bacba26a0c4cbbf0c874f7f42c4cd9fdd240a14ee9cac4"
+    },
+    "cp094-cloth-rebind/live-normal-default-ultra.log": {
+      "bytes": 1212,
+      "sha256": "3471b54d06579283dd5e79b4a13f95370df060b6ce00e81b5ce1fdcbb62f9ff1"
+    },
+    "cp094-cloth-rebind/live-registered-fabric.log": {
+      "bytes": 366,
+      "sha256": "dd16d85660f28770e8508c1e51deab46a5a52c7251382efb376c8cb62bdefb93"
+    },
+    "cp094-cloth-rebind/live-sweep.log": {
+      "bytes": 412,
+      "sha256": "38b3ace3a0e3e88e6cc17fa0bbcd1f662a4776927433bb75cfd74431c5d688ec"
+    },
+    "cp094-cloth-rebind/matrix.json": {
+      "bytes": 13626,
+      "sha256": "bc5de7c4e749a3260fe5d35c68967fa9026c5db23056e7309cd5df7e15912e5c"
+    },
+    "cp094-cloth-rebind/plan.json": {
+      "bytes": 1968,
+      "sha256": "81d16e41c83e56a56ffc7658fa4e864acd41c48c0366620b863eb89d1d4966ac"
+    },
+    "cp094-cloth-rebind/prepare.py": {
+      "bytes": 5408,
+      "sha256": "bf4fb84dbab6da973c5dbc7f9261d97c0aab7b0dd822215db3682302574571ab"
+    },
+    "cp094-cloth-rebind/verify-driver.log": {
+      "bytes": 3260,
+      "sha256": "e092ad25396dc1027e572eda3efaa13a71e63de34eb3a10a5273aac6ebd99c75"
+    },
+    "cp094-cloth-rebind/verify.py": {
+      "bytes": 5089,
+      "sha256": "9b469d2adface8acf6aaa33458f5e6dab281637100e783c8d595158f2b343bfa"
+    },
+    "cp094-freeze-inputs.json": {
+      "bytes": 1148,
+      "sha256": "8a5765bed03105f8bc99bb4af350bfda3dcaea7802caef53d8b71cac14e4a54e"
+    },
+    "cp094-original-pet-offers/independent-costs.json": {
+      "bytes": 16313,
+      "sha256": "7007b8cbb2606c092e10875a80803036ad3566ce889414e1fc640eb4c6a10f3b"
+    },
+    "cp094-original-pet-offers/independent.py": {
+      "bytes": 3527,
+      "sha256": "890c314791ef7a029b9398ae1388de41dea48d75bbcdfc6cb760923203edb27c"
+    },
+    "cp094-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "4be3afb8038817f5607cdcea03a927706be98a10b0dd0a1e24711956772fbdc1"
+    },
+    "cp094-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "2d7c54639746dd72967b265f1a3f65c5b0197ee8ffb7dc909d73aeb15d3ab5e7"
+    },
+    "cp094-pet-state/1A-SQL.log": {
+      "bytes": 318,
+      "sha256": "e4905799c149e2b62747a2fe5632b9b128842be4659cfb60fe51b9132ca70c32"
+    },
+    "cp094-pet-state/1A-adopt.log": {
+      "bytes": 1214,
+      "sha256": "2d0393713be63b42c8f8994bbc9b3849f9ea2685bf3882ed02305915ee030555"
+    },
+    "cp094-pet-state/1B-SQL.log": {
+      "bytes": 320,
+      "sha256": "7b383ee895c973bf6c4d4899854a55a6963bee2c038a00a84e3b3a87a55ce9bd"
+    },
+    "cp094-pet-state/1B-adopt.log": {
+      "bytes": 1956,
+      "sha256": "13a1a97922130af3338892f89591ba213e47f56903dffe27cb974950fde528d9"
+    },
+    "cp094-pet-state/2A-SQL.log": {
+      "bytes": 318,
+      "sha256": "1140d73eb0079ddf8f891a1139dea6ce8815b521b3811902e821cb628667b9bc"
+    },
+    "cp094-pet-state/2A-adopt.log": {
+      "bytes": 1217,
+      "sha256": "cd30984a578bba203be6265430cb490e87bae86d9ba0a0c3ed45954f95fbf11c"
+    },
+    "cp094-pet-state/2B-SQL.log": {
+      "bytes": 320,
+      "sha256": "c053b4ecbd5e052a3c94e438bda7d2b06f7cca06da1b80412f649c63cfd4323d"
+    },
+    "cp094-pet-state/2B-adopt.log": {
+      "bytes": 1959,
+      "sha256": "8888df6d357b51a8000231b28894e9cc68d43b83479a2ddf0ff1f79d736c833f"
+    },
+    "cp094-pet-state/3A-SQL.log": {
+      "bytes": 318,
+      "sha256": "cfbc1ee7d7c88d4f37b42dd039e138c10ec11b4cf5703193af386f9265c35500"
+    },
+    "cp094-pet-state/3A-adopt.log": {
+      "bytes": 1214,
+      "sha256": "f5ec219ae7c7e4d41fe2c228eda7d3ebfa6e14c5a4a61b3040ef1cbe88e46183"
+    },
+    "cp094-pet-state/3B-SQL.log": {
+      "bytes": 320,
+      "sha256": "8600f0999ce5e24186998db4d950680aae78954f9f9da6179712999de386dd88"
+    },
+    "cp094-pet-state/3B-adopt.log": {
+      "bytes": 1957,
+      "sha256": "de881c9ae29eb47dd34c773a691b558e87d78261b80155f4a24124b981547737"
+    },
+    "cp094-pet-state/A-PetAndServantLifecycleRegression.log": {
+      "bytes": 949,
+      "sha256": "e0fcc72f23e12995ed220b46780ef2847e69c102ca27a19cc922e3c41b488775"
+    },
+    "cp094-pet-state/A-PetAutoFeedRegression.log": {
+      "bytes": 1446,
+      "sha256": "4fbb0b9f7aad0eef7a6453256d72c0b8a0228efad6bdb262dfe14cd24e386e22"
+    },
+    "cp094-pet-state/A-PetExpeditionMutexRegression.log": {
+      "bytes": 299,
+      "sha256": "4130b9471a69b14e2bf9d178a050f9909a03a1dff7dd4737c2f1dc24e88f1367"
+    },
+    "cp094-pet-state/A-ServantRideRouteExclusionRegression.log": {
+      "bytes": 476,
+      "sha256": "a1a2f7958caa5decad13bf1863a0585097f170a040dc5b36c469aabae2edca4e"
+    },
+    "cp094-pet-state/B-PetAndServantLifecycleRegression.log": {
+      "bytes": 953,
+      "sha256": "1312b8d5deb9a5c480b48128f8694662fa4fefee22394c723c562674b439735b"
+    },
+    "cp094-pet-state/B-PetAutoFeedRegression.log": {
+      "bytes": 1444,
+      "sha256": "6f6ac2a50d57d9877986b59416c1e1b8c2b9e7b37b9abbdbf4d79cb7c9f2026c"
+    },
+    "cp094-pet-state/B-PetExpeditionMutexRegression.log": {
+      "bytes": 298,
+      "sha256": "65695f1ca1edaaf14394179a6392a11abe66ec3dab7d3640d4bdec63c59a6bb4"
+    },
+    "cp094-pet-state/B-ServantRideRouteExclusionRegression.log": {
+      "bytes": 475,
+      "sha256": "c13eb21b2fc215c4dd08841f77ea6a7b9fd603654d40d3c3aa015a7d605a7387"
+    },
+    "cp094-pet-state/PetReservationCases.java": {
+      "bytes": 4333,
+      "sha256": "77ef9883f7872a9e4e82badcaf0f261af3d691e7a8eed624e971542338a321ae"
+    },
+    "cp094-pet-state/build-driver.log": {
+      "bytes": 1517,
+      "sha256": "7bdedee5c373a632b8c769f81d7f19406de663f2c573ce0482c19a8f24ec0f02"
+    },
+    "cp094-pet-state/build.json": {
+      "bytes": 1644,
+      "sha256": "39b45a1c93268ab2e769339cf76adf459beac17be423d573ee727d6019da431c"
+    },
+    "cp094-pet-state/build.py": {
+      "bytes": 2570,
+      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
+    },
+    "cp094-pet-state/decision.json": {
+      "bytes": 3508,
+      "sha256": "68d20c916b09ebe087ca336a5e90dd887a120c40d6c8a07f4a7bf2c309888521"
+    },
+    "cp094-pet-state/final-normal-build.log": {
+      "bytes": 109,
+      "sha256": "5e5a52a840b4a5074d019c7fa5a90eac1f102515277daf5e902b806889f7ab1a"
+    },
+    "cp094-pet-state/matrix.json": {
+      "bytes": 7327,
+      "sha256": "ac788f1d37ed8bd75b8c5fb45d0076af29eece4458a7cf29e95635edd3f3c8a6"
+    },
+    "cp094-pet-state/normal-build.log": {
+      "bytes": 144,
+      "sha256": "b2bf446ae69d57f5f242b3be82198dd70e8cbff76f1ae0cfc8d7a370aae7a815"
+    },
+    "cp094-pet-state/prepare.py": {
+      "bytes": 7520,
+      "sha256": "b876533a26d7a4975b6ceb22da5a4a0defc4494c9014d77a17be0fc18a5b8739"
+    },
+    "cp094-pet-state/production-plan.json": {
+      "bytes": 1740,
+      "sha256": "49f450a0ce15f04aee53601ca728e82a666d8e307040173111540ddf0a1cd567"
+    },
+    "cp094-pet-state/real-PetAndServantLifecycleRegression.log": {
+      "bytes": 952,
+      "sha256": "028367926f59be852e1bef8591dab26a7c816edd7553b8e0249babd0aa05d777"
+    },
+    "cp094-pet-state/real-PetAutoFeedRegression.log": {
+      "bytes": 1444,
+      "sha256": "364daeb76d6987d48a2ba14038cd39e82bd3432dbca0f105336c43633fe8a754"
+    },
+    "cp094-pet-state/real-PetExpeditionMutexRegression.log": {
+      "bytes": 299,
+      "sha256": "8473899e9ae0ba70d34e8a225b3eb4af1ec0a478b43c1f988c1543a721b0555e"
+    },
+    "cp094-pet-state/real-SQL.log": {
+      "bytes": 320,
+      "sha256": "c572b3c2f674638f07fbd7a6bb036ab0557af55a693548a7e56fdc8dd586ac08"
+    },
+    "cp094-pet-state/real-ServantRideRouteExclusionRegression.log": {
+      "bytes": 476,
+      "sha256": "566e1bc618e437d11c2d03a746f7beff275b4c1ecea9a6f5b00093800945537b"
+    },
+    "cp094-pet-state/real-adopt.log": {
+      "bytes": 1952,
+      "sha256": "3d21d813e51ea88b848d4d08f4c3f873755b4c02c8892915338afb2031546875"
+    },
+    "cp094-pet-state/verify-driver.log": {
+      "bytes": 3009,
+      "sha256": "14d89940e4b36286cd0273aa73a1199161ebf90985bfc12056def62e9eb2ef09"
+    },
+    "cp094-pet-state/verify.py": {
+      "bytes": 4735,
+      "sha256": "c89977df921125397ca8c707f0dff9170909a812f1935182e917d8852a60eea2"
+    },
+    "cp094-pet-state/working-git-check.log": {
+      "bytes": 511,
+      "sha256": "b7f1901647ac1b5380a6a129286676ca2004adf0beab6f86f39ee9ad1aad91a1"
     }
   }
 }

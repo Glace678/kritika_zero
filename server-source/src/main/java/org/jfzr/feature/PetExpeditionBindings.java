@@ -4,14 +4,16 @@
  * 【修改指南】改匹配规则时核对序列为零的图鉴宠物、正常收队后的名单与点查。 */
 package org.jfzr.feature;
 
+import static org.jfzr.economy.TradeModels.tableExists;
+
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 
-record PetExpeditionBindings(String withoutName, String withName) {
-  private static final PetExpeditionBindings NONE = new PetExpeditionBindings("0", "0");
+record PetExpeditionBindings(String withoutName, String withName, String activeClause) {
+  private static final PetExpeditionBindings NONE = new PetExpeditionBindings("0", "0", "");
   private static final String SERIAL = "b.pet_serial > 0 AND b.pet_serial = p.pet_serial";
 
   static PetExpeditionBindings read(Connection connection) throws SQLException {
@@ -41,7 +43,34 @@ record PetExpeditionBindings(String withoutName, String withName) {
       }
       named = SERIAL + " OR (" + fallback + ")";
     }
-    return new PetExpeditionBindings(exists(plain, active), exists(named, active));
+    return new PetExpeditionBindings(exists(plain, active), exists(named, active), active);
+  }
+
+  static boolean bySerial(Connection connection, long serial) throws SQLException {
+    PetExpeditionBindings bindings = read(connection);
+    if (bindings == NONE) {
+      return false;
+    }
+    if (tableExists(connection, "p19_pet_instance")) {
+      try (var stmt = connection.prepareStatement(
+          "SELECT character_id, pet_id FROM p19_pet_instance WHERE pet_serial=?")) {
+        stmt.setLong(1, serial);
+        try (var row = stmt.executeQuery()) {
+          if (row.next()) {
+            return bindings.contains(connection, row.getLong(1), row.getString(2), serial);
+          }
+        }
+      }
+    }
+    // Expired or removed pets can still have history. Only active rows reserve a serial.
+    String sql = "SELECT 1 FROM p9_explore_pet_binding b WHERE b.pet_serial=?" + bindings.activeClause
+        + " LIMIT 1";
+    try (var stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, serial);
+      try (var row = stmt.executeQuery()) {
+        return row.next();
+      }
+    }
   }
 
   private static String nameOwner(Set<String> fields) {
