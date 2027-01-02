@@ -427,7 +427,7 @@ public final class AuctionEscrow {
         "背包已满，已将取消挂牌的材料退回至邮件。",
         0, 0L, 0L, AUCTION_SENDER, "AUCTION", stock.toSpec(uid, units));
     require(mailId > 0);
-    StockIdentity.verify(connection, uid, 0);
+    StockIdentity.verify(connection, uid, 1);
     return "escrow:mail:" + owner + ":" + mailId;
   }
 
