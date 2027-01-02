@@ -61,6 +61,7 @@ public final class BaseStatusProgressionRegression {
         verifyNonOwnerAndMalformedRejected(db, session);
         verifyNonEquipmentEquippedAndExpiredRejected(db, session);
         verifyOnlineEnvelopeRoundTripAndRejection(db);
+        verifyOnlineTownAliveGate(db);
         verifyMalformedAndOverflowXmlFailClosed(db, session, tempRoot.resolve("MalformedResource"), resourceRoot);
         verifyExpiredAndInvalidMaterialOrStoneRejected(db, session);
         verifyInventorySyncOverridesAnd60812Push(tempRoot.resolve("SyncRun"), resourceRoot);
@@ -715,6 +716,8 @@ public final class BaseStatusProgressionRegression {
       session.accountId(acctId);
       session.selectCharacter(role);
       session.playerSerial(syncCharId);
+      session.villageEntry(true);
+      session.combatPlayerHp(100.0);
       context.sessions().claimAccountOwnership(session);
 
       // 1) Direct overrides check for multi-stack deduction (2 slots: tab=1 slot=4 depleted + tab=1 slot=5 decremented)
@@ -1097,6 +1100,94 @@ public final class BaseStatusProgressionRegression {
     check(asInt(reply.get("Result")) == 1, label + " must fail-closed with Result=1");
   }
 
+  private static void verifyOnlineTownAliveGate(Database db) throws Exception {
+    exec(db, "DELETE FROM p12_base_status_state WHERE instance_id = 5027");
+    exec(db, "DELETE FROM equipment_instance_status WHERE instance_id = 5027");
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5002");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5003");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5004");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session online = makeOnlineSession(CHAR_ID, "tester", channel);
+      byte[] incSigned = signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 27));
+      byte[] ovrSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 27, 1, 2));
+      byte[] chgSigned = signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 27, "AGI"));
+
+      assertTownAliveGateRejected(db, online, incSigned, ovrSigned, chgSigned, false, 100.0, "dungeon alive");
+      assertTownAliveGateRejected(db, online, incSigned, ovrSigned, chgSigned, false, 0.0, "dungeon dead");
+      assertTownAliveGateRejected(db, online, incSigned, ovrSigned, chgSigned, true, 0.0, "town dead");
+      assertTownAliveGateRejected(db, online, incSigned, ovrSigned, chgSigned, true, -1.0, "town default hp");
+      assertTownAliveGateRejected(db, online, incSigned, ovrSigned, chgSigned, true, Double.NaN, "town NaN hp");
+      assertTownAliveGateRejected(db, online, incSigned, ovrSigned, chgSigned, true, Double.POSITIVE_INFINITY, "town +Inf hp");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      assertDirectTownAliveRejected(dao, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incSigned);
+      assertDirectTownAliveRejected(dao, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSigned);
+      assertDirectTownAliveRejected(dao, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgSigned);
+
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      Map<String, Object> incOk = dispatchDecode(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incSigned);
+      check(asInt(incOk.get("Result")) == 0, "Town-alive online 0x3028 must succeed");
+      Map<String, Object> ovrOk = dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSigned);
+      check(asInt(ovrOk.get("Result")) == 0, "Town-alive online 0x3161 must succeed");
+      Map<String, Object> chgOk = dispatchDecode(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgSigned);
+      check(asInt(chgOk.get("Result")) == 0, "Town-alive online 0xEF6B must succeed");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertTownAliveGateRejected(
+      Database db,
+      Session online,
+      byte[] incSigned,
+      byte[] ovrSigned,
+      byte[] chgSigned,
+      boolean villageEntry,
+      double hp,
+      String label)
+      throws Exception {
+    online.villageEntry(villageEntry);
+    online.combatPlayerHp(hp);
+    assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incSigned, "0x3028 " + label);
+    assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSigned, "0x3161 " + label);
+    assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgSigned, "0xEF6B " + label);
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == 50000L,
+        "Rejected " + label + " must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == 10L,
+        "Rejected " + label + " must not deduct increase material");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == 10L,
+        "Rejected " + label + " must not deduct change material");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == 10L,
+        "Rejected " + label + " must not deduct override stone");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_base_status_state WHERE instance_id = 5027") == 0L,
+        "Rejected " + label + " must not write p12_base_status_state");
+    check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5027") == 0L,
+        "Rejected " + label + " must not write equipment_instance_status");
+  }
+
+  private static void assertDirectTownAliveRejected(
+      P12WaveStateDao dao, Session online, int opcode, byte[] signedPayload) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    Packet packet = new Packet(opcode, signedPayload);
+    if (opcode == P12InventoryTransformService.OP_INCREASE_BASE_STATUS) {
+      BaseStatusProgressionService.handleIncrease(dao, CHAR_ID, online, packet, overrides);
+    } else if (opcode == P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS) {
+      BaseStatusProgressionService.handleOverride(dao, CHAR_ID, online, packet, overrides);
+    } else {
+      BaseStatusProgressionService.handleChange(dao, CHAR_ID, online, packet, overrides);
+    }
+    check(Integer.valueOf(1).equals(overrides.get("Result")),
+        "Direct non-alive call for 0x" + Integer.toHexString(opcode) + " must return Result=1");
+    check(!overrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "Direct non-alive call must omit STOCK_GOLD_SYNC_KEY");
+    check(!overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "Direct non-alive call must omit STOCK_INVENTORY_SYNC_KEY");
+  }
+
   private static void writeXmlFixtures(Path resourceRoot) throws Exception {
     Path itemUpper = resourceRoot.resolve("Common/Database/Item");
     Path itemLower = resourceRoot.resolve("Common/Database/item");
@@ -1386,6 +1477,8 @@ public final class BaseStatusProgressionRegression {
     session.characterId(characterId);
     session.playerSerial(characterId);
     session.account(account);
+    session.villageEntry(true);
+    session.combatPlayerHp(100.0);
     return session;
   }
 
@@ -1534,6 +1627,8 @@ public final class BaseStatusProgressionRegression {
         online.characterId(CHAR_ID);
         online.playerSerial(CHAR_ID);
         online.account("tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
 
         // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4)
         drainPackets(channel);

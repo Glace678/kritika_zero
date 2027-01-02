@@ -72,6 +72,7 @@ public final class EquipSlotUnlockRegression {
       verifyStockUnlockLifecycle(dbPath, resourceDir, emptyResourceDir);
       verifyProductionResourceRootFallbacks(tempDir, emptyResourceDir);
       verifyLiveSessionEnvelopeEnforcement(tempDir, resourceDir);
+      verifyLiveSessionTownAliveGate(tempDir, resourceDir);
       verifyLiveSessionMissingTablesFailClosed(isolatedDbPath);
       verifyInventorySlotSyncAndWire60812(tempDir.resolve("sync-unlock.db"), resourceDir);
       System.out.println(
@@ -478,6 +479,83 @@ public final class EquipSlotUnlockRegression {
     }
   }
 
+  private static void verifyLiveSessionTownAliveGate(Path tempDir, Path resourceDir)
+      throws Exception {
+    clearResourceProperties();
+    System.setProperty(EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP, resourceDir.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Path gateDbPath = tempDir.resolve("live-town-alive.db");
+    try (Database db = new Database(gateDbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE game_character SET gold = 200000 WHERE id = " + CHAR_ID);
+        Session liveSession = makeSession(CHAR_ID, channel);
+        byte[] rawPayload = encodeUnlockBody(0, 20);
+        int seq = 1;
+        assertLiveUnlockRejectedState(db, engine, liveSession, rawPayload, seq++, false, 100.0, "dungeon alive");
+        assertLiveUnlockRejectedState(db, engine, liveSession, rawPayload, seq++, false, 0.0, "dungeon dead");
+        assertLiveUnlockRejectedState(db, engine, liveSession, rawPayload, seq++, true, 0.0, "town dead");
+        assertLiveUnlockRejectedState(db, engine, liveSession, rawPayload, seq++, true, -1.0, "town default hp");
+        assertLiveUnlockRejectedState(db, engine, liveSession, rawPayload, seq++, true, Double.NaN, "town NaN hp");
+        assertLiveUnlockRejectedState(
+            db, engine, liveSession, rawPayload, seq++, true, Double.POSITIVE_INFINITY, "town +Inf hp");
+
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Map<String, Object> directOverrides = new LinkedHashMap<>();
+        byte[] directEnv = wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, rawPayload, seq++);
+        EquipSlotUnlockService.handleUnlockEquipSlot(
+            dao, CHAR_ID, liveSession, new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, directEnv), directOverrides);
+        check(Integer.valueOf(1).equals(directOverrides.get("Result")), "Direct non-alive unlock must return Result=1");
+        check(!directOverrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+            "Rejected town-alive unlock must omit STOCK_GOLD_SYNC_KEY");
+        check(!directOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "Rejected town-alive unlock must omit STOCK_INVENTORY_SYNC_KEY");
+
+        liveSession.villageEntry(true);
+        liveSession.combatPlayerHp(100.0);
+        byte[] okEnv = wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, rawPayload, seq);
+        Map<String, Object> okReply = sendRawUnlock(db, engine, liveSession, okEnv);
+        check(intField(okReply, "Result") == 0, "Town-alive online 0x5722 must succeed");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 150000L,
+            "Town-alive online 0x5722 must deduct 50000 gold");
+        check(countTickets(db, CHAR_ID, BELT_TICKET) == 0, "Town-alive online 0x5722 must deduct tickets");
+        check(countUnlocks(db, CHAR_ID, "BELT") == 1, "Town-alive online 0x5722 must persist unlock");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertLiveUnlockRejectedState(
+      Database db,
+      SqliteWriteBatchEngine engine,
+      Session liveSession,
+      byte[] rawPayload,
+      int seq,
+      boolean villageEntry,
+      double hp,
+      String label)
+      throws Exception {
+    liveSession.villageEntry(villageEntry);
+    liveSession.combatPlayerHp(hp);
+    byte[] envelope =
+        wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, rawPayload, seq);
+    Map<String, Object> reply = sendRawUnlock(db, engine, liveSession, envelope);
+    check(intField(reply, "Result") == 1, "Online 0x5722 must fail-closed in " + label);
+    check(
+        queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 200000L,
+        "Rejected 0x5722 in " + label + " must not deduct gold");
+    check(
+        countTickets(db, CHAR_ID, BELT_TICKET) == 2,
+        "Rejected 0x5722 in " + label + " must not deduct tickets");
+    check(
+        countUnlocks(db, CHAR_ID, "BELT") == 0,
+        "Rejected 0x5722 in " + label + " must not insert unlock");
+  }
+
   private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceDir)
       throws Exception {
     writeExternalCostConfig(resourceDir);
@@ -503,6 +581,8 @@ public final class EquipSlotUnlockRegression {
         Session online = new Session("unlock-online-" + CHAR_ID, channel, Stage.GAME);
         online.characterId(CHAR_ID);
         online.account("unlock_tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
 
         // 1. BELT consumes 2 tickets across 2 stacks (slot 10 & slot 11, both depleted -> 2 empty 60812)
         drainPackets(channel);
@@ -846,6 +926,10 @@ public final class EquipSlotUnlockRegression {
     Session session = new Session("unlock-test-" + characterId, channel, null);
     session.characterId(characterId);
     session.account("unlock_tester");
+    if (channel != null) {
+      session.villageEntry(true);
+      session.combatPlayerHp(100.0);
+    }
     return session;
   }
 
