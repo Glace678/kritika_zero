@@ -5,12 +5,12 @@
 
 package org.jfzr.expansion.l020;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.util.TextSanitizer;
 
 public final class L020GuildPushCodec {
   public static final int OP_MY_GUILD_INFO_CHANGED = 0x3C05;
@@ -202,10 +202,6 @@ public final class L020GuildPushCodec {
     if (raw[nulOffset] != 0 || raw[nulOffset + 1] != 0) {
       throw new IllegalArgumentException("Unterminated wide string for " + fieldName);
     }
-    String text = new String(raw, 0, nulOffset, StandardCharsets.UTF_16LE);
-    if (text.indexOf('\0') >= 0) {
-      throw new IllegalArgumentException("Embedded NUL in wide string for " + fieldName);
-    }
-    return text;
+    return TextSanitizer.decodeStrictUtf16Le(raw, 0, nulOffset);
   }
 }

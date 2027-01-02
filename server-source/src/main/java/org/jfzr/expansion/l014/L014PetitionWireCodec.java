@@ -4,11 +4,13 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改字段顺序、长度上限或 Opcode 映射后必须运行 L014PetitionCodecTest。
 package org.jfzr.expansion.l014;
 
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.util.TextSanitizer;
 
 /**
  * Dual-opcode wire codec for PetitionSystem::RequestSendPetition.
@@ -49,6 +51,7 @@ public final class L014PetitionWireCodec {
     CONTENT_TOO_LONG,
     UNTERMINATED_STRING,
     EMBEDDED_NUL,
+    MALFORMED_UTF16,
     TRAILING_BYTES
   }
 
@@ -245,12 +248,16 @@ public final class L014PetitionWireCodec {
       throw new DecodeException(
           DecodeError.UNTERMINATED_STRING, "Missing UTF-16LE NUL terminator for " + fieldName);
     }
-    String text = new String(raw, 0, byteLen - 2, StandardCharsets.UTF_16LE);
-    if (text.indexOf('\0') >= 0) {
+    try {
+      return TextSanitizer.decodeStrictUtf16Le(raw, 0, byteLen - 2);
+    } catch (IllegalArgumentException ex) {
+      if (ex.getCause() instanceof CharacterCodingException) {
+        throw new DecodeException(
+            DecodeError.MALFORMED_UTF16, "Malformed UTF-16LE sequence in " + fieldName, ex);
+      }
       throw new DecodeException(
-          DecodeError.EMBEDDED_NUL, "Embedded NUL character in " + fieldName);
+          DecodeError.EMBEDDED_NUL, "Embedded NUL character in " + fieldName, ex);
     }
-    return text;
   }
 
   private static void writeWideString(PacketWriter writer, String text) {

@@ -6,7 +6,6 @@
 
 package org.jfzr.expansion.l020;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -18,6 +17,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.util.TextSanitizer;
 
 /**
  * Byte-exact S2C wire codec for the 6 L020 title and collection opcodes defined in
@@ -244,7 +244,7 @@ public final class L020TitleCollectionCodec {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       throw new IllegalArgumentException("Unterminated wide string");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    return TextSanitizer.decodeStrictUtf16Le(raw, 0, raw.length - 2);
   }
 
   private static void writeWstrArray(PacketWriter writer, int tag16, List<String> items) {

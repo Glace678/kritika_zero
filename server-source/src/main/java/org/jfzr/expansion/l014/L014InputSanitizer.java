@@ -6,15 +6,20 @@
 package org.jfzr.expansion.l014;
 
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.util.TextSanitizer;
 
 /** Stateless input sanitizer and CSV/JSON injection guard for L014 GM petition workbench. */
 public final class L014InputSanitizer {
   public static final int MAX_RESOLUTION_NOTE_LENGTH = 500;
   public static final int MAX_DISPLAY_TEXT_LENGTH = 2000;
+  private static final int MAX_UTF8_BYTES_PER_UNIT = 3;
 
   private L014InputSanitizer() {}
 
-  /** Strips ISO control characters, trims whitespace, and bounds length without splitting surrogates. */
+  /**
+   * Strips disallowed code points (controls, FORMAT/BiDi, lone surrogates, noncharacters), trims
+   * whitespace, and bounds UTF-16 and UTF-8 lengths without splitting surrogates.
+   */
   public static String sanitizeText(String raw, int maxLength) {
     if (raw == null || raw.isEmpty() || maxLength <= 0) {
       return "";
@@ -22,42 +27,45 @@ public final class L014InputSanitizer {
     StringBuilder out = new StringBuilder(Math.min(raw.length(), maxLength));
     for (int i = 0; i < raw.length(); ) {
       int cp = raw.codePointAt(i);
-      int charCount = Character.charCount(cp);
-      i += charCount;
-      if (Character.isISOControl(cp)) {
+      i += Character.charCount(cp);
+      if (TextSanitizer.isDisallowedCodePoint(cp)) {
         continue;
       }
       out.appendCodePoint(cp);
     }
-    return boundUtf16(out.toString().trim(), maxLength);
+    return boundText(out.toString().strip(), maxLength, maxUtf8Bytes(maxLength));
   }
 
-  /** Strictly validates a GM resolution note: non-blank, no ISO control chars, within maxLength. */
+  /**
+   * Strictly validates a GM resolution note: non-blank, no disallowed code points, within UTF-16
+   * and UTF-8 limits.
+   */
   public static String validateResolutionNote(String raw, int maxLength) {
     if (raw == null || maxLength <= 0) {
       throw new IllegalArgumentException("Resolution note is required");
     }
     if (hasControlChars(raw)) {
-      throw new IllegalArgumentException("Resolution note contains control characters");
+      throw new IllegalArgumentException("Resolution note contains disallowed characters");
     }
-    String trimmed = raw.trim();
+    String trimmed = raw.strip();
     if (trimmed.isEmpty()) {
       throw new IllegalArgumentException("Resolution note must not be blank");
     }
     if (trimmed.length() > maxLength) {
       throw new IllegalArgumentException("Resolution note exceeds max length: " + maxLength);
     }
+    int maxBytes = maxUtf8Bytes(maxLength);
+    if (TextSanitizer.utf8Length(trimmed) > maxBytes) {
+      throw new IllegalArgumentException("Resolution note exceeds max UTF-8 bytes: " + maxBytes);
+    }
     return trimmed;
   }
 
   public static boolean hasControlChars(String value) {
-    if (value == null) {
-      return false;
-    }
-    return value.codePoints().anyMatch(Character::isISOControl);
+    return TextSanitizer.hasDisallowedCodePoint(value);
   }
 
-  /** Neutralizes spreadsheet formula prefixes (=, +, -, @) with leading apostrophe and applies RFC 4180 quoting. */
+  /** Neutralizes spreadsheet formula prefixes (=, +, -, @, TAB, CR) with leading apostrophe and applies RFC 4180 quoting. */
   public static String escapeCsvCell(String raw) {
     String clean = sanitizeText(raw, MAX_DISPLAY_TEXT_LENGTH);
     String safe = isFormulaPrefix(clean) ? "'" + clean : clean;
@@ -82,17 +90,46 @@ public final class L014InputSanitizer {
       return false;
     }
     char first = text.charAt(0);
-    return first == '=' || first == '+' || first == '-' || first == '@';
+    return first == '='
+        || first == '+'
+        || first == '-'
+        || first == '@'
+        || first == '\t'
+        || first == '\r';
   }
 
-  private static String boundUtf16(String text, int maxLength) {
-    if (text.length() <= maxLength) {
+  private static int maxUtf8Bytes(int maxLength) {
+    long bytes = (long) maxLength * MAX_UTF8_BYTES_PER_UNIT;
+    return (int) Math.min(Integer.MAX_VALUE, bytes);
+  }
+
+  private static String boundText(String text, int maxLength, int maxUtf8Bytes) {
+    if (text.length() <= maxLength && TextSanitizer.utf8Length(text) <= maxUtf8Bytes) {
       return text;
     }
-    int end = maxLength;
-    if (end > 0 && Character.isSurrogatePair(text.charAt(end - 1), text.charAt(end))) {
-      end--;
+    StringBuilder bounded = new StringBuilder(Math.min(text.length(), maxLength));
+    int utf8Bytes = 0;
+    for (int i = 0; i < text.length(); ) {
+      int cp = text.codePointAt(i);
+      int charCount = Character.charCount(cp);
+      int cpBytes = utf8BytesOf(cp);
+      if (bounded.length() + charCount > maxLength || utf8Bytes + cpBytes > maxUtf8Bytes) {
+        break;
+      }
+      bounded.appendCodePoint(cp);
+      utf8Bytes += cpBytes;
+      i += charCount;
     }
-    return text.substring(0, end);
+    return bounded.toString();
+  }
+
+  private static int utf8BytesOf(int cp) {
+    if (cp <= 0x7F) {
+      return 1;
+    }
+    if (cp <= 0x7FF) {
+      return 2;
+    }
+    return cp <= 0xFFFF ? 3 : 4;
   }
 }
