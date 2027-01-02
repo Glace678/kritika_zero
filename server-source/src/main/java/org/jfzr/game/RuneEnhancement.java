@@ -19,7 +19,6 @@ import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
 import org.jfzr.economy.EconomyTransaction;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -76,7 +75,7 @@ final class RuneEnhancement {
     int legacyMisses = EnhanceInventoryWrites.readMisses(conn, target.item(), owner);
     boolean useJournal = UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn);
     int misses = useJournal
-        ? readPriorMisses(conn, owner, target.item(), curEnh, legacyMisses)
+        ? EnhancementJournal.reconcilePrior(conn, owner, target.item(), curEnh, legacyMisses)
         : legacyMisses;
     var roll = EnhanceService.rollEnhanceOutcome(conn, soloEnabled, useJournal, curEnh, misses, selection.bonusBps(), rng);
     var outcome = EnhanceService.settleOutcome(
@@ -87,9 +86,6 @@ final class RuneEnhancement {
     EnhancementJournal journal = useJournal
         ? openJournal(conn, owner, target.item(), stone, stoneId, consumed)
         : null;
-    if (journal != null) {
-      journal.prior(curEnh, legacyMisses);
-    }
     commitWrites(
         conn, owner, target, stone, consumed, fee,
         outcome.nextLevel(), outcome.blessing(), outcome.legacyBlessing(), journal);
@@ -124,30 +120,6 @@ final class RuneEnhancement {
         }
       }
       return out;
-    }
-  }
-
-  private static int readPriorMisses(
-      Connection conn, long owner, long targetId, int curEnh, int legacyMisses) throws SQLException {
-    if (!TradeModels.tableExists(conn, "economy_enhance_pity")) {
-      if (legacyMisses < 0 || legacyMisses > 10) {
-        throw new IllegalArgumentException("Inconsistent pity progress");
-      }
-      return legacyMisses;
-    }
-    long gearUid = StockIdentity.owned(conn, owner, targetId);
-    String sql = "SELECT misses FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, targetId);
-      ps.setLong(2, gearUid);
-      ps.setInt(3, curEnh);
-      try (ResultSet rs = ps.executeQuery()) {
-        long value = rs.next() ? rs.getLong(1) : legacyMisses;
-        if (value < 0 || value > 100 || Math.min(value, 10) != legacyMisses) {
-          throw new IllegalArgumentException("Inconsistent pity progress");
-        }
-        return (int) value;
-      }
     }
   }
 
