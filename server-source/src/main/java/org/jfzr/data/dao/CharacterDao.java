@@ -599,7 +599,7 @@ public final class CharacterDao {
     try {
       List<ExpiredRow> expired = findExpiredRows(connection, login, now);
       int deleted =
-          expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired, now.toString());
+          expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired);
       tx.execute("COMMIT");
       return deleted;
     } catch (Exception | Error failure) {
@@ -630,7 +630,7 @@ public final class CharacterDao {
   }
 
   private int deleteExpiredRows(
-      Connection connection, Statement tx, String login, List<ExpiredRow> expired, String nowText)
+      Connection connection, Statement tx, String login, List<ExpiredRow> expired)
       throws java.sql.SQLException {
     String sql = "DELETE FROM game_character WHERE id = ? AND account_id = ? AND delete_at = ?";
     int deleted = 0;
@@ -645,7 +645,7 @@ public final class CharacterDao {
               nonMailEscrows);
           continue;
         }
-        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete, nowText);
+        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete);
       }
     }
     return deleted;
@@ -656,20 +656,18 @@ public final class CharacterDao {
       Statement tx,
       String login,
       ExpiredRow row,
-      PreparedStatement delete,
-      String nowText)
+      PreparedStatement delete)
       throws java.sql.SQLException {
     tx.execute("SAVEPOINT sp_purge_char");
+    int removed;
     try {
       if (TradeModels.tableExists(connection, "track2_mail")) {
         MailService.returnUnclaimedPlayerMailForCharacter(connection, row.id());
       }
       delete.setLong(1, row.id());
       delete.setLong(2, row.accountId());
-      delete.setString(3, nowText);
-      int removed = delete.executeUpdate();
-      tx.execute("RELEASE SAVEPOINT sp_purge_char");
-      return removed;
+      delete.setString(3, row.deleteAt());
+      removed = delete.executeUpdate();
     } catch (java.sql.SQLException rowFailure) {
       rollbackSavepointQuietly(tx, rowFailure);
       log.error(
@@ -679,6 +677,18 @@ public final class CharacterDao {
           rowFailure);
       return 0;
     }
+    if (removed != 1) {
+      log.warn(
+          "到期角色物理删除命中行数异常，已回滚退信清算：账号='{}' characterId={} removed={}",
+          login,
+          row.id(),
+          removed);
+      tx.execute("ROLLBACK TO SAVEPOINT sp_purge_char");
+      tx.execute("RELEASE SAVEPOINT sp_purge_char");
+      return 0;
+    }
+    tx.execute("RELEASE SAVEPOINT sp_purge_char");
+    return 1;
   }
 
   private static void rollbackSavepointQuietly(Statement tx, Throwable primary) {

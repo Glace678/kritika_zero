@@ -15,6 +15,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.economy.MailService;
 
 public final class L130CharacterAndWaveDaoTest {
   private L130CharacterAndWaveDaoTest() {}
@@ -29,8 +30,9 @@ public final class L130CharacterAndWaveDaoTest {
       checkCreateLongContracts(mainDb, missingTableDb);
       checkWaveUpdateAnonymityContracts(mainDb, minimalAnonDb);
       checkWholeMinuteBoundaryComplementarity(mainDb);
+      checkZeroRowDeleteSavepointRollback(mainDb);
       System.out.println(
-          "L130_CHARACTER_AND_WAVE_DAO_OK: updateGender, create(long), updateAnonymity, whole-minute-boundary");
+          "L130_CHARACTER_AND_WAVE_DAO_OK: updateGender, create(long), updateAnonymity, whole-minute-boundary, zero-row-savepoint-rollback");
     } finally {
       deleteDbFiles(mainDb);
       deleteDbFiles(missingTableDb);
@@ -189,6 +191,192 @@ public final class L130CharacterAndWaveDaoTest {
       require(
           dao.restore(login, "wm_legacy_future", explicitSecondsNow),
           "restore must succeed for legacy 16-char future timestamp");
+    }
+  }
+
+  private static void checkZeroRowDeleteSavepointRollback(Path mainDb) throws Exception {
+    try (var db = new Database(mainDb.toString())) {
+      String senderLogin = "sp_mail_sender_acc";
+      String victimLogin = "sp_mail_victim_acc";
+      long senderAccId = new AccountDao(db).findOrCreate(senderLogin, "").id();
+      long victimAccId = new AccountDao(db).findOrCreate(victimLogin, "").id();
+      CharacterDao dao = new CharacterDao(db);
+
+      CharacterDao.Character sender = dao.create(senderAccId, 0, "sp_sender_hero", 1);
+      CharacterDao.Character victim = dao.create(victimAccId, 0, "sp_victim_hero", 1);
+      require(sender != null && victim != null, "seed savepoint rollback characters failed");
+
+      String expiredDeleteAt = "2026-12-30T11:00:00";
+      LocalDateTime purgeNow = LocalDateTime.of(2026, 12, 30, 12, 0, 0);
+      long mailId = seedUnclaimedMailWithAttachment(db, sender.id(), victim.id());
+      setDeleteAt(db, victim.id(), expiredDeleteAt);
+
+      installDeleteMismatchTrigger(db, victim.id());
+      try {
+        int purgedZero = dao.purgeExpiredByLogin(victimLogin, purgeNow);
+        require(purgedZero == 0, "zero-row delete must return 0, got " + purgedZero);
+      } finally {
+        dropDeleteMismatchTrigger(db);
+      }
+
+      require(
+          dao.findByName(victimLogin, "sp_victim_hero") != null,
+          "victim character must still exist after zero-row delete");
+      require(
+          expiredDeleteAt.equals(rawDeleteAt(db, victim.id())),
+          "victim delete_at must be rolled back to original expired timestamp");
+      require(
+          readMailDeleted(db, mailId) == 0,
+          "track2_mail.deleted must remain 0 after savepoint rollback");
+      require(
+          "HELD".equals(readAttachmentState(db, mailId)),
+          "mail_attachments.state must remain HELD after savepoint rollback");
+      require(
+          countOwnerMails(db, sender.id()) == 0,
+          "sender must not receive return mail after savepoint rollback");
+
+      int purgedNormal = dao.purgeExpiredByLogin(victimLogin, purgeNow);
+      require(purgedNormal == 1, "normal purge must delete 1 row, got " + purgedNormal);
+      require(
+          dao.findByName(victimLogin, "sp_victim_hero") == null,
+          "victim character must be deleted on normal purge");
+      require(
+          countOwnerReturnMails(db, sender.id()) == 1,
+          "sender must receive 1 MAIL_RETURN message on normal purge");
+      require(
+          countHeldAttachmentsForOwner(db, sender.id()) == 1,
+          "returned mail must hold the attachment for sender on normal purge");
+    }
+  }
+
+  private static long seedUnclaimedMailWithAttachment(
+      Database db, long senderId, long recipientId) throws SQLException {
+    try (var conn = db.open();
+        Statement st = conn.createStatement()) {
+      MailService.ensureSchema(conn);
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+      long mailId;
+      try (var ps =
+          conn.prepareStatement(
+              "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)"
+                  + " VALUES(?,-1,'EscrowMail','body',unixepoch(),100,'sword_01',1) RETURNING id")) {
+        ps.setLong(1, recipientId);
+        try (var rs = ps.executeQuery()) {
+          require(rs.next(), "insert track2_mail failed");
+          mailId = rs.getLong(1);
+        }
+      }
+      try (var ps =
+          conn.prepareStatement(
+              "INSERT INTO mail_currency_meta(mail_id,sender_id,sender_name,dia,quartz,mail_kind)"
+                  + " VALUES(?,?,'sp_sender_hero',10,5,'PLAYER')")) {
+        ps.setLong(1, mailId);
+        ps.setLong(2, senderId);
+        ps.executeUpdate();
+      }
+      try (var ps =
+          conn.prepareStatement(
+              "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,"
+                  + "grade,durability,stack_count,enhance_level,option_choice,tab,origin_slot,state)"
+                  + " VALUES(?,90001,90001,'sword_01',101,'RARE',100.0,1,0,NULL,0,0,'HELD')")) {
+        ps.setLong(1, mailId);
+        ps.executeUpdate();
+      }
+      return mailId;
+    }
+  }
+
+  private static void installDeleteMismatchTrigger(Database db, long victimId) throws SQLException {
+    try (var conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DROP TRIGGER IF EXISTS tr_l130_test_purge_zero_row");
+      st.execute(
+          "CREATE TRIGGER tr_l130_test_purge_zero_row "
+              + "AFTER UPDATE OF deleted ON track2_mail "
+              + "WHEN NEW.owner = " + victimId + " AND NEW.deleted = 1 "
+              + "BEGIN UPDATE game_character SET delete_at = NULL WHERE id = NEW.owner; END");
+    }
+  }
+
+  private static void dropDeleteMismatchTrigger(Database db) throws SQLException {
+    try (var conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DROP TRIGGER IF EXISTS tr_l130_test_purge_zero_row");
+    }
+  }
+
+  private static String rawDeleteAt(Database db, long charId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT delete_at FROM game_character WHERE id = ?")) {
+      ps.setLong(1, charId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static int readMailDeleted(Database db, long mailId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT deleted FROM track2_mail WHERE id = ?")) {
+      ps.setLong(1, mailId);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "track2_mail row missing id=" + mailId);
+        return rs.getInt(1);
+      }
+    }
+  }
+
+  private static String readAttachmentState(Database db, long mailId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT state FROM mail_attachments WHERE mail_id = ?")) {
+      ps.setLong(1, mailId);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "mail_attachments row missing mail_id=" + mailId);
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static int countOwnerMails(Database db, long ownerId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT COUNT(*) FROM track2_mail WHERE owner = ?")) {
+      ps.setLong(1, ownerId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countOwnerReturnMails(Database db, long ownerId) throws SQLException {
+    try (var conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM track2_mail m "
+                    + "JOIN mail_currency_meta meta ON meta.mail_id = m.id "
+                    + "WHERE m.owner = ? AND m.deleted = 0 AND meta.mail_kind = 'MAIL_RETURN'")) {
+      ps.setLong(1, ownerId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countHeldAttachmentsForOwner(Database db, long ownerId) throws SQLException {
+    try (var conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM mail_attachments a "
+                    + "JOIN track2_mail m ON m.id = a.mail_id "
+                    + "WHERE m.owner = ? AND a.state = 'HELD'")) {
+      ps.setLong(1, ownerId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 
