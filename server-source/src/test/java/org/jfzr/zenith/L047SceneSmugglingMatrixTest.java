@@ -31,8 +31,7 @@ import org.jfzr.session.Stage;
 public final class L047SceneSmugglingMatrixTest {
   private static final int OPCODE_SPACE = 1 << 16;
   private static final int[] LOADING_WHITELIST = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
   };
   private static final int[] SECOND_PWD_BINARY = {
     0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B
@@ -235,11 +234,13 @@ public final class L047SceneSmugglingMatrixTest {
       verifyTargetMatrix(op, dispatcher.resolve(op, true, true), Set.of(ScenePhase.DUNGEON), sessions);
     }
 
-    int[] lobbyOrPreAuthOps = {52247, 36015, 14686, 27262};
-    Set<ScenePhase> lobbyOrPreAuth = Set.of(ScenePhase.PRE_AUTH, ScenePhase.LOBBY);
-    for (int op : lobbyOrPreAuthOps) {
-      verifyTargetMatrix(op, dispatcher.resolve(op, true, true), lobbyOrPreAuth, sessions);
+    int[] lobbyOnlyOps = {58300, 52247, 36015, 14686, 27262};
+    Set<ScenePhase> lobbyOnly = Set.of(ScenePhase.LOBBY);
+    for (int op : lobbyOnlyOps) {
+      verifyTargetMatrix(op, dispatcher.resolve(op, true, true), lobbyOnly, sessions);
     }
+
+    verifyGatewayHandshakeAndRoleRoutes(dispatcher, sessions);
 
     Set<ScenePhase> authNoLoading = Set.of(ScenePhase.LOBBY, ScenePhase.TOWN, ScenePhase.DUNGEON);
     for (int op : SECOND_PWD_BINARY) {
@@ -256,6 +257,44 @@ public final class L047SceneSmugglingMatrixTest {
           !SceneOwnership.allows(sessions.get(ScenePhase.PRE_AUTH), target),
           "loading whitelist must deny PRE_AUTH for op=" + op);
     }
+  }
+
+  private static void verifyGatewayHandshakeAndRoleRoutes(
+      UnifiedOpcodeDispatcher<GameHandler> dispatcher, Map<ScenePhase, Session> sessions) {
+    verifyTargetMatrix(
+        0xB685, dispatcher.resolve(0xB685, true, true), Set.of(ScenePhase.PRE_AUTH), sessions);
+
+    int[] roleManagementOps = {0xE3BC, 0xCC17, 0x8CAF, 0x395E, 0x6A7E};
+    for (int op : roleManagementOps) {
+      Target<GameHandler> target = dispatcher.resolve(op, true, true);
+      Decision preAuth = SceneOwnership.evaluate(sessions.get(ScenePhase.PRE_AUTH), target);
+      check(
+          !preAuth.allowed() && "scene_policy_conflict".equals(preAuth.reason()),
+          String.format(
+              "PRE_AUTH must deny op=0x%04X with scene_policy_conflict, got allowed=%b reason=%s",
+              op, preAuth.allowed(), preAuth.reason()));
+      Decision lobby = SceneOwnership.evaluate(sessions.get(ScenePhase.LOBBY), target);
+      check(
+          lobby.allowed(),
+          String.format("LOBBY must allow op=0x%04X, got reason=%s", op, lobby.reason()));
+    }
+
+    check(
+        SceneOwnership.defaultPolicyForDomain("gateway.enter", false, false)
+            == ScenePolicy.PRE_AUTH_ONLY,
+        "gateway.enter (non-loading) must be PRE_AUTH_ONLY");
+    check(
+        SceneOwnership.defaultPolicyForDomain("gateway.enter", false, true)
+            == ScenePolicy.PRE_AUTH_ONLY,
+        "gateway.enter (allowDuringLoading=true) must remain PRE_AUTH_ONLY");
+    check(
+        SceneOwnership.defaultPolicyForDomain("gateway.list", false, false)
+            == ScenePolicy.LOBBY_ONLY,
+        "gateway.list (allowDuringLoading=false) must be LOBBY_ONLY");
+    check(
+        SceneOwnership.defaultPolicyForDomain("gateway.list", false, true)
+            == ScenePolicy.LOADING_ALLOWED,
+        "gateway.list (allowDuringLoading=true) must be LOADING_ALLOWED");
   }
 
   private static int verifyTargetMatrix(

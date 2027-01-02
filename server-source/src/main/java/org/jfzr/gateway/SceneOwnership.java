@@ -36,6 +36,7 @@ public final class SceneOwnership {
   public enum ScenePolicy {
     DENY_ALL(0),
     PRE_AUTH_ONLY(ScenePhase.PRE_AUTH.bit()),
+    LOBBY_ONLY(ScenePhase.LOBBY.bit()),
     LOBBY_OR_PRE_AUTH(ScenePhase.PRE_AUTH.bit() | ScenePhase.LOBBY.bit()),
     TOWN_ONLY(ScenePhase.TOWN.bit()),
     DUNGEON_ONLY(ScenePhase.DUNGEON.bit()),
@@ -163,10 +164,11 @@ public final class SceneOwnership {
   private static ScenePolicy gatewayPolicy(
       String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
     return switch (routeName) {
-      case "gateway.list", "gateway.enter" ->
-          allowDuringLoading ? ScenePolicy.LOADING_ALLOWED : ScenePolicy.LOBBY_OR_PRE_AUTH;
+      case "gateway.enter" -> ScenePolicy.PRE_AUTH_ONLY;
+      case "gateway.list" ->
+          allowDuringLoading ? ScenePolicy.LOADING_ALLOWED : ScenePolicy.LOBBY_ONLY;
       case "gateway.create", "gateway.select", "gateway.delete", "gateway.restore" ->
-          ScenePolicy.LOBBY_OR_PRE_AUTH;
+          ScenePolicy.LOBBY_ONLY;
       case "gateway.switch",
           "gateway.selection",
           "gateway.clock",
