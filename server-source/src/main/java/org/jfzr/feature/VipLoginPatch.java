@@ -15,9 +15,6 @@ import org.slf4j.LoggerFactory;
 
 public final class VipLoginPatch {
   private static final Logger log = LoggerFactory.getLogger(VipLoginPatch.class);
-  private static final int TAG = 378705198;
-  private static final String[] STEPS =
-      new String[] {"BRONZE", "SILVER", "GOLD", "DIAMOND", "MASTER", "BARON"};
 
   private VipLoginPatch() {}
 
