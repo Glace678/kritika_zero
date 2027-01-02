@@ -62,13 +62,23 @@ final class L010DailyTodoStore {
   }
 
   static long creditGold(Connection connection, long owner, int gain) throws SQLException {
+    if (gain < 0) {
+      throw new IllegalArgumentException("Gold reward cannot be negative");
+    }
+    if (gain == 0) {
+      long current = loadCharacter(connection, owner).gold();
+      if (current < 0L) {
+        throw new IllegalArgumentException("Wallet cannot accept daily reward");
+      }
+      return current;
+    }
     String sql =
         "UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL"
             + " AND gold BETWEEN 0 AND ? RETURNING gold";
     try (var st = connection.prepareStatement(sql)) {
-      st.setInt(1, gain);
+      st.setLong(1, gain);
       st.setLong(2, owner);
-      st.setInt(3, Integer.MAX_VALUE - gain);
+      st.setLong(3, Long.MAX_VALUE - gain);
       try (var rs = st.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Wallet cannot accept daily reward");

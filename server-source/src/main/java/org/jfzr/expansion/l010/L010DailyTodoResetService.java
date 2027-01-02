@@ -64,7 +64,21 @@ public final class L010DailyTodoResetService {
       long remainingGold,
       int userResetCount,
       List<L010DailyTodoWireCodec.ConditionSnapshot> activeConditions,
-      DailyMissionService.Achievement achievement) {}
+      DailyMissionService.Achievement achievement,
+      List<RewardInventory.Removed> consumedItems) {
+    public ResetOutcome {
+      consumedItems = consumedItems == null ? List.of() : List.copyOf(consumedItems);
+    }
+
+    public ResetOutcome(
+        boolean success, RejectReason reason, PaymentUsed paymentUsed, String playerName,
+        long remainingGold, int userResetCount,
+        List<L010DailyTodoWireCodec.ConditionSnapshot> activeConditions,
+        DailyMissionService.Achievement achievement) {
+      this(success, reason, paymentUsed, playerName, remainingGold, userResetCount,
+          activeConditions, achievement, List.of());
+    }
+  }
 
   public record BatchClaimOutcome(
       String playerName,
@@ -79,7 +93,8 @@ public final class L010DailyTodoResetService {
       String playerName,
       List<L010DailyTodoWireCodec.ConditionSnapshot> changedConditions) {}
 
-  private record ChargeResult(PaymentUsed paymentUsed, long gold) {}
+  private record ChargeResult(
+      PaymentUsed paymentUsed, long gold, List<RewardInventory.Removed> consumedItems) {}
 
   private final Database db;
   private final DailyMissionRules rules;
@@ -169,7 +184,7 @@ public final class L010DailyTodoResetService {
     txn.commit();
     return new ResetOutcome(
         true, RejectReason.NONE, charged.paymentUsed(), ch.name(), charged.gold(),
-        nextIndex, active, ach);
+        nextIndex, active, ach, charged.consumedItems());
   }
 
   public BatchClaimOutcome claimBatch(long owner, int missionType, List<String> ids)
@@ -246,6 +261,7 @@ public final class L010DailyTodoResetService {
           session,
           L010DailyTodoWireCodec.encodeActiveDailyTodoChanged(
               outcome.playerName(), outcome.activeConditions()));
+      publishResetCharge(ctx, session, outcome);
     }
     return outcome;
   }
@@ -309,14 +325,15 @@ public final class L010DailyTodoResetService {
     boolean allowGold = mode == PaymentMode.AUTO || mode == PaymentMode.GOLD_ONLY;
     if (allowTicket && policy.hasTicketCost()) {
       if (RewardInventory.count(connection, owner, policy.ticketItemId()) >= policy.ticketCount()) {
-        RewardInventory.remove(connection, owner, policy.ticketItemId(), policy.ticketCount());
-        return new ChargeResult(PaymentUsed.TICKET, currentGold);
+        var removed =
+            RewardInventory.remove(connection, owner, policy.ticketItemId(), policy.ticketCount());
+        return new ChargeResult(PaymentUsed.TICKET, currentGold, List.copyOf(removed));
       }
     }
     if (allowGold && policy.hasGoldCost()) {
       long afterGold = L010DailyTodoStore.deductGold(connection, owner, policy.goldCost());
       if (afterGold >= 0L) {
-        return new ChargeResult(PaymentUsed.GOLD, afterGold);
+        return new ChargeResult(PaymentUsed.GOLD, afterGold, List.of());
       }
     }
     return null;
@@ -427,6 +444,24 @@ public final class L010DailyTodoResetService {
     txn.rollback();
     return new ResetOutcome(
         false, reason, PaymentUsed.NONE, ch.name(), ch.gold(), used, List.of(), ach);
+  }
+
+  private static void publishResetCharge(
+      GameContext ctx, Session session, ResetOutcome outcome) {
+    if (outcome.paymentUsed() == PaymentUsed.GOLD) {
+      GoldSender.send(ctx, session, outcome.remainingGold());
+      return;
+    }
+    if (outcome.paymentUsed() != PaymentUsed.TICKET) {
+      return;
+    }
+    for (var removed : outcome.consumedItems()) {
+      byte[] body =
+          removed.after() == null
+              ? BackpackSender.buildDelete(removed.before(), removed.before().count())
+              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
+      ctx.sendPacket(session, new Packet(ITEM_ACQUIRED_OPCODE, body));
+    }
   }
 
   private static void publishGrant(
