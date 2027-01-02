@@ -25,6 +25,8 @@ import org.jfzr.economy.TradeModels;
 
 final class JewelSocketSchema {
   private static final int MAX_STACK_COUNT = 9999;
+  private static final OutputItemMetadata DEFAULT_OUTPUT_METADATA =
+      new OutputItemMetadata(0L, "RARE");
   private static final String JEWEL_SOCKETS_DDL =
       "CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets ("
           + "character_id INTEGER NOT NULL,"
@@ -42,6 +44,8 @@ final class JewelSocketSchema {
 
   record InventoryItemRow(
       long id, int tab, int slotIndex, String itemId, int stackCount, String expireTime) {}
+
+  private record OutputItemMetadata(long itemRowId, String grade) {}
 
   private JewelSocketSchema() {}
 
@@ -281,10 +285,43 @@ final class JewelSocketSchema {
     if (stacked != null) {
       return stacked;
     }
+    OutputItemMetadata metadata = resolveOutputItemMetadata(conn, itemId);
     StockInventoryTransactions.GrantedItem granted =
         StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            conn, characterId, itemId, 0L, "RARE", grantCount, targetTab, 0);
+            conn,
+            characterId,
+            itemId,
+            metadata.itemRowId(),
+            metadata.grade(),
+            grantCount,
+            targetTab,
+            0);
     return new P12StockSaveBridge.InventorySlotSync(granted.tab(), granted.slot(), grantCount);
+  }
+
+  private static OutputItemMetadata resolveOutputItemMetadata(Connection conn, String itemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.columnExists(conn, "ItemInfo", "row_id")
+        || !TradeModels.columnExists(conn, "ItemInfo", "Id")
+        || !TradeModels.columnExists(conn, "ItemInfo", "Grade")) {
+      return DEFAULT_OUTPUT_METADATA;
+    }
+    String sql = "SELECT row_id, Grade FROM ItemInfo WHERE Id = ? ORDER BY row_id ASC LIMIT 1";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Output jewel not found in ItemInfo: " + itemId);
+        }
+        long itemRowId = rows.getLong(1);
+        String grade = rows.getString(2);
+        if (itemRowId <= 0L || grade == null || grade.isBlank()) {
+          throw new BusinessRejectionException("Invalid ItemInfo metadata for output jewel: " + itemId);
+        }
+        return new OutputItemMetadata(itemRowId, grade.trim());
+      }
+    }
   }
 
   private static P12StockSaveBridge.InventorySlotSync tryStackExistingJewelInTx(
@@ -294,7 +331,7 @@ final class JewelSocketSchema {
     String tabFilter = hasTab ? "AND tab = ? " : "";
     String expireFilter = hasExpire ? "AND COALESCE(expire_time, '') = '' " : "";
     String selectSql = "SELECT id, slot_index FROM character_inventory WHERE character_id = ? " + tabFilter
-        + "AND item_id = ? AND equipped = 0 " + expireFilter
+        + "AND item_id = ? AND equipped = 0 AND slot_index >= 0 " + expireFilter
         + "AND stack_count + ? <= ? ORDER BY slot_index ASC LIMIT 1";
     long rowId = -1L;
     int slotIndex = -1;
@@ -318,7 +355,7 @@ final class JewelSocketSchema {
       return null;
     }
     String updateSql = "UPDATE character_inventory SET stack_count = stack_count + ? "
-        + "WHERE id = ? AND character_id = ? AND equipped = 0 " + expireFilter
+        + "WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 " + expireFilter
         + "AND stack_count + ? <= ?";
     try (PreparedStatement update = conn.prepareStatement(updateSql)) {
       update.setInt(1, count);
