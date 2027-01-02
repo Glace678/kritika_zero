@@ -50,11 +50,13 @@ public final class BuyBackService {
     }
 
     long total = Math.multiplyExact(n, unit);
+    ensureSaleBoundColumn(connection);
     boolean hasExpire = hasExpireColumn(connection);
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
     int changed =
         EconomyTransaction.change(
             connection,
-            rememberSql(hasExpire),
+            rememberSql(hasExpire, hasIsBound),
             vendor,
             total,
             n,
@@ -300,34 +302,61 @@ public final class BuyBackService {
     }
   }
 
-  private static String rememberSql(boolean hasExpire) {
+  private static void ensureSaleBoundColumn(Connection connection) throws SQLException {
+    if (TradeModels.columnExists(connection, "track2_merchant_sale", "is_bound")) {
+      return;
+    }
+    try (var statement = connection.createStatement()) {
+      statement.execute(
+          "ALTER TABLE track2_merchant_sale ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0"
+              + " CHECK(is_bound IN(0,1))");
+    }
+  }
+
+  private static String rememberSql(boolean hasExpire, boolean hasIsBound) {
     String expireExpr = hasExpire ? "v.expire_time" : "''";
     String expireFilter = hasExpire ? UNEXPIRED_INVENTORY : "";
+    String boundExpr = hasIsBound ? "CASE WHEN COALESCE(v.is_bound,0)<>0 THEN 1 ELSE 0 END" : "0";
     return """
         INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,original_tab,original_slot,item_id,item_row_id,
-           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses)
+           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses,is_bound)
         SELECT v.character_id,?,?,v.id,v.stack_count=?,v.tab,v.slot_index,v.item_id,v.item_row_id,v.item_serial,COALESCE(v.item_serial_hi,0),
-           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0)
+           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0),%s
         FROM character_inventory v LEFT JOIN solo_enhance_blessing b ON b.character_id=v.character_id AND b.instance_id=v.id
         WHERE v.character_id=? AND v.id=? AND v.equipped=0 AND v.stack_count>=? AND v.slot_index>=0%s"""
-        .formatted(expireExpr, expireFilter);
+        .formatted(expireExpr, boundExpr, expireFilter);
   }
 
   private static void restoreInventory(
       Connection connection, long owner, long ticket, Sale sale, int slot, Serial serial)
       throws SQLException {
+    ensureSaleBoundColumn(connection);
+    boolean hasExpire = hasExpireColumn(connection);
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    StringBuilder targetCols =
+        new StringBuilder(
+            "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+                + "grade,durability,stack_count,equipped,created_at,enhance_level,option_choice");
+    StringBuilder sourceCols =
+        new StringBuilder(
+            "?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,"
+                + "enhance_level,option_choice");
+    if (hasExpire) {
+      targetCols.append(",expire_time");
+      sourceCols.append(",expire_time");
+    }
+    targetCols.append(",tab");
+    sourceCols.append(",original_tab");
+    if (hasIsBound) {
+      targetCols.append(",is_bound");
+      sourceCols.append(",CASE WHEN COALESCE(is_bound,0)<>0 THEN 1 ELSE 0 END");
+    }
     String sql =
-        (hasExpireColumn(connection)
-            ? """
-              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-                   stack_count,equipped,created_at,enhance_level,option_choice,expire_time,tab)
-              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,expire_time,original_tab
-              FROM track2_merchant_sale WHERE id=? AND owner=?"""
-            : """
-              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-                   stack_count,equipped,created_at,enhance_level,option_choice,tab)
-              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,original_tab
-              FROM track2_merchant_sale WHERE id=? AND owner=?""")
+        "INSERT INTO character_inventory("
+            + targetCols
+            + ") SELECT "
+            + sourceCols
+            + " FROM track2_merchant_sale WHERE id=? AND owner=?"
             + UNEXPIRED_SALE;
     int changes =
         EconomyTransaction.change(

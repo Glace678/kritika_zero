@@ -221,7 +221,8 @@ CREATE TABLE IF NOT EXISTS track2_merchant_sale (
  was_full INTEGER NOT NULL CHECK(was_full IN(0,1)), original_tab INTEGER NOT NULL, original_slot INTEGER NOT NULL,
  item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, serial_lo INTEGER NOT NULL, serial_hi INTEGER NOT NULL,
  grade TEXT, durability REAL, enhance_level INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
- option_choice TEXT, expire_time TEXT, created_at TEXT, misses INTEGER NOT NULL DEFAULT 0
+ option_choice TEXT, expire_time TEXT, created_at TEXT, misses INTEGER NOT NULL DEFAULT 0,
+ is_bound INTEGER NOT NULL DEFAULT 0 CHECK(is_bound IN(0,1))
 );
 CREATE TABLE IF NOT EXISTS track2_merchant_status (
  sale INTEGER NOT NULL REFERENCES track2_merchant_sale(id) ON DELETE CASCADE, kind TEXT NOT NULL,
