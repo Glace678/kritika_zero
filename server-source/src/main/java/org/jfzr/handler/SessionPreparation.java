@@ -15,6 +15,8 @@ import org.jfzr.session.Session;
 import static org.jfzr.handler.GameHandler.log;
 
 final class SessionPreparation {
+  private static final Object UPLINK_DUMP_LOCK = new Object();
+
   static void prepareSession(GameHandler game, Session clientSession, Packet packet) {
     if (clientSession.isRevoked()) {
       return;
@@ -50,28 +52,32 @@ final class SessionPreparation {
     }
 
     try {
-      Path path = Paths.get("docs", "uplink_dump");
-      Files.createDirectories(path);
-      Path currentPath = path.resolve("uplink.jsonl");
-      StringBuilder textBuilder = new StringBuilder(64 + payload.length * 2);
+      byte[] safePayload = payload == null ? new byte[0] : payload;
+      StringBuilder textBuilder = new StringBuilder(64 + safePayload.length * 2);
       textBuilder
           .append("{\"op\":\"0x")
           .append(Integer.toHexString(dumpUnifiedOpcodeDispatcher).toUpperCase())
           .append("\",\"len\":")
-          .append(payload.length)
+          .append(safePayload.length)
           .append(",\"hex\":\"");
 
-      for (byte flag : payload) {
+      for (byte flag : safePayload) {
         textBuilder.append(String.format("%02x", flag & 255));
       }
 
       textBuilder.append("\"}\n");
-      Files.write(
-          currentPath,
-          textBuilder.toString().getBytes(StandardCharsets.UTF_8),
-          StandardOpenOption.CREATE,
-          StandardOpenOption.APPEND);
-    } catch (java.io.IOException | SecurityException failure) {
+      byte[] encoded = textBuilder.toString().getBytes(StandardCharsets.UTF_8);
+      Path path = Paths.get("docs", "uplink_dump");
+      Path currentPath = path.resolve("uplink.jsonl");
+      synchronized (UPLINK_DUMP_LOCK) {
+        Files.createDirectories(path);
+        Files.write(
+            currentPath,
+            encoded,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.APPEND);
+      }
+    } catch (java.io.IOException | RuntimeException failure) {
       log.warn("[Game] Failed to record local diagnostics: {}", failure.getClass().getSimpleName());
     }
   }
