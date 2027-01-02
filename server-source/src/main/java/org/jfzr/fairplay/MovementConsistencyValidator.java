@@ -95,6 +95,9 @@ public final class MovementConsistencyValidator {
   private static final double CLOCK_EXCESS_THRESHOLD_MS = 2500.0;
   private static final double CLOCK_DEBT_DECAY_RATE = 0.15;
   private static final int CLEAN_WINDOWS_FOR_DRIFT_DECAY = 2;
+  private static final double MAX_REGULAR_DT_SEC = 2.0;
+  private static final double MAX_STALL_DT_SEC = 5.0;
+  private static final long STALL_GRACE_COOLDOWN_MS = 15_000L;
 
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
@@ -103,6 +106,7 @@ public final class MovementConsistencyValidator {
   private boolean windowWrapped;
   private long longWindowDt, longWindowAdvanced;
   private long lastClientAdvanceAt = -1L;
+  private long lastStallGraceAt = -1L;
   private long rollbackT0 = -1L, rollbackT1 = -1L, rollbackT2 = -1L;
   private long spikePrev1 = -1L, spikePrev2 = -1L;
   private double airFloor, budget, clockDebtMs, clockExcessMs;
@@ -301,8 +305,48 @@ public final class MovementConsistencyValidator {
     return Signal.OK;
   }
 
+  private void advanceClientClock(long at, long client) {
+    if (client > lastClient || isU32Wrap(lastClient, client)) {
+      lastClient = client;
+      lastClientAdvanceAt = at;
+    }
+  }
+
+  private Signal reconcileSpeedReject(
+      long at,
+      long client,
+      Vec p,
+      double ground,
+      Authority authority,
+      double d,
+      Signal speedSignal) {
+    if (world.blocked(accepted, p)) {
+      return issue(GEOMETRY, 85, d, 0);
+    }
+    var airborne = height(at, p, ground, authority);
+    if (!airborne.allowedEvent()) {
+      return airborne;
+    }
+    budget = 0.0;
+    accepted = p;
+    last = at;
+    advanceClientClock(at, client);
+    return speedSignal;
+  }
+
   public Signal observe(
       long at, long client, Vec p, double ground, Authority authority, Transition authorized) {
+    return observe(at, client, p, ground, authority, authorized, false);
+  }
+
+  public Signal observe(
+      long at,
+      long client,
+      Vec p,
+      double ground,
+      Authority authority,
+      Transition authorized,
+      boolean reconcileOnSpeedReject) {
     if (at < 0 || client < 0 || authorized == null || !Double.isFinite(ground)) {
       throw new IllegalArgumentException("clock");
     }
@@ -335,6 +379,7 @@ public final class MovementConsistencyValidator {
         rollbackT2 = -1L;
         spikePrev1 = -1L;
         spikePrev2 = -1L;
+        lastStallGraceAt = -1L;
       } else {
         recordWindowClient(client, isU32Wrap(lastClient, client));
       }
@@ -351,18 +396,34 @@ public final class MovementConsistencyValidator {
       return timing;
     }
 
-    double dt = Math.min(2, (at - last) * .001);
-    double d = p.minus(accepted).planar(), allowance = Math.min(budget, bucket) + speed * dt;
+    double rawDt = (at - last) * .001;
+    boolean stallEligible =
+        rawDt > MAX_REGULAR_DT_SEC
+            && rawDt <= MAX_STALL_DT_SEC
+            && (lastStallGraceAt < 0L || at - lastStallGraceAt >= STALL_GRACE_COOLDOWN_MS);
+    double regularDt = Math.min(MAX_REGULAR_DT_SEC, rawDt);
+    double dt = stallEligible ? rawDt : regularDt;
+    double d = p.minus(accepted).planar();
+    double baseBudget = Math.min(budget, bucket);
+    double regularAllowance = baseBudget + speed * regularDt;
+    double allowance = baseBudget + speed * dt;
     if (d > Math.max(speed * 1.8, allowance + speed)) {
       return issue(DISCONTINUITY, 85, d, allowance);
     }
 
     if (d > allowance + 1e-6) {
-      return issue(SPEED, 34, d, allowance);
+      Signal speedSignal = issue(SPEED, 34, d, allowance);
+      if (reconcileOnSpeedReject) {
+        return reconcileSpeedReject(at, client, p, ground, authority, d, speedSignal);
+      }
+      return speedSignal;
     }
 
     var spike = detectMicroTeleportSpike(at, dt, d, speed);
     if (!spike.allowedEvent()) {
+      if (reconcileOnSpeedReject) {
+        return reconcileSpeedReject(at, client, p, ground, authority, d, spike);
+      }
       return spike;
     }
 
@@ -375,13 +436,13 @@ public final class MovementConsistencyValidator {
       return airborne;
     }
 
+    if (stallEligible && d > regularAllowance + 1e-6) {
+      lastStallGraceAt = at;
+    }
     budget = Math.min(bucket, Math.max(0, allowance - d));
     accepted = p;
     last = at;
-    if (client > lastClient || isU32Wrap(lastClient, client)) {
-      lastClient = client;
-      lastClientAdvanceAt = at;
-    }
+    advanceClientClock(at, client);
     return Signal.OK;
   }
 }

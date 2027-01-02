@@ -538,7 +538,8 @@ public final class FairPlayReportBridge {
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
         if (state.telemetry != null) {
-          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+          resyncTelemetryState(
+              state, scaleForTelemetry(vec), Math.max(1L, nowMs) * 1_000_000L);
         }
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
@@ -567,7 +568,9 @@ public final class FairPlayReportBridge {
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
         MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
         MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
-        signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
+        signal =
+            validator.observe(
+                nowMs, clientMs, vec, ground, authority, transition, !enforceReportsEnabled());
         if (signal.allowedEvent()
             && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
             && vec.y() - ground > MAX_UNSUPPORTED_AIR_HEIGHT) {
@@ -1477,6 +1480,10 @@ public final class FairPlayReportBridge {
     return anomaly;
   }
 
+  private static Vec scaleForTelemetry(Vec worldPos) {
+    return worldPos.scale(TELEMETRY_POSITION_SCALE);
+  }
+
   private static Signal samplePositionTelemetry(
       Session session, SessionState state, Vec pos, long serverMs) {
     long nowMs = Math.max(1L, serverMs);
@@ -1484,7 +1491,7 @@ public final class FairPlayReportBridge {
     long eventNanos = nowNanos;
     long receiptNanos = nowNanos;
     try {
-      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
+      Vec scaledPos = scaleForTelemetry(pos);
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1935,6 +1942,10 @@ public final class FairPlayReportBridge {
               baseline.y(),
               DEFAULT_AUTHORITY,
               MovementConsistencyValidator.Transition.STAGE_ENTRY);
+          if (state.telemetry != null) {
+            resyncTelemetryState(
+                state, scaleForTelemetry(baseline), Math.max(1L, nowMs) * 1_000_000L);
+          }
         } else {
           state.lastGroundedY = Double.NaN;
         }
