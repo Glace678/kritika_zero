@@ -11,9 +11,6 @@ import java.security.MessageDigest;
 import java.util.Locale;
 
 public final class OpcodeHash {
-  private static final int MULT = 31;
-  private static final long MOD = 64000000L;
-
   private OpcodeHash() {}
 
   public static int of(String ofKey) {
