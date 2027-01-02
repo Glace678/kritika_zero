@@ -6,9 +6,11 @@
 
 package org.jfzr.world.stage;
 
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 public record StageListWaves(
     Map<StageGraph.Key, StageListGraph.Info> infos,
@@ -20,6 +22,13 @@ public record StageListWaves(
   public StageListWaves {
     infos = StageGraph.ordered(infos);
     ignoreSafety = List.copyOf(ignoreSafety);
+    Objects.requireNonNull(dependencies, "dependencies");
+    for (var key : infos.keySet()) {
+      if (key == null || key.group() < 0 || key.group() >= ignoreSafety.size()) {
+        throw new IllegalArgumentException(
+            "StageListWaves group out of bounds for ignoreSafety: " + key);
+      }
+    }
   }
 
   static StageListWaves compile(StageListGraph.Sector area) {
@@ -68,7 +77,7 @@ public record StageListWaves(
     return row.maxAlive() == rule.maximumAlive() && row.threshold() == rule.killCount()
         && row.comparison().equals(rule.killCount() > 0 ? "MULTIPLE" : "GREATER_EQUAL")
         && row.targets().size() == rule.killTargets().size()
-        && rule.killTargets().containsAll(row.targets())
+        && new HashSet<>(row.targets()).equals(rule.killTargets())
         && row.destroyed().equals(rule.destroyed()) && row.endDestroyed().equals(rule.endDestroyed())
         && row.notifyDelay() == rule.notifyDelay() && row.notifyKills() == rule.notifyKills()
         && row.quest().equals(rule.quest())
