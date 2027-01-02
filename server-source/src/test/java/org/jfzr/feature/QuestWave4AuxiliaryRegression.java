@@ -153,14 +153,14 @@ public final class QuestWave4AuxiliaryRegression {
   private void testRegetAcceptRewardPossessionAndDeficitGuards() throws Exception {
     Session s201 = offlineSession(201);
     byte[] qAccepted = encodeWString("Q_REGET_OK");
-    // Verify one-time MAIN quest recorded ONCE cycle
+    // Verify one-time MAIN quest recorded once cycle aligned with QuestEligibilityRules.cycle
     check(
         countRows(
                 "SELECT count(*) FROM character_quest_reward_event "
                     + "WHERE character_id=201 AND quest_id='Q_REGET_OK' "
-                    + "AND event='REGET_ACCEPT' AND cycle='ONCE'")
+                    + "AND event='REGET_ACCEPT' AND cycle='once'")
             == 1,
-        "one-time 0x32B1 recorded cycle='ONCE'");
+        "one-time 0x32B1 recorded cycle='once'");
 
     // Clear prior receipt to simulate next-day or reset attempt while still holding 2x potion
     executeSql(

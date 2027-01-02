@@ -13,7 +13,7 @@ import java.util.List;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.world.quest.QuestNpcScope;
 
-final class QuestEligibilityRules {
+public final class QuestEligibilityRules {
   static QuestRuntimeDao.Role role(Connection inputConnection, long roleId)
       throws Exception {
     QuestRuntimeDao.Role currentRole;
@@ -74,7 +74,7 @@ final class QuestEligibilityRules {
     return day.isBefore(legacyMonday) ? null : day.with(DayOfWeek.MONDAY).toString();
   }
 
-  static String cycle(
+  public static String cycle(
       Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule) throws Exception {
     return cycle(inputConnection, cycleId, inputRule, DailyGrants.businessDay());
   }

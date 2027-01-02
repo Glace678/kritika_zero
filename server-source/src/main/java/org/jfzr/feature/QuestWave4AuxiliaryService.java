@@ -22,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.QuestEligibilityRules;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
@@ -127,7 +128,7 @@ public final class QuestWave4AuxiliaryService {
     SocialBody.require(!rewardItems.isEmpty(), "quest has no accept reward items");
     verifyNotExceedingPossession(conn, characterId, rewardItems, null);
     Map<String, String> missingItems = computeMissingItems(conn, characterId, rewardItems);
-    String cycle = resolveRewardCycle(rule);
+    String cycle = resolveRegetAcceptCycle(conn, characterId, questId, rule);
     SocialBody.require(
         insertQuestRewardReceipt(conn, characterId, questId, EVENT_REGET_ACCEPT, cycle),
         "accept reward already re-claimed");
@@ -258,6 +259,32 @@ public final class QuestWave4AuxiliaryService {
       return items;
     }
     return rule.accept().child("AcceptingItems").pairs();
+  }
+
+  private static String resolveRegetAcceptCycle(
+      Connection conn, int characterId, String questId, QuestRulesDao.Rule rule)
+      throws SQLException {
+    String sql = "SELECT cycle FROM character_quest_reward_event "
+        + "WHERE character_id=? AND quest_id=? AND event='ACCEPT' ORDER BY rowid DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, questId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          String acceptCycle = rs.getString(1);
+          if (acceptCycle != null && !acceptCycle.isBlank()) {
+            return acceptCycle;
+          }
+        }
+      }
+    }
+    try {
+      return QuestEligibilityRules.cycle(conn, characterId, rule);
+    } catch (SQLException sqlEx) {
+      throw sqlEx;
+    } catch (Exception ex) {
+      throw new SQLException("failed to resolve quest cycle", ex);
+    }
   }
 
   private static String resolveRewardCycle(QuestRulesDao.Rule rule) {
@@ -410,7 +437,7 @@ public final class QuestWave4AuxiliaryService {
     Map<String, String> missing = new LinkedHashMap<>();
     for (Map.Entry<String, String> entry : items.entrySet()) {
       int requiredQty = parsePositiveCount(entry.getValue());
-      long held = readTotalItemCount(conn, characterId, entry.getKey());
+      long held = readAccountWideItemCount(conn, characterId, entry.getKey());
       long deficit = requiredQty - held;
       if (deficit > 0) {
         missing.put(entry.getKey(), Long.toString(deficit));
@@ -425,7 +452,7 @@ public final class QuestWave4AuxiliaryService {
     for (Map.Entry<String, String> entry : items.entrySet()) {
       int requiredQty = parsePositiveCount(entry.getValue());
       requireWithCode(requiredQty > 0, failCode, FAIL_NO_ACCEPTING_ITEM, "invalid item quantity");
-      long held = readTotalItemCount(conn, characterId, entry.getKey());
+      long held = readAccountWideItemCount(conn, characterId, entry.getKey());
       requireWithCode(
           held < requiredQty, failCode, FAIL_POSSESSION_LIMIT_OR_FULL, "already holds accepting item");
     }
@@ -550,14 +577,126 @@ public final class QuestWave4AuxiliaryService {
     }
   }
 
-  private static long readTotalItemCount(Connection conn, int characterId, String itemId)
+  private static long readAccountWideItemCount(Connection conn, int characterId, String itemId)
       throws SQLException {
-    try {
-      return RewardInventory.totalCount(conn, characterId, itemId);
-    } catch (SQLException sqlEx) {
-      throw sqlEx;
-    } catch (Exception ex) {
-      throw new SQLException("failed to read item possession count", ex);
+    long accountId = requireCharacterAccountId(conn, characterId);
+    String charFilter = accountCharactersSubquery(conn);
+    long total = sumAccountBags(conn, accountId, characterId, itemId, charFilter);
+    total = Math.addExact(total, sumAccountBanks(conn, accountId, characterId, itemId, charFilter));
+    total = Math.addExact(total, sumAccountMailItems(conn, accountId, characterId, itemId, charFilter));
+    total = Math.addExact(total, sumAccountEscrowItems(conn, accountId, characterId, itemId, charFilter));
+    return Math.addExact(total, sumAccountAuctionItems(conn, accountId, characterId, itemId, charFilter));
+  }
+
+  private static long requireCharacterAccountId(Connection conn, int characterId)
+      throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT account_id FROM game_character WHERE id=? LIMIT 1")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        SocialBody.require(rs.next(), "character not found");
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static String accountCharactersSubquery(Connection conn) throws SQLException {
+    if (TradeModels.columnExists(conn, "game_character", "delete_at")) {
+      return "(SELECT id FROM game_character WHERE (account_id=? AND delete_at IS NULL) OR id=?)";
+    }
+    return "(SELECT id FROM game_character WHERE account_id=? OR id=?)";
+  }
+
+  private static long sumAccountBags(
+      Connection conn, long accountId, int characterId, String itemId, String charFilter)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "character_inventory")) {
+      return 0L;
+    }
+    String sql = "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+        + "WHERE item_id=? AND character_id IN " + charFilter;
+    return queryLong(conn, sql, itemId, accountId, characterId);
+  }
+
+  private static long sumAccountBanks(
+      Connection conn, long accountId, int characterId, String itemId, String charFilter)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "p8_bank_item")) {
+      return 0L;
+    }
+    String sql = "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item "
+        + "WHERE item_id=? AND ((category=0 AND owner_id IN " + charFilter
+        + ") OR (category<>0 AND owner_id=?))";
+    return queryLong(conn, sql, itemId, accountId, characterId, accountId);
+  }
+
+  private static long sumAccountMailItems(
+      Connection conn, long accountId, int characterId, String itemId, String charFilter)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "track2_mail")) {
+      return 0L;
+    }
+    long total = 0L;
+    boolean hasAttachments = TradeModels.tableExists(conn, "mail_attachments");
+    if (hasAttachments) {
+      total = Math.addExact(
+          total, sumHeldMailAttachments(conn, accountId, characterId, itemId, charFilter));
+    }
+    String excludeEscrowed = hasAttachments
+        ? " AND NOT EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id=m.id AND a.state='HELD')"
+        : "";
+    String legacySql = "SELECT COALESCE(SUM(m.quantity),0) FROM track2_mail m "
+        + "WHERE m.claimed=0 AND m.deleted=0 AND m.item=? AND m.owner IN " + charFilter
+        + excludeEscrowed;
+    return Math.addExact(total, queryLong(conn, legacySql, itemId, accountId, characterId));
+  }
+
+  private static long sumHeldMailAttachments(
+      Connection conn, long accountId, int characterId, String itemId, String charFilter)
+      throws SQLException {
+    if (TradeModels.tableExists(conn, "mail_currency_meta")) {
+      String sql = "SELECT COALESCE(SUM(a.stack_count),0) FROM mail_attachments a "
+          + "JOIN track2_mail m ON m.id=a.mail_id "
+          + "LEFT JOIN mail_currency_meta meta ON meta.mail_id=m.id "
+          + "WHERE a.state='HELD' AND a.item_id=? "
+          + "AND (m.owner IN " + charFilter + " OR meta.sender_id IN " + charFilter + ")";
+      return queryLong(conn, sql, itemId, accountId, characterId, accountId, characterId);
+    }
+    String sql = "SELECT COALESCE(SUM(a.stack_count),0) FROM mail_attachments a "
+        + "JOIN track2_mail m ON m.id=a.mail_id "
+        + "WHERE a.state='HELD' AND a.item_id=? AND m.owner IN " + charFilter;
+    return queryLong(conn, sql, itemId, accountId, characterId);
+  }
+
+  private static long sumAccountEscrowItems(
+      Connection conn, long accountId, int characterId, String itemId, String charFilter)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "trade_escrow_items")) {
+      return 0L;
+    }
+    String sql = "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items "
+        + "WHERE state='HELD' AND item_id=? AND owner_id IN " + charFilter;
+    return queryLong(conn, sql, itemId, accountId, characterId);
+  }
+
+  private static long sumAccountAuctionItems(
+      Connection conn, long accountId, int characterId, String itemId, String charFilter)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "auction_listings")) {
+      return 0L;
+    }
+    String sql = "SELECT COALESCE(SUM(stack_count),0) FROM auction_listings "
+        + "WHERE status='ACTIVE' AND item_id=? AND seller_id IN " + charFilter;
+    return queryLong(conn, sql, itemId, accountId, characterId);
+  }
+
+  private static long queryLong(Connection conn, String sql, Object... params)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      bindParams(ps, params);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
