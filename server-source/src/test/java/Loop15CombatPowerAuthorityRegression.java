@@ -189,8 +189,8 @@ public final class Loop15CombatPowerAuthorityRegression {
       var denied = DungeonEntry.authorize(ctx, session, highMazeReq);
       check(denied == null,
           "stale high-power session snapshot must be rejected after unequipping gear");
-      check(!highStatus.revision().equals(session.actorStatusPublishedRevision()),
-          "DungeonEntry must refresh stale actorStatusPublishedRevision on mismatch");
+      check(highStatus.revision().equals(session.actorStatusPublishedRevision()),
+          "DungeonEntry must NOT mutate stale actorStatusPublishedRevision on mismatch");
       check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=2") == 500,
           "rejected maze entry must not deduct gold");
       check(queryInt(ctx, "SELECT stack_count FROM character_inventory WHERE character_id=2 AND item_id='"

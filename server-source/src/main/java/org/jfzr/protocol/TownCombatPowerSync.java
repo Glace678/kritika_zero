@@ -12,7 +12,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Arrays;
-import java.util.Map;
 import java.util.OptionalLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
@@ -20,7 +19,7 @@ import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.PlayerStatusCalculator;
-import org.jfzr.game.StageCombatPowerCalculator;
+import org.jfzr.redteam.guards.L063_TownCombatPowerReadOnlyGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -91,27 +90,8 @@ public final class TownCombatPowerSync {
       String classCode,
       int level,
       EquipmentSnapshot snapshot) {
-    String publishedRevision =
-        clientSession == null ? null : clientSession.actorStatusPublishedRevision();
-    Map<String, Double> sessionValues =
-        clientSession == null ? Map.of() : clientSession.actorStatusValues();
-    PlayerStatusCalculator.Result fresh =
-        calculator.freshStatus(classCode, level, snapshot, publishedRevision, sessionValues);
-    if (clientSession != null && !fresh.revision().equals(publishedRevision)) {
-      clientSession.actorStatusValues(fresh.values());
-      clientSession.actorStatusPublishedRevision(fresh.revision());
-    }
-    return calculateValidatedPower(database, classCode, level, fresh.values());
-  }
-
-  private static OptionalLong calculateValidatedPower(
-      Database database, String classCode, int level, Map<String, Double> stats) {
-    float amount =
-        new StageCombatPowerCalculator(database).calculateAuthoritative(classCode, level, stats);
-    if (!Float.isFinite(amount) || amount < 0.0F) {
-      return OptionalLong.empty();
-    }
-    return OptionalLong.of((long) amount);
+    return L063_TownCombatPowerReadOnlyGuard.computePureCombatPower(
+        database, calculator, clientSession, classCode, level, snapshot);
   }
 
   private static String resolveClassCode(Database database, int classId) {
@@ -172,7 +152,7 @@ public final class TownCombatPowerSync {
             gameContext.characters().findById((long) clientSession.characterId());
         if (character != null) {
           OptionalLong power =
-              calculateValidatedPower(
+              L063_TownCombatPowerReadOnlyGuard.calculateValidatedPower(
                   gameContext.database(),
                   gameContext.classCodeOf(character.classId()),
                   character.level(),
