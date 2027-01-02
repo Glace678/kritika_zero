@@ -74,16 +74,13 @@ public final class EquipSlotUnlockService {
       Map<String, Object> overrides) {
     overrides.put("TabIndex", 0);
     overrides.put("SlotIndex", 0);
-    if (stateDao == null || stateDao.database() == null) {
+    if (stateDao == null || stateDao.database() == null || clientSession == null) {
       overrides.put("Result", 1);
       return;
     }
     TableMode mode = detectTableMode(stateDao, clientSession);
     if (mode == TableMode.ISOLATED_COMPAT) {
-      byte[] rawBody = packet == null ? null : packet.body();
-      overrides.put("TabIndex", decodeTabIndex(rawBody));
-      overrides.put("SlotIndex", decodeSlotIndex(rawBody));
-      stateDao.incrementProgressionLevel(characterId, "unlocked_equip_slots", "UNLOCKED", 1);
+      handleIsolatedCompat(stateDao, characterId, packet, overrides);
       return;
     }
     if (mode == TableMode.MISSING_FAIL_CLOSED) {
@@ -111,6 +108,20 @@ public final class EquipSlotUnlockService {
     }
     EquipSlotUnlockSchema.ensureEquipSlotUnlockSchema(stateDao);
     executeAuthoritativeUnlock(stateDao, characterId, tabIndex, slotIndex, overrides);
+  }
+
+  private static void handleIsolatedCompat(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] rawBody = packet == null ? null : packet.body();
+    int tabIndex = decodeTabIndex(rawBody);
+    int slotIndex = decodeSlotIndex(rawBody);
+    if (tabIndex < 0 || slotIndex < 0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("TabIndex", tabIndex);
+    overrides.put("SlotIndex", slotIndex);
+    stateDao.incrementProgressionLevel(characterId, "unlocked_equip_slots", "UNLOCKED", 1);
   }
 
   private static boolean isAuthoritativeEntryAllowed(int characterId, Session clientSession) {
@@ -177,7 +188,10 @@ public final class EquipSlotUnlockService {
   }
 
   private static TableMode detectTableMode(P12WaveStateDao stateDao, Session clientSession) {
-    boolean liveSession = clientSession != null && clientSession.channel() != null;
+    if (clientSession == null) {
+      return TableMode.MISSING_FAIL_CLOSED;
+    }
+    boolean liveSession = clientSession.channel() != null;
     try (Connection connection = stateDao.database().open()) {
       boolean hasSlotMap = TradeModels.tableExists(connection, "equipment_slot_map");
       boolean hasUnlock = TradeModels.tableExists(connection, "character_quest_equip_unlock");

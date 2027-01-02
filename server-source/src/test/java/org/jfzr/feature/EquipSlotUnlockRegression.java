@@ -73,6 +73,8 @@ public final class EquipSlotUnlockRegression {
       verifyProductionResourceRootFallbacks(tempDir, emptyResourceDir);
       verifyLiveSessionEnvelopeEnforcement(tempDir, resourceDir);
       verifyLiveSessionMissingTablesFailClosed(isolatedDbPath);
+      verifyIsolatedNullSessionAndNegativeIndexFailClosed(
+          tempDir.resolve("isolated-null-session.db"));
       verifyInventorySlotSyncAndWire60812(tempDir.resolve("sync-unlock.db"), resourceDir);
       System.out.println(
           "{\"equipSlotUnlockAssertions\":" + assertions + ",\"status\":\"PASS\"}");
@@ -719,6 +721,75 @@ public final class EquipSlotUnlockRegression {
       }
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyIsolatedNullSessionAndNegativeIndexFailClosed(Path isolatedDbPath)
+      throws Exception {
+    try (Database isolatedDb = new Database(isolatedDbPath.toString());
+        SqliteWriteBatchEngine isolatedEngine = new SqliteWriteBatchEngine(isolatedDb, 5, 1)) {
+      try {
+        P12WaveStateDao dao = new P12WaveStateDao(isolatedDb, isolatedEngine);
+        Packet validPacket =
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20));
+        Map<String, Object> nullSessionOverrides = new LinkedHashMap<>();
+        EquipSlotUnlockService.handleUnlockEquipSlot(
+            dao, CHAR_ID, null, validPacket, nullSessionOverrides);
+        check(
+            Integer.valueOf(1).equals(nullSessionOverrides.get("Result")),
+            "Isolated DB with null clientSession must fail closed with Result=1");
+        check(
+            countProgressionRows(isolatedDb, "unlocked_equip_slots") == 0,
+            "Null clientSession must not write unlocked_equip_slots to p12_progression_state");
+
+        Session offlineSession = makeSession(CHAR_ID, null);
+        Map<String, Object> negTabOverrides = new LinkedHashMap<>();
+        EquipSlotUnlockService.handleUnlockEquipSlot(
+            dao,
+            CHAR_ID,
+            offlineSession,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(-1, 20)),
+            negTabOverrides);
+        check(
+            Integer.valueOf(1).equals(negTabOverrides.get("Result")),
+            "Isolated DB negative TabIndex must fail closed with Result=1");
+        Map<String, Object> negSlotOverrides = new LinkedHashMap<>();
+        EquipSlotUnlockService.handleUnlockEquipSlot(
+            dao,
+            CHAR_ID,
+            offlineSession,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, -1)),
+            negSlotOverrides);
+        check(
+            Integer.valueOf(1).equals(negSlotOverrides.get("Result")),
+            "Isolated DB negative SlotIndex must fail closed with Result=1");
+        check(
+            countProgressionRows(isolatedDb, "unlocked_equip_slots") == 0,
+            "Rejected isolated DB calls must not write unlocked_equip_slots");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(isolatedDb);
+      }
+    }
+  }
+
+  private static int countProgressionRows(Database db, String featureKey) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement tableCheck =
+            conn.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p12_progression_state'")) {
+      try (ResultSet rs = tableCheck.executeQuery()) {
+        if (!rs.next()) {
+          return 0;
+        }
+      }
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "SELECT COUNT(*) FROM p12_progression_state WHERE feature_key = ?")) {
+        ps.setString(1, featureKey);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getInt(1) : 0;
+        }
+      }
     }
   }
 

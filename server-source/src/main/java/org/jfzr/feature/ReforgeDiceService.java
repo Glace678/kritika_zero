@@ -157,7 +157,7 @@ public final class ReforgeDiceService {
     int tabIndex = (int) reader.u32();
     int slotIndex = (int) reader.u32();
     long instanceId = reader.u64();
-    if (instanceId < 0L || (instanceId == 0L && slotIndex < 0)) {
+    if (instanceId < 0L || (instanceId == 0L && (tabIndex < 0 || slotIndex < 0))) {
       return null;
     }
     if (reader.remaining() == 0) {
@@ -229,7 +229,8 @@ public final class ReforgeDiceService {
     if (request.instanceId() > 0L) {
       String sql =
           "SELECT id, item_id FROM character_inventory "
-              + "WHERE id = ? AND character_id = ? AND stack_count > 0"
+              + "WHERE id = ? AND character_id = ? AND stack_count > 0 "
+              + "AND (equipped = 1 OR slot_index >= 0)"
               + expireClause
               + " LIMIT 1";
       try (PreparedStatement query = connection.prepareStatement(sql)) {
@@ -347,7 +348,8 @@ public final class ReforgeDiceService {
     String tabExpr = StockLedgerRows.hasColumn(connection, "character_inventory", "tab") ? "tab" : "0";
     String sql =
         "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
-            + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? AND stack_count > 0"
+            + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? "
+            + "AND slot_index >= 0 AND stack_count > 0"
             + unexpiredClause(connection)
             + " ORDER BY slot_index ASC, id ASC";
     List<MaterialStack> stacks = new ArrayList<>();
@@ -371,7 +373,8 @@ public final class ReforgeDiceService {
     if (take < currentStack) {
       String updateSql =
           "UPDATE character_inventory SET stack_count = stack_count - ? "
-              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?";
+              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 "
+              + "AND stack_count >= ?";
       try (PreparedStatement update = connection.prepareStatement(updateSql)) {
         update.setInt(1, take);
         update.setLong(2, rowId);
@@ -385,7 +388,8 @@ public final class ReforgeDiceService {
     }
     String deleteSql =
         "DELETE FROM character_inventory "
-            + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count = ?";
+            + "WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 "
+            + "AND stack_count = ?";
     try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
       delete.setLong(1, rowId);
       delete.setInt(2, characterId);
