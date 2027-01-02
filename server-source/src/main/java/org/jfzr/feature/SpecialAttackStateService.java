@@ -234,6 +234,31 @@ public final class SpecialAttackStateService {
     });
   }
 
+  public static boolean resetForSkillReset(
+      P12WaveStateDao stateDao, int characterId, long nowMs) {
+    SocialBody.require(stateDao != null && characterId > 0, "invalid reset target");
+    ensureSchemaPreCommitted(stateDao);
+    return stateDao.runAtomic(true, conn -> {
+      SessionSnapshot current = readRow(conn, characterId);
+      if (current.state() == State.IDLE
+          && current.targetSerial() == 0
+          && current.gaugeValue() == 0
+          && current.activatedAtMs() == 0L
+          && current.expiresAtMs() == 0L
+          && current.sectorGeneration() == 0L
+          && current.boundRunId().isEmpty()) {
+        return false;
+      }
+      ensureRowExists(conn, characterId, nowMs);
+      updateSession(
+          conn, characterId, State.IDLE, 0, 0, 0L, 0L,
+          current.cooldownUntilMs(), current.triggerCount(), nowMs, 0L, "");
+      mirrorProgressionState(
+          conn, characterId, State.IDLE.name(), current.triggerCount(), nowMs);
+      return true;
+    });
+  }
+
   public static SessionSnapshot loadSnapshot(P12WaveStateDao stateDao, int characterId) {
     return loadSnapshot(stateDao, characterId, System.currentTimeMillis());
   }
