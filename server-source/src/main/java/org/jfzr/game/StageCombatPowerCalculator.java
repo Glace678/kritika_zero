@@ -72,6 +72,8 @@ public final class StageCombatPowerCalculator {
 
   private record Evaluation(Breakdown breakdown, List<String> fallbackReasons) {}
 
+  private record ClassInfoColumns(boolean hasId, boolean hasBaseStatusId, boolean hasRowId) {}
+
   public float calculate(String classId, int characterLevel, Map<String, Double> characterStats) {
     Evaluation evaluation = evaluate(classId, characterLevel, characterStats);
     Breakdown breakdown = evaluation.breakdown();
@@ -209,6 +211,21 @@ public final class StageCombatPowerCalculator {
     return LookupValue.exact(settings);
   }
 
+  private static ClassInfoColumns inspectClassInfoColumns(Connection connection)
+      throws SQLException {
+    boolean hasId = false, hasBaseStatusId = false, hasRowId = false;
+    try (PreparedStatement statement = connection.prepareStatement("PRAGMA table_info(ClassInfo)");
+        ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        String column = rows.getString("name");
+        hasId |= "Id".equalsIgnoreCase(column);
+        hasBaseStatusId |= "BaseStatusId".equalsIgnoreCase(column);
+        hasRowId |= "row_id".equalsIgnoreCase(column);
+      }
+    }
+    return new ClassInfoColumns(hasId, hasBaseStatusId, hasRowId);
+  }
+
   private static LookupValue<String> loadPrimaryStatusId(Connection connection, String classId)
       throws SQLException {
     if (classId == null || classId.isBlank()) {
@@ -217,18 +234,43 @@ public final class StageCombatPowerCalculator {
     if (!hasRelation(connection, "ClassInfo")) {
       return LookupValue.fallback("", "missing_table:ClassInfo");
     }
-    try (PreparedStatement findClassInfo =
-        connection.prepareStatement(
-            "SELECT BaseStatusId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+    ClassInfoColumns columns = inspectClassInfoColumns(connection);
+    if (!columns.hasId() || !columns.hasBaseStatusId()) {
+      List<String> missingCols = new ArrayList<>(2);
+      if (!columns.hasId()) {
+        missingCols.add("Id");
+      }
+      if (!columns.hasBaseStatusId()) {
+        missingCols.add("BaseStatusId");
+      }
+      return LookupValue.fallback(
+          "", "missing_columns:ClassInfo:" + String.join(",", missingCols));
+    }
+    String sql =
+        columns.hasRowId()
+            ? "SELECT BaseStatusId FROM ClassInfo WHERE Id=? ORDER BY row_id"
+            : "SELECT BaseStatusId FROM ClassInfo WHERE Id=?";
+    try (PreparedStatement findClassInfo = connection.prepareStatement(sql)) {
       findClassInfo.setString(1, classId);
       try (ResultSet currentRows = findClassInfo.executeQuery()) {
-        if (!currentRows.next()) {
-          return LookupValue.fallback("", "missing_class_info:" + classId);
-        }
-        String baseStatusId = currentRows.getString(1);
-        return LookupValue.exact(baseStatusId == null ? "" : baseStatusId);
+        return readPrimaryStatusId(currentRows, classId);
       }
     }
+  }
+
+  private static LookupValue<String> readPrimaryStatusId(ResultSet rows, String classId)
+      throws SQLException {
+    boolean foundRow = false;
+    while (rows.next()) {
+      foundRow = true;
+      String raw = rows.getString(1);
+      String trimmed = raw == null ? "" : raw.trim();
+      if (!trimmed.isEmpty()) {
+        return LookupValue.exact(trimmed);
+      }
+    }
+    String reason = foundRow ? "blank_base_status_id:" : "missing_class_info:";
+    return LookupValue.fallback("", reason + classId);
   }
 
   private static LookupValue<Double> loadRequiredCriticalRating(
