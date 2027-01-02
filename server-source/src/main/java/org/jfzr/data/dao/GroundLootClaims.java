@@ -78,7 +78,7 @@ final class GroundLootClaims {
     } else {
       try {
         entries = grantGroundItem(connection, owner, ground);
-      } catch (RewardInventory.Full full) {
+      } catch (RewardInventory.Full | RewardInventory.PossessionLimitExceeded rejected) {
         return new MonsterLootDao.Claim(3, false, ground, List.of(), gold, gold);
       }
     }
