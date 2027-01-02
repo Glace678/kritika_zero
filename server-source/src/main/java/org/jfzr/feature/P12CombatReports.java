@@ -360,7 +360,7 @@ public final class P12CombatReports {
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
     long nowMs = System.currentTimeMillis();
     int opcode = packet.opcode();
-    if (handleActionUplink(db, opcode, body, session, state)) {
+    if (handleActionUplink(db, opcode, body, session, state, emitter)) {
       return true;
     }
     if (handleStageUplink(db, opcode, body, session, state, buffs, nowMs)) {
@@ -373,7 +373,12 @@ public final class P12CombatReports {
   }
 
   private static boolean handleActionUplink(
-      Database db, int opcode, byte[] body, Session session, ActorReportState state) {
+      Database db,
+      int opcode,
+      byte[] body,
+      Session session,
+      ActorReportState state,
+      BiConsumer<Integer, byte[]> emitter) {
     switch (opcode) {
       case OP_REBIRTH_POS -> applyRebirthPose(db, body, session, state);
       case OP_START_AIR -> state.airActive = true;
@@ -382,7 +387,7 @@ public final class P12CombatReports {
         state.airActive = false;
         state.airReserved = false;
       }
-      case OP_POSITION_SYNC -> applyPositionSync(db, body, session, state);
+      case OP_POSITION_SYNC -> applyPositionSync(db, body, session, state, emitter);
       case OP_VILLAGE_ACTION -> state.villageActionCount++;
       case OP_HIT_EVENT_OPT -> state.hitEventOptionCount++;
       case OP_EVENT_OPT -> state.eventOptionCount++;
@@ -976,7 +981,11 @@ public final class P12CombatReports {
   }
 
   private static void applyPositionSync(
-      Database db, byte[] body, Session session, ActorReportState state) {
+      Database db,
+      byte[] body,
+      Session session,
+      ActorReportState state,
+      BiConsumer<Integer, byte[]> emitter) {
     if (body.length < 20) {
       return;
     }
@@ -994,12 +1003,42 @@ public final class P12CombatReports {
     }
     Signal signal = FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
     if (!signal.allowedEvent()) {
+      maybeSendPositionPullback(session, signal, pos, clientTs, emitter);
       return;
     }
     state.lastPosition = pos;
     state.lastPositionTimestamp = (int) clientTs;
     if (session != null) {
       session.scenePosition(pos);
+    }
+  }
+
+  private static void maybeSendPositionPullback(
+      Session session,
+      Signal signal,
+      float[] rejectedPos,
+      long clientTs,
+      BiConsumer<Integer, byte[]> emitter) {
+    if (session == null || session.playerSerial() <= 0) {
+      return;
+    }
+    if (!FairPlayReportBridge.enforceReportsEnabled()
+        && !FairPlayReportBridge.fairplayEnforceEnabled()) {
+      return;
+    }
+    float[] anchor = FairPlayReportBridge.tryClaimPullbackAnchor(session, signal, rejectedPos);
+    if (anchor == null) {
+      return;
+    }
+    Packet pullback =
+        org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+            session.playerSerial(), anchor, (int) Math.max(0L, clientTs));
+    if (emitter != null) {
+      emitter.accept(pullback.opcode(), pullback.body());
+      return;
+    }
+    if (session.channel() != null && session.channel().isOpen()) {
+      session.channel().writeAndFlush(pullback);
     }
   }
 

@@ -95,6 +95,8 @@ public final class MovementConsistencyValidator {
   private static final double CLOCK_EXCESS_THRESHOLD_MS = 2500.0;
   private static final double CLOCK_DEBT_DECAY_RATE = 0.15;
   private static final int CLEAN_WINDOWS_FOR_DRIFT_DECAY = 2;
+  private static final double NORMAL_STEP_MAX_SEC = 2.0;
+  private static final double LAG_RECOVERY_MAX_SEC = 8.0;
 
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
@@ -351,19 +353,27 @@ public final class MovementConsistencyValidator {
       return timing;
     }
 
-    double dt = Math.min(2, (at - last) * .001);
-    double d = p.minus(accepted).planar(), allowance = Math.min(budget, bucket) + speed * dt;
-    if (d > Math.max(speed * 1.8, allowance + speed)) {
-      return issue(DISCONTINUITY, 85, d, allowance);
-    }
+    double realDt = (at - last) * 0.001;
+    double dt = Math.min(NORMAL_STEP_MAX_SEC, realDt);
+    double d = p.minus(accepted).planar();
+    double allowance = Math.min(budget, bucket) + speed * dt;
+    boolean lagRecovery =
+        realDt > NORMAL_STEP_MAX_SEC
+            && realDt <= LAG_RECOVERY_MAX_SEC
+            && (d / realDt) <= speed + 1e-6;
+    if (!lagRecovery) {
+      if (d > Math.max(speed * 1.8, allowance + speed)) {
+        return issue(DISCONTINUITY, 85, d, allowance);
+      }
 
-    if (d > allowance + 1e-6) {
-      return issue(SPEED, 34, d, allowance);
-    }
+      if (d > allowance + 1e-6) {
+        return issue(SPEED, 34, d, allowance);
+      }
 
-    var spike = detectMicroTeleportSpike(at, dt, d, speed);
-    if (!spike.allowedEvent()) {
-      return spike;
+      var spike = detectMicroTeleportSpike(at, dt, d, speed);
+      if (!spike.allowedEvent()) {
+        return spike;
+      }
     }
 
     if (world.blocked(accepted, p)) {
@@ -375,7 +385,7 @@ public final class MovementConsistencyValidator {
       return airborne;
     }
 
-    budget = Math.min(bucket, Math.max(0, allowance - d));
+    budget = lagRecovery ? 0.0 : Math.min(bucket, Math.max(0, allowance - d));
     accepted = p;
     last = at;
     if (client > lastClient || isU32Wrap(lastClient, client)) {
