@@ -76,11 +76,13 @@ final class Phase9PetExpeditionLedger {
         && columnExists(connection, "character_inventory", "item_serial")
         && columnExists(connection, "character_inventory", "tab")) {
       int petTab = resolvePetTab(connection);
+      String livePredicate = PetAndServantLifecycleService.liveInventoryPredicate(connection);
       serial =
           one(
               connection,
               "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-                  + " WHERE character_id=? AND item_id=? AND tab=?",
+                  + " WHERE character_id=? AND item_id=? AND tab=?"
+                  + livePredicate,
               owner,
               petId,
               petTab);
@@ -89,20 +91,36 @@ final class Phase9PetExpeditionLedger {
             one(
                 connection,
                 "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-                    + " WHERE character_id=? AND item_id=? AND tab=?",
+                    + " WHERE character_id=? AND item_id=? AND tab=?"
+                    + livePredicate,
                 owner,
                 petId,
                 LEGACY_PET_TAB);
       }
     }
     if (serial == 0L && tableExists(connection, "p19_pet_instance")) {
-      serial =
-          one(
-              connection,
-              "SELECT coalesce(max(pet_serial),0) FROM p19_pet_instance"
-                  + " WHERE character_id=? AND pet_id=? AND summoned=0",
-              owner,
-              petId);
+      List<Long> candidates = new ArrayList<>();
+      try (var ps =
+          connection.prepareStatement(
+              "SELECT pet_serial FROM p19_pet_instance"
+                  + " WHERE character_id=? AND pet_id=? AND summoned=0"
+                  + " ORDER BY pet_serial DESC")) {
+        ps.setLong(1, owner);
+        ps.setString(2, petId);
+        try (var rs = ps.executeQuery()) {
+          while (rs.next()) {
+            long candidate = rs.getLong(1);
+            if (candidate > 0L) {
+              candidates.add(candidate);
+            }
+          }
+        }
+      }
+      for (long candidate : candidates) {
+        if (PetAndServantLifecycleService.isPetInventoryAliveInTx(connection, owner, candidate)) {
+          return candidate;
+        }
+      }
     }
     return serial;
   }
@@ -115,7 +133,8 @@ final class Phase9PetExpeditionLedger {
     if (!tableExists(connection, "p19_pet_instance")) {
       return 1;
     }
-    if (serial > 0L) {
+    if (serial > 0L
+        && PetAndServantLifecycleService.isPetInventoryAliveInTx(connection, owner, serial)) {
       int bySerial =
           (int)
               one(
@@ -128,15 +147,27 @@ final class Phase9PetExpeditionLedger {
         return bySerial;
       }
     }
-    int byId =
-        (int)
-            one(
-                connection,
-                "SELECT coalesce(max(level),0) FROM p19_pet_instance"
-                    + " WHERE character_id=? AND pet_id=?",
-                owner,
-                petId);
-    return byId > 0 ? byId : 1;
+    List<long[]> candidates = new ArrayList<>();
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT pet_serial, level FROM p19_pet_instance"
+                + " WHERE character_id=? AND pet_id=?"
+                + " ORDER BY level DESC, pet_serial DESC")) {
+      ps.setLong(1, owner);
+      ps.setString(2, petId);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          candidates.add(new long[] {rs.getLong(1), rs.getInt(2)});
+        }
+      }
+    }
+    for (long[] row : candidates) {
+      if (row[1] > 0L
+          && PetAndServantLifecycleService.isPetInventoryAliveInTx(connection, owner, row[0])) {
+        return (int) row[1];
+      }
+    }
+    return 1;
   }
 
   private static Integer queryExplicitCharm(
@@ -171,12 +202,13 @@ final class Phase9PetExpeditionLedger {
     }
     String sql =
         serial > 0L
-            ? "SELECT level, evolve_stage FROM p19_pet_instance"
+            ? "SELECT pet_serial, level, evolve_stage FROM p19_pet_instance"
                 + " WHERE character_id=? AND (pet_serial=? OR pet_id=?)"
-                + " ORDER BY CASE WHEN pet_serial=? THEN 0 ELSE 1 END, level DESC, evolve_stage DESC LIMIT 1"
-            : "SELECT level, evolve_stage FROM p19_pet_instance"
+                + " ORDER BY CASE WHEN pet_serial=? THEN 0 ELSE 1 END, level DESC, evolve_stage DESC"
+            : "SELECT pet_serial, level, evolve_stage FROM p19_pet_instance"
                 + " WHERE character_id=? AND pet_id=?"
-                + " ORDER BY level DESC, evolve_stage DESC LIMIT 1";
+                + " ORDER BY level DESC, evolve_stage DESC";
+    List<long[]> candidates = new ArrayList<>();
     try (var ps = connection.prepareStatement(sql)) {
       ps.setLong(1, owner);
       if (serial > 0L) {
@@ -187,14 +219,20 @@ final class Phase9PetExpeditionLedger {
         ps.setString(2, petId);
       }
       try (var rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return 0;
+        while (rs.next()) {
+          int level = Math.max(0, rs.getInt(2));
+          int evolveStage = Math.max(0, rs.getInt(3));
+          int charm = level / 2 + evolveStage * EVOLVE_STAGE_CHARM_WEIGHT;
+          candidates.add(new long[] {rs.getLong(1), charm});
         }
-        int level = Math.max(0, rs.getInt(1));
-        int evolveStage = Math.max(0, rs.getInt(2));
-        return level / 2 + evolveStage * EVOLVE_STAGE_CHARM_WEIGHT;
       }
     }
+    for (long[] row : candidates) {
+      if (PetAndServantLifecycleService.isPetInventoryAliveInTx(connection, owner, row[0])) {
+        return (int) row[1];
+      }
+    }
+    return 0;
   }
 
   static int derivePetCharm(Connection connection, long owner, String petId, long serial)
@@ -265,11 +303,14 @@ final class Phase9PetExpeditionLedger {
       return null;
     }
     boolean hasSerial = columnExists(connection, "character_inventory", "item_serial");
+    String livePredicate = PetAndServantLifecycleService.liveInventoryPredicate(connection);
     String sql =
         hasSerial
             ? "SELECT grade FROM character_inventory WHERE character_id=? AND item_id=?"
+                + livePredicate
                 + " ORDER BY CASE WHEN item_serial=? THEN 0 ELSE 1 END, id LIMIT 1"
             : "SELECT grade FROM character_inventory WHERE character_id=? AND item_id=?"
+                + livePredicate
                 + " ORDER BY id LIMIT 1";
     try (var ps = connection.prepareStatement(sql)) {
       ps.setLong(1, owner);

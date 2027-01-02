@@ -2582,7 +2582,17 @@ public final class PetAndServantLifecycleService {
     if (!tableExists(connection, TABLE_SERVANT_RIDE_STATE)) {
       return Optional.empty();
     }
-    return findServantRideState(connection, characterId);
+    Optional<ServantRideState> found = findServantRideState(connection, characterId);
+    if (found.isEmpty()) {
+      return Optional.empty();
+    }
+    ServantRideState state = found.get();
+    if (state.riding()
+        && state.servantSerial() > 0L
+        && !isPetInventoryAliveInTx(connection, characterId, state.servantSerial())) {
+      return Optional.empty();
+    }
+    return found;
   }
 
   public MountStatus getMountStatus(long characterId, int townVehicleHash) {
@@ -3107,20 +3117,30 @@ public final class PetAndServantLifecycleService {
     }
     String sql =
         """
-        SELECT 1
+        SELECT servant_serial
           FROM p19_servant_ride_state
          WHERE character_id = ? AND riding = 1
            AND (servant_id = ? OR (servant_serial > 0 AND servant_serial = ?))
          LIMIT 1
         """;
+    Long riddenSerial = null;
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, petId);
       ps.setLong(3, petSerial);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
+        if (rs.next()) {
+          riddenSerial = rs.getLong(1);
+        }
       }
     }
+    if (riddenSerial == null) {
+      return false;
+    }
+    if (riddenSerial <= 0L) {
+      return true;
+    }
+    return isPetInventoryAliveInTx(connection, characterId, riddenSerial);
   }
 
   private static boolean hasColumn(Connection connection, String tableName, String columnName)
@@ -3362,6 +3382,18 @@ public final class PetAndServantLifecycleService {
         : "";
   }
 
+  static String liveInventoryPredicate(Connection connection) throws SQLException {
+    StringBuilder predicate = new StringBuilder();
+    if (TradeModels.columnExists(connection, "character_inventory", "slot_index")) {
+      predicate.append(" AND slot_index >= 0");
+    }
+    if (TradeModels.columnExists(connection, "character_inventory", "stack_count")) {
+      predicate.append(" AND stack_count > 0");
+    }
+    predicate.append(inventoryExpireClause(connection));
+    return predicate.toString();
+  }
+
   private static String buildPetSerialMatchClause(boolean hasSerial, boolean hasSerialHi) {
     if (!hasSerial) {
       return "id = ?";
@@ -3428,8 +3460,7 @@ public final class PetAndServantLifecycleService {
     String sql =
         "SELECT 1 FROM character_inventory WHERE character_id = ? AND "
             + buildPetSerialMatchClause(hasSerial, hasSerialHi)
-            + " AND slot_index >= 0 AND stack_count > 0"
-            + inventoryExpireClause(connection)
+            + liveInventoryPredicate(connection)
             + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
