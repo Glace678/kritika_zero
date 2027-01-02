@@ -374,6 +374,13 @@ public final class StarEngraveService {
     return " AND (expire_time IS NULL OR trim(expire_time) = '' OR datetime(expire_time) > datetime('now'))";
   }
 
+  private static String permanentMaterialClause(Connection conn) throws SQLException {
+    if (!StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND COALESCE(trim(expire_time), '') = ''";
+  }
+
   private static int loadStarLevelInTx(Connection conn, int characterId, long itemRowId)
       throws SQLException {
     String sql =
@@ -457,7 +464,7 @@ public final class StarEngraveService {
     String sql =
         "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND id <> ? AND equipped = 0 AND stack_count > 0"
-            + unexpiredClause(conn)
+            + permanentMaterialClause(conn)
             + " ORDER BY slot_index ASC, id ASC";
     List<MaterialRow> result = new ArrayList<>();
     try (PreparedStatement query = conn.prepareStatement(sql)) {
