@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,6 +32,7 @@ import org.jfzr.pvp.PvpMatchService.SeasonRatingSnapshot;
 import org.jfzr.pvp.PvpMatchStore.TournamentEntry;
 import org.jfzr.pvp.PvpMatchStore.TournamentMatch;
 import org.jfzr.pvp.PvpMatchStore.TournamentSchedule;
+import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.pvp.arena.PvpWirePayloads.PvpModeRecord;
 import org.jfzr.session.Session;
 
@@ -199,17 +201,16 @@ final class PvpMatchViews {
 
   private static List<PvpModeRecord> queryPersonalRecords(
       Connection conn, int seasonId, int characterId, PvpRankRow myRow) throws SQLException {
-    int maxStreak = queryMaxStreak(conn, seasonId, characterId);
-    List<PvpModeRecord> records = new ArrayList<>();
-    records.add(new PvpModeRecord(
-        "RANKED", myRow.wins(), myRow.losses(), myRow.draws(), myRow.rating(), maxStreak));
+    int rankedKey = PvpWirePayloads.modeKeyFor("RANKED");
+    LinkedHashMap<Integer, PvpModeRecord> byMode = new LinkedHashMap<>();
+    byMode.put(rankedKey, new PvpModeRecord(
+        rankedKey, Math.max(0, myRow.wins()), Math.max(0, myRow.losses())));
     if (!PvpMatchService.hasTable(conn, "pvp_match_history")) {
-      return List.copyOf(records);
+      return List.copyOf(byMode.values());
     }
     String sql = "SELECT mode, "
         + "SUM(CASE WHEN is_draw=0 AND winner_id=? THEN 1 ELSE 0 END), "
-        + "SUM(CASE WHEN is_draw=0 AND loser_id=? THEN 1 ELSE 0 END), "
-        + "SUM(CASE WHEN is_draw=1 THEN 1 ELSE 0 END) "
+        + "SUM(CASE WHEN is_draw=0 AND loser_id=? THEN 1 ELSE 0 END) "
         + "FROM pvp_match_history WHERE season_id=? AND (winner_id=? OR loser_id=?) "
         + "GROUP BY mode ORDER BY mode ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -221,26 +222,26 @@ final class PvpMatchViews {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           String mode = rs.getString(1);
-          if (mode != null && !mode.isBlank() && !"RANKED".equals(mode)) {
-            records.add(new PvpModeRecord(
-                mode, rs.getInt(2), rs.getInt(3), rs.getInt(4), myRow.rating(), maxStreak));
+          if (mode == null || mode.isBlank()) {
+            continue;
           }
+          int modeKey = PvpWirePayloads.modeKeyFor(mode);
+          if (modeKey == rankedKey) {
+            continue;
+          }
+          int wins = Math.max(0, rs.getInt(2));
+          int losses = Math.max(0, rs.getInt(3));
+          byMode.merge(
+              modeKey,
+              new PvpModeRecord(modeKey, wins, losses),
+              (a, b) -> new PvpModeRecord(
+                  modeKey,
+                  (int) Math.min(Integer.MAX_VALUE, (long) a.wins() + b.wins()),
+                  (int) Math.min(Integer.MAX_VALUE, (long) a.losses() + b.losses())));
         }
       }
     }
-    return List.copyOf(records);
-  }
-
-  private static int queryMaxStreak(Connection conn, int seasonId, int characterId)
-      throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT max_streak FROM pvp_player_rating WHERE character_id=? AND season_id=?")) {
-      ps.setInt(1, characterId);
-      ps.setInt(2, seasonId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
-      }
-    }
+    return List.copyOf(byMode.values());
   }
 
   private static long queryLatestUpdateMs(Connection conn, int seasonId) throws SQLException {
