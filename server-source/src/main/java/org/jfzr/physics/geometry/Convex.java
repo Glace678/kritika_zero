@@ -62,7 +62,21 @@ public interface Convex {
             if (thickness == 0 || direction.maxAbsComponent() == 0) {
                 return endpoint;
             }
-            return endpoint.plus(direction.normalized().times(thickness));
+            Vec3 unit = direction.normalized();
+            return new Vec3(
+                    clampFinite(endpoint.x() + unit.x() * thickness),
+                    clampFinite(endpoint.y() + unit.y() * thickness),
+                    clampFinite(endpoint.z() + unit.z() * thickness));
+        }
+
+        private static double clampFinite(double value) {
+            if (value == Double.POSITIVE_INFINITY) {
+                return Double.MAX_VALUE;
+            }
+            if (value == Double.NEGATIVE_INFINITY) {
+                return -Double.MAX_VALUE;
+            }
+            return value;
         }
 
         @Override
@@ -72,8 +86,12 @@ public interface Convex {
     }
 
     final class Hull implements Convex {
+        private static final double SAFE_DOT_MIN = 1e-150;
+        private static final double SAFE_DOT_MAX = 1e150;
+
         private final List<Vec3> points;
         private final double radius;
+        private final double maxPointAbs;
 
         public Hull(List<Vec3> points) {
             this.points = List.copyOf(points);
@@ -81,14 +99,33 @@ public interface Convex {
                 throw new IllegalArgumentException("empty hull");
             }
             double maximumRadius = 0;
+            double maximumAbs = 0;
             for (Vec3 point : this.points) {
                 maximumRadius = Math.max(maximumRadius, point.norm());
+                maximumAbs = Math.max(maximumAbs, point.maxAbsComponent());
             }
             radius = maximumRadius;
+            maxPointAbs = maximumAbs;
         }
 
         @Override
         public Vec3 support(Vec3 direction) {
+            double dirMaxAbs = direction.maxAbsComponent();
+            if (dirMaxAbs == 0 || maxPointAbs == 0) {
+                return points.getFirst();
+            }
+            if (isSafeDirectDot(dirMaxAbs)) {
+                return directSupport(direction);
+            }
+            return scaledSupport(direction);
+        }
+
+        private boolean isSafeDirectDot(double dirMaxAbs) {
+            return maxPointAbs <= SAFE_DOT_MAX && dirMaxAbs <= SAFE_DOT_MAX
+                    && maxPointAbs >= SAFE_DOT_MIN && dirMaxAbs >= SAFE_DOT_MIN;
+        }
+
+        private Vec3 directSupport(Vec3 direction) {
             Vec3 farthest = points.getFirst();
             double farthestProjection = farthest.dot(direction);
             for (int index = 1; index < points.size(); index++) {
@@ -100,6 +137,29 @@ public interface Convex {
                 }
             }
             return farthest;
+        }
+
+        private Vec3 scaledSupport(Vec3 direction) {
+            Vec3 unit = direction.normalized();
+            int shift = -Math.getExponent(maxPointAbs);
+            Vec3 farthest = points.getFirst();
+            double farthestProjection = scaledDot(farthest, unit, shift);
+            for (int index = 1; index < points.size(); index++) {
+                Vec3 point = points.get(index);
+                double projection = scaledDot(point, unit, shift);
+                if (projection > farthestProjection) {
+                    farthest = point;
+                    farthestProjection = projection;
+                }
+            }
+            return farthest;
+        }
+
+        private static double scaledDot(Vec3 point, Vec3 unit, int shift) {
+            double sx = Math.scalb(point.x(), shift);
+            double sy = Math.scalb(point.y(), shift);
+            double sz = Math.scalb(point.z(), shift);
+            return (sx * unit.x() + sy * unit.y()) + sz * unit.z();
         }
 
         @Override
