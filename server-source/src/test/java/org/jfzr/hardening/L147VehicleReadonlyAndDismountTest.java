@@ -100,6 +100,9 @@ public final class L147VehicleReadonlyAndDismountTest {
         var dismount =
             VehicleValidationService.validateAndBuild(db, 101L, 502, 0, true, true, FIXED_CLOCK);
         check(dismount.allowed() && dismount.vehicleHash() == 0, "写锁占用期间空下马不阻塞");
+        check(
+            !VehicleValidationService.clearRideStateOnSceneChange(db, 101L, true, FIXED_CLOCK),
+            "写锁占用期间未骑乘跨主城切图不阻塞");
         rollbackQuietly(lockConn);
       }
       check(countP14Tables(db) == 0, "写锁占用期间只读查询与空下马不得创建 p14_* 表");
@@ -184,6 +187,8 @@ public final class L147VehicleReadonlyAndDismountTest {
 
       verifyUnmountedEmptyDismountUnderLock(ctx, dbPath, rider, riderCh, townPeerCh, dungeonPeerCh);
       verifyRealMountThenDismountAndRepeat(ctx, db, dbPath, rider, riderCh, townPeerCh);
+      verifyTownSceneChangeValidUnderLockAndExpiredBroadcast(
+          ctx, db, dbPath, rider, riderCh, townPeerCh);
     } finally {
       for (EmbeddedChannel ch : channels) {
         ch.finishAndReleaseAll();
@@ -269,6 +274,78 @@ public final class L147VehicleReadonlyAndDismountTest {
       checkSingleOkDismountNoPeerBroadcast(riderCh, townPeerCh, 1001, "重复空下马短路");
       rollbackQuietly(lockConn);
     }
+  }
+
+  private static void verifyTownSceneChangeValidUnderLockAndExpiredBroadcast(
+      GameContext ctx,
+      Database db,
+      Path dbPath,
+      Session rider,
+      EmbeddedChannel riderCh,
+      EmbeddedChannel townPeerCh)
+      throws Exception {
+    int bikeHash = (int) OpcodeHash.hash(BIKE_ID);
+    var mountPerm =
+        VehicleValidationService.validateAndBuild(db, 1L, 1001, bikeHash, true, true, FIXED_CLOCK);
+    check(mountPerm.allowed(), "合法永久坐骑上马用于写锁跨主城检查");
+
+    // 写锁占用期间，合法永久坐骑跨主城切图不阻塞、返回 false 且保留骑乘态
+    try (Connection lockConn = openLockConnection(dbPath)) {
+      boolean cleared =
+          VehicleValidationService.clearRideStateOnSceneChange(db, 1L, true, FIXED_CLOCK);
+      check(!cleared, "写锁占用期间有效永久坐骑跨主城切图返回 false 且不阻塞");
+      rollbackQuietly(lockConn);
+    }
+    check(
+        ("1:" + bikeHash + ":" + BIKE_ID).equals(readRideState(db, 1L)),
+        "有效永久坐骑跨主城切图保留持久化状态");
+
+    // 端到端 CrossStageTransfer 路径：限时坐骑 (expire_at=1000) 于 t=500 上马，t=1500 跨主城触发下马广播
+    String timedId = "Vehicle_L147_Timed";
+    int timedHash = (int) OpcodeHash.hash(timedId);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO p14_character_vehicle(character_id, vehicle_id, expire_at) "
+              + "VALUES (1, '"
+              + timedId
+              + "', 1000)");
+    }
+    Clock t500 = Clock.fixed(Instant.ofEpochSecond(500L), ZoneOffset.UTC);
+    Clock t1500 = Clock.fixed(Instant.ofEpochSecond(1500L), ZoneOffset.UTC);
+    var mountTimed =
+        VehicleValidationService.validateAndBuild(db, 1L, 1001, timedHash, true, true, t500);
+    check(mountTimed.allowed(), "限时坐骑在 t=500 上马成功");
+    check(
+        ("1:" + timedHash + ":" + timedId).equals(readRideState(db, 1L)),
+        "限时坐骑在 t=500 已持久化骑乘态");
+
+    boolean dismounted =
+        VehicleValidationService.dismountOnSceneChange(
+            ctx,
+            rider,
+            true,
+            (s, p) -> Phase8GameplayRouter.broadcastToSameStage(ctx, s, p),
+            t1500);
+    check(dismounted, "t=1500 跨主城切图应清算过期限时坐骑并返回 true");
+    check("0:0:".equals(readRideState(db, 1L)), "t=1500 跨主城清算后持久化状态归零");
+    List<Packet> senderPkts = drainRidePackets(riderCh);
+    List<Packet> peerPkts = drainRidePackets(townPeerCh);
+    check(senderPkts.size() == 1 && peerPkts.size() == 1, "过期跨主城清算向本人与同城广播 1 条 0x1089");
+    checkRidePacket(
+        peerPkts.get(0), VehicleValidationService.RESULT_OK, 1001, 0, "过期跨主城 0x1089 下马广播");
+
+    boolean repeat =
+        VehicleValidationService.dismountOnSceneChange(
+            ctx,
+            rider,
+            true,
+            (s, p) -> Phase8GameplayRouter.broadcastToSameStage(ctx, s, p),
+            t1500);
+    check(!repeat, "过期清算后二次跨主城切图幂等返回 false");
+    check(
+        drainRidePackets(riderCh).isEmpty() && drainRidePackets(townPeerCh).isEmpty(),
+        "二次跨主城切图零广播");
   }
 
   private static void checkSingleOkDismountNoPeerBroadcast(

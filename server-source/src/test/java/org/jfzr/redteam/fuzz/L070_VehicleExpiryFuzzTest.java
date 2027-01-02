@@ -149,13 +149,14 @@ public final class L070_VehicleExpiryFuzzTest {
     int expiredHash = (int) OpcodeHash.hash("Vehicle_VA4_Expired");
     forcePersistMountedState(db, CHAR_EXPIRED_VA4, expiredHash, "Vehicle_VA4_Expired", 800L);
 
-    boolean legacyCleared =
+    boolean directCleared =
         VehicleValidationService.clearRideStateOnSceneChange(db, CHAR_EXPIRED_VA4, true, clock);
-    check(!legacyCleared, "V-A4 baseline: clearRideStateOnSceneChange(..., true) returns false");
+    check(directCleared, "V-A4 inline fix: clearRideStateOnSceneChange(..., true) returns true");
     check(
-        readPersistedMounted(db, CHAR_EXPIRED_VA4) == 1,
-        "V-A4 baseline: expired mount remains mounted=1 in DB");
+        readPersistedMounted(db, CHAR_EXPIRED_VA4) == 0,
+        "V-A4 inline fix: expired mount cleared to mounted=0 in DB");
 
+    forcePersistMountedState(db, CHAR_EXPIRED_VA4, expiredHash, "Vehicle_VA4_Expired", 800L);
     L070_VehicleExpiryGuard.TransferReconcileResult guarded =
         L070_VehicleExpiryGuard.reconcileTownRideOnTransfer(
             db, CHAR_EXPIRED_VA4, SERIAL_VA4, true, clock);

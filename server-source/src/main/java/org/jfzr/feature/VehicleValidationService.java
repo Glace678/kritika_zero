@@ -211,14 +211,16 @@ public final class VehicleValidationService {
 
   public static boolean clearRideStateOnSceneChange(
       Database db, long characterId, boolean townScene, Clock clock) {
-    if (townScene || db == null || characterId <= 0) {
+    if (db == null || characterId <= 0) {
       return false;
     }
+    long now = nowEpochSeconds(clock);
+    if (townScene) {
+      return dismountIfInvalidOrExpiredInTown(
+          db, characterId, now, "Failed to clear vehicle ride state on scene change");
+    }
     return dismountIfMounted(
-        db,
-        characterId,
-        nowEpochSeconds(clock),
-        "Failed to clear vehicle ride state on scene change");
+        db, characterId, now, "Failed to clear vehicle ride state on scene change");
   }
 
   private static boolean dismountIfMounted(
@@ -248,15 +250,68 @@ public final class VehicleValidationService {
     }
   }
 
+  private static boolean dismountIfInvalidOrExpiredInTown(
+      Database db, long characterId, long now, String errorMessage) {
+    try (Connection connection = db.open()) {
+      if (!VehicleRideStore.hasTable(connection, "p14_vehicle_ride_state")) {
+        return false;
+      }
+      VehicleRideStore.RideStateRow current =
+          VehicleRideStore.loadRideState(connection, characterId);
+      if (current == null
+          || !current.mounted()
+          || isRideStillValidInTown(connection, characterId, current, now)) {
+        return false;
+      }
+      try (WriteTxn txn = new WriteTxn(connection)) {
+        VehicleRideStore.RideStateRow latest =
+            VehicleRideStore.loadRideState(connection, characterId);
+        if (latest == null
+            || !latest.mounted()
+            || isRideStillValidInTown(connection, characterId, latest, now)) {
+          txn.commit();
+          return false;
+        }
+        VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
+        txn.commit();
+        return true;
+      }
+    } catch (SQLException ex) {
+      throw new IllegalStateException(errorMessage, ex);
+    }
+  }
+
+  private static boolean isRideStillValidInTown(
+      Connection connection, long characterId, VehicleRideStore.RideStateRow state, long now)
+      throws SQLException {
+    if (state.vehicleHash() == 0
+        || VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+      return false;
+    }
+    return VehicleRideStore.resolveOwnedVehicleId(
+            connection, characterId, state.vehicleHash(), now, false)
+        .isPresent();
+  }
+
   public static boolean dismountOnSceneChange(
       GameContext ctx,
       Session session,
       boolean targetTownScene,
       BiConsumer<Session, Packet> townBroadcaster) {
-    if (ctx == null || session == null || targetTownScene) {
+    return dismountOnSceneChange(ctx, session, targetTownScene, townBroadcaster, Clock.systemUTC());
+  }
+
+  public static boolean dismountOnSceneChange(
+      GameContext ctx,
+      Session session,
+      boolean targetTownScene,
+      BiConsumer<Session, Packet> townBroadcaster,
+      Clock clock) {
+    if (ctx == null || session == null) {
       return false;
     }
-    if (!clearRideStateOnSceneChange(ctx.database(), session.characterId(), false)) {
+    if (!clearRideStateOnSceneChange(
+        ctx.database(), session.characterId(), targetTownScene, clock)) {
       return false;
     }
     int serial = session.playerSerial();

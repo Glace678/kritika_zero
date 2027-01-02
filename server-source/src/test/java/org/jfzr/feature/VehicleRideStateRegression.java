@@ -266,6 +266,64 @@ public final class VehicleRideStateRegression {
     check("0:0:".equals(readPersistedState(db, 101)), "revoked restore persisted dismount state");
   }
 
+  private static void verifyTownSceneChangeReclamation(Database db) throws Exception {
+    MutableClock townClock = new MutableClock(4000L);
+    int timedHash = (int) OpcodeHash.hash("Vehicle_Town_Timed");
+    int permHash = (int) OpcodeHash.hash("Vehicle_Town_Perm");
+    try (Connection connection = db.open();
+        var st = connection.createStatement()) {
+      st.execute(
+          "INSERT INTO p14_character_vehicle(character_id, vehicle_id, expire_at) "
+              + "VALUES (101, 'Vehicle_Town_Timed', 5000)");
+      st.execute(
+          "INSERT INTO p14_permanent_vehicle(account_id, vehicle_id, source_uid) "
+              + "VALUES (10, 'Vehicle_Town_Perm', 9002)");
+    }
+
+    // Active timed vehicle (t=4000 < expire_at=5000) is preserved on town scene change
+    var mountTimed = VehicleValidationService.validateAndBuild(db, 101, 1101, timedHash, townClock);
+    check(mountTimed.allowed(), "mount active timed vehicle for town scene check");
+    check(
+        !VehicleValidationService.clearRideStateOnSceneChange(db, 101, true, townClock),
+        "active timed vehicle preserved on town scene change");
+    check(
+        ("1:" + timedHash + ":Vehicle_Town_Timed").equals(readPersistedState(db, 101)),
+        "active timed vehicle persisted state unchanged");
+
+    // Exact boundary (expire_at == now == 5000) is reclaimed atomically and idempotently
+    townClock.advanceSeconds(1000L);
+    check(
+        VehicleValidationService.clearRideStateOnSceneChange(db, 101, true, townClock),
+        "timed vehicle at expire_at == now cleared on town scene change");
+    check("0:0:".equals(readPersistedState(db, 101)), "expired boundary cleared persisted state");
+    check(
+        !VehicleValidationService.clearRideStateOnSceneChange(db, 101, true, townClock),
+        "second town scene change after expiry clear is idempotent");
+
+    // Valid permanent vehicle is preserved; revoked permanent vehicle is reclaimed
+    var mountPerm = VehicleValidationService.validateAndBuild(db, 101, 1102, permHash, townClock);
+    check(mountPerm.allowed(), "mount permanent vehicle for town scene check");
+    check(
+        !VehicleValidationService.clearRideStateOnSceneChange(db, 101, true, townClock),
+        "valid permanent vehicle preserved on town scene change");
+    check(
+        ("1:" + permHash + ":Vehicle_Town_Perm").equals(readPersistedState(db, 101)),
+        "valid permanent vehicle persisted state unchanged");
+
+    try (Connection connection = db.open();
+        var st = connection.createStatement()) {
+      st.execute(
+          "DELETE FROM p14_permanent_vehicle WHERE account_id=10 AND vehicle_id='Vehicle_Town_Perm'");
+    }
+    check(
+        VehicleValidationService.clearRideStateOnSceneChange(db, 101, true, townClock),
+        "revoked permanent vehicle cleared on town scene change");
+    check("0:0:".equals(readPersistedState(db, 101)), "revoked permanent cleared persisted state");
+    check(
+        !VehicleValidationService.clearRideStateOnSceneChange(db, 101, true, townClock),
+        "second town scene change after revoke clear is idempotent");
+  }
+
   private static void verifySqlErrorPropagation(Path tmpDir) throws Exception {
     Path brokenDbPath = tmpDir.resolve("broken-vehicle.db");
     try (Database brokenDb = new Database(brokenDbPath.toString())) {
@@ -292,6 +350,7 @@ public final class VehicleRideStateRegression {
       verifyDualScopeOwnership(db, clock);
       verifyMountPersistRestoreAndDismount(db, clock);
       verifyExpiryAutoDismountAndMoveSpeed(db, clock);
+      verifyTownSceneChangeReclamation(db);
       verifySqlErrorPropagation(tmpDir);
     } finally {
       Files.deleteIfExists(dbPath);
