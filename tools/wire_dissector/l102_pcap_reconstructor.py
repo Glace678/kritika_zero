@@ -584,6 +584,7 @@ class HalfStream:
 
     __slots__ = (
         "next_seq",
+        "syn_seq",
         "fin_seen",
         "ooo",
         "ooo_bytes",
@@ -597,6 +598,7 @@ class HalfStream:
 
     def __init__(self) -> None:
         self.next_seq: int | None = None
+        self.syn_seq: int | None = None
         self.fin_seen: bool = False
         self.ooo: list[tuple[int, int, bytes]] = []  # (seq, ts_ms, payload)
         self.ooo_bytes: int = 0
@@ -642,9 +644,13 @@ class HalfStream:
         if is_syn:
             syn_next = (seq + 1) & 0xFFFFFFFF
             if self.next_seq is None:
+                self.syn_seq = seq
                 self.next_seq = syn_next
-            elif seq_diff(syn_next, self.next_seq) <= 0:
-                stats.retransmits_dropped += 1
+            else:
+                if self.syn_seq is None:
+                    self.syn_seq = seq
+                if seq == self.syn_seq or seq_diff(syn_next, self.next_seq) <= 0:
+                    stats.retransmits_dropped += 1
             if not payload:
                 return False, False
             seq = syn_next
@@ -923,9 +929,13 @@ class StreamingPcapReconstructor:
 
         session = self._sessions.get(key)
         if session is not None and is_new_syn and session.has_data_or_syn:
-            # New SYN on existing 4-tuple: split into a new session generation
+            # New SYN on existing 4-tuple: split into a new session generation unless ISN matches
             hs = session.half_stream_for(src_ep)
-            if hs.next_seq is None or seq_diff((seg.seq + 1) & 0xFFFFFFFF, hs.next_seq) != 0:
+            if hs.syn_seq is not None:
+                is_different_syn = seg.seq != hs.syn_seq
+            else:
+                is_different_syn = hs.next_seq is None or seq_diff((seg.seq + 1) & 0xFFFFFFFF, hs.next_seq) != 0
+            if is_different_syn:
                 self._close_session(key, "TRUNCATED_FRAME", output_fp)
                 session = None
 
