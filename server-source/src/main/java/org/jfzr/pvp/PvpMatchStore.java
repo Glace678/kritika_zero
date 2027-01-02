@@ -1325,6 +1325,16 @@ final class PvpMatchStore {
     }
   }
 
+  static int countRoomMembers(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   static void updateRoomHost(Connection conn, int roomSerial, int newHostId, long now) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "UPDATE pvp_room SET host_id=?, updated_at=? WHERE room_serial=?")) {
@@ -2501,8 +2511,7 @@ final class PvpMatchStore {
       return new ListTypeOutcome(false, 0, 0, 0);
     }
     if (listType == 1) {
-      updateMemberSeat(conn, roomSerial, actorId, 1, 0, -1);
-      return new ListTypeOutcome(true, 1, 0, 0);
+      return switchToSpectator(conn, roomSerial, actorId, members);
     }
     int targetTeam = reqTeam == 1 || reqTeam == 2 ? reqTeam : (self.team() == 1 ? 2 : 1);
     int maxTeamCap = Math.max(1, room.maxPlayers() / 2);
@@ -2521,6 +2530,33 @@ final class PvpMatchStore {
     }
     updateMemberSeat(conn, roomSerial, actorId, 0, targetTeam, targetSlot);
     return new ListTypeOutcome(true, 0, targetTeam, targetSlot);
+  }
+
+  private static ListTypeOutcome switchToSpectator(
+      Connection conn, int roomSerial, int actorId, List<Seat> members) throws SQLException {
+    RoomMeta meta = loadRoomMeta(conn, roomSerial);
+    boolean isHost = meta != null && meta.hostId() == actorId;
+    int nextHost = isHost ? findNextCombatantId(members, actorId) : 0;
+    if (isHost && nextHost <= 0) {
+      return new ListTypeOutcome(false, 0, 0, 0);
+    }
+    updateMemberSeat(conn, roomSerial, actorId, 1, 0, -1);
+    if (isHost) {
+      updateRoomHost(conn, roomSerial, nextHost, System.currentTimeMillis());
+      ensureTeam1PresentForHost(conn, roomSerial, nextHost);
+    }
+    return new ListTypeOutcome(true, 1, 0, 0);
+  }
+
+  private static int findNextCombatantId(List<Seat> members, int excludeActorId) {
+    int nextHost = 0;
+    for (Seat s : members) {
+      if (s.owner() != excludeActorId && s.listType() == 0
+          && (nextHost <= 0 || s.owner() < nextHost)) {
+        nextHost = s.owner();
+      }
+    }
+    return nextHost;
   }
 
   private static int resolveTargetSlot(

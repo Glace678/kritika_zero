@@ -1279,11 +1279,11 @@ public final class PvpMatchService {
     if (room == null) {
       return Set.of();
     }
+    long now = System.currentTimeMillis();
     if (PvpMatchStore.findMemberListType(conn, roomSerial, characterId) == 1) {
-      PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
+      leaveSpectatorAtomic(conn, roomSerial, room, characterId, now);
       return Set.of();
     }
-    long now = System.currentTimeMillis();
     if ("PLAYING".equals(room.state())) {
       int remainingTeams = PvpMatchStore.countRemainingTeamsExcluding(conn, roomSerial, characterId);
       if (remainingTeams >= 2) {
@@ -1318,6 +1318,27 @@ public final class PvpMatchService {
       }
     }
     return Set.of();
+  }
+
+  private static void leaveSpectatorAtomic(
+      Connection conn, int roomSerial, PvpMatchStore.ActiveRoomInfo room, int characterId, long now)
+      throws SQLException {
+    PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
+    boolean isHost = room.hostId() == characterId;
+    boolean isWaiting = "WAITING".equals(room.state());
+    if (!isHost && !isWaiting) {
+      return;
+    }
+    int nextHost = PvpMatchStore.findNextHostInRoom(conn, roomSerial);
+    if (isHost && nextHost > 0) {
+      PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
+      if (isWaiting) {
+        PvpMatchStore.ensureTeam1PresentForHost(conn, roomSerial, nextHost);
+      }
+    }
+    if (isWaiting && (nextHost <= 0 || PvpMatchStore.countRoomMembers(conn, roomSerial) == 0)) {
+      PvpMatchStore.markRoomSettled(conn, roomSerial, now);
+    }
   }
 
   public static boolean recordGuildSiegeResult(
