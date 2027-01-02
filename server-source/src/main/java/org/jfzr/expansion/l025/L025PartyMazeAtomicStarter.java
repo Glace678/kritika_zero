@@ -217,10 +217,11 @@ public final class L025PartyMazeAtomicStarter {
       LongUnaryOperator powerResolver) throws SQLException {
     ParallelMazeRules.Step stepRule = null;
     for (MemberCandidate member : ordered) {
-      int persistedMaxClear = L025ParallelMazeEntryGuard.readMaxClearStep(conn, member.characterId());
+      int persistedMaxUnlocked =
+          L025ParallelMazeEntryGuard.readMaxUnlockedStep(conn, maze, member.characterId());
       long livePower = powerResolver.applyAsLong(member.characterId());
-      var decision = L025ParallelMazeEntryGuard.verifyEntryStrict(
-          maze, request.stageId(), request.requestedStep(), livePower, persistedMaxClear);
+      var decision = L025ParallelMazeEntryGuard.verifyEntryWithUnlockedStep(
+          maze, request.stageId(), request.requestedStep(), livePower, persistedMaxUnlocked);
       if (!decision.allowed()) {
         return new VerificationBatch(
             null, failed(decision.code(), member.characterName() + ":" + decision.detail(), member.characterId(), null));
