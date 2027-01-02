@@ -1642,6 +1642,7 @@ public final class P12CombatReportRegression {
     verifyCombatFeedbackCritPoseAirborneCombo();
     verifyNpcFacingStabilityAndFeedbackContracts();
     verifyReadOnlyAuditContractAndFloorLifecycleHardening();
+    verifyDeathPositionSyncBlockAndReviveFallbackCleanup();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -5683,6 +5684,292 @@ public final class P12CombatReportRegression {
         System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
       } else {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyDeathPositionSyncBlockAndReviveFallbackCleanup() throws Exception {
+    Path dir = Files.createTempDirectory("p12-death-pos-revive-cleanup-");
+    Path dbPath = dir.resolve("death-pos-revive.sqlite");
+    Path resourceRoot =
+        Files.isDirectory(Path.of("resource-minimal"))
+            ? Path.of("resource-minimal").toAbsolutePath()
+            : Path.of("../resource-minimal").toAbsolutePath().normalize();
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session corpseWalker = new Session("p12-corpse-walker", ch, Stage.GAME);
+    Session dropLocalDeadPlayer = new Session("p12-drop-local-dead", ch, Stage.GAME);
+    Session otherPlayer = new Session("p12-other-floor-owner", ch, Stage.GAME);
+    Session noSyncBeforeDeath = new Session("p12-no-sync-before-death", ch, Stage.GAME);
+    try (Database db = new Database(dbPath.toString());
+        BuffTickScheduler scheduler = new BuffTickScheduler(null, null)) {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+      P12CombatReports.bindDefaultBuffScheduler(scheduler);
+      db.applySchema();
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER, Key TEXT, StatusType TEXT, Range TEXT)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER, ClassType INTEGER, Id TEXT, BaseStatusId TEXT)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, min_point INTEGER NOT NULL DEFAULT 0, tier TEXT NOT NULL DEFAULT 'BRONZE', sub INTEGER NOT NULL DEFAULT 1)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER NOT NULL, status_key TEXT NOT NULL, value INTEGER NOT NULL DEFAULT 0)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+        st.executeUpdate(
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+        st.executeUpdate(
+            "INSERT OR REPLACE INTO stage_combat_power_setting(key, value) VALUES"
+                + " ('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+                + "('primary_step_bonus',0.03),('attack_factor',1.0),('critical_BaseProbability',1.0),"
+                + "('critical_DeltaPerValueDiff',1.0),('critical_Min',0.0),('critical_Max',6.0)");
+        st.executeUpdate(
+            "INSERT OR REPLACE INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(20, 500.0)");
+        st.executeUpdate(
+            "INSERT INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) VALUES(1, 1, 'WARRIOR', 'Strength')");
+        st.executeUpdate(
+            "ALTER TABLE game_character ADD COLUMN revive_stone INTEGER NOT NULL DEFAULT 0");
+        st.executeUpdate(
+            "ALTER TABLE game_character ADD COLUMN revive_stone_daily INTEGER NOT NULL DEFAULT 0");
+        st.executeUpdate(
+            "INSERT INTO account(id,login,password_hash,publisher) VALUES(1,'revive_guard_acc','h','t')");
+        st.executeUpdate(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,revive_stone_daily,revive_stone)"
+                + " VALUES(1,1,0,'ReviveGuardHero',1,20,3,2)");
+      }
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
+        var emptyEquip = new org.jfzr.data.dao.EquipmentSnapshot(1L, List.of(), "revive-guard");
+
+        // 1. 死亡态发送 OP_POSITION_SYNC 与 recordVerifiedPositionSync 均被拒，且不覆写死亡锚点
+        corpseWalker.characterId(1);
+        corpseWalker.account("revive_guard_acc");
+        corpseWalker.villageEntry(false);
+        corpseWalker.dungeonRunId("run-corpse-walk");
+        corpseWalker.playerSerial(9101);
+        corpseWalker.combatPlayerHp(1000.0);
+        corpseWalker.scenePosition(new float[] {100f, 0f, 100f});
+        P12CombatReports.handle(
+            db,
+            corpseWalker,
+            new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(9101, 100f, 0f, 100f, 1000)),
+            scheduler,
+            null);
+        check(
+            P12CombatReports.stateOf(corpseWalker).lastPositionTimestamp == 1000,
+            "alive baseline position sync records timestamp");
+
+        // 权威血量归零（即使尚未发 OP_LOCAL_DEAD），两种位置同步均应被拒绝
+        corpseWalker.combatPlayerHp(0.0);
+        P12CombatReports.handle(
+            db,
+            corpseWalker,
+            new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(9101, 5100f, 0f, 5100f, 2000)),
+            scheduler,
+            null);
+        check(
+            corpseWalker.scenePosition()[0] == 100f && corpseWalker.scenePosition()[2] == 100f,
+            "authoritatively dead OP_POSITION_SYNC rejected without mutating scenePosition");
+        check(
+            P12CombatReports.stateOf(corpseWalker).lastPositionTimestamp == 1000,
+            "authoritatively dead OP_POSITION_SYNC preserves lastPositionTimestamp");
+
+        P12CombatReports.recordVerifiedPositionSync(
+            corpseWalker, new float[] {5100f, 0f, 5100f}, 2500L);
+        check(
+            corpseWalker.scenePosition()[0] == 100f && corpseWalker.scenePosition()[2] == 100f,
+            "authoritatively dead recordVerifiedPositionSync rejected without mutating scenePosition");
+        check(
+            P12CombatReports.stateOf(corpseWalker).lastPositionTimestamp == 1000,
+            "authoritatively dead recordVerifiedPositionSync preserves lastPositionTimestamp");
+
+        // 上报 OP_LOCAL_DEAD 锁定真实死亡锚点 (100, 0, 100)
+        P12CombatReports.handle(
+            db, corpseWalker, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), scheduler, null);
+        check(P12CombatReports.stateOf(corpseWalker).dead, "OP_LOCAL_DEAD marks corpseWalker dead");
+        check(
+            P12CombatReports.stateOf(corpseWalker).deathPosition != null
+                && P12CombatReports.stateOf(corpseWalker).deathPosition[0] == 100f
+                && P12CombatReports.stateOf(corpseWalker).deathPosition[2] == 100f,
+            "OP_LOCAL_DEAD locks true deathPosition");
+
+        // state.dead == true 时（即便血量非零）位置同步同样被拒
+        corpseWalker.combatPlayerHp(50.0);
+        P12CombatReports.handle(
+            db,
+            corpseWalker,
+            new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(9101, 5100f, 0f, 5100f, 3000)),
+            scheduler,
+            null);
+        P12CombatReports.recordVerifiedPositionSync(
+            corpseWalker, new float[] {5100f, 0f, 5100f}, 3500L);
+        check(
+            corpseWalker.scenePosition()[0] == 100f
+                && P12CombatReports.stateOf(corpseWalker).lastPositionTimestamp == 1000,
+            "state.dead blocks both OP_POSITION_SYNC and recordVerifiedPositionSync");
+
+        // 即使外部篡改 scenePosition，authorizeRebirth 也绝不覆盖既有 deathPosition
+        corpseWalker.scenePosition(new float[] {5100f, 0f, 5100f});
+        P12CombatReports.authorizeRebirth(db, corpseWalker);
+        check(
+            P12CombatReports.stateOf(corpseWalker).deathPosition[0] == 100f
+                && P12CombatReports.stateOf(corpseWalker).deathPosition[2] == 100f,
+            "authorizeRebirth preserves existing locked deathPosition");
+
+        // 超 500 半径的 OP_REBIRTH_POS 100% 拒绝
+        P12CombatReports.handle(
+            db,
+            corpseWalker,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9101, 5100f, 0f, 5100f)),
+            scheduler,
+            null);
+        check(
+            P12CombatReports.stateOf(corpseWalker).rebirthAuthorized,
+            "over-500-radius OP_REBIRTH_POS rejected and token preserved");
+        check(
+            FairPlayReportBridge.lastSignal(corpseWalker).kind() == Signal.Kind.DISCONTINUITY,
+            "over-500-radius OP_REBIRTH_POS triggers DISCONTINUITY");
+
+        // 500 水平 / 300 垂直半径内的合法 OP_REBIRTH_POS 正常放行
+        P12CombatReports.handle(
+            db,
+            corpseWalker,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9101, 250f, 50f, 200f)),
+            scheduler,
+            null);
+        check(
+            corpseWalker.scenePosition()[0] == 250f && corpseWalker.scenePosition()[2] == 200f,
+            "within-500-radius OP_REBIRTH_POS accepted");
+        check(
+            !P12CombatReports.stateOf(corpseWalker).rebirthAuthorized,
+            "within-500-radius OP_REBIRTH_POS consumes token");
+
+        // 2. 丢弃 OP_LOCAL_DEAD 直接经 ReviveSync.handle 复活：兜底清理非全局 Buff、地板与觉醒，并同步调度器血量
+        dropLocalDeadPlayer.characterId(1);
+        dropLocalDeadPlayer.account("revive_guard_acc");
+        dropLocalDeadPlayer.villageEntry(false);
+        dropLocalDeadPlayer.dungeonRunId("run-drop-local-dead");
+        dropLocalDeadPlayer.playerSerial(9102);
+        dropLocalDeadPlayer.equipmentSnapshot(emptyEquip);
+        dropLocalDeadPlayer.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+        dropLocalDeadPlayer.scenePosition(new float[] {300f, 0f, 300f});
+        dropLocalDeadPlayer.combatPlayerHp(0.0);
+        dropLocalDeadPlayer.stageRoom().metrics().hitTaken(true);
+
+        otherPlayer.characterId(2);
+        otherPlayer.playerSerial(9103);
+
+        long nowMs = System.currentTimeMillis();
+        BuffTickScheduler.BuffSpec nonGlobalBuff =
+            new BuffTickScheduler.BuffSpec(
+                "B_PreDeathLocal", "ATK", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, false);
+        BuffTickScheduler.BuffSpec globalBuff =
+            new BuffTickScheduler.BuffSpec(
+                "B_PreDeathGlobal", "VIP", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, true);
+        scheduler.applyBuff(9102, 9102, nonGlobalBuff, nowMs);
+        scheduler.applyBuff(9102, 9102, globalBuff, nowMs);
+        scheduler.setActorHp(9102, 0.0, 1000.0);
+        org.jfzr.feature.Phase8GameplayRouter.setServerAwakeningGauge(1, 80L);
+        check(
+            org.jfzr.feature.Phase8GameplayRouter.serverAwakeningGauge(1) == 80L,
+            "awakening gauge primed before death");
+        P12CombatReports.handle(
+            dropLocalDeadPlayer,
+            new Packet(
+                P12CombatReports.OP_ADD_FLOOR,
+                addFloorNativeBody(9102, 1, "Floor_PreDeath", 0, 300f, 0f, 300f, 0f, 0f, 1f, 300f)),
+            scheduler,
+            null);
+        P12CombatReports.handle(
+            otherPlayer,
+            new Packet(
+                P12CombatReports.OP_ADD_FLOOR,
+                addFloorNativeBody(9103, 1, "Floor_Other", 0, 320f, 0f, 320f, 0f, 0f, 1f, 300f)),
+            scheduler,
+            null);
+
+        // 直接复活（未发 OP_LOCAL_DEAD）
+        ReviveSync.handle(ctx, dropLocalDeadPlayer, reviveRequestBody("ReviveGuardHero"));
+        long afterReviveMs = System.currentTimeMillis();
+        List<BuffTickScheduler.BuffSnapshot> remainingBuffs =
+            scheduler.activeBuffs(9102, afterReviveMs);
+        check(
+            remainingBuffs.size() == 1 && "B_PreDeathGlobal".equals(remainingBuffs.get(0).buffId()),
+            "revive without OP_LOCAL_DEAD detaches non-global buffs and preserves global buffs");
+        check(
+            scheduler.activeFloors(afterReviveMs).stream().noneMatch(f -> f.ownerSerial() == 9102),
+            "revive without OP_LOCAL_DEAD clears all owner floors");
+        check(
+            scheduler.activeFloors(afterReviveMs).stream().filter(f -> f.ownerSerial() == 9103).count() == 1,
+            "revive fallback cleanup preserves other players' floors");
+        check(
+            org.jfzr.feature.Phase8GameplayRouter.serverAwakeningGauge(1) == 0L,
+            "revive without OP_LOCAL_DEAD resets awakening gauge state");
+        check(
+            scheduler.actorHp(9102) > 0.0
+                && Math.abs(scheduler.actorHp(9102) - dropLocalDeadPlayer.combatPlayerHp()) < 1e-6,
+            "ReviveSync synchronizes BuffTickScheduler actorHp to restored maxHp");
+        check(
+            P12CombatReports.stateOf(dropLocalDeadPlayer).deathPosition != null
+                && P12CombatReports.stateOf(dropLocalDeadPlayer).deathPosition[0] == 300f,
+            "revive without OP_LOCAL_DEAD initializes deathPosition from scenePosition");
+
+        // 迟到的 OP_LOCAL_DEAD 在满血后被安全忽略
+        P12CombatReports.handle(
+            db,
+            dropLocalDeadPlayer,
+            new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]),
+            scheduler,
+            null);
+        check(
+            !P12CombatReports.stateOf(dropLocalDeadPlayer).dead,
+            "late OP_LOCAL_DEAD after ReviveSync is safely ignored");
+
+        // 3. 死亡前从未同步位置（scenePosition == null）时保持 deathPosition == null 且拒绝 OP_REBIRTH_POS
+        noSyncBeforeDeath.characterId(3);
+        noSyncBeforeDeath.playerSerial(9104);
+        P12CombatReports.authorizeRebirth(db, noSyncBeforeDeath);
+        check(
+            P12CombatReports.stateOf(noSyncBeforeDeath).deathPosition == null,
+            "authorizeRebirth keeps deathPosition null when scenePosition was never synced");
+        P12CombatReports.handle(
+            db,
+            noSyncBeforeDeath,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(9104, 100f, 0f, 100f)),
+            scheduler,
+            null);
+        check(
+            noSyncBeforeDeath.scenePosition() == null,
+            "OP_REBIRTH_POS rejected when deathPosition and scenePosition are both null");
+      }
+    } finally {
+      P12CombatReports.bindDefaultBuffScheduler(null);
+      P12CombatReports.clearState(corpseWalker);
+      P12CombatReports.clearState(dropLocalDeadPlayer);
+      P12CombatReports.clearState(otherPlayer);
+      P12CombatReports.clearState(noSyncBeforeDeath);
+      ch.finishAndReleaseAll();
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
