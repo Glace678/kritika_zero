@@ -188,8 +188,7 @@ public final class GatewayHandler
             Integer.toHexString(packet.opcode()).toUpperCase(),
             activeBan.get("id"),
             activeBan.get("reason"));
-        clientSession.revoke();
-        closeChannelQuietly(clientSession);
+        revokeBannedGatewaySession(clientSession, packet.opcode());
         return;
       }
     }
