@@ -211,7 +211,8 @@ public final class SessionManager {
     }
     var targets = new LinkedHashSet<Session>();
     for (Session session : this.sessions.values()) {
-      if (key.equals(normalizeAccount(session.account()))) {
+      if (key.equals(normalizeAccount(session.account()))
+          || key.equals(normalizeAccount(session.pendingAccount()))) {
         targets.add(session);
       }
     }

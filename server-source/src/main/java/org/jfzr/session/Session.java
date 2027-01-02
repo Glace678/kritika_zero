@@ -41,6 +41,7 @@ public final class Session {
   private volatile long accountId = -1L;
   private volatile int characterId = -1;
   private volatile String account = "";
+  private volatile String pendingAccount = "";
   private volatile boolean handshakeDone;
   private volatile boolean cryptEnabled;
   private volatile boolean loginBatchSent;
@@ -338,6 +339,23 @@ public final class Session {
     return this.account;
   }
 
+  public String pendingAccount() {
+    return this.pendingAccount;
+  }
+
+  public void pendingAccount(String accountName) {
+    String next = accountName == null ? "" : accountName;
+    if (next.isEmpty()) {
+      this.pendingAccount = "";
+      return;
+    }
+    synchronized (this.detachLock) {
+      if (!this.revoked && this.account.isEmpty()) {
+        this.pendingAccount = next;
+      }
+    }
+  }
+
   public void account(String accountName) {
     String next = accountName == null ? "" : accountName;
     SessionManager managerToRelease = null;
@@ -358,6 +376,9 @@ public final class Session {
           this.ownedAccountKey = null;
         }
         this.account = next;
+        if (!next.isEmpty()) {
+          this.pendingAccount = "";
+        }
       }
     }
     if (managerToRelease != null && keyToRelease != null) {
@@ -503,6 +524,7 @@ public final class Session {
     synchronized (this.ownershipLock) {
       synchronized (this.detachLock) {
         this.revoked = true;
+        this.pendingAccount = "";
         this.secondPasswordRequired = false;
         this.secondPasswordAuthenticated = false;
         activity.switchPending(false);
