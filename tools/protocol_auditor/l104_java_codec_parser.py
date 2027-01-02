@@ -63,6 +63,11 @@ WRITE_ARRAY_RE = re.compile(r"\bwriteArrayHeader\([^,]+,\s*\"([^\"]+)\"(?:\s*,\s
 WRITE_MAP_RE = re.compile(r"\bwriteMapHeader\([^,]+,\s*\"([^\"]+)\"(?:\s*,\s*(\d+))?")
 WRITE_STRUCT_RE = re.compile(r"\bwriteStructHeader\([^,]+,\s*\"([^\"]+)\"\s*,\s*(\d+)")
 DELEGATE_CALL_RE = re.compile(r"\b([A-Z]\w+)\.(\w+)\(\s*wire(?:\s*,\s*\"([^\"]+)\")?\s*\)")
+SAME_CLASS_CALL_RE = re.compile(r"(?<![.\w])([a-z_]\w*)\(\s*wire(?:\s*,\s*\"([^\"]+)\")?\s*\)")
+METHOD_REF_CALL_RE = re.compile(r"\bwire\.object\([^;{}]*?,\s*([A-Z]\w+)::(\w+)\s*\)", re.S)
+FOR_LIST_OF_RE = re.compile(r"\bfor\s*\(\s*String\s+(\w+)\s*:\s*List\.of\(([^)]*)\)\s*\)\s*\{", re.S)
+JAVA_CONTROL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch"})
+MAX_DELEGATE_DEPTH = 8
 
 
 def _line_of_offset(text: str, offset: int) -> int:
@@ -166,14 +171,31 @@ def _collect_list_calls(
             )
 
 
-def _extract_direct_fields(
+def _expand_list_of_loops(body: str, base_line: int) -> list[tuple[str, int]]:
+    expanded: list[tuple[str, int]] = []
+    for match in FOR_LIST_OF_RE.finditer(body):
+        var_name = match.group(1)
+        literals = re.findall(r"\"([^\"]+)\"", match.group(2))
+        if not literals:
+            continue
+        open_idx = match.end() - 1
+        close_idx = _find_matching_brace(body, open_idx)
+        loop_body = body[open_idx + 1 : close_idx]
+        loop_line = base_line + body.count("\n", 0, open_idx + 1)
+        var_re = re.compile(rf'(?<![.\w"]){re.escape(var_name)}(?![\w"])')
+        for literal in literals:
+            expanded.append((var_re.sub(f'"{literal}"', loop_body), loop_line))
+    return expanded
+
+
+def _extract_direct_fields_once(
     body: str,
     base_line: int,
     source_path: str,
-    override_field: str = "",
-) -> list[JavaFieldSpec]:
-    specs: list[JavaFieldSpec] = []
-    seen: set[str] = set()
+    override_field: str,
+    specs: list[JavaFieldSpec],
+    seen: set[str],
+) -> None:
     _collect_list_calls(body, base_line, source_path, override_field, specs, seen)
 
     simple_patterns = [
@@ -201,7 +223,34 @@ def _extract_direct_fields(
                 specs, seen, name, kind, tag, depth, (),
                 body, base_line, match.start(), source_path, override_field,
             )
+
+
+def _extract_direct_fields(
+    body: str,
+    base_line: int,
+    source_path: str,
+    override_field: str = "",
+) -> list[JavaFieldSpec]:
+    specs: list[JavaFieldSpec] = []
+    seen: set[str] = set()
+    _extract_direct_fields_once(body, base_line, source_path, override_field, specs, seen)
+    for expanded_body, loop_line in _expand_list_of_loops(body, base_line):
+        _extract_direct_fields_once(expanded_body, loop_line, source_path, override_field, specs, seen)
     return specs
+
+
+def _iter_delegate_calls(body: str, current_class: str) -> list[tuple[str, str, str]]:
+    calls: list[tuple[str, str, str]] = []
+    bodies = [body] + [expanded for expanded, _ in _expand_list_of_loops(body, 1)]
+    for snippet in bodies:
+        for match in DELEGATE_CALL_RE.finditer(snippet):
+            calls.append((match.group(1), match.group(2), match.group(3) or ""))
+        for match in SAME_CLASS_CALL_RE.finditer(snippet):
+            if match.group(1) not in JAVA_CONTROL_KEYWORDS:
+                calls.append((current_class, match.group(1), match.group(2) or ""))
+        for match in METHOD_REF_CALL_RE.finditer(snippet):
+            calls.append((match.group(1), match.group(2), ""))
+    return calls
 
 
 def _resolve_delegated_fields(
@@ -209,14 +258,19 @@ def _resolve_delegated_fields(
     branch_start: int,
     branch_end: int,
     source_path: str,
+    current_class: str,
     methods: dict[tuple[str, str], JavaMethodBody],
+    call_stack: frozenset[tuple[str, str]] = frozenset(),
+    depth: int = 0,
 ) -> list[JavaFieldSpec]:
+    if depth >= MAX_DELEGATE_DEPTH:
+        return []
     resolved: list[JavaFieldSpec] = []
-    for match in DELEGATE_CALL_RE.finditer(branch_body):
-        callee = methods.get((match.group(1), match.group(2)))
-        if callee is None:
+    for target_class, method_name, arg_name in _iter_delegate_calls(branch_body, current_class):
+        key = (target_class, method_name)
+        callee = methods.get(key)
+        if callee is None or key in call_stack:
             continue
-        arg_name = match.group(3) or ""
         callee_fields = _extract_direct_fields(
             callee.body, callee.line_start, callee.source_path, override_field=arg_name
         )
@@ -236,7 +290,28 @@ def _resolve_delegated_fields(
                     callee_line_end=callee.line_end,
                 )
             )
+        nested = _resolve_delegated_fields(
+            callee.body,
+            branch_start,
+            branch_end,
+            source_path,
+            callee.class_name,
+            methods,
+            call_stack | {key},
+            depth + 1,
+        )
+        resolved.extend(nested)
     return resolved
+
+
+def _dedupe_fields(fields: list[JavaFieldSpec]) -> tuple[JavaFieldSpec, ...]:
+    seen: set[str] = set()
+    unique: list[JavaFieldSpec] = []
+    for field in fields:
+        if field.name not in seen:
+            seen.add(field.name)
+            unique.append(field)
+    return tuple(unique)
 
 
 def _extract_empty_fields_map(text: str, source_path: str) -> dict[int, JavaOpcodeCodec]:
@@ -268,6 +343,7 @@ def _extract_empty_fields_map(text: str, source_path: str) -> dict[int, JavaOpco
 def _extract_if_branches(
     text: str,
     source_path: str,
+    current_class: str,
     methods: dict[tuple[str, str], JavaMethodBody],
 ) -> dict[int, JavaOpcodeCodec]:
     codecs: dict[int, JavaOpcodeCodec] = {}
@@ -281,14 +357,15 @@ def _extract_if_branches(
         line_start = _line_of_offset(text, match.start())
         line_end = _line_of_offset(text, max(open_idx + 1, trimmed_end - 1))
         fields = _extract_direct_fields(body, line_start, source_path)
-        fields.extend(_resolve_delegated_fields(body, line_start, line_end, source_path, methods))
-        codecs[opcode] = JavaOpcodeCodec(opcode, source_path, line_start, line_end, tuple(fields))
+        fields.extend(_resolve_delegated_fields(body, line_start, line_end, source_path, current_class, methods))
+        codecs[opcode] = JavaOpcodeCodec(opcode, source_path, line_start, line_end, _dedupe_fields(fields))
     return codecs
 
 
 def _extract_case_branches(
     text: str,
     source_path: str,
+    current_class: str,
     methods: dict[tuple[str, str], JavaMethodBody],
 ) -> dict[int, JavaOpcodeCodec]:
     codecs: dict[int, JavaOpcodeCodec] = {}
@@ -299,15 +376,17 @@ def _extract_case_branches(
         line_end = _line_of_offset(text, match.end())
         body = match.group(2)
         fields = _extract_direct_fields(body, line_start, source_path)
-        fields.extend(_resolve_delegated_fields(body, line_start, line_end, source_path, methods))
-        if fields:
-            codecs[opcode] = JavaOpcodeCodec(opcode, source_path, line_start, line_end, tuple(fields))
+        fields.extend(_resolve_delegated_fields(body, line_start, line_end, source_path, current_class, methods))
+        unique_fields = _dedupe_fields(fields)
+        if unique_fields:
+            codecs[opcode] = JavaOpcodeCodec(opcode, source_path, line_start, line_end, unique_fields)
     return codecs
 
 
 def _extract_single_opcode_class(
     text: str,
     source_path: str,
+    current_class: str,
     methods: dict[tuple[str, str], JavaMethodBody],
 ) -> dict[int, JavaOpcodeCodec]:
     match = re.search(r"public\s+static\s+final\s+int\s+OPCODE\s*=\s*(\d+)\s*;", text)
@@ -317,8 +396,8 @@ def _extract_single_opcode_class(
     line_start = 1
     line_end = len(text.splitlines())
     fields = _extract_direct_fields(text, 1, source_path)
-    fields.extend(_resolve_delegated_fields(text, line_start, line_end, source_path, methods))
-    return {opcode: JavaOpcodeCodec(opcode, source_path, line_start, line_end, tuple(fields))}
+    fields.extend(_resolve_delegated_fields(text, line_start, line_end, source_path, current_class, methods))
+    return {opcode: JavaOpcodeCodec(opcode, source_path, line_start, line_end, _dedupe_fields(fields))}
 
 
 def parse_java_codecs(protocol_dir: Path, repo_root: Path | None = None) -> dict[int, JavaOpcodeCodec]:
@@ -340,8 +419,9 @@ def parse_java_codecs(protocol_dir: Path, repo_root: Path | None = None) -> dict
     for path, display, text in file_texts:
         if path.name == "NativeItemCodec.java":
             continue
+        current_class = path.stem
         codecs.update(_extract_empty_fields_map(text, display))
-        codecs.update(_extract_case_branches(text, display, all_methods))
-        codecs.update(_extract_if_branches(text, display, all_methods))
-        codecs.update(_extract_single_opcode_class(text, display, all_methods))
+        codecs.update(_extract_case_branches(text, display, current_class, all_methods))
+        codecs.update(_extract_if_branches(text, display, current_class, all_methods))
+        codecs.update(_extract_single_opcode_class(text, display, current_class, all_methods))
     return codecs
