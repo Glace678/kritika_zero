@@ -111,30 +111,12 @@ def origins(work, jar, application):
     tests = {p.relative_to(root).as_posix()[:-6]: verify.sha256(p) for p in root.rglob("*.class")}
     if TEST not in tests or any(key.split("$", 1)[0] != TEST for key in tests):
         raise ValueError("Unexpected loose classes")
-    loaded = set()
-    log = work / "xml-classes.log"
-    for line in log.read_text(encoding="utf-8").splitlines():
-        before, separator, uri = line.partition(" source: ")
-        name = before.rsplit(" ", 1)[-1]
-        if not separator or not name.startswith("org.jfzr."):
-            continue
-        key = name[len("org.jfzr."):].replace(".", "/")
-        if "$$Lambda/" in key:
-            host = key.split("$$Lambda/", 1)[0]
-            outer = host.split("$", 1)[0]
-            if not {outer, host} <= loaded or uri != "org.jfzr." + outer.replace("/", "."):
-                raise ValueError("Unexpected generated class")
-            continue
-        origin = frozen.origin(uri)
-        if not ((key in tests and origin == location) or (key in application and origin == jar)):
-            raise ValueError("Unexpected class source")
-        loaded.add(key)
-    if TEST not in loaded or not REQUIRED <= loaded:
-        raise ValueError("Incomplete XML import class evidence")
-    return {
-        "classesLogSha256": verify.sha256(log), "test": tests,
-        "business": {name: application[name] for name in sorted(loaded & set(application))},
-    }
+    return frozen.verify_class_binding(
+        work / "xml-classes.log", location, jar, application, tests, REQUIRED | {TEST},
+        lambda_error="Unexpected generated class",
+        origin_error="Unexpected class source",
+        missing_error="Incomplete XML import class evidence",
+    )
 
 
 def experiment(args, work, sources, test, libraries):

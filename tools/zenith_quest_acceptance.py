@@ -152,30 +152,12 @@ def class_proof(work, jar, application):
     loose = {path.relative_to(root).as_posix()[:-6]: verify.sha256(path) for path in root.rglob("*.class")}
     if TEST not in loose or any(key.split("$", 1)[0] != TEST for key in loose):
         raise ValueError("Unexpected loose class")
-    loaded = set()
-    log = work / "accept-classes.log"
-    for line in log.read_text(encoding="utf-8").splitlines():
-        prefix, separator, origin = line.partition(" source: ")
-        name = prefix.rsplit(" ", 1)[-1]
-        if not separator or not name.startswith("org.jfzr."):
-            continue
-        key = name[len("org.jfzr."):].replace(".", "/")
-        if "$$Lambda/" in key:
-            host = key.split("$$Lambda/", 1)[0]
-            owner = host.split("$", 1)[0]
-            if not {owner, host} <= loaded or origin != "org.jfzr." + owner.replace("/", "."):
-                raise ValueError("Unverified generated class")
-            continue
-        source = frozen.origin(origin)
-        if not ((key in loose and source == location) or (key in application and source == jar)):
-            raise ValueError("Unverified business or test class")
-        loaded.add(key)
-    if TEST not in loaded or not REQUIRED <= loaded:
-        raise ValueError("Incomplete JVM class evidence: " + str(sorted(REQUIRED - loaded)))
-    return {
-        "classesLogSha256": verify.sha256(log), "test": loose,
-        "business": {key: application[key] for key in sorted(loaded & set(application))},
-    }
+    return frozen.verify_class_binding(
+        work / "accept-classes.log", location, jar, application, loose, REQUIRED | {TEST},
+        lambda_error="Unverified generated class",
+        origin_error="Unverified business or test class",
+        missing_error=lambda loaded: "Incomplete JVM class evidence: " + str(sorted(REQUIRED - loaded)),
+    )
 
 
 def experiment(work, args, source, libraries):
