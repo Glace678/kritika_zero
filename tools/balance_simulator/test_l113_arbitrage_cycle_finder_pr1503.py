@@ -20,7 +20,16 @@ _REPO_ROOT = _THIS_DIR.parent.parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from l113_arbitrage_cycle_finder_pr1503 import ALL_CHANNELS, run_cli, scan_economy
+from l113_arbitrage_cycle_finder_pr1503 import (
+    ALL_CHANNELS,
+    EconomyEdge,
+    EconomySpec,
+    HyperAction,
+    _project_edges_to_hyper_actions,
+    build_repo_economy_spec,
+    run_cli,
+    scan_economy,
+)
 from l113_arbitrage_fixtures import (
     all_six_classic_fixtures,
     fixture_clean_control,
@@ -155,6 +164,106 @@ class TestL113ArbitrageSuite(unittest.TestCase):
             self.assertEqual(payload["summary"]["total_required_sources"], 11)
             self.assertEqual(len(payload["summary"]["channels_covered"]), 7)
             self.assertLessEqual(payload["summary"]["elapsed_seconds"], 5.0)
+
+    def test_cross_channel_sqlite_xml_arbitrage_detected_exact_roi(self) -> None:
+        """回归验证：SQLite 买原料 + XML R_ARB 合成 + SQLite 卖店 (+3900% ROI) 必须被检出且误差 < 1e-6。"""
+        rules = extract_economy_rules(_REPO_ROOT)
+        sqlite_data = {
+            "items": [
+                {"Id": "Mat_X", "BuyPrice": 10.0, "SellPrice": 5.0},
+                {"Id": "Mat_Y", "BuyPrice": 10.0, "SellPrice": 5.0},
+                {"Id": "Sword_Arb", "BuyPrice": 5000.0, "SellPrice": 1000.0},
+            ]
+        }
+        xml_recipes = [
+            {
+                "shop": "ShopArb",
+                "recipe_id": "R_ARB",
+                "materials": {"Mat_X": 1, "Mat_Y": 1},
+                "output_item": "Sword_Arb",
+                "output_count": 1,
+                "required_gold": 5.0,
+            }
+        ]
+        spec = build_repo_economy_spec(rules, sqlite_data=sqlite_data, xml_recipes=xml_recipes)
+        report = scan_economy(spec)
+        self.assertEqual(report["status"], "ARBITRAGE_DETECTED")
+        self.assertGreaterEqual(report["arbitrage_count"], 1)
+        lp_findings = [f for f in report["arbitrages"] if f["detector"] == "hypergraph_lp"]
+        self.assertEqual(len(lp_findings), 1)
+        finding = lp_findings[0]
+        self.assertLess(abs(finding["net_roi"] - 39.0), 1e-6)
+        self.assertLess(abs(finding["unit_cycle_net_gold"] - 975.0), 1e-6)
+        steps = finding["steps"]
+        self.assertTrue(any("Mat_X" in s["outputs"] and "GOLD" in s["inputs"] for s in steps))
+        self.assertTrue(any("Mat_Y" in s["outputs"] and "GOLD" in s["inputs"] for s in steps))
+        self.assertTrue(any("R_ARB" in str(s["action"]) and "Sword_Arb" in s["outputs"] for s in steps))
+        self.assertTrue(any("Sword_Arb" in s["inputs"] and "GOLD" in s["outputs"] for s in steps))
+
+    def test_cross_channel_baseline_lv1_to_lv75_xml_arbitrage_detected(self) -> None:
+        """回归验证：基线 Equip_Lv1_LOW 经 XML 合成 10x Equip_Lv75_LEGENDARY 跨通道套利必须检出。"""
+        rules = extract_economy_rules(_REPO_ROOT)
+        xml_recipes = [
+            {
+                "shop": "ShopArb",
+                "recipe_id": "R_LV1_TO_LV75",
+                "materials": {"Equip_Lv1_LOW": 1},
+                "output_item": "Equip_Lv75_LEGENDARY",
+                "output_count": 10,
+                "required_gold": 0.0,
+            }
+        ]
+        spec = build_repo_economy_spec(rules, sqlite_data=None, xml_recipes=xml_recipes)
+        report = scan_economy(spec)
+        self.assertEqual(report["status"], "ARBITRAGE_DETECTED")
+        self.assertGreaterEqual(report["arbitrage_count"], 1)
+        lp_findings = [f for f in report["arbitrages"] if f["detector"] == "hypergraph_lp"]
+        self.assertEqual(len(lp_findings), 1)
+        finding = lp_findings[0]
+        self.assertGreater(finding["net_roi"], 1000.0)
+        steps = finding["steps"]
+        self.assertTrue(any("Equip_Lv1_LOW" in s["outputs"] and "GOLD" in s["inputs"] for s in steps))
+        self.assertTrue(any("R_LV1_TO_LV75" in str(s["action"]) for s in steps))
+        self.assertTrue(any("Equip_Lv75_LEGENDARY" in s["inputs"] and "GOLD" in s["outputs"] for s in steps))
+
+    def test_default_repo_snapshot_clean_and_fast(self) -> None:
+        """阴性对照：未注入异常的默认仓库快照必须返回 CLEAN 且耗时 <= 5.0s。"""
+        rules = extract_economy_rules(_REPO_ROOT)
+        spec = build_repo_economy_spec(rules)
+        t0 = time.perf_counter()
+        report = scan_economy(spec)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(report["status"], "CLEAN")
+        self.assertEqual(report["arbitrage_count"], 0)
+        self.assertLessEqual(elapsed, 5.0, f"Default repo snapshot took {elapsed:.3f}s > 5.0s limit")
+
+    def test_projected_edges_dedup_and_no_duplicate_spfa_lp_report(self) -> None:
+        """验证有向边投影去重，且纯单边套利环不会被 SPFA 与 LP 重复上报。"""
+        manual_buy = HyperAction("buy_mat", {"GOLD": 10.0}, {"Mat_A": 1.0}, 0.0, "npc_shop_buy_sell", "ItemInfo:Mat_A")
+        edges = [
+            EconomyEdge("GOLD", "Mat_A", 0.1, 0.0, "npc_shop_buy_sell", "ItemInfo:Mat_A"),
+            EconomyEdge("Mat_A", "GOLD", 20.0, 0.0, "npc_shop_buy_sell", "GetPrice.lua:Mat_A"),
+            EconomyEdge("Mat_A", "GOLD", 0.0, 0.0, "npc_shop_buy_sell", "Invalid:ZeroRate"),
+        ]
+        projected = _project_edges_to_hyper_actions(edges, [manual_buy])
+        self.assertEqual(len(projected), 1)
+        self.assertEqual(projected[0].table_key, "GetPrice.lua:Mat_A")
+
+        # 纯单边套利环 + 无套利的多输入动作：仅应由 SPFA 上报 1 次，LP 不重复上报纯单边环
+        spec = EconomySpec(
+            "spfa_only_no_lp_dup",
+            edges=[
+                EconomyEdge("GOLD", "Item_X", 0.01, 0.0, "npc_shop_buy_sell", "ItemInfo:Item_X", base_gold=100.0),
+                EconomyEdge("Item_X", "GOLD", 125.0, 0.0, "npc_shop_buy_sell", "GetPrice.lua:Item_X"),
+            ],
+            hyper_actions=[
+                HyperAction("safe_disassemble", {"Item_X": 1.0}, {"Dead_Dust": 1.0}, 50.0, "disassembly", "Dis:Item_X"),
+            ],
+        )
+        report = scan_economy(spec)
+        self.assertEqual(report["status"], "ARBITRAGE_DETECTED")
+        self.assertEqual(report["arbitrage_count"], 1)
+        self.assertEqual(report["arbitrages"][0]["detector"], "spfa_cycle")
 
 
 if __name__ == "__main__":

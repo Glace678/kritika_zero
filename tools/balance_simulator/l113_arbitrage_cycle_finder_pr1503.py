@@ -317,19 +317,93 @@ def _build_cycle_repairs(
     return repairs
 
 
-def _detect_hypergraph_finding(actions: list[HyperAction]) -> ArbitrageFinding | None:
+def _project_edges_to_hyper_actions(
+    edges: list[EconomyEdge],
+    existing_actions: list[HyperAction],
+) -> list[HyperAction]:
+    """将有效单入单出有向边投影为等效超图动作，并按 (src, dst, channel, table_key) 与名称去重。"""
+    existing_names = {act.name for act in existing_actions}
+    seen_keys: set[tuple[str, str, str, str]] = set()
+    for act in existing_actions:
+        if len(act.inputs) == 1 and len(act.outputs) == 1:
+            seen_keys.add((next(iter(act.inputs)), next(iter(act.outputs)), act.channel, act.table_key))
+    seen_names = set(existing_names)
+    projected: list[HyperAction] = []
+    for idx, edge in enumerate(edges):
+        if edge.rate <= 0.0 or not math.isfinite(edge.rate):
+            continue
+        dedup_key = (edge.src, edge.dst, edge.channel, edge.table_key)
+        base_name = f"edge_{edge.channel}_{edge.src}_to_{edge.dst}"
+        if dedup_key in seen_keys or base_name in existing_names:
+            continue
+        action_name = f"{base_name}_{idx}" if base_name in seen_names else base_name
+        seen_keys.add(dedup_key)
+        seen_names.add(action_name)
+        projected.append(
+            HyperAction(
+                name=action_name,
+                inputs={edge.src: 1.0},
+                outputs={edge.dst: float(edge.rate)},
+                fee=max(0.0, float(edge.fee)),
+                channel=edge.channel,
+                table_key=edge.table_key,
+                description=edge.description or f"{edge.src} -> {edge.dst} (x{edge.rate:.6g})",
+            )
+        )
+    return projected
+
+
+def _filter_edges_connected_to_actions(
+    edges: list[EconomyEdge],
+    actions: list[HyperAction],
+) -> list[EconomyEdge]:
+    """仅保留与超图动作在非 GOLD 资产上连通的有向边，避免无关单边大图拖慢稠密 LP。"""
+    reachable = {a for act in actions for a in (*act.inputs, *act.outputs) if a != "GOLD"}
+    if not reachable:
+        return []
+    undirected: dict[str, set[str]] = {}
+    for edge in edges:
+        if edge.rate > 0.0 and math.isfinite(edge.rate) and edge.src != "GOLD" and edge.dst != "GOLD":
+            undirected.setdefault(edge.src, set()).add(edge.dst)
+            undirected.setdefault(edge.dst, set()).add(edge.src)
+    queue: deque[str] = deque(reachable)
+    while queue:
+        cur = queue.popleft()
+        for nxt in undirected.get(cur, ()):
+            if nxt not in reachable:
+                reachable.add(nxt)
+                queue.append(nxt)
+    return [
+        e for e in edges
+        if e.rate > 0.0
+        and math.isfinite(e.rate)
+        and (e.src == "GOLD" or e.src in reachable)
+        and (e.dst == "GOLD" or e.dst in reachable)
+        and not (e.src == "GOLD" and e.dst == "GOLD")
+    ]
+
+
+def _detect_hypergraph_finding(
+    actions: list[HyperAction],
+    core_action_count: int | None = None,
+) -> ArbitrageFinding | None:
     if not actions:
         return None
-    asset_set: set[str] = set()
+    asset_set: set[str] = {"GOLD"}
     dict_actions: list[dict[str, object]] = []
     for act in actions:
-        asset_set.update(act.inputs)
-        asset_set.update(act.outputs)
+        for asset, qty in act.inputs.items():
+            if qty > 0.0:
+                asset_set.add(asset)
         dict_actions.append(
             {"name": act.name, "inputs": act.inputs, "outputs": act.outputs, "fee": act.fee, "channel": act.channel, "table_key": act.table_key}
         )
     result = solve_hypergraph_arbitrage(sorted(asset_set), dict_actions, gold_asset="GOLD")
-    return _build_lp_finding(actions, result) if result.arbitrage_found else None
+    if not result.arbitrage_found:
+        return None
+    if core_action_count is not None and not any(idx < core_action_count for idx, _ in result.active_actions):
+        return None
+    return _build_lp_finding(actions, result)
 
 
 def _build_lp_finding(actions: list[HyperAction], result: object) -> ArbitrageFinding:
@@ -373,9 +447,15 @@ def scan_economy(spec: EconomySpec) -> dict[str, object]:
     spfa_cycle = detect_spfa_arbitrage(spec.edges)
     if spfa_cycle is not None:
         findings.append(_build_spfa_finding(spfa_cycle))
-    lp_finding = _detect_hypergraph_finding(spec.hyper_actions)
-    if lp_finding is not None:
-        findings.append(lp_finding)
+    if spec.hyper_actions:
+        relevant_edges = _filter_edges_connected_to_actions(spec.edges, spec.hyper_actions)
+        projected_actions = _project_edges_to_hyper_actions(relevant_edges, spec.hyper_actions)
+        lp_finding = _detect_hypergraph_finding(
+            spec.hyper_actions + projected_actions,
+            core_action_count=len(spec.hyper_actions),
+        )
+        if lp_finding is not None:
+            findings.append(lp_finding)
     elapsed = time.perf_counter() - t0
     node_set = {e.src for e in spec.edges} | {e.dst for e in spec.edges}
     for act in spec.hyper_actions:
