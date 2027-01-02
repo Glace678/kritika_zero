@@ -20,6 +20,14 @@ final class ChatHistory {
       java.util.Collections.newSetFromMap(new WeakHashMap<>());
 
   static void ensureSchema(Database db) {
+    try {
+      ensureSchemaChecked(db);
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to ensure chat_audit_log schema", ex);
+    }
+  }
+
+  private static void ensureSchemaChecked(Database db) throws SQLException {
     if (db == null || db.isReadOnlySnapshot()) {
       return;
     }
@@ -42,8 +50,6 @@ final class ChatHistory {
           Statement st = conn.createStatement()) {
         st.execute(ddl);
         INITIALIZED_DBS.add(db);
-      } catch (SQLException ex) {
-        log.warn("[Chat] Failed to ensure chat_audit_log schema: {}", ex.getMessage());
       }
     }
   }
@@ -60,21 +66,23 @@ final class ChatHistory {
     if (db == null || db.isReadOnlySnapshot()) {
       return;
     }
-    ensureSchema(db);
     String sql =
         "INSERT INTO chat_audit_log(channel,sender_char_id,sender_name,target_name,"
             + "message,design_type,delivered_count,created_at_ms) VALUES(?,?,?,?,?,?,?,?)";
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, channel.name());
-      ps.setInt(2, senderId);
-      ps.setString(3, senderName);
-      ps.setString(4, targetName == null ? "" : targetName);
-      ps.setString(5, message);
-      ps.setString(6, designType == null ? "" : designType);
-      ps.setInt(7, delivered);
-      ps.setLong(8, System.currentTimeMillis());
-      ps.executeUpdate();
+    try {
+      ensureSchemaChecked(db);
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setString(1, channel.name());
+        ps.setInt(2, senderId);
+        ps.setString(3, senderName);
+        ps.setString(4, targetName == null ? "" : targetName);
+        ps.setString(5, message);
+        ps.setString(6, designType == null ? "" : designType);
+        ps.setInt(7, delivered);
+        ps.setLong(8, System.currentTimeMillis());
+        ps.executeUpdate();
+      }
     } catch (SQLException ex) {
       log.warn("[Chat] Failed to persist chat audit entry: {}", ex.getMessage());
     }
@@ -107,7 +115,7 @@ final class ChatHistory {
         }
       }
     } catch (SQLException ex) {
-      log.warn("[Chat] Failed to query chat audit history: {}", ex.getMessage());
+      throw new IllegalStateException("Failed to query chat audit history", ex);
     }
     return out;
   }
