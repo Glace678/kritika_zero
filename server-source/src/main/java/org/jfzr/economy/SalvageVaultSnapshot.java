@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.InventoryItemBusiness;
@@ -311,13 +312,33 @@ final class SalvageVaultSnapshot {
             """, stored.owner(), item.tab(), item.slot()) != 0) {
       throw new IllegalArgumentException("Original bag slot or identity is no longer free");
     }
-    if (count(connection, """
-        SELECT count(*) FROM ItemInfo i WHERE i.row_id=? AND i.Id=?
-          AND (COALESCE(CAST(i.MaxPossessionLimit AS INTEGER),0)<=0 OR
-            (SELECT COALESCE(SUM(v.stack_count),0) FROM character_inventory v
-             WHERE v.character_id=? AND v.item_id=i.Id)<CAST(i.MaxPossessionLimit AS INTEGER))
-        """, item.itemRowId(), item.itemId(), stored.owner()) != 1) {
-      throw new IllegalArgumentException("Original item definition is no longer exact");
+    long maxPossessionLimit = readMaxPossessionLimit(connection, item.itemRowId(), item.itemId());
+    if (maxPossessionLimit > 0
+        && Math.addExact(RewardInventory.totalCount(connection, stored.owner(), item.itemId()), 1L)
+            > maxPossessionLimit) {
+      throw new IllegalArgumentException("Item possession limit reached");
+    }
+  }
+
+  private static long readMaxPossessionLimit(
+      Connection connection, long itemRowId, String itemId) throws SQLException {
+    String sql = """
+        SELECT COALESCE(CAST(i.MaxPossessionLimit AS INTEGER),0)
+        FROM ItemInfo i WHERE i.row_id=? AND i.Id=?
+        """;
+    try (var read = connection.prepareStatement(sql)) {
+      read.setLong(1, itemRowId);
+      read.setString(2, itemId);
+      try (var rows = read.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Original item definition is no longer exact");
+        }
+        long limit = rows.getLong(1);
+        if (rows.next()) {
+          throw new IllegalArgumentException("Original item definition is no longer exact");
+        }
+        return limit;
+      }
     }
   }
 
