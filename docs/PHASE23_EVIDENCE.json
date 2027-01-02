@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP073",
+  "checkpoint": "CP074",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T08:44:25.604443+00:00",
+  "utc": "2027-01-02T08:57:37.274687+00:00",
   "parents": {
-    "kritika_zero": "b3e43202ff5ed00dfaa67ac303e30b2172b1d877",
-    "kritika123": "ee5d6e0726834a53ba3d75408ec118668b45bb64"
+    "kritika_zero": "7f76499baeb04a4c751509550f0db510172ddc89",
+    "kritika123": "1f1bf74fc34914438ec26ef7282f6377cb644155"
   },
   "previous_index": {
-    "server_commit": "b3e43202ff5ed00dfaa67ac303e30b2172b1d877",
+    "server_commit": "7f76499baeb04a4c751509550f0db510172ddc89",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "b33bf281ff286d92f696da1c1b03dfc9181497511f02ddd954d9759c7a0997e8"
+    "sha256": "628ea347f19099c96dda65edeaad50a944f4cfd452e7be1557c54d6096052642"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,19 +19,19 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Retire identical fixed SQL fixture helpers after dual-source and actual checkout verification. Make compiler source-path traversal cheaper without changing a single retained strict parent, ordinal, or field. Old refusals, independent endurance, stale suite failures and private HUD experiment remain distinct.",
+  "scope": "Split the 1,725-line combined party minigame into actual domain owners, exercise 25 real SQLite tables and earned stock-backed inventory. Convert a static economy source cross-table scan into an indexed exact same-source lookup on the authentic catalog.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP073 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP074 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "b3e43202ff5ed00dfaa67ac303e30b2172b1d877",
+      "source_tree": "7f76499baeb04a4c751509550f0db510172ddc89",
       "groups": {
         "main": {
-          "files": 1957,
-          "sloc": 477034,
-          "physical_lines": 539003,
-          "over_450_sloc": 133,
-          "ordered_count_list_sha256": "0ec3342e45be8c1ded6f62e9f3c54c7f0501d54879739e0c0c80c3d290cb7308"
+          "files": 1962,
+          "sloc": 477153,
+          "physical_lines": 539163,
+          "over_450_sloc": 132,
+          "ordered_count_list_sha256": "8f73c9d2b6610dac0ca7889651e30e733c9f452d26e2c5adc01db5a237a0e8d7"
         },
         "test": {
           "files": 1426,
@@ -42,700 +42,930 @@
         }
       }
     },
-    "change_since_frozen_CP072": {
-      "main": 0,
-      "test": -95
+    "change_since_frozen_CP073": {
+      "main": 119,
+      "test": 0
     },
-    "M05_owned_gameplay_SQLite_fixtures": {
-      "candidate_input_source_resolved": {
-        "closures": 18,
-        "redirected_symbols": 214,
-        "same_real_JAR_SHA256": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1",
-        "17_suites_stock_candidate_result": [
-          {
-            "source": "AchievementValidationAndSchemaInitRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/data/dao/MonsterDropConditionRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/data/dao/MonsterEquipmentIdentifyAndAffixRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/data/dao/MonsterEquipmentPoolSafetyRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/data/dao/MonsterLootLifecycleRegression.java",
-            "A": 1,
-            "B": 1
-          },
-          {
-            "source": "org/jfzr/data/dao/MonsterNamedNpcAndSdbGoldRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/economy/TradeEscrowExtendedMetadataRekeyRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/economy/TradeFullBagMailUidCollisionRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/economy/zenith/CashExchangeExpiryIsolationRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/expansion/L009MentorBreakGuardTest.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/expansion/L009MentorBreakProtocolTest.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/expansion/L012DisassembleConcurrencyTest.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/expansion/L014HiddenAchievementConcurrencyTest.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/feature/LoopG15MentorRaidOfflinePhase9Regression.java",
-            "A": 1,
-            "B": 1
-          },
-          {
-            "source": "org/jfzr/feature/Phase9AuctionDisabledRegression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/feature/Phase9MarketDirectBuyAndOid64Regression.java",
-            "A": 0,
-            "B": 0
-          },
-          {
-            "source": "org/jfzr/game/GuildDualModePayloadNormalizationRegression.java",
-            "A": 0,
-            "B": 0
-          }
-        ]
+    "M03_M04_minigame_domain_split": {
+      "original_physical_source_lines": 1725,
+      "individual_production_files_after": {
+        "PartyMiniGameTimeouts": 395,
+        "PartyMiniGameService": 389,
+        "PartyMiniGameBoard": 262,
+        "PartyMiniGameLobby": 238,
+        "PartyMiniGamePackets": 408,
+        "PartyMiniGameRoster": 193
       },
-      "actual_selection": {
-        "parent": "b3e43202ff5ed00dfaa67ac303e30b2172b1d877",
-        "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1",
-        "complete": true,
-        "selected": true,
-        "files": {
-          "server-source/src/test/java/AchievementValidationAndSchemaInitRegression.java": "dc5427c338f33cb137366031f2fe7b0e5dfd1076a993d099335ab66f2457fa31",
-          "server-source/src/test/java/org/jfzr/data/dao/MonsterDropConditionRegression.java": "a2149fcec9bb9e392ee3fc3b72d4a698c6cf6bb6642ae79e65bf4b46ae5c8c62",
-          "server-source/src/test/java/org/jfzr/data/dao/MonsterEquipmentIdentifyAndAffixRegression.java": "05c534096cb6e4dad4693f4299ccce0f47d4f54bed1fd52716aca0f283e7e436",
-          "server-source/src/test/java/org/jfzr/data/dao/MonsterEquipmentPoolSafetyRegression.java": "6a14c090d6a63bc013cf800d58a104348c9ad5646d1e3c2caf937cab9d0a174a",
-          "server-source/src/test/java/org/jfzr/data/dao/MonsterNamedNpcAndSdbGoldRegression.java": "3d394d4cc310ace81e541af819d4a2385bbc3a39ede7080d921808e5a38b2eb3",
-          "server-source/src/test/java/org/jfzr/economy/TradeEscrowExtendedMetadataRekeyRegression.java": "daa76f78ccf58e4e56c05f22fb2d2a7a96ee6789b93d65eb5f83fe3fd7c09572",
-          "server-source/src/test/java/org/jfzr/economy/TradeFullBagMailUidCollisionRegression.java": "e7c021db8edba0d3bb7c6ac5703ba8faa3b6c80d7ee83566f76802cc33eb47c5",
-          "server-source/src/test/java/org/jfzr/economy/zenith/CashExchangeExpiryIsolationRegression.java": "538eda981a70e74fc75de86b7709066936330d0be7f32f010bab31600eaff7db",
-          "server-source/src/test/java/org/jfzr/expansion/L009MentorBreakGuardTest.java": "151fc0bfebba703dab0394f4b4ef43da6e3ade235502841f47bd4e55f24661e8",
-          "server-source/src/test/java/org/jfzr/expansion/L009MentorBreakProtocolTest.java": "da53d821876cbf5ddf0590acfd3381cb6b2d5ee05c9d506b00f5d968991bfe71",
-          "server-source/src/test/java/org/jfzr/expansion/L012DisassembleConcurrencyTest.java": "fb16bc7dcc1299aec0498debda2aa8c6c83f0a6765323d406fe0b73b1dec2de6",
-          "server-source/src/test/java/org/jfzr/expansion/L014HiddenAchievementConcurrencyTest.java": "35595765c6d062bc3b6aefe86ba2bfbf4dfe86c5da55c5a536e053f3d78b1061",
-          "server-source/src/test/java/org/jfzr/feature/Phase9AuctionDisabledRegression.java": "9559ad714e026bf02591a1b29c14ae3fc335ca23905a36a5da1ea3f5be9cd939",
-          "server-source/src/test/java/org/jfzr/feature/Phase9MarketDirectBuyAndOid64Regression.java": "b35230b257a091a173118334e60e5c9143e59acbd480b0870b29e86bc7729e80",
-          "server-source/src/test/java/org/jfzr/game/GuildDualModePayloadNormalizationRegression.java": "099782caef193b6f9e611027b1902fbdfa3165e22beef62e2df17a4e5a68bda7",
-          "server-source/src/test/java/org/jfzr/testing/SqliteFixture.java": "e3b8bee7659545e2ce7d5aeeb8cdc5ae4886089d4e0a47d3fc3f04a6e0fd47e3"
+      "forwarded_existing_public_entry_methods": [
+        "autoMatch",
+        "selectMode",
+        "setReady",
+        "handlePacket",
+        "kickPlayer",
+        "onDisconnect",
+        "cleanupStaleMatchesOnStartup",
+        "processTimeouts",
+        "startTimeoutScheduler",
+        "stopTimeoutScheduler"
+      ],
+      "JDK21_attributed_old_member_refs": 314,
+      "actual_private_source_build": {
+        "parent": "7f76499baeb04a4c751509550f0db510172ddc89",
+        "stock_and_fresh_candidate": [
+          "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1",
+          "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
+        ],
+        "tracked_input_count": 2009,
+        "all_other_jar_members_identical": 5759,
+        "changed_members": [
+          "org/jfzr/pvp/PartyMiniGameBoard$PlayerActionState.class",
+          "org/jfzr/pvp/PartyMiniGameBoard$TileRewardSpec.class",
+          "org/jfzr/pvp/PartyMiniGameBoard.class",
+          "org/jfzr/pvp/PartyMiniGameLobby.class",
+          "org/jfzr/pvp/PartyMiniGamePackets$DispatchOutcome.class",
+          "org/jfzr/pvp/PartyMiniGamePackets.class",
+          "org/jfzr/pvp/PartyMiniGameRoster$DisconnectOutcome.class",
+          "org/jfzr/pvp/PartyMiniGameRoster.class",
+          "org/jfzr/pvp/PartyMiniGameService$ActionResult.class",
+          "org/jfzr/pvp/PartyMiniGameService$DepartedMember.class",
+          "org/jfzr/pvp/PartyMiniGameService$DisconnectOutcome.class",
+          "org/jfzr/pvp/PartyMiniGameService$DispatchOutcome.class",
+          "org/jfzr/pvp/PartyMiniGameService$EndStageResult.class",
+          "org/jfzr/pvp/PartyMiniGameService$LobbyKickEvent.class",
+          "org/jfzr/pvp/PartyMiniGameService$PlayerActionState.class",
+          "org/jfzr/pvp/PartyMiniGameService$PlayerFinalRow.class",
+          "org/jfzr/pvp/PartyMiniGameService$PlayingMatchRow.class",
+          "org/jfzr/pvp/PartyMiniGameService$RemovedMember.class",
+          "org/jfzr/pvp/PartyMiniGameService$StartMatchResult.class",
+          "org/jfzr/pvp/PartyMiniGameService$TileRewardGrant.class",
+          "org/jfzr/pvp/PartyMiniGameService$TileRewardOutcome.class",
+          "org/jfzr/pvp/PartyMiniGameService$TileRewardSpec.class",
+          "org/jfzr/pvp/PartyMiniGameService$TimeoutSweepBatch.class",
+          "org/jfzr/pvp/PartyMiniGameService$TimeoutSweepResult.class",
+          "org/jfzr/pvp/PartyMiniGameService$TurnAdvanceEvent.class",
+          "org/jfzr/pvp/PartyMiniGameService.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts$DepartedMember.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts$LobbyKickEvent.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts$PlayingMatchRow.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts$RemovedMember.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts$TimeoutSweepBatch.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts$TurnAdvanceEvent.class",
+          "org/jfzr/pvp/PartyMiniGameTimeouts.class"
+        ],
+        "unexpected": [],
+        "normal_build": "BUILD OK: 1962 sources, 5742 classes"
+      },
+      "actual_release": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58",
+      "public_outer_and_nested_javap": {
+        "actual": {
+          "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd",
+          "classes": [
+            "org.jfzr.pvp.PartyMiniGameService",
+            "org.jfzr.pvp.PartyMiniGameService$RoomWalletSyncHook",
+            "org.jfzr.pvp.PartyMiniGameService$TileRewardPushHook",
+            "org.jfzr.pvp.PartyMiniGameService$TileRewardGrant",
+            "org.jfzr.pvp.PartyMiniGameService$TimeoutSweepResult",
+            "org.jfzr.pvp.PartyMiniGameService$StartMatchResult",
+            "org.jfzr.pvp.PartyMiniGameService$ActionResult",
+            "org.jfzr.pvp.PartyMiniGameService$PlayerFinalRow",
+            "org.jfzr.pvp.PartyMiniGameService$EndStageResult"
+          ],
+          "bytes": 13068
+        }
+      },
+      "preexisting_plus_new_original_method_tests": [
+        {
+          "pair": 1,
+          "side": "A",
+          "layout": "shared-accounts",
+          "measured_ms": 1962.3248,
+          "thread_allocated_bytes": 11682312,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "b36a3f05dcd5cc093d540ff64ad87df8a7093254b2fef9a0f5b2c359fbca6701"
         },
+        {
+          "pair": 1,
+          "side": "A",
+          "layout": "character-only",
+          "measured_ms": 599.0325,
+          "thread_allocated_bytes": 6779544,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "98446da7de8452875b7d0c8c1769395bb4cb1da95f9798cf2d1336917662fe23"
+        },
+        {
+          "pair": 1,
+          "side": "B",
+          "layout": "shared-accounts",
+          "measured_ms": 1989.187,
+          "thread_allocated_bytes": 11811552,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "9a3c7c6ee454f96ff9cbaa76528b917c9927edf3dc7363c5bb13edf96ecaebcd"
+        },
+        {
+          "pair": 1,
+          "side": "B",
+          "layout": "character-only",
+          "measured_ms": 562.1252,
+          "thread_allocated_bytes": 6884208,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "2b29a3e9aabb13193911d1db44e1f3fabcbebf0807e5a099a8f4be6225ff3211"
+        },
+        {
+          "pair": 2,
+          "side": "B",
+          "layout": "shared-accounts",
+          "measured_ms": 1941.0096,
+          "thread_allocated_bytes": 11809752,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "70f996c33d91d8f0e38a2754ec9a62b261dcdfdfd5ffb941185cf368ea1881a6"
+        },
+        {
+          "pair": 2,
+          "side": "B",
+          "layout": "character-only",
+          "measured_ms": 609.0541,
+          "thread_allocated_bytes": 6882960,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "4887b9e2cad4a0f36a6d91cbce670efdc532a59513ef91c848cf97c0dcc32759"
+        },
+        {
+          "pair": 2,
+          "side": "A",
+          "layout": "shared-accounts",
+          "measured_ms": 1946.2407,
+          "thread_allocated_bytes": 11709336,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "d7c7667237757dfe09e3157d11387f223129540007d69d477c7a4f478d214f76"
+        },
+        {
+          "pair": 2,
+          "side": "A",
+          "layout": "character-only",
+          "measured_ms": 600.6025,
+          "thread_allocated_bytes": 6779544,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "65235f7cda681b233864766bb45ddb604de524099f3a035b1183798d46bf073d"
+        },
+        {
+          "pair": 3,
+          "side": "A",
+          "layout": "shared-accounts",
+          "measured_ms": 2112.3267,
+          "thread_allocated_bytes": 11709704,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "c2f5eb5d46e8f4edf7631a517cdd379db09c436ed4de5764f416da0f2503cb77"
+        },
+        {
+          "pair": 3,
+          "side": "A",
+          "layout": "character-only",
+          "measured_ms": 593.391,
+          "thread_allocated_bytes": 6781784,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "bacf7a5a4b0c621dce9fed3b02c80d256f4fcb2f4e553236a9664b7bccde731e"
+        },
+        {
+          "pair": 3,
+          "side": "B",
+          "layout": "shared-accounts",
+          "measured_ms": 2044.1647,
+          "thread_allocated_bytes": 11811480,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "b9473a4e18b57e3de555bb04a977e11b31590a2c1e567b35c23744715f312b5b"
+        },
+        {
+          "pair": 3,
+          "side": "B",
+          "layout": "character-only",
+          "measured_ms": 582.9542,
+          "thread_allocated_bytes": 6883624,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "f1c6185bdacef3910b0528452f6b0ed02797e62628d7350babef9bedcb7a0e65"
+        }
+      ],
+      "actual_runs": [
+        {
+          "pair": 1,
+          "side": "actual",
+          "layout": "shared-accounts",
+          "measured_ms": 2077.2267,
+          "thread_allocated_bytes": 11813968,
+          "records": {
+            "turns": 80,
+            "ranked": 16,
+            "paid": 10,
+            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "ac2028418f56339993d17d7c77e323d8fdbc713f148cda7291832e6ba62c0ad9"
+        },
+        {
+          "pair": 1,
+          "side": "actual",
+          "layout": "character-only",
+          "measured_ms": 584.3354,
+          "thread_allocated_bytes": 6886736,
+          "records": {
+            "turns": 20,
+            "ranked": 4,
+            "paid": 3,
+            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
+          },
+          "reopened_table_count": 25,
+          "log_sha": "0fcfa92bb4fe77cb53f9a91991728c10cd35eec7f7ede764b62370f871625ec9"
+        }
+      ],
+      "paired_medians_real_methods_ms": {
+        "shared-accounts": {
+          "A": 1962.3248,
+          "B": 1989.187
+        },
+        "character-only": {
+          "A": 599.0325,
+          "B": 582.9542
+        }
+      },
+      "semantics": "Stable public entry and existing ABI maintained; current party ID ordering, dice, reward values, source use, SQL transaction timing, normal callbacks and duration rules unchanged. Remove duplicate member reader and private empty-InventorySlot list wrapper, not client methods or business assertions. This is a readability change, not a speed claim. Cross-process table fingerprints include all 25 tables; each real wall-clock activity ledger timestamp verified against observation interval, never compared as deterministic elapsed time.",
+      "four_real_schema_controls": [
+        {
+          "side": "actual",
+          "shape": "empty",
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "tables": {
+            "minigame_match": [
+              0,
+              "51ded04aea8e707157ecfcec929246cb09589919745244911940a48b5870cd08"
+            ],
+            "minigame_player": [
+              0,
+              "93221e658f9e57f87a306f40d15cb268b7cc989d04d4c122ea9916838d274199"
+            ],
+            "minigame_round_log": [
+              0,
+              "330def30000e48c29e2ca8615cbbbe4d95d797c804819c5e89a7072dbb95e78c"
+            ],
+            "sqlite_sequence": [
+              0,
+              "4cb1eaf14467f226196148cb5688569660cb290d414bae4c1c450b149b62befd"
+            ]
+          },
+          "exit": 0
+        },
+        {
+          "side": "actual",
+          "shape": "legacy",
+          "input_sha256": "910702c8496dc768c78afb211f0e097f19b3bc5a34c099fcd711c4d9cd8487ae",
+          "tables": {
+            "minigame_match": [
+              1,
+              "2114b31ac910acc34d9d0c52738323fba44e9326b5728b3018545b3e412b6233"
+            ],
+            "minigame_player": [
+              1,
+              "c2dfa2b769a3dcbc891f246bb938bbbab338d86ca82d820c0447813c673f5daf"
+            ],
+            "minigame_round_log": [
+              1,
+              "babe55bf1d76f5277414e6cfb0e03dc012ee6bfde2080e211e8327bd9ca0e212"
+            ]
+          },
+          "exit": 0
+        },
+        {
+          "side": "actual",
+          "shape": "mixed-case",
+          "input_sha256": "29a7b772799d2e8eea87ff8cf169f6f0ac26cae67607b6ae84ce5ac764770e6b",
+          "tables": {
+            "minigame_match": [
+              1,
+              "17b5680c247d5f43e873d0f603a2fd8e289b6d40051937f23c3989b5be793dff"
+            ],
+            "minigame_player": [
+              1,
+              "f014417149b3e6a324485d9765621d0d020e3f621114cc6acc47932f2ef4d4c5"
+            ],
+            "minigame_round_log": [
+              1,
+              "babe55bf1d76f5277414e6cfb0e03dc012ee6bfde2080e211e8327bd9ca0e212"
+            ]
+          },
+          "exit": 0
+        },
+        {
+          "side": "actual",
+          "shape": "partial",
+          "input_sha256": "00db675a18462bb31376efdd243f2d796cfaec15f2e0188c68b597fcff33691f",
+          "tables": {
+            "minigame_match": [
+              1,
+              "17b5680c247d5f43e873d0f603a2fd8e289b6d40051937f23c3989b5be793dff"
+            ],
+            "minigame_player": [
+              1,
+              "c2dfa2b769a3dcbc891f246bb938bbbab338d86ca82d820c0447813c673f5daf"
+            ],
+            "minigame_round_log": [
+              1,
+              "babe55bf1d76f5277414e6cfb0e03dc012ee6bfde2080e211e8327bd9ca0e212"
+            ]
+          },
+          "exit": 0
+        }
+      ],
+      "scheduler_cases": [
+        {
+          "pair": 1,
+          "side": "A",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "private-run-1-A-real-scheduler.log",
+          "sha": "412c558c7c24852a4aca01f0c4c99dc6ee6bd4487447e61fb5b5d1ba6f68e81d"
+        },
+        {
+          "pair": 1,
+          "side": "B",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "private-run-1-B-real-scheduler.log",
+          "sha": "060800de00faf768a298158f98fcf0bd5538a16c95ea22c4c822d3ec675b2057"
+        },
+        {
+          "pair": 2,
+          "side": "B",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "private-run-2-B-real-scheduler.log",
+          "sha": "df9d48a482129179ff91e9603a3553775453d6ee655f99cd682e1e9094126611"
+        },
+        {
+          "pair": 2,
+          "side": "A",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "private-run-2-A-real-scheduler.log",
+          "sha": "43911bf16d08f116aed1c5ec564ff4817c33abff041e954a69b26d5e55100c53"
+        },
+        {
+          "pair": 3,
+          "side": "A",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "private-run-3-A-real-scheduler.log",
+          "sha": "9393291ded633554cac83f739905e247758cbe3b03f98b215bd56684dda8db4d"
+        },
+        {
+          "pair": 3,
+          "side": "B",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "private-run-3-B-real-scheduler.log",
+          "sha": "27d02de5c8934ed5023709a143dcbfe11a89e2ddf05391e53761413d9641a657"
+        },
+        {
+          "pair": 1,
+          "side": "actual",
+          "exit": 0,
+          "observed_checks": 30,
+          "log": "actual-run-1-actual-real-scheduler.log",
+          "sha": "7ae789f3adddb8ad1e13652ad6dab5a2281b49675b4a57ab2be56b22d0eb1156"
+        }
+      ],
+      "explicit_scope": "Two normal positive cases from the owned lifecycle fixture only; these do not purport to be every registered suite, real TCP sessions or third-party game behavior.",
+      "true_source_item_tile": {
+        "source_projections": {
+          "ItemInfo": 2,
+          "inventory_tab_map": 1,
+          "InventoryExtendLevelInfo": 6,
+          "character_inventory": 0,
+          "character_inventory_expansion": 0
+        },
+        "six_pair_arms": [
+          {
+            "side": "A",
+            "pair": 1,
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "private-real-tile-1-A.log",
+            "sha": "35fddd51b12dad1166a790a294f373be50ddc407102df03aa241e409bf00d913",
+            "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1"
+          },
+          {
+            "side": "B",
+            "pair": 1,
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "private-real-tile-1-B.log",
+            "sha": "5044063b394de9f5aebcc47f274b0a05d881bcb0aba2c0e559094692853a08e4",
+            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
+          },
+          {
+            "side": "B",
+            "pair": 2,
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "private-real-tile-2-B.log",
+            "sha": "428124e075b0c11383d0898d25853aea92ed9b6d4e1c7764068eaf0cf63b7829",
+            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
+          },
+          {
+            "side": "A",
+            "pair": 2,
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "private-real-tile-2-A.log",
+            "sha": "dd9a42ceb64f33d8d27539b48bcf683ae63394aefe6f205f95b85cf882449e59",
+            "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1"
+          },
+          {
+            "side": "A",
+            "pair": 3,
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "private-real-tile-3-A.log",
+            "sha": "f86631d495483e7b0994cec58e46b138c25576cd4f359a289ab8e890538a8346",
+            "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1"
+          },
+          {
+            "side": "B",
+            "pair": 3,
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "private-real-tile-3-B.log",
+            "sha": "8e03340fb1f4395d0b59bcdcfc697777c07844987b38c12857457ff2417a6159",
+            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
+          }
+        ],
         "actual": [
           {
-            "entry": "AchievementValidationAndSchemaInitRegression",
-            "exit": 0,
-            "log": "live-0-AchievementValidationAndSchemaInitRegression.log",
-            "sha": "b5d927b111c4d61f5836998b92a5bf131d5ee1b1c377f45b7af75a8e28ac5c24"
-          },
-          {
-            "entry": "org.jfzr.data.dao.MonsterDropConditionRegression",
-            "exit": 0,
-            "log": "live-1-MonsterDropConditionRegression.log",
-            "sha": "b17bbd618f364e0b72c6814eeea5a0b96cebf011b23627a510be909999f80ac5"
-          },
-          {
-            "entry": "org.jfzr.data.dao.MonsterEquipmentIdentifyAndAffixRegression",
-            "exit": 0,
-            "log": "live-2-MonsterEquipmentIdentifyAndAffixRegression.log",
-            "sha": "b98e26292c1bf3ff2817b292e95c727a99e654c9b2eb9d9acec782f480f4ad23"
-          },
-          {
-            "entry": "org.jfzr.data.dao.MonsterEquipmentPoolSafetyRegression",
-            "exit": 0,
-            "log": "live-3-MonsterEquipmentPoolSafetyRegression.log",
-            "sha": "2f3328d01d77d91a304c96247ac0f14b1dc788dc8266774bdfbde10c7a233028"
-          },
-          {
-            "entry": "org.jfzr.data.dao.MonsterNamedNpcAndSdbGoldRegression",
-            "exit": 0,
-            "log": "live-4-MonsterNamedNpcAndSdbGoldRegression.log",
-            "sha": "8e631035e2c6c100e74f6cc5933dd59f4728dd3392ebb964c106c537f665eead"
-          },
-          {
-            "entry": "org.jfzr.economy.TradeEscrowExtendedMetadataRekeyRegression",
-            "exit": 0,
-            "log": "live-5-TradeEscrowExtendedMetadataRekeyRegression.log",
-            "sha": "c53ef3a7a9975d8a706833482e8f7e5c007f04408fadb4ad36db1dcd644797cf"
-          },
-          {
-            "entry": "org.jfzr.economy.TradeFullBagMailUidCollisionRegression",
-            "exit": 0,
-            "log": "live-6-TradeFullBagMailUidCollisionRegression.log",
-            "sha": "4ea93d19b28d322bdaa8141e8cba5c0b28f1f89cdd1ec5b01ef1964196e14fa9"
-          },
-          {
-            "entry": "org.jfzr.economy.zenith.CashExchangeExpiryIsolationRegression",
-            "exit": 0,
-            "log": "live-7-CashExchangeExpiryIsolationRegression.log",
-            "sha": "eb1354b9a6deba7d06ccb6ef298be20e2a484cbeb37703d4825f2b70eb624ba4"
-          },
-          {
-            "entry": "org.jfzr.expansion.L009MentorBreakGuardTest",
-            "exit": 0,
-            "log": "live-8-L009MentorBreakGuardTest.log",
-            "sha": "3395cff4bb89734a43230332eed215e102f0aa3647e4d8da900f26209a9725ed"
-          },
-          {
-            "entry": "org.jfzr.expansion.L009MentorBreakProtocolTest",
-            "exit": 0,
-            "log": "live-9-L009MentorBreakProtocolTest.log",
-            "sha": "164b3540d3b17f9f6e8750c7ffd46ae2af5e048b9e00cf72e882b6fd776b6266"
-          },
-          {
-            "entry": "org.jfzr.expansion.L012DisassembleConcurrencyTest",
-            "exit": 0,
-            "log": "live-10-L012DisassembleConcurrencyTest.log",
-            "sha": "d18d27a8805060f75c37ca7728e1d2a5b3b3904b2de9bc084ecab4ccd0d1d4df"
-          },
-          {
-            "entry": "org.jfzr.expansion.L014HiddenAchievementConcurrencyTest",
-            "exit": 0,
-            "log": "live-11-L014HiddenAchievementConcurrencyTest.log",
-            "sha": "8372b7224d7909a028adf5929b257df57a102f2e9955bf501c6a5103fb52efbf"
-          },
-          {
-            "entry": "org.jfzr.feature.Phase9AuctionDisabledRegression",
-            "exit": 0,
-            "log": "live-12-Phase9AuctionDisabledRegression.log",
-            "sha": "822da9fef43040311ac7e90c1bd88c82320a1f2ea8a20bb7e56630173b9c34e3"
-          },
-          {
-            "entry": "org.jfzr.feature.Phase9MarketDirectBuyAndOid64Regression",
-            "exit": 0,
-            "log": "live-13-Phase9MarketDirectBuyAndOid64Regression.log",
-            "sha": "2f11bd4072d923fc2f3ac20fb7dbc4ce6f74250166be414020573b3eea082b60"
-          },
-          {
-            "entry": "org.jfzr.game.GuildDualModePayloadNormalizationRegression",
-            "exit": 0,
-            "log": "live-14-GuildDualModePayloadNormalizationRegression.log",
-            "sha": "a58940e2f4003b42704cc2b29b3f4d465c5d0ddbdbdb1dbf412501cb59378f09"
-          },
-          {
-            "entry": "FixtureBatchContract",
-            "exit": 0,
-            "log": "live-15-FixtureBatchContract.log",
-            "sha": "9e9c15a686be12e9486c34ca8a66dd9a00df8bb005fdaa4bef6113e9f090a978"
-          }
-        ],
-        "untouched_historical_suites": [
-          "org/jfzr/data/dao/MonsterLootLifecycleRegression.java",
-          "org/jfzr/feature/LoopG15MentorRaidOfflinePhase9Regression.java"
-        ],
-        "accepted_suites": [
-          "AchievementValidationAndSchemaInitRegression.java",
-          "org/jfzr/data/dao/MonsterDropConditionRegression.java",
-          "org/jfzr/data/dao/MonsterEquipmentIdentifyAndAffixRegression.java",
-          "org/jfzr/data/dao/MonsterEquipmentPoolSafetyRegression.java",
-          "org/jfzr/data/dao/MonsterNamedNpcAndSdbGoldRegression.java",
-          "org/jfzr/economy/TradeEscrowExtendedMetadataRekeyRegression.java",
-          "org/jfzr/economy/TradeFullBagMailUidCollisionRegression.java",
-          "org/jfzr/economy/zenith/CashExchangeExpiryIsolationRegression.java",
-          "org/jfzr/expansion/L009MentorBreakGuardTest.java",
-          "org/jfzr/expansion/L009MentorBreakProtocolTest.java",
-          "org/jfzr/expansion/L012DisassembleConcurrencyTest.java",
-          "org/jfzr/expansion/L014HiddenAchievementConcurrencyTest.java",
-          "org/jfzr/feature/Phase9AuctionDisabledRegression.java",
-          "org/jfzr/feature/Phase9MarketDirectBuyAndOid64Regression.java",
-          "org/jfzr/game/GuildDualModePayloadNormalizationRegression.java"
-        ],
-        "original_and_candidate": {
-          "begin": "2027-01-02T08:34:11.477790+00:00",
-          "end": "2027-01-02T08:35:49.336324+00:00",
-          "changed_method_declarations": 18,
-          "exact_symbol_resolved_calls": 214
-        },
-        "actual_adopted_helpers_removed": 16,
-        "actual_adopted_javac_resolved_calls": 125,
-        "begin": "2027-01-02T08:39:06.549872+00:00",
-        "ordinary_runtime_only": "Private fixed SQL fixture setup, query-no-row and ordered batch helpers. No change to any production branch, mutable gameplay formula, reference data, assertion or externally visible suite entry. Excluded two stock-red suites without changing or rerunning them.",
-        "end": "2027-01-02T08:40:09.143739+00:00",
-        "unchanged_two_after": {
-          "org/jfzr/data/dao/MonsterLootLifecycleRegression.java": "55de24574b09bfafa4b7726452c9a9b491dadf3f58430f66476528378254da06",
-          "org/jfzr/feature/LoopG15MentorRaidOfflinePhase9Regression.java": "bc592996acf5273752927f6bf637867ce380401fb0ccc49036c46c10910a14e0"
-        },
-        "prod_source_untouched": true,
-        "files_count": 16
-      },
-      "scope": "The two pre-existing failed suites remain unchanged; no false pass, weakened conditions, or test deletion. 15 both-green business test mains + independent SQL connection/autocommit/empty-row/reopen test rerun against actual selected sources and unchanged actual production JAR."
-    },
-    "M17_source_location_component": {
-      "selected_source": {
-        "complete": true,
-        "selected": true,
-        "files": {
-          "kritika_test/tools/sbf4_numeric_source.py": "100dd1e0c7bb172e525b35d363c3ebaab7111821ba27563be55f6869b1fc4e48"
-        },
-        "parent": "ee5d6e0726834a53ba3d75408ec118668b45bb64",
-        "sources": {
-          "ExpTable.xml": "26dc1bb550a5826e784698d5b7bce0d0d77963b7472b5c02e1868c1b60590033",
-          "BattleExpTable.xml": "649296d87097bb6152f047e45f96a114b6b4ecf3f98bffe426db87e222e9e62c",
-          "AasInfo.xml": "16e7ec100dea8df01f6bbf2e7a282ee25eb6350ff7fdaa22e264c36331b2dd57",
-          "Stage/EpAd/RgAd_St07.xml": "06a17039a7f87863b27209043c9faf95020069f2117d952233276d356487ba35"
-        },
-        "single": [
-          {
-            "side": "A",
-            "source": "ExpTable.xml",
-            "exit": 1,
-            "output_filename": "A-0.log",
-            "output_sha256": "e9f09d66e1bf8d107863975ded1f99969fd5cbcfb0bdec961c0e091e682cd747",
-            "persisted_binary_sha": null,
-            "same_first_refused_path": "allm/ExpTableInfo[1]/ExpTable[1]/item[125]"
-          },
-          {
-            "side": "A",
-            "source": "BattleExpTable.xml",
-            "exit": 0,
-            "output_filename": "A-1.log",
-            "output_sha256": "488fcae87b51875848137cb2b35a8f5bd2ce01a405cab13176823ae73a9dceff",
-            "persisted_binary_sha": "224b3394b791e7b383e346db15df2563fd382094552cd0d7c8d66bd019049c92",
-            "physical_readback": {
-              "exit": 0,
-              "sha": "7d38a597a51d0e173ded76d12daa3873bb304cb3d30fee02f05f0b2e192748ef"
-            }
-          },
-          {
-            "side": "A",
-            "source": "AasInfo.xml",
-            "exit": 0,
-            "output_filename": "A-2.log",
-            "output_sha256": "00cf9b1cf866dfb2544d7efed23d134f96f8f58acb5c9248bf1044de8da8d4ae",
-            "persisted_binary_sha": "bbbc537b387116f1e3e397d815e22be7a6166ea2dc92cbea6596d77e1253e8d3",
-            "physical_readback": {
-              "exit": 0,
-              "sha": "75939f5980fad46ab66d9d307c88b254a2814ac33ebab4baedf90dac54696b38"
-            }
-          },
-          {
-            "side": "A",
-            "source": "Stage/EpAd/RgAd_St07.xml",
-            "exit": 1,
-            "output_filename": "A-3.log",
-            "output_sha256": "f55ae94c28a5189585d60f5d9f466cf74b7fa8b945a59705de4a83b58d5fe006",
-            "persisted_binary_sha": null,
-            "same_first_refused_path": "allm/Stage[1]/item[1]/MinimumPlayerLimit[13]"
-          },
-          {
-            "side": "B",
-            "source": "ExpTable.xml",
-            "exit": 1,
-            "output_filename": "B-0.log",
-            "output_sha256": "e9f09d66e1bf8d107863975ded1f99969fd5cbcfb0bdec961c0e091e682cd747",
-            "persisted_binary_sha": null,
-            "same_first_refused_path": "allm/ExpTableInfo[1]/ExpTable[1]/item[125]"
-          },
-          {
-            "side": "B",
-            "source": "BattleExpTable.xml",
-            "exit": 0,
-            "output_filename": "B-1.log",
-            "output_sha256": "488fcae87b51875848137cb2b35a8f5bd2ce01a405cab13176823ae73a9dceff",
-            "persisted_binary_sha": "224b3394b791e7b383e346db15df2563fd382094552cd0d7c8d66bd019049c92",
-            "physical_readback": {
-              "exit": 0,
-              "sha": "7d38a597a51d0e173ded76d12daa3873bb304cb3d30fee02f05f0b2e192748ef"
-            }
-          },
-          {
-            "side": "B",
-            "source": "AasInfo.xml",
-            "exit": 0,
-            "output_filename": "B-2.log",
-            "output_sha256": "00cf9b1cf866dfb2544d7efed23d134f96f8f58acb5c9248bf1044de8da8d4ae",
-            "persisted_binary_sha": "bbbc537b387116f1e3e397d815e22be7a6166ea2dc92cbea6596d77e1253e8d3",
-            "physical_readback": {
-              "exit": 0,
-              "sha": "75939f5980fad46ab66d9d307c88b254a2814ac33ebab4baedf90dac54696b38"
-            }
-          },
-          {
-            "side": "B",
-            "source": "Stage/EpAd/RgAd_St07.xml",
-            "exit": 1,
-            "output_filename": "B-3.log",
-            "output_sha256": "f55ae94c28a5189585d60f5d9f466cf74b7fa8b945a59705de4a83b58d5fe006",
-            "persisted_binary_sha": null,
-            "same_first_refused_path": "allm/Stage[1]/item[1]/MinimumPlayerLimit[13]"
-          },
-          {
             "side": "actual",
-            "source": "ExpTable.xml",
-            "exit": 1,
-            "output_filename": "actual-0.log",
-            "output_sha256": "e9f09d66e1bf8d107863975ded1f99969fd5cbcfb0bdec961c0e091e682cd747",
-            "persisted_binary_sha": null,
-            "same_first_refused_path": "allm/ExpTableInfo[1]/ExpTable[1]/item[125]"
-          },
-          {
-            "side": "actual",
-            "source": "BattleExpTable.xml",
-            "exit": 0,
-            "output_filename": "actual-1.log",
-            "output_sha256": "488fcae87b51875848137cb2b35a8f5bd2ce01a405cab13176823ae73a9dceff",
-            "persisted_binary_sha": "224b3394b791e7b383e346db15df2563fd382094552cd0d7c8d66bd019049c92",
-            "physical_readback": {
-              "exit": 0,
-              "sha": "7d38a597a51d0e173ded76d12daa3873bb304cb3d30fee02f05f0b2e192748ef"
-            }
-          },
-          {
-            "side": "actual",
-            "source": "AasInfo.xml",
-            "exit": 0,
-            "output_filename": "actual-2.log",
-            "output_sha256": "00cf9b1cf866dfb2544d7efed23d134f96f8f58acb5c9248bf1044de8da8d4ae",
-            "persisted_binary_sha": "bbbc537b387116f1e3e397d815e22be7a6166ea2dc92cbea6596d77e1253e8d3",
-            "physical_readback": {
-              "exit": 0,
-              "sha": "75939f5980fad46ab66d9d307c88b254a2814ac33ebab4baedf90dac54696b38"
-            }
-          },
-          {
-            "side": "actual",
-            "source": "Stage/EpAd/RgAd_St07.xml",
-            "exit": 1,
-            "output_filename": "actual-3.log",
-            "output_sha256": "f55ae94c28a5189585d60f5d9f466cf74b7fa8b945a59705de4a83b58d5fe006",
-            "persisted_binary_sha": null,
-            "same_first_refused_path": "allm/Stage[1]/item[1]/MinimumPlayerLimit[13]"
-          }
-        ],
-        "existing_contract_suite": [
-          {
-            "side": "A",
-            "exit": 0,
-            "output": "A-contracts.log",
-            "sha": "95b8715efd83c9e30da4150601f1f475ab249fcc1662209bd36e4af0ba86cf1c",
-            "summary": [
-              "Ran 22 tests in 0.867s",
-              "OK"
-            ]
-          },
-          {
-            "side": "B",
-            "exit": 0,
-            "output": "B-contracts.log",
-            "sha": "0305d84ebef248e3250d4943fec102fbdd15f5a955f91e7894bfe08d2918b0a5",
-            "summary": [
-              "Ran 22 tests in 0.855s",
-              "OK"
-            ]
-          },
-          {
-            "side": "actual",
-            "exit": 0,
-            "output": "actual-contracts.log",
-            "sha": "d29a6c7b08e09e67cf0be45388d06de703d69c83e45ba4a784ce1af159587dc9",
-            "summary": [
-              "Ran 22 tests in 0.807s",
-              "OK"
-            ]
-          }
-        ],
-        "batch": [
-          {
-            "side": "A",
-            "exit": 1,
-            "counts": {
-              "persisted_readback": 2,
-              "failed": 2
-            },
-            "manifest": "845110b73810e31caf300ad428a70617982cc2593d5011283c9f4151b2679cae",
-            "physical_outputs": [
-              {
-                "file": "AasInfo.xml",
-                "status": "persisted_readback",
-                "artifact": "bbbc537b387116f1e3e397d815e22be7a6166ea2dc92cbea6596d77e1253e8d3"
-              },
-              {
-                "file": "BattleExpTable.xml",
-                "status": "persisted_readback",
-                "artifact": "224b3394b791e7b383e346db15df2563fd382094552cd0d7c8d66bd019049c92"
-              },
-              {
-                "file": "ExpTable.xml",
-                "status": "failed",
-                "artifact": null
-              },
-              {
-                "file": "Stage/EpAd/RgAd_St07.xml",
-                "status": "failed",
-                "artifact": null
-              }
-            ]
-          },
-          {
-            "side": "B",
-            "exit": 1,
-            "counts": {
-              "persisted_readback": 2,
-              "failed": 2
-            },
-            "manifest": "845110b73810e31caf300ad428a70617982cc2593d5011283c9f4151b2679cae",
-            "physical_outputs": [
-              {
-                "file": "AasInfo.xml",
-                "status": "persisted_readback",
-                "artifact": "bbbc537b387116f1e3e397d815e22be7a6166ea2dc92cbea6596d77e1253e8d3"
-              },
-              {
-                "file": "BattleExpTable.xml",
-                "status": "persisted_readback",
-                "artifact": "224b3394b791e7b383e346db15df2563fd382094552cd0d7c8d66bd019049c92"
-              },
-              {
-                "file": "ExpTable.xml",
-                "status": "failed",
-                "artifact": null
-              },
-              {
-                "file": "Stage/EpAd/RgAd_St07.xml",
-                "status": "failed",
-                "artifact": null
-              }
-            ]
-          },
-          {
-            "side": "actual",
-            "exit": 1,
-            "counts": {
-              "persisted_readback": 2,
-              "failed": 2
-            },
-            "manifest": "845110b73810e31caf300ad428a70617982cc2593d5011283c9f4151b2679cae",
-            "physical_outputs": [
-              {
-                "file": "AasInfo.xml",
-                "status": "persisted_readback",
-                "artifact": "bbbc537b387116f1e3e397d815e22be7a6166ea2dc92cbea6596d77e1253e8d3"
-              },
-              {
-                "file": "BattleExpTable.xml",
-                "status": "persisted_readback",
-                "artifact": "224b3394b791e7b383e346db15df2563fd382094552cd0d7c8d66bd019049c92"
-              },
-              {
-                "file": "ExpTable.xml",
-                "status": "failed",
-                "artifact": null
-              },
-              {
-                "file": "Stage/EpAd/RgAd_St07.xml",
-                "status": "failed",
-                "artifact": null
-              }
-            ]
-          }
-        ],
-        "begin": "2027-01-02T08:42:21.597398+00:00",
-        "end": "2027-01-02T08:42:35.499572+00:00"
-      },
-      "paired_timings": {
-        "source_count": 10,
-        "source_sha256": {
-          "ExpTable.xml": "26dc1bb550a5826e784698d5b7bce0d0d77963b7472b5c02e1868c1b60590033",
-          "Action/Npc/Monster/Rg07_KoredisOgre_Red.xml": "a324f031e0fcc4328a2a9fc250528be65a9559a8e121933d52902b1462042eb0",
-          "Stage/EpAd/RgAd_St07.xml": "06a17039a7f87863b27209043c9faf95020069f2117d952233276d356487ba35",
-          "NpcList/22_FixedNpc/ShopInfo_CN.xml": "aad82f74056cc9c3c064078dd1c87fc77d7f62a55e82db26b68a2b0f3378e4bb",
-          "Stage/Pop/Pop_Weekly_St04a_Grade7.xml": "add0fbddd77dcf980c7c48f5a355a46037e17039ba4be41d133b9a50c2563c76",
-          "Action/Npc/MonsterBoss/Rg08Boss_XenoSummoner_AB.xml": "d90d02fb4b6229260bf299c626a09c53761c29dff380cb073dda2c24188f5d60",
-          "Item/ObjectItemDrop.xml": "8857809e5a68d5fd26ec24ab3678ed2e26fa9496fb7ee613b4f9514235150793",
-          "Projectile/NpcProjectile/DualNpc/DualDetmoltProjectile.xml": "32d99e9b8c01af01adeadc2d48cab6c1d20dd8ba3538cb796d07b69a4473733b",
-          "Buff/GalaxyLordBuff.xml": "e1cc777dfdcb6279088558f154cbb82a19330db0f7df820e67b1c689d5bd0705",
-          "Stage/Pop/Pop_Weekly_St03a_Grade2.xml": "ff47dc05f7abffb3838bb57ed2cd057430cf4784d01e81318ea73da9b0a95f13"
-        },
-        "source_bytes": 1924358,
-        "source_paths_per_pass": 16,
-        "input_trees": 17617,
-        "warm": {
-          "A": [
-            {
-              "CPU_ms": 15.625,
-              "elapsed_ms": 17.4628,
-              "actual_paths_checked": 48
-            },
-            3
-          ],
-          "B": [
-            {
-              "CPU_ms": 0.0,
-              "elapsed_ms": 11.3218,
-              "actual_paths_checked": 48
-            },
-            3
-          ]
-        },
-        "runs": [
-          {
             "pair": 1,
-            "side": "A",
-            "CPU_ms": 218.75,
-            "elapsed_ms": 220.3114,
-            "actual_paths_checked": 704
-          },
-          {
-            "pair": 1,
-            "side": "B",
-            "CPU_ms": 156.25,
-            "elapsed_ms": 138.2917,
-            "actual_paths_checked": 704
-          },
-          {
-            "pair": 2,
-            "side": "B",
-            "CPU_ms": 156.25,
-            "elapsed_ms": 133.5666,
-            "actual_paths_checked": 704
-          },
-          {
-            "pair": 2,
-            "side": "A",
-            "CPU_ms": 250.0,
-            "elapsed_ms": 234.1596,
-            "actual_paths_checked": 704
-          },
-          {
-            "pair": 3,
-            "side": "A",
-            "CPU_ms": 250.0,
-            "elapsed_ms": 235.0765,
-            "actual_paths_checked": 704
-          },
-          {
-            "pair": 3,
-            "side": "B",
-            "CPU_ms": 125.0,
-            "elapsed_ms": 148.2306,
-            "actual_paths_checked": 704
+            "bag": [
+              [
+                801,
+                1,
+                0,
+                11015,
+                "Event_Bind_EnhanceStone",
+                2,
+                0
+              ]
+            ],
+            "players": [
+              [
+                801,
+                6,
+                645,
+                2,
+                0,
+                1
+              ],
+              [
+                802,
+                5,
+                90,
+                0,
+                0,
+                1
+              ]
+            ],
+            "log": "actual-real-tile-1-actual.log",
+            "sha": "d41b25bed050dcfb244df38c19e591258e622aabf70616dd47c258aeeeabf871",
+            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
           }
         ],
-        "clock": "Only locate+compare each retained bound path in pre-parsed real documents, not compiler speed. Same measured path with independent saved source positions each time. Default 8 logical CPUs, long-run proper first-party server may idle in the background; rendering timing held separately.",
-        "start": "2027-01-02T08:41:26.698939+00:00",
-        "complete": true,
-        "turns_per_arm": 44,
-        "medians": {
-          "CPU_ms": {
-            "A": 250.0,
-            "B": 156.25
-          },
-          "elapsed_ms": {
-            "A": 234.1596,
-            "B": 138.2917
-          }
-        },
-        "wins": {
-          "CPU_ms": 3,
-          "elapsed_ms": 3
-        },
-        "eligible": true,
-        "end": "2027-01-02T08:41:27.861506+00:00"
-      },
-      "original_manifests_and_inputs": "cp073-sbf4-refusal-walk/inputs.json",
-      "scope": "Same-machine source-path component only; three alternating A/B, B/A, A/B; both process CPU and elapsed medians at least 5% faster, both win at least 2/3, same complete schema-only source paths; two positive and two negative actual user CLI inputs and identical strict batch; original full M17 verdict unchanged. File discovery, parse/compile, disk and whole-corpus speed excluded from timing. Do not call natural RSS results until all six true endurance arms complete.",
-      "separate_whole_corpus_last_verified": {
-        "at": "CP071",
-        "sources": 4653,
-        "verified_artifacts": 4125,
-        "plain": 6,
-        "refused": 522,
-        "manifest_sha256": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
-        "new_4653_run_here": false
+        "scope": "Real original two matching ItemInfo rows, actual consumed-tab mapping and native capacity rows projected without reading or importing actual player accounts/inventories. Independent empty bag and two ordinary offline game actors. Not a real client or authenticated TCP test."
       }
     },
-    "M20_private_only_not_a_new_browser_measurement": {
-      "scope": "Two private, byte-identical projected display traces from actual first-party FrameGraph.draw, across wrap/resize, change/unchanged and context restore, typed/untyped/missing projections; not an Edge visual or timing acceptance.",
-      "cases": 240,
-      "trace_files": [
-        "graph-positions-stock.json",
-        "graph-positions-candidate.json"
-      ],
-      "sha256_both": "6879950a1e05f68ee52a903ed585b651485c3caecbdf1956c7e89c19c59363a9",
-      "bytes": 206272,
-      "private_only": true,
-      "real_Edge_timing": "Queued after ongoing ten-role natural RSS study to avoid competing workloads."
-    },
-    "M12_endurance_interim": {
-      "asof": "2027-01-02T08:44:19.283836+00:00",
-      "prior_attempt_completed_arms": 0,
-      "prior_state": "incomplete",
-      "prior_error": "AssertionError()",
-      "new_own_normally_registered_roles": 10,
-      "new_enrollment_completed": true,
-      "normal_register_spacing_s": 130,
-      "state": "measuring",
-      "completed_protocol": false,
-      "required_arms": 6,
-      "begun_arms_at_snapshot": 1,
-      "finished_ten_retention_arms": 0,
-      "source_jar_witnesses": {
-        "A": "4b5e622d56baac1e94d753429684d0cb927c6e498572531d1641a56258c794bd",
-        "B": "0b4722f297ea5fe2eb6f4fe2e866a6b59433dbc70a781408d30daed72f8cd522"
+    "M14_M24_economy_disassembly_source_lookup": {
+      "complete": true,
+      "selected": true,
+      "parent": "1f1bf74fc34914438ec26ef7282f6377cb644155",
+      "files": {
+        "tools/common/p20_economy_sources.py": "ef0b245e9c91393eb798fbe5108e104fa743724c421c266a7e7cf81078503ab2"
       },
-      "input_SQLite_fixture_sha256": "c40418fb68cbe014bc140fd69dc52f36a59fa88bd6c0f042207be214a6788e26",
-      "note": "Two frozen first-party original/candidate JAR owners; both measured from same secure in-memory QA registrations, no player credentials, no bypass, and no empty or post-GC data claimed as sustained ten-session memory."
+      "real_static_db_sha256": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757",
+      "real_static_db_bytes": 916750336,
+      "scope": "Ordinary economy-sources provenance joins direct disassembly parent by physical row and exact original text + filename + top-level owner; no change to market/CPI model, game costs, roles or source database. Paired original CLI + component on same Win11 machine, not a whole G24 pass.",
+      "start": "2027-01-02T08:53:14.653529+00:00",
+      "runs": [
+        {
+          "side": "A",
+          "pair": 1,
+          "component_ms": 232.9568,
+          "full_cli_ms": 888.4238,
+          "cli": {
+            "ms": 888.4238,
+            "exit": 0,
+            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+            "output": "1-A.log"
+          }
+        },
+        {
+          "side": "B",
+          "pair": 1,
+          "component_ms": 17.183,
+          "full_cli_ms": 645.2711,
+          "cli": {
+            "ms": 645.2711,
+            "exit": 0,
+            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+            "output": "1-B.log"
+          }
+        },
+        {
+          "side": "B",
+          "pair": 2,
+          "component_ms": 15.8571,
+          "full_cli_ms": 662.2048,
+          "cli": {
+            "ms": 662.2048,
+            "exit": 0,
+            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+            "output": "2-B.log"
+          }
+        },
+        {
+          "side": "A",
+          "pair": 2,
+          "component_ms": 247.2605,
+          "full_cli_ms": 826.9243,
+          "cli": {
+            "ms": 826.9243,
+            "exit": 0,
+            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+            "output": "2-A.log"
+          }
+        },
+        {
+          "side": "A",
+          "pair": 3,
+          "component_ms": 247.4792,
+          "full_cli_ms": 827.3911,
+          "cli": {
+            "ms": 827.3911,
+            "exit": 0,
+            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+            "output": "3-A.log"
+          }
+        },
+        {
+          "side": "B",
+          "pair": 3,
+          "component_ms": 17.5459,
+          "full_cli_ms": 495.0174,
+          "cli": {
+            "ms": 495.0174,
+            "exit": 0,
+            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+            "output": "3-B.log"
+          }
+        }
+      ],
+      "actual": [
+        {
+          "ms": 505.3213,
+          "exit": 0,
+          "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+          "output": "actual-from-checkout.log"
+        }
+      ],
+      "schema_sha256": {
+        "ItemDisassemblyInfo": "886435c3277870bab67935e39e2c028a7dfc7f96859a15a97ab7232fc554bb18",
+        "DisassemblyOutput": "9f411163dac0c894314c569942bccb0617482836bf877836906471ae73b3cfff"
+      },
+      "real_oracle": {
+        "outputs": 1597,
+        "exact_parent": 1597,
+        "exact_item": 1597,
+        "positive_range": 1597
+      },
+      "plans": {
+        "A": [
+          "SEARCH d USING INDEX idx_DisassemblyOutput_parent (_parent_table=?)",
+          "SCAN p LEFT-JOIN",
+          "CORRELATED SCALAR SUBQUERY 1",
+          "SEARCH i USING INDEX idx_ItemInfo_Id (Id=?)"
+        ],
+        "B": [
+          "SEARCH d USING INDEX idx_DisassemblyOutput_parent (_parent_table=?)",
+          "SEARCH p USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "CORRELATED SCALAR SUBQUERY 1",
+          "SEARCH i USING INDEX idx_ItemInfo_Id (Id=?)"
+        ]
+      },
+      "mixed_source_crosscheck": {
+        "authored_child_rows": 204,
+        "expected_aggregate": {
+          "outputs": 216,
+          "exact_parent": 60,
+          "exact_item": 72,
+          "positive_range": 5
+        },
+        "cases": "same integer in two files; duplicate parents; nested rows; 64-bit limit; unnormalized zero, signs, decimals, spaces, nulls, wrong items/parents and mixed quantity ranges independently retained."
+      },
+      "medians": {
+        "component_ms": {
+          "A": 247.2605,
+          "B": 17.183
+        },
+        "full_cli_ms": {
+          "A": 827.3911,
+          "B": 645.2711
+        }
+      },
+      "wins": {
+        "component_ms": 3,
+        "full_cli_ms": 3
+      },
+      "eligible": true,
+      "end": "2027-01-02T08:53:24.267495+00:00"
     },
-    "formal_status": "IN_PROGRESS. No new gate pass. M04/M05 remain unmet. M12 remains an ongoing natural ten-owner six-arm study; no projected RSS or synthetic-login substitution. M17 strict whole resource count unchanged. M20 native steady run deliberately queued after M12 to avoid overlapping timed environments.",
+    "G24_scope": "Economy input relationship only: identical output; it does not establish 365/730-day CPI convergence or any live-player inflation. Other full-table scans and historical gates remain open.",
+    "M12_ten_authorized_actors_current": {
+      "phase": "measuring",
+      "completed_all": false,
+      "expected_arms": 6,
+      "normal_enrolled": 10,
+      "real_started_at_snapshot": [
+        {
+          "side": "A",
+          "pair": 1,
+          "pid_started": "2027-01-02T08:39:23.144914+00:00",
+          "normally_selected": 10,
+          "unique_ordinary_ten_witness": 10,
+          "empty_331s": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 142.125,
+            "last_180s_max_MiB": 232.640625,
+            "all_steady_le_180_MiB": false
+          },
+          "natural_ten_samples_so_far": 11,
+          "natural_ten_complete": false,
+          "final_GC_diagnostic_complete": false
+        }
+      ],
+      "warning": "Frozen main+six genuine startup declarations vs the pinned unchanged earlier candidate, not later CP074; first A baseline observation cannot establish any leading/default-collector/ten-session gate."
+    },
+    "M20_private_Edge_timing_after_M12": {
+      "current_step": "waiting until ten-session natural RSS/retention study releases the machine",
+      "completed_timed_runs": 0,
+      "private_only": true,
+      "unchanged_g54": true
+    },
+    "formal_status": "IN_PROGRESS. Significant minigame production refactor physically validated; no new overall M01–M24 gate pass. No substituted benchmark, original client launch, unverified main, false full W07 or fabricated resource projection.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "b3e43202ff5ed00dfaa67ac303e30b2172b1d877",
+          "sha": "7f76499baeb04a4c751509550f0db510172ddc89",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP072.bundle",
-          "bundle_sha256": "59b8e0d0ee184752e84d98ab8c164613d31ad89badbddcb343ba6613ce8e1f13",
-          "remote_readback_at": "2027-01-02T08:31:12.612238+00:00"
+          "bundle": "kritika_zero-CP073.bundle",
+          "bundle_sha256": "efc3fa9d5bcc56d15e164b36314971a2482ada24b65678021caf012a708be2b1",
+          "remote_readback_at": "2027-01-02T08:45:05.028868+00:00"
         },
         "kritika123": {
-          "sha": "ee5d6e0726834a53ba3d75408ec118668b45bb64",
+          "sha": "1f1bf74fc34914438ec26ef7282f6377cb644155",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP072.bundle",
-          "bundle_sha256": "7471b71d63657ae3a96b687726e98978ce775d8b53b5ce49d95a5dc727575caa",
-          "remote_readback_at": "2027-01-02T08:31:22.684145+00:00"
+          "bundle": "kritika123-CP073.bundle",
+          "bundle_sha256": "351d2715cb32a27212c0899fa00094d738ebc2be7361d06f23eeec5a27c7f119",
+          "remote_readback_at": "2027-01-02T08:44:42.422075+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP073\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP074\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -811,473 +1041,377 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP072"
+      "last_fully_verified_parent_checkpoint": "CP073"
     }
   },
   "receipts": {
-    "checkpoints/CP072/kritika123-exact-status.json": {
+    "checkpoints/CP073/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "1e3c6176cbb5137a5c54562560fce2a46777b4a82ddb159d0e5d4691f7d7ad82"
+      "sha256": "910ca43163a2d7e87c1f48f26a42b2c8931c963c43a99016ecffa817c45886d0"
     },
-    "checkpoints/CP072/kritika_zero-exact-status.json": {
+    "checkpoints/CP073/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "c19f65ec32278c8a650c66a072f2ba2d2051d6eaf0eff51604fb0f0242a0ccda"
-    },
-    "cp072-domain-dedup/inventory.json": {
-      "bytes": 212131,
-      "sha256": "72d222dbd93fe075ee4e2906646ccd124e418bfd94cc5138a13a732b3c1e071f"
+      "sha256": "d8d5a775c097ef45ffffa2f2d0e9ee1adee4fc8d9820126ea5e31a93e21011df"
     },
     "cp072-ten-session-endurance/preflight.json": {
       "bytes": 741,
       "sha256": "5205ae7876737a1799f04cba6716e6ec4e66d52a36e8b49a2f017d02038ef3b3"
     },
-    "cp073-domain-fixtures/FixtureBatchContract.java": {
-      "bytes": 1798,
-      "sha256": "c91feac5ac2190e1c765aa714e1e650e3926215af9b692a4864ffce644b8c1ac"
-    },
-    "cp073-domain-fixtures/FixtureReferences.java": {
-      "bytes": 4169,
-      "sha256": "3f1756903ea3628b1e5bf1078b2684731893fec1ac5e39d8d5089fd618eb2bd0"
-    },
-    "cp073-domain-fixtures/actual-diff-check.log": {
-      "bytes": 186,
-      "sha256": "018da2d22448e8de0d8e72738a5232e50be11eede2459984bbb8fbc0ca39474a"
-    },
-    "cp073-domain-fixtures/actual-javac.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp073-domain-fixtures/decision.json": {
-      "bytes": 9030,
-      "sha256": "f115c399b8f104b9689d5fbd14922ca49e45bb7921fe8fbb0f7f7c1088168ab1"
-    },
-    "cp073-domain-fixtures/edits.tsv": {
-      "bytes": 25794,
-      "sha256": "ac9fc1b4c363252d66480593095706a885ee753ecd86175338d7bdbe5a1708be"
-    },
-    "cp073-domain-fixtures/exercise.py": {
-      "bytes": 2899,
-      "sha256": "a8ca94c31c33f89a0e30559d30ff681b409896fd53943c05454ce307217b425e"
-    },
-    "cp073-domain-fixtures/javac-A.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp073-domain-fixtures/javac-B.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp073-domain-fixtures/live-0-AchievementValidationAndSchemaInitRegression.log": {
-      "bytes": 1122,
-      "sha256": "b5d927b111c4d61f5836998b92a5bf131d5ee1b1c377f45b7af75a8e28ac5c24"
-    },
-    "cp073-domain-fixtures/live-1-MonsterDropConditionRegression.log": {
-      "bytes": 1239,
-      "sha256": "b17bbd618f364e0b72c6814eeea5a0b96cebf011b23627a510be909999f80ac5"
-    },
-    "cp073-domain-fixtures/live-10-L012DisassembleConcurrencyTest.log": {
-      "bytes": 261,
-      "sha256": "d18d27a8805060f75c37ca7728e1d2a5b3b3904b2de9bc084ecab4ccd0d1d4df"
-    },
-    "cp073-domain-fixtures/live-11-L014HiddenAchievementConcurrencyTest.log": {
-      "bytes": 1310,
-      "sha256": "8372b7224d7909a028adf5929b257df57a102f2e9955bf501c6a5103fb52efbf"
-    },
-    "cp073-domain-fixtures/live-12-Phase9AuctionDisabledRegression.log": {
-      "bytes": 329,
-      "sha256": "822da9fef43040311ac7e90c1bd88c82320a1f2ea8a20bb7e56630173b9c34e3"
-    },
-    "cp073-domain-fixtures/live-13-Phase9MarketDirectBuyAndOid64Regression.log": {
-      "bytes": 346,
-      "sha256": "2f11bd4072d923fc2f3ac20fb7dbc4ce6f74250166be414020573b3eea082b60"
-    },
-    "cp073-domain-fixtures/live-14-GuildDualModePayloadNormalizationRegression.log": {
-      "bytes": 1581,
-      "sha256": "a58940e2f4003b42704cc2b29b3f4d465c5d0ddbdbdb1dbf412501cb59378f09"
-    },
-    "cp073-domain-fixtures/live-15-FixtureBatchContract.log": {
-      "bytes": 495,
-      "sha256": "9e9c15a686be12e9486c34ca8a66dd9a00df8bb005fdaa4bef6113e9f090a978"
-    },
-    "cp073-domain-fixtures/live-2-MonsterEquipmentIdentifyAndAffixRegression.log": {
-      "bytes": 9722,
-      "sha256": "b98e26292c1bf3ff2817b292e95c727a99e654c9b2eb9d9acec782f480f4ad23"
-    },
-    "cp073-domain-fixtures/live-3-MonsterEquipmentPoolSafetyRegression.log": {
-      "bytes": 1883,
-      "sha256": "2f3328d01d77d91a304c96247ac0f14b1dc788dc8266774bdfbde10c7a233028"
-    },
-    "cp073-domain-fixtures/live-4-MonsterNamedNpcAndSdbGoldRegression.log": {
-      "bytes": 1436,
-      "sha256": "8e631035e2c6c100e74f6cc5933dd59f4728dd3392ebb964c106c537f665eead"
-    },
-    "cp073-domain-fixtures/live-5-TradeEscrowExtendedMetadataRekeyRegression.log": {
-      "bytes": 1852,
-      "sha256": "c53ef3a7a9975d8a706833482e8f7e5c007f04408fadb4ad36db1dcd644797cf"
-    },
-    "cp073-domain-fixtures/live-6-TradeFullBagMailUidCollisionRegression.log": {
-      "bytes": 2144,
-      "sha256": "4ea93d19b28d322bdaa8141e8cba5c0b28f1f89cdd1ec5b01ef1964196e14fa9"
-    },
-    "cp073-domain-fixtures/live-7-CashExchangeExpiryIsolationRegression.log": {
-      "bytes": 3015,
-      "sha256": "eb1354b9a6deba7d06ccb6ef298be20e2a484cbeb37703d4825f2b70eb624ba4"
-    },
-    "cp073-domain-fixtures/live-8-L009MentorBreakGuardTest.log": {
-      "bytes": 862,
-      "sha256": "3395cff4bb89734a43230332eed215e102f0aa3647e4d8da900f26209a9725ed"
-    },
-    "cp073-domain-fixtures/live-9-L009MentorBreakProtocolTest.log": {
-      "bytes": 1504,
-      "sha256": "164b3540d3b17f9f6e8750c7ffd46ae2af5e048b9e00cf72e882b6fd776b6266"
-    },
-    "cp073-domain-fixtures/prepare.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp073-domain-fixtures/prepare.py": {
-      "bytes": 3692,
-      "sha256": "fe7d1133f68032a88529ab4af92725ff003034fa9786fb893e4bc841c9a8cb18"
-    },
-    "cp073-domain-fixtures/production-plan.json": {
-      "bytes": 9931,
-      "sha256": "5edc0929c0d9526eb1e9455f0309ad66292bc9ace123bce624b411cbdfdd29bc"
-    },
-    "cp073-domain-fixtures/runs.json": {
-      "bytes": 17903,
-      "sha256": "ef10c374613e5584b786d26ee647ae0d5376807ca60f52daf2be03af06a0646b"
-    },
-    "cp073-domain-fixtures/select-live.py": {
-      "bytes": 3562,
-      "sha256": "b020e10f6a5a897ee354efcb2ec8b6dccd307e18190766536bf84645fe13bcc5"
-    },
-    "cp073-domain-fixtures/suite-0-A-AchievementValidationAndSchemaInitRegression.log": {
-      "bytes": 1130,
-      "sha256": "610c4c7a044f0c1048f3d9c2ccd3387e084b59a4eb465c104f8a0f6e4851482d"
-    },
-    "cp073-domain-fixtures/suite-0-B-AchievementValidationAndSchemaInitRegression.log": {
-      "bytes": 1128,
-      "sha256": "d18656686cb24e2dab91974342929ee00d97c60a132a1c1888f8041bad7c8f8e"
-    },
-    "cp073-domain-fixtures/suite-1-A-MonsterDropConditionRegression.log": {
-      "bytes": 1255,
-      "sha256": "f18fcd6be692a77681ef73302681d8753043330b59a1a5ee759c7c9f1e5ca3ec"
-    },
-    "cp073-domain-fixtures/suite-1-B-MonsterDropConditionRegression.log": {
-      "bytes": 1255,
-      "sha256": "50293d5f49db3ddf064d87bf962de91133b95a81ca3b1a720293057f60719345"
-    },
-    "cp073-domain-fixtures/suite-10-A-L009MentorBreakProtocolTest.log": {
-      "bytes": 1508,
-      "sha256": "cc44fef0a8e91b382fcd6b712065626c60a1964c80cf3d60c7867be3f01d69da"
-    },
-    "cp073-domain-fixtures/suite-10-B-L009MentorBreakProtocolTest.log": {
-      "bytes": 1508,
-      "sha256": "9384cf5b0161ac04cc916d2966bbc59a615fdcf02b314547b3bcb1f7c293e299"
-    },
-    "cp073-domain-fixtures/suite-11-A-L012DisassembleConcurrencyTest.log": {
-      "bytes": 264,
-      "sha256": "3428e161c11f3a9e420378441028297dbd669b9b207b2da090b0d7a1d1dab188"
-    },
-    "cp073-domain-fixtures/suite-11-B-L012DisassembleConcurrencyTest.log": {
-      "bytes": 263,
-      "sha256": "3bc0d8ef6b8ddae0ee855a5406c77eeb0878199938ce50c2150bc44428dc0bf1"
-    },
-    "cp073-domain-fixtures/suite-12-A-L014HiddenAchievementConcurrencyTest.log": {
-      "bytes": 1322,
-      "sha256": "3adc47c21721126e9f1718f05bcb7224a3e2e6f21c623f2c066687b1fcf525dd"
-    },
-    "cp073-domain-fixtures/suite-12-B-L014HiddenAchievementConcurrencyTest.log": {
-      "bytes": 1322,
-      "sha256": "0b5155a91440561a8c1cbd26eb91cbc84471669e095f36ab7513ecced5e5652b"
-    },
-    "cp073-domain-fixtures/suite-13-A-LoopG15MentorRaidOfflinePhase9Regression.log": {
-      "bytes": 1242,
-      "sha256": "349d41d776b57dc721fd93dc1a790b6c57100c9300e587643d3e272e627255d8"
-    },
-    "cp073-domain-fixtures/suite-13-B-LoopG15MentorRaidOfflinePhase9Regression.log": {
-      "bytes": 1241,
-      "sha256": "b309ff37e1bd5d83bd6b1ede61aaf59d839998b88ffc327791825d317ff47522"
-    },
-    "cp073-domain-fixtures/suite-14-A-Phase9AuctionDisabledRegression.log": {
-      "bytes": 332,
-      "sha256": "d012b9a1114cbe60b94542bd7add0847751a055fd1082a70d6fd1f9c1bf6e91a"
-    },
-    "cp073-domain-fixtures/suite-14-B-Phase9AuctionDisabledRegression.log": {
-      "bytes": 332,
-      "sha256": "952bd71f174156e69343a4d85963ad85b28e3fd84d19218fac15bfff343ad773"
-    },
-    "cp073-domain-fixtures/suite-15-A-Phase9MarketDirectBuyAndOid64Regression.log": {
-      "bytes": 350,
-      "sha256": "4fe90ec2890b80d43d1618ccc63166696f6ad0129943f3bf8537f75068364d8a"
-    },
-    "cp073-domain-fixtures/suite-15-B-Phase9MarketDirectBuyAndOid64Regression.log": {
-      "bytes": 350,
-      "sha256": "6ec5c6dc1e2634e9679a179ea1af67c53efe7b4c5756f76dc19bc76fdcd9a7c6"
-    },
-    "cp073-domain-fixtures/suite-16-A-GuildDualModePayloadNormalizationRegression.log": {
-      "bytes": 1587,
-      "sha256": "f77d3feba61576aa1b903c2eea7c9be8885e3eac944234dd4b0ace185436cf46"
-    },
-    "cp073-domain-fixtures/suite-16-B-GuildDualModePayloadNormalizationRegression.log": {
-      "bytes": 1587,
-      "sha256": "3c42b3b5109562098a4917a389a771274d05815df22d81ce5d63f9e32bfe97c1"
-    },
-    "cp073-domain-fixtures/suite-2-A-MonsterEquipmentIdentifyAndAffixRegression.log": {
-      "bytes": 9814,
-      "sha256": "2c70946f888b76e3f88397c03874aa0e83d5aa1aad043b9ee52b0f4509462d09"
-    },
-    "cp073-domain-fixtures/suite-2-B-MonsterEquipmentIdentifyAndAffixRegression.log": {
-      "bytes": 9791,
-      "sha256": "e9f7727ff9e7d28357bddc417105dba87b22b1e1ee79bbc858465689c9fd31d1"
-    },
-    "cp073-domain-fixtures/suite-3-A-MonsterEquipmentPoolSafetyRegression.log": {
-      "bytes": 1891,
-      "sha256": "668f01e5111e576161002c14085211785f8e1690cca16e0c3d7215f653476567"
-    },
-    "cp073-domain-fixtures/suite-3-B-MonsterEquipmentPoolSafetyRegression.log": {
-      "bytes": 1895,
-      "sha256": "66f3aa17269036f24949561cdd57d07db52b51491c333f19b555463fb5df331e"
-    },
-    "cp073-domain-fixtures/suite-4-A-MonsterLootLifecycleRegression.log": {
-      "bytes": 10937,
-      "sha256": "904567b005cadd319ca83a8508e961cf3170d823f278042315864458ee706c10"
-    },
-    "cp073-domain-fixtures/suite-4-B-MonsterLootLifecycleRegression.log": {
-      "bytes": 10922,
-      "sha256": "eae828fddb63bbc5cb9d146db41494081986f052922c438cedfcd3173f1d8e0f"
-    },
-    "cp073-domain-fixtures/suite-5-A-MonsterNamedNpcAndSdbGoldRegression.log": {
-      "bytes": 1444,
-      "sha256": "4d39ace1ba4cbf972e18597895e9aeda782f6dadf896c14b87a58570af59051b"
-    },
-    "cp073-domain-fixtures/suite-5-B-MonsterNamedNpcAndSdbGoldRegression.log": {
-      "bytes": 1444,
-      "sha256": "4e80f2557ead42853f95006a953f0e4f5fe0dac4764158ce6da3750271445268"
-    },
-    "cp073-domain-fixtures/suite-6-A-TradeEscrowExtendedMetadataRekeyRegression.log": {
-      "bytes": 1867,
-      "sha256": "10abec1fa0ba469d880e29eacb7a565bed3160dd94c6838f52db3d9bf25fe0fd"
-    },
-    "cp073-domain-fixtures/suite-6-B-TradeEscrowExtendedMetadataRekeyRegression.log": {
-      "bytes": 1867,
-      "sha256": "211d1f24644cd43cbb8ee3fd42db81f6faf4129ad8f83c7387c2301abbec75a8"
-    },
-    "cp073-domain-fixtures/suite-7-A-TradeFullBagMailUidCollisionRegression.log": {
-      "bytes": 2158,
-      "sha256": "6b42de5f49ecb05e56d2131f9335463a333e15243b911c197370a3e44e825cd8"
-    },
-    "cp073-domain-fixtures/suite-7-B-TradeFullBagMailUidCollisionRegression.log": {
-      "bytes": 2158,
-      "sha256": "787cb8f9eafa9b6dd5aae4274488e132cacf804f4a9fb280bce6a4834b46139d"
-    },
-    "cp073-domain-fixtures/suite-8-A-CashExchangeExpiryIsolationRegression.log": {
-      "bytes": 3018,
-      "sha256": "cb695b4f098cdb2c691043165c17e7b57e203781ade6cfb5c22aa0b0b94b96d9"
-    },
-    "cp073-domain-fixtures/suite-8-B-CashExchangeExpiryIsolationRegression.log": {
-      "bytes": 3017,
-      "sha256": "6d27104bd3a2a4cd335692dca27b4909c0c7fd26edc32e818b1334833748d831"
-    },
-    "cp073-domain-fixtures/suite-9-A-L009MentorBreakGuardTest.log": {
-      "bytes": 866,
-      "sha256": "02b0c34d6d032e0c5f207925e13a28b889347109b34045a483213c46c4108096"
-    },
-    "cp073-domain-fixtures/suite-9-B-L009MentorBreakGuardTest.log": {
-      "bytes": 866,
-      "sha256": "b1ddfffca328475b3d49698ed999e0f8ad9f5b310f876ede2cd70bd3cb3dc316"
-    },
-    "cp073-domain-fixtures/symbols-fullcp.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp073-domain-fixtures/symbols.log": {
-      "bytes": 3573,
-      "sha256": "2777419bd886066a79586d30bee81a74ce4b80e1026b82f13a90ac9d19fc456f"
-    },
-    "cp073-domain-fixtures/targets.tsv": {
-      "bytes": 1455,
-      "sha256": "a426f04fcc443dbba3b240fa9880b71603f5dd47697ae301ae644241e652a67e"
-    },
-    "cp073-freeze-inputs.json": {
-      "bytes": 1052,
-      "sha256": "919c7ea0dea7a353380949212c54f54aa7988d82a0ff6a1c53276ab14c171657"
-    },
-    "cp073-hud-ring-copy/equiv.py": {
-      "bytes": 4793,
-      "sha256": "86f98d8628b533517078d3b094b3d93210ec39ee054c15688423109b72f31a67"
-    },
     "cp073-hud-ring-copy/graph-equivalence.json": {
       "bytes": 597,
       "sha256": "89e261961dc02f42993ac24eb9b398dfa0336685d493299d5303a4080b45ca1d"
     },
-    "cp073-hud-ring-copy/graph-positions-candidate.json": {
-      "bytes": 206272,
-      "sha256": "6879950a1e05f68ee52a903ed585b651485c3caecbdf1956c7e89c19c59363a9"
+    "cp074-economy-parent-lookup/1-A.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-hud-ring-copy/graph-positions-stock.json": {
-      "bytes": 206272,
-      "sha256": "6879950a1e05f68ee52a903ed585b651485c3caecbdf1956c7e89c19c59363a9"
+    "cp074-economy-parent-lookup/1-B.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-hud-ring-copy/graph-positions.mjs": {
-      "bytes": 1610,
-      "sha256": "892800b5664c10fe5d52f77f317591f8770928a3d8e7b9e1beaad39787813165"
+    "cp074-economy-parent-lookup/2-A.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-hud-ring-copy/inputs.json": {
-      "bytes": 939,
-      "sha256": "32e618c48caf49fc3e5a0a6bb5a407d1a8433f93cc95f6c67ec64519b68935f8"
+    "cp074-economy-parent-lookup/2-B.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-hud-ring-copy/prepare.py": {
-      "bytes": 3187,
-      "sha256": "32d38d96f9b3e618cd1af5ae3144fd2d296affd12472815f6cc39c736bcd510b"
+    "cp074-economy-parent-lookup/3-A.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-hud-ring-copy/run-when-free.py": {
-      "bytes": 4420,
-      "sha256": "882aa2f7aaeab45c681fc88020f61ca8e8cb43edf943d2609b13efd2e7a5af98"
+    "cp074-economy-parent-lookup/3-B.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "1a67c15ef9f7e3d143175d1f55c0d6ab393c69cfc1e2ca8810c0b28a72707a6d"
+    "cp074-economy-parent-lookup/actual-from-checkout.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "d0851141a9d9de8b9b6d753a41975a230990d7fa8a9468bd636b8f686a1557cd"
+    "cp074-economy-parent-lookup/exercise.py": {
+      "bytes": 7618,
+      "sha256": "5d585885d4bd44e58b3f6327be8991685586d995344cab5a7fa5395808dcbbd0"
     },
-    "cp073-sbf4-refusal-walk/A-0.log": {
-      "bytes": 180,
-      "sha256": "e9f09d66e1bf8d107863975ded1f99969fd5cbcfb0bdec961c0e091e682cd747"
+    "cp074-economy-parent-lookup/result.json": {
+      "bytes": 4311,
+      "sha256": "ac7a0cbc1c2ac854550350c1230fae91cb7aa6241c6293f8db211760b8b3253c"
     },
-    "cp073-sbf4-refusal-walk/A-1-independent.log": {
-      "bytes": 230,
-      "sha256": "7d38a597a51d0e173ded76d12daa3873bb304cb3d30fee02f05f0b2e192748ef"
+    "cp074-economy-parent-lookup/warm-A.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-sbf4-refusal-walk/A-1.log": {
-      "bytes": 49,
-      "sha256": "488fcae87b51875848137cb2b35a8f5bd2ce01a405cab13176823ae73a9dceff"
+    "cp074-economy-parent-lookup/warm-B.log": {
+      "bytes": 1023,
+      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp073-sbf4-refusal-walk/A-2-independent.log": {
-      "bytes": 231,
-      "sha256": "75939f5980fad46ab66d9d307c88b254a2814ac33ebab4baedf90dac54696b38"
+    "cp074-freeze-inputs.json": {
+      "bytes": 1210,
+      "sha256": "0f66f7dd4e1a151f93f6e11c3d57478e2f3fa152a05f8fb11467dc46ac769f87"
     },
-    "cp073-sbf4-refusal-walk/A-2.log": {
-      "bytes": 44,
-      "sha256": "00cf9b1cf866dfb2544d7efed23d134f96f8f58acb5c9248bf1044de8da8d4ae"
+    "cp074-minigame-domains/GameOwners.java": {
+      "bytes": 3268,
+      "sha256": "b71c416f4d300afb7944406e5c815f2cc54ab45d290ff5631670e4688f98e131"
     },
-    "cp073-sbf4-refusal-walk/A-3.log": {
-      "bytes": 209,
-      "sha256": "f55ae94c28a5189585d60f5d9f466cf74b7fa8b945a59705de4a83b58d5fe006"
+    "cp074-minigame-domains/OwnedRealTiles.java": {
+      "bytes": 3160,
+      "sha256": "067d74fda17c842f3ae8be7ae7cf6fadd62ab28efa4c2357067f205a80559151"
     },
-    "cp073-sbf4-refusal-walk/A-batch.log": {
-      "bytes": 466,
-      "sha256": "69eb8195bf0af2678ad6fd30d92f35e7053be4ac8e87ca85dade4ad8d004310b"
+    "cp074-minigame-domains/actual-exercise.json": {
+      "bytes": 13087,
+      "sha256": "4434dcbe84fc5b40459b68dbb66c597dd3d7b16eedf56b6f097f65b219ce0202"
     },
-    "cp073-sbf4-refusal-walk/A-contracts.log": {
-      "bytes": 214,
-      "sha256": "95b8715efd83c9e30da4150601f1f475ab249fcc1662209bd36e4af0ba86cf1c"
+    "cp074-minigame-domains/actual-full-build.log": {
+      "bytes": 116,
+      "sha256": "78bf82a0110d9cda2a6676cfcfc95591a646cef5f6715a0f4256cbe0039d6d1f"
     },
-    "cp073-sbf4-refusal-walk/A-manifest.json": {
-      "bytes": 2939,
-      "sha256": "845110b73810e31caf300ad428a70617982cc2593d5011283c9f4151b2679cae"
+    "cp074-minigame-domains/actual-real-tile-1-actual.log": {
+      "bytes": 326,
+      "sha256": "d41b25bed050dcfb244df38c19e591258e622aabf70616dd47c258aeeeabf871"
     },
-    "cp073-sbf4-refusal-walk/B-0.log": {
-      "bytes": 180,
-      "sha256": "e9f09d66e1bf8d107863975ded1f99969fd5cbcfb0bdec961c0e091e682cd747"
-    },
-    "cp073-sbf4-refusal-walk/B-1-independent.log": {
-      "bytes": 230,
-      "sha256": "7d38a597a51d0e173ded76d12daa3873bb304cb3d30fee02f05f0b2e192748ef"
-    },
-    "cp073-sbf4-refusal-walk/B-1.log": {
-      "bytes": 49,
-      "sha256": "488fcae87b51875848137cb2b35a8f5bd2ce01a405cab13176823ae73a9dceff"
-    },
-    "cp073-sbf4-refusal-walk/B-2-independent.log": {
-      "bytes": 231,
-      "sha256": "75939f5980fad46ab66d9d307c88b254a2814ac33ebab4baedf90dac54696b38"
-    },
-    "cp073-sbf4-refusal-walk/B-2.log": {
-      "bytes": 44,
-      "sha256": "00cf9b1cf866dfb2544d7efed23d134f96f8f58acb5c9248bf1044de8da8d4ae"
-    },
-    "cp073-sbf4-refusal-walk/B-3.log": {
-      "bytes": 209,
-      "sha256": "f55ae94c28a5189585d60f5d9f466cf74b7fa8b945a59705de4a83b58d5fe006"
-    },
-    "cp073-sbf4-refusal-walk/B-batch.log": {
-      "bytes": 466,
-      "sha256": "69eb8195bf0af2678ad6fd30d92f35e7053be4ac8e87ca85dade4ad8d004310b"
-    },
-    "cp073-sbf4-refusal-walk/B-contracts.log": {
-      "bytes": 214,
-      "sha256": "0305d84ebef248e3250d4943fec102fbdd15f5a955f91e7894bfe08d2918b0a5"
-    },
-    "cp073-sbf4-refusal-walk/B-manifest.json": {
-      "bytes": 2939,
-      "sha256": "845110b73810e31caf300ad428a70617982cc2593d5011283c9f4151b2679cae"
-    },
-    "cp073-sbf4-refusal-walk/actual-0.log": {
-      "bytes": 180,
-      "sha256": "e9f09d66e1bf8d107863975ded1f99969fd5cbcfb0bdec961c0e091e682cd747"
-    },
-    "cp073-sbf4-refusal-walk/actual-1-independent.log": {
-      "bytes": 230,
-      "sha256": "7d38a597a51d0e173ded76d12daa3873bb304cb3d30fee02f05f0b2e192748ef"
-    },
-    "cp073-sbf4-refusal-walk/actual-1.log": {
-      "bytes": 49,
-      "sha256": "488fcae87b51875848137cb2b35a8f5bd2ce01a405cab13176823ae73a9dceff"
-    },
-    "cp073-sbf4-refusal-walk/actual-2-independent.log": {
-      "bytes": 231,
-      "sha256": "75939f5980fad46ab66d9d307c88b254a2814ac33ebab4baedf90dac54696b38"
-    },
-    "cp073-sbf4-refusal-walk/actual-2.log": {
-      "bytes": 44,
-      "sha256": "00cf9b1cf866dfb2544d7efed23d134f96f8f58acb5c9248bf1044de8da8d4ae"
-    },
-    "cp073-sbf4-refusal-walk/actual-3.log": {
-      "bytes": 209,
-      "sha256": "f55ae94c28a5189585d60f5d9f466cf74b7fa8b945a59705de4a83b58d5fe006"
-    },
-    "cp073-sbf4-refusal-walk/actual-batch.log": {
-      "bytes": 466,
-      "sha256": "69eb8195bf0af2678ad6fd30d92f35e7053be4ac8e87ca85dade4ad8d004310b"
-    },
-    "cp073-sbf4-refusal-walk/actual-contracts.log": {
-      "bytes": 214,
-      "sha256": "d29a6c7b08e09e67cf0be45388d06de703d69c83e45ba4a784ce1af159587dc9"
-    },
-    "cp073-sbf4-refusal-walk/actual-manifest.json": {
-      "bytes": 2939,
-      "sha256": "845110b73810e31caf300ad428a70617982cc2593d5011283c9f4151b2679cae"
-    },
-    "cp073-sbf4-refusal-walk/actual.py": {
-      "bytes": 4286,
-      "sha256": "e5689276cbf2ee3bf45bf654d7392d5119bcfd85e435f76bb5afcb88587f090e"
-    },
-    "cp073-sbf4-refusal-walk/inputs.json": {
-      "bytes": 17766,
-      "sha256": "e36ce7adb835d8e5f286f10c45f7d73a20f14759542f6393bfd09a3cadb68142"
-    },
-    "cp073-sbf4-refusal-walk/measure.py": {
-      "bytes": 4016,
-      "sha256": "3329bdb019b7103a22fa2abaec60c9f736cabda2cbc8949e1f6cd53d2edcfb6c"
-    },
-    "cp073-sbf4-refusal-walk/measurement.json": {
-      "bytes": 3106,
-      "sha256": "4f907f0712b3fa5a6d0e23c0e0009d9b8c61abd81bc09de69c1f6ad0525dc555"
-    },
-    "cp073-sbf4-refusal-walk/prepare.log": {
+    "cp074-minigame-domains/actual-real-tile-javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp073-sbf4-refusal-walk/prepare.py": {
-      "bytes": 3356,
-      "sha256": "6d6a0c90fe9be8db737a79dc80b48c1511f06bce2b8f56aa1d8fc75043c0dbd5"
+    "cp074-minigame-domains/actual-real-tiles.json": {
+      "bytes": 1408,
+      "sha256": "255f90d17ee33ae7f25503bd2c4b26a3b0fd359dc1d6f567715752da6910b7ff"
     },
-    "cp073-sbf4-refusal-walk/result.json": {
-      "bytes": 9066,
-      "sha256": "f522a31a10f63970d1040cf042f50bc9d5d6dfd3db5a333dc9d8916ad0c15e77"
+    "cp074-minigame-domains/actual-run-1-actual-character-only.log": {
+      "bytes": 783,
+      "sha256": "0fcfa92bb4fe77cb53f9a91991728c10cd35eec7f7ede764b62370f871625ec9"
+    },
+    "cp074-minigame-domains/actual-run-1-actual-real-scheduler.log": {
+      "bytes": 2745,
+      "sha256": "7ae789f3adddb8ad1e13652ad6dab5a2281b49675b4a57ab2be56b22d0eb1156"
+    },
+    "cp074-minigame-domains/actual-run-1-actual-shared-accounts.log": {
+      "bytes": 2523,
+      "sha256": "ac2028418f56339993d17d7c77e323d8fdbc713f148cda7291832e6ba62c0ad9"
+    },
+    "cp074-minigame-domains/actual-run-javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/actual-run-public-ABI-actual.log": {
+      "bytes": 13422,
+      "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd"
+    },
+    "cp074-minigame-domains/actual-run-schema-actual-empty.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/actual-run-schema-actual-legacy.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/actual-run-schema-actual-mixed-case.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/actual-run-schema-actual-partial.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/adopt.py": {
+      "bytes": 2863,
+      "sha256": "1a8c0f1caf31ab5bc2b8f8a03cd6a950d896291c7acd2860b47970739832f391"
+    },
+    "cp074-minigame-domains/build.json": {
+      "bytes": 2448,
+      "sha256": "9f4aaa76bd51afc87f8a157cf6bcdc95dcd366c1c62307d1fdbb315bc248611e"
+    },
+    "cp074-minigame-domains/build.py": {
+      "bytes": 2411,
+      "sha256": "f381735a3d2716ff26a499b2d4ca66c8031a4401f3563ba3ebfe9749d3fcd8fb"
+    },
+    "cp074-minigame-domains/decision.json": {
+      "bytes": 10919,
+      "sha256": "df5f96b2c0c7e0a298b374c9453cdfa3cc50050b37ad733784d70bc85b3a6928"
+    },
+    "cp074-minigame-domains/exercise-driver2.log": {
+      "bytes": 1146,
+      "sha256": "51ecc069b78fe85e235af795658e0cc35f452341c9f291a3b308c12042a26a92"
+    },
+    "cp074-minigame-domains/exercise-driver3.log": {
+      "bytes": 863,
+      "sha256": "74b0bebbc8b7e2adc2e23513dd8b41dc798685c58753a68cb41aaef2a28e8d2f"
+    },
+    "cp074-minigame-domains/exercise-driver4.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/exercise.py": {
+      "bytes": 7314,
+      "sha256": "ec191d19a43e312037a6b45c061bdaea3837916dd848ed64c96debe0daf3be02"
+    },
+    "cp074-minigame-domains/members.tsv": {
+      "bytes": 28865,
+      "sha256": "cfcc5a71f5afafb5733dbae48dcca9529e5503ad36d2054119bbb4c03b82c919"
+    },
+    "cp074-minigame-domains/normal-build.log": {
+      "bytes": 151,
+      "sha256": "ec8fe9003871d202d37089a675e7d54224e6cb2a01d2fd91719ca33a06502a5c"
+    },
+    "cp074-minigame-domains/prepare-attempt1.log": {
+      "bytes": 175,
+      "sha256": "bfa3a189eb1587bdff4933e70b05a203a8909f75fa8a50e05c97f59826c251b3"
+    },
+    "cp074-minigame-domains/prepare-revised.log": {
+      "bytes": 309,
+      "sha256": "34885d2057436cee4958a05a988dd5cd4f116588445ac06d38bd94c84dc58a6d"
+    },
+    "cp074-minigame-domains/prepare-revised2.log": {
+      "bytes": 175,
+      "sha256": "21d62e599eea6a57259f74077ae9ba16f24049317650dac1e22398b4ac631244"
+    },
+    "cp074-minigame-domains/prepare.py": {
+      "bytes": 7477,
+      "sha256": "8555def410ad77c07c246a60aba578086a9a76b3a73c9f5cd1cffe102d2e5e72"
+    },
+    "cp074-minigame-domains/private-exercise-javac.log": {
+      "bytes": 1375,
+      "sha256": "b60deb95017a5b5dbb4f744175b3993241deead662ea0a6d1622e98a4e45d61b"
+    },
+    "cp074-minigame-domains/private-exercise.json": {
+      "bytes": 58712,
+      "sha256": "712824f780bce7a9ce85b2424a113b25db365f43a0eeac83ca7bea18530a6511"
+    },
+    "cp074-minigame-domains/private-javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-real-tile-1-A.log": {
+      "bytes": 322,
+      "sha256": "35fddd51b12dad1166a790a294f373be50ddc407102df03aa241e409bf00d913"
+    },
+    "cp074-minigame-domains/private-real-tile-1-B.log": {
+      "bytes": 322,
+      "sha256": "5044063b394de9f5aebcc47f274b0a05d881bcb0aba2c0e559094692853a08e4"
+    },
+    "cp074-minigame-domains/private-real-tile-2-A.log": {
+      "bytes": 322,
+      "sha256": "dd9a42ceb64f33d8d27539b48bcf683ae63394aefe6f205f95b85cf882449e59"
+    },
+    "cp074-minigame-domains/private-real-tile-2-B.log": {
+      "bytes": 322,
+      "sha256": "428124e075b0c11383d0898d25853aea92ed9b6d4e1c7764068eaf0cf63b7829"
+    },
+    "cp074-minigame-domains/private-real-tile-3-A.log": {
+      "bytes": 322,
+      "sha256": "f86631d495483e7b0994cec58e46b138c25576cd4f359a289ab8e890538a8346"
+    },
+    "cp074-minigame-domains/private-real-tile-3-B.log": {
+      "bytes": 322,
+      "sha256": "8e03340fb1f4395d0b59bcdcfc697777c07844987b38c12857457ff2417a6159"
+    },
+    "cp074-minigame-domains/private-real-tile-javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-real-tiles.json": {
+      "bytes": 4849,
+      "sha256": "a5cfff45ac1730dd294f17ac3b05c752481a1cd86e95aa6070a186d799295006"
+    },
+    "cp074-minigame-domains/private-run-1-A-character-only.log": {
+      "bytes": 779,
+      "sha256": "98446da7de8452875b7d0c8c1769395bb4cb1da95f9798cf2d1336917662fe23"
+    },
+    "cp074-minigame-domains/private-run-1-A-real-scheduler.log": {
+      "bytes": 2742,
+      "sha256": "412c558c7c24852a4aca01f0c4c99dc6ee6bd4487447e61fb5b5d1ba6f68e81d"
+    },
+    "cp074-minigame-domains/private-run-1-A-shared-accounts.log": {
+      "bytes": 2519,
+      "sha256": "b36a3f05dcd5cc093d540ff64ad87df8a7093254b2fef9a0f5b2c359fbca6701"
+    },
+    "cp074-minigame-domains/private-run-1-B-character-only.log": {
+      "bytes": 779,
+      "sha256": "2b29a3e9aabb13193911d1db44e1f3fabcbebf0807e5a099a8f4be6225ff3211"
+    },
+    "cp074-minigame-domains/private-run-1-B-real-scheduler.log": {
+      "bytes": 2741,
+      "sha256": "060800de00faf768a298158f98fcf0bd5538a16c95ea22c4c822d3ec675b2057"
+    },
+    "cp074-minigame-domains/private-run-1-B-shared-accounts.log": {
+      "bytes": 2519,
+      "sha256": "9a3c7c6ee454f96ff9cbaa76528b917c9927edf3dc7363c5bb13edf96ecaebcd"
+    },
+    "cp074-minigame-domains/private-run-2-A-character-only.log": {
+      "bytes": 779,
+      "sha256": "65235f7cda681b233864766bb45ddb604de524099f3a035b1183798d46bf073d"
+    },
+    "cp074-minigame-domains/private-run-2-A-real-scheduler.log": {
+      "bytes": 2742,
+      "sha256": "43911bf16d08f116aed1c5ec564ff4817c33abff041e954a69b26d5e55100c53"
+    },
+    "cp074-minigame-domains/private-run-2-A-shared-accounts.log": {
+      "bytes": 2519,
+      "sha256": "d7c7667237757dfe09e3157d11387f223129540007d69d477c7a4f478d214f76"
+    },
+    "cp074-minigame-domains/private-run-2-B-character-only.log": {
+      "bytes": 779,
+      "sha256": "4887b9e2cad4a0f36a6d91cbce670efdc532a59513ef91c848cf97c0dcc32759"
+    },
+    "cp074-minigame-domains/private-run-2-B-real-scheduler.log": {
+      "bytes": 2741,
+      "sha256": "df9d48a482129179ff91e9603a3553775453d6ee655f99cd682e1e9094126611"
+    },
+    "cp074-minigame-domains/private-run-2-B-shared-accounts.log": {
+      "bytes": 2519,
+      "sha256": "70f996c33d91d8f0e38a2754ec9a62b261dcdfdfd5ffb941185cf368ea1881a6"
+    },
+    "cp074-minigame-domains/private-run-3-A-character-only.log": {
+      "bytes": 779,
+      "sha256": "bacf7a5a4b0c621dce9fed3b02c80d256f4fcb2f4e553236a9664b7bccde731e"
+    },
+    "cp074-minigame-domains/private-run-3-A-real-scheduler.log": {
+      "bytes": 2741,
+      "sha256": "9393291ded633554cac83f739905e247758cbe3b03f98b215bd56684dda8db4d"
+    },
+    "cp074-minigame-domains/private-run-3-A-shared-accounts.log": {
+      "bytes": 2519,
+      "sha256": "c2f5eb5d46e8f4edf7631a517cdd379db09c436ed4de5764f416da0f2503cb77"
+    },
+    "cp074-minigame-domains/private-run-3-B-character-only.log": {
+      "bytes": 779,
+      "sha256": "f1c6185bdacef3910b0528452f6b0ed02797e62628d7350babef9bedcb7a0e65"
+    },
+    "cp074-minigame-domains/private-run-3-B-real-scheduler.log": {
+      "bytes": 2741,
+      "sha256": "27d02de5c8934ed5023709a143dcbfe11a89e2ddf05391e53761413d9641a657"
+    },
+    "cp074-minigame-domains/private-run-3-B-shared-accounts.log": {
+      "bytes": 2519,
+      "sha256": "b9473a4e18b57e3de555bb04a977e11b31590a2c1e567b35c23744715f312b5b"
+    },
+    "cp074-minigame-domains/private-run-javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-public-ABI-A.log": {
+      "bytes": 13422,
+      "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd"
+    },
+    "cp074-minigame-domains/private-run-public-ABI-B.log": {
+      "bytes": 13422,
+      "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd"
+    },
+    "cp074-minigame-domains/private-run-schema-A-empty.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-A-legacy.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-A-mixed-case.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-A-partial.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-B-empty.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-B-legacy.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-B-mixed-case.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/private-run-schema-B-partial.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/production-plan.json": {
+      "bytes": 10088,
+      "sha256": "1a1fa52cd65974df47077d5cefaab68e9dbb73143893b358f35359de1f48938d"
+    },
+    "cp074-minigame-domains/real-tiles.py": {
+      "bytes": 4055,
+      "sha256": "33d650bc62baec9c80d50fc7922b53727558aaf4428367849e370f6071a86d76"
+    },
+    "cp074-minigame-domains/symbols.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-minigame-domains/tile-driver1.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp074-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "110856da638f296a31c8b59a1f03c558c5bcdc11244e0f53597f86e928553396"
+    },
+    "cp074-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "847d1ad3b52fa0d87f25855fcc17bc49ebae3670893f754b4c3635bb814ebcfa"
     }
   }
 }
