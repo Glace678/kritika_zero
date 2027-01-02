@@ -2571,7 +2571,7 @@ public final class PhaseASecurityRegression {
           + " VALUES('entitlement_5d2',9007,'ENTITLEMENT',50,1,1,0)");
     }
     int cashBefore = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
-    for (int i = 1; i <= 8; i++) {
+    for (int i = 1; i <= 16; i++) {
       Map<String, Object> out = new LinkedHashMap<>();
       P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
           new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]), out);
@@ -2579,16 +2579,16 @@ public final class PhaseASecurityRegression {
       check(Long.valueOf(expectedCapacity).equals(out.get("SoulCapacity")),
           "0x05D2 expand #" + i + " reaches SoulCapacity=" + expectedCapacity);
     }
-    int cashAfter8 = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
-    check(cashAfter8 == cashBefore - 400, "0x05D2 deducted 400 cash across 8 expands");
-    Map<String, Object> ninth = new LinkedHashMap<>();
+    int cashAfter16 = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+    check(cashAfter16 == cashBefore - 800, "0x05D2 deducted 800 cash across 16 expands");
+    Map<String, Object> seventeenth = new LinkedHashMap<>();
     P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
-        new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]), ninth);
-    check(Integer.valueOf(1).equals(ninth.get("Result")), "0x05D2 9th expand rejected by default quota cap 8");
-    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfter8, "0x05D2 9th reject leaves cash unchanged");
-    check(queryInt(db, "SELECT used_count FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='soul_capacity_expand'") == 8,
-        "0x05D2 quota used_count capped at 8");
-    check(dao.loadProgressionLevel(201, "soul_capacity_delta", 0) == 64, "0x05D2 soul_capacity_delta capped at 64");
+        new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]), seventeenth);
+    check(Integer.valueOf(1).equals(seventeenth.get("Result")), "0x05D2 17th expand rejected by default quota cap 16");
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfter16, "0x05D2 17th reject leaves cash unchanged");
+    check(queryInt(db, "SELECT used_count FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='soul_capacity_expand'") == 16,
+        "0x05D2 quota used_count capped at 16");
+    check(dao.loadProgressionLevel(201, "soul_capacity_delta", 0) == 128, "0x05D2 soul_capacity_delta capped at 128");
   }
 
   private static void verifyVipBoostActiveDedupAndExpiry(Database db, P12WaveStateDao dao, Session alice)

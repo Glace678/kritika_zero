@@ -184,7 +184,7 @@ public final class LoopG11CashShopClosureRegression {
     exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
         + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
     exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
-        + " vip_step INTEGER NOT NULL DEFAULT 0, membership_expire TEXT DEFAULT '')");
+        + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '')");
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
         + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
         + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
@@ -266,32 +266,32 @@ public final class LoopG11CashShopClosureRegression {
       throws Exception {
     Session alice = makeSession(101, 1L, "Alice");
     long cashStart = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
-    for (int i = 1; i <= 8; i++) {
+    for (int i = 1; i <= 16; i++) {
       Map<String, Object> reply =
           dispatch(db, alice, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
       check(((Number) reply.get("Result")).intValue() == 0, "soul expand #" + i + " succeeds");
       check(((Number) reply.get("SoulCapacity")).longValue() == 16L + 8L * i,
           "soul capacity grows to " + (16 + 8 * i));
     }
-    check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "soul_capacity_expand") == 8,
-        "soul_capacity_expand quota used_count persisted as 8");
+    check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "soul_capacity_expand") == 16,
+        "soul_capacity_expand quota used_count persisted as 16");
     check(queryLong(db, "SELECT max_count FROM p12_cashshop_quota"
-            + " WHERE character_id=101 AND quota_key='soul_capacity_expand'") == 8L,
-        "soul_capacity_expand quota max_count persisted as 8");
+            + " WHERE character_id=101 AND quota_key='soul_capacity_expand'") == 16L,
+        "soul_capacity_expand quota max_count persisted as 16");
     long cashAtCap = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
-    check(cashAtCap == cashStart - 800L, "8 soul expansions deducted 800 cash");
+    check(cashAtCap == cashStart - 1600L, "16 soul expansions deducted 1600 cash");
     check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal"
             + " WHERE source_account='account:1' AND sink_account='system:p12_cashshop'"
             + " AND asset_type='CASH' AND reason_opcode=?",
-            P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == 16L,
-        "8 soul expansions wrote 16 CASH double-entry rows");
+            P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == 32L,
+        "16 soul expansions wrote 32 CASH double-entry rows");
     check(queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_cash_double_entry_journal"
             + " WHERE source_account='account:1' AND asset_type='CASH' AND side=-1 AND reason_opcode=?",
-            P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == -800L,
-        "8 soul expansions net -800 CASH on account:1");
+            P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == -1600L,
+        "16 soul expansions net -1600 CASH on account:1");
 
     long cashJournalBeforeReject = queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal");
-    for (int i = 9; i <= 12; i++) {
+    for (int i = 17; i <= 20; i++) {
       Map<String, Object> blocked =
           dispatch(db, alice, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
       check(((Number) blocked.get("Result")).intValue() == 1,
@@ -301,14 +301,14 @@ public final class LoopG11CashShopClosureRegression {
         "rejected soul expansions did not deduct cash");
     check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal") == cashJournalBeforeReject,
         "rejected soul expansions wrote 0 cash journal rows");
-    check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "soul_capacity_expand") == 8,
-        "soul quota used_count stays 8 after rejections");
+    check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "soul_capacity_expand") == 16,
+        "soul quota used_count stays 16 after rejections");
 
     // Simulate restart with fresh Database + DAO instance on same SQLite file.
     Database reopened = new Database(dbPath.toString());
     try {
       P12WaveStateDao freshDao = new P12WaveStateDao(reopened, P12WaveRouter.batchEngineFor(reopened));
-      check(P12EconomyService.loadCashShopQuotaUsed(freshDao, 101, "soul_capacity_expand") == 8,
+      check(P12EconomyService.loadCashShopQuotaUsed(freshDao, 101, "soul_capacity_expand") == 16,
           "soul quota persists across restart");
       Map<String, Object> afterRestart =
           dispatch(reopened, alice, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
@@ -992,14 +992,44 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cash0 - 596L,
         "0x2263 rejects unregistered oidProduct");
 
-    // 2. 0xA2CB 5-tier VIP step-up: precheck 0x0353 parity + reject skip-tier, accept sequential 1->2->3->4->5->6
+    // 2. 0xA2CB requires active VIP first: reject when Carol has no active VIP (zero deduction, no account_vip row)
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
             new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 0,
         "0x0353(104100501) allows next VIP step-up (1->2) for Carol");
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
             new PacketWriter().u32(104100502).toByteArray()).get("Result")).intValue() == 1,
         "0x0353(104100502) rejects skip-tier VIP step-up (1->3) for Carol");
-    long cashBeforeStep = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
+    long cashBeforeVip = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
+    dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
+        new PacketWriter().u32(104100501).toByteArray());
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeVip
+            && queryLong(db, "SELECT COUNT(*) FROM account_vip WHERE account_id=3") == 0L,
+        "0xA2CB rejects step-up without active VIP and leaves cash/account_vip untouched");
+    byte[] heavenOidBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
+            .get("Result")).intValue() == 1,
+        "VIP remains fail-closed when membership_expire is unset");
+
+    // 3. 0x2263 noble membership (105000023, 30d, 1500) extends e2_contracts & syncs account_vip.membership_expire
+    dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
+        new PacketWriter().u32(105000023).toByteArray());
+    long cashBeforeStep = cashBeforeVip - 1500L;
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeStep,
+        "0x2263 105000023 deducts 1500 cash");
+    String carolMemExp = queryString(db, "SELECT membership_expire FROM account_vip WHERE account_id=3");
+    check(carolMemExp != null && !carolMemExp.isBlank(),
+        "0x2263 noble membership syncs account_vip.membership_expire");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
+            .get("Result")).intValue() == 0,
+        "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(105000023).toByteArray()).get("Result")).intValue() == 0,
+        "active noble membership 0x0353(105000023) returns buyable=true for renewal stacking");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100211).toByteArray()).get("Result")).intValue() == 0,
+        "active skill instrument 0x0353(104100211) returns buyable=true for contract stacking");
+
+    // 4. With active VIP, 0xA2CB rejects skip-tier and accepts sequential 1->2->3->4->5->6
     dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
         new PacketWriter().u32(104100502).toByteArray());
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeStep,
@@ -1017,11 +1047,6 @@ public final class LoopG11CashShopClosureRegression {
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash,
           "0xA2CB deducts exact official price " + stepPrices[i]);
     }
-    // Step-up does NOT forge membership_expire / noble_ticket_expire -> VIP remains fail-closed
-    byte[] heavenOidBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
-            .get("Result")).intValue() == 1,
-        "0xA2CB keeps VIP fail-closed when membership_expire is unset");
 
     // Reject downgrade / repeat at step 6
     dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
@@ -1037,23 +1062,6 @@ public final class LoopG11CashShopClosureRegression {
             && queryLong(db, "SELECT COUNT(*) FROM account_vip WHERE account_id=4") == 0L,
         "0xA2CB rejects insufficient balance without mutating account_vip");
 
-    // 3. 0x2263 noble membership (105000023, 30d, 1500) extends e2_contracts & syncs account_vip.membership_expire
-    dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
-        new PacketWriter().u32(105000023).toByteArray());
-    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash - 1500L,
-        "0x2263 105000023 deducts 1500 cash");
-    String carolMemExp = queryString(db, "SELECT membership_expire FROM account_vip WHERE account_id=3");
-    check(carolMemExp != null && !carolMemExp.isBlank(),
-        "0x2263 noble membership syncs account_vip.membership_expire");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
-            .get("Result")).intValue() == 0,
-        "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
-            new PacketWriter().u32(105000023).toByteArray()).get("Result")).intValue() == 0,
-        "active noble membership 0x0353(105000023) returns buyable=true for renewal stacking");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
-            new PacketWriter().u32(104100211).toByteArray()).get("Result")).intValue() == 0,
-        "active skill instrument 0x0353(104100211) returns buyable=true for contract stacking");
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
             new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 1,
         "0x0353(104100501) rejects already-owned VIP step-up at step 6");

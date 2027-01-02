@@ -97,7 +97,7 @@ final class P12CashShop {
   private static final P12EntitlementTransactions.QuotaRule AVATAR_QS_QUOTA =
       new P12EntitlementTransactions.QuotaRule("avatar_quickslot_expand", 4, false);
   private static final P12EntitlementTransactions.QuotaRule SOUL_SLOT_QUOTA =
-      new P12EntitlementTransactions.QuotaRule("soul_capacity_expand", 8, false);
+      new P12EntitlementTransactions.QuotaRule("soul_capacity_expand", 16, false);
   private static final P12EntitlementTransactions.QuotaRule PERIOD_PKG_QUOTA =
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
@@ -943,6 +943,9 @@ final class P12CashShop {
       throws SQLException {
     if (!TradeModels.tableExists(conn, "account_vip")) {
       throw new BusinessRejectionException("account_vip unavailable");
+    }
+    if (accountId <= 0L || !CashShopCatalogPolicy.hasActiveVip(conn, accountId, DailyGrants.now())) {
+      throw new BusinessRejectionException("Active VIP required for step-up");
     }
     int currentStep = 1;
     try (PreparedStatement stmt =
