@@ -2,7 +2,7 @@
   "schema": "l107-golden-manifest-v1",
   "fixture": "l107_core_loop_25f.jsonl",
   "s2c_count": 18,
-  "session_sha256": "8b0979c3cc1e0d1ffb4f506da5f50dd3d2074a93c8575161e6cde5129a64ac8f",
+  "session_sha256": "0ecfbdaf939cd70c9db747d44065c482aab67674af63dd06e35760d0a369c5c7",
   "frames": [
     {
       "s2c_index": 1,
@@ -35,9 +35,9 @@
       "role": "gateway",
       "opcode": "0x57B6",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::LogOn",
-      "body_len": 48,
+      "body_len": 159,
       "mask_ranges": [],
-      "sha256": "597e6200db763086973b28fe0d9f73dd1a2ad9aa3ad3df31b987e3236f4ab41b"
+      "sha256": "ec8ec913dd8d54731872384992757f038c02e7c8676de45adf66df6bd4e74778"
     },
     {
       "s2c_index": 4,

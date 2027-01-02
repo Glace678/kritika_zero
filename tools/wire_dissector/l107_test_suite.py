@@ -144,7 +144,7 @@ def test_catalog_coverage_is_100_percent() -> None:
     report = compute_coverage_report(doc, DEFAULT_CATALOG)
     assert report["l107_s2c_dynamic_mask_coverage_pct"] == 100.0
     assert report["missing_opcodes"] == []
-    assert report["datetime_opcodes"] == 145
+    assert report["datetime_opcodes"] == 146
     assert report["item_serial_opcodes"] == 3
     assert report["random_opcodes"] == 7
 
@@ -443,3 +443,82 @@ def test_sandbox_launcher_flags_and_sqlite_isolation(tmp_path: Path) -> None:
     )
     for flag in expected_flags:
         assert flag in joined
+
+
+def _make_multi_addr_allow_switch_frame(
+    session_key: str,
+    addresses: tuple[tuple[str, int], ...],
+) -> bytes:
+    parts = [
+        struct.pack("<I", 0),
+        encode_wstring("CH_01"),
+        encode_wstring("tester01"),
+        encode_wstring(session_key),
+        struct.pack("<HHI", hash16("StageServerAddresses"), hash16("array"), len(addresses)),
+    ]
+    for idx, (host, port) in enumerate(addresses):
+        parts.append(struct.pack("<HH", hash16(f"item_{idx}"), hash16("AllM::Net::Address")))
+        parts.append(encode_narrow_string(host))
+        parts.append(struct.pack("<H", port))
+    parts.append(encode_wstring("GW_01"))
+    return build_frame(OP_ALLOW_SWITCH_CHANNEL, b"".join(parts))
+
+
+def test_truncated_struct_raises_mask_guard_violation(mask_engine: DynamicMaskEngine) -> None:
+    body = b"".join(
+        [
+            struct.pack("<I", 0),
+            encode_wstring("CH_01"),
+            encode_wstring("tester01"),
+            encode_wstring(str(uuid.uuid4())),
+            struct.pack("<HHI", hash16("StageServerAddresses"), hash16("array"), 1),
+            struct.pack("<HH", hash16("item_0"), hash16("AllM::Net::Address")),
+            struct.pack("<H", 16) + b"127.0",
+        ]
+    )
+    with pytest.raises(MaskGuardViolation) as exc_info:
+        mask_engine.mask_frame(build_frame(OP_ALLOW_SWITCH_CHANNEL, body), "S2C")
+    assert type(exc_info.value) is MaskGuardViolation
+    assert exc_info.value.opcode == OP_ALLOW_SWITCH_CHANNEL
+    assert exc_info.value.rule_id == "core_0x706C_AllowSwitchChannel_stagePort"
+    assert exc_info.value.offset > 0
+
+
+def test_allow_switch_multi_address_ports_masked_equally(mask_engine: DynamicMaskEngine) -> None:
+    f1 = _make_multi_addr_allow_switch_frame(
+        str(uuid.uuid4()), (("127.0.0.1", 23331), ("127.0.0.1", 23332))
+    )
+    f2 = _make_multi_addr_allow_switch_frame(
+        str(uuid.uuid4()), (("127.0.0.1", 41001), ("127.0.0.1", 60227))
+    )
+    assert f1 != f2
+    r1 = mask_engine.mask_frame(f1, "S2C")
+    r2 = mask_engine.mask_frame(f2, "S2C")
+    assert r1.sha256_hex == r2.sha256_hex
+    port_spans = [s for s in r1.applied_spans if s.rule_id == "core_0x706C_AllowSwitchChannel_stagePort"]
+    assert len(port_spans) == 2
+
+
+def test_builtin_golden_fixture_passes_mask_and_backfill(mask_engine: DynamicMaskEngine) -> None:
+    fixture = HERE / "l107_golden_fixtures" / "l107_core_loop_25f.jsonl"
+    rows = [json.loads(line) for line in fixture.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 30
+    normalizer = ItemSerialNormalizer()
+    pipeline = SessionBackfillPipeline()
+    backfilled_switch: bytes | None = None
+    for row in rows:
+        frame = build_frame(int(row["opcode"], 0), bytes.fromhex(row["body_hex"]), int(row["stream_hash"], 0))
+        direction = row["direction"]
+        mask_engine.mask_frame(frame, direction, normalizer=normalizer)
+        if direction == "S2C":
+            pipeline.on_s2c_frame(frame)
+        else:
+            prepared = pipeline.prepare_c2s_frame(frame)
+            if int(row["opcode"], 0) == OP_SWITCH_CHANNEL_C2S:
+                backfilled_switch = prepared
+    session_key = pipeline.ctx.require("sessionKey")
+    assert pipeline.ctx.require("gamePort") == "39035"
+    assert backfilled_switch is not None
+    _, _, op, body = parse_frame(backfilled_switch)
+    assert verify_c2s_trailer(op, body)
+    assert session_key.encode("utf-16-le") in body
