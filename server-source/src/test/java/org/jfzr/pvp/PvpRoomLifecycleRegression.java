@@ -39,6 +39,9 @@ public final class PvpRoomLifecycleRegression {
       testReturnRoomRankedAndSiegeBlocked(dir);
       testReturnRoomBusyMemberPruneAndResidueCleanup(dir);
       testReturnRoomBlockedWhileQueued(dir);
+      testHostSwitchToSpectatorTransfersHostAndAllowsStart(dir);
+      testSoloHostSwitchToSpectatorRejectedAndLeaveSettles(dir);
+      testDirtySpectatorHostLeaveCleanupAndTransfer(dir);
       System.out.println("PASS: PvpRoomLifecycleRegression (all 12 routes, push, guards, return-room, migration)");
     } finally {
       Files.deleteIfExists(dir);
@@ -477,6 +480,181 @@ public final class PvpRoomLifecycleRegression {
       check(((Number) ret.get("Result")).intValue() == 1, "queued caller OP_RETURN_ROOM rejected");
       check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
           "room remains SETTLED when caller is queued");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void testHostSwitchToSpectatorTransfersHostAndAllowsStart(Path dir)
+      throws Exception {
+    Path dbFile = dir.resolve("host_switch_spectator_multi.db");
+    Database db = new Database(dbFile.toString());
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session hostA = makeSession(8601, "SpecHostA", null);
+      Session guestB = makeSession(8602, "SpecGuestB", null);
+      Session guestC = makeSession(8603, "SpecGuestC", null);
+      Session watcherD = makeSession(8604, "SpecWatchD", null);
+
+      byte[] createBody = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("MultiSpecRoom"))
+          .bytes(RoleListBuilder.wstr(""))
+          .u8(0)
+          .bytes(RoleListBuilder.wstr("TEAM"))
+          .bytes(RoleListBuilder.wstr("ArenaMap01"))
+          .u32(3)
+          .u32(4)
+          .u8(0)
+          .toByteArray();
+      Map<String, Object> created = sendRouted(db, hostA, PvpMatchService.OP_CREATE_ROOM, createBody);
+      int roomSerial = ((Number) created.get("RoomSerial")).intValue();
+      check(roomSerial > 0, "multi-player room created");
+      byte[] joinBody = new PacketWriter().u32(roomSerial).bytes(RoleListBuilder.wstr("")).u8(0).toByteArray();
+      byte[] watchBody = new PacketWriter().u32(roomSerial).bytes(RoleListBuilder.wstr("")).u8(1).toByteArray();
+      check("OK".equals(sendRouted(db, guestB, PvpMatchService.OP_JOIN_ROOM, joinBody).get("Result")),
+          "guestB joined");
+      check("OK".equals(sendRouted(db, guestC, PvpMatchService.OP_JOIN_ROOM, joinBody).get("Result")),
+          "guestC joined");
+      check("OK".equals(sendRouted(db, watcherD, PvpMatchService.OP_JOIN_ROOM, watchBody).get("Result")),
+          "watcherD joined as spectator");
+
+      // Non-host spectator leaving WAITING room does not disturb state or host_id.
+      sendDirect(dao, watcherD, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "normal spectator leave keeps WAITING state");
+      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8601,
+          "normal spectator leave keeps original host");
+
+      // Host switches to spectator -> host transfers immediately to combatant guestB.
+      Map<String, Object> toSpec = sendDirect(
+          dao, hostA, PvpMatchService.OP_CHANGE_LIST_TYPE, new PacketWriter().u32(1).u32(0).toByteArray());
+      check(((Number) toSpec.get("Result")).intValue() == 0
+          && ((Number) toSpec.get("Type")).intValue() == 1,
+          "multi-player host switch to spectator succeeded: " + toSpec);
+      check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+          roomSerial, 8601) == 1, "old host list_type is 1");
+      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8602,
+          "host immediately transferred to combatant guestB");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND list_type=0 AND team=1",
+          roomSerial) >= 1, "team 1 has at least one combatant after host transfer");
+
+      // Old host leaves -> new host guestB starts match after guestC readies up.
+      sendDirect(dao, hostA, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "room remains WAITING after old spectator host leaves");
+      sendDirect(dao, guestC, PvpMatchService.OP_READY, EMPTY);
+      var started = PvpMatchService.startRoom(dao, 8602);
+      check(started.started(), "new host guestB can startRoom after old host left");
+      check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "room entered PLAYING state");
+
+      // Spectator joining and leaving a PLAYING room must not interrupt or settle the match.
+      check("OK".equals(sendRouted(db, watcherD, PvpMatchService.OP_JOIN_ROOM, watchBody).get("Result")),
+          "watcherD joined PLAYING room as spectator");
+      sendDirect(dao, watcherD, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "PLAYING room unaffected when spectator leaves");
+      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8602,
+          "PLAYING room host unchanged when spectator leaves");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void testSoloHostSwitchToSpectatorRejectedAndLeaveSettles(Path dir)
+      throws Exception {
+    Path dbFile = dir.resolve("solo_host_spectator_guard.db");
+    Database db = new Database(dbFile.toString());
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session soloHost = makeSession(8701, "SoloHost", null);
+      Session soloWatcher = makeSession(8702, "SoloWatcher", null);
+
+      Map<String, Object> created = sendRouted(db, soloHost, PvpMatchService.OP_CREATE_ROOM, EMPTY);
+      int roomSerial = ((Number) created.get("RoomSerial")).intValue();
+      check(roomSerial > 0, "solo room created");
+
+      // Solo host cannot switch to spectator.
+      Map<String, Object> soloSpec = sendDirect(
+          dao, soloHost, PvpMatchService.OP_CHANGE_LIST_TYPE, new PacketWriter().u32(1).u32(0).toByteArray());
+      check(((Number) soloSpec.get("Result")).intValue() == 1,
+          "solo host switch to spectator rejected: " + soloSpec);
+      check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+          roomSerial, 8701) == 0, "solo host remains combatant");
+
+      // Even with a spectator present, host still cannot switch to spectator (no other combatant).
+      byte[] watchBody = new PacketWriter().u32(roomSerial).bytes(RoleListBuilder.wstr("")).u8(1).toByteArray();
+      check("OK".equals(sendRouted(db, soloWatcher, PvpMatchService.OP_JOIN_ROOM, watchBody).get("Result")),
+          "watcher joined solo room");
+      Map<String, Object> hostWithWatcherSpec = sendDirect(
+          dao, soloHost, PvpMatchService.OP_CHANGE_LIST_TYPE, new PacketWriter().u32(1).u32(0).toByteArray());
+      check(((Number) hostWithWatcherSpec.get("Result")).intValue() == 1,
+          "host with only spectator cannot switch to spectator");
+
+      // Host leaves -> room becomes SETTLED and disappears from lobby listRooms.
+      sendDirect(dao, soloHost, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "solo room settled after host leaves");
+      var listed = PvpMatchViews.listRooms(dao, 0, 20, true, "");
+      check(listed.isEmpty(), "listRooms returns no 0-player zombie room: " + listed);
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void testDirtySpectatorHostLeaveCleanupAndTransfer(Path dir) throws Exception {
+    Path dbFile = dir.resolve("dirty_spectator_host_cleanup.db");
+    Database db = new Database(dbFile.toString());
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // Sub-case 1: Legacy dirty solo spectator host leaves -> room SETTLED, hidden from listRooms.
+      Session dirtySolo = makeSession(8801, "DirtySoloHost", null);
+      int soloRoom = ((Number) sendRouted(db, dirtySolo, PvpMatchService.OP_CREATE_ROOM, EMPTY)
+          .get("RoomSerial")).intValue();
+      try (Connection conn = db.open();
+           PreparedStatement ps = conn.prepareStatement(
+               "UPDATE pvp_room_member SET list_type=1, team=0, slot_index=-1 "
+                   + "WHERE room_serial=? AND character_id=?")) {
+        ps.setInt(1, soloRoom);
+        ps.setInt(2, 8801);
+        ps.executeUpdate();
+      }
+      sendDirect(dao, dirtySolo, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", soloRoom)),
+          "dirty solo spectator host leave settles room");
+      check(PvpMatchViews.listRooms(dao, 0, 20, true, "").isEmpty(),
+          "dirty solo room removed from listRooms");
+
+      // Sub-case 2: Legacy dirty spectator host with remaining combatant leaves -> host transfers.
+      Session dirtyHost = makeSession(8802, "DirtyMultiHost", null);
+      Session combatant = makeSession(8803, "DirtyCombatant", null);
+      int multiRoom = ((Number) sendRouted(db, dirtyHost, PvpMatchService.OP_CREATE_ROOM, EMPTY)
+          .get("RoomSerial")).intValue();
+      byte[] joinBody = new PacketWriter().u32(multiRoom).bytes(RoleListBuilder.wstr("")).u8(0).toByteArray();
+      check("OK".equals(sendRouted(db, combatant, PvpMatchService.OP_JOIN_ROOM, joinBody).get("Result")),
+          "combatant joined dirty multi room");
+      try (Connection conn = db.open();
+           PreparedStatement ps = conn.prepareStatement(
+               "UPDATE pvp_room_member SET list_type=1, team=0, slot_index=-1 "
+                   + "WHERE room_serial=? AND character_id=?")) {
+        ps.setInt(1, multiRoom);
+        ps.setInt(2, 8802);
+        ps.executeUpdate();
+      }
+      sendDirect(dao, dirtyHost, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", multiRoom)),
+          "dirty multi room remains WAITING after spectator host leaves");
+      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", multiRoom) == 8803,
+          "dirty spectator host leave transfers host to remaining combatant");
+      check(queryInt(db, "SELECT team FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+          multiRoom, 8803) == 1, "new host ensured on team 1");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();
