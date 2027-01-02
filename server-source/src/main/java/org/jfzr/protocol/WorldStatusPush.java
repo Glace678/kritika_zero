@@ -11,15 +11,6 @@ import org.jfzr.util.Hex;
 
 public final class WorldStatusPush {
   public static final int OPCODE = 65389;
-  private static final int FLAG0 = 15;
-  private static final int FLAG1 = 65;
-  private static final int FLAG2 = 3;
-  private static final int FLAG3 = 178;
-  private static final int TAIL_U32_1 = 500;
-  private static final int TAIL_U32_2 = 77;
-  private static final int TAIL_U32_3 = 256;
-  private static final int TAIL_U32_4 = 256;
-  private static final int TAIL_U8 = 0;
 
   private WorldStatusPush() {}
 

@@ -14,10 +14,6 @@ import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.util.SlotKey;
 
 public final class InventoryBuilder {
-  private static final int TAG_INVENTORIES = 38396;
-  private static final int TAG_ARRAY = 14652;
-  private static final int TAG_APPLE_ITEM = 24720;
-
   private InventoryBuilder() {}
 
   public static byte[] build(

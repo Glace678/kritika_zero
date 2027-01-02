@@ -30,10 +30,6 @@ import static org.jfzr.protocol.InventoryItemFields.view;
 
 public final class EquipmentCodec {
   private static final Logger log = LoggerFactory.getLogger(EquipmentCodec.class);
-  private static final int ITEM = 24720;
-  private static final int ARRAY = 14652;
-  private static final int MAP = 52878;
-  private static final int PAIR_FIRST_0 = 29619;
 
   private EquipmentCodec() {}
 

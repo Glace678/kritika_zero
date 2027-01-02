@@ -9,14 +9,8 @@ package org.jfzr.protocol;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class RoleListBuilder {
-  private static final int APPLE_ITEM_TAG = 24720;
-  private static final int STATUS_TAG = 64627;
-  private static final int ASSOC_ARRAY_TAG = 52878;
-  private static final Logger log = LoggerFactory.getLogger(RoleListBuilder.class);
   public static final long DELETE_GRACE_US = 259200000000L;
   public static final long CLIENT_NOW_TICKS = 19778166415000000L;
   public static final long DELETED_SENTINEL_TICKS = 18618595200000000L;
