@@ -11,6 +11,7 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -197,6 +198,133 @@ class L102PcapReconstructorTests(unittest.TestCase):
         records, stats, _ = self._run_on_bytes(buf.getvalue())
         self.assertEqual(len(records), 0)
         self.assertEqual(stats.ip_fragments_skipped, 1)
+
+    def test_ipv4_and_ipv6_tso_zero_length_fallback(self) -> None:
+        body = b"TSO_SUPER_SEGMENT_PAYLOAD"
+        frame = fix.build_wire_frame(0x0462, body)
+        tcp_seg = fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 53100, 10, 0, rec.TCP_ACK, frame)
+
+        # IPv4 TSO: Total Length == 0
+        ipv4_tso = bytearray(fix.build_ipv4_packet("192.168.1.10", "192.168.1.20", tcp_seg))
+        ipv4_tso[2] = 0
+        ipv4_tso[3] = 0
+        buf = io.BytesIO()
+        fix.write_pcap(buf, [(1000, fix.wrap_link_layer(bytes(ipv4_tso)))])
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+        self.assertEqual(stats.tcp_segments, 1)
+        self.assertEqual(stats.frames_decoded, 1)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["payload_hex"], body.hex())
+
+        # IPv6 TSO (with Hop-by-Hop extension header): Payload Length == 0
+        ipv6_tso = bytearray(
+            fix.build_ipv6_packet(
+                "2001:db8::1", "2001:db8::2", tcp_seg,
+                ext_headers=[(0, b"\x00" * 6)],
+            )
+        )
+        ipv6_tso[4] = 0
+        ipv6_tso[5] = 0
+        buf = io.BytesIO()
+        fix.write_pcap(buf, [(1000, fix.wrap_link_layer(bytes(ipv6_tso)))])
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+        self.assertEqual(stats.tcp_segments, 1)
+        self.assertEqual(stats.frames_decoded, 1)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["payload_hex"], body.hex())
+
+    def test_sll_and_sll2_vlan_and_qinq_stripping(self) -> None:
+        body = b"SLL_VLAN_PAYLOAD"
+        frame = fix.build_wire_frame(0x0462, body)
+        tcp_seg = fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 53200, 10, 0, rec.TCP_ACK, frame)
+        ipv4_pkt = fix.build_ipv4_packet("10.10.0.1", "10.10.0.2", tcp_seg)
+        ipv6_pkt = fix.build_ipv6_packet("2001:db8::10", "2001:db8::20", tcp_seg)
+
+        # Linux SLL (113) + single 802.1Q VLAN (0x8100)
+        sll_vlan = (
+            struct.pack("!HHH8sH", 0, 1, 6, b"\x00" * 8, 0x8100)
+            + struct.pack("!HH", 100, 0x0800)
+            + ipv4_pkt
+        )
+        # Linux SLL2 (276) + single 802.1Q VLAN (0x8100)
+        sll2_vlan = (
+            struct.pack("!HHIBBH8s", 0x8100, 0, 1, 1, 0, 6, b"\x00" * 8)
+            + struct.pack("!HH", 200, 0x0800)
+            + ipv4_pkt
+        )
+        # Linux SLL2 (276) + QinQ 802.1ad (0x88A8) + 802.1Q (0x8100) carrying IPv6
+        sll2_qinq = (
+            struct.pack("!HHIBBH8s", 0x88A8, 0, 1, 1, 0, 6, b"\x00" * 8)
+            + struct.pack("!HH", 300, 0x8100)
+            + struct.pack("!HH", 400, 0x86DD)
+            + ipv6_pkt
+        )
+        # Linux SLL (113) + legacy QinQ (0x9100) + 802.1Q (0x8100)
+        sll_qinq = (
+            struct.pack("!HHH8sH", 0, 1, 6, b"\x00" * 8, 0x9100)
+            + struct.pack("!HH", 500, 0x8100)
+            + struct.pack("!HH", 600, 0x0800)
+            + ipv4_pkt
+        )
+
+        cases = [
+            (rec.LINKTYPE_LINUX_SLL, sll_vlan, "sll_8021q"),
+            (rec.LINKTYPE_LINUX_SLL2, sll2_vlan, "sll2_8021q"),
+            (rec.LINKTYPE_LINUX_SLL2, sll2_qinq, "sll2_qinq_ipv6"),
+            (rec.LINKTYPE_LINUX_SLL, sll_qinq, "sll_qinq_9100"),
+        ]
+        for link_type, raw, label in cases:
+            buf = io.BytesIO()
+            fix.write_pcap(buf, [(1000, raw)], link_type=link_type)
+            records, stats, _ = self._run_on_bytes(buf.getvalue())
+            self.assertEqual(stats.tcp_segments, 1, f"{label}: expected tcp_segments=1")
+            self.assertEqual(stats.frames_decoded, 1, f"{label}: expected frames_decoded=1")
+            self.assertEqual(len(records), 1, f"{label}: expected 1 decoded record")
+            self.assertEqual(records[0]["payload_hex"], body.hex(), f"{label}: payload mismatch")
+
+    def test_malformed_truncated_ip_and_vlan_headers_return_none(self) -> None:
+        stats = rec.ReconstructStats()
+
+        # IPv4 truncated short packet: IHL=24 bytes (6 words), total_len=0, buffer only 20 bytes
+        short_ipv4_tso = bytearray(20)
+        short_ipv4_tso[0] = (4 << 4) | 6
+        short_ipv4_tso[9] = 6
+        self.assertIsNone(
+            rec.parse_tcp_packet(1000, rec.LINKTYPE_RAW, bytes(short_ipv4_tso), stats)
+        )
+
+        # IPv4 non-zero total_len < ihl
+        bad_total_len = bytearray(24)
+        bad_total_len[0] = (4 << 4) | 6
+        bad_total_len[3] = 20
+        bad_total_len[9] = 6
+        self.assertIsNone(
+            rec.parse_tcp_packet(1000, rec.LINKTYPE_RAW, bytes(bad_total_len), stats)
+        )
+
+        # Truncated VLAN tag (only 2 bytes after header instead of 4) on SLL and SLL2
+        trunc_sll_vlan = struct.pack("!HHH8sH", 0, 1, 6, b"\x00" * 8, 0x8100) + b"\x00\x64"
+        self.assertIsNone(
+            rec.parse_tcp_packet(1000, rec.LINKTYPE_LINUX_SLL, trunc_sll_vlan, stats)
+        )
+        trunc_sll2_vlan = struct.pack("!HHIBBH8s", 0x8100, 0, 1, 1, 0, 6, b"\x00" * 8) + b"\x00\x64"
+        self.assertIsNone(
+            rec.parse_tcp_packet(1000, rec.LINKTYPE_LINUX_SLL2, trunc_sll2_vlan, stats)
+        )
+
+        # Excessive VLAN nesting (> 4 tags) rejected cleanly
+        excessive_vlan = (
+            struct.pack("!HHIBBH8s", 0x8100, 0, 1, 1, 0, 6, b"\x00" * 8)
+            + struct.pack("!HH", 1, 0x8100)
+            + struct.pack("!HH", 2, 0x8100)
+            + struct.pack("!HH", 3, 0x8100)
+            + struct.pack("!HH", 4, 0x8100)
+            + struct.pack("!HH", 5, 0x0800)
+            + bytes(40)
+        )
+        self.assertIsNone(
+            rec.parse_tcp_packet(1000, rec.LINKTYPE_LINUX_SLL2, excessive_vlan, stats)
+        )
 
     # ------------------------------------------------------------------
     # 4. TCP Reassembly: OOO, Retransmits, 32-bit SEQ Wrap, Session Split
