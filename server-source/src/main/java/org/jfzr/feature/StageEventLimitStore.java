@@ -38,6 +38,7 @@ public final class StageEventLimitStore {
   public static final String DEFAULT_GRADED_STAGE = StageGradedRewardStore.DEFAULT_GRADED_STAGE;
   public static final int DEFAULT_EVENT_DAILY_LIMIT = 3;
   public static final int DEFAULT_EVENT_WEEKLY_LIMIT = 10;
+  public static final int UNLIMITED_STAGE_LIMIT = -1;
   public static final long MIN_NPC_HUNTING_CLEAR_MS = 5_000L;
   public static final long HUNTING_SESSION_TTL_MS = 30L * 60L * 1000L;
   public static final long MIN_ONLINE_CLEAR_DURATION_MS = MIN_NPC_HUNTING_CLEAR_MS;
@@ -57,6 +58,8 @@ public final class StageEventLimitStore {
   private static final String PERIOD_WEEKLY = "WEEKLY";
   private static volatile Clock clock = Clock.systemUTC();
   private static final ConcurrentHashMap<Integer, SoftRejectCounter> HUNTING_SOFT_REJECTS =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Integer, TownReservation> TOWN_RESERVATIONS =
       new ConcurrentHashMap<>();
 
   private static final String[] SCHEMA_DDL = {
@@ -103,6 +106,14 @@ public final class StageEventLimitStore {
       String stageKey, int dailyLimit, int weeklyLimit, boolean enabled, int minLevel) {}
 
   private record ActiveHuntingSession(String stageKey, long startedAt) {}
+
+  private record TownReservation(String stageKey, long startedAt, long townStageInstanceId) {}
+
+  private enum ActiveSessionDecision {
+    NONE,
+    REUSE_IDEMPOTENT,
+    BLOCK_CONFLICT
+  }
 
   private record SoftRejectCounter(String stageKey, long startedAt, int attempts) {}
 
@@ -202,8 +213,8 @@ public final class StageEventLimitStore {
               + "min_level = excluded.min_level";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setString(1, safeKey);
-        ps.setInt(2, Math.max(0, dailyLimit));
-        ps.setInt(3, Math.max(0, weeklyLimit));
+        ps.setInt(2, normalizeConfiguredLimit(dailyLimit));
+        ps.setInt(3, normalizeConfiguredLimit(weeklyLimit));
         ps.setInt(4, enabled ? 1 : 0);
         ps.setInt(5, Math.max(1, minLevel));
         ps.executeUpdate();
@@ -416,6 +427,9 @@ public final class StageEventLimitStore {
       archiveHuntingSessionState(conn, characterId, STATE_EXPIRED, nowMs);
       return HuntingEndOutcome.rejected();
     }
+    if (clearSnapshot.inCombatDungeon()) {
+      TOWN_RESERVATIONS.remove(characterId);
+    }
     if (requestedEndType == END_TYPE_CLEAR) {
       ClearAuthorization auth = evaluateOnlineHuntingClear(clearSnapshot, active, nowMs);
       if (auth == ClearAuthorization.HARD_REJECT_FAIL_SESSION) {
@@ -569,24 +583,51 @@ public final class StageEventLimitStore {
     LimitRule rule = loadRule(conn, stageKey);
     if (rule == null
         || !rule.enabled()
-        || !meetsCharacterLevel(conn, characterId, rule.minLevel())
-        || hasActiveHuntingSession(conn, characterId, clientSession, nowMs)) {
+        || !hasValidQuotaLimits(rule)
+        || !meetsCharacterLevel(conn, characterId, rule.minLevel())) {
       return false;
     }
     String canonicalKey = rule.stageKey();
+    ActiveSessionDecision decision =
+        evaluateActiveHuntingSession(conn, characterId, clientSession, canonicalKey, nowMs);
+    if (decision == ActiveSessionDecision.REUSE_IDEMPOTENT) {
+      return true;
+    }
+    if (decision == ActiveSessionDecision.BLOCK_CONFLICT) {
+      return false;
+    }
     int dailyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_DAILY, today);
-    if (rule.dailyLimit() > 0 && dailyUsed >= rule.dailyLimit()) {
+    if (isQuotaExceeded(rule.dailyLimit(), dailyUsed)) {
       return false;
     }
     int weeklyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek);
-    if (rule.weeklyLimit() > 0 && weeklyUsed >= rule.weeklyLimit()) {
+    if (isQuotaExceeded(rule.weeklyLimit(), weeklyUsed)) {
       return false;
     }
     incrementUsage(conn, accountId, canonicalKey, PERIOD_DAILY, today, nowMs);
     incrementUsage(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek, nowMs);
-    openHuntingSession(conn, characterId, canonicalKey, nowMs);
+    openHuntingSession(conn, characterId, clientSession, canonicalKey, nowMs);
     incrementProgressionLevelAtomic(conn, characterId, "event_stage_runs", canonicalKey, 1, nowMs);
     return true;
+  }
+
+  private static int normalizeConfiguredLimit(int limit) {
+    return limit == UNLIMITED_STAGE_LIMIT ? UNLIMITED_STAGE_LIMIT : Math.max(0, limit);
+  }
+
+  private static boolean isValidConfiguredLimit(int limit) {
+    return limit == UNLIMITED_STAGE_LIMIT || limit > 0;
+  }
+
+  private static boolean hasValidQuotaLimits(LimitRule rule) {
+    return isValidConfiguredLimit(rule.dailyLimit()) && isValidConfiguredLimit(rule.weeklyLimit());
+  }
+
+  private static boolean isQuotaExceeded(int limit, int used) {
+    if (limit == UNLIMITED_STAGE_LIMIT) {
+      return false;
+    }
+    return limit <= 0 || used >= limit;
   }
 
   private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
@@ -709,19 +750,48 @@ public final class StageEventLimitStore {
     }
   }
 
-  private static boolean hasActiveHuntingSession(
-      Connection conn, int characterId, Session clientSession, long nowMs) throws SQLException {
+  private static ActiveSessionDecision evaluateActiveHuntingSession(
+      Connection conn, int characterId, Session clientSession, String targetStageKey, long nowMs)
+      throws SQLException {
     ActiveHuntingSession active = loadActiveHuntingSession(conn, characterId);
     if (active == null) {
-      return false;
+      TOWN_RESERVATIONS.remove(characterId);
+      return ActiveSessionDecision.NONE;
     }
-    boolean stale = isHuntingSessionExpiredByTtl(active.startedAt(), nowMs)
-        || isSessionOutsideHuntingStage(clientSession, active.stageKey());
-    if (stale) {
+    if (isHuntingSessionExpiredByTtl(active.startedAt(), nowMs)) {
       archiveHuntingSessionState(conn, characterId, STATE_EXPIRED, nowMs);
+      return ActiveSessionDecision.NONE;
+    }
+    if (isActiveTownReservation(characterId, clientSession, active)) {
+      return active.stageKey().equals(targetStageKey)
+          ? ActiveSessionDecision.REUSE_IDEMPOTENT
+          : ActiveSessionDecision.BLOCK_CONFLICT;
+    }
+    if (isSessionOutsideHuntingStage(clientSession, active.stageKey())) {
+      archiveHuntingSessionState(conn, characterId, STATE_EXPIRED, nowMs);
+      return ActiveSessionDecision.NONE;
+    }
+    return ActiveSessionDecision.BLOCK_CONFLICT;
+  }
+
+  private static boolean isActiveTownReservation(
+      int characterId, Session clientSession, ActiveHuntingSession active) {
+    if (!isTownPreEntrySession(clientSession) || active == null) {
       return false;
     }
-    return true;
+    TownReservation reservation = TOWN_RESERVATIONS.get(characterId);
+    return reservation != null
+        && reservation.startedAt() == active.startedAt()
+        && reservation.stageKey().equals(active.stageKey())
+        && reservation.townStageInstanceId() == clientSession.stageInstanceId();
+  }
+
+  private static boolean isTownPreEntrySession(Session session) {
+    if (session == null || !isTownStageName(session.currentStage())) {
+      return false;
+    }
+    String runId = session.dungeonRunId();
+    return runId == null || runId.isBlank();
   }
 
   private static ActiveHuntingSession loadActiveHuntingSession(Connection conn, int characterId)
@@ -766,6 +836,7 @@ public final class StageEventLimitStore {
       boolean archived = ps.executeUpdate() == 1;
       if (archived) {
         HUNTING_SOFT_REJECTS.remove(characterId);
+        TOWN_RESERVATIONS.remove(characterId);
       }
       return archived;
     }
@@ -820,7 +891,8 @@ public final class StageEventLimitStore {
   }
 
   private static void openHuntingSession(
-      Connection conn, int characterId, String stageKey, long nowMs) throws SQLException {
+      Connection conn, int characterId, Session clientSession, String stageKey, long nowMs)
+      throws SQLException {
     String sql =
         "INSERT INTO g12_npc_hunting_session (character_id, stage_key, state, started_at, ended_at) "
             + "VALUES (?, ?, 'ACTIVE', ?, 0) "
@@ -834,6 +906,12 @@ public final class StageEventLimitStore {
       ps.executeUpdate();
     }
     HUNTING_SOFT_REJECTS.remove(characterId);
+    if (isTownPreEntrySession(clientSession)) {
+      TOWN_RESERVATIONS.put(
+          characterId, new TownReservation(stageKey, nowMs, clientSession.stageInstanceId()));
+    } else {
+      TOWN_RESERVATIONS.remove(characterId);
+    }
   }
 
   private static Map<String, Integer> loadPeriodUsage(
