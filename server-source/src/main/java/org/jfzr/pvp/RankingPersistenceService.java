@@ -127,11 +127,20 @@ public final class RankingPersistenceService {
   public static final long KIRENOS_REWARD_GOLD_TOP_100 = 80_000L;
   public static final long KIRENOS_REWARD_GOLD_PARTICIPATION = 30_000L;
 
+  private static final String SEASON_SEAL_DDL =
+      "CREATE TABLE IF NOT EXISTS rank_season_seal ("
+          + "season_key TEXT PRIMARY KEY, sealed_at INTEGER NOT NULL)";
+
   private static final String KIRENOS_CLAIM_DDL =
       "CREATE TABLE IF NOT EXISTS rank_kirenos_reward_claim ("
           + "season_key TEXT NOT NULL, character_id INTEGER NOT NULL, "
           + "claimed_rank INTEGER NOT NULL, claimed_at INTEGER NOT NULL, "
-          + "PRIMARY KEY (season_key, character_id))";
+          + "PRIMARY KEY (season_key, character_id), "
+          + "UNIQUE (season_key, claimed_rank))";
+
+  private static final String KIRENOS_CLAIM_RANK_UNIQUE_INDEX_DDL =
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_rank_kirenos_claim_season_rank "
+          + "ON rank_kirenos_reward_claim(season_key, claimed_rank)";
 
   private static final String WB_REWARD_CLAIMS_DDL =
       "CREATE TABLE IF NOT EXISTS wb_reward_claims ("
@@ -153,7 +162,9 @@ public final class RankingPersistenceService {
         + "class_type INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1, "
         + "guild_name TEXT NOT NULL DEFAULT '', combat_power INTEGER NOT NULL DEFAULT 0, "
         + "updated_at INTEGER NOT NULL)",
+    SEASON_SEAL_DDL,
     KIRENOS_CLAIM_DDL,
+    KIRENOS_CLAIM_RANK_UNIQUE_INDEX_DDL,
     "CREATE TABLE IF NOT EXISTS rank_vip_cash_record ("
         + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', "
         + "use_cash_amount INTEGER NOT NULL DEFAULT 0 CHECK(use_cash_amount >= 0), "
@@ -819,7 +830,7 @@ public final class RankingPersistenceService {
   }
 
   /**
-   * 冻结当前 CURRENT 赛季 DPS/骑士团记录到指定归档期数（事务原子且幂等，重复调用不覆盖既有快照）。
+   * 冻结当前 CURRENT 赛季 DPS/骑士团记录到指定归档期数（事务原子封板、幂等防追加，并清空 CURRENT 开启新赛季）。
    */
   public static int archiveCurrentSeason(P12WaveStateDao dao, String archiveSeasonKey) {
     if (dao == null || !isValidArchiveSeasonKey(archiveSeasonKey)) {
@@ -828,17 +839,58 @@ public final class RankingPersistenceService {
     String targetSeason = archiveSeasonKey.trim();
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      String sql = "INSERT OR IGNORE INTO rank_dps_record("
-          + "character_id,player_name,class_type,level,stage_group_id,guild_name,"
-          + "dps,clear_time_ms,is_overcome,season_key,updated_at) "
-          + "SELECT character_id,player_name,class_type,level,stage_group_id,guild_name,"
-          + "dps,clear_time_ms,is_overcome,?,updated_at "
-          + "FROM rank_dps_record WHERE season_key='CURRENT'";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, targetSeason);
-        return ps.executeUpdate();
+      if (hasArchivedSeasonRecords(conn, targetSeason)) {
+        sealSeasonOnce(conn, targetSeason);
+        return 0;
       }
+      if (!sealSeasonOnce(conn, targetSeason)) {
+        return 0;
+      }
+      int copied = copyCurrentSeasonToArchive(conn, targetSeason);
+      clearCurrentSeasonRecords(conn);
+      return copied;
     });
+  }
+
+  private static boolean hasArchivedSeasonRecords(Connection conn, String seasonKey)
+      throws SQLException {
+    String sql = "SELECT 1 FROM rank_dps_record WHERE season_key=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean sealSeasonOnce(Connection conn, String seasonKey) throws SQLException {
+    String sql = "INSERT OR IGNORE INTO rank_season_seal(season_key, sealed_at) VALUES(?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      ps.setLong(2, System.currentTimeMillis());
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static int copyCurrentSeasonToArchive(Connection conn, String targetSeason)
+      throws SQLException {
+    String sql = "INSERT OR IGNORE INTO rank_dps_record("
+        + "character_id,player_name,class_type,level,stage_group_id,guild_name,"
+        + "dps,clear_time_ms,is_overcome,season_key,updated_at) "
+        + "SELECT character_id,player_name,class_type,level,stage_group_id,guild_name,"
+        + "dps,clear_time_ms,is_overcome,?,updated_at "
+        + "FROM rank_dps_record WHERE season_key='CURRENT'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, targetSeason);
+      return ps.executeUpdate();
+    }
+  }
+
+  private static void clearCurrentSeasonRecords(Connection conn) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("DELETE FROM rank_dps_record WHERE season_key='CURRENT'")) {
+      ps.executeUpdate();
+    }
   }
 
   /**
@@ -2316,7 +2368,8 @@ public final class RankingPersistenceService {
   private record KirenosRewardTier(int minRank, int maxRank, KirenosRewardSpec reward) {}
 
   private record KirenosClaimOutcome(
-      int resultCode, int rank, long grantedGold, List<FeatureDb.InventoryChange> grantedItems) {}
+      String seasonKey, int resultCode, int rank, long grantedGold,
+      List<FeatureDb.InventoryChange> grantedItems) {}
 
   private static final List<KirenosRewardTier> DEFAULT_KIRENOS_REWARD_TIERS = List.of(
       new KirenosRewardTier(1, 10, new KirenosRewardSpec(500_000L, Map.of())),
@@ -2335,27 +2388,14 @@ public final class RankingPersistenceService {
       overrides.put("Result", 2);
       return;
     }
-    String targetSeason;
     try (Connection conn = dao.database().open()) {
       if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
-        return;
-      }
-      targetSeason = requestedSeason != null ? requestedSeason : queryLatestArchivedSeason(conn);
-      if (targetSeason == null || !isValidArchivedSeasonKey(targetSeason)) {
-        overrides.put("Result", 2);
-        return;
-      }
-      if (queryArchivedKirenosRank(conn, targetSeason, characterId) <= 0) {
-        overrides.put("Result", KIRENOS_RESULT_UNRANKED);
-        log.info(
-            "[kirenos-reward] season={} characterId={} rank=0 result={}",
-            targetSeason, characterId, KIRENOS_RESULT_UNRANKED);
         return;
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to validate kirenos reward eligibility", failure);
     }
-    KirenosClaimOutcome outcome = claimKirenosRewardAtomic(dao, targetSeason, characterId);
+    KirenosClaimOutcome outcome = claimKirenosRewardAtomic(dao, requestedSeason, characterId);
     overrides.put("Result", outcome.resultCode());
     if (outcome.resultCode() == KIRENOS_RESULT_OK) {
       if (outcome.grantedGold() > 0L) {
@@ -2367,36 +2407,54 @@ public final class RankingPersistenceService {
     }
     log.info(
         "[kirenos-reward] season={} characterId={} rank={} result={} gold={} itemChanges={}",
-        targetSeason, characterId, outcome.rank(), outcome.resultCode(),
+        outcome.seasonKey(), characterId, outcome.rank(), outcome.resultCode(),
         outcome.grantedGold(), outcome.grantedItems().size());
   }
 
   private static KirenosClaimOutcome claimKirenosRewardAtomic(
-      P12WaveStateDao dao, String seasonKey, int characterId) {
+      P12WaveStateDao dao, String requestedSeason, int characterId) {
+    String[] resolvedSeason = {requestedSeason};
     int[] resolvedRank = {0};
     try {
       return dao.runAtomic(true, conn -> {
-        try (Statement stmt = conn.createStatement()) {
-          stmt.execute(KIRENOS_CLAIM_DDL);
+        if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
+          return new KirenosClaimOutcome(null, 1, 0, 0L, List.of());
         }
-        int rank = queryArchivedKirenosRank(conn, seasonKey, characterId);
+        String targetSeason =
+            requestedSeason != null ? requestedSeason : queryLatestArchivedSeason(conn);
+        resolvedSeason[0] = targetSeason;
+        if (targetSeason == null || !isValidArchivedSeasonKey(targetSeason)) {
+          return new KirenosClaimOutcome(targetSeason, 2, 0, 0L, List.of());
+        }
+        int rank = queryArchivedKirenosRank(conn, targetSeason, characterId);
         resolvedRank[0] = rank;
         if (rank <= 0) {
-          return new KirenosClaimOutcome(KIRENOS_RESULT_UNRANKED, 0, 0L, List.of());
+          return new KirenosClaimOutcome(targetSeason, KIRENOS_RESULT_UNRANKED, 0, 0L, List.of());
         }
+        ensureKirenosClaimSchema(conn);
         KirenosRewardSpec reward = resolveKirenosReward(conn, rank);
         if (reward == null) {
-          return new KirenosClaimOutcome(KIRENOS_RESULT_REWARD_INVALID, rank, 0L, List.of());
+          return new KirenosClaimOutcome(
+              targetSeason, KIRENOS_RESULT_REWARD_INVALID, rank, 0L, List.of());
         }
-        if (!insertKirenosClaimReceipt(conn, seasonKey, characterId, rank)) {
-          return new KirenosClaimOutcome(KIRENOS_RESULT_ALREADY_CLAIMED, rank, 0L, List.of());
+        if (!insertKirenosClaimReceipt(conn, targetSeason, characterId, rank)) {
+          return new KirenosClaimOutcome(
+              targetSeason, KIRENOS_RESULT_ALREADY_CLAIMED, rank, 0L, List.of());
         }
         List<FeatureDb.InventoryChange> grantedItems = grantKirenosReward(conn, characterId, reward);
-        return new KirenosClaimOutcome(KIRENOS_RESULT_OK, rank, reward.gold(), grantedItems);
+        return new KirenosClaimOutcome(
+            targetSeason, KIRENOS_RESULT_OK, rank, reward.gold(), grantedItems);
       });
     } catch (P12WaveStateDao.BusinessRejectionException rejected) {
       int code = mapKirenosRejectionCode(rejected.getMessage());
-      return new KirenosClaimOutcome(code, resolvedRank[0], 0L, List.of());
+      return new KirenosClaimOutcome(resolvedSeason[0], code, resolvedRank[0], 0L, List.of());
+    }
+  }
+
+  private static void ensureKirenosClaimSchema(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute(KIRENOS_CLAIM_DDL);
+      stmt.execute(KIRENOS_CLAIM_RANK_UNIQUE_INDEX_DDL);
     }
   }
 
@@ -2618,9 +2676,18 @@ public final class RankingPersistenceService {
   }
 
   private static String queryLatestArchivedSeason(Connection conn) throws SQLException {
-    String sql = "SELECT season_key FROM rank_dps_record "
-        + "WHERE stage_group_id=? AND season_key <> 'CURRENT' AND season_key <> '' AND dps > 0 "
-        + "GROUP BY season_key ORDER BY MAX(updated_at) DESC, season_key DESC LIMIT 1";
+    String sql = PvpMatchService.hasTable(conn, "rank_season_seal")
+        ? "SELECT r.season_key FROM rank_dps_record r "
+            + "LEFT JOIN rank_season_seal s ON s.season_key = r.season_key "
+            + "WHERE r.stage_group_id=? AND r.season_key <> 'CURRENT' "
+            + "AND r.season_key <> '' AND r.dps > 0 "
+            + "GROUP BY r.season_key "
+            + "ORDER BY COALESCE(MAX(s.sealed_at), 0) DESC, MAX(r.updated_at) DESC, "
+            + "r.season_key DESC LIMIT 1"
+        : "SELECT season_key FROM rank_dps_record "
+            + "WHERE stage_group_id=? AND season_key <> 'CURRENT' "
+            + "AND season_key <> '' AND dps > 0 "
+            + "GROUP BY season_key ORDER BY MAX(updated_at) DESC, season_key DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, STAGE_GROUP_KIRENOS);
       try (ResultSet rs = ps.executeQuery()) {
