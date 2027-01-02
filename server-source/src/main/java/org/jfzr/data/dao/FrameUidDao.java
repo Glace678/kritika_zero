@@ -12,13 +12,11 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.data.Database;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class FrameUidDao {
-  private static final Logger log = LoggerFactory.getLogger(FrameUidDao.class);
   private final Database db;
 
   public FrameUidDao(Database inputDb) {
@@ -32,8 +30,8 @@ public final class FrameUidDao {
           "CREATE TABLE IF NOT EXISTS class_frame_uid (class_code TEXT PRIMARY KEY, frame_uid "
               + " INTEGER NOT NULL, source     TEXT NOT NULL DEFAULT 'official-frame', note      "
               + " TEXT)");
-    } catch (Exception failure) {
-      log.warn("\u5efa class_frame_uid \u5931\u8d25: {}", failure.toString());
+    } catch (SQLException failure) {
+      throw new IllegalStateException("建 class_frame_uid 失败", failure);
     }
   }
 
@@ -47,9 +45,8 @@ public final class FrameUidDao {
       try (var rows = query.executeQuery()) {
         return rows.next() ? rows.getInt(1) : 0;
       }
-    } catch (Exception failure) {
-      log.warn("查 class_frame_uid 失败 {}: {}", classCode, failure.toString());
-      return 0;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("查 class_frame_uid 失败: " + classCode, failure);
     }
   }
 
@@ -65,8 +62,8 @@ public final class FrameUidDao {
       insertClassFrameUid.setString(3, "official-frame");
       insertClassFrameUid.setString(4, inputPutKey);
       insertClassFrameUid.executeUpdate();
-    } catch (Exception failure) {
-      log.warn("\u5199 class_frame_uid \u5931\u8d25 {}: {}", putKey, failure.toString());
+    } catch (SQLException failure) {
+      throw new IllegalStateException("写 class_frame_uid 失败: " + putKey, failure);
     }
   }
 
