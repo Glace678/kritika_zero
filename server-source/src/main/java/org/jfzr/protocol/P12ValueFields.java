@@ -70,19 +70,22 @@ final class P12ValueFields {
 
   private static void writeField(PacketWriter writer, FieldSpec fieldSpec, Object supplied) {
     switch (fieldSpec.type()) {
-      case "bool" -> writer.u8(asBoolean(supplied) ? 1 : 0);
-      case "u8", "i8" -> writer.u8((int) asLong(supplied));
-      case "u16", "i16" -> writer.u16((int) asLong(supplied));
-      case "u32", "i32" -> writer.u32(asLong(supplied));
-      case "u64", "i64" -> writer.u64(asLong(supplied));
+      case "bool" -> writer.u8(asBoolean(supplied, fieldSpec.name()) ? 1 : 0);
+      case "u8" -> writer.u8((int) requireIntRange(asLong(supplied, fieldSpec.name()), 0L, 0xFFL, fieldSpec));
+      case "i8" -> writer.u8((int) requireIntRange(asLong(supplied, fieldSpec.name()), Byte.MIN_VALUE, Byte.MAX_VALUE, fieldSpec));
+      case "u16" -> writer.u16((int) requireIntRange(asLong(supplied, fieldSpec.name()), 0L, 0xFFFFL, fieldSpec));
+      case "i16" -> writer.u16((int) requireIntRange(asLong(supplied, fieldSpec.name()), Short.MIN_VALUE, Short.MAX_VALUE, fieldSpec));
+      case "u32" -> writer.u32(requireIntRange(asLong(supplied, fieldSpec.name()), 0L, 0xFFFFFFFFL, fieldSpec));
+      case "i32" -> writer.u32(requireIntRange(asLong(supplied, fieldSpec.name()), Integer.MIN_VALUE, Integer.MAX_VALUE, fieldSpec));
+      case "u64", "i64" -> writer.u64(asLong(supplied, fieldSpec.name()));
       case "f32" -> writer.f32(asFloat(supplied, fieldSpec.name()));
       case "f64" -> writer.f64(asDouble(supplied, fieldSpec.name()));
-      case "wstring" -> writeWideString(writer, asString(supplied));
-      case "string" -> writeNarrowString(writer, asString(supplied));
+      case "wstring" -> writeWideString(writer, asString(supplied, fieldSpec.name()));
+      case "string" -> writeNarrowString(writer, asString(supplied, fieldSpec.name()));
       case "vec2f" -> writeVec(writer, 2, supplied, fieldSpec.name());
       case "vec3f" -> writeVec(writer, 3, supplied, fieldSpec.name());
       case "vec4f" -> writeVec(writer, 4, supplied, fieldSpec.name());
-      case "date_time" -> writer.u16(fieldSpec.tag16()).u16(DATETIME_TYPE_TAG).u64(asLong(supplied));
+      case "date_time" -> writer.u16(fieldSpec.tag16()).u16(DATETIME_TYPE_TAG).u64(asLong(supplied, fieldSpec.name()));
       case "array" -> writeArrayField(writer, fieldSpec, supplied);
       case "map" -> writeMapField(writer, fieldSpec, supplied);
       case "struct_hdr" -> writer.u16(fieldSpec.tag16()).u16(fieldSpec.type16());
@@ -138,9 +141,12 @@ final class P12ValueFields {
   private static Object readField(int s2cOpcode, PacketReader reader, FieldSpec fieldSpec) {
     return switch (fieldSpec.type()) {
       case "bool" -> readBool(reader);
-      case "u8", "i8" -> reader.u8();
-      case "u16", "i16" -> reader.u16();
-      case "u32", "i32" -> reader.u32();
+      case "u8" -> reader.u8();
+      case "i8" -> (int) (byte) reader.u8();
+      case "u16" -> reader.u16();
+      case "i16" -> (int) (short) reader.u16();
+      case "u32" -> reader.u32();
+      case "i32" -> (int) reader.u32();
       case "u64", "i64" -> reader.u64();
       case "f32" -> requireFiniteFloat(Float.intBitsToFloat((int) reader.u32()), fieldSpec.name());
       case "f64" -> requireFiniteDouble(Double.longBitsToDouble(reader.u64()), fieldSpec.name());
@@ -450,21 +456,53 @@ final class P12ValueFields {
     return actualTag + ":" + actualType;
   }
 
-  private static boolean asBoolean(Object value) {
+  private static boolean asBoolean(Object value, String fieldName) {
+    if (value == null) {
+      return false;
+    }
     if (value instanceof Boolean flag) {
       return flag;
     }
     if (value instanceof Number number) {
       return number.longValue() != 0L;
     }
-    return false;
+    throw new IllegalArgumentException(
+        "Expected boolean or numeric value for bool field "
+            + fieldName
+            + ", got "
+            + value.getClass().getName());
   }
 
-  private static long asLong(Object value) {
+  private static long asLong(Object value, String fieldName) {
+    if (value == null) {
+      return 0L;
+    }
     if (value instanceof Number number) {
       return number.longValue();
     }
-    return 0L;
+    throw new IllegalArgumentException(
+        "Expected numeric value for integer field "
+            + fieldName
+            + ", got "
+            + value.getClass().getName());
+  }
+
+  private static long requireIntRange(long value, long min, long max, FieldSpec fieldSpec) {
+    if (value < min || value > max) {
+      throw new IllegalArgumentException(
+          "Integer value out of range for "
+              + fieldSpec.type()
+              + " field "
+              + fieldSpec.name()
+              + ": "
+              + value
+              + " (expected "
+              + min
+              + ".."
+              + max
+              + ")");
+    }
+    return value;
   }
 
   private static float requireFiniteFloat(float value, String fieldName) {
@@ -505,10 +543,17 @@ final class P12ValueFields {
         "Expected numeric value for f64 field " + fieldName + ", got " + value.getClass().getName());
   }
 
-  private static String asString(Object value) {
+  private static String asString(Object value, String fieldName) {
+    if (value == null) {
+      return "";
+    }
     if (value instanceof String text) {
       return text;
     }
-    return "";
+    throw new IllegalArgumentException(
+        "Expected String value for string field "
+            + fieldName
+            + ", got "
+            + value.getClass().getName());
   }
 }

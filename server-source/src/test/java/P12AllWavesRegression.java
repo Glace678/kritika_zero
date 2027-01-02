@@ -1176,11 +1176,26 @@ public final class P12AllWavesRegression {
     check(r.remaining() == 0, "RequestRaidList reply has no unread trailing bytes");
   }
 
+  private static Map<String, Object> defaultResultOverride(P12BinaryWireCodec.S2cSchema schema) {
+    for (P12BinaryWireCodec.FieldSpec field : schema.fields()) {
+      if ("Result".equals(field.name())) {
+        return switch (field.type()) {
+          case "wstring", "string" -> Map.of("Result", "");
+          case "bool" -> Map.of("Result", false);
+          case "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64" -> Map.of("Result", 0);
+          default -> Map.of();
+        };
+      }
+    }
+    return Map.of();
+  }
+
   private static void verifyAll904S2cCatalog() {
     Map<Integer, P12BinaryWireCodec.S2cSchema> catalog = P12BinaryWireCodec.allS2cSchemas();
     check(catalog.size() >= 900, "expected >= 900 binary-verified S2C schemas, got " + catalog.size());
     for (P12BinaryWireCodec.S2cSchema schema : catalog.values()) {
-      Packet packet = P12BinaryWireCodec.encodeS2c(schema.s2cOpcode(), Map.of("Result", 0));
+      Packet packet =
+          P12BinaryWireCodec.encodeS2c(schema.s2cOpcode(), defaultResultOverride(schema));
       Map<String, Object> decoded = P12BinaryWireCodec.decodeS2c(schema.s2cOpcode(), packet.body());
       check(decoded != null, "S2C round-trip decode for " + schema.s2cMessage());
     }
