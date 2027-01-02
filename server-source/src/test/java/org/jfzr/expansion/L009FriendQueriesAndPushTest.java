@@ -37,7 +37,9 @@ import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.LoginProtocolCodec;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -160,7 +162,8 @@ public final class L009FriendQueriesAndPushTest {
           + "(301,'Rain','BLOCKED','屏蔽备注'," + (friendEpochMs + 3000L) + ")");
     }
 
-    // (a)(b) 0xA6B6 -> 0x07F6: 非空二进制数组、Apple 微秒、MyRankInfo、实时在线状态
+    // (a)(b) 0xA6B6 -> 0x07F6: 非空二进制数组、Apple 微秒、MyRankInfo、实时在线状态，并伴随下发 0x9E66 与 0x5538
+    delivered.clear();
     Packet friendReply =
         L009FriendQueryHandler.query(
             dao, alice, new Packet(L009FriendQueryHandler.OP_REQ_FRIEND_INFOS, EMPTY));
@@ -183,6 +186,21 @@ public final class L009FriendQueriesAndPushTest {
     check(decodedFriends.myRankInfo() != null
         && decodedFriends.myRankInfo().lastUpdateDateMicros() == expectedAppleMicros,
         "MyRankInfo missing or timestamp mismatch");
+
+    // 校验 0xA6B6 伴随下发的 0x9E66 (InitFriend) 与 0x5538 (BestFriendList)
+    DeliveredPacket initFriendPush = findDelivered(301, FriendPushBridge.OP_S2C_INIT_FRIEND);
+    Map<String, Object> initFriendDec =
+        P12BinaryWireCodec.decodeS2c(FriendPushBridge.OP_S2C_INIT_FRIEND, initFriendPush.body());
+    check("Snow".equals(initFriendDec.get("CharacterName"))
+        && Boolean.TRUE.equals(initFriendDec.get("OnLine"))
+        && ((Number) initFriendDec.get("CurrentStageHash")).intValue() == 2002,
+        "0xA6B6 companion 0x9E66 mismatch: " + initFriendDec);
+    DeliveredPacket bestFriendPush = findDelivered(301, FriendPushBridge.OP_S2C_BEST_FRIEND_LIST);
+    Map<String, Object> bestFriendDec =
+        P12BinaryWireCodec.decodeS2c(FriendPushBridge.OP_S2C_BEST_FRIEND_LIST, bestFriendPush.body());
+    check(((Number) bestFriendDec.get("Result")).intValue() == 0
+        && ((Number) bestFriendDec.get("OidAccount")).longValue() == 0L,
+        "0xA6B6 companion 0x5538 mismatch: " + bestFriendDec);
 
     // (a) 0x1803 -> 0x54EF: 发出与收到申请非空数组
     Packet applyReply =
@@ -356,6 +374,142 @@ public final class L009FriendQueriesAndPushTest {
     }
   }
 
+  private void testStageHashAndSessionIsolation() {
+    // 1. 32 位 ItemHash.of(stageId) 与空串/null 映射 0
+    OnlineCharacterPresence bobPresence =
+        L009SocialPushBootstrap.buildPresence(bob, "CH-01", "艾尔特里亚1线");
+    int expected32 = ItemHash.of("Town_02");
+    check(bobPresence.currentStageHash() == expected32,
+        "CurrentStageHash expected ItemHash.of(Town_02)=" + expected32
+            + " actual=" + bobPresence.currentStageHash());
+    check(bobPresence.currentStageHash() != OpcodeHash.hash16("Town_02"),
+        "CurrentStageHash must not truncate to 16-bit OpcodeHash");
+    Session emptyStage = makeSession(399, 7099L, "EmptyStage", "");
+    check(L009SocialPushBootstrap.buildPresence(emptyStage, "CH-01", "1线").currentStageHash() == 0,
+        "empty stageId must map to 0");
+    emptyStage.currentStage(null);
+    check(L009SocialPushBootstrap.buildPresence(emptyStage, "CH-01", "1线").currentStageHash() == 0,
+        "null stageId must map to 0");
+
+    // 2. stage == null 与非 Stage.GAME 会话必须被过滤
+    SessionManager isolatedSessions = new SessionManager();
+    Session nullStageSession = new Session("l009-null-stage", null, null);
+    nullStageSession.characterId(401);
+    nullStageSession.accountId(7401L);
+    nullStageSession.account("NullStage");
+    Session gatewayStageSession = new Session("l009-gateway-stage", null, Stage.GATEWAY);
+    gatewayStageSession.characterId(402);
+    gatewayStageSession.accountId(7402L);
+    gatewayStageSession.account("GatewayStage");
+    Session failingFirst = new Session("l009-multi-1", null, Stage.GAME);
+    failingFirst.characterId(403);
+    failingFirst.accountId(7403L);
+    failingFirst.account("MultiAcct");
+    failingFirst.currentStage("Village_01");
+    Session healthySecond = new Session("l009-multi-2", null, Stage.GAME);
+    healthySecond.characterId(403);
+    healthySecond.accountId(7403L);
+    healthySecond.account("MultiAcct");
+    healthySecond.currentStage("Village_01");
+    isolatedSessions.add(nullStageSession);
+    isolatedSessions.add(gatewayStageSession);
+    isolatedSessions.add(failingFirst);
+    isolatedSessions.add(healthySecond);
+
+    List<String> deliveredSessionIds = new CopyOnWriteArrayList<>();
+    L009SocialPushBootstrap.install(
+        isolatedSessions,
+        (session, packet) -> {
+          if ("l009-multi-1".equals(session.id())) {
+            throw new IllegalStateException("simulated broken socket");
+          }
+          deliveredSessionIds.add(session.id());
+        },
+        session -> L009SocialPushBootstrap.buildPresence(session, "CH-01", "1线"));
+    try {
+      check(P12SocialService.socialPresenceLookup().findOnlineCharacter(401).isEmpty(),
+          "stage==null session must be filtered from presence lookup");
+      check(!P12SocialService.socialPresenceLookup().isAccountOnline(7401L),
+          "stage==null account must not be considered online");
+      check(P12SocialService.socialPresenceLookup().findOnlineCharacter(402).isEmpty(),
+          "non-GAME stage session must be filtered from presence lookup");
+      check(P12SocialService.socialPresenceLookup().findOnlineCharacter(403).isPresent(),
+          "Stage.GAME session must be present");
+      check(P12SocialService.socialPresenceLookup().findOnlineCharacter(403).get().currentStageHash()
+              == ItemHash.of("Village_01"),
+          "presence lookup must expose 32-bit ItemHash");
+
+      P12SocialService.socialPacketPusher().pushToCharacter(401, 0x9E66, new byte[] {1});
+      P12SocialService.socialPacketPusher().pushToAccount(7402L, 0x5538, new byte[] {1});
+      check(deliveredSessionIds.isEmpty(), "filtered sessions must not receive pushes");
+
+      P12SocialService.socialPacketPusher().pushToAccount(7403L, 0x5538, new byte[] {1});
+      check(deliveredSessionIds.size() == 1 && "l009-multi-2".equals(deliveredSessionIds.getFirst()),
+          "second account session must receive push when first throws");
+
+      deliveredSessionIds.clear();
+      P12SocialService.socialPacketPusher().pushToCharacter(403, 0x9E66, new byte[] {2});
+      check(deliveredSessionIds.size() == 1 && "l009-multi-2".equals(deliveredSessionIds.getFirst()),
+          "second character session must receive push when first throws");
+    } finally {
+      installBootstrap();
+    }
+  }
+
+  private void testMissingTablesGuardAndEmptyBlockCleanup() throws Exception {
+    // 1. 空库缺表场景：三查均安全返回空态不抛未捕获异常
+    Path emptyDir = Files.createTempDirectory("l009-empty-db-");
+    Database emptyDb = new Database(emptyDir.resolve("empty.db").toString());
+    try {
+      P12WaveStateDao emptyDao = new P12WaveStateDao(emptyDb);
+      Packet fReply = L009FriendQueryHandler.query(
+          emptyDao, alice, new Packet(L009FriendQueryHandler.OP_REQ_FRIEND_INFOS, EMPTY));
+      DecodedFriendInfos fDec = L009FriendQueryCodec.decodeFriendInfos(fReply.body());
+      check(fDec.result() == 0 && fDec.friends().isEmpty(),
+          "empty DB 0xA6B6 must return empty friends safely");
+
+      Packet aReply = L009FriendQueryHandler.query(
+          emptyDao, alice, new Packet(L009FriendQueryHandler.OP_REQ_FRIEND_APPLY_INFOS, EMPTY));
+      DecodedFriendApplyInfos aDec = L009FriendQueryCodec.decodeFriendApplyInfos(aReply.body());
+      check(aDec.result() == 0 && aDec.sentRequests().isEmpty() && aDec.receivedRequests().isEmpty(),
+          "empty DB 0x1803 must return empty applies safely");
+
+      Packet bReply = L009FriendQueryHandler.query(
+          emptyDao, alice, new Packet(L009FriendQueryHandler.OP_REQ_BLOCKING_LIST, EMPTY));
+      DecodedBlockingList bDec = L009FriendQueryCodec.decodeBlockingList(bReply.body());
+      check(bDec.result() == 0 && bDec.blockingLists().isEmpty(),
+          "empty DB 0x2427 must return empty blocking list safely");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(emptyDb);
+      emptyDb.close();
+      for (Path file : Set.of(
+          emptyDir.resolve("empty.db"),
+          emptyDir.resolve("empty.db-wal"),
+          emptyDir.resolve("empty.db-shm"))) {
+        Files.deleteIfExists(file);
+      }
+      Files.deleteIfExists(emptyDir);
+    }
+
+    // 2. 黑名单清空后下发 1 帧空 Map 的 0x3BF5 清理包
+    delivered.clear();
+    int emptyChunks = L009BlockListPartialPusher.pushAllForCharacter(dao, bob);
+    check(emptyChunks == 1, "empty block list must emit 1 cleanup frame, actual=" + emptyChunks);
+    DeliveredPacket cleanupFrame =
+        findDelivered(302, L009BlockListPartialPusher.OP_S2C_PARTIAL_LIST_BLOCK_REQUEST_INFO);
+    DecodedBlockListChunk cleanupDecoded =
+        L009BlockListPartialPusher.decodeChunk(cleanupFrame.body());
+    check("Bob".equals(cleanupDecoded.accountId())
+        && "Snow".equals(cleanupDecoded.playerId())
+        && cleanupDecoded.entries().isEmpty(),
+        "empty 0x3BF5 cleanup frame mismatch: " + cleanupDecoded);
+
+    // 3. 无效角色触发 BusinessRejectionException 时安全返回 0 而不抛异常
+    Session forged = makeSession(302, ACCT_ALICE, "Alice", "Village_01");
+    check(L009BlockListPartialPusher.pushAllForCharacter(dao, forged) == 0,
+        "forged session must safely return 0 instead of throwing BusinessRejectionException");
+  }
+
   private DeliveredPacket findDelivered(int charId, int opcode) {
     for (DeliveredPacket frame : delivered) {
       if (frame.charId() == charId && frame.opcode() == opcode) {
@@ -386,6 +540,8 @@ public final class L009FriendQueriesAndPushTest {
       suite.testThreeQueriesAndAppleMicros();
       suite.testPushBootstrapLifecycle();
       suite.testBlockListPartialPush120();
+      suite.testStageHashAndSessionIsolation();
+      suite.testMissingTablesGuardAndEmptyBlockCleanup();
       System.out.println(
           "PASS: L009FriendQueriesAndPushTest assertions=" + suite.checks.get());
     } finally {

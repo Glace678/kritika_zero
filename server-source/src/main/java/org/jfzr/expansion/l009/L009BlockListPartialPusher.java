@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.expansion.l009.L009FriendQueryCodec.DecodedBlockingEntry;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -22,11 +23,14 @@ import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.FriendQueries.BlockingRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Chunked S2C pusher for 0x3BF5 (15349) {@code PartialListBlockRequestInfo}.
  */
 public final class L009BlockListPartialPusher {
+  private static final Logger log = LoggerFactory.getLogger(L009BlockListPartialPusher.class);
   public static final int OP_S2C_PARTIAL_LIST_BLOCK_REQUEST_INFO = 0x3BF5;
   public static final int DEFAULT_CHUNK_SIZE = 50;
   public static final int TAG_BLOCK_REQUEST = 9986;
@@ -51,19 +55,31 @@ public final class L009BlockListPartialPusher {
     if (!L009FriendQueryHandler.isEnabled() || dao == null || session == null) {
       return 0;
     }
-    BlockListOwnerSnapshot snapshot =
-        dao.runRead(
-            conn -> {
-              CommunityIdentity actor = CommunityIdentity.owner(conn, session);
-              List<BlockingRecord> blocking = FriendLedger.listBlocking(conn, actor.characterId());
-              return new BlockListOwnerSnapshot(actor, blocking);
-            });
-    return pushChunks(
-        snapshot.actor().characterId(),
-        snapshot.actor().login(),
-        snapshot.actor().name(),
-        snapshot.blocking(),
-        chunkSize);
+    try {
+      BlockListOwnerSnapshot snapshot =
+          dao.runRead(
+              conn -> {
+                CommunityIdentity actor = CommunityIdentity.owner(conn, session);
+                if (!L009FriendQueryHandler.hasTables(conn, "p12_friend_relation")) {
+                  return new BlockListOwnerSnapshot(actor, List.of());
+                }
+                List<BlockingRecord> blocking =
+                    FriendLedger.listBlocking(conn, actor.characterId());
+                return new BlockListOwnerSnapshot(actor, blocking);
+              });
+      return pushChunks(
+          snapshot.actor().characterId(),
+          snapshot.actor().login(),
+          snapshot.actor().name(),
+          snapshot.blocking(),
+          chunkSize);
+    } catch (BusinessRejectionException rejected) {
+      log.debug(
+          "[l009] skipped 0x3BF5 push char={}: {}",
+          session.characterId(),
+          rejected.getMessage());
+      return 0;
+    }
   }
 
   public static int pushChunks(
@@ -80,10 +96,7 @@ public final class L009BlockListPartialPusher {
       String playerId,
       List<BlockingRecord> blockingRecords,
       int chunkSize) {
-    if (!L009FriendQueryHandler.isEnabled()
-        || targetCharacterId <= 0
-        || blockingRecords == null
-        || blockingRecords.isEmpty()) {
+    if (!L009FriendQueryHandler.isEnabled() || targetCharacterId <= 0) {
       return 0;
     }
     List<Packet> packets = encodeChunks(accountId, playerId, blockingRecords, chunkSize);
@@ -103,7 +116,7 @@ public final class L009BlockListPartialPusher {
       throw new IllegalArgumentException("chunkSize must be positive: " + chunkSize);
     }
     if (blockingRecords == null || blockingRecords.isEmpty()) {
-      return List.of();
+      return List.of(encodeChunk(accountId, playerId, List.of()));
     }
     List<Packet> chunks = new ArrayList<>();
     for (int start = 0; start < blockingRecords.size(); start += chunkSize) {
@@ -115,8 +128,9 @@ public final class L009BlockListPartialPusher {
 
   public static Packet encodeChunk(
       String accountId, String playerId, List<BlockingRecord> slice) {
-    List<Map.Entry<byte[], byte[]>> mapEntries = new ArrayList<>(slice.size());
-    for (BlockingRecord item : slice) {
+    List<BlockingRecord> safeSlice = slice == null ? List.of() : slice;
+    List<Map.Entry<byte[], byte[]>> mapEntries = new ArrayList<>(safeSlice.size());
+    for (BlockingRecord item : safeSlice) {
       byte[] key = RoleListBuilder.wstr(item.characterName() == null ? "" : item.characterName());
       byte[] value = L009FriendQueryCodec.encodeBlockingItem(item);
       mapEntries.add(Map.entry(key, value));

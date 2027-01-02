@@ -16,17 +16,20 @@ import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12SocialService.SocialPacketPusher;
 import org.jfzr.feature.P12SocialService.SocialPresenceLookup;
 import org.jfzr.game.GameContext;
-import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Production bootstrapper wiring {@link P12SocialService} packet pushers and live presence lookup
  * onto {@link SessionManager} and {@link GameContext#sendPacket(Session, Packet)}.
  */
 public final class L009SocialPushBootstrap {
+  private static final Logger log = LoggerFactory.getLogger(L009SocialPushBootstrap.class);
   private static final String DEFAULT_CHANNEL_ID = "CH-01";
 
   private L009SocialPushBootstrap() {}
@@ -105,9 +108,10 @@ public final class L009SocialPushBootstrap {
         if (!isEnabled() || characterId <= 0 || payload == null) {
           return;
         }
-        Session live = findActiveByCharacter(sessions, characterId);
-        if (live != null) {
-          packetSender.accept(live, new Packet(opcode, payload.clone()));
+        for (Session candidate : sessions.all()) {
+          if (isLiveGameSession(candidate) && candidate.characterId() == characterId) {
+            safeSend(packetSender, candidate, opcode, payload);
+          }
         }
       }
 
@@ -118,11 +122,26 @@ public final class L009SocialPushBootstrap {
         }
         for (Session candidate : sessions.all()) {
           if (isLiveGameSession(candidate) && candidate.accountId() == accountId) {
-            packetSender.accept(candidate, new Packet(opcode, payload.clone()));
+            safeSend(packetSender, candidate, opcode, payload);
           }
         }
       }
     };
+  }
+
+  private static void safeSend(
+      BiConsumer<Session, Packet> packetSender, Session target, int opcode, byte[] payload) {
+    try {
+      packetSender.accept(target, new Packet(opcode, payload.clone()));
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[l009] social push failed session={} char={} account={} op=0x{}: {}",
+          target.id(),
+          target.characterId(),
+          target.accountId(),
+          Integer.toHexString(opcode),
+          failure.getMessage());
+    }
   }
 
   private static Session findActiveByCharacter(SessionManager sessions, int characterId) {
@@ -147,14 +166,16 @@ public final class L009SocialPushBootstrap {
     if (session == null || session.isRevoked()) {
       return false;
     }
-    Stage stage = session.stage();
-    return stage == null || stage == Stage.GAME;
+    if (session.channel() != null && !session.channel().isActive()) {
+      return false;
+    }
+    return session.stage() == Stage.GAME;
   }
 
-  private static OnlineCharacterPresence buildPresence(
+  public static OnlineCharacterPresence buildPresence(
       Session session, String channelId, String channelName) {
     String stageId = session.currentStage() == null ? "" : session.currentStage();
-    int stageHash = stageId.isEmpty() ? 0 : OpcodeHash.hash16(stageId);
+    int stageHash = stageId.isEmpty() ? 0 : ItemHash.of(stageId);
     boolean inParty = P12SocialService.currentPartyRoster(session.characterId()) != null;
     return new OnlineCharacterPresence(
         session.characterId(), channelId, channelName, stageId, stageHash, inParty, 0);

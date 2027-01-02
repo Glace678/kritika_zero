@@ -452,10 +452,10 @@ if (gate.isSilentIntercept()) return new ApplyOutcome(0L, effectiveRegistId);
 ## 1. 模块范围与前置开关
 
 - 所属模块：`server-source/src/main/java/org/jfzr/expansion/l009/`
-  - `L009FriendQueryHandler`：接管 `0xA6B6` (`42678`)、`0x1803` (`6147`)、`0x2427` (`9255`) 只读查询
+  - `L009FriendQueryHandler`：接管 `0xA6B6` (`42678`)、`0x1803` (`6147`)、`0x2427` (`9255`) 只读查询；查询前校验身份/好友表存在性防缺表异常，且 `0xA6B6` 成功时伴随推送 `InitFriend (0x9E66)` 与 `BestFriendList (0x5538)`
   - `L009FriendQueryCodec`：原生数组 `ContainerPayload` 编码、Apple 微秒换算、`MyRankInfo` 与在线态字段补全
-  - `L009SocialPushBootstrap`：装配 `P12SocialService` 推送器、在线态查询与上线通知钩子
-  - `L009BlockListPartialPusher`：`0x3BF5` (`15349` `PartialListBlockRequestInfo`) 黑名单分片推送（默认 50 条/片）
+  - `L009SocialPushBootstrap`：装配 `P12SocialService` 推送器、在线态查询与上线通知钩子；`CurrentStageHash|i32` 采用 32 位 `ItemHash.of(stageId)`（空串映射 `0`），仅匹配活跃 `Stage.GAME` 会话并对单会话发送执行独立异常隔离
+  - `L009BlockListPartialPusher`：`0x3BF5` (`15349` `PartialListBlockRequestInfo`) 黑名单分片推送（默认 50 条/片；黑名单清空时下发 1 帧空 Map 清理包，业务拒绝安全返回 `0`）
 - 运行期回滚开关：`-Djfzr.l009.enabled=true`（默认开启；置为 `false` 立即一键回退，零数据库 schema 变更）
 
 ## 2. 路由挂载（`GameHandler.buildRoutes()`）
