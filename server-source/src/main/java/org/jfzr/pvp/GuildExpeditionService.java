@@ -1837,10 +1837,14 @@ public final class GuildExpeditionService {
     if (!PvpMatchService.hasTable(conn, "guild_member") || !hasGuildMemberGradeColumn(conn)) {
       throw new BusinessRejectionException("UNAUTHORIZED");
     }
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT gm.guild_id, gm.grade FROM guild_member gm "
+            + "INNER JOIN game_character ch ON ch.id = gm.character_id "
+            + "WHERE gm.character_id=? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')"
+        : "SELECT guild_id, grade FROM guild_member WHERE character_id=?";
     int guildId = 0;
     String grade = "";
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id, grade FROM guild_member WHERE character_id=?")) {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, actorCharacterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
@@ -1877,8 +1881,13 @@ public final class GuildExpeditionService {
 
   private static boolean isGuildMember(Connection conn, int guildId, int targetCharacterId)
       throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?")) {
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT 1 FROM guild_member gm "
+            + "INNER JOIN game_character ch ON ch.id = gm.character_id "
+            + "WHERE gm.character_id=? AND gm.guild_id=? "
+            + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')"
+        : "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, targetCharacterId);
       ps.setInt(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -1927,12 +1936,20 @@ public final class GuildExpeditionService {
     if (!PvpMatchService.hasTable(conn, "game_character")) {
       throw new BusinessRejectionException("TARGET_NOT_FOUND");
     }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE game_character SET dia = dia + ? WHERE id = ? AND dia + ? <= 2147483647")) {
+    boolean aliveGuard = hasAliveCharacterGuard(conn);
+    String updateSql = aliveGuard
+        ? "UPDATE game_character SET dia = dia + ? "
+            + "WHERE id = ? AND dia + ? <= 2147483647 "
+            + "AND (delete_at IS NULL OR trim(delete_at) = '')"
+        : "UPDATE game_character SET dia = dia + ? WHERE id = ? AND dia + ? <= 2147483647";
+    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
       ps.setLong(1, amount);
       ps.setInt(2, targetCharacterId);
       ps.setLong(3, amount);
       if (ps.executeUpdate() != 1) {
+        if (hasAliveCharacter(conn, targetCharacterId, aliveGuard)) {
+          throw new BusinessRejectionException("WALLET_OVERFLOW");
+        }
         throw new BusinessRejectionException("TARGET_NOT_FOUND");
       }
     }
@@ -1944,6 +1961,20 @@ public final class GuildExpeditionService {
           throw new BusinessRejectionException("TARGET_NOT_FOUND");
         }
         return rs.getLong(1);
+      }
+    }
+  }
+
+  private static boolean hasAliveCharacter(
+      Connection conn, int characterId, boolean aliveGuard) throws SQLException {
+    String sql = aliveGuard
+        ? "SELECT 1 FROM game_character WHERE id = ? "
+            + "AND (delete_at IS NULL OR trim(delete_at) = '') LIMIT 1"
+        : "SELECT 1 FROM game_character WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
       }
     }
   }
@@ -2749,15 +2780,7 @@ public final class GuildExpeditionService {
     if (ctx == null) {
       return null;
     }
-    boolean isMaster = "MASTER".equalsIgnoreCase(ctx.grade());
-    boolean isManager = "MANAGER".equalsIgnoreCase(ctx.grade());
-    if (!isMaster && !isManager) {
-      return null;
-    }
-    if (isManager && !hasManagerSiegeAuthority(conn, ctx.guildId())) {
-      return null;
-    }
-    return ctx;
+    return hasAuthority(conn, ctx.guildId(), ctx.grade(), AUTH_KEY_SIEGE) ? ctx : null;
   }
 
   static GuildMemberContext requireSiegeMember(Connection conn, int characterId)
@@ -2852,21 +2875,6 @@ public final class GuildExpeditionService {
       return parsed > 0L ? Math.min(maxValue, parsed) : defaultValue;
     } catch (NumberFormatException ignored) {
       return defaultValue;
-    }
-  }
-
-  private static boolean hasManagerSiegeAuthority(Connection conn, int guildId)
-      throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
-      return true;
-    }
-    String sql = "SELECT granted_mask FROM guild_management_authority "
-        + "WHERE guild_id=? AND authority_key='SIEGE' LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return !rs.next() || (rs.getInt(1) & AUTH_MASK_MANAGER) != 0;
-      }
     }
   }
 
