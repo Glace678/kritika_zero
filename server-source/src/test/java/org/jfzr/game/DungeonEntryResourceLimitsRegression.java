@@ -254,6 +254,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
   private static void prepareRuntimeTables(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
       st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
       st.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER UNIQUE)");
       st.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT, PRIMARY KEY(stage_id, difficulty))");
@@ -336,7 +337,9 @@ public final class DungeonEntryResourceLimitsRegression {
           "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
               + " VALUES(" + id + "," + id + ",0,'Hero" + id + "',10,60,0)",
           "INSERT INTO character_fatigue(character_id, business_day, base_spent, membership_spent)"
-              + " VALUES(" + id + ",'" + today + "',0,0)");
+              + " VALUES(" + id + ",'" + today + "',0,0)",
+          "INSERT INTO character_progress(character_id, enter_count, tutorial_done, current_village)"
+              + " VALUES(" + id + ",1,1,'" + STAGE_VILLAGE + "')");
       ctx.stageLicenses().refresh(id);
     }
   }

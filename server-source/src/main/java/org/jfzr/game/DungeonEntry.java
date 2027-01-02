@@ -116,6 +116,16 @@ public final class DungeonEntry {
     if (!"STAGE".equals(stage.type())) {
       return reject(gameContext, clientSession, character, 15, "not a playable dungeon");
     }
+    var tutorialGate = TutorialProgressSync.evaluateStageAccess(
+        gameContext, clientSession, character, stage.id(), false);
+    if (!tutorialGate.allowed()) {
+      return reject(
+          gameContext,
+          clientSession,
+          character,
+          StageLicenseCodec.BLOCK_STAGE,
+          "tutorial incomplete: " + tutorialGate.reason());
+    }
     if (!licenses.allowed(character.id(), stage.id(), difficulty)) {
       return reject(gameContext, clientSession, character, 9, "stage difficulty not unlocked");
     }
@@ -248,6 +258,14 @@ public final class DungeonEntry {
     if (stage == null || !stageId.equals(stage.id())) {
       log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=unknown stage",
           character.id(), stageId);
+      return false;
+    }
+    var tutorialGate = TutorialProgressSync.evaluateStageAccess(
+        gameContext, session, character, stage.id(), toVillage);
+    if (!tutorialGate.allowed()) {
+      log.warn(
+          "[dungeon-entry] cross-stage denied char={} stage={} toVillage={} reason={}",
+          character.id(), stage.id(), toVillage, tutorialGate.reason());
       return false;
     }
     if (toVillage) {

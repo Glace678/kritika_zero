@@ -146,13 +146,43 @@ public final class TutorialProgressSync {
       return new ReturnGate(true, false, "no-character");
     }
     CharacterProgressDao.Progress progress = ctx.progress().find(character.id());
+    String tutorialStage = resolveTutorialStage(ctx, character, progress);
+    return evaluateTutorialCompletion(ctx, session, character, progress, tutorialStage);
+  }
+
+  public static ReturnGate evaluateStageAccess(
+      GameContext ctx,
+      Session session,
+      CharacterDao.Character character,
+      String targetStageId,
+      boolean toVillage) {
+    if (character == null) {
+      return new ReturnGate(false, false, "no-character");
+    }
+    CharacterProgressDao.Progress progress = ctx.progress().find(character.id());
+    String tutorialStage = resolveTutorialStage(ctx, character, progress);
+    if (!toVillage
+        && targetStageId != null
+        && !targetStageId.isBlank()
+        && tutorialStage != null
+        && targetStageId.equalsIgnoreCase(tutorialStage)) {
+      return new ReturnGate(true, false, "tutorial-stage-self");
+    }
+    return evaluateTutorialCompletion(ctx, session, character, progress, tutorialStage);
+  }
+
+  private static ReturnGate evaluateTutorialCompletion(
+      GameContext ctx,
+      Session session,
+      CharacterDao.Character character,
+      CharacterProgressDao.Progress progress,
+      String tutorialStage) {
     if (progress != null && progress.tutorialDone()) {
       return new ReturnGate(true, false, "already-done");
     }
     if ("village".equalsIgnoreCase(System.getProperty("jfzr.entryRoute", "tutorial"))) {
       return new ReturnGate(true, true, "village-override");
     }
-    String tutorialStage = resolveTutorialStage(ctx, character, progress);
     boolean inTutorialStage = isInTutorialStage(session, character, tutorialStage);
     boolean settledInSession =
         inTutorialStage && !session.villageEntry() && session.stageRoom().combat().settlementDone();
