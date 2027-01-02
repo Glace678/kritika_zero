@@ -26,6 +26,7 @@ import org.jfzr.feature.Phase9WireCardCollection;
 import org.jfzr.feature.Phase9WireEquipmentCollections;
 import org.jfzr.feature.Phase9WireSoulInventory;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
@@ -112,6 +113,7 @@ public final class LoopG07CollectionSoulRegression {
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
       testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
+      testCardRedrawSameGradeIsolation(tmpDir);
       System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -948,5 +950,89 @@ public final class LoopG07CollectionSoulRegression {
         "257th soul rejected after backfilling 256 historical souls");
     check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=104") == 256,
         "historical soul count remains 256 after capacity rejection");
+  }
+
+  private static void testCardRedrawSameGradeIsolation(Path tmpDir) throws Exception {
+    String root = tmpDir.resolve("res").toString();
+    String dbPath = tmpDir.resolve("g07-redraw.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedSchema(db);
+      execSql(db, "DELETE FROM RandomCardInfo");
+      execSql(
+          db,
+          "INSERT INTO RandomCardInfo VALUES"
+              + " ('Card_Low_A','LOW'),('Card_Low_B','LOW'),"
+              + " ('Card_Myth_A','MYTH'),('Card_Myth_B','MYTH'),"
+              + " ('Card_Solo_Rare','RARE')");
+      execSql(
+          db,
+          "INSERT INTO p9_traits(owner,k,v) VALUES(101,'points',20)"
+              + " ON CONFLICT(owner,k) DO UPDATE SET v=20");
+
+      long lowHashA = OpcodeHash.hash("Card_Low_A");
+      long lowHashB = OpcodeHash.hash("Card_Low_B");
+      long soloRareHash = OpcodeHash.hash("Card_Solo_Rare");
+      long bogusHash = OpcodeHash.hash("Card_Unknown_Dirty");
+      execSql(
+          db,
+          "INSERT INTO account_login_redraw_card(account_id,oid_card,card_hash,redraw_count,expiration_time)"
+              + " VALUES (1,1001," + lowHashA + ",0,NULL),"
+              + " (1,1002," + soloRareHash + ",0,NULL),"
+              + " (1,1003," + bogusHash + ",0,NULL)");
+
+      var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+      var game = new Phase9Endgame(db, 101L, root, clock);
+
+      // 1. 5 consecutive 0xB5E2 redraws on LOW pending card must stay strictly within LOW (never MYTH)
+      for (int attempt = 1; attempt <= 5; attempt++) {
+        long prevHash =
+            scalar(db, "SELECT card_hash FROM account_login_redraw_card WHERE account_id=1 AND oid_card=1001");
+        Packet redraw = Phase9GameplayRouter.dispatch(game, wirePacket(0xB5E2, 1001L), null, 1, 100L + attempt);
+        check(redraw.body()[0] == 0, "0xB5E2 LOW redraw #" + attempt + " succeeds");
+        long curHash =
+            scalar(db, "SELECT card_hash FROM account_login_redraw_card WHERE account_id=1 AND oid_card=1001");
+        check(curHash == lowHashA || curHash == lowHashB,
+            "0xB5E2 LOW redraw #" + attempt + " stays within LOW grade pool");
+        check(curHash != prevHash,
+            "0xB5E2 LOW redraw #" + attempt + " avoids picking identical card when multiple LOW cards exist");
+      }
+      check(scalar(db, "SELECT redraw_count FROM account_login_redraw_card WHERE account_id=1 AND oid_card=1001") == 5,
+          "0xB5E2 LOW redraw_count reached 5");
+
+      // 2. 6th redraw after redraw_count==5 must be rejected without deducting points
+      long pointsBeforeLimit = scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'");
+      Packet overLimit = Phase9GameplayRouter.dispatch(game, wirePacket(0xB5E2, 1001L), null, 1, 106L);
+      check(overLimit.body()[0] == 1, "0xB5E2 rejects 6th redraw at redraw_count=5");
+      check(scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'") == pointsBeforeLimit,
+          "0xB5E2 rejected at redraw_count=5 does not deduct points");
+
+      // 3. Confirming via 0x9077 grants only LOW card, never MYTH
+      Packet confirmed = Phase9GameplayRouter.dispatch(game, wirePacket(0x9077, 1001L), null, 1, 107L);
+      check(confirmed.body()[0] == 0, "0x9077 confirms redrawn LOW card");
+      check(scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1"
+              + " AND card_id IN ('Card_Low_A','Card_Low_B')") == 1,
+          "0x9077 minted a LOW card");
+      check(scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1"
+              + " AND card_id IN ('Card_Myth_A','Card_Myth_B')") == 0,
+          "0x9077 never minted any MYTH card from LOW redraw");
+
+      // 4. Single-card grade pool fallback: 0xB5E2 succeeds and increments redraw_count
+      long pointsBeforeSolo = scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'");
+      Packet soloRedraw = Phase9GameplayRouter.dispatch(game, wirePacket(0xB5E2, 1002L), null, 1, 108L);
+      check(soloRedraw.body()[0] == 0, "0xB5E2 single-card grade pool redraw succeeds");
+      check(scalar(db, "SELECT redraw_count FROM account_login_redraw_card WHERE account_id=1 AND oid_card=1002") == 1
+              && scalar(db, "SELECT card_hash FROM account_login_redraw_card WHERE account_id=1 AND oid_card=1002")
+                  == soloRareHash
+              && scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'") == pointsBeforeSolo - 1,
+          "single-card grade pool keeps same card_hash, increments redraw_count, deducts 1 point");
+
+      // 5. Dirty/unknown card_hash rejected before deducting points
+      long pointsBeforeDirty = scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'");
+      Packet dirtyRedraw = Phase9GameplayRouter.dispatch(game, wirePacket(0xB5E2, 1003L), null, 1, 109L);
+      check(dirtyRedraw.body()[0] == 1, "0xB5E2 rejects unknown/dirty card_hash");
+      check(scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'") == pointsBeforeDirty
+              && scalar(db, "SELECT redraw_count FROM account_login_redraw_card WHERE account_id=1 AND oid_card=1003") == 0,
+          "dirty card_hash rejection does not deduct points or increment redraw_count");
+    }
   }
 }
