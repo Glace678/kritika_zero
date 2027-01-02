@@ -370,10 +370,16 @@ final class P12TownQuizSlotService {
   private static InvSlotRow loadInventorySlot(Connection conn, int characterId, SlotRequest req) throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
     boolean filterTab = hasTab && req.tab() >= 0;
+    boolean hasExpireTime = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     String tabSelect = hasTab ? ", tab" : ", 0";
     String whereTab = filterTab ? " AND tab = ?" : "";
+    String expireFilter =
+        hasExpireTime
+            ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+            : "";
     String sql = "SELECT id, item_id, stack_count" + tabSelect
-        + " FROM character_inventory WHERE character_id = ?" + whereTab + " AND slot_index = ? AND equipped = 0 LIMIT 2";
+        + " FROM character_inventory WHERE character_id = ?" + whereTab + " AND slot_index = ? AND equipped = 0"
+        + expireFilter + " LIMIT 2";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
       stmt.setInt(2, filterTab ? req.tab() : req.slot());
