@@ -86,7 +86,7 @@ def produce(roots, base, expected):
     from zenith_anti_shortcut_gatekeeper import fingerprint
     from zenith_camera_cold_capture import bind
     from zenith_cold_matrix import Context, evaluate, measure
-    from zenith_cold_run import write
+    from zenith_cold_run import check_receipt, write
 
     require(not any(base.is_relative_to(path) for path in roots.values()), "output under source")
     proof = bind(base, (face.INDEX, *face.COLD_FILES))
@@ -100,9 +100,10 @@ def produce(roots, base, expected):
     proof.update(bind(base, face.RAW_EVIDENCE))
     require(source == {name: fingerprint(root) for name, root in roots.items()}, "source drift")
     values = evaluate(face.CODE, context)
-    row = dict(pid=raw["runs"][0]["pid"], start_ns=start, end_ns=time.monotonic_ns(), exit=0,
-               name=face.CODE, contract=requirement["sha256"], source=source, build=expected,
-               measured=True, values=values, evidence_hashes={name: proof[name] for name in face.EVIDENCE})
+    row = check_receipt(
+        raw["runs"][0]["pid"], start, time.monotonic_ns(), face.CODE, requirement["sha256"],
+        source, expected, values, {name: proof[name] for name in face.EVIDENCE},
+    )
     write(base / OBS, row)
     proof.update(bind(base, (OBS,)))
     measure(face.CODE, requirement, expected, context)
