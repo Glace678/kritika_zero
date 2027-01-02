@@ -43,6 +43,8 @@ public final class L008AntiKickAndVoteGuardTest {
       testStaleVoteCleanupAndGhostVoterPruning(dao);
       testDelayedMembersExcludedFromVoteDenominator(dao);
       testEscrowAntiArbitrageLootCapAndLeecherFilter(dao);
+      testUnsyncedUnionDenominatorAcrossKickTimeoutAndOverlap(dao);
+      testReadOnlyLootCapWithoutEscrowTable(dir);
       testBaselineDefensesStateCheckAndRollbackFlag(dao);
     } finally {
       RaidInstanceService.setEventListener(originalListener);
@@ -51,7 +53,7 @@ public final class L008AntiKickAndVoteGuardTest {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 8 suites passed)");
+    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 10 suites passed)");
   }
 
   private static void testBossLowHpAndSettlementHardLock(P12WaveStateDao dao) throws Exception {
@@ -248,6 +250,108 @@ public final class L008AntiKickAndVoteGuardTest {
     check(afterKick.effectiveDenominator() == 3, "effectiveDenominator == max(2, 3) == 3");
     check(afterKick.maxGoldPerMember() == 10_000L && afterKick.maxDiaPerMember() == 100L,
         "kicking contributor cannot inflate remaining members' gold/dia share");
+  }
+
+  private static void testUnsyncedUnionDenominatorAcrossKickTimeoutAndOverlap(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    long now = 1_700_000_650_000L;
+
+    // 1) Unsynced 4-player raid: kick 1 (3+1=4), then kick 2nd (2+2=4) -> cap locked at 2500
+    int raidKick = createStartedRaid(dao, 8721, 4, wk, 3);
+    L008RaidGuardStore.updateBossHpRatio(dao, raidKick, 9_000, now);
+    for (int cid = 8721; cid <= 8724; cid++) {
+      RaidInstanceService.recordMemberDamage(dao, raidKick, cid, 2_000_000L);
+    }
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 8721, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8724L), null, now).get("Result")),
+        "unsynced 4p: start vote against 8724");
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8722, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 5).get("VoteResult")),
+        "unsynced 4p: kick 8724 passed");
+    LootCapQuote afterKick1 = L008RaidGuardStore.computeAntiArbitrageLootCap(
+        dao, raidKick, 10_000L, 400L, 1_000L);
+    check(afterKick1.remainingEligibleCount() == 3 && afterKick1.protectedEscrowCount() == 1
+            && afterKick1.effectiveDenominator() == 4
+            && afterKick1.maxGoldPerMember() == 2_500L && afterKick1.maxDiaPerMember() == 100L,
+        "unsynced 4p kick 1 -> remaining=3, escrowed=1, denom=4, gold=2500");
+
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 8721, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8723L), null, now + 10).get("Result")),
+        "unsynced 4p: start vote against 8723");
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8722, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 15).get("VoteResult")),
+        "unsynced 4p: kick 8723 passed");
+    LootCapQuote afterKick2 = L008RaidGuardStore.computeAntiArbitrageLootCap(
+        dao, raidKick, 10_000L, 400L, 1_000L);
+    check(afterKick2.remainingEligibleCount() == 2 && afterKick2.protectedEscrowCount() == 2
+            && afterKick2.effectiveDenominator() == 4
+            && afterKick2.maxGoldPerMember() == 2_500L && afterKick2.maxDiaPerMember() == 100L,
+        "unsynced 4p kick 2 -> remaining=2, escrowed=2, denom=4, gold=2500");
+
+    // 2) Unsynced 0xD9CF timeout removal of eligible member preserves denominator
+    int raidTimeout = createStartedRaid(dao, 8741, 3, wk, 3);
+    for (int cid = 8741; cid <= 8743; cid++) {
+      RaidInstanceService.recordMemberDamage(dao, raidTimeout, cid, 500_000L);
+    }
+    check(RaidInstanceService.markMemberDelayed(dao, raidTimeout, 8743, now), "8743 marked delayed");
+    Map<String, Object> removed = intercept(
+        dao, 8741, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L), null, now + 180_000L);
+    check(Integer.valueOf(0).equals(removed.get("Result")), "0xD9CF timeout removal succeeded");
+    LootCapQuote afterTimeout = L008RaidGuardStore.computeAntiArbitrageLootCap(
+        dao, raidTimeout, 9_000L, 300L, 1_000L);
+    check(afterTimeout.remainingEligibleCount() == 2 && afterTimeout.protectedEscrowCount() == 1
+            && afterTimeout.effectiveDenominator() == 3
+            && afterTimeout.maxGoldPerMember() == 3_000L && afterTimeout.maxDiaPerMember() == 100L,
+        "unsynced timeout removal -> remaining=2, escrowed=1, denom=3");
+
+    // 3) Overlap dedup: low-HP lock blocks kick but snapshots target into escrow while still in raid
+    int raidOverlap = createStartedRaid(dao, 8761, 4, wk, 3);
+    for (int cid = 8761; cid <= 8764; cid++) {
+      RaidInstanceService.recordMemberDamage(dao, raidOverlap, cid, 1_000_000L);
+    }
+    L008RaidGuardStore.updateBossHpRatio(dao, raidOverlap, 2_500, now);
+    Map<String, Object> blocked = intercept(
+        dao, 8761, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8764L), null, now + 20);
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(blocked.get("Result")),
+        "low-HP lock blocked kick while snapshotting target to escrow");
+    LootCapQuote afterOverlap = L008RaidGuardStore.computeAntiArbitrageLootCap(
+        dao, raidOverlap, 10_000L, 400L, 1_000L);
+    check(afterOverlap.remainingEligibleCount() == 4 && afterOverlap.protectedEscrowCount() == 1
+            && afterOverlap.effectiveDenominator() == 4
+            && afterOverlap.maxGoldPerMember() == 2_500L && afterOverlap.maxDiaPerMember() == 100L,
+        "overlap dedup -> remaining=4, escrowed=1, denom=4 (not 5)");
+  }
+
+  private static void testReadOnlyLootCapWithoutEscrowTable(Path dir) throws Exception {
+    Path coldDbPath = dir.resolve("l008_readonly_cold.db");
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    try (Database coldDb = new Database(coldDbPath.toString())) {
+      P12WaveStateDao coldDao = new P12WaveStateDao(coldDb);
+      int raid = createStartedRaid(coldDao, 8781, 3, wk, 3);
+
+      LootCapQuote zeroEligible = L008RaidGuardStore.computeAntiArbitrageLootCap(
+          coldDao, raid, 9_000L, 90L, 1_000L);
+      check(zeroEligible.remainingEligibleCount() == 0 && zeroEligible.protectedEscrowCount() == 0
+              && zeroEligible.effectiveDenominator() == 0
+              && zeroEligible.maxGoldPerMember() == 0L && zeroEligible.maxDiaPerMember() == 0L,
+          "cold read-only query with 0 eligible returns 0 without divide-by-zero");
+
+      for (int cid = 8781; cid <= 8783; cid++) {
+        RaidInstanceService.recordMemberDamage(coldDao, raid, cid, 50_000L);
+      }
+      LootCapQuote quote = L008RaidGuardStore.computeAntiArbitrageLootCap(
+          coldDao, raid, 9_000L, 90L, 1_000L);
+      check(quote.remainingEligibleCount() == 3 && quote.protectedEscrowCount() == 0
+              && quote.effectiveDenominator() == 3
+              && quote.maxGoldPerMember() == 3_000L && quote.maxDiaPerMember() == 30L,
+          "cold read-only query without escrow table returns remaining=3");
+      long escrowTableExists = scalarLong(coldDao,
+          "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='l008_raid_contrib_escrow'");
+      check(escrowTableExists == 0L, "read-only loot cap query must not create escrow table");
+    } finally {
+      Files.deleteIfExists(coldDbPath);
+    }
   }
 
   private static void testBaselineDefensesStateCheckAndRollbackFlag(P12WaveStateDao dao)
