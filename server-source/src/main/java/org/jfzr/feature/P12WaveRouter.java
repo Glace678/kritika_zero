@@ -89,13 +89,12 @@ public final class P12WaveRouter {
     SqliteWriteBatchEngine current;
     synchronized (BATCH_LOCK) {
       Set<EventExecutorGroup> groups = HOOKED_GROUPS.get(database);
-      if (groups != null && !groups.isEmpty()) {
-        groups.removeIf(EventExecutorGroup::isTerminated);
-        if (groups.isEmpty()) {
-          toClose = FAST_ENGINES.remove(database);
-          FAST_DAOS.remove(database);
-          HOOKED_GROUPS.remove(database);
-        }
+      if (groups == null || groups.isEmpty()) {
+        return FAST_ENGINES.get(database);
+      }
+      groups.removeIf(EventExecutorGroup::isTerminated);
+      if (groups.isEmpty()) {
+        toClose = evictBatchEngineLocked(database);
       }
       current = FAST_ENGINES.get(database);
     }
@@ -119,9 +118,7 @@ public final class P12WaveRouter {
     }
     SqliteWriteBatchEngine engine;
     synchronized (BATCH_LOCK) {
-      engine = FAST_ENGINES.remove(database);
-      FAST_DAOS.remove(database);
-      HOOKED_GROUPS.remove(database);
+      engine = evictBatchEngineLocked(database);
     }
     closeQuietly(engine);
   }
@@ -175,12 +172,9 @@ public final class P12WaveRouter {
     boolean canBatch =
         channel != null && channel.eventLoop() != null && channel.eventLoop().inEventLoop();
     P12StockSyncSender.PostCommitSync postSync = new P12StockSyncSender.PostCommitSync();
-    if (canBatch) {
-      try (WriteBatchScope ignored = context.writeBatch(clientSession)) {
-        return dispatchAndSync(context, batchEngine, clientSession, packet, postSync);
-      }
+    try (WriteBatchScope ignored = canBatch ? context.writeBatch(clientSession) : null) {
+      return dispatchAndSync(context, batchEngine, clientSession, packet, postSync);
     }
-    return dispatchAndSync(context, batchEngine, clientSession, packet, postSync);
   }
 
   private static boolean dispatchAndSync(
@@ -516,16 +510,22 @@ public final class P12WaveRouter {
     SqliteWriteBatchEngine toClose = null;
     synchronized (BATCH_LOCK) {
       Set<EventExecutorGroup> groups = HOOKED_GROUPS.get(database);
-      if (groups != null) {
-        groups.remove(terminatedGroup);
-        if (groups.isEmpty()) {
-          toClose = FAST_ENGINES.remove(database);
-          FAST_DAOS.remove(database);
-          HOOKED_GROUPS.remove(database);
-        }
+      if (groups == null) {
+        return;
+      }
+      groups.remove(terminatedGroup);
+      if (groups.isEmpty()) {
+        toClose = evictBatchEngineLocked(database);
       }
     }
     closeQuietly(toClose);
+  }
+
+  private static SqliteWriteBatchEngine evictBatchEngineLocked(Database database) {
+    SqliteWriteBatchEngine removed = FAST_ENGINES.remove(database);
+    FAST_DAOS.remove(database);
+    HOOKED_GROUPS.remove(database);
+    return removed;
   }
 
   private static void installJvmShutdownHook() {
