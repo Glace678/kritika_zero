@@ -20,12 +20,23 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.redteam.guards.L063_EquipmentIdentificationGuard;
 
 final class EquipmentLoadoutSnapshot {
   private static final Pattern LEVEL_RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
   private static final Pattern LEVEL_MIN = Pattern.compile("\\d+");
 
   private record CharacterClassInfo(int level, Set<String> allowedCategories) {}
+
+  private record AdmissionColumns(
+      boolean hasEquipPart,
+      boolean hasStatusCondition,
+      boolean hasIdentified,
+      boolean hasOptionChoice) {
+    boolean checksIdentification() {
+      return hasIdentified && hasOptionChoice;
+    }
+  }
 
   static EquipmentSnapshot snapshot(EquipmentDao owner, long snapshotId) {
     try {
@@ -134,9 +145,14 @@ final class EquipmentLoadoutSnapshot {
         TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory");
     boolean hasLimitLevelCol =
         TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_LimitLevel");
+    AdmissionColumns admission = new AdmissionColumns(
+        TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipPart"),
+        TradeModels.columnExists(connection, "ItemInfo", "StatusCondition_key"),
+        TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_Identified"),
+        TradeModels.columnExists(connection, "character_inventory", "option_choice"));
     CharacterClassInfo classInfo = readCharacterClassInfo(connection, snapshotId);
     String sql = buildSnapshotSql(
-        hasExpireTime, hasSlotMap, hasUnlockCheck, hasCategoryCol, hasLimitLevelCol);
+        hasExpireTime, hasSlotMap, hasUnlockCheck, hasCategoryCol, hasLimitLevelCol, admission);
 
     long nextExpireEpochMs = Long.MAX_VALUE;
     Set<Long> seenInstanceIds = new HashSet<>();
@@ -146,7 +162,7 @@ final class EquipmentLoadoutSnapshot {
       try (ResultSet localRows = statement.executeQuery()) {
         while (localRows.next()) {
           long rowExpiry = acceptSnapshotRow(owner, connection, snapshotId, localRows, classInfo,
-              hasExpireTime, seenInstanceIds, seenSerials, currentEntries, textBuilder);
+              hasExpireTime, admission, seenInstanceIds, seenSerials, currentEntries, textBuilder);
           if (rowExpiry < nextExpireEpochMs) {
             nextExpireEpochMs = rowExpiry;
           }
@@ -158,14 +174,15 @@ final class EquipmentLoadoutSnapshot {
 
   private static long acceptSnapshotRow(EquipmentDao owner, Connection connection, long snapshotId,
       ResultSet localRows, CharacterClassInfo classInfo, boolean hasExpireTime,
-      Set<Long> seenInstanceIds, Set<Long> seenSerials,
+      AdmissionColumns admission, Set<Long> seenInstanceIds, Set<Long> seenSerials,
       List<EquipmentSnapshot.Item> currentEntries, StringBuilder textBuilder) throws Exception {
     String slot = localRows.getString("slot");
     long instanceId = localRows.getLong("instance_id");
-    if (!isCompatible(localRows, classInfo)) {
+    String rejectReason = admissionRejectReason(localRows, slot, classInfo, admission);
+    if (rejectReason != null) {
       EquipmentDao.log.warn(
-          "Skipping incompatible equipped item: character={} slot={} instance={}",
-          snapshotId, slot, instanceId);
+          "Skipping unapproved equipped item: character={} slot={} instance={} reason={}",
+          snapshotId, slot, instanceId, rejectReason);
       return Long.MAX_VALUE;
     }
     long itemSerial =
@@ -189,24 +206,61 @@ final class EquipmentLoadoutSnapshot {
     return localRows.getLong("expire_epoch_ms");
   }
 
+  private static String admissionRejectReason(ResultSet localRows, String slot,
+      CharacterClassInfo classInfo, AdmissionColumns admission) throws Exception {
+    if (admission.hasEquipPart()) {
+      String part = localRows.getString("equip_part");
+      String trimmedPart = part == null ? "" : part.trim();
+      String trimmedSlot = slot == null ? "" : slot.trim();
+      if (trimmedPart.isEmpty() || "NONE".equals(trimmedPart) || !trimmedPart.equals(trimmedSlot)) {
+        return "part_mismatch";
+      }
+    }
+    if (admission.hasStatusCondition()) {
+      String statusCondition = localRows.getString("status_condition_key");
+      if (statusCondition != null && !statusCondition.isBlank()) {
+        return "status_condition";
+      }
+    }
+    if (admission.checksIdentification()
+        && !L063_EquipmentIdentificationGuard.isIdentified(
+            localRows.getString("equip_identified"), localRows.getString("option_choice"))) {
+      return "unidentified";
+    }
+    if (!isCompatible(localRows, classInfo)) {
+      return "incompatible";
+    }
+    return null;
+  }
+
+  private static void appendOptionalColumn(
+      StringBuilder sql, boolean present, String expression, String alias) {
+    sql.append(',').append(present ? expression : "NULL").append(" AS ").append(alias);
+  }
+
   private static String buildSnapshotSql(boolean hasExpireTime, boolean hasSlotMap,
-      boolean hasUnlockCheck, boolean hasCategoryCol, boolean hasLimitLevelCol) {
+      boolean hasUnlockCheck, boolean hasCategoryCol, boolean hasLimitLevelCol,
+      AdmissionColumns admission) {
     StringBuilder sql = new StringBuilder();
     sql.append("SELECT e.slot,e.equip_id,e.instance_id,d.item_def_id,d.item_level,d.grade AS ")
         .append("definition_grade,d.attack_power,w.panel_attack_power,")
         .append("COALESCE(i.src_file,d.src_file) AS src_file,i.EquipInfo_Status_key,")
         .append("i.EquipInfo_Status_value,i.EquipInfo_BaseStatusId,i.EquipInfo_MaxDurability,")
         .append("v.item_serial,v.item_serial_hi,v.grade,v.durability,v.stack_count,v.enhance_level");
-    sql.append(hasCategoryCol
-        ? ",i.EquipInfo_EquipCategory AS equip_category"
-        : ",NULL AS equip_category");
-    sql.append(hasLimitLevelCol
-        ? ",i.EquipInfo_LimitLevel AS limit_level"
-        : ",NULL AS limit_level");
-    sql.append(hasExpireTime
-        ? ",CASE WHEN coalesce(v.expire_time,'')='' THEN NULL ELSE CAST((julianday(v.expire_time)"
-            + " - 2440587.5) * 86400000.0 AS INTEGER) END AS expire_epoch_ms"
-        : ",NULL AS expire_epoch_ms");
+    appendOptionalColumn(sql, hasCategoryCol, "i.EquipInfo_EquipCategory", "equip_category");
+    appendOptionalColumn(sql, hasLimitLevelCol, "i.EquipInfo_LimitLevel", "limit_level");
+    appendOptionalColumn(sql, admission.hasEquipPart(), "i.EquipInfo_EquipPart", "equip_part");
+    appendOptionalColumn(
+        sql, admission.hasStatusCondition(), "i.StatusCondition_key", "status_condition_key");
+    appendOptionalColumn(
+        sql, admission.hasIdentified(), "i.EquipInfo_Identified", "equip_identified");
+    appendOptionalColumn(sql, admission.hasOptionChoice(), "v.option_choice", "option_choice");
+    appendOptionalColumn(
+        sql,
+        hasExpireTime,
+        "CASE WHEN coalesce(v.expire_time,'')='' THEN NULL ELSE CAST((julianday(v.expire_time)"
+            + " - 2440587.5) * 86400000.0 AS INTEGER) END",
+        "expire_epoch_ms");
     sql.append(" FROM character_equipment e JOIN item_detail d ON d.equip_id=e.equip_id")
         .append(" LEFT JOIN weapon_display_config w ON w.equip_id=e.equip_id")
         .append(" JOIN ItemInfo i ON i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE")
