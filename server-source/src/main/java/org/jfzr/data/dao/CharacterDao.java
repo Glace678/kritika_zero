@@ -718,8 +718,9 @@ public final class CharacterDao {
       try (PreparedStatement query = connection.prepareStatement(sql)) {
         query.setString(1, loginName);
         try (ResultSet rows = query.executeQuery()) {
-          int extraSlots = rows.next() ? Math.max(0, rows.getInt(1)) : 0;
-          return MAX_ROLE_PER_ACCOUNT + Math.min(MAX_EXTRA_ROLE_SLOTS, extraSlots);
+          long rawExtra = rows.next() ? rows.getLong(1) : 0L;
+          int extraSlots = (int) Math.min((long) MAX_EXTRA_ROLE_SLOTS, Math.max(0L, rawExtra));
+          return MAX_ROLE_PER_ACCOUNT + extraSlots;
         }
       }
     } catch (java.sql.SQLException failure) {
@@ -740,8 +741,9 @@ public final class CharacterDao {
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, accountId);
       try (ResultSet rows = query.executeQuery()) {
-        int extraSlots = rows.next() ? Math.max(0, rows.getInt(1)) : 0;
-        return MAX_ROLE_PER_ACCOUNT + Math.min(MAX_EXTRA_ROLE_SLOTS, extraSlots);
+        long rawExtra = rows.next() ? rows.getLong(1) : 0L;
+        int extraSlots = (int) Math.min((long) MAX_EXTRA_ROLE_SLOTS, Math.max(0L, rawExtra));
+        return MAX_ROLE_PER_ACCOUNT + extraSlots;
       }
     }
   }

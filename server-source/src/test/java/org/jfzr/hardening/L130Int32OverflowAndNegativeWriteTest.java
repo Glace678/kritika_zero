@@ -1,7 +1,7 @@
 /* 【模块职责】验证 L130 批次 A DAO 的 32 位累加饱和上限、非法负增量拦截与二级密码时间戳防溢出。
- * 【上游入口与下游输出】独立运行于临时目录隔离 SQLite 库；调用 P12WaveStateDao、AccountDao 与 SessionValuesDao。
+ * 【上游入口与下游输出】独立运行于临时目录隔离 SQLite 库；调用 P12WaveStateDao、AccountDao、SessionValuesDao、CharacterDao 与 CharacterProgressDao。
  * 【线程模型与不变量】单线程隔离库执行，不接触真实存档或全局配置，所有边界断言必须逐项通过。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改 WaveCharacterState、AccountDao 或 SessionValuesDao 数值/时间逻辑后运行本测试。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改 WaveCharacterState、AccountDao、SessionValuesDao、CharacterDao 或 CharacterProgressDao 数值/时间逻辑后运行本测试。
  */
 
 package org.jfzr.hardening;
@@ -17,6 +17,8 @@ import java.time.LocalDateTime;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.VipEffectsDao;
@@ -36,6 +38,8 @@ public final class L130Int32OverflowAndNegativeWriteTest {
       verifyAccountCashPoint(db);
       verifyConsumeFatigue(db);
       verifySecondPasswordTimestamps(db);
+      verifyMaxCharacterSlotsOverflow(db);
+      verifyVillageEnterCountSaturation(db);
     }
     System.out.println("L130Int32OverflowAndNegativeWriteTest PASS (" + checks + " checks)");
   }
@@ -66,7 +70,34 @@ public final class L130Int32OverflowAndNegativeWriteTest {
               + "base_spent INTEGER NOT NULL DEFAULT 0,"
               + "membership_spent INTEGER NOT NULL DEFAULT 0)");
       st.execute("INSERT INTO fatigue_rule(id, base_max) VALUES(1, 100)");
+      installCharacterTables(st);
     }
+  }
+
+  private static void installCharacterTables(Statement st) throws Exception {
+    st.execute(
+        "CREATE TABLE game_character ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,"
+            + " slot_index INTEGER NOT NULL, name TEXT NOT NULL,"
+            + " class_id INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 1,"
+            + " exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0,"
+            + " dia INTEGER NOT NULL DEFAULT 0, part_head INTEGER NOT NULL DEFAULT 0,"
+            + " part_upper INTEGER NOT NULL DEFAULT 0, part_lower INTEGER NOT NULL DEFAULT 0,"
+            + " part_hand INTEGER NOT NULL DEFAULT 0, part_foot INTEGER NOT NULL DEFAULT 0,"
+            + " part_face INTEGER NOT NULL DEFAULT 0, part_eye INTEGER NOT NULL DEFAULT 0,"
+            + " color_head INTEGER NOT NULL DEFAULT 0, color_upper INTEGER NOT NULL DEFAULT 0,"
+            + " color_lower INTEGER NOT NULL DEFAULT 0, color_hand INTEGER NOT NULL DEFAULT 0,"
+            + " color_foot INTEGER NOT NULL DEFAULT 0, color_face INTEGER NOT NULL DEFAULT 0,"
+            + " color_eye INTEGER NOT NULL DEFAULT 0, delete_at TEXT,"
+            + " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+            + " updated_at TEXT NOT NULL DEFAULT (datetime('now')),"
+            + " UNIQUE(account_id, slot_index))");
+    st.execute(
+        "CREATE TABLE character_progress ("
+            + "character_id INTEGER PRIMARY KEY, enter_count INTEGER NOT NULL DEFAULT 0,"
+            + " first_enter_at TEXT, tutorial_done INTEGER NOT NULL DEFAULT 0,"
+            + " tutorial_stage TEXT, current_village TEXT NOT NULL DEFAULT 'Ep01Village01',"
+            + " pending_guides TEXT NOT NULL DEFAULT '', last_enter_at TEXT, tutorial_end_at TEXT)");
   }
 
   private static void verifyWaveCharacterState(Database db) throws Exception {
@@ -252,6 +283,96 @@ public final class L130Int32OverflowAndNegativeWriteTest {
                 + resetAccount);
     LocalDateTime parsed = FeaturePackets.parseExpire(resetIso);
     check(parsed != null && parsed.getYear() == 9999, "requestResetSecondPassword ISO 时间可安全解析");
+  }
+
+  private static void verifyMaxCharacterSlotsOverflow(Database db) throws Exception {
+    AccountDao accountDao = new AccountDao(db);
+    CharacterDao characterDao = new CharacterDao(db);
+    P12WaveStateDao waveDao = new P12WaveStateDao(db);
+    AccountDao.Account account = accountDao.findOrCreate("l130_slot_sum", "pw");
+    CharacterDao.Character first = characterDao.create(account.id(), 0, "SlotSumHeroA", 1);
+    CharacterDao.Character second = characterDao.create(account.id(), 1, "SlotSumHeroB", 1);
+    check(first != null && second != null, "创建多角色槽位溢出测试角色成功");
+
+    waveDao.grantEntitlement((int) first.id(), "premium_player_slot", Integer.MAX_VALUE, 0L);
+    waveDao.grantEntitlement((int) second.id(), "premium_player_slot", Integer.MAX_VALUE, 0L);
+    int expectedCap = CharacterDao.MAX_ROLE_PER_ACCOUNT + CharacterDao.MAX_EXTRA_ROLE_SLOTS;
+    check(
+        characterDao.maxCharacterSlots("l130_slot_sum") == expectedCap,
+        "多角色槽位 SUM 超 32 位上限时 maxCharacterSlots 返回封顶上限");
+
+    // 经由 create 触发 maxCharacterSlotsInTx，验证上限内扩展槽位可建角且越界槽位被拒绝
+    CharacterDao.Character expanded =
+        characterDao.create(account.id(), expectedCap - 1, "SlotSumHeroMax", 1);
+    check(expanded != null, "多角色槽位 SUM 超 32 位上限时 maxCharacterSlotsInTx 允许扩展槽位建角");
+    CharacterDao.Character overflowSlot =
+        characterDao.create(account.id(), expectedCap, "SlotSumHeroBeyond", 1);
+    check(overflowSlot == null, "超过最大扩展槽位上限时 create 仍应拒绝");
+
+    // 异常负总和仍应安全回落至基础槽位上限
+    AccountDao.Account negAccount = accountDao.findOrCreate("l130_slot_neg", "pw");
+    CharacterDao.Character negChar = characterDao.create(negAccount.id(), 0, "SlotNegHero", 1);
+    check(negChar != null, "创建负槽位权益兜底测试角色成功");
+    try (Connection conn = db.open();
+        PreparedStatement insert =
+            conn.prepareStatement(
+                "INSERT INTO p12_cashshop_entitlement"
+                    + "(character_id, product_key, quantity, expires_at, updated_at) "
+                    + "VALUES(?, 'premium_player_slot', -10, 0, 0)")) {
+      insert.setLong(1, negChar.id());
+      insert.executeUpdate();
+    }
+    check(
+        characterDao.maxCharacterSlots("l130_slot_neg") == CharacterDao.MAX_ROLE_PER_ACCOUNT,
+        "异常负槽位权益总和时安全兜底为基础槽位上限");
+  }
+
+  private static void verifyVillageEnterCountSaturation(Database db) throws Exception {
+    CharacterProgressDao progressDao = new CharacterProgressDao(db);
+    long capTrueId = 4001L;
+    long capFalseId = 4002L;
+    long negId = 4003L;
+    seedVillageEnterCount(db, capTrueId, Integer.MAX_VALUE);
+    seedVillageEnterCount(db, capFalseId, Integer.MAX_VALUE);
+    seedVillageEnterCount(db, negId, -5);
+
+    progressDao.recordVillageEnter(capTrueId, "Ep01Village01", true);
+    CharacterProgressDao.Progress afterTrue = progressDao.find(capTrueId);
+    check(
+        afterTrue != null && afterTrue.enterCount() == Integer.MAX_VALUE,
+        "recordVillageEnter(true) 达到 Integer.MAX_VALUE 时饱和封顶且不回绕");
+    check(
+        queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id = " + capTrueId)
+            == Integer.MAX_VALUE,
+        "recordVillageEnter(true) 落盘 enter_count 饱和封顶 2147483647");
+
+    progressDao.recordVillageEnter(capFalseId, "Ep01Village01", false);
+    CharacterProgressDao.Progress afterFalse = progressDao.find(capFalseId);
+    check(
+        afterFalse != null && afterFalse.enterCount() == Integer.MAX_VALUE,
+        "recordVillageEnter(false) 达到 Integer.MAX_VALUE 时饱和封顶且不回绕");
+    check(
+        queryLong(
+                db, "SELECT enter_count FROM character_progress WHERE character_id = " + capFalseId)
+            == Integer.MAX_VALUE,
+        "recordVillageEnter(false) 落盘 enter_count 饱和封顶 2147483647");
+
+    progressDao.recordVillageEnter(negId, "Ep01Village01", false);
+    CharacterProgressDao.Progress afterNeg = progressDao.find(negId);
+    check(afterNeg != null && afterNeg.enterCount() == 1, "历史异常负 enter_count 入村后自愈为 1");
+  }
+
+  private static void seedVillageEnterCount(Database db, long characterId, int enterCount)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement insert =
+            conn.prepareStatement(
+                "INSERT INTO character_progress(character_id, enter_count, current_village) "
+                    + "VALUES(?, ?, 'Ep01Village01')")) {
+      insert.setLong(1, characterId);
+      insert.setInt(2, enterCount);
+      insert.executeUpdate();
+    }
   }
 
   private static void seedSecondPasswordAccount(
