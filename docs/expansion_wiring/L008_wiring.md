@@ -1494,3 +1494,31 @@ org.jfzr.expansion.l008.L008RebirthTokenRegistry.issueToken(session);
 
 - 如次日合流后遇到特殊客户端兼容场景需紧急降级，仅需撤销第 1 节与第 2 节中的 **2 行路由替换**，立即恢复直通 `P12CombatReports.handle` 与 `StageSettlementSync.claim`。
 - 本模块不修改数据库表结构、不写入持久状态，回滚零数据迁移、零副作用。
+
+---
+
+# L008 线层快照统一真源与断线延迟单事务对账闭环补充说明
+
+## 1. 线层编码单一真源（`0x0432` 与 `0xFA8B`）
+
+- **`L008RaidStateReader` 唯一快照与编码真源**：
+  - `loadSnapshot` 补齐 `raid_instance.created_at`，`loadMembers` 补齐 `is_delayed, logout_time_ms, village_dps, over_power`，`MemberView.wireMemberState()` 与原生 `RaidInstanceStore.MemberRow.wireMemberState()` 严格一致（`isDelayed || memberState <= 0` 返回 `0`，否则 `ready ? 2 : 1`）。
+  - `encodeMembers` 在 `wireMemberState` 后严格写入 `LOGOUT_TIME_TAG16 (9145)`、`DATETIME_TYPE_TAG16 (30425)` 与 `.NET DateTime ticks`（`toDotNetTicks(logoutTimeMs)`），并对 `villageDps`/`overPower` 非负钳制，与 `RaidInstanceService.RaidWire.encodeMembers` 逐字节一致（7 字符角色名含 NUL 终止符元素精确 `77` 字节）。
+  - `L008RaidS2cBroadcaster.encodeSetRaidInfo` 与 `L008DelayPacketBroadcaster.encodeFullSetRaidInfo` 共用同一编码路径，通过 `SoloRaidDirector.resolveRegionSpec` / `resolveRegionMetadata` 计算 `WaitingVillageId` 与 `ClearLimitTime`（`.NET DateTime ticks`）。
+- **`0xFA8B NotifyDelayRaidMemberInfo` 时间戳规范**：
+  - `L008DelayPacketBroadcaster.encodeNotifyDelayMember` 严格将 `LogoutTime` 编码为 `.NET DateTime ticks`（`(epochMs + 62_135_596_800_000L) * 10_000L`，`<= 0` 为 `0L`），对齐 `p12_s2c_catalog.tsv:738`。
+
+## 2. 单事务断线写盘与 `grace_expires_at_ms` 统一对账
+
+- **单事务断线与重连（`L008DisconnectDelayManager`）**：
+  - `onDisconnect` 在单次 `dao.runAtomic(true, ...)`（`BEGIN IMMEDIATE`）内原子校验 `IN_PROGRESS` 状态、更新 `raid_member`（`is_delayed=1, logout_time_ms=?, member_state=0`）并 upsert `l008_raid_delay_session`，消除跨事务撕裂；事务提交后在 EventLoop 异步广播 `0xFA8B`。
+  - `handleAutoJoinDelay` 在同一写事务内恢复成员、清理 `l008_raid_delay_session` 并读取完整 `RaidFullSnapshot`，事务提交后通过 `encodeFullSetRaidInfo` 异步广播完整 `0x0432`（含全员 `Members`、`StageInfos`、`WaitingVillageId` 与非零 `ClearLimitTime`）。
+- **宽限期统一对账与零残留（`L008DelayReconciler` & `L008TimeoutAndVoteCoordinator`）**：
+  - `L008DelayReconciler` 存在 `l008_raid_delay_session` 表时统一按 `grace_expires_at_ms <= nowMs`（无旁路行时回退 `logout_time_ms <= nowMs - graceMs`）判定过期，驱逐阶段严格按查询出的 `expired` 列表同步删除 `raid_member` 与 `l008_raid_delay_session`；无表时不建表只读回退。
+  - `L008TimeoutAndVoteCoordinator` 在 `0xD9CF` 路径同时满足服务端强制下限（`>= 180_000ms`）与 `grace_expires_at_ms <= nowMs`，移除超时成员的同一事务内同步删除 `l008_raid_delay_session`（无表不建表直接跳过）。
+
+## 3. 紧急回滚开关与兼容性
+
+- 维持既有零迁移 JVM 回滚参数：`-Djfzr.l008.delay.enabled=false`、`-Djfzr.l008.antikick.enabled=false`、`-Djfzr.l008.raid.enabled=false` / `-Djfzr.l008.kick.enabled=false`。
+- 不修改 `raid_instance`、`raid_member`、`raid_stage_state` 或 `l008_raid_delay_session` 表结构，回滚后存量数据 100% 可读。
+

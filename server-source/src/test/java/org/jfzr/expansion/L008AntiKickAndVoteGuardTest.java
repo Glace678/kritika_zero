@@ -17,6 +17,7 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l008.L008AntiKickPolicyEngine;
+import org.jfzr.expansion.l008.L008DisconnectDelayManager;
 import org.jfzr.expansion.l008.L008RaidGuardStore;
 import org.jfzr.expansion.l008.L008RaidGuardStore.GuardState;
 import org.jfzr.expansion.l008.L008RaidGuardStore.LootCapQuote;
@@ -40,6 +41,7 @@ public final class L008AntiKickAndVoteGuardTest {
       testFinalPhaseFallbackLock(dao);
       testTwoPlayerInstantKickBlocked(dao);
       testRemoveTimeoutLeaderAndGraceClamping(dao);
+      testRemoveTimeoutCleansDelaySessionAndHonorsCustomGrace(dao);
       testStaleVoteCleanupAndGhostVoterPruning(dao);
       testDelayedMembersExcludedFromVoteDenominator(dao);
       testEscrowAntiArbitrageLootCapAndLeecherFilter(dao);
@@ -51,7 +53,7 @@ public final class L008AntiKickAndVoteGuardTest {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 8 suites passed)");
+    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 9 suites passed)");
   }
 
   private static void testBossLowHpAndSettlementHardLock(P12WaveStateDao dao) throws Exception {
@@ -166,6 +168,60 @@ public final class L008AntiKickAndVoteGuardTest {
     check(memberCount(dao, raid) == 2, "timed-out member removed after 180s grace");
     var esc = L008RaidGuardStore.loadEscrow(dao, raid, 8403);
     check(esc != null && esc.peakDamageDealt() == 500_000L, "timed-out member damage escrowed");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='l008_raid_delay_session'")
+        == 0L, "baseline DB without l008_raid_delay_session must not create it on 0xD9CF");
+  }
+
+  private static void testRemoveTimeoutCleansDelaySessionAndHonorsCustomGrace(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = createStartedRaid(dao, 8451, 3, wk, 3);
+    long t0 = 1_700_000_350_000L;
+    RaidInstanceService.recordMemberDamage(dao, raid, 8452, 200_000L);
+    RaidInstanceService.recordMemberDamage(dao, raid, 8453, 300_000L);
+
+    // 8452 uses default 180s grace; 8453 uses custom 300s grace.
+    check(L008DisconnectDelayManager.onDisconnect(
+        dao, 8452, "CH-01", t0, L008DisconnectDelayManager.DEFAULT_GRACE_MS),
+        "8452 disconnected with 180s grace");
+    check(L008DisconnectDelayManager.onDisconnect(
+        dao, 8453, "CH-01", t0, 300_000L),
+        "8453 disconnected with 300s grace");
+
+    // At t0 + 180_001ms: only 8452 is eligible; 8453 (300s grace) must be protected.
+    Map<String, Object> at180 = new LinkedHashMap<>();
+    L008TimeoutAndVoteCoordinator.handleRemoveTimeoutGuarded(
+        dao, 8451, u64Bytes(1L), at180, t0 + 180_001L);
+    check(Integer.valueOf(0).equals(at180.get("Result")), "0xD9CF removes 180s-expired 8452");
+    check(Integer.valueOf(1).equals(at180.get("RemovedCount")), "only 1 member removed at t0+180_001");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM l008_raid_delay_session WHERE raid_serial=" + raid
+            + " AND character_id=8452") == 0L,
+        "8452 l008_raid_delay_session cleaned to 0 rows");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+            + " AND character_id=8453") == 1L,
+        "300s grace member 8453 NOT prematurely removed at t0+180_001");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM l008_raid_delay_session WHERE raid_serial=" + raid
+            + " AND character_id=8453") == 1L,
+        "300s grace member 8453 delay session intact at t0+180_001");
+
+    // At t0 + 300_001ms: 8453 is now expired and removed along with its delay session.
+    Map<String, Object> at300 = new LinkedHashMap<>();
+    L008TimeoutAndVoteCoordinator.handleRemoveTimeoutGuarded(
+        dao, 8451, u64Bytes(1L), at300, t0 + 300_001L);
+    check(Integer.valueOf(0).equals(at300.get("Result")), "0xD9CF removes 300s-expired 8453");
+    check(Integer.valueOf(1).equals(at300.get("RemovedCount")), "8453 removed at t0+300_001");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+            + " AND character_id=8453") == 0L,
+        "8453 removed from raid_member at t0+300_001");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM l008_raid_delay_session WHERE raid_serial=" + raid
+            + " AND character_id=8453") == 0L,
+        "8453 l008_raid_delay_session cleaned to 0 rows");
   }
 
   private static void testStaleVoteCleanupAndGhostVoterPruning(P12WaveStateDao dao) throws Exception {

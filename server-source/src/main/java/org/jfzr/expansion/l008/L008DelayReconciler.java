@@ -1,6 +1,6 @@
 // 【模块职责】统一团本失败重开延迟标记清零与超时成员驱逐口径，消除 member_state=0 与 is_delayed=1 冲突。
 // 【上游入口与下游输出】通过 RaidInstanceService.setEventListener 监听失败/重开事件，或由超时驱逐入口调用。
-// 【线程模型与不变量】所有写变更走 P12WaveStateDao.runAtomic；超时查询与删除严格共享 is_delayed=1 且 logout_time_ms<=cutoff 单一口径。
+// 【线程模型与不变量】所有写变更走 P12WaveStateDao.runAtomic；超时查询与删除严格共享 grace_expires_at_ms（无记录回退 cutoff）单一口径。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整超时判定或重开重置后运行 L008DisconnectDelayRejoinTest 与 PhaseEPvpRaidRegression。
 package org.jfzr.expansion.l008;
 
@@ -82,12 +82,13 @@ public final class L008DelayReconciler {
     if (dao == null || raidSerial <= 0) {
       return List.of();
     }
-    long cutoffMs = computeCutoffMs(nowMs, graceMs);
+    long effectiveNow = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    long cutoffMs = computeCutoffMs(effectiveNow, graceMs);
     try (Connection conn = dao.database().open()) {
       if (!L008DisconnectDelayManager.tableExists(conn, "raid_member")) {
         return List.of();
       }
-      return queryExpiredMemberIds(conn, raidSerial, cutoffMs);
+      return queryExpiredMemberIds(conn, raidSerial, effectiveNow, cutoffMs);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query expired delayed raid members", failure);
     }
@@ -138,20 +139,14 @@ public final class L008DelayReconciler {
         || !L008DisconnectDelayManager.tableExists(conn, "raid_instance")) {
       return List.of();
     }
-    List<Integer> expired = queryExpiredMemberIds(conn, raidSerial, cutoffMs);
+    List<Integer> expired = queryExpiredMemberIds(conn, raidSerial, nowMs, cutoffMs);
     if (expired.isEmpty()) {
       return List.of();
     }
     RaidLeaderState leaderState = loadRaidLeaderState(conn, raidSerial);
     boolean leaderEvicted = leaderState != null && expired.contains(leaderState.leaderId());
 
-    String deleteSql = "DELETE FROM raid_member "
-        + "WHERE raid_serial = ? AND is_delayed = 1 AND logout_time_ms > 0 AND logout_time_ms <= ?";
-    try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
-      del.setInt(1, raidSerial);
-      del.setLong(2, cutoffMs);
-      del.executeUpdate();
-    }
+    deleteDelayedMembersInTx(conn, raidSerial, expired);
     deleteDelaySessionsForMembers(conn, raidSerial, expired);
     if (leaderEvicted) {
       handleLeaderEvicted(conn, raidSerial, leaderState.state(), nowMs);
@@ -159,15 +154,51 @@ public final class L008DelayReconciler {
     return expired;
   }
 
+  private static void deleteDelayedMembersInTx(
+      Connection conn, int raidSerial, List<Integer> memberIds) throws SQLException {
+    String deleteSql = "DELETE FROM raid_member "
+        + "WHERE raid_serial = ? AND character_id = ? AND is_delayed = 1";
+    try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
+      for (int characterId : memberIds) {
+        del.setInt(1, raidSerial);
+        del.setInt(2, characterId);
+        del.executeUpdate();
+      }
+    }
+  }
+
   private static List<Integer> queryExpiredMemberIds(
-      Connection conn, int raidSerial, long cutoffMs) throws SQLException {
-    String sql = "SELECT character_id FROM raid_member "
+      Connection conn, int raidSerial, long nowMs, long cutoffMs) throws SQLException {
+    boolean hasDelayTable = L008DisconnectDelayManager.tableExists(
+        conn, L008DisconnectDelayManager.TABLE_DELAY_SESSION);
+    if (hasDelayTable) {
+      String sql = "SELECT m.character_id FROM raid_member m "
+          + "LEFT JOIN l008_raid_delay_session d "
+          + "ON d.raid_serial = m.raid_serial AND d.character_id = m.character_id "
+          + "WHERE m.raid_serial = ? AND m.is_delayed = 1 "
+          + "AND ((d.grace_expires_at_ms IS NOT NULL AND d.grace_expires_at_ms <= ?) "
+          + "OR (d.grace_expires_at_ms IS NULL AND m.logout_time_ms > 0 AND m.logout_time_ms <= ?)) "
+          + "ORDER BY m.logout_time_ms ASC, m.character_id ASC";
+      return collectExpiredIds(conn, sql, raidSerial, nowMs, cutoffMs, true);
+    }
+    String fallbackSql = "SELECT character_id FROM raid_member "
         + "WHERE raid_serial = ? AND is_delayed = 1 AND logout_time_ms > 0 AND logout_time_ms <= ? "
         + "ORDER BY logout_time_ms ASC, character_id ASC";
+    return collectExpiredIds(conn, fallbackSql, raidSerial, nowMs, cutoffMs, false);
+  }
+
+  private static List<Integer> collectExpiredIds(
+      Connection conn, String sql, int raidSerial, long nowMs, long cutoffMs, boolean withGrace)
+      throws SQLException {
     List<Integer> ids = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
-      ps.setLong(2, cutoffMs);
+      if (withGrace) {
+        ps.setLong(2, nowMs);
+        ps.setLong(3, cutoffMs);
+      } else {
+        ps.setLong(2, cutoffMs);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           ids.add(rs.getInt(1));

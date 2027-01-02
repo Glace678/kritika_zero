@@ -15,7 +15,6 @@ import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
-import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,28 +60,15 @@ final class L008DelayPacketBroadcaster {
     fields.put("RaidSerial", raidSerial);
     fields.put("OidAccount", accountId);
     fields.put("OidPlayer", (long) characterId);
-    fields.put("LogoutTime", logoutTimeMs);
+    fields.put("LogoutTime", L008RaidStateReader.toDotNetTicks(logoutTimeMs));
     fields.put("ChannelId", channelId == null ? "" : channelId);
     fields.put("PlayerId", playerName == null ? "" : playerName);
     return P12BinaryWireCodec.encodeS2c(
         L008DisconnectDelayManager.S2C_NOTIFY_DELAY_RAID_MEMBER_INFO, fields);
   }
 
-  static Packet encodeSetRaidInfo(
-      int raidSerial, long leaderAccountId, String title, String state,
-      String regionId, boolean isRecruit, int currentPhase, int progressPoint) {
-    Map<String, Object> fields = new LinkedHashMap<>();
-    fields.put("Serial", raidSerial);
-    fields.put("LeaderOidAccount", leaderAccountId);
-    fields.put("Title", title == null ? "" : title);
-    fields.put("RaidState", raidStateCode(state));
-    fields.put("RegionId", regionId == null ? "" : regionId);
-    fields.put("WaitingVillageId", "");
-    fields.put("IsRecruit", isRecruit);
-    fields.put("StepNumber", currentPhase);
-    fields.put("ClearLimitTime", 0L);
-    fields.put("ProgressPoint", progressPoint);
-    return P12BinaryWireCodec.encodeS2c(RaidInstanceService.S2C_SET_RAID_INFO, fields);
+  static Packet encodeFullSetRaidInfo(L008RaidStateReader.RaidFullSnapshot snap) {
+    return L008RaidS2cBroadcaster.encodeSetRaidInfo(snap);
   }
 
   static void broadcastToMembers(List<Integer> memberIds, int excludeCharId, Packet packet) {
@@ -94,19 +80,6 @@ final class L008DelayPacketBroadcaster {
         deliverAsync(memberId, packet);
       }
     }
-  }
-
-  private static int raidStateCode(String state) {
-    if (state == null) {
-      return 0;
-    }
-    return switch (state) {
-      case "IN_PROGRESS" -> 1;
-      case "CLEARED" -> 2;
-      case "FAILED" -> 3;
-      case "DISBANDED" -> 4;
-      default -> 0;
-    };
   }
 
   private static boolean isUsableSession(int targetCharId, Session session) {
