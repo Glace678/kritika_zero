@@ -66,6 +66,9 @@ NEGATIVE_FIXTURES: tuple[str, ...] = (
     "L110Neg18ConsistentLockOrder.java",
     "L110Neg19CatchBlockAuditAfterTx.java",
     "L110Neg20ReadLeaseCheckPattern.java",
+    "L110Neg21P12WaveStateDaoRunAtomic.java",
+    "L110Neg22SamePkgNoStaticImport.java",
+    "L110Neg23NestedTryWithResources.java",
 )
 
 
@@ -139,6 +142,7 @@ class TestL110TxAtomicityAudit(unittest.TestCase):
             "WriteTxn",
             "EconomyTransaction.write",
             "TradeModels.runImmediate",
+            "P12WaveStateDao.runAtomic",
             "SqliteWriteBatchEngine",
             "setAutoCommit(false)",
             "BEGIN_IMMEDIATE",
@@ -182,9 +186,9 @@ class TestL110TxAtomicityAudit(unittest.TestCase):
         self.assertTrue(
             any(
                 h["rule_id"] == auditor.RULE_DEFERRED_UPGRADE
-                for h in hits_for("RelationBuilder.buildDerived")
+                for h in hits_for("StageLicenseRulesImporter.apply")
             ),
-            "基线漏报: RelationBuilder.buildDerived",
+            "基线漏报: StageLicenseRulesImporter.apply",
         )
         self.assertTrue(
             any(
@@ -207,6 +211,52 @@ class TestL110TxAtomicityAudit(unittest.TestCase):
             [],
             "真实单语句原子守卫负样本 CharacterWalletStore.deductCash 不应误报",
         )
+
+        # 核验四项解析校准消除已知系统性误报
+        self.assertFalse(
+            any(h["rule_id"] == auditor.RULE_SPLIT_TX for h in hits_for("BankService.moveGold")),
+            "单次 EconomyTransaction.write 不应误报 L110-SPLIT-TX: BankService.moveGold",
+        )
+        self.assertFalse(
+            any(h["rule_id"] == auditor.RULE_SPLIT_TX for h in hits_for("CraftingService.craft")),
+            "单次 EconomyTransaction.write 不应误报 L110-SPLIT-TX: CraftingService.craft",
+        )
+        self.assertFalse(
+            any(
+                h["rule_id"] == auditor.RULE_TOCTOU
+                for h in hits_for("StockTradeSettlement.commit")
+            ),
+            "单次 runAtomic 不应误报 L110-TOCTOU-UNPROTECTED: StockTradeSettlement.commit",
+        )
+        self.assertFalse(
+            any(
+                f["rule_id"] == auditor.RULE_TOCTOU
+                and f["class_name"] == "P12StockSaveBridge"
+                and f["method_name"].endswith("Atomic")
+                for f in findings
+            ),
+            "单次 runAtomic 不应误报 L110-TOCTOU-UNPROTECTED: P12StockSaveBridge.*Atomic",
+        )
+        self.assertFalse(
+            any(
+                h["rule_id"] == auditor.RULE_MANUAL_LEAK
+                for h in hits_for("EquipmentPresetPreview.readPanel")
+            ),
+            "嵌套调用 try-with-resources 不应误报 L110-MANUAL-TX-LEAK: EquipmentPresetPreview.readPanel",
+        )
+        self.assertLessEqual(
+            report["summary"]["by_rule"].get(auditor.RULE_LOCK_INVERSION, 0),
+            159,
+            "移除 same_pkg[:3] 回退后全仓锁序倒置应较基线 180 对至少减少 21 对 (<= 159)",
+        )
+        for auction_sym in (
+            "Phase9Auction.getListing",
+            "Phase9Auction.listActive",
+            "Phase9Auction.listBySeller",
+        ):
+            for hit in hits_for(auction_sym):
+                self.assertNotIn("p12_achievement_def", hit.get("tables", []))
+                self.assertNotIn("p3_status_revision", hit.get("tables", []))
 
         # 核验 Astra 红线文件均标注 redline=True
         redline_findings = [f for f in findings if f["redline"]]
@@ -278,6 +328,116 @@ class TestL110TxAtomicityAudit(unittest.TestCase):
                 "LOW",
             ])
             self.assertEqual(rc_pass, 0)
+
+    def test_calibration_single_economy_write_no_split_tx_with_primitive_impl(self) -> None:
+        """回归 1：扫描包含 EconomyTransaction 原语实现类时，单次 write 不应自计重误报拆单。"""
+        with tempfile.TemporaryDirectory(prefix="l110_cal_econ_") as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "L110Neg09EconomyTransactionWrite.java").write_text(
+                (FIXTURES_DIR / "L110Neg09EconomyTransactionWrite.java").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (tmp_dir / "EconomyTransaction.java").write_text(
+                """package org.jfzr.economy;
+import java.sql.Connection;
+import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
+public final class EconomyTransaction {
+  public static <T> T write(Database db, java.util.function.Function<Connection, T> work) throws Exception {
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      conn.createStatement().executeUpdate("UPDATE economy_meta SET v = v + 1");
+      T res = work.apply(conn);
+      tx.commit();
+      return res;
+    }
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            report = auditor.run_audit(tmp_dir, scan_dir=tmp_dir)
+            self.assertEqual(report["findings"], [])
+
+    def test_calibration_run_atomic_single_safe_and_double_split_tx(self) -> None:
+        """回归 2：单次 runAtomic 零 TOCTOU 误报，连续两次 runAtomic 仍检出 L110-SPLIT-TX。"""
+        neg_report = scan_single_fixture("L110Neg21P12WaveStateDaoRunAtomic.java")
+        self.assertEqual(neg_report["findings"], [])
+
+        pos_report = scan_single_fixture("L110Pos16SplitTxRunAtomic.java")
+        rules = {f["rule_id"] for f in pos_report["findings"]}
+        self.assertIn(auditor.RULE_SPLIT_TX, rules)
+
+    def test_calibration_static_import_no_same_pkg_pollution(self) -> None:
+        """回归 3：未静态导入时同包同名 ensureSchema 不跨类污染，显式 import static 可精确解析。"""
+        with tempfile.TemporaryDirectory(prefix="l110_cal_static_") as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "L110Neg22SamePkgNoStaticImport.java").write_text(
+                (FIXTURES_DIR / "L110Neg22SamePkgNoStaticImport.java").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (tmp_dir / "UnrelatedSamePkgStore.java").write_text(
+                """package org.jfzr.l110.fixtures;
+import java.sql.Connection;
+public final class UnrelatedSamePkgStore {
+  static void ensureSchema(Connection conn) throws Exception {
+    conn.createStatement().executeUpdate("INSERT INTO p12_achievement_def(id) VALUES(1)");
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            (tmp_dir / "ExplicitStaticImportCaller.java").write_text(
+                """package org.jfzr.l110.fixtures;
+import static org.jfzr.l110.fixtures.UnrelatedSamePkgStore.ensureSchema;
+import java.sql.Connection;
+import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
+public final class ExplicitStaticImportCaller {
+  public void runImported(Database db) throws Exception {
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      tx.commit();
+    }
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            (tmp_dir / "WildcardStaticImportCaller.java").write_text(
+                """package org.jfzr.l110.fixtures;
+import static org.jfzr.l110.fixtures.UnrelatedSamePkgStore.*;
+import java.sql.Connection;
+import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
+public final class WildcardStaticImportCaller {
+  public void runWildcard(Database db) throws Exception {
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      tx.commit();
+    }
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            methods = []
+            prims: dict[str, int] = auditor.defaultdict(int)
+            for fp in sorted(tmp_dir.glob("*.java")):
+                methods.extend(auditor.parse_java_file(fp, tmp_dir, prims))
+            auditor.propagate_call_graph(methods)
+            by_fq = {m.fq_name: m for m in methods}
+            self.assertEqual(by_fq["L110Neg22SamePkgNoStaticImport.readListing"].effective_write_tables, [])
+            self.assertIn("p12_achievement_def", by_fq["ExplicitStaticImportCaller.runImported"].effective_write_tables)
+            self.assertIn("p12_achievement_def", by_fq["WildcardStaticImportCaller.runWildcard"].effective_write_tables)
+
+    def test_calibration_nested_try_with_resources_no_conn_leak(self) -> None:
+        """回归 4：嵌套括号 try-with-resources 零连接泄漏误报，裸 open 无 close 仍检出。"""
+        neg_report = scan_single_fixture("L110Neg23NestedTryWithResources.java")
+        self.assertEqual(neg_report["findings"], [])
+
+        pos_report = scan_single_fixture("L110Pos09ManualTxUnclosedConn.java")
+        rules = {f["rule_id"] for f in pos_report["findings"]}
+        self.assertIn(auditor.RULE_MANUAL_LEAK, rules)
 
 
 if __name__ == "__main__":
