@@ -20,6 +20,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.data.dao.ClassSkillDao;
 import org.jfzr.data.dao.SkillGrowthDao;
 import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.expansion.l003.L003SkillLedgerSupport.ClassTransition;
@@ -38,13 +39,13 @@ final class L003SkillStateSupport {
 
   static StripSummary stripOldSkillsAndInvalidQuickSlots(
       Connection conn, long characterId, String newClassCode) throws SQLException {
-    Set<String> removed = collectNonSystemSkills(conn, characterId);
-    deleteFromSkillTable(conn, "character_skill", characterId);
+    Set<String> removed = new LinkedHashSet<>();
+    stripNonSystemSkillsFromTable(conn, "character_skill", characterId, removed);
     if (L003SkillLedgerSupport.tableExists(conn, "character_protocol_skill")) {
-      deleteFromSkillTable(conn, "character_protocol_skill", characterId);
+      stripNonSystemSkillsFromTable(conn, "character_protocol_skill", characterId, removed);
     }
     if (L003SkillLedgerSupport.tableExists(conn, "character_skill_event")) {
-      deleteFromSkillTable(conn, "character_skill_event", characterId);
+      stripNonSystemSkillsFromTable(conn, "character_skill_event", characterId, removed);
     }
     int clearedQuickSlots = cleanInvalidItemQuickSlots(conn, characterId, newClassCode);
     return new StripSummary(List.copyOf(removed), clearedQuickSlots);
@@ -80,42 +81,45 @@ final class L003SkillStateSupport {
     return new InitSummary(List.copyOf(granted), Map.copyOf(protocolOids));
   }
 
-  private static Set<String> collectNonSystemSkills(Connection conn, long characterId)
-      throws SQLException {
-    var removed = new LinkedHashSet<String>();
-    collectSkillIdsFromTable(conn, "character_skill", characterId, removed);
-    if (L003SkillLedgerSupport.tableExists(conn, "character_protocol_skill")) {
-      collectSkillIdsFromTable(conn, "character_protocol_skill", characterId, removed);
+  private static void stripNonSystemSkillsFromTable(
+      Connection conn, String table, long characterId, Set<String> removed) throws SQLException {
+    List<String> toDelete = collectNonSystemSkillIdsFromTable(conn, table, characterId);
+    if (toDelete.isEmpty()) {
+      return;
     }
-    if (L003SkillLedgerSupport.tableExists(conn, "character_skill_event")) {
-      collectSkillIdsFromTable(conn, "character_skill_event", characterId, removed);
-    }
-    return removed;
+    removed.addAll(toDelete);
+    deleteSkillIdsFromTable(conn, table, characterId, toDelete);
   }
 
-  private static void collectSkillIdsFromTable(
-      Connection conn, String table, long characterId, Set<String> out) throws SQLException {
+  private static List<String> collectNonSystemSkillIdsFromTable(
+      Connection conn, String table, long characterId) throws SQLException {
+    var nonSystemSkills = new ArrayList<String>();
     String sql =
-        "SELECT DISTINCT skill_id FROM "
-            + table
-            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%' ORDER BY skill_id";
+        "SELECT DISTINCT skill_id FROM " + table + " WHERE character_id=? ORDER BY skill_id";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rows = ps.executeQuery()) {
         while (rows.next()) {
-          out.add(rows.getString(1));
+          String skillId = rows.getString(1);
+          if (!ClassSkillDao.isSystemSkill(skillId)) {
+            nonSystemSkills.add(skillId);
+          }
         }
       }
     }
+    return nonSystemSkills;
   }
 
-  private static void deleteFromSkillTable(Connection conn, String table, long characterId)
-      throws SQLException {
-    String sql =
-        "DELETE FROM " + table + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'";
+  private static void deleteSkillIdsFromTable(
+      Connection conn, String table, long characterId, List<String> skillIds) throws SQLException {
+    String sql = "DELETE FROM " + table + " WHERE character_id=? AND skill_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.executeUpdate();
+      for (String skillId : skillIds) {
+        ps.setLong(1, characterId);
+        ps.setString(2, skillId);
+        ps.addBatch();
+      }
+      ps.executeBatch();
     }
   }
 
