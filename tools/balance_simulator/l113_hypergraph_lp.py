@@ -19,6 +19,7 @@ from l113_channel_models import NODE_GOLD, HyperEdge
 
 LP_TOL = 1e-9
 PIVOT_TOL = 1e-11
+PRIMAL_RESIDUAL_TOL = 1e-6
 MAX_PIVOTS = 50_000
 
 
@@ -132,8 +133,11 @@ def solve_lp_max(
         else:
             basis.append(num_vars + i)
     if num_art > 0:
-        if not _run_phase_one(tableau, basis, num_rows, num_vars + num_slacks, total_cols):
+        art_start = num_vars + num_slacks
+        if not _run_phase_one(tableau, basis, num_rows, art_start, total_cols):
             return _SimplexResult("infeasible", 0.0, tuple([0.0] * num_vars))
+        num_rows = _clear_artificial_basis(tableau, basis, num_rows, art_start)
+        _strip_artificial_columns(tableau, art_start)
     _install_phase_two_objective(tableau, basis, num_rows, objective)
     status = _simplex_iterate(tableau, basis, num_rows, num_vars + num_slacks)
     if status != "optimal":
@@ -142,6 +146,7 @@ def solve_lp_max(
     for i, var_idx in enumerate(basis):
         if var_idx < num_vars:
             values[var_idx] = max(0.0, tableau[i][-1])
+    _assert_primal_feasible(constraints, rhs, values)
     obj_val = sum(objective[j] * values[j] for j in range(num_vars))
     return _SimplexResult("optimal", obj_val, tuple(values))
 
@@ -161,7 +166,61 @@ def _run_phase_one(
             for col in range(total_cols + 1):
                 obj_row[col] += tableau[i][col]
     status = _simplex_iterate(tableau, basis, num_rows, total_cols)
-    return status == "optimal" and tableau[num_rows][-1] >= -LP_TOL
+    if status != "optimal" or tableau[num_rows][-1] > LP_TOL:
+        return False
+    return all(
+        tableau[i][-1] <= LP_TOL for i, var_idx in enumerate(basis) if var_idx >= art_start
+    )
+
+
+def _find_artificial_pivot_col(row_vals: list[float], art_start: int) -> int:
+    best_col = -1
+    best_abs = LP_TOL
+    for col in range(art_start):
+        val_abs = abs(row_vals[col])
+        if val_abs > best_abs:
+            best_abs = val_abs
+            best_col = col
+    return best_col
+
+
+def _clear_artificial_basis(
+    tableau: list[list[float]],
+    basis: list[int],
+    num_rows: int,
+    art_start: int,
+) -> int:
+    for row in range(num_rows - 1, -1, -1):
+        if basis[row] < art_start:
+            continue
+        if abs(tableau[row][-1]) <= LP_TOL:
+            tableau[row][-1] = 0.0
+        pivot_col = _find_artificial_pivot_col(tableau[row], art_start)
+        if pivot_col >= 0:
+            _pivot(tableau, row, pivot_col)
+            basis[row] = pivot_col
+        else:
+            del tableau[row]
+            del basis[row]
+    return len(basis)
+
+
+def _strip_artificial_columns(tableau: list[list[float]], art_start: int) -> None:
+    for row_idx, row in enumerate(tableau):
+        tableau[row_idx] = row[:art_start] + [row[-1]]
+
+
+def _assert_primal_feasible(
+    constraints: list[list[float]], rhs: list[float], values: list[float]
+) -> None:
+    max_violation = 0.0
+    for row, bound in zip(constraints, rhs):
+        lhs = sum(coeff * val for coeff, val in zip(row, values))
+        max_violation = max(max_violation, lhs - bound)
+    if max_violation > PRIMAL_RESIDUAL_TOL:
+        raise AssertionError(
+            f"LP solution violated primal constraints: max(Ax - b)={max_violation:.3e}"
+        )
 
 
 def _install_phase_two_objective(
