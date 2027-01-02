@@ -264,7 +264,7 @@ final class ContractLuckyEngine {
       throw new BusinessRejectionException("Lucky number out of range");
     }
     insertLuckyRowInTx(conn, characterId, cfg.roundId(), Long.toString(number));
-    int mirrorNumber = (int) Math.max(1L, Math.min(99L, number));
+    long mirrorNumber = Math.max(1L, number);
     ContractAndLuckyService.exec(
         conn,
         "UPDATE e2_lucky_state SET lucky_number=?, event_active=1, updated_at=? WHERE character_id=?",
@@ -306,8 +306,8 @@ final class ContractLuckyEngine {
     long span = Math.max(1L, cfg.maxNumber() - cfg.minNumber() + 1L);
     long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
     insertLuckyRowInTx(conn, characterId, cfg.roundId(), (lantern ? "LANTERN:" : "DRAW:") + drawn);
-    int myLuckyNumber = readInt(conn, "SELECT lucky_number FROM e2_lucky_state WHERE character_id=?", characterId);
-    int tier = computeDrawTier(cfg, lantern, drawn, myLuckyNumber);
+    long myLuckyNumber = readLong(conn, "SELECT lucky_number FROM e2_lucky_state WHERE character_id=?", characterId);
+    int tier = computeDrawTier(cfg.minNumber(), cfg.maxNumber(), lantern, drawn, myLuckyNumber);
     int gain = (int) Math.min(MAX_SCORE_HEADROOM - currentScore + 200L, Math.max(1L, drawn));
     String stateSql = lantern
         ? "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1, lantern_score=lantern_score+?,"
@@ -643,6 +643,9 @@ final class ContractLuckyEngine {
     long goldCost = isFix
         ? (cfg.fixCostGold() > 0L ? cfg.fixCostGold() : cfg.drawCostGold())
         : cfg.drawCostGold();
+    if (goldCost <= 0L) {
+      throw new BusinessRejectionException("invalid_cost_config");
+    }
     String offerKey = switch (actionKey) {
       case "FIX_AFFIX" -> "lucky_fix_affix";
       case "REROLL_AFFIX" -> "lucky_reroll";
@@ -676,6 +679,9 @@ final class ContractLuckyEngine {
 
   private static PaymentResult consumeTokenOrRejectInTx(
       Connection conn, int characterId, LuckyActionCfg cfg) throws SQLException {
+    if (cfg.tokenItemId() == null || cfg.tokenItemId().isBlank() || cfg.tokenCost() <= 0) {
+      throw new BusinessRejectionException("invalid_token_cost");
+    }
     if (!TradeModels.tableExists(conn, "character_inventory")) {
       throw new BusinessRejectionException("insufficient_token");
     }
@@ -702,7 +708,7 @@ final class ContractLuckyEngine {
       LuckyConfig cfg,
       int opcode,
       long drawn,
-      int myLuckyNumber,
+      long myLuckyNumber,
       int tier,
       LuckyActionCfg actionCfg)
       throws SQLException {
@@ -992,7 +998,7 @@ final class ContractLuckyEngine {
       long cost = rows.getLong(4);
       long fixCost = Math.max(0L, rows.getLong(5));
       int dailyLimit = Math.max(1, rows.getInt(6));
-      return min >= max || cost <= 0L
+      return min >= max || cost < 0L
           ? null
           : new LuckyConfig(rows.getInt(1), min, max, cost, fixCost, dailyLimit, false);
     }
@@ -1009,7 +1015,7 @@ final class ContractLuckyEngine {
             return new LuckyActionCfg(
                 true,
                 rs.getString(1),
-                Math.max(1, rs.getInt(2)),
+                Math.max(0, rs.getInt(2)),
                 rs.getString(3),
                 Math.max(0, rs.getInt(4)),
                 Math.max(0L, rs.getLong(5)));
@@ -1162,14 +1168,15 @@ final class ContractLuckyEngine {
     return counts;
   }
 
-  private static int computeDrawTier(LuckyConfig cfg, boolean lantern, long drawn, int myLuckyNumber) {
-    long span = Math.max(1L, cfg.maxNumber() - cfg.minNumber() + 1L);
+  static int computeDrawTier(
+      long minNumber, long maxNumber, boolean lantern, long drawn, long myLuckyNumber) {
+    long span = Math.max(1L, maxNumber - minNumber + 1L);
     if (lantern) {
-      int bucket = (int) (((drawn - cfg.minNumber()) * 4L) / span);
+      int bucket = (int) (((drawn - minNumber) * 4L) / span);
       return Math.max(1, Math.min(4, bucket + 1));
     }
-    long highThreshold = cfg.minNumber() + (span * 9L) / 10L;
-    long midThreshold = cfg.minNumber() + (span * 6L) / 10L;
+    long highThreshold = minNumber + (span * 9L) / 10L;
+    long midThreshold = minNumber + (span * 6L) / 10L;
     if (drawn == myLuckyNumber || drawn >= highThreshold) {
       return 3;
     }
@@ -1332,6 +1339,17 @@ final class ContractLuckyEngine {
       return ((d[0] & 0x7F) << 24) | ((d[1] & 0xFF) << 16) | ((d[2] & 0xFF) << 8) | (d[3] & 0xFF);
     } catch (NoSuchAlgorithmException unreachable) {
       throw new IllegalStateException("SHA-256 unavailable", unreachable);
+    }
+  }
+
+  private static long readLong(Connection conn, String sql, Object... args) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 

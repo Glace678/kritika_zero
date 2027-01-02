@@ -60,6 +60,7 @@ public final class P12LuckyNumbersC11Regression {
       verifyCustomConfigAndInventoryFullRollback(db, now);
       verifyEventExpiredBlocking(db, now);
       verifyUnsupportedAndPacketDispatch(db, now);
+      verifyExtendedRangeAndPureTokenConfig(db, now);
       verifyWindowDeactivationGuard(db, dao, now);
 
       System.out.println("{\"p12LuckyNumbersC11Assertions\":" + assertions + ",\"status\":\"PASS\"}");
@@ -370,6 +371,67 @@ public final class P12LuckyNumbersC11Regression {
         "handlePacket dispatches 0x1D57 cleanly");
   }
 
+  private static void verifyExtendedRangeAndPureTokenConfig(Database db, long now) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE p12_lucky_config SET active=0");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, daily_limit, active)"
+          + " VALUES(88, 1, 500, 0, 0, 50, 1)");
+      st.execute("INSERT OR REPLACE INTO e2_lucky_config VALUES('DRAW','"
+          + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "',1,'"
+          + ContractAndLuckyService.DEFAULT_DRAW_REWARD_ITEM_ID + "',1,200)");
+    }
+    // (a) 0x1D57 设置 350（>99），验证 e2_lucky_state.lucky_number 完整同步且命中 350 判 3 档头奖
+    ActionResult set350 = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 350, now + 43);
+    check(set350.accepted() && Long.valueOf(350L).equals(set350.fields().get("Number")),
+        "纯代币轮次 1..500 允许 0x1D57 设置幸运号 350");
+    long persistedLucky = readLuckyNumber(db, 102L);
+    check(persistedLucky == 350L, "e2_lucky_state.lucky_number 必须完整保存 350 而非截断为 99");
+    check(readLatestRoundId(db, 102L) == 88, "纯代币轮次应命中配置 round_id=88 而非回退默认 1");
+    check(ContractLuckyEngine.computeDrawTier(1L, 500L, false, 350L, persistedLucky) == 3,
+        "命中扩展区间幸运号 350 必须判定为 3 档头奖");
+    check(ContractLuckyEngine.computeDrawTier(1L, 500L, false, 351L, persistedLucky) == 2,
+        "未命中幸运号的 351 仍按常规分档为 2 档");
+    check(ContractLuckyEngine.computeDrawTier(1L, 500L, false, 99L, persistedLucky) == 1,
+        "旧截断值 99 不得误判为 3 档头奖");
+
+    // (b) 纯代币轮次 (draw_cost_gold=0) 走代币扣费且不回退默认 1..99
+    long tokensBefore = countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID);
+    long goldBefore = readGold(db, 102L);
+    ActionResult tokenDraw = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 44);
+    check(tokenDraw.accepted(), "draw_cost_gold=0 且配置代币消耗时 0x244C 正常执行");
+    check(countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID) == tokensBefore - 1L,
+        "纯代币轮次按 e2_lucky_config 扣除 1 枚代币");
+    check(readGold(db, 102L) >= goldBefore, "纯代币轮次不扣除玩家金币");
+    check(readLatestRoundId(db, 102L) == 88, "纯代币抽奖记录落在配置 round_id=88");
+
+    // 边界防线：draw_cost_gold=0 且 token_cost=0 必须拒绝免费抽奖
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE e2_lucky_config SET token_cost=0 WHERE config_key='DRAW'");
+    }
+    long tokensZeroGuard = countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID);
+    ActionResult freeBlocked = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 45);
+    check(!freeBlocked.accepted() && "invalid_token_cost".equals(freeBlocked.reason()),
+        "零金币且零代币配置必须拒绝免费抽奖");
+    check(countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID) == tokensZeroGuard,
+        "拒绝免费抽奖不得变动代币余额");
+
+    // 边界防线：负金币成本配置返回 null（此处有活动窗口将回退默认 1..99，拒绝超界号 350）
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM e2_lucky_config WHERE config_key='DRAW'");
+      st.execute("UPDATE p12_lucky_config SET draw_cost_gold=-5 WHERE round_id=88");
+    }
+    ActionResult negGoldFallback = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 350, now + 46);
+    check(!negGoldFallback.accepted(), "负金币成本配置无效，不得按 1..500 生效");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_lucky_config WHERE round_id=88");
+    }
+  }
+
   private static void checkNonEmptyArray(Object value, String label) {
     check(value instanceof ContainerPayload payload && !payload.arrayItems().isEmpty(), label);
   }
@@ -398,6 +460,28 @@ public final class P12LuckyNumbersC11Regression {
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(
             "SELECT affix_lock_mask FROM e2_lucky_state WHERE character_id=?")) {
+      ps.setLong(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static long readLuckyNumber(Database db, long charId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT lucky_number FROM e2_lucky_state WHERE character_id=?")) {
+      ps.setLong(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static int readLatestRoundId(Database db, long charId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT round_id FROM p12_lucky_numbers WHERE character_id=? ORDER BY ticket_id DESC LIMIT 1")) {
       ps.setLong(1, charId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : -1;
