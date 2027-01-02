@@ -517,7 +517,12 @@ public final class P12C11EventRoutesRegression {
 
   private static void verifyParkingVillage0x1B0B(Database database) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(database);
+    long nowMs = System.currentTimeMillis();
+    long qualifiedEnteredAt =
+        nowMs - (P12SocialActivityEventService.MIN_PARKING_VILLAGE_STAY_MINUTES + 1L) * 60_000L;
+
     Session hero = makeSession(CHAR_HERO, 2001L, "HeroAcc");
+    verifyVillageTimestampLifecycle();
 
     Map<String, Object> inactive = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
@@ -526,26 +531,228 @@ public final class P12C11EventRoutesRegression {
 
     P12EventConfigStore.configureWindow(
         dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, 0L);
+
+    // 1) 未入城拒绝（空包与伪造 stayMinutes=1440）
     long goldBefore = readGold(database, CHAR_HERO);
+    Map<String, Object> notInVillageEmpty = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+    Map<String, Object> notInVillageForged = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(1440)));
+    check(intVal(notInVillageEmpty, "Result") == 1, "0x1B0B rejected when villageEntry=false (empty)");
+    check(intVal(notInVillageForged, "Result") == 1, "0x1B0B rejected when villageEntry=false (forged)");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x1B0B non-village zero gold delta");
+    check(countParkingClaimRows(database) == 0, "0x1B0B non-village zero claim rows");
+
+    // 2) 驻留时长不足拒绝（即使伪造 stayMinutes=120）
+    hero.setVillageEnteredAtMillisForTesting(
+        System.currentTimeMillis() - (P12SocialActivityEventService.MIN_PARKING_VILLAGE_STAY_MINUTES - 1L) * 60_000L);
+    Map<String, Object> shortStay = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(120)));
+    check(intVal(shortStay, "Result") == 1, "0x1B0B rejected when stay < 30m even with forged stayMinutes");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x1B0B short stay zero gold delta");
+    check(countParkingClaimRows(database) == 0, "0x1B0B short stay zero claim rows");
+
+    // 3) 低等级 1 级小号拒绝（即使驻留满 30 分钟）
+    int charLowbie = 8199;
+    try (Connection conn = database.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO game_character(id, account_id, slot_index, name, level, exp, gold) "
+              + "VALUES (8199, 2001, 2, 'HeroLowbie', 1, 0, 1000)");
+    }
+    Session lowbie = makeSession(charLowbie, 2001L, "HeroAcc");
+    lowbie.setVillageEnteredAtMillisForTesting(qualifiedEnteredAt);
+    Map<String, Object> lowLevelReply = P12WaveHandlers.applyBusinessLogic(
+        dao, lowbie, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+    check(intVal(lowLevelReply, "Result") == 1, "0x1B0B rejected for level 1 character");
+    check(readGold(database, charLowbie) == 1000L, "0x1B0B level 1 zero gold delta");
+    check(countParkingClaimRows(database) == 0, "0x1B0B level 1 zero claim rows");
+
+    // 4) 达标 60 级角色空包正常领奖
+    hero.setVillageEnteredAtMillisForTesting(qualifiedEnteredAt);
+    int stoneBefore = readItemCount(
+        database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE);
     Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
-        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)));
-    check(intVal(first, "Result") == 0, "0x1B0B active claim Result=0");
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+    check(intVal(first, "Result") == 0, "0x1B0B active qualified empty-body claim Result=0");
     check(
         readGold(database, CHAR_HERO) == goldBefore + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
         "0x1B0B granted gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE)
+            == stoneBefore + 1,
+        "0x1B0B granted 1 Event_Bind_EnhanceStone");
+    verifyParkingClaimRow(database, CHAR_HERO, 2001L, P12SocialActivityEventService.MIN_PARKING_VILLAGE_STAY_MINUTES);
 
+    // 同角色同日重复领取拒绝
     Map<String, Object> dup = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
         new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
     check(intVal(dup, "Result") == 1, "0x1B0B same-day duplicate rejected");
 
+    // 5) 同账号 45 级小号日刷拦截
+    Session heroAlt = makeSession(CHAR_HERO_ALT, 2001L, "HeroAcc");
+    heroAlt.setVillageEnteredAtMillisForTesting(qualifiedEnteredAt);
+    long altGoldBefore = readGold(database, CHAR_HERO_ALT);
+    int altStoneBefore = readItemCount(
+        database, CHAR_HERO_ALT, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE);
+    int rowsBeforeAlt = countParkingClaimRows(database);
+    Map<String, Object> altDup = P12WaveHandlers.applyBusinessLogic(
+        dao, heroAlt, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+    check(intVal(altDup, "Result") == 1, "0x1B0B same-account alt rejected on same day");
+    check(readGold(database, CHAR_HERO_ALT) == altGoldBefore, "0x1B0B same-account alt zero gold");
+    check(
+        readItemCount(database, CHAR_HERO_ALT, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE)
+            == altStoneBefore,
+        "0x1B0B same-account alt zero item");
+    check(countParkingClaimRows(database) == rowsBeforeAlt, "0x1B0B same-account alt zero claim rows");
+
+    // 6) 跨 CST 06:00 营业日恢复 & 事务内窗口关闭复核
     long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
+    hero.setVillageEnteredAtMillisForTesting(
+        nextDayMs - P12SocialActivityEventService.MIN_PARKING_VILLAGE_STAY_MINUTES * 60_000L);
     Map<String, Object> nextDay = new LinkedHashMap<>();
     P12SocialActivityEventService.handleParkingVillage(
-        dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)),
+        dao, CHAR_HERO, hero, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY),
         nextDay, nextDayMs);
     check(intVal(nextDay, "Result") == 0, "0x1B0B next 06:00 CST day succeeds");
+
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, false, 0L, 0L);
+    Map<String, Object> closedWindow = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+    check(intVal(closedWindow, "Result") == 1, "0x1B0B rejected when event window closed");
+
+    // 7) 满包原子回滚 & 旧 5 列库自动迁移与账号去重
+    verifyParkingFullBagRollbackAndLegacyMigration();
+  }
+
+  private static void verifyVillageTimestampLifecycle() {
+    Session session = makeSession(CHAR_HERO, 2001L, "HeroAcc");
+    check(!session.villageEntry() && session.villageEnteredAtMillis() == 0L, "session starts outside village");
+    session.villageEntry(true);
+    long firstStamp = session.villageEnteredAtMillis();
+    check(session.villageEntry() && firstStamp > 0L, "villageEntry(true) records authoritative timestamp");
+    session.setVillageEnteredAtMillisForTesting(firstStamp - 60_000L);
+    session.villageEntry(true);
+    check(
+        session.villageEnteredAtMillis() == firstStamp - 60_000L,
+        "repeated villageEntry(true) does not reset timestamp");
+    session.villageEntry(false);
+    check(!session.villageEntry() && session.villageEnteredAtMillis() == 0L, "villageEntry(false) clears timestamp");
+    session.villageEntry(true);
+    session.resetCharacterRuntimeState();
+    check(
+        !session.villageEntry() && session.villageEnteredAtMillis() == 0L,
+        "resetCharacterRuntimeState clears villageEntry and timestamp");
+  }
+
+  private static void verifyParkingFullBagRollbackAndLegacyMigration() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-parking-mig-");
+    Path dbPath = tempDir.resolve("parking-mig.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedWorld(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EventConfigStore.configureWindow(
+          dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, 0L);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        // 构造旧 5 列结构（无 account_id）并写入一条历史记录
+        st.execute(
+            "CREATE TABLE p12_parking_village_claim ("
+                + "character_id INTEGER NOT NULL, business_day TEXT NOT NULL, "
+                + "stay_minutes INTEGER NOT NULL DEFAULT 0 CHECK(stay_minutes >= 0), "
+                + "gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0), "
+                + "claimed_at INTEGER NOT NULL, PRIMARY KEY (character_id, business_day))");
+        st.execute(
+            "INSERT INTO p12_parking_village_claim VALUES (8104, '2026-01-01', 30, 600, 1767225600000)");
+        P12SocialActivityEventService.ensureSchema(conn);
+        check(
+            org.jfzr.economy.TradeModels.columnExists(conn, "p12_parking_village_claim", "account_id"),
+            "legacy 5-column migration added account_id");
+        // 填满 HeroMain 的 MATERIAL 背包（24 格，使用不可叠加的占位物品或不同 item_id）
+        for (int slot = 0; slot < 24; slot++) {
+          st.execute(
+              "INSERT INTO character_inventory(character_id, slot_key, slot_index, tab, item_row_id, "
+                  + "item_id, stack_count) VALUES ("
+                  + CHAR_HERO + ", " + slot + ", " + slot + ", 2, 102, 'Event_Puzzle_Piece', 999)");
+        }
+      }
+      long nowMs = System.currentTimeMillis();
+      long enteredAt = nowMs - 45L * 60_000L;
+      Session hero = makeSession(CHAR_HERO, 2001L, "HeroAcc");
+      hero.setVillageEnteredAtMillisForTesting(enteredAt);
+      long goldBefore = readGold(db, CHAR_HERO);
+      Map<String, Object> fullBag = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+          new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+      check(intVal(fullBag, "Result") == 1, "0x1B0B full inventory rejected with Result=1");
+      check(readGold(db, CHAR_HERO) == goldBefore, "0x1B0B full inventory rolled back gold");
+      check(countParkingClaimRows(db) == 1, "0x1B0B full inventory left no new claim row");
+
+      // 验证迁移后账号级去重对 HeroAlt 与另一角色生效
+      Session alt = makeSession(CHAR_HERO_ALT, 2001L, "HeroAcc");
+      alt.setVillageEnteredAtMillisForTesting(enteredAt);
+      Map<String, Object> altClaim = P12WaveHandlers.applyBusinessLogic(
+          dao, alt, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+          new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+      check(intVal(altClaim, "Result") == 0, "0x1B0B post-migration claim succeeds");
+
+      // 清理 HeroMain 背包后，同账号当日仍被唯一索引拒绝
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM character_inventory WHERE character_id = " + CHAR_HERO);
+      }
+      Map<String, Object> heroDupAfterMigration = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+          new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY));
+      check(
+          intVal(heroDupAfterMigration, "Result") == 1,
+          "0x1B0B post-migration account unique index blocks second character on same day");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static int countParkingClaimRows(Database database) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_parking_village_claim'");
+        ResultSet rs = ps.executeQuery()) {
+      if (!rs.next() || rs.getInt(1) == 0) {
+        return 0;
+      }
+    }
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM p12_parking_village_claim");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static void verifyParkingClaimRow(
+      Database database, int characterId, long expectedAccountId, int minStayMinutes) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT account_id, stay_minutes FROM p12_parking_village_claim WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "parking claim row exists for " + characterId);
+        check(rs.getLong(1) == expectedAccountId, "parking claim row stored account_id");
+        check(rs.getInt(2) >= minStayMinutes, "parking claim row stored authoritative stay_minutes");
+      }
+    }
   }
 
   private static void verifyRecommendFriend0x6326(Database database) throws Exception {

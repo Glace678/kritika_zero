@@ -25,6 +25,7 @@ final class SessionVillagePose {
   private volatile boolean identityFrameSent;
   private volatile boolean enter151Pending;
   private volatile boolean villageEntry;
+  private volatile long villageEnteredAtMillis;
   private volatile boolean villageASent;
   private volatile boolean villageCSent;
   private volatile boolean hasTownTravelStamp;
@@ -154,7 +155,26 @@ final class SessionVillagePose {
   }
 
   void villageEntry(boolean inputVillageEntry) {
-    this.villageEntry = inputVillageEntry;
+    if (inputVillageEntry) {
+      if (!this.villageEntry) {
+        this.villageEnteredAtMillis = System.currentTimeMillis();
+        this.villageEntry = true;
+      }
+      return;
+    }
+    this.villageEntry = false;
+    this.villageEnteredAtMillis = 0L;
+  }
+
+  long villageEnteredAtMillis() {
+    return this.villageEnteredAtMillis;
+  }
+
+  void setVillageEnteredAtMillisForTesting(long enteredAtMillis) {
+    this.villageEnteredAtMillis = enteredAtMillis;
+    if (enteredAtMillis > 0L) {
+      this.villageEntry = true;
+    }
   }
 
   boolean villageASent() {
@@ -189,6 +209,7 @@ final class SessionVillagePose {
     this.identityFrameSent = false;
     this.enter151Pending = false;
     this.villageEntry = false;
+    this.villageEnteredAtMillis = 0L;
     this.villageASent = false;
     this.villageCSent = false;
     this.pendingVillageReturn = null;

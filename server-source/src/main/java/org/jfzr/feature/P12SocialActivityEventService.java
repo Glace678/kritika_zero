@@ -25,6 +25,8 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L073_EventRewardLedgerGuard;
+import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 
 /** Social and ranking activity event handlers for Wave 5 (0xD347, 0x69A9, 0x1B0B, 0x6326). */
@@ -37,6 +39,8 @@ public final class P12SocialActivityEventService {
   public static final String REWARD_ITEM_PARKING_VILLAGE = "Event_Bind_EnhanceStone";
   public static final String REWARD_ITEM_RECOMMEND_FRIEND = "Event_Bind_EnhanceStone";
   public static final long PARKING_VILLAGE_GOLD_REWARD = 600L;
+  public static final int MIN_PARKING_VILLAGE_STAY_MINUTES = 30;
+  public static final int MIN_PARKING_VILLAGE_LEVEL = 15;
   public static final long RECOMMEND_FRIEND_GOLD_REWARD = 1_000L;
   public static final int TOP_RANK_LIMIT = 10;
   public static final int NEAR_RANK_RADIUS = 2;
@@ -56,11 +60,16 @@ public final class P12SocialActivityEventService {
   private static final String DDL_PARKING_VILLAGE = """
       CREATE TABLE IF NOT EXISTS p12_parking_village_claim (
         character_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL DEFAULT 0,
         business_day TEXT NOT NULL,
         stay_minutes INTEGER NOT NULL DEFAULT 0 CHECK(stay_minutes >= 0),
         gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0),
         claimed_at INTEGER NOT NULL,
         PRIMARY KEY (character_id, business_day))""";
+
+  private static final String DDL_PARKING_VILLAGE_ACCOUNT_DAY_INDEX =
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_p12_parking_village_account_day "
+          + "ON p12_parking_village_claim(account_id, business_day) WHERE account_id > 0";
 
   private static final String DDL_RECOMMEND_FRIEND = """
       CREATE TABLE IF NOT EXISTS p12_recommend_friend (
@@ -88,6 +97,11 @@ public final class P12SocialActivityEventService {
     try (Statement statement = connection.createStatement()) {
       statement.execute(DDL_LEVEL_RESERVE);
       statement.execute(DDL_PARKING_VILLAGE);
+      if (!TradeModels.columnExists(connection, "p12_parking_village_claim", "account_id")) {
+        statement.execute(
+            "ALTER TABLE p12_parking_village_claim ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0");
+      }
+      statement.execute(DDL_PARKING_VILLAGE_ACCOUNT_DAY_INDEX);
       statement.execute(DDL_RECOMMEND_FRIEND);
     }
   }
@@ -110,6 +124,7 @@ public final class P12SocialActivityEventService {
   public static boolean handle(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -123,7 +138,7 @@ public final class P12SocialActivityEventService {
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_PARKING_VILLAGE) {
-      handleParkingVillage(stateDao, characterId, packet, overrides, nowMillis);
+      handleParkingVillage(stateDao, characterId, clientSession, packet, overrides, nowMillis);
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND) {
@@ -178,17 +193,27 @@ public final class P12SocialActivityEventService {
   static void handleParkingVillage(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       Packet packet,
       Map<String, Object> overrides,
       long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid parking village actor");
-    int stayMinutes = parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    SocialBody.require(
+        clientSession != null && clientSession.villageEntry(),
+        "parking village requires character in village");
+    int authoritativeStayMinutes =
+        L073_EventRewardLedgerGuard.computeAuthoritativeStayMinutes(
+            clientSession.villageEnteredAtMillis(),
+            nowMillis,
+            MIN_PARKING_VILLAGE_STAY_MINUTES);
     requireActive(stateDao, EVENT_KEY_PARKING_VILLAGE, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
     RewardSync sync = stateDao.runAtomic(
         true,
-        connection -> claimParkingVillageInTx(connection, characterId, businessDay, stayMinutes, nowMillis));
+        connection -> claimParkingVillageInTx(
+            connection, characterId, businessDay, authoritativeStayMinutes, nowMillis));
     overrides.put("Result", 0);
     applyStockSync(overrides, sync);
   }
@@ -319,16 +344,29 @@ public final class P12SocialActivityEventService {
   private static RewardSync claimParkingVillageInTx(
       Connection connection, int characterId, String businessDay, int stayMinutes, long nowMillis)
       throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(
+        connection,
+        EVENT_KEY_PARKING_VILLAGE,
+        P12EventConfigStore.monotonicNowMillis(nowMillis))) {
+      throw new BusinessRejectionException(
+          "social activity event not active: " + EVENT_KEY_PARKING_VILLAGE);
+    }
+    ActorRow actor = findCharacterById(connection, characterId);
+    SocialBody.require(
+        actor != null && actor.accountId() > 0L, "unknown parking village character");
+    SocialBody.require(
+        actor.level() >= MIN_PARKING_VILLAGE_LEVEL, "parking village level requirement not met");
     String insertSql =
         "INSERT OR IGNORE INTO p12_parking_village_claim "
-            + "(character_id, business_day, stay_minutes, gold_granted, claimed_at) "
-            + "VALUES (?, ?, ?, ?, ?)";
+            + "(character_id, account_id, business_day, stay_minutes, gold_granted, claimed_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?)";
     try (PreparedStatement stmt = connection.prepareStatement(insertSql)) {
       stmt.setInt(1, characterId);
-      stmt.setString(2, businessDay);
-      stmt.setInt(3, stayMinutes);
-      stmt.setLong(4, PARKING_VILLAGE_GOLD_REWARD);
-      stmt.setLong(5, nowMillis);
+      stmt.setLong(2, actor.accountId());
+      stmt.setString(3, businessDay);
+      stmt.setInt(4, stayMinutes);
+      stmt.setLong(5, PARKING_VILLAGE_GOLD_REWARD);
+      stmt.setLong(6, nowMillis);
       if (stmt.executeUpdate() != 1) {
         throw new BusinessRejectionException("parking village reward already claimed today");
       }
