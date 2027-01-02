@@ -135,8 +135,25 @@ public final class L099_SqliteRetryTxGuard {
   }
 
   /**
+   * 在独立有界退避写事务中预热账本 Schema，仅在事务提交成功后写入全局缓存，
+   * 供外部 {@link WriteTxn} 在开启事务前安全预热（切勿在已持写锁事务内调用）。
+   */
+  public static void ensureLedgerSchemaOnce(Database db) throws SQLException {
+    Objects.requireNonNull(db, "db");
+    if (INSTALLED_LEDGER_DBS.contains(normalizeKey(db))) {
+      return;
+    }
+    runWriteWithRetry(
+        db,
+        conn -> {
+          ensureLedgerSchemaOnce(db, conn);
+          return null;
+        });
+  }
+
+  /**
    * 按 {@code Database.file().toAbsolutePath().normalize()} 缓存账本 Schema 安装状态，
-   * 同一数据库文件生命周期仅执行一次 {@code LedgerSchema.install(conn)}。
+   * 仅在 DDL 已真正提交持久化后（托管写事务 {@code COMMIT} 成功或真实自动提交连接）才写入全局缓存。
    */
   public static void ensureLedgerSchemaOnce(Database db, Connection conn) throws SQLException {
     Objects.requireNonNull(db, "db");
@@ -151,8 +168,7 @@ public final class L099_SqliteRetryTxGuard {
         return;
       }
       invokeLedgerSchemaInstall(conn);
-      INSTALLED_LEDGER_DBS.add(key);
-      recordTentativeInstall(key);
+      recordSchemaInstallState(key, conn);
     }
   }
 
@@ -294,16 +310,52 @@ public final class L099_SqliteRetryTxGuard {
     } else {
       TENTATIVE_SCHEMA_KEYS.set(priorTentative);
     }
-    if (!committed && !currentTentative.isEmpty()) {
-      INSTALLED_LEDGER_DBS.removeAll(currentTentative);
+    if (committed && !currentTentative.isEmpty()) {
+      INSTALLED_LEDGER_DBS.addAll(currentTentative);
     }
   }
 
-  private static void recordTentativeInstall(Path key) {
+  private static void recordSchemaInstallState(Path key, Connection conn) throws SQLException {
     List<Path> current = TENTATIVE_SCHEMA_KEYS.get();
     if (current != null) {
-      current.add(key);
+      if (!current.contains(key)) {
+        current.add(key);
+      }
+      return;
     }
+    if (isCommittedAutoCommit(conn)) {
+      INSTALLED_LEDGER_DBS.add(key);
+    }
+  }
+
+  private static boolean isCommittedAutoCommit(Connection conn) throws SQLException {
+    if (!conn.getAutoCommit()) {
+      return false;
+    }
+    try (Statement statement = conn.createStatement()) {
+      if (!tryBeginProbeTransaction(statement)) {
+        return false;
+      }
+      statement.execute("ROLLBACK");
+      return true;
+    }
+  }
+
+  private static boolean tryBeginProbeTransaction(Statement statement) throws SQLException {
+    try {
+      statement.execute("BEGIN");
+      return true;
+    } catch (SQLException failure) {
+      if (isWithinTransactionError(failure)) {
+        return false;
+      }
+      throw failure;
+    }
+  }
+
+  private static boolean isWithinTransactionError(SQLException failure) {
+    String message = failure.getMessage();
+    return message != null && message.toLowerCase(Locale.ROOT).contains("within a transaction");
   }
 
   private static boolean shouldRetry(
