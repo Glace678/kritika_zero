@@ -69,10 +69,13 @@ public final class PartyMazeProgressStore {
     if (cached != null) {
       return Math.max(baseline, cached);
     }
-    int persisted = loadFromDatabase(characterId, baseline);
+    Integer persisted = loadFromDatabase(characterId, baseline);
+    if (persisted == null) {
+      return baseline;
+    }
     int resolved = Math.max(baseline, persisted);
-    cache.put(characterId, resolved);
-    return resolved;
+    int merged = cache.merge(characterId, resolved, Math::max);
+    return Math.max(baseline, merged);
   }
 
   public int recordClear(
@@ -87,12 +90,12 @@ public final class PartyMazeProgressStore {
     }
     int nextStep = ParallelMazeRules.nextUnlockedStep(maze, clearedStep, withinTimeLimit);
     int updated = Math.max(current, nextStep);
-    cache.merge(characterId, updated, Math::max);
-    persistStep(characterId, updated, nowMs);
-    return cache.getOrDefault(characterId, updated);
+    int merged = cache.merge(characterId, updated, Math::max);
+    persistStep(characterId, merged, nowMs);
+    return merged;
   }
 
-  private int loadFromDatabase(int characterId, int baseline) {
+  private Integer loadFromDatabase(int characterId, int baseline) {
     if (database == null) {
       return baseline;
     }
@@ -106,11 +109,12 @@ public final class PartyMazeProgressStore {
         if (rs.next()) {
           return Math.max(baseline, rs.getInt(1));
         }
+        return baseline;
       }
     } catch (SQLException | RuntimeException ex) {
       log.warn("[party-maze] progress lookup failed char={}: {}", characterId, ex.getMessage());
+      return null;
     }
-    return baseline;
   }
 
   private void persistStep(int characterId, int maxUnlockedStep, long nowMs) {
