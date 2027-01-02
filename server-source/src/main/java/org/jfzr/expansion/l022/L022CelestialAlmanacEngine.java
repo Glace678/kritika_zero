@@ -88,32 +88,39 @@ public final class L022CelestialAlmanacEngine {
   }
 
   public CelestialEvent resolveCelestialEvent(long epochMillis, double solarElevationDeg) {
-    LocalDate utcDate = Instant.ofEpochMilli(epochMillis).atOffset(ZoneOffset.UTC).toLocalDate();
-    MonthDay monthDay = MonthDay.from(utcDate);
-    if (isNightSky(solarElevationDeg)) {
-      CelestialEvent nocturnal = resolveNocturnalEvent(epochMillis, monthDay);
-      if (nocturnal != CelestialEvent.NONE) {
-        return nocturnal;
-      }
-    }
-    return resolveSeasonalSolarEvent(monthDay);
+    return resolveCelestialEventByNight(epochMillis, isNightSky(solarElevationDeg));
   }
 
   public Weather gateWeather(Weather rawWeather, long windowIndex, double solarElevationDeg) {
     Objects.requireNonNull(rawWeather, "rawWeather required");
-    if (rawWeather == Weather.AURORA && !isNightSky(solarElevationDeg)) {
-      return Math.floorMod(windowIndex, 2L) == 0L ? Weather.OVERCAST : Weather.SUNNY;
-    }
-    return rawWeather;
+    return gateWeatherByNight(rawWeather, windowIndex, isNightSky(solarElevationDeg));
   }
 
   L022ClampedAtmosphere sampleWindowAt(
       long windowIndex, long eventAnchorEpochMillis, long solarEpochMillis) {
     TownAtmosphere solarSample = clockService.sampleAt(solarEpochMillis);
+    return sampleWindowFromSolarSample(
+        windowIndex,
+        eventAnchorEpochMillis,
+        solarSample,
+        isNightSky(solarSample.solarElevationDeg()));
+  }
+
+  L022ClampedAtmosphere sampleWindowWithNightGate(
+      long windowIndex, long eventAnchorEpochMillis, long solarEpochMillis, boolean nightAllowed) {
+    TownAtmosphere solarSample = clockService.sampleAt(solarEpochMillis);
+    return sampleWindowFromSolarSample(
+        windowIndex, eventAnchorEpochMillis, solarSample, nightAllowed);
+  }
+
+  private L022ClampedAtmosphere sampleWindowFromSolarSample(
+      long windowIndex,
+      long eventAnchorEpochMillis,
+      TownAtmosphere solarSample,
+      boolean nightAllowed) {
     Weather rawWeather = clockService.weatherForWindow(windowIndex);
-    Weather gatedWeather = gateWeather(rawWeather, windowIndex, solarSample.solarElevationDeg());
-    CelestialEvent event =
-        resolveCelestialEvent(eventAnchorEpochMillis, solarSample.solarElevationDeg());
+    Weather gatedWeather = gateWeatherByNight(rawWeather, windowIndex, nightAllowed);
+    CelestialEvent event = resolveCelestialEventByNight(eventAnchorEpochMillis, nightAllowed);
     double daylight = daylightFactor(solarSample.gameHour());
     double wetness = gatedWeather.wetness + event.wetnessOffset();
     double ambientR = daylight * gatedWeather.tintR * event.tintScaleR();
@@ -128,6 +135,26 @@ public final class L022CelestialAlmanacEngine {
         ambientR,
         ambientG,
         ambientB);
+  }
+
+  private CelestialEvent resolveCelestialEventByNight(long epochMillis, boolean nightAllowed) {
+    LocalDate utcDate = Instant.ofEpochMilli(epochMillis).atOffset(ZoneOffset.UTC).toLocalDate();
+    MonthDay monthDay = MonthDay.from(utcDate);
+    if (nightAllowed) {
+      CelestialEvent nocturnal = resolveNocturnalEvent(epochMillis, monthDay);
+      if (nocturnal != CelestialEvent.NONE) {
+        return nocturnal;
+      }
+    }
+    return resolveSeasonalSolarEvent(monthDay);
+  }
+
+  private static Weather gateWeatherByNight(
+      Weather rawWeather, long windowIndex, boolean nightAllowed) {
+    if (rawWeather == Weather.AURORA && !nightAllowed) {
+      return Math.floorMod(windowIndex, 2L) == 0L ? Weather.OVERCAST : Weather.SUNNY;
+    }
+    return rawWeather;
   }
 
   private CelestialEvent resolveNocturnalEvent(long epochMillis, MonthDay monthDay) {

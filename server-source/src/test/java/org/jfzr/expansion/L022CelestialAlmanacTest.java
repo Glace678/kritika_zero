@@ -24,6 +24,9 @@ public final class L022CelestialAlmanacTest {
   private static final int WINDOWS_IN_2026 = 35_040; // 365 * 24 * 4
   private static final long WINDOW_MS = L022CelestialAlmanacEngine.WEATHER_WINDOW_MS;
   private static final double BOUNDARY_DELTA_LIMIT = 0.002;
+  private static final double TWILIGHT_STEP_DELTA_LIMIT = 0.015;
+  private static final long SECOND_MS = 1_000L;
+  private static final long DAYS_30_SECONDS = 30L * 86_400L;
 
   private L022CelestialAlmanacTest() {}
 
@@ -31,6 +34,7 @@ public final class L022CelestialAlmanacTest {
     verifyFullYear2026GatingAndDeterminism();
     verifyCrossTimezoneDeterminism();
     verifyBoundarySmoothInterpolation();
+    verifyMidWindowTwilightSmoothTransition();
     verifyClampedAtmosphereContract();
     System.out.println("L022_CELESTIAL_ALMANAC_TEST_PASSED");
   }
@@ -195,6 +199,127 @@ public final class L022CelestialAlmanacTest {
     check(L022SmoothAtmosphereBlender.smoothstep(-0.1) == 0.0, "smoothstep(-0.1) must be 0.0");
     check(L022SmoothAtmosphereBlender.smoothstep(0.5) == 0.5, "smoothstep(0.5) must be 0.5");
     check(L022SmoothAtmosphereBlender.smoothstep(1.2) == 1.0, "smoothstep(1.2) must be 1.0");
+  }
+
+  private static void verifyMidWindowTwilightSmoothTransition() {
+    L022SmoothAtmosphereBlender blender = new L022SmoothAtmosphereBlender();
+    long solsticeStartMs = Instant.parse("2026-12-21T09:50:00Z").toEpochMilli();
+    long solsticeEndMs = Instant.parse("2026-12-21T09:56:00Z").toEpochMilli();
+    double[] solsticeMax = scanTwilightRange(blender, solsticeStartMs, solsticeEndMs, "solstice");
+    check(solsticeMax[2] > 0.0, "Expected solstice probe to cross -6.0 deg twilight gate");
+
+    long scan30dStartMs = Instant.parse("2026-12-01T00:00:00Z").toEpochMilli();
+    double[] scan30dMax = verify30DayTwilightCrossings(blender, scan30dStartMs);
+    check(scan30dMax[2] >= 600.0, "Expected >= 600 twilight crossings in 30 days, got " + scan30dMax[2]);
+
+    verifyTwilightCrossTimezoneDeterminism(Instant.parse("2026-12-21T09:52:49Z").toEpochMilli());
+    System.out.printf(
+        "[PASS] Mid-window twilight smooth transition: solstice(maxWet=%.5f, maxRgb=%.5f), 30d(crossings=%.0f, maxWet=%.5f, maxRgb=%.5f)%n",
+        solsticeMax[0], solsticeMax[1], scan30dMax[2], scan30dMax[0], scan30dMax[1]);
+  }
+
+  private static double[] scanTwilightRange(
+      L022SmoothAtmosphereBlender blender, long startMs, long endMs, String label) {
+    L022ClampedAtmosphere prev = blender.sampleAt(startMs);
+    checkTwilightSampleContract(prev, label + "@" + startMs);
+    double maxWet = 0.0;
+    double maxRgb = 0.0;
+    int crossings = 0;
+
+    for (long ts = startMs + SECOND_MS; ts <= endMs; ts += SECOND_MS) {
+      L022ClampedAtmosphere cur = blender.sampleAt(ts);
+      checkTwilightSampleContract(cur, label + "@" + ts);
+      double dWet = Math.abs(cur.surfaceWetness() - prev.surfaceWetness());
+      double dRgb = maxRgbDelta(prev, cur);
+      maxWet = Math.max(maxWet, dWet);
+      maxRgb = Math.max(maxRgb, dRgb);
+      check(
+          dWet <= TWILIGHT_STEP_DELTA_LIMIT,
+          label + " 1s dWet exceeded 0.015 at " + Instant.ofEpochMilli(ts) + ": " + dWet);
+      check(
+          dRgb <= TWILIGHT_STEP_DELTA_LIMIT,
+          label + " 1s dRgb exceeded 0.015 at " + Instant.ofEpochMilli(ts) + ": " + dRgb);
+      if (crossedTwilightGate(prev.solarElevationDeg(), cur.solarElevationDeg())) {
+        crossings++;
+      }
+      prev = cur;
+    }
+    return new double[] {maxWet, maxRgb, crossings};
+  }
+
+  private static double[] verify30DayTwilightCrossings(
+      L022SmoothAtmosphereBlender blender, long startMs) {
+    double maxWet = 0.0;
+    double maxRgb = 0.0;
+    int crossings = 0;
+    L022ClampedAtmosphere prev = blender.sampleAt(startMs);
+    checkTwilightSampleContract(prev, "30d@0");
+
+    for (long sec = 1L; sec <= DAYS_30_SECONDS; sec++) {
+      long ts = startMs + sec * SECOND_MS;
+      L022ClampedAtmosphere cur = blender.sampleAt(ts);
+      boolean inTwilightBand =
+          isNearTwilightBand(prev.solarElevationDeg()) || isNearTwilightBand(cur.solarElevationDeg());
+      if (inTwilightBand) {
+        checkTwilightSampleContract(cur, "30d@" + sec);
+        double dWet = Math.abs(cur.surfaceWetness() - prev.surfaceWetness());
+        double dRgb = maxRgbDelta(prev, cur);
+        maxWet = Math.max(maxWet, dWet);
+        maxRgb = Math.max(maxRgb, dRgb);
+        check(
+            dWet <= TWILIGHT_STEP_DELTA_LIMIT,
+            "30d twilight 1s dWet exceeded 0.015 at " + Instant.ofEpochMilli(ts) + ": " + dWet);
+        check(
+            dRgb <= TWILIGHT_STEP_DELTA_LIMIT,
+            "30d twilight 1s dRgb exceeded 0.015 at " + Instant.ofEpochMilli(ts) + ": " + dRgb);
+      }
+      if (crossedTwilightGate(prev.solarElevationDeg(), cur.solarElevationDeg())) {
+        crossings++;
+      }
+      prev = cur;
+    }
+    return new double[] {maxWet, maxRgb, crossings};
+  }
+
+  private static void verifyTwilightCrossTimezoneDeterminism(long probeMs) {
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+      L022ClampedAtmosphere baseline = new L022SmoothAtmosphereBlender().sampleAt(probeMs);
+      for (String tzId : new String[] {"Asia/Shanghai", "America/New_York", "Pacific/Auckland"}) {
+        TimeZone.setDefault(TimeZone.getTimeZone(tzId));
+        L022ClampedAtmosphere actual = new L022SmoothAtmosphereBlender().sampleAt(probeMs);
+        check(baseline.equals(actual), "Twilight timezone " + tzId + " diverged: " + actual);
+      }
+    } finally {
+      TimeZone.setDefault(original);
+    }
+  }
+
+  private static void checkTwilightSampleContract(L022ClampedAtmosphere atmo, String context) {
+    checkInBounds(atmo, context);
+    if (atmo.solarElevationDeg() > L022CelestialAlmanacEngine.NIGHT_SOLAR_ELEVATION_MAX_DEG) {
+      check(atmo.weather() != Weather.AURORA, context + " leaked daytime AURORA");
+      check(!atmo.celestialEvent().isNightOnly(), context + " leaked daytime nightOnly event");
+    }
+  }
+
+  private static boolean isNearTwilightBand(double elevationDeg) {
+    return elevationDeg >= L022SmoothAtmosphereBlender.TWILIGHT_BLEND_MIN_ELEVATION_DEG - 1.0
+        && elevationDeg <= L022SmoothAtmosphereBlender.TWILIGHT_BLEND_MAX_ELEVATION_DEG + 1.0;
+  }
+
+  private static boolean crossedTwilightGate(double prevElevationDeg, double curElevationDeg) {
+    double gate = L022CelestialAlmanacEngine.NIGHT_SOLAR_ELEVATION_MAX_DEG;
+    return (prevElevationDeg <= gate && curElevationDeg > gate)
+        || (prevElevationDeg > gate && curElevationDeg <= gate);
+  }
+
+  private static double maxRgbDelta(L022ClampedAtmosphere a, L022ClampedAtmosphere b) {
+    double dR = Math.abs(b.ambientR() - a.ambientR());
+    double dG = Math.abs(b.ambientG() - a.ambientG());
+    double dB = Math.abs(b.ambientB() - a.ambientB());
+    return Math.max(dR, Math.max(dG, dB));
   }
 
   private static void verifyClampedAtmosphereContract() {
