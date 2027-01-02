@@ -55,14 +55,27 @@ public interface Convex {
 
         @Override
         public Vec3 support(Vec3 direction) {
-            Vec3 endpoint = start;
-            if (end.minus(start).dot(direction) > 0) {
-                endpoint = end;
+            if (direction.maxAbsComponent() == 0) {
+                return start;
             }
-            if (thickness == 0 || direction.maxAbsComponent() == 0) {
+            Vec3 unit = direction.normalized();
+            double dot;
+            if (Math.max(start.maxAbsComponent(), end.maxAbsComponent()) < 1.0) {
+                double dx = end.x() - start.x();
+                double dy = end.y() - start.y();
+                double dz = end.z() - start.z();
+                dot = (dx * unit.x() + dy * unit.y()) + dz * unit.z();
+            } else {
+                double hx = end.x() * 0.5 - start.x() * 0.5;
+                double hy = end.y() * 0.5 - start.y() * 0.5;
+                double hz = end.z() * 0.5 - start.z() * 0.5;
+                dot = ((hx * 0.25) * unit.x() + (hy * 0.25) * unit.y()) + (hz * 0.25) * unit.z();
+            }
+            Vec3 endpoint = dot > 0 ? end : start;
+            if (thickness == 0) {
                 return endpoint;
             }
-            return endpoint.plus(direction.normalized().times(thickness));
+            return endpoint.plus(unit.times(thickness));
         }
 
         @Override

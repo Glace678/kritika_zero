@@ -26,6 +26,7 @@ public final class L038Vec3SimplexScaleTest {
         testI05GjkSubnormalLine();
         testDegenerateSubnormalEdgeOnUnitScale();
         testConvexRadiiAndStaticScene();
+        testLargeOppositeEndpointCapsuleSupport();
         testZeroAndNonFiniteGuards();
         testOrdinaryScaleBitExactParity();
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
@@ -133,6 +134,51 @@ public final class L038Vec3SimplexScaleTest {
         Vec3 supportPoint = tinyCapsule.support(new Vec3(3e-200, 4e-200, 0));
         assertRelativeNear(supportPoint.x(), 0.6 * tiny, 1e-14, "Capsule.support tiny dir x");
         assertRelativeNear(supportPoint.y(), 0.8 * tiny, 1e-14, "Capsule.support tiny dir y");
+    }
+
+    private static void testLargeOppositeEndpointCapsuleSupport() {
+        Vec3 start = new Vec3(-1e308, 0, 0);
+        Vec3 end = new Vec3(1e308, 0, 0);
+        Convex.Capsule capsule = new Convex.Capsule(start, end, 1.0);
+
+        Vec3 posX = capsule.support(Vec3.X);
+        assertBitExact(posX.x(), 1e308, "large capsule support +X x");
+        assertBitExact(posX.y(), 0.0, "large capsule support +X y");
+        assertBitExact(posX.z(), 0.0, "large capsule support +X z");
+
+        Vec3 negX = capsule.support(new Vec3(-1, 0, 0));
+        assertBitExact(negX.x(), -1e308, "large capsule support -X x");
+        assertBitExact(negX.y(), 0.0, "large capsule support -X y");
+        assertBitExact(negX.z(), 0.0, "large capsule support -X z");
+
+        double invSqrt3 = 1.0 / Math.sqrt(3.0);
+        Vec3 diag = capsule.support(new Vec3(1e300, 1e300, 1e300));
+        assertBitExact(diag.x(), 1e308, "large capsule support diag x");
+        assertNear(diag.y(), invSqrt3, 1e-14, "large capsule support diag y");
+        assertNear(diag.z(), invSqrt3, 1e-14, "large capsule support diag z");
+
+        Vec3 zero = capsule.support(Vec3.ZERO);
+        assertBitExact(zero.x(), start.x(), "large capsule support ZERO x");
+        assertBitExact(zero.y(), start.y(), "large capsule support ZERO y");
+        assertBitExact(zero.z(), start.z(), "large capsule support ZERO z");
+
+        Vec3 maxNeg = new Vec3(-Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE);
+        Vec3 maxPos = new Vec3(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE);
+        Convex.Capsule maxCapsule = new Convex.Capsule(maxNeg, maxPos, 0.0);
+        Vec3 maxDiagPos = maxCapsule.support(new Vec3(1e300, 1e300, 1e300));
+        assertBitExact(maxDiagPos.x(), Double.MAX_VALUE, "MAX_VALUE capsule support +diag x");
+        assertBitExact(maxDiagPos.y(), Double.MAX_VALUE, "MAX_VALUE capsule support +diag y");
+        assertBitExact(maxDiagPos.z(), Double.MAX_VALUE, "MAX_VALUE capsule support +diag z");
+        Vec3 maxDiagNeg = maxCapsule.support(new Vec3(-1e300, -1e300, -1e300));
+        assertBitExact(maxDiagNeg.x(), -Double.MAX_VALUE, "MAX_VALUE capsule support -diag x");
+        assertBitExact(maxDiagNeg.y(), -Double.MAX_VALUE, "MAX_VALUE capsule support -diag y");
+        assertBitExact(maxDiagNeg.z(), -Double.MAX_VALUE, "MAX_VALUE capsule support -diag z");
+
+        Convex.Capsule subnormalCapsule = new Convex.Capsule(Vec3.ZERO, new Vec3(Double.MIN_VALUE, 0, 0), 0.0);
+        Vec3 subPos = subnormalCapsule.support(Vec3.X);
+        assertBitExact(subPos.x(), Double.MIN_VALUE, "subnormal capsule support +X x");
+        Vec3 subNeg = subnormalCapsule.support(new Vec3(-1, 0, 0));
+        assertBitExact(subNeg.x(), 0.0, "subnormal capsule support -X x");
     }
 
     private static void testZeroAndNonFiniteGuards() {
