@@ -78,9 +78,18 @@ def synthesize_s2c_payload(schema: S2cSchema, overrides: Optional[Dict[str, Any]
     return b"".join(chunks)
 
 
-def wrap_frame(opcode: int, body: bytes, stream_hash: int = 0x55E0) -> bytes:
+def wrap_frame(
+    opcode: int,
+    body: bytes,
+    stream_hash: int = 0x55E0,
+    allow_overflow: bool = False,
+) -> bytes:
     """Wrap an S2C body with the 6-byte FrameCodec header."""
     total_len = HEADER_LEN + len(body)
+    if total_len > MAX_FRAME_U16 and not allow_overflow:
+        raise ValueError(
+            f"Frame total length {total_len} exceeds MAX_FRAME_U16 ({MAX_FRAME_U16})"
+        )
     return struct.pack("<HHH", total_len & 0xFFFF, stream_hash & 0xFFFF, opcode & 0xFFFF) + body
 
 
@@ -118,7 +127,10 @@ def mutate_type_width_drift(schema: S2cSchema, drift_field_index: int) -> bytes:
     return b"".join(chunks)
 
 
-def parse_frame_header(raw: bytes) -> Tuple[Optional[Dict[str, Any]], bytes, Optional[Dict[str, Any]]]:
+def parse_frame_header(
+    raw: bytes,
+    expected_opcode: Optional[int] = None,
+) -> Tuple[Optional[Dict[str, Any]], bytes, Optional[Dict[str, Any]]]:
     """Validate 6-byte FrameCodec header and return (header_info, body, error_issue)."""
     if len(raw) < HEADER_LEN:
         err = _issue("FRAME_TRUNCATED", -1, "$frame_header", "frame", 0, len(raw), ">=6", len(raw))
@@ -138,6 +150,18 @@ def parse_frame_header(raw: bytes) -> Tuple[Optional[Dict[str, Any]], bytes, Opt
     if stream_hash not in KNOWN_STREAM_HASHES:
         err = _issue("UNKNOWN_STREAM_HASH", -1, "$frame_header", "u16", 2, 4, "0x55E0|0x73DE|0xFCAA", f"0x{stream_hash:04X}")
         return header, raw[HEADER_LEN:], err
+    if expected_opcode is not None and opcode != expected_opcode:
+        err = _issue(
+            "FRAME_OPCODE_MISMATCH",
+            -1,
+            "$frame_header",
+            "u16",
+            4,
+            6,
+            f"0x{expected_opcode:04X}",
+            f"0x{opcode:04X}",
+        )
+        return header, raw[HEADER_LEN:], err
     return header, raw[HEADER_LEN:], None
 
 
@@ -152,13 +176,16 @@ def diff_s2c_binary(
     body = raw_bytes
     base_offset = 0
     if framed:
-        header_info, body, frame_err = parse_frame_header(raw_bytes)
+        header_info, body, frame_err = parse_frame_header(raw_bytes, expected_opcode=schema.opcode)
         base_offset = HEADER_LEN
         if frame_err is not None:
             issues.append(frame_err)
-    offset_table, field_issues, cursor = _walk_fields(schema.fields, body, base_offset)
+    offset_table, field_issues, cursor, stop_reason = _walk_fields(schema.fields, body, base_offset)
     issues.extend(field_issues)
-    if not field_issues and cursor < len(body):
+    partial_verified = stop_reason is not None
+    unparsed_bytes = len(body) - cursor if partial_verified else 0
+    notes = [stop_reason] if stop_reason is not None else []
+    if not field_issues and not partial_verified and cursor < len(body):
         issues.append(
             _issue(
                 "TRAILING_BYTES",
@@ -176,6 +203,10 @@ def diff_s2c_binary(
         "opcode_hex": f"0x{schema.opcode:04X}",
         "message_name": schema.message_name,
         "ok": len(issues) == 0,
+        "partial_verified": partial_verified,
+        "stop_reason": stop_reason,
+        "unparsed_bytes": unparsed_bytes,
+        "notes": notes,
         "body_length": len(body),
         "consumed_bytes": cursor,
         "frame_header": header_info,
@@ -189,10 +220,11 @@ def _walk_fields(
     fields: Tuple[FieldSpec, ...],
     body: bytes,
     base_offset: int,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, Optional[str]]:
     table: List[Dict[str, Any]] = []
     issues: List[Dict[str, Any]] = []
     cursor = 0
+    stop_reason: Optional[str] = None
     for field in fields:
         entry, next_cursor, err = _decode_one_field(field, body, cursor, base_offset)
         table.append(entry)
@@ -200,7 +232,13 @@ def _walk_fields(
             issues.append(err)
             break
         cursor = next_cursor
-    return table, issues, cursor
+        if entry["status"] == "PARTIAL_BOUNDARY":
+            stop_reason = (
+                f"Stopped at non-empty {field.field_type} field '{field.name}' "
+                f"(count={entry['value']}, offset={entry['offset_end']})"
+            )
+            break
+    return table, issues, cursor, stop_reason
 
 
 def _decode_one_field(
@@ -305,7 +343,22 @@ def _decode_tagged(
     if field.field_type == "date_time":
         val = struct.unpack_from("<Q", body, cursor + 4)[0]
     elif field.field_type in ("array", "map"):
-        val = struct.unpack_from("<I", body, cursor + 4)[0]
+        count = struct.unpack_from("<I", body, cursor + 4)[0]
+        if count > 0:
+            if end == len(body):
+                err = _issue(
+                    "CONTAINER_TRUNCATED",
+                    field.index,
+                    field.name,
+                    field.field_type,
+                    base + cursor,
+                    base + end,
+                    f"count={count} payload bytes > 0",
+                    0,
+                )
+                return _entry(field, base + cursor, base + end, count, "TRUNCATED"), end, err
+            return _entry(field, base + cursor, base + end, count, "PARTIAL_BOUNDARY"), end, None
+        val = count
     return _entry(field, base + cursor, base + end, val, "OK"), end, None
 
 

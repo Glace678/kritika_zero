@@ -167,7 +167,12 @@ def format_heatmap_summary(report: Dict[str, Any]) -> str:
         lines.append(f"  - [{entry['max_severity']}] {entry['category']}: {entry['count']}")
     binary_diff = report.get("binary_diff")
     if binary_diff is not None:
-        status = "OK" if binary_diff["ok"] else f"MISMATCH({binary_diff['first_mismatch']['reason']})"
+        if binary_diff["ok"] and binary_diff.get("partial_verified"):
+            status = f"PARTIAL_OK(unparsed={binary_diff.get('unparsed_bytes', 0)}B)"
+        elif binary_diff["ok"]:
+            status = "OK"
+        else:
+            status = f"MISMATCH({binary_diff['first_mismatch']['reason']})"
         lines.append(
             f"Binary diff op={binary_diff['opcode_hex']} ({binary_diff['message_name']}): "
             f"{status} fields={len(binary_diff['fields'])} bytes={binary_diff['body_length']}"
