@@ -734,13 +734,38 @@ public final class StarEngraveServiceRegression {
       check(queryGold(db, CHAR_A) == 20000L, "expired piece mat gold unchanged");
       check(queryRowStack(db, 61001L) == 5, "expired piece mat stack untouched");
 
-      // Add unexpired piece material stack alongside expired stack -> consumes only unexpired stack.
+      // Add future time-limited piece material stack -> still rejected with zero writes.
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
                 + "(61003, 1001, 2, 2, 'TEST_STAR_PIECE_MAT', 4, 0, datetime('now', '+1 day'))");
+      }
+      Map<String, Object> timedPiece = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 0)),
+          timedPiece);
+      check(Integer.valueOf(1).equals(timedPiece.get("Result")), "限时星纹碎片材料必须返回 Result=1");
+      check(Boolean.FALSE.equals(timedPiece.get("IsMakeSuccess")), "限时星纹碎片材料 IsMakeSuccess=false");
+      check(queryGold(db, CHAR_A) == 20000L, "限时星纹碎片材料被拒后金币零消耗");
+      check(queryRowStack(db, 61001L) == 5 && queryRowStack(db, 61003L) == 4,
+          "限时与过期星纹碎片材料均未消耗");
+      try (Connection conn = db.open()) {
+        check(countRows(conn, "p12_item_star_engrave") == 0, "限时星纹碎片被拒后主表零写入");
+        check(countRows(conn, "p12_item_star_engrave_pieces") == 0, "限时星纹碎片被拒后碎片表零写入");
+      }
+
+      // Add permanent piece material stacks (NULL & blank) alongside expired/timed -> consumes only permanent stacks.
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(61005, 1001, 2, 3, 'TEST_STAR_PIECE_MAT', 2, 0, NULL),"
+                + "(61006, 1001, 2, 4, 'TEST_STAR_PIECE_MAT', 2, 0, '  ')");
       }
       for (int slot = 0; slot < 2; slot++) {
         Map<String, Object> ok = new LinkedHashMap<>();
@@ -749,10 +774,12 @@ public final class StarEngraveServiceRegression {
             new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
                 StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, slot)),
             ok);
-        check(Integer.valueOf(0).equals(ok.get("Result")), "mixed stack makePiece slot " + slot + " succeeds");
+        check(Integer.valueOf(0).equals(ok.get("Result")), "永久星纹碎片材料对照 slot " + slot + " 成功");
       }
-      check(queryRowStack(db, 61001L) == 5, "expired piece mat still untouched after mixed consumption");
-      check(queryRowStack(db, 61003L) == 0, "unexpired piece mat consumed cleanly");
+      check(queryRowStack(db, 61001L) == 5 && queryRowStack(db, 61003L) == 4,
+          "混合堆叠消耗后过期与限时星纹碎片材料仍保持原数量");
+      check(queryRowStack(db, 61005L) == 0 && queryRowStack(db, 61006L) == 0,
+          "永久星纹碎片材料(NULL/空串)正常耗尽");
 
       // LevelUp with only expired levelUp material -> rejected & untouched.
       long goldBeforeUp = queryGold(db, CHAR_A);
@@ -766,13 +793,34 @@ public final class StarEngraveServiceRegression {
       check(queryGold(db, CHAR_A) == goldBeforeUp, "expired levelUp mat gold unchanged");
       check(queryRowStack(db, 61002L) == 5, "expired levelUp mat stack untouched");
 
-      // Add unexpired levelUp mat alongside expired stack -> succeeds and leaves expired untouched.
+      // Add future time-limited levelUp material -> still rejected & star_level unchanged.
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
-                + "(61004, 1001, 2, 3, 'TEST_STAR_UP_MAT', 4, 0, datetime('now', '+1 day'))");
+                + "(61004, 1001, 2, 5, 'TEST_STAR_UP_MAT', 4, 0, datetime('now', '+1 day'))");
+      }
+      Map<String, Object> timedUp = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)),
+          timedUp);
+      check(Integer.valueOf(1).equals(timedUp.get("Result")), "限时星纹升星材料必须返回 Result=1");
+      check(queryGold(db, CHAR_A) == goldBeforeUp, "限时星纹升星材料被拒后金币零消耗");
+      check(queryRowStack(db, 61002L) == 5 && queryRowStack(db, 61004L) == 4,
+          "限时与过期星纹升星材料均未消耗");
+      check(StarEngraveService.loadStarEngraveData(dao, CHAR_A, GEAR_A_ID).level() == 0,
+          "限时星纹升星被拒后 star_level 保持为 0");
+
+      // Add permanent levelUp material alongside expired/timed -> succeeds and leaves expired/timed untouched.
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(61007, 1001, 2, 6, 'TEST_STAR_UP_MAT', 4, 0, '')");
       }
       Map<String, Object> validUp = new LinkedHashMap<>();
       StarEngraveService.levelUp(
@@ -780,9 +828,12 @@ public final class StarEngraveServiceRegression {
           new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
               StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)),
           validUp);
-      check(Integer.valueOf(0).equals(validUp.get("Result")), "mixed stack levelUp succeeds");
-      check(queryRowStack(db, 61002L) == 5, "expired levelUp mat untouched after mixed levelUp");
-      check(queryRowStack(db, 61004L) == 1, "unexpired levelUp mat deducted by 3");
+      check(Integer.valueOf(0).equals(validUp.get("Result")), "永久星纹升星材料对照成功");
+      check(queryRowStack(db, 61002L) == 5 && queryRowStack(db, 61004L) == 4,
+          "混合升星后过期与限时材料均未消耗");
+      check(queryRowStack(db, 61007L) == 1, "永久星纹升星材料正常扣除 3 个");
+      check(StarEngraveService.loadStarEngraveData(dao, CHAR_A, GEAR_A_ID).level() == 1,
+          "永久星纹升星后 star_level 升级为 1");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();

@@ -269,6 +269,13 @@ public final class ReforgeDiceService {
     return " AND (expire_time IS NULL OR trim(expire_time) = '' OR datetime(expire_time) > datetime('now'))";
   }
 
+  private static String permanentMaterialClause(Connection connection) throws SQLException {
+    if (!StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND COALESCE(trim(expire_time), '') = ''";
+  }
+
   private static TargetDice readSingleTargetDice(PreparedStatement query) throws SQLException {
     try (ResultSet rows = query.executeQuery()) {
       if (!rows.next()) {
@@ -348,7 +355,7 @@ public final class ReforgeDiceService {
     String sql =
         "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? AND stack_count > 0"
-            + unexpiredClause(connection)
+            + permanentMaterialClause(connection)
             + " ORDER BY slot_index ASC, id ASC";
     List<MaterialStack> stacks = new ArrayList<>();
     try (PreparedStatement query = connection.prepareStatement(sql)) {
