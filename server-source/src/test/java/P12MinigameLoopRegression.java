@@ -58,6 +58,7 @@ public final class P12MinigameLoopRegression {
       verifyCase5MetadataStackMergeAndGold(tempDir.resolve("case5-meta-gold.db"), tempDir.resolve("resources-gold"));
       System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, resourceDir.toString());
       verifyCase6QuizTtlAndOnlineTownAliveGate(tempDir.resolve("case6-ttl-gate.db"));
+      verifyCase7ExpiredItemRejection(tempDir.resolve("case7-expired.db"));
       System.out.println("{\"minigameLoopAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       restoreProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, previousDir);
@@ -437,6 +438,78 @@ public final class P12MinigameLoopRegression {
         "Case6b(" + label + "): gated requests must not mutate inventory");
   }
 
+  private static void verifyCase7ExpiredItemRejection(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
+      try {
+        seedExpireTimeStockDatabase(db);
+        Session session = makeSession(CHAR_ID);
+
+        // 7a) Expired slot token (slot 0) and malformed expire_time token (slot 2) must be rejected.
+        Map<String, Object> expiredSlot =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+        check(intField(expiredSlot, "ValidateResult") != 0 && intField(expiredSlot, "Result") != 0,
+            "Case7a: expired slot token must be rejected by 0x5D04");
+        check(countSlotStack(db, CHAR_ID, 0) == 3, "Case7a: expired slot token stack must remain 3");
+
+        Map<String, Object> malformedSlot =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 2));
+        check(intField(malformedSlot, "ValidateResult") != 0 && intField(malformedSlot, "Result") != 0,
+            "Case7a: malformed expire_time slot token must fail closed on 0x5D04");
+        check(countSlotStack(db, CHAR_ID, 2) == 2, "Case7a: malformed expire_time token stack must remain 2");
+        check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 0 && queryGold(db, CHAR_ID) == 50000L,
+            "Case7a: rejected expired/malformed tokens must grant no reward or gold");
+
+        // 7b) Expired quiz box (slot 1) must be rejected with no session created and no deduction.
+        Map<String, Object> expiredBox =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+        check(intField(expiredBox, "Result") != 0
+                && "".equals(expiredBox.get("QuizId"))
+                && Boolean.FALSE.equals(expiredBox.get("IsJackpot")),
+            "Case7b: expired quiz box must be rejected by 0x9869");
+        check(countSlotStack(db, CHAR_ID, 1) == 2, "Case7b: expired quiz box stack must remain 2");
+        check(queryQuizStatus(db, CHAR_ID) == null, "Case7b: expired quiz box must not create p12_quiz_session");
+        check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 0 && queryGold(db, CHAR_ID) == 50000L,
+            "Case7b: expired quiz box must grant no reward or gold");
+
+        // 7c) Unexpired (slot 3), empty-string (slot 5), and NULL (slot 6) tokens must still succeed.
+        assertValidSlotPlay(db, engine, session, 3, 2, 2, "future expire_time");
+        assertValidSlotPlay(db, engine, session, 5, 1, 4, "empty expire_time");
+        assertValidSlotPlay(db, engine, session, 6, 1, 6, "null expire_time");
+
+        // 7d) Unexpired quiz box (slot 4) must still open normally.
+        Map<String, Object> validBox =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 4));
+        check(intField(validBox, "Result") == 0 && QUIZ_ID.equals(validBox.get("QuizId")),
+            "Case7d: unexpired quiz box must succeed on 0x9869");
+        check(countSlotStack(db, CHAR_ID, 4) == 1, "Case7d: unexpired quiz box stack deducted 2 -> 1");
+        check("OPEN".equals(queryQuizStatus(db, CHAR_ID)), "Case7d: unexpired quiz box creates OPEN session");
+        check(engine.errors() == 0L, "Case7: shared WAL engine errors must be 0");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void assertValidSlotPlay(
+      Database db,
+      SqliteWriteBatchEngine engine,
+      Session session,
+      int slotIndex,
+      int expectedRemaining,
+      int expectedRewardTotal,
+      String label)
+      throws Exception {
+    Map<String, Object> reply =
+        dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, slotIndex));
+    check(intField(reply, "ValidateResult") == 0 && intField(reply, "Result") == 0,
+        "Case7c(" + label + "): valid slot token must succeed on 0x5D04");
+    check(countSlotStack(db, CHAR_ID, slotIndex) == expectedRemaining,
+        "Case7c(" + label + "): token stack must deduct to " + expectedRemaining);
+    check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == expectedRewardTotal,
+        "Case7c(" + label + "): reward total must reach " + expectedRewardTotal);
+  }
+
   private static void writeTestExternalSdbXmls(Path resourceDir) throws Exception {
     Path dbDir = resourceDir.resolve("Common/Database");
     Files.writeString(
@@ -604,6 +677,46 @@ public final class P12MinigameLoopRegression {
     }
   }
 
+  private static void seedExpireTimeStockDatabase(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, name TEXT NOT NULL DEFAULT 'Hero', "
+              + "level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+              + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0, "
+              + "grade TEXT NOT NULL DEFAULT 'COMMON', durability REAL NOT NULL DEFAULT 100.0, "
+              + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0, "
+              + "tab INTEGER NOT NULL DEFAULT 0, expire_time TEXT)");
+      st.execute("INSERT INTO game_character(id, name, level, gold, dia) VALUES (" + CHAR_ID + ", 'MiniHero', 60, 50000, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 1, 0, 1001, '" + SLOT_TOKEN_ID + "', 3, 0, 0, datetime('now', '-1 hour'))");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 2, 1, 1002, '" + QUIZ_BOX_ID + "', 2, 0, 0, datetime('now', '-1 hour'))");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 3, 2, 1003, '" + SLOT_TOKEN_ID + "', 2, 0, 0, 'not-a-date')");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 4, 3, 1004, '" + SLOT_TOKEN_ID + "', 3, 0, 0, datetime('now', '+1 day'))");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 5, 4, 1005, '" + QUIZ_BOX_ID + "', 2, 0, 0, datetime('now', '+1 day'))");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 6, 5, 1006, '" + SLOT_TOKEN_ID + "', 2, 0, 0, '')");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+              + "VALUES (" + CHAR_ID + ", 7, 6, 1007, '" + SLOT_TOKEN_ID + "', 2, 0, 0, NULL)");
+    }
+  }
+
   private static void fillRemainingSlots(Database db, int charId, int fromSlot, int limit) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps =
@@ -704,6 +817,19 @@ public final class P12MinigameLoopRegression {
                 "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory WHERE character_id = ? AND item_id = ? AND equipped = 0")) {
       ps.setInt(1, charId);
       ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countSlotStack(Database db, int charId, int slotIndex) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory WHERE character_id = ? AND slot_index = ? AND equipped = 0")) {
+      ps.setInt(1, charId);
+      ps.setInt(2, slotIndex);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
