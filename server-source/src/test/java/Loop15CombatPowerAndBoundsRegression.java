@@ -27,6 +27,7 @@ public final class Loop15CombatPowerAndBoundsRegression {
     Path tempDir = Files.createTempDirectory("loop15-cp-bounds-");
     try {
       testAuthoritativeCombatPowerContract(tempDir);
+      testClassInfoColumnAndPrimaryStatusNormalization(tempDir);
       testStatusItemProjectionPanelAttackPowerGuards(tempDir);
       testInventoryStatusSourceNonFiniteXmlFilter();
       System.out.println("ALL PASS: Loop15CombatPowerAndBoundsRegression");
@@ -76,6 +77,125 @@ public final class Loop15CombatPowerAndBoundsRegression {
           "missing required setting key must reject calculateAuthoritative");
     }
     System.out.println("PASS: StageCombatPowerCalculator authoritative contract");
+  }
+
+  private static void testClassInfoColumnAndPrimaryStatusNormalization(Path tempDir)
+      throws Exception {
+    Map<String, Double> stats = sampleStats();
+
+    // (b1) NULL, empty, spaces, and tab/newline BaseStatusId must trigger fallback and reject authoritative
+    String[] blankSqlLiterals = {"NULL", "''", "'   '", "char(9) || ' ' || char(10)"};
+    for (int i = 0; i < blankSqlLiterals.length; i++) {
+      try (Database db = new Database(tempDir.resolve("blank-status-" + i + ".db").toString())) {
+        seedFullCombatPowerTables(db);
+        exec(db, "DELETE FROM ClassInfo");
+        exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', " + blankSqlLiterals[i] + ")");
+        var calc = new StageCombatPowerCalculator(db);
+        var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+        check(
+            breakdown.usedFallback(),
+            "blank BaseStatusId (" + blankSqlLiterals[i] + ") must report usedFallback=true");
+        check(
+            breakdown.primaryStatusId().isEmpty(),
+            "blank BaseStatusId must produce empty primaryStatusId, got: " + breakdown.primaryStatusId());
+        float degraded = calc.calculate("WARRIOR", 70, stats);
+        check(
+            Math.abs(degraded - 26550.0F) < 0.01F,
+            "blank BaseStatusId degraded calculate() expected 26550.0, got " + degraded);
+        expectIllegalState(
+            () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
+            "blank_base_status_id:WARRIOR",
+            "blank BaseStatusId must reject calculateAuthoritative");
+      }
+    }
+
+    // (b2) Trimmed BaseStatusId (' Strength ' and '\tStrength\n') and duplicate rows with leading NULL
+    try (Database db = new Database(tempDir.resolve("trimmed-status.db").toString())) {
+      seedFullCombatPowerTables(db);
+      exec(db, "UPDATE ClassInfo SET BaseStatusId = ' Strength ' WHERE Id = 'WARRIOR'");
+      var calc = new StageCombatPowerCalculator(db);
+      var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(!breakdown.usedFallback(), "padded BaseStatusId must trim and set usedFallback=false");
+      check(
+          "Strength".equals(breakdown.primaryStatusId()),
+          "padded BaseStatusId must normalize to Strength, got: " + breakdown.primaryStatusId());
+      float power = calc.calculateAuthoritative("WARRIOR", 70, stats);
+      check(Math.abs(power - 31860.0F) < 0.01F, "expected 31860.0 for padded BaseStatusId, got " + power);
+
+      exec(db, "UPDATE ClassInfo SET BaseStatusId = char(9) || 'Strength' || char(10) WHERE Id = 'WARRIOR'");
+      var tabBreakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(!tabBreakdown.usedFallback(), "tab/newline BaseStatusId must trim and set usedFallback=false");
+      check(
+          "Strength".equals(tabBreakdown.primaryStatusId()),
+          "tab/newline BaseStatusId must normalize to Strength, got: " + tabBreakdown.primaryStatusId());
+      float tabPower = calc.calculateAuthoritative("WARRIOR", 70, stats);
+      check(Math.abs(tabPower - 31860.0F) < 0.01F, "expected 31860.0 for tab/newline BaseStatusId, got " + tabPower);
+
+      exec(db, "DELETE FROM ClassInfo");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', NULL), (2, 'WARRIOR', 'Strength')");
+      var dupBreakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(!dupBreakdown.usedFallback(), "duplicate row with valid second row must set usedFallback=false");
+      check(
+          "Strength".equals(dupBreakdown.primaryStatusId()),
+          "duplicate row must resolve Strength, got: " + dupBreakdown.primaryStatusId());
+      float dupPower = calc.calculateAuthoritative("WARRIOR", 70, stats);
+      check(Math.abs(dupPower - 31860.0F) < 0.01F, "expected 31860.0 for duplicate rows, got " + dupPower);
+
+      exec(db, "DELETE FROM ClassInfo");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength'), (2, 'WARRIOR', 'Agility')");
+      var orderedBreakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(
+          !orderedBreakdown.usedFallback() && "Strength".equals(orderedBreakdown.primaryStatusId()),
+          "duplicate valid rows must preserve ORDER BY row_id, got: " + orderedBreakdown.primaryStatusId());
+    }
+
+    // (b3) ClassInfo missing BaseStatusId (or Id+BaseStatusId): calculate() degrades safely, calculateAuthoritative() rejects
+    try (Database db = new Database(tempDir.resolve("missing-base-col.db").toString())) {
+      seedFullCombatPowerTables(db);
+      exec(db, "DROP TABLE ClassInfo");
+      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT)");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR')");
+      var calc = new StageCombatPowerCalculator(db);
+      var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(breakdown.usedFallback(), "missing BaseStatusId column must report usedFallback=true");
+      float degraded = calc.calculate("WARRIOR", 70, stats);
+      check(
+          Math.abs(degraded - 26550.0F) < 0.01F,
+          "missing BaseStatusId column degraded calculate() expected 26550.0, got " + degraded);
+      expectIllegalState(
+          () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
+          "missing_columns:ClassInfo:BaseStatusId",
+          "missing BaseStatusId column must reject calculateAuthoritative");
+
+      exec(db, "DROP TABLE ClassInfo");
+      exec(db, "CREATE TABLE ClassInfo(row_id INT, OtherCol TEXT)");
+      expectIllegalState(
+          () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
+          "missing_columns:ClassInfo:Id,BaseStatusId",
+          "missing Id and BaseStatusId columns must report fixed order");
+    }
+
+    // (b4) ClassInfo without row_id column (both table and view): calculate() and calculateAuthoritative() succeed
+    try (Database db = new Database(tempDir.resolve("no-rowid-col.db").toString())) {
+      seedFullCombatPowerTables(db);
+      exec(db, "DROP TABLE ClassInfo");
+      exec(db, "CREATE TABLE ClassInfo(Id TEXT PRIMARY KEY, BaseStatusId TEXT) WITHOUT ROWID");
+      exec(db, "INSERT INTO ClassInfo VALUES('WARRIOR', 'Strength')");
+      var calc = new StageCombatPowerCalculator(db);
+      var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(!breakdown.usedFallback(), "ClassInfo without row_id must set usedFallback=false");
+      float nonAuth = calc.calculate("WARRIOR", 70, stats);
+      float auth = calc.calculateAuthoritative("WARRIOR", 70, stats);
+      check(Math.abs(nonAuth - 31860.0F) < 0.01F, "expected 31860.0 without row_id, got " + nonAuth);
+      check(Math.abs(auth - 31860.0F) < 0.01F, "expected authoritative 31860.0 without row_id, got " + auth);
+
+      exec(db, "DROP TABLE ClassInfo");
+      exec(db, "CREATE VIEW ClassInfo AS SELECT 'WARRIOR' AS Id, 'Strength' AS BaseStatusId");
+      float viewAuth = calc.calculateAuthoritative("WARRIOR", 70, stats);
+      check(Math.abs(viewAuth - 31860.0F) < 0.01F, "expected authoritative 31860.0 for view, got " + viewAuth);
+    }
+
+    System.out.println("PASS: StageCombatPowerCalculator ClassInfo column & primary status normalization");
   }
 
   private static void testStatusItemProjectionPanelAttackPowerGuards(Path tempDir)
