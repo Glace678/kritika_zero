@@ -16,6 +16,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.redteam.guards.L077_AuctionCancelExpiryGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -487,18 +488,17 @@ public final class Phase9Auction {
     if (sellerId <= 0L || listingId <= 0L) {
       throw new IllegalArgumentException("Invalid auction cancellation");
     }
-    return TradeModels.runImmediate(db, conn -> executeCancel(conn, sellerId, listingId));
+    return TradeModels.runImmediate(db, conn -> executeCancel(conn, sellerId, listingId, nowSec));
   }
 
   static Listing executeCancel(
-      Connection conn, long sellerId, long listingId) throws Exception {
+      Connection conn, long sellerId, long listingId, long nowSec) throws Exception {
     ensureSchema(conn);
     Listing listing = loadListing(conn, listingId);
     require("ACTIVE".equals(listing.status()) && listing.sellerId() == sellerId
         && listing.currentBidderId() == 0L);
-    require(exec(conn,
-        "UPDATE auction_listings SET status='CANCELLED' WHERE listing_id=? AND status='ACTIVE' AND current_bidder_id=0",
-        listingId) == 1);
+    L077_AuctionCancelExpiryGuard.requireWithinCancelWindow(nowSec, listing.expiresAt());
+    L077_AuctionCancelExpiryGuard.assertAtomicCancelUnexpired(conn, listingId, sellerId, nowSec);
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
     try {
