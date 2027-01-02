@@ -18,7 +18,16 @@ final class EquipmentIdentificationValues {
   private static final Set<String> ARMOR_PARTS =
       Set.of("HEAD", "UPPER", "LOWER", "HAND", "FOOT", "BACK", "WAIST", "SHOULDER");
   private static final Set<String> ACCESSORY_PARTS =
-      Set.of("NECKLACE", "EARRING", "RING", "BRACELET", "BELT");
+      Set.of(
+          "NECKLACE",
+          "EARRING",
+          "RING",
+          "BRACELET",
+          "BELT",
+          "NECK",
+          "EAR",
+          "FINGER",
+          "BELTACC");
   private static final Set<String> AVATAR_EXTRA_PARTS =
       Set.of("WING", "BADGE", "WAPPEN", "EYE", "FACE", "HAIR");
   static final String CATALYST_EFFECTS =
@@ -298,11 +307,20 @@ final class EquipmentIdentificationValues {
     return false;
   }
 
+  static boolean isAccessoryPart(String rawPart) {
+    return ACCESSORY_PARTS.contains(trimOrEmpty(rawPart).toUpperCase(Locale.ROOT));
+  }
+
   private static boolean matchesSingleType(String type, String normPart, String normCat) {
     if (type.isEmpty()) {
       return false;
     }
-    if ("ALL".equals(type) || type.equals(normPart) || (!normCat.isEmpty() && type.equals(normCat))) {
+    if ("ALL".equals(type)
+        || type.equals(normPart)
+        || (!normPart.isEmpty()
+            && EnchantSdbResolver.canonicalPart(type)
+                .equals(EnchantSdbResolver.canonicalPart(normPart)))
+        || (!normCat.isEmpty() && type.equals(normCat))) {
       return true;
     }
     return switch (type) {
