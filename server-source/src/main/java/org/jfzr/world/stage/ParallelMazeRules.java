@@ -288,8 +288,13 @@ public record ParallelMazeRules(
 
     /**
      * 无状态静态抽样兼容入口，不追踪当前扇区、已访问集合或 Boss 单次进入锁定。
-     * 单局运行期必须通过 {@link #openSession()} 获取有状态 {@link RouteSession} 推进路线。
+     * 严禁在单局运行态继续使用无状态抽样，调用方必须通过 {@link #openSession()} 获取有状态
+     * {@link RouteSession}，并通过 {@link RouteSession#next(int, RandomGenerator)} 或
+     * {@link RouteSession#select(int, String, RandomGenerator)} 推进路线。
+     *
+     * @deprecated 仅保留历史兼容，单局运行期必须改用 {@link #openSession()}。
      */
+    @Deprecated(forRemoval = false)
     public StageGraph.Sector next(int confirmedPoints, RandomGenerator random) {
       if (confirmedPoints < 0) {
         throw new IllegalArgumentException("Negative maze points");
@@ -331,6 +336,10 @@ public record ParallelMazeRules(
       this.route = Objects.requireNonNull(route, "route");
     }
 
+    public Route route() {
+      return route;
+    }
+
     public StageGraph.Sector currentSector() {
       return currentSector;
     }
@@ -341,6 +350,10 @@ public record ParallelMazeRules(
 
     public boolean bossEntered() {
       return bossEntered;
+    }
+
+    public boolean canEnterBoss(int confirmedPoints) {
+      return confirmedPoints >= 0 && !bossEntered && confirmedPoints >= route.maze().openingPoints();
     }
 
     public StageGraph.Sector next(int confirmedPoints, RandomGenerator random) {
@@ -362,12 +375,61 @@ public record ParallelMazeRules(
       return selected;
     }
 
+    /**
+     * 有状态显式选房或随机推进：当 {@code chosenSectorId} 为空/空白时回退至 {@link #next(int, RandomGenerator)}；
+     * 非空时校验 Boss 门槛、Boss 单次进入锁、多候选防连续自环与合法扇区集合，并同步更新会话状态。
+     */
+    public StageGraph.Sector select(
+        int confirmedPoints, String chosenSectorId, RandomGenerator random) {
+      if (confirmedPoints < 0) {
+        throw new IllegalArgumentException("Negative maze points");
+      }
+      if (bossEntered) {
+        throw new IllegalStateException("Parallel maze boss sector already entered");
+      }
+      if (chosenSectorId == null || chosenSectorId.isBlank()) {
+        return next(confirmedPoints, random);
+      }
+      if (route.boss().id().equals(chosenSectorId)) {
+        if (confirmedPoints < route.maze().openingPoints()) {
+          throw new IllegalStateException("Parallel maze boss sector is not unlocked yet");
+        }
+        bossEntered = true;
+        currentSector = route.boss();
+        return route.boss();
+      }
+      StageGraph.Sector chosen = findChoiceSector(chosenSectorId);
+      if (chosen == null) {
+        throw new IllegalArgumentException("Unknown maze sector: " + chosenSectorId);
+      }
+      if (route.choices().size() >= 2
+          && currentSector != null
+          && currentSector.id().equals(chosen.id())) {
+        throw new IllegalStateException("Cannot re-enter current maze sector: " + chosen.id());
+      }
+      currentSector = chosen;
+      visitedSectorIds.add(chosen.id());
+      return chosen;
+    }
+
+    private StageGraph.Sector findChoiceSector(String sectorId) {
+      for (StageGraph.Sector candidate : route.choices()) {
+        if (candidate.id().equals(sectorId)) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+
     private StageGraph.Sector selectNormalSector(RandomGenerator random) {
       List<StageGraph.Sector> unvisited = route.choices().stream()
           .filter(sector -> !visitedSectorIds.contains(sector.id()))
           .toList();
       if (!unvisited.isEmpty()) {
         return unvisited.get(random.nextInt(unvisited.size()));
+      }
+      if (route.choices().size() == 1) {
+        return route.choices().get(0);
       }
       String currentId = currentSector == null ? null : currentSector.id();
       List<StageGraph.Sector> fallback = route.choices().stream()
