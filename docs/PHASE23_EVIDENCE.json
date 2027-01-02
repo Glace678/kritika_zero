@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP106",
+  "checkpoint": "CP107",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T18:15:08.596718+00:00",
+  "utc": "2027-01-02T18:37:39.171411+00:00",
   "parents": {
-    "kritika_zero": "1868ed391a916e9df7f911c1938a9e34a593ccd5",
-    "kritika123": "f2e34bfb3000738ce551f894aadef3b220438ce5"
+    "kritika_zero": "7ac9b18aae163c86f3426e34b966dd26627a8900",
+    "kritika123": "addfffbd1f91d8070982ae0e87a0b78ed3944d31"
   },
   "previous_index": {
-    "server_commit": "1868ed391a916e9df7f911c1938a9e34a593ccd5",
+    "server_commit": "7ac9b18aae163c86f3426e34b966dd26627a8900",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "0ad761054f57a8c4a46a965afd1da6a404940d0c6b53616e1411312175b9c724"
+    "sha256": "007c6cbdd5e0ed339d41ec7a118ecf97bed3e5cae018ad134598a7a9df52814f"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,12 +19,12 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Share only exact repeated ordinary QA assertions; validate all compiled symbols, genuine game regressions, case-specific independent market input identity and real SBF4 binary storage candidates. Keep the new six-arm cohort separate.",
+  "scope": "Verify complete new-file publication and same-name retries on NTFS using the real economic report paths. Track genuine normally selected M12 sessions and private pending branch domain refactors separately from accepted behavior.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP106 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP107 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "1868ed391a916e9df7f911c1938a9e34a593ccd5",
+      "source_tree": "7ac9b18aae163c86f3426e34b966dd26627a8900",
       "groups": {
         "main": {
           "files": 1997,
@@ -42,9 +42,406 @@
         }
       }
     },
-    "change_since_frozen_CP105": {
+    "change_since_frozen_CP106": {
       "main": 0,
-      "test": -124
+      "test": 0
+    },
+    "Safe_economy_publication": {
+      "start": "2027-01-02T18:20:53.827206+00:00",
+      "accepted": true,
+      "files": {
+        "server": {
+          "tools/win22_market_inputs.py": "81efc540aa665187c7b7b88bba995df379cdcb4cf36fb5a7cf76ac744d690bf1"
+        },
+        "client": {
+          "tools/common/p18_economy_page.py": "9e7c32d5b669994c8b803e3d7408671278b4fa87d1490b97809f98a05bde8311",
+          "tools/tests_p19/economy_ledger.py": "3119bdef6daee4bf27f24e6f5ee25515b23df22efabce808b5e6271d4d7a518e"
+        }
+      },
+      "predecessor": {
+        "decision": "f8e3f7a3b8cad44a108e8456c55aa1cc52507d4b21b92ea069206f03b767a76f",
+        "genuine_error": "ModuleNotFoundError(\"No module named 'economy_inputs'\")",
+        "completed_write_cases": 12,
+        "live_cli_horizons": [
+          "365",
+          "730"
+        ]
+      },
+      "scope": "Do not rerun the completed and proven three AB pairs or mean that the original G24 gate passed. Verify frozen exact outputs, then re-execute only the final existing 365/730 chart test with the same module directory as its ordinary script entry.",
+      "existing_365_730_chart_contract": "passed; normal, actual malformed Unicode, absent destination, same-name retry and no-clobber for both horizons",
+      "transfer_unchanged_raw": true,
+      "physical_report_cases": [
+        {
+          "round": 1,
+          "side": "A",
+          "format": "html",
+          "final_bytes_after_encoding_failure": 0,
+          "same_name_retry": "blocked",
+          "normal_bytes_sha": "242dd017ec7d6f385a672f7319f2ccb1ae170933ad7767e28d514712e211bf9e",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 1,
+          "side": "A",
+          "format": "json",
+          "final_bytes_after_encoding_failure": 162,
+          "same_name_retry": "blocked",
+          "normal_bytes_sha": "0aaff628be28855d36b62c55569ffa62e86e1101736742f16bf595d2dd5420f4",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 1,
+          "side": "B",
+          "format": "html",
+          "final_bytes_after_encoding_failure": null,
+          "same_name_retry": "complete-identical",
+          "normal_bytes_sha": "242dd017ec7d6f385a672f7319f2ccb1ae170933ad7767e28d514712e211bf9e",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 1,
+          "side": "B",
+          "format": "json",
+          "final_bytes_after_encoding_failure": null,
+          "same_name_retry": "complete-identical",
+          "normal_bytes_sha": "0aaff628be28855d36b62c55569ffa62e86e1101736742f16bf595d2dd5420f4",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 2,
+          "side": "B",
+          "format": "html",
+          "final_bytes_after_encoding_failure": null,
+          "same_name_retry": "complete-identical",
+          "normal_bytes_sha": "242dd017ec7d6f385a672f7319f2ccb1ae170933ad7767e28d514712e211bf9e",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 2,
+          "side": "B",
+          "format": "json",
+          "final_bytes_after_encoding_failure": null,
+          "same_name_retry": "complete-identical",
+          "normal_bytes_sha": "0aaff628be28855d36b62c55569ffa62e86e1101736742f16bf595d2dd5420f4",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 2,
+          "side": "A",
+          "format": "html",
+          "final_bytes_after_encoding_failure": 0,
+          "same_name_retry": "blocked",
+          "normal_bytes_sha": "242dd017ec7d6f385a672f7319f2ccb1ae170933ad7767e28d514712e211bf9e",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 2,
+          "side": "A",
+          "format": "json",
+          "final_bytes_after_encoding_failure": 162,
+          "same_name_retry": "blocked",
+          "normal_bytes_sha": "0aaff628be28855d36b62c55569ffa62e86e1101736742f16bf595d2dd5420f4",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 3,
+          "side": "A",
+          "format": "html",
+          "final_bytes_after_encoding_failure": 0,
+          "same_name_retry": "blocked",
+          "normal_bytes_sha": "242dd017ec7d6f385a672f7319f2ccb1ae170933ad7767e28d514712e211bf9e",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 3,
+          "side": "A",
+          "format": "json",
+          "final_bytes_after_encoding_failure": 162,
+          "same_name_retry": "blocked",
+          "normal_bytes_sha": "0aaff628be28855d36b62c55569ffa62e86e1101736742f16bf595d2dd5420f4",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 3,
+          "side": "B",
+          "format": "html",
+          "final_bytes_after_encoding_failure": null,
+          "same_name_retry": "complete-identical",
+          "normal_bytes_sha": "242dd017ec7d6f385a672f7319f2ccb1ae170933ad7767e28d514712e211bf9e",
+          "no_existing_file_changed": true
+        },
+        {
+          "round": 3,
+          "side": "B",
+          "format": "json",
+          "final_bytes_after_encoding_failure": null,
+          "same_name_retry": "complete-identical",
+          "normal_bytes_sha": "0aaff628be28855d36b62c55569ffa62e86e1101736742f16bf595d2dd5420f4",
+          "no_existing_file_changed": true
+        }
+      ],
+      "real_unified_command_unchanged_synthetic_outputs": {
+        "365": {
+          "fixture_SHA": "32c52e77320f5b90c6e43a982b69fa57db7f06058af7753f4b81b4681b454b99",
+          "A": {
+            "output_SHA": "98652f5c4db418999dc76271574cad8a39d4029106e18346854dc419ea7ac5d5",
+            "output_bytes": 46930,
+            "normal_query_result_SHA": "4b3765b57d47680ead17b585926479114798bb94612d3c12ff4852a0fe087cde",
+            "days": 365,
+            "scope": "纯合成市场；无原版经济改动"
+          },
+          "B": {
+            "output_SHA": "98652f5c4db418999dc76271574cad8a39d4029106e18346854dc419ea7ac5d5",
+            "output_bytes": 46930,
+            "normal_query_result_SHA": "4b3765b57d47680ead17b585926479114798bb94612d3c12ff4852a0fe087cde",
+            "days": 365,
+            "scope": "纯合成市场；无原版经济改动"
+          }
+        },
+        "730": {
+          "fixture_SHA": "fa7bebcfc2da53f606f73a642a1cece8c77abcf0eb36bede8529c4f40b3d7ac7",
+          "A": {
+            "output_SHA": "8a9188962b6a3b8ec45ff62952d01b40fb1e14d295e408ddff43524d10db567d",
+            "output_bytes": 91704,
+            "normal_query_result_SHA": "24d3be2eeca1774e5a0230be52765c449199f7227d66c3a8df12ad2a0a14923d",
+            "days": 730,
+            "scope": "纯合成市场；无原版经济改动"
+          },
+          "B": {
+            "output_SHA": "8a9188962b6a3b8ec45ff62952d01b40fb1e14d295e408ddff43524d10db567d",
+            "output_bytes": 91704,
+            "normal_query_result_SHA": "24d3be2eeca1774e5a0230be52765c449199f7227d66c3a8df12ad2a0a14923d",
+            "days": 730,
+            "scope": "纯合成市场；无原版经济改动"
+          }
+        }
+      },
+      "end": "2027-01-02T18:20:54.394276+00:00"
+    },
+    "Reviews_awaiting_natural_RSS_release": {
+      "PvP_online_score": {
+        "plan_sha": "eeb300730ce9c2703df7837cffe06363d3294f008aa9325437a713d580cf1e05",
+        "status": "private proposal not deployed or accepted; larger JVM tests held outside ongoing natural RSS",
+        "files": {
+          "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": {
+            "before": "4662e86175cac1d7e572e45e69ba09d1f06d7666b04b8d8d6583a525864a5889",
+            "private_candidate": "155d26129fb9de3e395a616681cb8da11700d4a273f528dbf51ae6acde51b4ad",
+            "physical_before": 1193,
+            "physical_after": 1156
+          },
+          "server-source/src/test/java/org/jfzr/pvp/PvpRewardChannelTrialTeamRegression.java": {
+            "before": "07ff33c99899b743cf091d03c42515b1be6cf684da3dbcbd5b7ea5a410c605cb",
+            "private_candidate": "bc87089d81944927a7afca31fc4cea12cce5d656a3c32401d5623d1abd59e5dd",
+            "physical_before": 351,
+            "physical_after": 364
+          }
+        },
+        "frozen_counter_old_effective": null,
+        "private_result": null
+      },
+      "PvP_domains": {
+        "plan_sha": "3b5c6be12971b3798a0f35d4515656068dbf40cc3ee1cea731df720015cfbbf7",
+        "status": "private proposal not deployed or accepted; larger JVM tests held outside ongoing natural RSS",
+        "files": {
+          "server-source/src/main/java/org/jfzr/pvp/PvpMatchmakingStore.java": {
+            "selected_candidate_sha": "90e0ce4329435ceb0febc15c5972d69dadebf5474c8b34621efdda9bdaba1d95",
+            "original_branch_sha": "7c411ceead5dcbee68f804f0e1038efa6dadb7749b25a156d69bcabfdd5fc0d7",
+            "old_lines": 165,
+            "candidate_lines": 209
+          },
+          "server-source/src/main/java/org/jfzr/pvp/PvpRoundFlow.java": {
+            "selected_candidate_sha": "4f9a979cc78339820c2dd654e95e5de40248832b9acb549dd467808cf6e9ee38",
+            "original_branch_sha": null,
+            "old_lines": 0,
+            "candidate_lines": 122
+          },
+          "server-source/src/main/java/org/jfzr/pvp/PvpDuelSettlement.java": {
+            "selected_candidate_sha": "c174d981831e4b581229d65d4ea0821337dda7acba359faaa0eaa1e557504dca",
+            "original_branch_sha": null,
+            "old_lines": 0,
+            "candidate_lines": 123
+          },
+          "server-source/src/main/java/org/jfzr/pvp/PvpRoomDeparture.java": {
+            "selected_candidate_sha": "bb4e2d3b3564851cd2ff12e15081f501622ef1098e93c839adcaa01ff0987475",
+            "original_branch_sha": null,
+            "old_lines": 0,
+            "candidate_lines": 91
+          },
+          "server-source/src/main/java/org/jfzr/pvp/PvpCombatScoring.java": {
+            "selected_candidate_sha": "1bf9a33cbc7bd31ec270399ed7977108b461dabcecdec234ed5f9de36d750fe1",
+            "original_branch_sha": null,
+            "old_lines": 0,
+            "candidate_lines": 88
+          },
+          "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": {
+            "selected_candidate_sha": "886c37a7f329db66a6e8f7f88720bcc660e826099a14a69ed849eb8d870a0b93",
+            "original_branch_sha": "4662e86175cac1d7e572e45e69ba09d1f06d7666b04b8d8d6583a525864a5889",
+            "old_lines": 1193,
+            "candidate_lines": 749
+          }
+        },
+        "frozen_counter_old_effective": null,
+        "private_result": null
+      },
+      "enchant_domains": {
+        "plan_sha": "77ce4ecaeece3d01175a5b2c735993c321d9e31bfa74bb92701a180c6290bd97",
+        "status": "private proposal not deployed or accepted; larger JVM tests held outside ongoing natural RSS",
+        "files": {
+          "server-source/src/main/java/org/jfzr/economy/EnchantSlotLookup.java": {
+            "candidate_sha256": "fbc65ff80dcb757cec02e8b9179ba180ce33f4ea3f51f7ddb17bd6e26d62121a",
+            "old_sha256": null,
+            "old_physical": 0,
+            "new_physical": 97,
+            "new_effective": 87
+          },
+          "server-source/src/main/java/org/jfzr/economy/EnchantTargetRules.java": {
+            "candidate_sha256": "9816618f92b4af8bbd07f778c36ee925dcca27b642c77c707eb471df0b0e7b3e",
+            "old_sha256": null,
+            "old_physical": 0,
+            "new_physical": 111,
+            "new_effective": 101
+          },
+          "server-source/src/main/java/org/jfzr/economy/EnchantSlotStore.java": {
+            "candidate_sha256": "0a2f606ce186ddc28e4945c642ef5a48102c3d650a6d65555d4dbe085f333d09",
+            "old_sha256": null,
+            "old_physical": 0,
+            "new_physical": 134,
+            "new_effective": 120
+          },
+          "server-source/src/main/java/org/jfzr/economy/EnchantService.java": {
+            "candidate_sha256": "c13ba4fda5f17acd4448559b9eca44d2c1fec39378d55acef66ef46852bdd5d6",
+            "old_sha256": "ee93a0335d347bb35a674a117e1a6cd94b0aa537cb9139466d5ca2af3dd1f817",
+            "old_physical": 707,
+            "new_physical": 399,
+            "new_effective": 354
+          }
+        },
+        "frozen_counter_old_effective": 646,
+        "private_result": null
+      }
+    },
+    "Fresh_M12_separate_cohort": {
+      "latest_small_event": {
+        "number": 107,
+        "utc": "2027-01-02T18:37:22.034927+00:00",
+        "status": "measuring",
+        "trial_count": 2,
+        "pair": 1,
+        "side": "B",
+        "selected": 0,
+        "recorded": {
+          "natural_empty": 14,
+          "natural_ten": 0,
+          "retained_samples": 0
+        },
+        "ordinary_stop": null,
+        "persisted": null,
+        "natural_empty": {
+          "seconds": 130.0,
+          "verified_clock": [],
+          "utc": "2027-01-02T18:37:22.033386+00:00",
+          "rss_bytes": 226447360,
+          "private_bytes": 156860416,
+          "cpu_s": [
+            9.1875,
+            1.640625
+          ]
+        }
+      },
+      "events_indexed": 107,
+      "actual_ten_roles_frozen": {
+        "complete": true,
+        "scope": "Only fresh synthetic actors through official registration, sign-in, ticket and real create-role entry, separated naturally on loopback. No actual player passwords or edits to rate limits.",
+        "step": "ten normally enrolled unique owners and roles; normal shutdown",
+        "start": "2027-01-02T17:44:18.597483+00:00",
+        "done": 10,
+        "pacing_seconds": 130,
+        "role_ids": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "updated": "2027-01-02T18:06:05.454512+00:00",
+        "end": "2027-01-02T18:07:43.797450+00:00"
+      },
+      "last_stable_full_snapshot_file": "cp105-verified-m12/events/arm-00092.json",
+      "complete": false
+    },
+    "Evidence_actual_location_and_sample": {
+      "observed_at": "2027-01-02T18:37:31.752187+00:00",
+      "volume_root": "D:/",
+      "validation_root": "D:\\KritikaWork\\p23-validation",
+      "available_bytes": 99482824704,
+      "CP106_recovery_sha256": "8da03db8110e4f5421d5f03ca7f25ecfff382cae2751281f1a6eef02a2555cca",
+      "targeted_artifact_check_only": {
+        "cp106-test-bytecode-witness/decision.json": {
+          "existed": true,
+          "expected": "f6d4240d39375850b33ac8fd3e25c5fee652a916483df55079c1b01ac3b08ae6",
+          "observed_sha256": "f6d4240d39375850b33ac8fd3e25c5fee652a916483df55079c1b01ac3b08ae6"
+        },
+        "cp106-economy-input-pair/decision.json": {
+          "existed": true,
+          "expected": "715c6a26299919ffff0b58281183a00aa0f296fa94d5acc1eff0d08df546b4ad",
+          "observed_sha256": "715c6a26299919ffff0b58281183a00aa0f296fa94d5acc1eff0d08df546b4ad"
+        },
+        "cp106-sbf4-index-storage/decision.json": {
+          "existed": true,
+          "expected": "6efaa9a7ae28c983dd3076e53bf4ea8c72f75ea3f87790464bc49e84a58b8634",
+          "observed_sha256": "6efaa9a7ae28c983dd3076e53bf4ea8c72f75ea3f87790464bc49e84a58b8634"
+        },
+        "cp106-sbf4-index-storage/layout-census.json": {
+          "existed": true,
+          "expected": "fb800b3b5666eab0f1ebd6f889860f57575a53b054fdbc263c248fd2dab2e659",
+          "observed_sha256": "fb800b3b5666eab0f1ebd6f889860f57575a53b054fdbc263c248fd2dab2e659"
+        },
+        "cp105-verified-m12/authorization.json": {
+          "existed": true,
+          "expected": "a0b0e061f8e5eb3dcd89cc8d0ce2dd82411c7cc13fa7f33bd33e716d10411394",
+          "observed_sha256": "a0b0e061f8e5eb3dcd89cc8d0ce2dd82411c7cc13fa7f33bd33e716d10411394"
+        },
+        "D:\\KritikaWork\\p23-validation\\checkpoints\\CP106\\kritika_zero-CP106.bundle": {
+          "existed": true,
+          "expected": "17ea4186c477f4cd3459d08c657571f02e2b71252382360cf37f9bd2a714c82a",
+          "observed_sha256": "17ea4186c477f4cd3459d08c657571f02e2b71252382360cf37f9bd2a714c82a"
+        },
+        "D:\\KritikaWork\\p23-validation\\checkpoints\\CP106\\kritika123-CP106.bundle": {
+          "existed": true,
+          "expected": "b452bce2fa3b9f1a2bfc0eb26ce14313ac97747250b0dbe0acbefbbff0fe197a",
+          "observed_sha256": "b452bce2fa3b9f1a2bfc0eb26ce14313ac97747250b0dbe0acbefbbff0fe197a"
+        }
+      },
+      "historical_missing_originals_not_recounted": true,
+      "cause_not_attributed": true
+    },
+    "M12_existing_six_arm": {
+      "medians_MiB": {
+        "A": {
+          "empty_summary": 142.125,
+          "ten_summary": 144.73046875
+        },
+        "B": {
+          "empty_summary": 137.5625,
+          "ten_summary": 119.203125
+        }
+      },
+      "all_candidate_windows_at_most_180": false,
+      "old_generation_slope_observable": false,
+      "frozen_refs": {
+        "A": "c76e293b7c4418ee9f28afb345869eede2877633",
+        "B": "ae4ec23c49710ffc381704d16de762bce865f80d"
+      },
+      "jar_sha": {
+        "A": "4b5e622d56baac1e94d753429684d0cb927c6e498572531d1641a56258c794bd",
+        "B": "0b4722f297ea5fe2eb6f4fe2e866a6b59433dbc70a781408d30daed72f8cd522"
+      },
+      "end": "2027-01-02T11:22:08.645365+00:00"
     },
     "M05_existing_ordinary_tests": {
       "begin": "2027-01-02T18:01:06.221057+00:00",
@@ -221,334 +618,6 @@
       "note": "No suite or assertion removed; only duplicate private implementation moved to the already-existing shared helper. Source count unchanged. No claim of M05 global threshold.",
       "end": "2027-01-02T18:01:28.976804+00:00"
     },
-    "G24_input_provenance": {
-      "start": "2027-01-02T18:04:35.945373+00:00",
-      "files": {
-        "server": {
-          "tools/win22_market_inputs.py": "8a0ffc001b964dd925f1de7659d464e381c1d232e1364981c0348c7fa9c91e62"
-        },
-        "client": {
-          "tools/common/p20_economy_sources.py": "3735a797427e9a035824f5a4985ddc8c90bd57864e0aab24b7bf520ce6224a17"
-        }
-      },
-      "accepted": true,
-      "scope": "Provenance/argument-order functional checks only, no trade prices or 365/730 CPI. Fixtures copied to private verification are test inputs, not independent contact/source versions.",
-      "functional": {
-        "distinct_fixture_six_unchanged": {
-          "PriceTable.lua": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
-          "GetPrice.lua": "b905c188a6a452c084316f48816bc7d90d022029e91abead68b010d9abbc3533",
-          "GetDisassembleFee.lua": "b67c250440df07dd238c648784ade77e088469b140a371c2aa824782c93442b6",
-          "GetDisassembleOutputId.lua": "328a58cf922b71e46ed7d5776c52afb339aeb8086be2a9460d49475f277b610a",
-          "Enhance.lua": "3184fade371b5d5c6f48a4f85076955d7a772553a871f9ce9fbee442cbd6a830",
-          "HowMuchGold.lua": "ce9b6e934e65f11189344717f84e1856d50d65660b25dac40faa90b07622bdd8"
-        },
-        "actual_runtime_alias_rejection": "Original and comparison point to the same physical formula: PriceTable.lua, GetPrice.lua, GetDisassembleFee.lua, GetDisassembleOutputId.lua, Enhance.lua, HowMuchGold.lua",
-        "single_physical_file_in_different_fixture_dirs": "Original and comparison point to the same physical formula: PriceTable.lua",
-        "actual_full_formula_inputs_refused_unchanged": "Original baseline and runtime formula digests differ: GetPrice.lua, GetDisassembleOutputId.lua, Enhance.lua",
-        "client_missing_input_before_database_ownership": {
-          "old": "FileNotFoundError",
-          "new": [
-            "ValueError",
-            "写出市场报价需要显式 --resource 与 --compare-resource"
-          ]
-        },
-        "no_market_data_generated": true
-      },
-      "live_unified_usage": {
-        "exit": 1,
-        "stderr_sha": "48a3f668fadce154fbb9ce4995850cd6caac4610954ef960936eb99ded1c315a",
-        "database_and_output_still_absent": true
-      },
-      "live_full_designated_pair": {
-        "exit": 1,
-        "stderr_sha": "d267d0ca17c76cf92dd5588f1c4da9bb792d2f36d24a35f63abdec3d40e2abdc",
-        "no_output": true
-      },
-      "end": "2027-01-02T18:04:37.105265+00:00"
-    },
-    "SBF4_index_storage": {
-      "normal_cli_measurement": {
-        "started": "2027-01-02T18:01:42.060125+00:00",
-        "accepted": false,
-        "files": {},
-        "plan_sha": "2858937e202cb820a7a361b84b4cea3af03a84a36c8bc9efe38c77547023652a",
-        "runs": [
-          {
-            "label": "1-A",
-            "exit": 1,
-            "seconds": 1.9939492999983486,
-            "peak_group_private_bytes": 105705472,
-            "peak_group_RSS_bytes": 126943232,
-            "valid_samples": 26,
-            "receipt_sha": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704",
-            "published": false,
-            "published_files": {},
-            "status_counts": {
-              "persisted_readback": 24,
-              "failed": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true,
-            "round": 1,
-            "side": "A"
-          },
-          {
-            "label": "1-B",
-            "exit": 1,
-            "seconds": 1.9524994000094011,
-            "peak_group_private_bytes": 108412928,
-            "peak_group_RSS_bytes": 127234048,
-            "valid_samples": 26,
-            "receipt_sha": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704",
-            "published": false,
-            "published_files": {},
-            "status_counts": {
-              "persisted_readback": 24,
-              "failed": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true,
-            "round": 1,
-            "side": "B"
-          },
-          {
-            "label": "2-B",
-            "exit": 1,
-            "seconds": 2.0067312000028323,
-            "peak_group_private_bytes": 110268416,
-            "peak_group_RSS_bytes": 128851968,
-            "valid_samples": 25,
-            "receipt_sha": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704",
-            "published": false,
-            "published_files": {},
-            "status_counts": {
-              "persisted_readback": 24,
-              "failed": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true,
-            "round": 2,
-            "side": "B"
-          },
-          {
-            "label": "2-A",
-            "exit": 1,
-            "seconds": 1.985492100007832,
-            "peak_group_private_bytes": 105574400,
-            "peak_group_RSS_bytes": 125632512,
-            "valid_samples": 25,
-            "receipt_sha": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704",
-            "published": false,
-            "published_files": {},
-            "status_counts": {
-              "persisted_readback": 24,
-              "failed": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true,
-            "round": 2,
-            "side": "A"
-          },
-          {
-            "label": "3-A",
-            "exit": 1,
-            "seconds": 1.8401855999836698,
-            "peak_group_private_bytes": 107855872,
-            "peak_group_RSS_bytes": 127598592,
-            "valid_samples": 25,
-            "receipt_sha": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704",
-            "published": false,
-            "published_files": {},
-            "status_counts": {
-              "persisted_readback": 24,
-              "failed": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true,
-            "round": 3,
-            "side": "A"
-          },
-          {
-            "label": "3-B",
-            "exit": 1,
-            "seconds": 1.904782300000079,
-            "peak_group_private_bytes": 108761088,
-            "peak_group_RSS_bytes": 128815104,
-            "valid_samples": 26,
-            "receipt_sha": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704",
-            "published": false,
-            "published_files": {},
-            "status_counts": {
-              "persisted_readback": 24,
-              "failed": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true,
-            "round": 3,
-            "side": "B"
-          }
-        ],
-        "independent_positive_publication": {
-          "A": {
-            "label": "publish-A",
-            "exit": 0,
-            "seconds": 2.2622739000071306,
-            "peak_group_private_bytes": 98324480,
-            "peak_group_RSS_bytes": 120184832,
-            "valid_samples": 31,
-            "receipt_sha": "606b53e85f31b4c8daadae0af7cc263bb14761817298e83b60a86146cb54fedc",
-            "published": true,
-            "published_files": {
-              "Action/Projectile/Projectile_Pet.xml": "30ca6c8f6b0f0d6f9b8963d96d3e7c5ca8960ea9f2dd360a95a6ac3059fd51a0",
-              "Item/Consume_CN_Box.xml": "b348e0bda258d37adfa22a1176517795f1ec8637e5e3702fa77d70116633c882",
-              "NpcList/05_BossNpc/BossNpc3.xml": "50321cb5c9fb0f9f173782bf6c37c6ecfec44353ea74c43c613fa2be88b2675e"
-            },
-            "status_counts": {
-              "persisted_readback": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true
-          },
-          "B": {
-            "label": "publish-B",
-            "exit": 0,
-            "seconds": 2.4112064999935683,
-            "peak_group_private_bytes": 98885632,
-            "peak_group_RSS_bytes": 120504320,
-            "valid_samples": 32,
-            "receipt_sha": "606b53e85f31b4c8daadae0af7cc263bb14761817298e83b60a86146cb54fedc",
-            "published": true,
-            "published_files": {
-              "Action/Projectile/Projectile_Pet.xml": "30ca6c8f6b0f0d6f9b8963d96d3e7c5ca8960ea9f2dd360a95a6ac3059fd51a0",
-              "Item/Consume_CN_Box.xml": "b348e0bda258d37adfa22a1176517795f1ec8637e5e3702fa77d70116633c882",
-              "NpcList/05_BossNpc/BossNpc3.xml": "50321cb5c9fb0f9f173782bf6c37c6ecfec44353ea74c43c613fa2be88b2675e"
-            },
-            "status_counts": {
-              "persisted_readback": 3,
-              "keep_plain_xml": 1
-            },
-            "all_expected_binary_and_source_fingerprints": true
-          }
-        },
-        "medians": {
-          "A": {
-            "seconds": 1.985492100007832,
-            "peak_group_private_bytes": 105705472,
-            "peak_group_RSS_bytes": 126943232
-          },
-          "B": {
-            "seconds": 1.9524994000094011,
-            "peak_group_private_bytes": 108761088,
-            "peak_group_RSS_bytes": 128815104
-          }
-        },
-        "wins": {
-          "seconds": 1,
-          "peak_group_private_bytes": 0,
-          "peak_group_RSS_bytes": 0
-        },
-        "selection_predicate": false,
-        "scope": "Same-machine three paired small heterogeneous normal CLI loads, genuine file-level persisted bytes, negative source diagnostics and positive publication checked. Not the 4653-file capacity or original unsupported source contract. Exact sampling measured; not an offline theoretical saving.",
-        "ended": "2027-01-02T18:01:58.630065+00:00"
-      },
-      "field_layout_only": {
-        "scope": "Concrete Python field containers only, not whole-process memory; both verified with the independent persisted binary from the established corpus.",
-        "A": {
-          "node_count": 35,
-          "field_count": 67,
-          "singleton_count": 64,
-          "concrete_field_container_bytes": 13096,
-          "binary_sha256": "1d10d985dfacd3ef50ac8bddb947ef883136ded5a3752b8d71964f9a419adff1"
-        },
-        "B": {
-          "node_count": 35,
-          "field_count": 67,
-          "singleton_count": 64,
-          "concrete_field_container_bytes": 12072,
-          "binary_sha256": "1d10d985dfacd3ef50ac8bddb947ef883136ded5a3752b8d71964f9a419adff1"
-        },
-        "source": "Item/AvatarDyeColorInfo.xml",
-        "complete": true,
-        "utc": "2027-01-02T18:05:29.579836+00:00"
-      }
-    },
-    "Fresh_M12_separate_cohort": {
-      "event": {
-        "number": 42,
-        "utc": "2027-01-02T18:14:47.191358+00:00",
-        "status": "measuring",
-        "trial_count": 1,
-        "pair": 1,
-        "side": "A",
-        "selected": 2,
-        "recorded": {
-          "natural_empty": 34,
-          "natural_ten": 0,
-          "retained_samples": 0
-        },
-        "ordinary_stop": null,
-        "persisted": null,
-        "natural_empty": {
-          "seconds": 330.0,
-          "verified_clock": [],
-          "utc": "2027-01-02T18:13:33.999336+00:00",
-          "rss_bytes": 180563968,
-          "private_bytes": 159694848,
-          "cpu_s": [
-            10.015625,
-            2.328125
-          ]
-        }
-      },
-      "normal_registration_and_role_creation": {
-        "complete": true,
-        "scope": "Only fresh synthetic actors through official registration, sign-in, ticket and real create-role entry, separated naturally on loopback. No actual player passwords or edits to rate limits.",
-        "step": "ten normally enrolled unique owners and roles; normal shutdown",
-        "start": "2027-01-02T17:44:18.597483+00:00",
-        "done": 10,
-        "pacing_seconds": 130,
-        "role_ids": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9,
-          10
-        ],
-        "updated": "2027-01-02T18:06:05.454512+00:00",
-        "end": "2027-01-02T18:07:43.797450+00:00"
-      },
-      "is_final_gate_result": false,
-      "previous_refused_cohort_and_missing_sixth_300s_diagnostic_not_replaced": true,
-      "report": "Enrollment or partial natural windows are not ten-session RSS acceptance."
-    },
-    "M12_existing_six_arm": {
-      "medians_MiB": {
-        "A": {
-          "empty_summary": 142.125,
-          "ten_summary": 144.73046875
-        },
-        "B": {
-          "empty_summary": 137.5625,
-          "ten_summary": 119.203125
-        }
-      },
-      "all_candidate_windows_at_most_180": false,
-      "old_generation_slope_observable": false,
-      "frozen_refs": {
-        "A": "c76e293b7c4418ee9f28afb345869eede2877633",
-        "B": "ae4ec23c49710ffc381704d16de762bce865f80d"
-      },
-      "jar_sha": {
-        "A": "4b5e622d56baac1e94d753429684d0cb927c6e498572531d1641a56258c794bd",
-        "B": "0b4722f297ea5fe2eb6f4fe2e866a6b59433dbc70a781408d30daed72f8cd522"
-      },
-      "end": "2027-01-02T11:22:08.645365+00:00"
-    },
     "Quest_component_natural_and_post_GC": {
       "completed": true,
       "criteria": {
@@ -621,364 +690,27 @@
       "scope": "Three paired fresh owned component processes. Genuine two-phase decoder, cold and warm public DAO, immutable SQLite catalog snapshot. This is not a 331s empty/ten player M12 gate or an observed original game client.",
       "error": null
     },
-    "Business_PvP_structural_ready_and_test_SLOC": {
-      "status": "selected",
-      "M14_owned_PvP": {
-        "begin": "2027-01-02T17:45:07.523654+00:00",
-        "predeclared": "Existing 36 transaction entrances; 32 structural checks then 97 actual public dequeue calls in separate instrumented process, recording every observed SQLite catalog name, DDL and schema-version cookie. Timings separate, three alternating paired ordinary processes. Existing season/DDL after-dequeue and actual/batched rollback/retry, qualified tournament persistence, and an independently compiled full jar required before publication. No global M14 or TCP claims.",
-        "steps": [
-          {
-            "tag": "A-compile",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:09.003905+00:00",
-            "end": "2027-01-02T17:45:10.902491+00:00",
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-          },
-          {
-            "tag": "B-compile",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:10.910002+00:00",
-            "end": "2027-01-02T17:45:13.442576+00:00",
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-          },
-          {
-            "tag": "1A",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:13.443635+00:00",
-            "end": "2027-01-02T17:45:20.525694+00:00",
-            "sha": "91d572fcf23cb32f890ac9c8266bb48d1f793af7f7e6ed311b58c5bd4bfcd8b2"
-          },
-          {
-            "tag": "1B",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:20.528973+00:00",
-            "end": "2027-01-02T17:45:25.025139+00:00",
-            "sha": "201a6600279ad1f33aa4080527a2e37d67f3bfaa9d2453b28887ba7dd4ae8274"
-          },
-          {
-            "tag": "2B",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:25.027433+00:00",
-            "end": "2027-01-02T17:45:31.475513+00:00",
-            "sha": "4f1ffad1e42c6caa467bc6a2250bd85ce256e852b42d6de5989b610c204fd11c"
-          },
-          {
-            "tag": "2A",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:31.476134+00:00",
-            "end": "2027-01-02T17:45:37.986263+00:00",
-            "sha": "ee94c5c46a96f6b0b83877ac68f134693c987583201b56747995256a2b7b53bc"
-          },
-          {
-            "tag": "3A",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:37.987894+00:00",
-            "end": "2027-01-02T17:45:44.911997+00:00",
-            "sha": "17d4d204fec0df77f287bd3122af2c7c442aaed2f628883da3bf698aeff1c1a6"
-          },
-          {
-            "tag": "3B",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:44.911997+00:00",
-            "end": "2027-01-02T17:45:51.389799+00:00",
-            "sha": "c93556024c353ae5185231dd92d8b08162e3326678c2bf8da58f42a65890e407"
-          },
-          {
-            "tag": "A-structural",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:51.390849+00:00",
-            "end": "2027-01-02T17:45:52.929835+00:00",
-            "sha": "5de46f9a97263f7aed9402aefb1f306b2aa073f58285b7201fe743e243ccf752"
-          },
-          {
-            "tag": "A-actual-trace",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:52.930379+00:00",
-            "end": "2027-01-02T17:45:59.490487+00:00",
-            "sha": "a4203c4f34890f6e0e610af5df2660e5da9cd139d150d3a04ad1d7e96295bf3f"
-          },
-          {
-            "tag": "A-rollback",
-            "exit": 0,
-            "begin": "2027-01-02T17:45:59.490487+00:00",
-            "end": "2027-01-02T17:46:00.957406+00:00",
-            "sha": "973f69900d99e0ab42d54a157b7587e239b49da50c0bd27f60e192bf369a447f"
-          },
-          {
-            "tag": "A-batch-rollback",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:00.958588+00:00",
-            "end": "2027-01-02T17:46:02.477204+00:00",
-            "sha": "5f57e5791acb60724975b3ebf515160cc899d959958e71d436a284c77f9032d8"
-          },
-          {
-            "tag": "A-PvpTournamentStateMachineRegression",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:02.478195+00:00",
-            "end": "2027-01-02T17:46:08.352257+00:00",
-            "sha": "0b7ecd91064fb2476d4b6cc9a254469c3ced756dcfdcbcefcb716e241fe080fa"
-          },
-          {
-            "tag": "A-PvpMultiSeasonAndDailyRewardRegression",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:08.352257+00:00",
-            "end": "2027-01-02T17:46:13.212771+00:00",
-            "sha": "395d4fb9971bd3e2ac64eb72fb13d91698a3f77494aba08ef47d54bdf02deff0"
-          },
-          {
-            "tag": "A-PvpRoomLifecycleRegression",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:13.214910+00:00",
-            "end": "2027-01-02T17:46:15.395783+00:00",
-            "sha": "6e536062ff95330885117b376b1a6e97b403db52747306759a3e9bf84d7867ee"
-          },
-          {
-            "tag": "B-structural",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:15.396852+00:00",
-            "end": "2027-01-02T17:46:16.846264+00:00",
-            "sha": "c5bbd37f74fefb27c3391891b7e3a31b4541d300cd4e080b2e353ee02e440d42"
-          },
-          {
-            "tag": "B-actual-trace",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:16.857144+00:00",
-            "end": "2027-01-02T17:46:23.128996+00:00",
-            "sha": "5ef92702f60743e1da79afcd42a38bebff722376be99f3b831f7336ad86fe8ff"
-          },
-          {
-            "tag": "B-rollback",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:23.130091+00:00",
-            "end": "2027-01-02T17:46:24.477954+00:00",
-            "sha": "08c5d9db13a59c2f21f9f8b12e8961a9626274eb050af727f3f393aeda4de470"
-          },
-          {
-            "tag": "B-batch-rollback",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:24.479003+00:00",
-            "end": "2027-01-02T17:46:25.929374+00:00",
-            "sha": "7acc621767641fd0242338550d960fd681ab928c8f83ca74f72db6d2c1925eb6"
-          },
-          {
-            "tag": "B-PvpTournamentStateMachineRegression",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:25.930521+00:00",
-            "end": "2027-01-02T17:46:30.426540+00:00",
-            "sha": "46a780c797c6c10bb12693ec4b8d2acca974b1673092beab87dba54b0415ce76"
-          },
-          {
-            "tag": "B-PvpMultiSeasonAndDailyRewardRegression",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:30.427681+00:00",
-            "end": "2027-01-02T17:46:32.925657+00:00",
-            "sha": "44c7dd6acf1a70d9d31b592f700d2487277b62b0dbdc2fc0813d30d870f74c48"
-          },
-          {
-            "tag": "B-PvpRoomLifecycleRegression",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:32.925657+00:00",
-            "end": "2027-01-02T17:46:34.866362+00:00",
-            "sha": "523ed6f8f5a13e635374e3d2fe553284313392501be89ca648a9890c156a9689"
-          },
-          {
-            "tag": "release-build",
-            "exit": 0,
-            "begin": "2027-01-02T17:46:36.756156+00:00",
-            "end": "2027-01-02T17:47:21.011215+00:00",
-            "sha": "e5df9e0b2ce873c2d292279768a48c612c9ddd4da7367ba40eb6330ec56e4302"
-          },
-          {
-            "tag": "live-trace-compile",
-            "exit": 0,
-            "begin": "2027-01-02T17:47:22.487921+00:00",
-            "end": "2027-01-02T17:47:24.060756+00:00",
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-          },
-          {
-            "tag": "live-trace",
-            "exit": 0,
-            "begin": "2027-01-02T17:47:24.060756+00:00",
-            "end": "2027-01-02T17:47:27.654104+00:00",
-            "sha": "b5dd0eb17f25dc6c7a018fa54e273d5b434066c19e6a707715a3272f617b6e83"
-          },
-          {
-            "tag": "live-rollback",
-            "exit": 0,
-            "begin": "2027-01-02T17:47:27.655248+00:00",
-            "end": "2027-01-02T17:47:28.960804+00:00",
-            "sha": "4b09dd9285d72fd4ab3b53e324437641c99456fc10d38f4352a527becb2c4395"
-          }
-        ],
-        "arms": [
-          {
-            "pair": 1,
-            "side": "A",
-            "removed": 96,
-            "ns": 4982246300,
-            "season_and_schema_repair": true
-          },
-          {
-            "pair": 1,
-            "side": "B",
-            "removed": 96,
-            "ns": 2500503100,
-            "season_and_schema_repair": true
-          },
-          {
-            "pair": 2,
-            "side": "B",
-            "removed": 96,
-            "ns": 4554713900,
-            "season_and_schema_repair": true
-          },
-          {
-            "pair": 2,
-            "side": "A",
-            "removed": 96,
-            "ns": 4840040800,
-            "season_and_schema_repair": true
-          },
-          {
-            "pair": 3,
-            "side": "A",
-            "removed": 96,
-            "ns": 5069280400,
-            "season_and_schema_repair": true
-          },
-          {
-            "pair": 3,
-            "side": "B",
-            "removed": 96,
-            "ns": 4869557300,
-            "season_and_schema_repair": true
-          }
-        ],
-        "files": {
-          "server-source/src/main/java/org/jfzr/data/DatabaseSchema.java": "5421e7093998bb17a2a37787b231bcfd91a779cb8fca6514a86524d8894f24cc",
-          "server-source/src/main/java/org/jfzr/data/dao/RaidTables.java": "e1b08bc4ecd3587dd01be2ef58b651cfdd8be9283a41a000b8d311121059a4c1",
-          "server-source/src/main/java/org/jfzr/data/dao/WaveStateSchema.java": "a93d10060aec4b8c2daf11c82d7bf7fbd68e2022fd9ba539d17fa826e7357a39",
-          "server-source/src/main/java/org/jfzr/data/dao/P12WaveStateDao.java": "0d06037034819bb018b52cb9a14c7afc881f3fd19455ed1be8166f79297c1de9",
-          "server-source/src/main/java/org/jfzr/pvp/PvpSchemaStore.java": "bbba671015085b466649977bf6ff550506543871a808be77f4ca0528ea60daf8",
-          "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": "4662e86175cac1d7e572e45e69ba09d1f06d7666b04b8d8d6583a525864a5889",
-          "server-source/src/main/java/org/jfzr/pvp/PvpTournamentEntry.java": "3f0bdcd65f84ee44a43b275873e60254112d068c02686db4479dc3918b89e5fe",
-          "server-source/src/main/java/org/jfzr/pvp/PvpPacketHandler.java": "7b7d254173173850bcfe6d2e59e093c77198f1804930fcb6f8e98b590481943a"
-        },
-        "accepted": true,
-        "M14_all_transactions_passed": false,
-        "structural_counter": {
-          "A": [
-            640,
-            576,
-            0,
-            1248
-          ],
-          "B": [
-            0,
-            0,
-            32,
-            64
-          ]
-        },
-        "actual_process_counter": {
-          "A": {
-            "true_dequeues": 96,
-            "catalog_scans": 1940,
-            "ddl": 1746,
-            "schema_cookie_queries": 0,
-            "all_observed_sql": 4074
-          },
-          "B": {
-            "true_dequeues": 96,
-            "catalog_scans": 0,
-            "ddl": 0,
-            "schema_cookie_queries": 97,
-            "all_observed_sql": 485
-          }
-        },
-        "rollback": {
-          "A-rollback": "973f69900d99e0ab42d54a157b7587e239b49da50c0bd27f60e192bf369a447f",
-          "A-batch-rollback": "5f57e5791acb60724975b3ebf515160cc899d959958e71d436a284c77f9032d8",
-          "B-rollback": "08c5d9db13a59c2f21f9f8b12e8961a9626274eb050af727f3f393aeda4de470",
-          "B-batch-rollback": "7acc621767641fd0242338550d960fd681ab928c8f83ca74f72db6d2c1925eb6"
-        },
-        "medians_ns": {
-          "A": 4982246300,
-          "B": 4554713900
-        },
-        "pair_wins": 3,
-        "targeted_accepted": true,
-        "actual_jar": "8820ba0c23c3a66241153a2186333caaed87802977f415fe0603e8a819b4c266",
-        "changed_class_members": [
-          "org/jfzr/data/DatabaseSchema.class",
-          "org/jfzr/data/dao/P12WaveStateDao$LayoutWrite.class",
-          "org/jfzr/data/dao/P12WaveStateDao$PrepareLayout.class",
-          "org/jfzr/data/dao/P12WaveStateDao$RaidWrite.class",
-          "org/jfzr/data/dao/P12WaveStateDao.class",
-          "org/jfzr/data/dao/RaidTables.class",
-          "org/jfzr/data/dao/WaveStateSchema$CommittedTables.class",
-          "org/jfzr/data/dao/WaveStateSchema$CommittedVersion.class",
-          "org/jfzr/data/dao/WaveStateSchema.class",
-          "org/jfzr/pvp/PvpMatchService$CombatBroadcast.class",
-          "org/jfzr/pvp/PvpMatchService$CountdownBroadcast.class",
-          "org/jfzr/pvp/PvpMatchService.class",
-          "org/jfzr/pvp/PvpPacketHandler$1JoinView.class",
-          "org/jfzr/pvp/PvpPacketHandler$BodyCursor.class",
-          "org/jfzr/pvp/PvpPacketHandler$ChannelTarget.class",
-          "org/jfzr/pvp/PvpPacketHandler.class",
-          "org/jfzr/pvp/PvpSchemaStore.class",
-          "org/jfzr/pvp/PvpTournamentEntry.class"
-        ],
-        "end": "2027-01-02T17:47:28.985986+00:00"
-      },
-      "ordinary_testing_cleanup": {
-        "begin": "2027-01-02T17:53:59.456233+00:00",
-        "files": {},
-        "accepted": false,
-        "comparison": "Independent javac 21 class generation, then javap of every emitted class. Ignore constant-pool slot numbers, the intentionally removed private boolean/String require body, its call owner, and no other bytecode. Compile-time/public behavior and refused/positive normal tests are checked. The helper intentionally changes only the assertion stack frame.",
-        "original_unmodified_compiles": {
-          "decision_sha": "04827bbb486fbceb3b05af4b2d82e024b8c6ae08ba3dfea875089477dd238a0b",
-          "original_failure": "Windows javap used native encoding, not UTF8. The corrected normalizer retains every original output byte via a bijective Latin-1 view, changing only the stated ASCII slots/targets. No ignored decoding errors.",
-          "A_javac_log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          "B_javac_log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        },
-        "calls": [
-          {
-            "tag": "A-all-bytecode-000",
-            "exit": 0,
-            "sha": "2f5f22064f71dbc9a61a817504502af81d13ec98dd1fa429cb5563be3c283340"
-          },
-          {
-            "tag": "B-all-bytecode-000",
-            "exit": 0,
-            "sha": "5f6b7c30371d21b34a66f70c301bf8ddbca96799458716a3496a2bb16d9dae7b"
-          }
-        ],
-        "error": "AssertionError('Unexpected bytecode change group 0')",
-        "end": "2027-01-02T17:54:02.887335+00:00"
-      }
-    },
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
-    "limitations": "A symbolic comparison and 18 unchanged ordinary regression outcomes support a narrow removal of private test duplication, not the whole M05 bound. Same-file aliases cannot corroborate a second game-data version. No full CPI or SBF4/W07 gate from these component probes; the newly enrolled natural RSS cohort remains separately recorded.",
+    "limitations": "Original-vs-improved NTFS publish/retry proof for author-owned HTML and market-output JSON, not true disk-full or sudden power loss. Both published 365/730-day HTML files used the documented synthetic offline SQLite input, not certified original G24 quotes. Private PvP/enchant drafts require real normal JDK/SQLite behavior before selection. Interim M12 windows never promote a whole gate.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "1868ed391a916e9df7f911c1938a9e34a593ccd5",
+          "sha": "7ac9b18aae163c86f3426e34b966dd26627a8900",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP105.bundle",
-          "bundle_sha256": "b62951d1349ca5056614b59fc60a538dd9095a8937259c9c9b26589c3e1720bf",
-          "remote_readback_at": "2027-01-02T17:57:28.891797+00:00"
+          "bundle": "kritika_zero-CP106.bundle",
+          "bundle_sha256": "17ea4186c477f4cd3459d08c657571f02e2b71252382360cf37f9bd2a714c82a",
+          "remote_readback_at": "2027-01-02T18:15:25.107660+00:00"
         },
         "kritika123": {
-          "sha": "f2e34bfb3000738ce551f894aadef3b220438ce5",
+          "sha": "addfffbd1f91d8070982ae0e87a0b78ed3944d31",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP105.bundle",
-          "bundle_sha256": "47c0099fe35d78340489713bdaba6490ee367b2ce05c17c789da61ca04f025f0",
-          "remote_readback_at": "2027-01-02T17:57:28.494651+00:00"
+          "bundle": "kritika123-CP106.bundle",
+          "bundle_sha256": "b452bce2fa3b9f1a2bfc0eb26ce14313ac97747250b0dbe0acbefbbff0fe197a",
+          "remote_readback_at": "2027-01-02T18:15:23.769632+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP106\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP107\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -1054,29 +786,17 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP105"
+      "last_fully_verified_parent_checkpoint": "CP106"
     }
   },
   "receipts": {
-    "checkpoints/CP105/kritika123-exact-status.json": {
+    "checkpoints/CP106/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "b95e4ab5db94321ac88763c19b741c2d21183b65aa08b48c91c5a879e6605ee9"
+      "sha256": "5e17439efa526d5348f7d3d1c93e6b6bb281b4d003132ec2477ba6b8f076727a"
     },
-    "checkpoints/CP105/kritika_zero-exact-status.json": {
+    "checkpoints/CP106/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "f723c6530d3befd747385c3eaadf909f200731ba728d1abb3ce6f3468fa3bb6d"
-    },
-    "cp105-g24-native-quotes/observed-source-mismatch.json": {
-      "bytes": 4004,
-      "sha256": "057ea7fa8a28a8298873cc6bbb80b16602a30cf532ba66ab084d5496655b168f"
-    },
-    "cp105-test-assertions/decision.json": {
-      "bytes": 1441987,
-      "sha256": "04827bbb486fbceb3b05af4b2d82e024b8c6ae08ba3dfea875089477dd238a0b"
-    },
-    "cp105-test-assertions/plan.json": {
-      "bytes": 20216,
-      "sha256": "0eebe746c0ad6f595e9267e2b55c9fa2cc7718a73ecab819204c7da16a6701d0"
+      "sha256": "331edde9ab29cdc4204850265a0ac7a3be1b7dc4b327f049175c7a60d7155cd9"
     },
     "cp105-verified-m12/authorization.json": {
       "bytes": 2803,
@@ -1127,6 +847,10 @@
       "sha256": "6c907a76bd5e554e9536e984138cf8d2ab30d0fbc07984a07fc0caac549d5dd5"
     },
     "cp105-verified-m12/enrollment-events/00012.json": {
+      "bytes": 571,
+      "sha256": "9ba108e5f84402fc95d24a6b6f57f22ef294f0d41f959ccc66cba99b45abbd56"
+    },
+    "cp105-verified-m12/enrollment.json": {
       "bytes": 571,
       "sha256": "9ba108e5f84402fc95d24a6b6f57f22ef294f0d41f959ccc66cba99b45abbd56"
     },
@@ -1298,6 +1022,270 @@
       "bytes": 527,
       "sha256": "69f1fd5a3413b525704a80a736ceafe0f4b91dbb99225670e062b001697ec0ac"
     },
+    "cp105-verified-m12/events/00043.json": {
+      "bytes": 527,
+      "sha256": "f5283ec075d95f493fac535654303570cc0adcfe190d3c53c9a25132aabbd286"
+    },
+    "cp105-verified-m12/events/00044.json": {
+      "bytes": 527,
+      "sha256": "f30b07bcf0dfa04680be5b2d75f995ff3682fb4042e57152a40340b10b59769e"
+    },
+    "cp105-verified-m12/events/00045.json": {
+      "bytes": 527,
+      "sha256": "85c5262d9cc7ddfe6ab9914935f243f9cef39754efd04addc86447a9639f5159"
+    },
+    "cp105-verified-m12/events/00046.json": {
+      "bytes": 527,
+      "sha256": "3ef2c706c2f857039cf4341dbf4b87690d3a978da27903a67ca31a1d0a56b023"
+    },
+    "cp105-verified-m12/events/00047.json": {
+      "bytes": 527,
+      "sha256": "d58e53af5da9f2e76c52ca909623b99edd9a8e35508225e7d452f1b2cb0e3835"
+    },
+    "cp105-verified-m12/events/00048.json": {
+      "bytes": 527,
+      "sha256": "1a46f8e65f68aa7028f978a4b9435f9ee7ecdb6c25ac3c9eaab92dbee14e74e9"
+    },
+    "cp105-verified-m12/events/00049.json": {
+      "bytes": 527,
+      "sha256": "d8efc3feccbe7b01c79a5ef73d6a221f4dd84426b1e35aa0e26bffda80918ba9"
+    },
+    "cp105-verified-m12/events/00050.json": {
+      "bytes": 528,
+      "sha256": "4097bcc9cdcb3df48abd4abb5bc09dbf5ff5140fcc5bc0b65883c817f7eedea9"
+    },
+    "cp105-verified-m12/events/00051.json": {
+      "bytes": 822,
+      "sha256": "1675fef42185e53bdb7d84c9e8f25bf6149c57e265dae282e322084bba5e8e1e"
+    },
+    "cp105-verified-m12/events/00052.json": {
+      "bytes": 820,
+      "sha256": "f028e8bd2b595aa5f25f45506253d02fb7830426ae228bf525693d022295cf7f"
+    },
+    "cp105-verified-m12/events/00053.json": {
+      "bytes": 823,
+      "sha256": "e372bffb736228732c6c94be48d6e32d19394e0929107c1aa114bce07a737822"
+    },
+    "cp105-verified-m12/events/00054.json": {
+      "bytes": 822,
+      "sha256": "0c33bb7a4de92a4e82c92e10d35f3140006a437c70367d84147e119a28ad900a"
+    },
+    "cp105-verified-m12/events/00055.json": {
+      "bytes": 836,
+      "sha256": "1a3569db530419bf5a04b935d3de0bac7d1c6e9cfd21179ec59cbb6f10c3468f"
+    },
+    "cp105-verified-m12/events/00056.json": {
+      "bytes": 822,
+      "sha256": "390cfeb81516e912333c265fc79a0b8b5f5a0815310a25930fcf807b21d1cb4c"
+    },
+    "cp105-verified-m12/events/00057.json": {
+      "bytes": 834,
+      "sha256": "8191333a344bb093b14b7f6f604e34f01f73d08c495564f282ec690af829c59e"
+    },
+    "cp105-verified-m12/events/00058.json": {
+      "bytes": 820,
+      "sha256": "fe268a2c6f410e83eb6648d690e645f51cc79027b6db648ee5fde5f29008b201"
+    },
+    "cp105-verified-m12/events/00059.json": {
+      "bytes": 836,
+      "sha256": "89ec9bd0bc40263037a443abfa90adc3fa9ed4a08b5762dc0a19200f1ba3e28e"
+    },
+    "cp105-verified-m12/events/00060.json": {
+      "bytes": 823,
+      "sha256": "980cdd2bd081449fe4eb137881c99e4a17ebb7b6f3e1580145050ba3747ace06"
+    },
+    "cp105-verified-m12/events/00061.json": {
+      "bytes": 836,
+      "sha256": "649ec89b55c3b424be9a4444fcefde597ec9127ed78a859a9b2f7c90ac2861ee"
+    },
+    "cp105-verified-m12/events/00062.json": {
+      "bytes": 824,
+      "sha256": "a390a23867fe1c05c05f2ee14a0aac0ac27cbc59571442b895b9e22b4b0f9067"
+    },
+    "cp105-verified-m12/events/00063.json": {
+      "bytes": 835,
+      "sha256": "a8f5e0cb7bf617a56d2f8ebbcc18504a9d2ff123f14c3d03a2668b5a06861487"
+    },
+    "cp105-verified-m12/events/00064.json": {
+      "bytes": 823,
+      "sha256": "5488db03732aad966623e152792d6103f28ff8f992ecc1cccd56991c5d95821c"
+    },
+    "cp105-verified-m12/events/00065.json": {
+      "bytes": 833,
+      "sha256": "f80c2bbefd34dee9d8edb8513ff7a7b89e715eaf0fe133977b3ac51a8bc0aa59"
+    },
+    "cp105-verified-m12/events/00066.json": {
+      "bytes": 820,
+      "sha256": "8739aae1139ba8ec8cf0ee69a2fe9de913ac340752d793323aaba7bd8d805bfc"
+    },
+    "cp105-verified-m12/events/00067.json": {
+      "bytes": 838,
+      "sha256": "74d93eccbe6db3c0434d4cfcd66298dd965a7b7c3b0fe5af628c2d691bb00833"
+    },
+    "cp105-verified-m12/events/00068.json": {
+      "bytes": 822,
+      "sha256": "edf02204ef9d563516ede3f4a1c10a227931961d847136cbd6ce8e4b5d2b6114"
+    },
+    "cp105-verified-m12/events/00069.json": {
+      "bytes": 825,
+      "sha256": "a431e24eb87c99c630d41b7a8f26389ba937b6c938def1e206711531f0fe8f45"
+    },
+    "cp105-verified-m12/events/00070.json": {
+      "bytes": 820,
+      "sha256": "7d6aa0d391ba7831721f917fd2f243392f53092d72ae7930690a51a06920c51b"
+    },
+    "cp105-verified-m12/events/00071.json": {
+      "bytes": 837,
+      "sha256": "9968be4cf8cdc76dc734139bedb8d7c2a03cb94c437231b5a480a9f99d094ecf"
+    },
+    "cp105-verified-m12/events/00072.json": {
+      "bytes": 825,
+      "sha256": "7d390b42edfb509e94d7b588424b31b2676310583edb705cd1aca2e1e7a65095"
+    },
+    "cp105-verified-m12/events/00073.json": {
+      "bytes": 837,
+      "sha256": "7752f09b5a95529a636516ec873c758d5dad50633221b5ed9483689927ffcc1c"
+    },
+    "cp105-verified-m12/events/00074.json": {
+      "bytes": 825,
+      "sha256": "5f78b121e0cf83af101f81b83a3cf1396aef0ad029a495291453c5b78988e793"
+    },
+    "cp105-verified-m12/events/00075.json": {
+      "bytes": 836,
+      "sha256": "955f65b0439dff1f8a2eb1ef28b75389f28517bf07a15e881b69de72c5551d94"
+    },
+    "cp105-verified-m12/events/00076.json": {
+      "bytes": 825,
+      "sha256": "dc72643f462a42cf929f611c85870178f7579d684ec67e17124c73de43caa42b"
+    },
+    "cp105-verified-m12/events/00077.json": {
+      "bytes": 837,
+      "sha256": "309422f8ae590d632539b0094a800dcd70fa71f7a41155ead5ede4cb978d2288"
+    },
+    "cp105-verified-m12/events/00078.json": {
+      "bytes": 822,
+      "sha256": "832301223c94bfac006ef718d436126b9074413af663b762ea8f7c3f1fa4e651"
+    },
+    "cp105-verified-m12/events/00079.json": {
+      "bytes": 825,
+      "sha256": "0d76bc923cb9f0ddce0532e88cff2a12c1cc63eb3355b8f78b2da89089de5af3"
+    },
+    "cp105-verified-m12/events/00080.json": {
+      "bytes": 823,
+      "sha256": "f40228780401dcd8ffb107c79a2ccb4a3a21dd5160f95b6017e1a457599891f0"
+    },
+    "cp105-verified-m12/events/00081.json": {
+      "bytes": 824,
+      "sha256": "8d99742434ce3eff9cca29decf97cf973420a8fec6642e939057998023e87825"
+    },
+    "cp105-verified-m12/events/00082.json": {
+      "bytes": 820,
+      "sha256": "c12fc46ed03d0f03aa991b3266d50686e97168e0c1ff79bb866c12d4204ec731"
+    },
+    "cp105-verified-m12/events/00083.json": {
+      "bytes": 824,
+      "sha256": "a4f42654851697163eccf597ad3d8d9a62ff0b32ba98e8671b2444060f4d2c1a"
+    },
+    "cp105-verified-m12/events/00084.json": {
+      "bytes": 821,
+      "sha256": "ef60ba4ed5b0f7ca90ce9b48cd2879b0544e60698e05312db700b4aec1652e23"
+    },
+    "cp105-verified-m12/events/00085.json": {
+      "bytes": 821,
+      "sha256": "f96b3fa10e31d109fd9c86b01f7b44a6b5c61fb53528e1af78482e1e5065d582"
+    },
+    "cp105-verified-m12/events/00086.json": {
+      "bytes": 1079,
+      "sha256": "b1f30622462303c547cafdaa280d5b28bd190e37755f4718b249c8c1ce5420be"
+    },
+    "cp105-verified-m12/events/00087.json": {
+      "bytes": 1080,
+      "sha256": "c42c144dbcbb14cbecc99cc2db2d26843fdb784aca3217684f80285855aa3b61"
+    },
+    "cp105-verified-m12/events/00088.json": {
+      "bytes": 1079,
+      "sha256": "3e3308c72ce348e41a97a000c159fc60ceb2cdeb86de94040c16ccf56b4f30b9"
+    },
+    "cp105-verified-m12/events/00089.json": {
+      "bytes": 1079,
+      "sha256": "dab3b2a9ed2234edb5bcd05a8f537594d32339235a13eae8bd5c8d0b22e1c4dc"
+    },
+    "cp105-verified-m12/events/00090.json": {
+      "bytes": 1076,
+      "sha256": "dbc20e3db4113048e9d88307951a694cb824d642a277afd218997b1825e397c3"
+    },
+    "cp105-verified-m12/events/00091.json": {
+      "bytes": 1074,
+      "sha256": "c12be434d95c6ca5335c2746cd91cf9a8692a6eb2c9d0ebd322b1ba4d90d634a"
+    },
+    "cp105-verified-m12/events/00092.json": {
+      "bytes": 292,
+      "sha256": "8a817599c44dd5ab51068d949e6286e54edba49666564865c7e73b14ded3b219"
+    },
+    "cp105-verified-m12/events/00093.json": {
+      "bytes": 292,
+      "sha256": "85071a4e74eed827fbfc6f85d199a2ee307b7db564f7f4e19ddc0da1d3ec8c4c"
+    },
+    "cp105-verified-m12/events/00094.json": {
+      "bytes": 520,
+      "sha256": "611d9f2e935aeac20374cdd6a538a7c608756b2b38bd3a3a82d47bcacbf6e2a6"
+    },
+    "cp105-verified-m12/events/00095.json": {
+      "bytes": 520,
+      "sha256": "53c63e32dcc723ad238f236a9e9ad921d3d3a946008ec30ddcf3eb83e0d10a3b"
+    },
+    "cp105-verified-m12/events/00096.json": {
+      "bytes": 520,
+      "sha256": "17dba8b9ca94a77a850dcb8fd165bf4daaac2e3f997480d73d609cc0e73c1cae"
+    },
+    "cp105-verified-m12/events/00097.json": {
+      "bytes": 521,
+      "sha256": "8515f80bb772b40be87cda9ee05cf1a3610801a3cd870e6181f967b07f72006e"
+    },
+    "cp105-verified-m12/events/00098.json": {
+      "bytes": 523,
+      "sha256": "47aab9edcef1a05ba586026628a1f34b85d217dc262d93e870287c1b174fecfe"
+    },
+    "cp105-verified-m12/events/00099.json": {
+      "bytes": 536,
+      "sha256": "8a16804a71891af425ae1d64659653388998474d2fcf3b24716c72afc5ceb05d"
+    },
+    "cp105-verified-m12/events/00100.json": {
+      "bytes": 525,
+      "sha256": "8c5e68bc62b69237b16cfabbdd0829f3c3c9e89b571575e519cf41552d880e3c"
+    },
+    "cp105-verified-m12/events/00101.json": {
+      "bytes": 525,
+      "sha256": "08c01eca5ca0b7b0033c6b62147f181e3053717ad60c2217c7898d5a5e3b07c3"
+    },
+    "cp105-verified-m12/events/00102.json": {
+      "bytes": 525,
+      "sha256": "b81c7aa67038c621175c71a6bd36451ba2094287e4b0cfe6f46d23a1fe814f4b"
+    },
+    "cp105-verified-m12/events/00103.json": {
+      "bytes": 523,
+      "sha256": "ad3c06195ec24367c5f672c6771657373eeb2386bdc1926139e45d8cff18207d"
+    },
+    "cp105-verified-m12/events/00104.json": {
+      "bytes": 524,
+      "sha256": "16e8b661f812d0fb5f2237096229c40aaf43d57bcde6f46ae8f9fa0a288c6e75"
+    },
+    "cp105-verified-m12/events/00105.json": {
+      "bytes": 524,
+      "sha256": "2e1d069e0db6905efc14e0d3fd063ca8c31e4ae565036bf0a65cf82928ec2fd8"
+    },
+    "cp105-verified-m12/events/00106.json": {
+      "bytes": 527,
+      "sha256": "b10ba814a7bddc778d44d806c39a437246e664783ecd95dd799488b5d5022c2b"
+    },
+    "cp105-verified-m12/events/00107.json": {
+      "bytes": 525,
+      "sha256": "c83599cff584800f265356b73d39d347ab176d8f20dd9c5c0308f986444f9c9b"
+    },
+    "cp105-verified-m12/events/arm-00092.json": {
+      "bytes": 3251,
+      "sha256": "02e73b8a3f3ab7755905cb67245b9915ad2eca35b27289edc5b1de3feea1b008"
+    },
     "cp105-verified-m12/fixtures.py": {
       "bytes": 3269,
       "sha256": "e1957cf6059083647852a25c162bd4615dd6ec94c61ae96a92ba5155a677a278"
@@ -1306,289 +1294,161 @@
       "bytes": 13848,
       "sha256": "f232143cedc698803d6b6342d6df07b736fdd8b5f7fc2454546749b908e280e1"
     },
-    "cp106-economy-input-pair/actual-arguments.stderr": {
-      "bytes": 83,
-      "sha256": "48a3f668fadce154fbb9ce4995850cd6caac4610954ef960936eb99ded1c315a"
+    "cp107-economy-publication-selection/decision.json": {
+      "bytes": 6581,
+      "sha256": "184e958696f1ccb94d1372df8f8281e66492664c1bb2c855aa0648e0c3c046e4"
     },
-    "cp106-economy-input-pair/actual-arguments.stdout": {
+    "cp107-economy-safe-publication/cli-A-365.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp106-economy-input-pair/actual-sources.stderr": {
-      "bytes": 150,
-      "sha256": "d267d0ca17c76cf92dd5588f1c4da9bb792d2f36d24a35f63abdec3d40e2abdc"
+    "cp107-economy-safe-publication/cli-A-365.stdout": {
+      "bytes": 1825,
+      "sha256": "4b3765b57d47680ead17b585926479114798bb94612d3c12ff4852a0fe087cde"
     },
-    "cp106-economy-input-pair/actual-sources.stdout": {
+    "cp107-economy-safe-publication/cli-A-730.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp106-economy-input-pair/controller.log": {
-      "bytes": 121,
-      "sha256": "03bbce41d36454d47853eaa026b388e9a1390002f2966b2e7f53d9ee5561ad3a"
+    "cp107-economy-safe-publication/cli-A-730.stdout": {
+      "bytes": 1824,
+      "sha256": "24d3be2eeca1774e5a0230be52765c449199f7227d66c3a8df12ad2a0a14923d"
     },
-    "cp106-economy-input-pair/decision.json": {
-      "bytes": 2366,
-      "sha256": "715c6a26299919ffff0b58281183a00aa0f296fa94d5acc1eff0d08df546b4ad"
+    "cp107-economy-safe-publication/cli-B-365.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp106-economy-input-pair/plan.json": {
-      "bytes": 643,
-      "sha256": "28d589295bc171793226b86edf02372a0a78eee5bacce43947dd2cda819fa0a7"
+    "cp107-economy-safe-publication/cli-B-365.stdout": {
+      "bytes": 1825,
+      "sha256": "4b3765b57d47680ead17b585926479114798bb94612d3c12ff4852a0fe087cde"
     },
-    "cp106-economy-input-pair/verify.py": {
-      "bytes": 6607,
-      "sha256": "71a3666d4f8506473671e4abbc9c8036beb375e86fec599208769fc6af43525e"
+    "cp107-economy-safe-publication/cli-B-730.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp106-freeze-inputs.json": {
-      "bytes": 36221,
-      "sha256": "d1cf39ebffe205911099c577609a027ea622208a310a3249a93ed4d23f87002a"
+    "cp107-economy-safe-publication/cli-B-730.stdout": {
+      "bytes": 1824,
+      "sha256": "24d3be2eeca1774e5a0230be52765c449199f7227d66c3a8df12ad2a0a14923d"
     },
-    "cp106-owned-sloc/current.json": {
+    "cp107-economy-safe-publication/decision.json": {
+      "bytes": 6090,
+      "sha256": "f8e3f7a3b8cad44a108e8456c55aa1cc52507d4b21b92ea069206f03b767a76f"
+    },
+    "cp107-economy-safe-publication/plan.json": {
+      "bytes": 957,
+      "sha256": "05063cc7fdabda2cebe0b6b8576cf07a4410609b1c7dbbc20576c1517294b483"
+    },
+    "cp107-economy-safe-publication/verify.py": {
+      "bytes": 7168,
+      "sha256": "3af03ac2a65fac933039bdc31ad3e1b9e84fc37e601591a4f8b9b771ef0f0357"
+    },
+    "cp107-enchant-domains/SlotContract.java": {
+      "bytes": 3096,
+      "sha256": "9dacae36d230695751e83c5e25d27c40b004547341b58ca03a57a8ef613116ba"
+    },
+    "cp107-enchant-domains/candidate/server-source/src/main/java/org/jfzr/economy/EnchantService.java": {
+      "bytes": 16245,
+      "sha256": "c13ba4fda5f17acd4448559b9eca44d2c1fec39378d55acef66ef46852bdd5d6"
+    },
+    "cp107-enchant-domains/candidate/server-source/src/main/java/org/jfzr/economy/EnchantSlotLookup.java": {
+      "bytes": 3832,
+      "sha256": "fbc65ff80dcb757cec02e8b9179ba180ce33f4ea3f51f7ddb17bd6e26d62121a"
+    },
+    "cp107-enchant-domains/candidate/server-source/src/main/java/org/jfzr/economy/EnchantSlotStore.java": {
+      "bytes": 5738,
+      "sha256": "0a2f606ce186ddc28e4945c642ef5a48102c3d650a6d65555d4dbe085f333d09"
+    },
+    "cp107-enchant-domains/candidate/server-source/src/main/java/org/jfzr/economy/EnchantTargetRules.java": {
+      "bytes": 5113,
+      "sha256": "9816618f92b4af8bbd07f778c36ee925dcca27b642c77c707eb471df0b0e7b3e"
+    },
+    "cp107-enchant-domains/plan.json": {
+      "bytes": 3672,
+      "sha256": "77ce4ecaeece3d01175a5b2c735993c321d9e31bfa74bb92701a180c6290bd97"
+    },
+    "cp107-enchant-domains/prepare.log": {
+      "bytes": 1037,
+      "sha256": "2b6683d64b04c292ee85bb2c9947d20b8da6a1352286aff3c9fdea44a23df798"
+    },
+    "cp107-enchant-domains/prepare.py": {
+      "bytes": 7530,
+      "sha256": "50c6922c0f125c59fb7748ea5969be4b9830748e9c1c8181d6c0764f74334be6"
+    },
+    "cp107-enchant-domains/verify.py": {
+      "bytes": 3576,
+      "sha256": "ea05fa54079875b680eb79554c63b91e86c3204c96ef36fea212e0b32b56a05d"
+    },
+    "cp107-freeze-inputs.json": {
+      "bytes": 24482,
+      "sha256": "659e74c66e625b5276c3f31816a5b0e8845d55424058ec72f45ff2a4c5c45e77"
+    },
+    "cp107-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "19383561eb4982bb7075a000bd962b0aded4e4c50a9ef3c94b01a1e80ea205a5"
+      "sha256": "385cec072ee3558fe2c3226da51f1d5c331ce7e1684eb419f60926c5a61c73cc"
     },
-    "cp106-owned-sloc/run.py": {
+    "cp107-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "3fd1ce74df5a562a783479df196cdcc6c37418fc863ba19348c2a57a5d02f56c"
+      "sha256": "caf5cddbf229159c2943edfa7851a2ab383e4e9e1e76cd1fc14cdd92cce2a49d"
     },
-    "cp106-sbf4-index-storage/1-A-measurement.json": {
-      "bytes": 467,
-      "sha256": "d4eac8e67d50aaf29549756d24b17a3535276bf5cbda0d1718283edae5c50d8a"
+    "cp107-pvp-domain-design/RoundContract.java": {
+      "bytes": 7497,
+      "sha256": "dc33f5b264e56ff97a56d3ce6344e55b02cea842eb2283007cbdd0e65746d122"
     },
-    "cp106-sbf4-index-storage/1-A/files.json": {
-      "bytes": 10244,
-      "sha256": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704"
+    "cp107-pvp-domain-design/candidate/server-source/src/main/java/org/jfzr/pvp/PvpCombatScoring.java": {
+      "bytes": 3900,
+      "sha256": "1bf9a33cbc7bd31ec270399ed7977108b461dabcecdec234ed5f9de36d750fe1"
     },
-    "cp106-sbf4-index-storage/1-A/process.log": {
-      "bytes": 711,
-      "sha256": "60570a26cb13561df0dbf7a48d79c004304f2014ee4a9cd2a7316de4ce450b4a"
+    "cp107-pvp-domain-design/candidate/server-source/src/main/java/org/jfzr/pvp/PvpDuelSettlement.java": {
+      "bytes": 6456,
+      "sha256": "c174d981831e4b581229d65d4ea0821337dda7acba359faaa0eaa1e557504dca"
     },
-    "cp106-sbf4-index-storage/1-B-measurement.json": {
-      "bytes": 467,
-      "sha256": "07566d7ae20de19fb306561b08ffe5af433babdfcc981b0252411e67965abdd6"
+    "cp107-pvp-domain-design/candidate/server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": {
+      "bytes": 32513,
+      "sha256": "886c37a7f329db66a6e8f7f88720bcc660e826099a14a69ed849eb8d870a0b93"
     },
-    "cp106-sbf4-index-storage/1-B/files.json": {
-      "bytes": 10244,
-      "sha256": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704"
+    "cp107-pvp-domain-design/candidate/server-source/src/main/java/org/jfzr/pvp/PvpMatchmakingStore.java": {
+      "bytes": 8882,
+      "sha256": "90e0ce4329435ceb0febc15c5972d69dadebf5474c8b34621efdda9bdaba1d95"
     },
-    "cp106-sbf4-index-storage/1-B/process.log": {
-      "bytes": 711,
-      "sha256": "60570a26cb13561df0dbf7a48d79c004304f2014ee4a9cd2a7316de4ce450b4a"
+    "cp107-pvp-domain-design/candidate/server-source/src/main/java/org/jfzr/pvp/PvpRoomDeparture.java": {
+      "bytes": 4023,
+      "sha256": "bb4e2d3b3564851cd2ff12e15081f501622ef1098e93c839adcaa01ff0987475"
     },
-    "cp106-sbf4-index-storage/2-A-measurement.json": {
-      "bytes": 466,
-      "sha256": "34a755ada0d2a4f41183a42f34c6b49da65a58c086342baab86dfd6ad94bed2c"
+    "cp107-pvp-domain-design/candidate/server-source/src/main/java/org/jfzr/pvp/PvpRoundFlow.java": {
+      "bytes": 5307,
+      "sha256": "4f9a979cc78339820c2dd654e95e5de40248832b9acb549dd467808cf6e9ee38"
     },
-    "cp106-sbf4-index-storage/2-A/files.json": {
-      "bytes": 10244,
-      "sha256": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704"
+    "cp107-pvp-domain-design/plan.json": {
+      "bytes": 5882,
+      "sha256": "3b5c6be12971b3798a0f35d4515656068dbf40cc3ee1cea731df720015cfbbf7"
     },
-    "cp106-sbf4-index-storage/2-A/process.log": {
-      "bytes": 711,
-      "sha256": "60570a26cb13561df0dbf7a48d79c004304f2014ee4a9cd2a7316de4ce450b4a"
+    "cp107-pvp-domain-design/prepare.log": {
+      "bytes": 1514,
+      "sha256": "8763b47c20038b93d40e191d0a6a7a8e1f25685ce6e6e05798be473848871f5e"
     },
-    "cp106-sbf4-index-storage/2-B-measurement.json": {
-      "bytes": 467,
-      "sha256": "c7657ec24b270be8f7da7d5ef76bda899afaa43829ff05f42fd00e015b79375a"
+    "cp107-pvp-domain-design/prepare.py": {
+      "bytes": 11002,
+      "sha256": "d48a58ad0870df8f72dbc5fe840bde3e586adf63eb56a2c483b0fc6a34f24f75"
     },
-    "cp106-sbf4-index-storage/2-B/files.json": {
-      "bytes": 10244,
-      "sha256": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704"
+    "cp107-pvp-domain-design/verify.py": {
+      "bytes": 5350,
+      "sha256": "c2563a9e5e5fce0100c0278002f49cc1914cc1b1b34a76ae513169fc225d578f"
     },
-    "cp106-sbf4-index-storage/2-B/process.log": {
-      "bytes": 711,
-      "sha256": "60570a26cb13561df0dbf7a48d79c004304f2014ee4a9cd2a7316de4ce450b4a"
+    "cp107-pvp-score-flow/B/server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": {
+      "bytes": 51108,
+      "sha256": "155d26129fb9de3e395a616681cb8da11700d4a273f528dbf51ae6acde51b4ad"
     },
-    "cp106-sbf4-index-storage/3-A-measurement.json": {
-      "bytes": 467,
-      "sha256": "e1bf5fac2e26c94b5bb7e7e345b68d67fc3eebac21639ef768da8cc4628a6d6c"
+    "cp107-pvp-score-flow/B/server-source/src/test/java/org/jfzr/pvp/PvpRewardChannelTrialTeamRegression.java": {
+      "bytes": 20337,
+      "sha256": "bc87089d81944927a7afca31fc4cea12cce5d656a3c32401d5623d1abd59e5dd"
     },
-    "cp106-sbf4-index-storage/3-A/files.json": {
-      "bytes": 10244,
-      "sha256": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704"
+    "cp107-pvp-score-flow/plan.json": {
+      "bytes": 1760,
+      "sha256": "eeb300730ce9c2703df7837cffe06363d3294f008aa9325437a713d580cf1e05"
     },
-    "cp106-sbf4-index-storage/3-A/process.log": {
-      "bytes": 711,
-      "sha256": "60570a26cb13561df0dbf7a48d79c004304f2014ee4a9cd2a7316de4ce450b4a"
-    },
-    "cp106-sbf4-index-storage/3-B-measurement.json": {
-      "bytes": 466,
-      "sha256": "042522a69551378875d8e67924ceed7ff117e4b50e83f4f375121d79c9b6a441"
-    },
-    "cp106-sbf4-index-storage/3-B/files.json": {
-      "bytes": 10244,
-      "sha256": "a76d83d4206cc18a39ba09897d3d029b49e15c82cc47822a698f3123afca3704"
-    },
-    "cp106-sbf4-index-storage/3-B/process.log": {
-      "bytes": 711,
-      "sha256": "60570a26cb13561df0dbf7a48d79c004304f2014ee4a9cd2a7316de4ce450b4a"
-    },
-    "cp106-sbf4-index-storage/controller.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp106-sbf4-index-storage/decision.json": {
-      "bytes": 6227,
-      "sha256": "6efaa9a7ae28c983dd3076e53bf4ea8c72f75ea3f87790464bc49e84a58b8634"
-    },
-    "cp106-sbf4-index-storage/layout-census.json": {
-      "bytes": 727,
-      "sha256": "fb800b3b5666eab0f1ebd6f889860f57575a53b054fdbc263c248fd2dab2e659"
-    },
-    "cp106-sbf4-index-storage/measure.py": {
-      "bytes": 5572,
-      "sha256": "9f650a26282c9984d2b1031c297c825d51cc3141f8be19277313f7ad3764deec"
-    },
-    "cp106-sbf4-index-storage/plan.json": {
-      "bytes": 11281,
-      "sha256": "2858937e202cb820a7a361b84b4cea3af03a84a36c8bc9efe38c77547023652a"
-    },
-    "cp106-sbf4-index-storage/publish-A-measurement.json": {
-      "bytes": 776,
-      "sha256": "28094eb20290b261dd37cbc8710c310ba204f97329bbc7b70c493921931e6c08"
-    },
-    "cp106-sbf4-index-storage/publish-A/files.json": {
-      "bytes": 1513,
-      "sha256": "606b53e85f31b4c8daadae0af7cc263bb14761817298e83b60a86146cb54fedc"
-    },
-    "cp106-sbf4-index-storage/publish-A/process.log": {
-      "bytes": 107,
-      "sha256": "72b29207dbafef024095c547a4010123b4f2ce0142bf74299af1e041df90b1d3"
-    },
-    "cp106-sbf4-index-storage/publish-B-measurement.json": {
-      "bytes": 776,
-      "sha256": "a7da64b19ac9411f26af68b3b9189639501de8b2d0796f1cc668a77a9a90f86c"
-    },
-    "cp106-sbf4-index-storage/publish-B/files.json": {
-      "bytes": 1513,
-      "sha256": "606b53e85f31b4c8daadae0af7cc263bb14761817298e83b60a86146cb54fedc"
-    },
-    "cp106-sbf4-index-storage/publish-B/process.log": {
-      "bytes": 107,
-      "sha256": "72b29207dbafef024095c547a4010123b4f2ce0142bf74299af1e041df90b1d3"
-    },
-    "cp106-test-bytecode-witness/A-balance-LootProgressionMetricsGuardsRegression.log": {
-      "bytes": 77,
-      "sha256": "458e850aa8ded18f10dfb475811fec0f3f31bdd9fcba0b61c7dbaccd4187b6d3"
-    },
-    "cp106-test-bytecode-witness/A-data-dao-ConsumableCooldownBatchAndRollbackRegression.log": {
-      "bytes": 241,
-      "sha256": "bbd4dc6082eb25c38d7d2d4bc2d87b854cc0d3bdec68dc6bb18f262ecbd578ca"
-    },
-    "cp106-test-bytecode-witness/A-data-dao-ItemExpiryAndNullInstanceEquipRegression.log": {
-      "bytes": 235,
-      "sha256": "e72dcb513b0ee3b58e0748d9edefdfb96dd5cf03891ff4178bd62b36d8400f0e"
-    },
-    "cp106-test-bytecode-witness/A-data-sdb-RelationBuilderViewFailureRegression.log": {
-      "bytes": 2885,
-      "sha256": "5b2a829e6f6e087ef37008a3f2fa02630051e0a2117f63498c82fa0cf078fe8d"
-    },
-    "cp106-test-bytecode-witness/A-data-sdb-SdbCaseInsensitiveColumnRegression.log": {
-      "bytes": 2331,
-      "sha256": "d535adc3f94be8b567408c793dc3dc6127ef939b14312e6ac176a352846fa2d2"
-    },
-    "cp106-test-bytecode-witness/A-data-sdb-SdbTransactionAtomicityRegression.log": {
-      "bytes": 6830,
-      "sha256": "b1f6eba73c67682f422ffbddb023ba1fe10968a6683277726895897923240e17"
-    },
-    "cp106-test-bytecode-witness/A-feature-CharacterWalletStoreRegression.log": {
-      "bytes": 3434,
-      "sha256": "4466189449d71578d1d7d44ee90ecf4684dd823bfd671f1536e35bb2c095afa3"
-    },
-    "cp106-test-bytecode-witness/A-world-stage-ParallelMazeRouteSessionRegression.log": {
-      "bytes": 43,
-      "sha256": "022ab8b3126579e7816a5f0f0c844385ad01d6b80bc4bcf18a1d952f74da3451"
-    },
-    "cp106-test-bytecode-witness/A-world-stage-SpecialTimeAttackCatalogRegression.log": {
-      "bytes": 43,
-      "sha256": "952e7b11ff21594d2835d8d119c83a079a35778bbaebc4553146da1203fcb645"
-    },
-    "cp106-test-bytecode-witness/B-balance-LootProgressionMetricsGuardsRegression.log": {
-      "bytes": 77,
-      "sha256": "458e850aa8ded18f10dfb475811fec0f3f31bdd9fcba0b61c7dbaccd4187b6d3"
-    },
-    "cp106-test-bytecode-witness/B-data-dao-ConsumableCooldownBatchAndRollbackRegression.log": {
-      "bytes": 241,
-      "sha256": "b433caec9edb9997f462006c75592044085b6240c618e4ac21f920c7ca85615a"
-    },
-    "cp106-test-bytecode-witness/B-data-dao-ItemExpiryAndNullInstanceEquipRegression.log": {
-      "bytes": 234,
-      "sha256": "09f6c482938cbea8070a5ec6ecbe256ae35c14a7e330099f831cb0467b86fab3"
-    },
-    "cp106-test-bytecode-witness/B-data-sdb-RelationBuilderViewFailureRegression.log": {
-      "bytes": 2885,
-      "sha256": "602fb869fe2a9234e30d35bf1512ae42a3b30d2bb44f8d8efc8c44c47d36eb5e"
-    },
-    "cp106-test-bytecode-witness/B-data-sdb-SdbCaseInsensitiveColumnRegression.log": {
-      "bytes": 2330,
-      "sha256": "909847f4993e60e1cc19fcff0468158e5d2d5175a1459b178160d3fcb44377b7"
-    },
-    "cp106-test-bytecode-witness/B-data-sdb-SdbTransactionAtomicityRegression.log": {
-      "bytes": 6819,
-      "sha256": "1b00af9148246b4b5c78020f162602ee4ccdea5e76ce82127ff691a9906df99d"
-    },
-    "cp106-test-bytecode-witness/B-feature-CharacterWalletStoreRegression.log": {
-      "bytes": 3426,
-      "sha256": "7916fcc22f160857534f066999ae3f577413c2c4e606aa930eaa9bb1da766f03"
-    },
-    "cp106-test-bytecode-witness/B-world-stage-ParallelMazeRouteSessionRegression.log": {
-      "bytes": 43,
-      "sha256": "022ab8b3126579e7816a5f0f0c844385ad01d6b80bc4bcf18a1d952f74da3451"
-    },
-    "cp106-test-bytecode-witness/B-world-stage-SpecialTimeAttackCatalogRegression.log": {
-      "bytes": 43,
-      "sha256": "952e7b11ff21594d2835d8d119c83a079a35778bbaebc4553146da1203fcb645"
-    },
-    "cp106-test-bytecode-witness/TestBehaviorShape.java": {
-      "bytes": 3217,
-      "sha256": "698c278001c72be0f57b9171dafdf22b29c7fdbaaa1591219d937bd0b9aac4af"
-    },
-    "cp106-test-bytecode-witness/compile-symbolic-observer.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp106-test-bytecode-witness/controller.log": {
-      "bytes": 525,
-      "sha256": "5bb87b9c8361ede22b08b059ce793ea241214a8d812dd52cb5e3788f56b10bd1"
-    },
-    "cp106-test-bytecode-witness/decision.json": {
-      "bytes": 11574,
-      "sha256": "f6d4240d39375850b33ac8fd3e25c5fee652a916483df55079c1b01ac3b08ae6"
-    },
-    "cp106-test-bytecode-witness/live-normal-javac.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp106-test-bytecode-witness/owners.txt": {
-      "bytes": 1569,
-      "sha256": "51d45476811a018ae925c7aeafc8c6b76d2435bf69def44ca4272e5ebe2c8c1a"
-    },
-    "cp106-test-bytecode-witness/symbolic-bytecode.log": {
-      "bytes": 102,
-      "sha256": "b85a59b98979e2ac212aac44ccecba23056f11372f2569d07dac0f990e343bd3"
-    },
-    "cp106-test-bytecode-witness/verify.py": {
-      "bytes": 7519,
-      "sha256": "44a0c98c35ee389ad12e8cebd60a7f441aea9a8a078eb80cdd6a8efc50ac4799"
-    },
-    "cp106-test-semantics/bytecode-delta.txt": {
-      "bytes": 40731,
-      "sha256": "96924b308c7c183228e134cb1abe4613912e505ad2e251f416808ba09a418ecb"
-    },
-    "cp106-test-semantics/decision.json": {
-      "bytes": 1879,
-      "sha256": "0bd51fb0df52be28b1525bcd22f966a0d23e689037c39f9f80587490732b6168"
-    },
-    "cp106-test-symbols/decision.json": {
-      "bytes": 1524,
-      "sha256": "473db972c1a26ef86595f29c2bd1a8b1dc3c8aa572046ecd7c3b2bad30af2c5c"
-    },
-    "cp106-test-verified/decision.json": {
-      "bytes": 2082,
-      "sha256": "285ac2c0be6b9766f4758b758b33a2b499aa20c56dc61328c30b8fcc0d07c635"
-    },
-    "cp106-test-verified/symbolic-bytecode.log": {
-      "bytes": 200,
-      "sha256": "0679ebf9554c6b4f0b70fae2aea8853db37e7ed52e7fe5b5c6c7004359553dc4"
+    "cp107-pvp-score-flow/verify.py": {
+      "bytes": 5008,
+      "sha256": "050d196403c6c2def218de1b0cf85198a0853d2a16ca1db88d5cedee3663139a"
     }
   }
 }

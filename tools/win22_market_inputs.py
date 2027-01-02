@@ -9,7 +9,9 @@ from collections import defaultdict
 from fractions import Fraction
 import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sqlite3
 from xml.etree import ElementTree as ET
 from p10_economy_catalog import SCRIPT_NAMES, select_gear, int_pair, assign_salvage
@@ -281,6 +283,17 @@ def build(db_path, resource, comparison):
         ),
     )
 
+def write_new_quotes(output, result):
+    """Expose the final name only after a complete write; never replace an existing user's file."""
+    with TemporaryDirectory(prefix=".market-quotes-", dir=output.parent) as scratch:
+        staged = Path(scratch) / "quotes.json"
+        with staged.open("w", encoding="utf8") as out:
+            json.dump(result, out, ensure_ascii=False, indent=2)
+        if os.name == "nt":
+            staged.rename(output)
+        else:
+            os.link(staged, output)
+
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
@@ -289,10 +302,9 @@ if __name__ == "__main__":
     a = p.parse_args()
     try:
         result = build(a.database, a.resource, a.compare_resource)
+        write_new_quotes(a.output, result)
     except (OSError, ValueError) as failure:
         p.exit(1, f"{failure}\n")
-    with a.output.open("x", encoding="utf8") as out:
-        json.dump(result, out, ensure_ascii=False, indent=2)
     print(
         json.dumps(
             {
