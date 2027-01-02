@@ -218,6 +218,7 @@ public final class L016PartyConcurrentLootTest {
       List<Packet> soloRx = new CopyOnWriteArrayList<>();
       PartyRuntimeService parties = makePartyService(sessions, (p, pkt) -> {}, System::nanoTime);
       Session solo = makeSession(sessions, 201, "SoloHero", "solo-run-uuid-001");
+      solo.combatSector("Sector_Solo_1");
       FairPlayReportBridge.clear(solo);
 
       L016ChestLedgerStore ledger = new L016ChestLedgerStore();
@@ -264,6 +265,7 @@ public final class L016PartyConcurrentLootTest {
       SessionManager sessions = new SessionManager();
       PartyRuntimeService parties = makePartyService(sessions, (p, pkt) -> {}, System::nanoTime);
       Session solo = makeSession(sessions, 301, "RestartHero", "solo-run-restart-01");
+      solo.combatSector("Sector_R");
       ChestOpenRequest req = new ChestOpenRequest("Sector_R", "Chest_R", "ITEM_CORE", 1);
 
       L016SecretRoomCoordinator firstCoordinator =
@@ -308,6 +310,7 @@ public final class L016PartyConcurrentLootTest {
           makeSession(sessions, 402, "MateR1", "s-402"),
           makeSession(sessions, 403, "MateR2", "s-403"),
           makeSession(sessions, 404, "MateR3", "s-404"));
+      members.forEach(m -> m.combatSector("Sector_Fail"));
       PartyModels.PartySnapshot party = buildFourPlayerParty(parties, members);
       PartyDungeonSync.RunSnapshot run =
           parties.dungeonSync().beginRun(party, "Stage_Secret_01", "Sector_Fail", 1, 0);
@@ -361,6 +364,7 @@ public final class L016PartyConcurrentLootTest {
           makeSession(sessions, 502, "GateMate1", "s-502"),
           makeSession(sessions, 503, "GateMate2", "s-503"),
           makeSession(sessions, 504, "GateMate3", "s-504"));
+      members.forEach(m -> m.combatSector("Sector_Gate"));
       PartyModels.PartySnapshot party = buildFourPlayerParty(parties, members);
       PartyDungeonSync.RunSnapshot run1 =
           parties.dungeonSync().beginRun(party, "Stage_Secret_01", "Sector_Gate", 1, 0);
@@ -403,12 +407,125 @@ public final class L016PartyConcurrentLootTest {
     }
   }
 
+  private static void testInvalidSectorInjectionAndDoorSlotCap() throws Exception {
+    Path dbFile = Files.createTempFile("l016-sector-guard-", ".db");
+    try (Database db = new Database(dbFile.toString())) {
+      SessionManager sessions = new SessionManager();
+      List<Packet> rx = new CopyOnWriteArrayList<>();
+      PartyRuntimeService parties = makePartyService(sessions, (p, pkt) -> {}, System::nanoTime);
+      Session solo = makeSession(sessions, 601, "AttackerHero", "solo-run-attack-01");
+      solo.combatSector("Sector_Valid_1");
+      L016PartyRoomBroadcaster broadcaster =
+          new L016PartyRoomBroadcaster(sessions, (peer, pkt) -> rx.add(pkt));
+      L016SecretRoomCoordinator coordinator =
+          new L016SecretRoomCoordinator(db, parties, new L016ChestLedgerStore(), broadcaster);
+
+      for (int i = 0; i < 100; i++) {
+        var res = coordinator.triggerSecretDoor(solo, "Sector_Fake_" + i);
+        check(
+            res.status() == DoorStatus.REJECTED_INVALID_INPUT && res.broadcastedCount() == 0,
+            "非法随机 sectorId 必须返回 REJECTED_INVALID_INPUT 且零广播");
+      }
+      check(coordinator.activeRoomCount() == 0, "非法 sectorId 不得创建房间条目");
+      check(coordinator.doorSlotCount("solo:solo-run-attack-01") == 0, "非法 sectorId 不得分配 doorSlot");
+      check(rx.isEmpty(), "非法 sectorId 注入期间广播计数必须严格为 0");
+
+      var chestInvalid =
+          coordinator.openSecretChest(
+              solo, new ChestOpenRequest("Sector_Fake_0", "Chest_X", "ITEM_X", 1), null);
+      check(
+          chestInvalid.status() == ChestStatus.REJECTED_INVALID_INPUT,
+          "非法 sectorId 开箱必须返回 REJECTED_INVALID_INPUT");
+
+      // Permissive SectorValidator with maxDoorSlots=3 must still cap door slots and stop broadcasting.
+      L016SecretRoomCoordinator cappedCoordinator =
+          new L016SecretRoomCoordinator(
+              db,
+              parties,
+              new L016ChestLedgerStore(),
+              broadcaster,
+              System::nanoTime,
+              System::currentTimeMillis,
+              L016SecretRoomCoordinator.DEFAULT_ROOM_TTL_NS,
+              (s, sec) -> true,
+              16,
+              3,
+              4,
+              4);
+      int unlocked = 0;
+      int rejected = 0;
+      for (int i = 0; i < 10; i++) {
+        var res = cappedCoordinator.triggerSecretDoor(solo, "Sector_Allowed_" + i);
+        if (res.status() == DoorStatus.UNLOCKED_NOW) {
+          unlocked++;
+        } else if (res.status() == DoorStatus.REJECTED_INVALID_INPUT) {
+          rejected++;
+          check(res.broadcastedCount() == 0, "超出 maxDoorSlots 拒绝时不得广播");
+        }
+      }
+      check(unlocked == 3 && rejected == 7, "maxDoorSlots=3 时应仅允许前 3 个扇区并拒绝其余 7 个");
+      check(
+          cappedCoordinator.doorSlotCount("solo:solo-run-attack-01") == 3,
+          "房间 doors 槽位数必须严格等于 maxDoorSlots=3");
+      check(rx.size() == 3, "总广播数必须严格等于 3");
+    } finally {
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void testLedgerStoreMultiDatabaseAndBatchedPruning() throws Exception {
+    Path dbFile1 = Files.createTempFile("l016-ledger-db1-", ".db");
+    Path dbFile2 = Files.createTempFile("l016-ledger-db2-", ".db");
+    try (Database db1 = new Database(dbFile1.toString());
+        Database db2 = new Database(dbFile2.toString())) {
+      L016ChestLedgerStore store = new L016ChestLedgerStore();
+      var entry1 =
+          new L016ChestLedgerStore.LedgerEntry(
+              "run-db1", "SecA", "Chest1", 101, 0, "drop-1", "SOLO", 1_000L);
+      check(store.insertAndSettle(db1, entry1, null).inserted(), "首个 Database 写入必须成功");
+      check(store.countRows(db1, "run-db1", "SecA", "Chest1") == 1, "首个 Database 应有 1 条记录");
+
+      // Reuse the same L016ChestLedgerStore instance on a brand new Database file.
+      var entry2 =
+          new L016ChestLedgerStore.LedgerEntry(
+              "run-db2", "SecA", "Chest1", 102, 0, "drop-2", "SOLO", 1_000L);
+      check(store.insertAndSettle(db2, entry2, null).inserted(), "复用同一 store 写入第二个 Database 必须自动建表并成功");
+      check(store.countRows(db2, "run-db2", "SecA", "Chest1") == 1, "第二个 Database 应有 1 条记录");
+
+      long[] timestamps = {2_000L, 3_000L, 5_000L, 6_000L};
+      for (int i = 0; i < timestamps.length; i++) {
+        var e =
+            new L016ChestLedgerStore.LedgerEntry(
+                "run-db2", "SecA", "Chest" + (i + 2), 102, 0, "drop-p-" + i, "SOLO", timestamps[i]);
+        check(store.insertAndSettle(db2, e, null).inserted(), "插入待归档账本行应成功");
+      }
+
+      int batch1 = store.pruneEntriesBefore(db2, 4_000L, 2);
+      check(batch1 == 2, "首批分批归档应受 batchLimit=2 约束，实际删除=" + batch1);
+      int batch2 = store.pruneEntriesBefore(db2, 4_000L, 2);
+      check(batch2 == 1, "第二批分批归档应删除剩余 1 条过期记录，实际删除=" + batch2);
+      int batch3 = store.pruneEntriesBefore(db2, 4_000L, 2);
+      check(batch3 == 0, "无过期记录后归档应返回 0");
+
+      check(store.countRows(db2, "run-db2", "SecA", "Chest1") == 0, "created_at_ms=1000 记录应已清理");
+      check(store.countRows(db2, "run-db2", "SecA", "Chest2") == 0, "created_at_ms=2000 记录应已清理");
+      check(store.countRows(db2, "run-db2", "SecA", "Chest3") == 0, "created_at_ms=3000 记录应已清理");
+      check(store.countRows(db2, "run-db2", "SecA", "Chest4") == 1, "created_at_ms=5000 较新记录必须完整保留");
+      check(store.countRows(db2, "run-db2", "SecA", "Chest5") == 1, "created_at_ms=6000 较新记录必须完整保留");
+    } finally {
+      Files.deleteIfExists(dbFile1);
+      Files.deleteIfExists(dbFile2);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testFourThreadConcurrentChestMutexAndBroadcast();
     testSoloFallbackAndHundredReplayFairPlay();
     testCrossRestartPersistenceIdempotency();
     testTransactionFailureRollbackAllowsRetry();
     testPreconditionDoorGateAndRunCompletionCleanup();
+    testInvalidSectorInjectionAndDoorSlotCap();
+    testLedgerStoreMultiDatabaseAndBatchedPruning();
     System.out.println("PASS: L016PartyConcurrentLootTest");
   }
 }

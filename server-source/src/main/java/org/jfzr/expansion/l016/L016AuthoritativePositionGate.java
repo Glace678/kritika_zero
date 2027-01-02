@@ -5,7 +5,10 @@
 
 package org.jfzr.expansion.l016;
 
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.expansion.l016.L016LootMotionTokenBucket.StepVerdict;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.feature.P12CombatReports;
@@ -19,12 +22,19 @@ public final class L016AuthoritativePositionGate {
   private static final Logger log = LoggerFactory.getLogger(L016AuthoritativePositionGate.class);
   public static final double DEFAULT_PICKUP_RADIUS = 450.0;
   public static final double DEFAULT_PICKUP_VERTICAL = 300.0;
+  public static final int DEFAULT_MAX_TRACKED_RISK_STATES = 8192;
+  public static final long DEFAULT_RISK_STATE_TTL_MS = 30L * 60_000L;
+  private static final long MAX_SWEEP_INTERVAL_MS = 60_000L;
 
   private static final L016AuthoritativePositionGate SHARED =
       new L016AuthoritativePositionGate(L016LootMotionTokenBucket.shared());
 
   private final L016LootMotionTokenBucket tokenBucket;
+  private final int maxTrackedRiskStates;
+  private final long riskStateTtlMs;
+  private final long sweepIntervalMs;
   private final ConcurrentHashMap<Long, RiskState> riskStates = new ConcurrentHashMap<>();
+  private final AtomicLong lastSweepMs = new AtomicLong(Long.MIN_VALUE);
 
   public record CommitVerdict(
       boolean committed,
@@ -44,15 +54,34 @@ public final class L016AuthoritativePositionGate {
   private static final class RiskState {
     long rejectedCount;
     long lastRejectedMs;
+    long lastTouchedMs;
     String lastReason = "NONE";
     float[] lastRejectedPos;
+
+    RiskState(long nowMs) {
+      this.lastTouchedMs = nowMs;
+    }
   }
 
   public L016AuthoritativePositionGate(L016LootMotionTokenBucket tokenBucket) {
+    this(tokenBucket, DEFAULT_MAX_TRACKED_RISK_STATES, DEFAULT_RISK_STATE_TTL_MS);
+  }
+
+  public L016AuthoritativePositionGate(
+      L016LootMotionTokenBucket tokenBucket, int maxTrackedRiskStates, long riskStateTtlMs) {
     if (tokenBucket == null) {
       throw new IllegalArgumentException("tokenBucket must not be null");
     }
+    if (maxTrackedRiskStates <= 0) {
+      throw new IllegalArgumentException("maxTrackedRiskStates must be positive");
+    }
+    if (riskStateTtlMs <= 0L) {
+      throw new IllegalArgumentException("riskStateTtlMs must be positive");
+    }
     this.tokenBucket = tokenBucket;
+    this.maxTrackedRiskStates = maxTrackedRiskStates;
+    this.riskStateTtlMs = riskStateTtlMs;
+    this.sweepIntervalMs = Math.min(MAX_SWEEP_INTERVAL_MS, Math.max(1L, riskStateTtlMs / 2L));
   }
 
   public static L016AuthoritativePositionGate shared() {
@@ -148,35 +177,46 @@ public final class L016AuthoritativePositionGate {
 
   public void clearSession(long sessionKey) {
     tokenBucket.clearSession(sessionKey);
-    riskStates.remove(sessionKey);
+    riskStates.computeIfPresent(sessionKey, (key, state) -> null);
+  }
+
+  public int trackedRiskStateCount() {
+    return riskStates.size();
   }
 
   public long rejectionCount(long sessionKey) {
-    RiskState state = riskStates.get(sessionKey);
-    if (state == null) {
-      return 0L;
-    }
-    synchronized (state) {
-      return state.rejectedCount;
-    }
+    AtomicLong countRef = new AtomicLong(0L);
+    riskStates.computeIfPresent(
+        sessionKey,
+        (key, state) -> {
+          countRef.set(state.rejectedCount);
+          return state;
+        });
+    return countRef.get();
   }
 
   public RiskSummary riskSummary(long sessionKey) {
-    RiskState state = riskStates.get(sessionKey);
     float[] lastAccepted = tokenBucket.lastAcceptedPosition(sessionKey);
-    if (state == null) {
-      return new RiskSummary(sessionKey, 0L, 0L, "NONE", lastAccepted, null);
-    }
-    synchronized (state) {
-      float[] rejectedCopy = state.lastRejectedPos == null ? null : copyPoint(state.lastRejectedPos);
-      return new RiskSummary(
-          sessionKey,
-          state.rejectedCount,
-          state.lastRejectedMs,
-          state.lastReason,
-          lastAccepted,
-          rejectedCopy);
-    }
+    AtomicReference<RiskSummary> summaryRef = new AtomicReference<>();
+    riskStates.computeIfPresent(
+        sessionKey,
+        (key, state) -> {
+          float[] rejectedCopy =
+              state.lastRejectedPos == null ? null : copyPoint(state.lastRejectedPos);
+          summaryRef.set(
+              new RiskSummary(
+                  sessionKey,
+                  state.rejectedCount,
+                  state.lastRejectedMs,
+                  state.lastReason,
+                  lastAccepted,
+                  rejectedCopy));
+          return state;
+        });
+    RiskSummary summary = summaryRef.get();
+    return summary != null
+        ? summary
+        : new RiskSummary(sessionKey, 0L, 0L, "NONE", lastAccepted, null);
   }
 
   private CommitVerdict recordRejection(
@@ -186,15 +226,22 @@ public final class L016AuthoritativePositionGate {
       long nowMs,
       String reason,
       StepVerdict step) {
-    RiskState state = riskStates.computeIfAbsent(sessionKey, ignored -> new RiskState());
-    long count;
-    synchronized (state) {
-      state.rejectedCount++;
-      state.lastRejectedMs = nowMs;
-      state.lastReason = reason;
-      state.lastRejectedPos = isValidPoint(candidatePos) ? copyPoint(candidatePos) : null;
-      count = state.rejectedCount;
-    }
+    prepareRiskInsert(sessionKey, nowMs);
+    AtomicLong countRef = new AtomicLong(0L);
+    riskStates.compute(
+        sessionKey,
+        (key, existing) -> {
+          RiskState state = existing == null ? new RiskState(nowMs) : existing;
+          state.rejectedCount++;
+          state.lastRejectedMs = nowMs;
+          state.lastTouchedMs = Math.max(state.lastTouchedMs, nowMs);
+          state.lastReason = reason;
+          state.lastRejectedPos = isValidPoint(candidatePos) ? copyPoint(candidatePos) : null;
+          countRef.set(state.rejectedCount);
+          return state;
+        });
+    evictRiskOverflow(sessionKey);
+    long count = countRef.get();
     float[] authoritative = authoritativePositionOf(sessionKey, session);
     log.warn(
         "[L016-fairplay] rejected position/pickup sessionKey={} reason={} count={}",
@@ -202,6 +249,47 @@ public final class L016AuthoritativePositionGate {
         reason,
         count);
     return new CommitVerdict(false, reason, authoritative, count, step);
+  }
+
+  private void prepareRiskInsert(long sessionKey, long nowMs) {
+    maybeSweepRiskStates(nowMs);
+    if (!riskStates.containsKey(sessionKey) && riskStates.size() >= maxTrackedRiskStates) {
+      sweepExpiredRiskStates(nowMs);
+      evictRiskUntilBelow(maxTrackedRiskStates, sessionKey);
+    }
+  }
+
+  private void maybeSweepRiskStates(long nowMs) {
+    long previous = lastSweepMs.get();
+    if (previous == Long.MIN_VALUE) {
+      lastSweepMs.compareAndSet(Long.MIN_VALUE, nowMs);
+      return;
+    }
+    if (nowMs - previous < sweepIntervalMs) {
+      return;
+    }
+    if (lastSweepMs.compareAndSet(previous, nowMs)) {
+      sweepExpiredRiskStates(nowMs);
+    }
+  }
+
+  private void sweepExpiredRiskStates(long nowMs) {
+    for (Map.Entry<Long, RiskState> entry : riskStates.entrySet()) {
+      Long key = entry.getKey();
+      riskStates.computeIfPresent(
+          key, (k, state) -> nowMs - state.lastTouchedMs >= riskStateTtlMs ? null : state);
+    }
+  }
+
+  private void evictRiskOverflow(long protectedKey) {
+    if (riskStates.size() > maxTrackedRiskStates) {
+      evictRiskUntilBelow(maxTrackedRiskStates + 1, protectedKey);
+    }
+  }
+
+  private void evictRiskUntilBelow(int targetExclusive, long protectedKey) {
+    L016BoundedMapSupport.evictOldestUntilBelow(
+        riskStates, maxTrackedRiskStates, targetExclusive, protectedKey, s -> s.lastTouchedMs);
   }
 
   private void restoreAuthoritativePosition(long sessionKey, Session session) {

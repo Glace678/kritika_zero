@@ -160,6 +160,11 @@ index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
 | `jfzr.l016.requireStepIn` | `false` | 设为 `true` 时，要求 `0xD753` 必须先在内存缓存中存在有效 `stepIn=true` 踏门记录 |
 | `jfzr.l016.stepInTtlMs` | `15000` | 严格踏门模式（`requireStepIn=true`）下踏门记录的有效期（毫秒） |
 
+### 异常边界与零半径降级语义
+
+- **重名关卡异常隔离**：`WarpGateGeometryChecker` 在 `DEFAULT_LOOKUP` 与 `evaluateDistance` 均捕获 `UniversalStageCatalog.stage` 抛出的 `IllegalArgumentException`（记录含 `stageId`/`sectorId` 的 `warn` 日志），按 `jfzr.l016.rejectUnavailableGeometry` 降级返回 `GEOMETRY_UNAVAILABLE`（默认 `false` 透传，严格模式 `true` 拒绝），绝不向 Netty EventLoop 抛出未捕获异常。
+- **零半径语义收紧**：`resolveRadius` 仅接受有限且 `declared > 0.0` 的声明半径；`declared <= 0.0`（含配置缺省写 `0.0`）统一按未声明半径处理——`jfzr.l016.rejectMissingRadius=false` 时回退 `defaultGateRadius`（默认 `3.0`），`true` 时返回 `MISSING_RADIUS` 拒绝。
+
 ---
 
 <!-- Merged from PR #896 -->
@@ -224,7 +229,15 @@ org.jfzr.expansion.l016.L016SecretRoomRouter.register(index);
 
 ## 5. 独立 SQLite 表结构与回滚策略
 
-- **独立表**：`l016_secret_chest_ledger`，主键 `PRIMARY KEY (shared_run_key, sector_id, chest_id)`，不改动存量 `monster_ground_loot` / `monster_loot_death` 表结构，不依赖 `-Djfzr.p9.enforceReports` 等默认关闭 JVM 开关。
+- **独立表**：`l016_secret_chest_ledger`，主键 `PRIMARY KEY (shared_run_key, sector_id, chest_id)`，并幂等维护二级时间戳索引 `idx_l016_chest_ledger_created_at(created_at_ms)`；建表缓存按 `Database` 实例弱引用隔离，跨库复用必建表。不改动存量 `monster_ground_loot` / `monster_loot_death` 表结构，不依赖 `-Djfzr.p9.enforceReports` 等默认关闭 JVM 开关。
+- **历史账本分批归档运维示例**（保守保留期建议远大于最长活跃副本时长，例如保留近 7 天）：
+  ```java
+  long cutoffMs = System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(7);
+  int deleted;
+  do {
+    deleted = ledgerStore.pruneEntriesBefore(ctx.database(), cutoffMs, 500);
+  } while (deleted == 500);
+  ```
 - **一键回滚步骤**：
   1. 撤销 `GameHandler.java` 中的上述 2 行挂载代码并重新构建 `server-source/build/server.jar`。
   2. 独立表 `l016_secret_chest_ledger` 可直接保留用于事后审计，或按需执行 `DROP TABLE IF EXISTS l016_secret_chest_ledger;` 清理，对存量角色与掉落存档零影响。
@@ -308,7 +321,7 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 | 1. 踩点开暗门 & 穿墙拦截 | 房间位置核实点（`StageWaveRuntime` / 移动同步已核实坐标后）与 `FeatureCommandRouter.onLocationConditionAchieve`（`0xD67A`） | 核实坐标调用 `L016ExpansionModule.onVerifiedPosition(db, session, partyRunId, stageId, sectorId, fromX, fromY, fromZ, toX, toY, toZ)`；裸 `0xD67A` 仅调用 `L016ExpansionModule.onLocationConditionHint(...)` 记风控不触发开门 | `0x7BCD`（`LocationConditionAchieveResult`）+ `0x43D1`（`EnableWarpGate`） |
 | 2. 隐藏雕像刷出、击破与密室切区 | 进扇区刷怪后调用 `spawnSectorStatues`；雕像死亡时在 `CombatHandler.onActorDestroyed` 后调用 `onStatueDestroyed`；切区时在 `StageSectorRouter.onChangeSector` 前调用 `onSectorChangeAttempt` | `L016ExpansionModule.spawnSectorStatues(...)`、`L016ExpansionModule.onStatueDestroyed(...)`、`L016ExpansionModule.onSectorChangeAttempt(...)` | 刷雕像 `0x6D54`（`IsStageObject=true`）；击破雕像 `0x43D1` |
 | 3. 隐藏哥布林 / 稀有乱入 | `StageVisitRequests.handleIntrusionNpcPop`（`0x2997`）与乱入怪击杀回调 | 触发时调用 `L016ExpansionModule.onIntrusionRequest(db, session, partyRunId, stageId, sectorId, requestedId)`；击杀时调用 `L016ExpansionModule.onIntrusionNpcKilled(...)` | 顺序下发 `0x1DFB`（`NotifyIntrusion`）+ `0x6D54`（`intrusionNpcDropItem=true`）；击杀下发 `0x75A0` |
-| 4. 密室宝箱开启结算 | 密室宝箱交互/击破入口（绕开 `MonsterDropGeneration.java:L30` 的 `HOSTILE` 过滤） | `L016ExpansionModule.onChestOpen(db, session, partyRunId, stageId, sectorId, chestId, x, y, z)`；副本结束时调用 `L016ExpansionModule.onRunEnded(partyRunId)` | `0x75A0`（`GroundLootCodec.drops`），并原子桥接 `monster_ground_loot` 供既有 `0x825B`（`MonsterLootDao.claim`）直接拾取 |
+| 4. 密室宝箱开启结算 | 密室宝箱交互/击破入口（绕开 `MonsterDropGeneration.java:L30` 的 `HOSTILE` 过滤） | `L016ExpansionModule.onChestOpen(db, session, partyRunId, stageId, sectorId, chestId, x, y, z)`；副本结算/离场时显式调用 `L016ExpansionModule.onRunEnded(partyRunId)`（同时内置 `maxActiveRuns=4096` 与 30 分钟 TTL/LRU 自治淘汰兜底） | `0x75A0`（`GroundLootCodec.drops`），并原子桥接 `monster_ground_loot` 供既有 `0x825B`（`MonsterLootDao.claim`）直接拾取 |
 
 ## 3. 一键零残留回滚步骤
 
@@ -510,7 +523,7 @@ org.jfzr.expansion.l016.L016AuthoritativePositionGate.shared()
 ```
 
 ### 3.2 登出 / 断线内存清理
-在 `GameHandler.onDisconnect(Session session)`（`#L683-L703`）或 `cleanupOnlineModesOnDisconnect(Session session)`（`#L705-L724`）中调用，防止长期运行内存泄漏：
+在 `GameHandler.onDisconnect(Session session)`（`#L683-L703`）或 `cleanupOnlineModesOnDisconnect(Session session)`（`#L705-L724`）中显式调用，同时 `L016LootMotionTokenBucket` 与 `L016AuthoritativePositionGate` 内部均内置容量上限（默认 `8192`）与 30 分钟 TTL/LRU 惰性淘汰兜底，且默认 `previewStep` 拒绝无基线拾取（`NO_BASELINE`）：
 
 ```java
 org.jfzr.expansion.l016.L016AuthoritativePositionGate.shared()

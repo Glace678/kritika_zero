@@ -5,13 +5,19 @@
 
 package org.jfzr.expansion.l016;
 
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.jfzr.session.Session;
 
 /** Thread-safe shared dungeon/party run state machine for L016 easter eggs. */
 public final class L016SharedRunState {
+  public static final int DEFAULT_MAX_ACTIVE_RUNS = 4096;
+  public static final long DEFAULT_RUN_TTL_NS = 30L * 60_000_000_000L;
+  private static final long MAX_SWEEP_INTERVAL_NS = 60_000_000_000L;
   public enum DoorStatus {
     LOCKED,
     UNLOCKED
@@ -35,6 +41,7 @@ public final class L016SharedRunState {
   }
 
   private static final class RunInstance {
+    final AtomicLong lastActivityAtNs;
     final ConcurrentHashMap<String, DoorStatus> plates = new ConcurrentHashMap<>();
     final Set<Integer> unlockedGates = ConcurrentHashMap.newKeySet();
     final Set<Integer> removedDoorBlockers = ConcurrentHashMap.newKeySet();
@@ -42,9 +49,39 @@ public final class L016SharedRunState {
     final ConcurrentHashMap<Integer, StatueStatus> statues = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, IntrusionStatus> intrusions = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, ChestStatus> chests = new ConcurrentHashMap<>();
+
+    RunInstance(long nowNs) {
+      this.lastActivityAtNs = new AtomicLong(nowNs);
+    }
+
+    void touch(long nowNs) {
+      lastActivityAtNs.accumulateAndGet(nowNs, Math::max);
+    }
   }
 
+  private final LongSupplier clockNs;
+  private final int maxActiveRuns;
+  private final long runTtlNs;
+  private final long sweepIntervalNs;
   private final ConcurrentHashMap<String, RunInstance> runs = new ConcurrentHashMap<>();
+  private final AtomicLong lastSweepNs = new AtomicLong(Long.MIN_VALUE);
+
+  public L016SharedRunState() {
+    this(System::nanoTime, DEFAULT_MAX_ACTIVE_RUNS, DEFAULT_RUN_TTL_NS);
+  }
+
+  public L016SharedRunState(LongSupplier clockNs, int maxActiveRuns, long runTtlNs) {
+    if (maxActiveRuns <= 0) {
+      throw new IllegalArgumentException("maxActiveRuns must be positive");
+    }
+    if (runTtlNs <= 0L) {
+      throw new IllegalArgumentException("runTtlNs must be positive");
+    }
+    this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+    this.maxActiveRuns = maxActiveRuns;
+    this.runTtlNs = runTtlNs;
+    this.sweepIntervalNs = Math.min(MAX_SWEEP_INTERVAL_NS, Math.max(1L, runTtlNs / 2L));
+  }
 
   public static String resolveRunKey(String partySharedRunId, Session session) {
     if (partySharedRunId != null && !partySharedRunId.isBlank()) {
@@ -66,7 +103,29 @@ public final class L016SharedRunState {
     if (sharedRunId == null || sharedRunId.isBlank()) {
       throw new IllegalArgumentException("sharedRunId must not be blank");
     }
-    return runs.computeIfAbsent(sharedRunId, ignored -> new RunInstance());
+    long nowNs = clockNs.getAsLong();
+    maybeSweepExpired(nowNs);
+    if (!runs.containsKey(sharedRunId) && runs.size() >= maxActiveRuns) {
+      sweepExpired(nowNs);
+      evictUntilBelow(maxActiveRuns, sharedRunId);
+    }
+    RunInstance run = runs.computeIfAbsent(sharedRunId, ignored -> new RunInstance(nowNs));
+    run.touch(nowNs);
+    if (runs.size() > maxActiveRuns) {
+      evictUntilBelow(maxActiveRuns + 1, sharedRunId);
+    }
+    return run;
+  }
+
+  private RunInstance existingRun(String sharedRunId) {
+    if (sharedRunId == null) {
+      return null;
+    }
+    RunInstance run = runs.get(sharedRunId);
+    if (run != null) {
+      run.touch(clockNs.getAsLong());
+    }
+    return run;
   }
 
   public boolean tryUnlockPlateDoor(
@@ -89,7 +148,7 @@ public final class L016SharedRunState {
   }
 
   public DoorStatus plateStatus(String sharedRunId, String sectorId, String eventId) {
-    RunInstance run = runs.get(sharedRunId);
+    RunInstance run = existingRun(sharedRunId);
     if (run == null) {
       return DoorStatus.LOCKED;
     }
@@ -97,7 +156,7 @@ public final class L016SharedRunState {
   }
 
   public boolean isDoorBlockerRemoved(String sharedRunId, int blockerBoxId) {
-    RunInstance run = runs.get(sharedRunId);
+    RunInstance run = existingRun(sharedRunId);
     return run != null && run.removedDoorBlockers.contains(blockerBoxId);
   }
 
@@ -137,12 +196,12 @@ public final class L016SharedRunState {
   }
 
   public boolean isGateUnlocked(String sharedRunId, int warpGateId) {
-    RunInstance run = runs.get(sharedRunId);
+    RunInstance run = existingRun(sharedRunId);
     return run != null && run.unlockedGates.contains(warpGateId);
   }
 
   public boolean isSecretSectorUnlocked(String sharedRunId, String secretSectorId) {
-    RunInstance run = runs.get(sharedRunId);
+    RunInstance run = existingRun(sharedRunId);
     return run != null && run.unlockedSecretSectors.contains(secretSectorId);
   }
 
@@ -177,7 +236,7 @@ public final class L016SharedRunState {
   }
 
   public IntrusionStatus intrusionStatus(String sharedRunId, String intrusionId) {
-    RunInstance run = runs.get(sharedRunId);
+    RunInstance run = existingRun(sharedRunId);
     if (run == null) {
       return IntrusionStatus.PENDING;
     }
@@ -201,10 +260,14 @@ public final class L016SharedRunState {
   }
 
   public void rollbackChestClaim(String sharedRunId, String sectorId, String chestId) {
-    RunInstance run = runs.get(sharedRunId);
+    RunInstance run = existingRun(sharedRunId);
     if (run != null) {
       run.chests.remove(sectorId + ":" + chestId, ChestStatus.OPENED);
     }
+  }
+
+  public int activeRunCount() {
+    return runs.size();
   }
 
   public void clearRun(String sharedRunId) {
@@ -215,5 +278,32 @@ public final class L016SharedRunState {
 
   public void clearAll() {
     runs.clear();
+  }
+
+  private void maybeSweepExpired(long nowNs) {
+    long previous = lastSweepNs.get();
+    if (previous == Long.MIN_VALUE) {
+      lastSweepNs.compareAndSet(Long.MIN_VALUE, nowNs);
+      return;
+    }
+    if (nowNs - previous < sweepIntervalNs) {
+      return;
+    }
+    if (lastSweepNs.compareAndSet(previous, nowNs)) {
+      sweepExpired(nowNs);
+    }
+  }
+
+  private void sweepExpired(long nowNs) {
+    for (Map.Entry<String, RunInstance> entry : runs.entrySet()) {
+      String key = entry.getKey();
+      runs.computeIfPresent(
+          key, (k, run) -> nowNs - run.lastActivityAtNs.get() >= runTtlNs ? null : run);
+    }
+  }
+
+  private void evictUntilBelow(int targetExclusive, String protectedRunId) {
+    L016BoundedMapSupport.evictOldestUntilBelow(
+        runs, maxActiveRuns, targetExclusive, protectedRunId, r -> r.lastActivityAtNs.get());
   }
 }

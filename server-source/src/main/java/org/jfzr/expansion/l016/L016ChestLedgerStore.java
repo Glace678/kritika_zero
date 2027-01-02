@@ -10,6 +10,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
@@ -31,6 +34,18 @@ public final class L016ChestLedgerStore {
           + "created_at_ms INTEGER NOT NULL, "
           + "PRIMARY KEY (shared_run_key, sector_id, chest_id)"
           + ")";
+
+  private static final String CREATE_CREATED_AT_INDEX_SQL =
+      "CREATE INDEX IF NOT EXISTS idx_l016_chest_ledger_created_at ON "
+          + TABLE_NAME
+          + "(created_at_ms)";
+
+  private static final String PRUNE_BATCH_SQL =
+      "DELETE FROM "
+          + TABLE_NAME
+          + " WHERE rowid IN (SELECT rowid FROM "
+          + TABLE_NAME
+          + " WHERE created_at_ms < ? LIMIT ?)";
 
   private static final String INSERT_OR_IGNORE_SQL =
       "INSERT OR IGNORE INTO "
@@ -65,22 +80,24 @@ public final class L016ChestLedgerStore {
     void execute(Connection conn) throws Exception;
   }
 
-  private volatile boolean schemaInitialized;
+  private final Set<Database> initializedDatabases =
+      Collections.newSetFromMap(new WeakHashMap<>());
 
   public void ensureSchema(Database db) throws SQLException {
-    if (db == null || schemaInitialized) {
+    if (db == null) {
       return;
     }
-    synchronized (this) {
-      if (schemaInitialized) {
+    synchronized (initializedDatabases) {
+      if (initializedDatabases.contains(db)) {
         return;
       }
       try (Connection conn = db.open();
           Statement stmt = conn.createStatement()) {
         stmt.execute("PRAGMA busy_timeout=5000");
         stmt.execute(CREATE_TABLE_SQL);
+        stmt.execute(CREATE_CREATED_AT_INDEX_SQL);
       }
-      schemaInitialized = true;
+      initializedDatabases.add(db);
     }
   }
 
@@ -103,6 +120,26 @@ public final class L016ChestLedgerStore {
       }
       txn.commit();
       return new InsertOutcome(true, entry);
+    }
+  }
+
+  public int pruneEntriesBefore(Database db, long cutoffEpochMs, int batchLimit)
+      throws SQLException {
+    if (db == null) {
+      throw new IllegalArgumentException("database is required");
+    }
+    if (batchLimit <= 0) {
+      throw new IllegalArgumentException("batchLimit must be positive");
+    }
+    ensureSchema(db);
+    try (Connection conn = db.open();
+        WriteTxn txn = WriteTxn.withFiveSecondWait(conn);
+        PreparedStatement ps = conn.prepareStatement(PRUNE_BATCH_SQL)) {
+      ps.setLong(1, cutoffEpochMs);
+      ps.setInt(2, batchLimit);
+      int deleted = ps.executeUpdate();
+      txn.commit();
+      return deleted;
     }
   }
 

@@ -6,7 +6,13 @@
 package org.jfzr.expansion;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.expansion.l016.L016AuthoritativePositionGate;
 import org.jfzr.expansion.l016.L016AuthoritativePositionGate.CommitVerdict;
@@ -289,13 +295,128 @@ public final class L016LootPickupGuardTest {
     check(gate.rejectionCount(key) == 0L, "cleared session has no lingering risk state");
   }
 
-  public static void main(String[] args) {
+  private static void testConcurrentStepResetAndClearNoRace() throws Exception {
+    L016LootMotionTokenBucket bucket =
+        new L016LootMotionTokenBucket(
+            L016LootMotionTokenBucket.DEFAULT_MAX_BURST_HORIZONTAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_SPEED_HORIZONTAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_BURST_VERTICAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_SPEED_VERTICAL,
+            L016LootMotionTokenBucket.MAX_REFILL_DT,
+            64,
+            60_000L,
+            false);
+    long hotKey = 707L;
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      for (int t = 0; t < 4; t++) {
+        final int tid = t;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    start.await();
+                  } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    return;
+                  }
+                  for (int i = 0; i < 1_000; i++) {
+                    long now = 100_000L + i * 10L;
+                    long key = (i % 3 == 0) ? hotKey : (hotKey + (i % 20));
+                    if (tid == 0) {
+                      bucket.verifyAndConsumeStep(key, new float[] {i % 100, 0f, 0f}, now);
+                    } else if (tid == 1) {
+                      bucket.resetAuthoritativePosition(key, new float[] {10f, 0f, 0f}, now);
+                    } else if (tid == 2) {
+                      bucket.clearSession(key);
+                    } else {
+                      bucket.previewStep(key, new float[] {15f, 0f, 0f}, now);
+                    }
+                  }
+                }));
+      }
+      start.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    check(
+        bucket.trackedSessionCount() <= 64,
+        "concurrent workload must keep trackedSessionCount bounded, got " + bucket.trackedSessionCount());
+    bucket.clearSession(hotKey);
+    check(bucket.lastAcceptedPosition(hotKey) == null, "cleared hotKey must have no stale baseline");
+  }
+
+  private static void testBoundedCapacityTtlEvictionAndUnseededPreview() {
+    L016LootMotionTokenBucket bucket =
+        new L016LootMotionTokenBucket(
+            L016LootMotionTokenBucket.DEFAULT_MAX_BURST_HORIZONTAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_SPEED_HORIZONTAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_BURST_VERTICAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_SPEED_VERTICAL,
+            L016LootMotionTokenBucket.MAX_REFILL_DT,
+            4,
+            1_000L,
+            false);
+    StepVerdict unseeded = bucket.previewStep(9_999L, new float[] {10f, 0f, 0f}, 1_000L);
+    check(!unseeded.accepted(), "default previewStep must reject unseeded session");
+    check("NO_BASELINE".equals(unseeded.reason()), "unseeded previewStep reason must be NO_BASELINE");
+
+    L016LootMotionTokenBucket permissiveBucket =
+        new L016LootMotionTokenBucket(
+            L016LootMotionTokenBucket.DEFAULT_MAX_BURST_HORIZONTAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_SPEED_HORIZONTAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_BURST_VERTICAL,
+            L016LootMotionTokenBucket.DEFAULT_MAX_SPEED_VERTICAL,
+            L016LootMotionTokenBucket.MAX_REFILL_DT,
+            4,
+            1_000L,
+            true);
+    StepVerdict permissiveUnseeded =
+        permissiveBucket.previewStep(9_999L, new float[] {10f, 0f, 0f}, 1_000L);
+    check(
+        permissiveUnseeded.accepted() && "NO_BASELINE".equals(permissiveUnseeded.reason()),
+        "allowUnseededPreview=true must preserve legacy NO_BASELINE pass");
+
+    long t0 = 50_000L;
+    for (long k = 1L; k <= 10L; k++) {
+      bucket.verifyAndConsumeStep(k, new float[] {k, 0f, 0f}, t0 + k);
+    }
+    check(
+        bucket.trackedSessionCount() <= 4,
+        "trackedSessionCount must not exceed maxTrackedSessions=4, got " + bucket.trackedSessionCount());
+
+    bucket.verifyAndConsumeStep(99L, new float[] {0f, 0f, 0f}, t0 + 5_000L);
+    check(
+        bucket.trackedSessionCount() == 1,
+        "expired buckets must be swept after sessionTtlMs, got " + bucket.trackedSessionCount());
+
+    L016AuthoritativePositionGate gate = new L016AuthoritativePositionGate(bucket, 4, 1_000L);
+    for (long k = 1L; k <= 10L; k++) {
+      gate.commitIfAccepted(k, null, new float[] {0f, 0f, 0f}, k, t0 + k, false);
+    }
+    check(
+        gate.trackedRiskStateCount() <= 4,
+        "trackedRiskStateCount must not exceed maxTrackedRiskStates=4, got " + gate.trackedRiskStateCount());
+    gate.commitIfAccepted(99L, null, new float[] {0f, 0f, 0f}, 99L, t0 + 5_000L, false);
+    check(
+        gate.trackedRiskStateCount() == 1,
+        "expired riskStates must be swept after riskStateTtlMs, got " + gate.trackedRiskStateCount());
+  }
+
+  public static void main(String[] args) throws Exception {
     testRedTeamZeroMsMicroStepBurstAndRemotePickup();
     testRedTeamZeroMsVerticalBurst();
     testOverspeedRollbackBlocksPositionOverwrite();
     testTimeMonotonicityAndInvalidCoordinates();
     testNormalMovementDashAndPickupPass();
     testAuthoritativeTeleportResetAndSessionCleanup();
+    testConcurrentStepResetAndClearNoRace();
+    testBoundedCapacityTtlEvictionAndUnseededPreview();
     System.out.println("L016LootPickupGuardTest PASS (" + assertions + " assertions)");
   }
 }

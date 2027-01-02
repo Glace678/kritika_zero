@@ -44,7 +44,9 @@ public final class L016WarpGateGuardTest {
     testValidChangeSectorClearsCacheAndSyncsFairPlayWarp();
     testStrictRequireStepInAndTtl();
     testChaosTowerSourceLookupContext();
-    System.out.println("L016WarpGateGuardTest: ALL 7 SCENARIOS PASSED");
+    testAmbiguousStageLookupDegradesGracefully();
+    testZeroDeclaredRadiusTreatedAsMissing();
+    System.out.println("L016WarpGateGuardTest: ALL 9 SCENARIOS PASSED");
   }
 
   private static void testValidStepInAndThrottle() {
@@ -296,6 +298,86 @@ public final class L016WarpGateGuardTest {
       check("TowerTemplateStage".equals(queriedStage.get()), "lookup must query tower source stage");
       check("TowerTemplateSector".equals(queriedSector.get()), "lookup must query tower source sector");
       System.out.println("[PASS] testChaosTowerSourceLookupContext");
+    } finally {
+      cleanup(session);
+    }
+  }
+
+  private static void testAmbiguousStageLookupDegradesGracefully() {
+    Session session = newSession("s-ambiguous", 110, "AmbiguousStage", "Sector01", 10.0f, 0.0f, 20.0f);
+    try {
+      SectorLookup throwingLookup =
+          (stage, sector) -> {
+            throw new IllegalArgumentException("Ambiguous stage ID: " + stage);
+          };
+      WarpGateGeometryChecker checker = new WarpGateGeometryChecker(throwingLookup);
+
+      WarpGateGuardConfig lenient = WarpGateGuardConfig.defaults();
+      var lenientVerdict = checker.evaluateDistance(session, "WarpGate01", lenient);
+      check(
+          lenientVerdict.allowed()
+              && lenientVerdict.reason() == WarpGateGeometryChecker.VerdictReason.GEOMETRY_UNAVAILABLE,
+          "ambiguous stage with rejectUnavailableGeometry=false must degrade to allowed GEOMETRY_UNAVAILABLE");
+
+      WarpGateGuardConfig strict =
+          new WarpGateGuardConfig(4.5, 6.0, 3.0, false, true, 500L, false, 15_000L);
+      var strictVerdict = checker.evaluateDistance(session, "WarpGate01", strict);
+      check(
+          !strictVerdict.allowed()
+              && strictVerdict.reason() == WarpGateGeometryChecker.VerdictReason.GEOMETRY_UNAVAILABLE,
+          "ambiguous stage with rejectUnavailableGeometry=true must degrade to rejected GEOMETRY_UNAVAILABLE");
+
+      AtomicInteger lenientCalls = new AtomicInteger();
+      WarpGateGuardInterceptor lenientInterceptor =
+          new WarpGateGuardInterceptor(
+              throwingLookup, System::currentTimeMillis, new WarpPresenceMemoryCache(), () -> lenient);
+      lenientInterceptor.onStepIn(
+          null, session, buildStepInPacket("HeroAmb", true, "WarpGate01"), lenientCalls::incrementAndGet);
+      lenientInterceptor.onChangeSector(
+          null, session, buildChangeSectorPacket("WarpGate01"), lenientCalls::incrementAndGet);
+      check(lenientCalls.get() == 2, "lenient interceptor must not throw and must forward 0x75AA/0xD753");
+
+      AtomicInteger strictCalls = new AtomicInteger();
+      WarpGateGuardInterceptor strictInterceptor =
+          new WarpGateGuardInterceptor(
+              throwingLookup, System::currentTimeMillis, new WarpPresenceMemoryCache(), () -> strict);
+      strictInterceptor.onChangeSector(
+          null, session, buildChangeSectorPacket("WarpGate01"), strictCalls::incrementAndGet);
+      check(strictCalls.get() == 0, "strict interceptor must block without throwing on ambiguous stage");
+      System.out.println("[PASS] testAmbiguousStageLookupDegradesGracefully");
+    } finally {
+      cleanup(session);
+    }
+  }
+
+  private static void testZeroDeclaredRadiusTreatedAsMissing() {
+    Session session = newSession("s-zero-rad", 111, "Ep01Stage01", "Sector01", 16.0f, 0.0f, 20.0f);
+    try {
+      SectorGeometry zeroRadiusSector =
+          new SectorGeometry(
+              0.0,
+              Map.of("WarpGate01", new double[] {10.0, 20.0}),
+              Map.of("WarpGate01", 0.0));
+      WarpGateGeometryChecker checker =
+          new WarpGateGeometryChecker((stage, sector) -> zeroRadiusSector);
+
+      WarpGateGuardConfig fallbackConfig =
+          new WarpGateGuardConfig(4.5, 6.0, 3.0, false, false, 500L, false, 15_000L);
+      var fallbackVerdict = checker.evaluateDistance(session, "WarpGate01", fallbackConfig);
+      check(
+          fallbackVerdict.allowed()
+              && fallbackVerdict.reason() == WarpGateGeometryChecker.VerdictReason.WITHIN_RANGE
+              && Math.abs(fallbackVerdict.maxAllowedDistance() - 7.5) < 1e-6,
+          "declared radius 0.0 with rejectMissingRadius=false must fall back to defaultGateRadius=3.0");
+
+      WarpGateGuardConfig strictMissingConfig =
+          new WarpGateGuardConfig(4.5, 6.0, 3.0, true, false, 500L, false, 15_000L);
+      var strictVerdict = checker.evaluateDistance(session, "WarpGate01", strictMissingConfig);
+      check(
+          !strictVerdict.allowed()
+              && strictVerdict.reason() == WarpGateGeometryChecker.VerdictReason.MISSING_RADIUS,
+          "declared radius 0.0 with rejectMissingRadius=true must reject with MISSING_RADIUS");
+      System.out.println("[PASS] testZeroDeclaredRadiusTreatedAsMissing");
     } finally {
       cleanup(session);
     }

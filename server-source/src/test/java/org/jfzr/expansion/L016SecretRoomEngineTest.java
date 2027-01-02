@@ -11,6 +11,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.MonsterLootDao;
 import org.jfzr.expansion.l016.L016ChestLootLedger;
@@ -40,6 +41,7 @@ public final class L016SecretRoomEngineTest {
       testHiddenStatueAndSecretGate(db);
       testRareIntrusionBroadcastSpawnAndDrop(db);
       testSecretChestLedgerAndGroundLootBridgeClaim(db);
+      testSharedRunStateLruAndTtlEviction();
       System.out.println("PASS L016SecretRoomEngineTest assertions=" + assertions);
     } finally {
       deleteRecursive(tempDir);
@@ -302,6 +304,42 @@ public final class L016SecretRoomEngineTest {
             goldSerial);
     check(secondClaim.result() == 0 && secondClaim.replay(), "Second MonsterLootDao.claim is replay");
     check(secondClaim.afterGold() == secondClaim.beforeGold(), "Replay claim does not add gold");
+  }
+
+  private static void testSharedRunStateLruAndTtlEviction() {
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    long ttlNs = 10_000_000_000L;
+    L016SharedRunState state = new L016SharedRunState(clockNs::get, 4, ttlNs);
+
+    for (int i = 1; i <= 4; i++) {
+      clockNs.addAndGet(100_000_000L);
+      state.tryUnlockPlateDoor("run-" + i, "Sec1", "Evt1", i, i);
+    }
+    check(state.activeRunCount() == 4, "4 active runs should be tracked");
+
+    // Touch run-1 via read so run-2 becomes the least recently active entry.
+    clockNs.addAndGet(100_000_000L);
+    check(
+        state.plateStatus("run-1", "Sec1", "Evt1") == L016SharedRunState.DoorStatus.UNLOCKED,
+        "run-1 must still be unlocked and refreshed on read");
+
+    clockNs.addAndGet(100_000_000L);
+    state.tryUnlockPlateDoor("run-5", "Sec1", "Evt1", 5, 5);
+    check(state.activeRunCount() <= 4, "activeRunCount must stay bounded at maxActiveRuns=4");
+    check(
+        state.plateStatus("run-2", "Sec1", "Evt1") == L016SharedRunState.DoorStatus.LOCKED,
+        "least recently active run-2 must be evicted");
+    check(
+        state.plateStatus("run-1", "Sec1", "Evt1") == L016SharedRunState.DoorStatus.UNLOCKED,
+        "recently read run-1 must survive LRU eviction");
+
+    // Advance synthetic clock beyond runTtlNs and trigger lazy sweep.
+    clockNs.addAndGet(ttlNs + 1_000_000_000L);
+    state.tryUnlockPlateDoor("run-6", "Sec1", "Evt1", 6, 6);
+    check(state.activeRunCount() == 1, "expired runs must be swept after runTtlNs");
+
+    state.clearRun("run-6");
+    check(state.activeRunCount() == 0, "explicit clearRun must remove active run");
   }
 
   private static Session newSession(int charId, String runId) {
