@@ -68,7 +68,7 @@ public final class QuestSceneIndex {
       var dialog = node.rule().root().child("CinematicDialogInfo");
       String quest = node.rule().id();
       for (var key : dialog.children()) {
-        for (var trigger : bindings(quest, key)) {
+        for (var trigger : strictBindings(quest, key)) {
           String id = trigger.script();
           var link = new Link(trigger.event(), id, status(xml.get(id), binary.get(id)));
           events.computeIfAbsent(trigger.event(), ignored -> new ArrayList<>()).add(link);
@@ -114,25 +114,68 @@ public final class QuestSceneIndex {
     var dialog = rule.root().child("CinematicDialogInfo");
     var result = new ArrayList<Binding>();
     for (var key : dialog.children()) {
-      try {
-        result.addAll(bindings(rule.id(), key));
-      } catch (IllegalArgumentException ignored) {
-        // Online resolution skips malformed or unknown cinematic trigger nodes.
-      }
+      collectOnlineBindings(rule.id(), key, result);
     }
     return List.copyOf(result);
   }
 
-  private static List<Binding> bindings(String quest, Value condition) {
-    var triggers = new ArrayList<Binding>();
-    When when = switch (condition.name()) {
+  private static When triggerWhen(String name) {
+    if (name == null) {
+      return null;
+    }
+    return switch (name) {
       case "OnQuestAccepted" -> When.ACCEPTED;
       case "OnQuestCompleted" -> When.COMPLETED;
       case "OnEnterSector" -> When.ENTER_SECTOR;
       case "OnClearSector" -> When.CLEAR_SECTOR;
       case "OnKillNpc" -> When.KILL_NPC;
-      default -> throw new IllegalArgumentException("Unknown cinematic trigger " + condition.name());
+      default -> null;
     };
+  }
+
+  private static Event itemEvent(String quest, When when, Value item) {
+    var sector = item.child("SectorInfo");
+    return new Event(quest, when, sector.value("StageId"), sector.value("SectorId"),
+        sector.value("Difficulty"), item.value("NpcId"));
+  }
+
+  private static void collectOnlineBindings(String quest, Value condition, List<Binding> out) {
+    When when = triggerWhen(condition.name());
+    if (when == null) {
+      return;
+    }
+    if (when == When.ACCEPTED || when == When.COMPLETED) {
+      if (!condition.text().isBlank()) {
+        out.add(new Binding(new Event(quest, when, "", "", "", ""), condition.text()));
+      }
+      return;
+    }
+    for (var item : condition.children()) {
+      Binding binding = onlineItemBinding(quest, when, item);
+      if (binding != null) {
+        out.add(binding);
+      }
+    }
+  }
+
+  private static Binding onlineItemBinding(String quest, When when, Value item) {
+    String dialogId = item.value("DialogId");
+    if (dialogId.isBlank()) {
+      return null;
+    }
+    try {
+      return new Binding(itemEvent(quest, when, item), dialogId);
+    } catch (IllegalArgumentException invalid) {
+      return null;
+    }
+  }
+
+  private static List<Binding> strictBindings(String quest, Value condition) {
+    When when = triggerWhen(condition.name());
+    if (when == null) {
+      throw new IllegalArgumentException("Unknown cinematic trigger " + condition.name());
+    }
+    var triggers = new ArrayList<Binding>();
     if (when == When.ACCEPTED || when == When.COMPLETED) {
       if (!condition.text().isBlank()) {
         var event = new Event(quest, when, "", "", "", "");
@@ -141,13 +184,12 @@ public final class QuestSceneIndex {
       return triggers;
     }
     for (var item : condition.children()) {
-      var sector = item.child("SectorInfo");
-      var event = new Event(quest, when, sector.value("StageId"), sector.value("SectorId"),
-          sector.value("Difficulty"), item.value("NpcId"));
-      if (item.value("DialogId").isBlank()) {
+      var event = itemEvent(quest, when, item);
+      String dialogId = item.value("DialogId");
+      if (dialogId.isBlank()) {
         throw new IllegalArgumentException("Missing script reference for quest " + quest);
       }
-      triggers.add(new Binding(event, item.value("DialogId")));
+      triggers.add(new Binding(event, dialogId));
     }
     return triggers;
   }
