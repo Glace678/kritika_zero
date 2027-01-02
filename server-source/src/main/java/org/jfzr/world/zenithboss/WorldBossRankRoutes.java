@@ -211,6 +211,10 @@ public final class WorldBossRankRoutes {
       overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
       return;
     }
+    if (!inst.claimableAt(now) && !hasLatestDamage && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+      return;
+    }
     try {
       WorldBossService.RewardClaimResult res =
           WorldBossService.claimReward(db, inst.instanceId(), characterId, activeCatalog, now);
@@ -514,6 +518,7 @@ public final class WorldBossRankRoutes {
       case "already_claimed" -> WorldBossQueries.ERR_ALREADY_CLAIMED;
       case "inventory_full" -> WorldBossQueries.ERR_INVENTORY_FULL;
       case "window_superseded" -> WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+      case "catalog_unavailable" -> WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
       default -> WorldBossQueries.ERR_INTERNAL;
     };
   }
