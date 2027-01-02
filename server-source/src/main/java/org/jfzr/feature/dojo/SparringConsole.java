@@ -72,7 +72,10 @@ public final class SparringConsole {
         Object value = command(words);
         System.out.println(AdminSupport.json(Map.of("ok", true, "value", value)));
       } catch (IllegalArgumentException | IllegalStateException | SQLException error) {
-        System.out.println(AdminSupport.json(Map.of("ok", false, "error", error.getMessage())));
+        System.out.println(AdminSupport.json(Map.of("ok", false, "error", errorMessage(error))));
+        if (Thread.currentThread().isInterrupted()) {
+          return;
+        }
       }
     }
   }
@@ -200,11 +203,17 @@ public final class SparringConsole {
     return out;
   }
 
+  static String errorMessage(Throwable error) {
+    String message = error.getMessage();
+    return message != null ? message : error.getClass().getSimpleName();
+  }
+
   private static long waitFor(long due) {
     long now = System.nanoTime();
-    while (now < due) {
+    while (due - now > 0L) {
       LockSupport.parkNanos(due - now);
       if (Thread.interrupted()) {
+        Thread.currentThread().interrupt();
         throw new IllegalStateException("practice owner was interrupted");
       }
       now = System.nanoTime();

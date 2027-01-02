@@ -55,6 +55,18 @@ public final class ClockedSparring implements AutoCloseable {
     long now = System.nanoTime();
     long delta = now - next;
     long skipped = delta > 0 ? delta / SparringRoom.STEP_NANOS : 0L;
+    try {
+      stepStudio(now, skipped);
+    } catch (RuntimeException failure) {
+      System.err.println(
+          "clocked sparring pulse failed: " + SparringConsole.errorMessage(failure));
+    } finally {
+      advanceClock(now, skipped);
+      scheduleNextPulse();
+    }
+  }
+
+  private void stepStudio(long now, long skipped) {
     if (studio != null && now - lastRequest <= IDLE) {
       studio.current().advance();
       timing.record(next, now, System.nanoTime());
@@ -64,14 +76,27 @@ public final class ClockedSparring implements AutoCloseable {
       studio.current().guard(false);
       idle = true;
     }
+  }
+
+  private void advanceClock(long now, long skipped) {
     long maxSteps = Long.MAX_VALUE / SparringRoom.STEP_NANOS - 1;
     if (skipped >= maxSteps) {
       next = now + SparringRoom.STEP_NANOS;
     } else {
       next += SparringRoom.STEP_NANOS * (skipped + 1);
     }
-    if (!owner.isShutdown()) {
-      owner.schedule(this::pulse, Math.max(1, next - System.nanoTime()), TimeUnit.NANOSECONDS);
+  }
+
+  private void scheduleNextPulse() {
+    if (owner.isShutdown()) {
+      return;
+    }
+    try {
+      owner.schedule(this::pulse, Math.max(1L, next - System.nanoTime()), TimeUnit.NANOSECONDS);
+    } catch (RejectedExecutionException closed) {
+      if (!owner.isShutdown()) {
+        throw closed;
+      }
     }
   }
 
@@ -89,6 +114,7 @@ public final class ClockedSparring implements AutoCloseable {
 
   Object onOwner(String[] words) throws SQLException {
     if (words[0].equals("info")) {
+      requireSingleWord(words);
       return Map.of(
           "host",
           "p18-clocked-dojo-v1",
@@ -97,10 +123,12 @@ public final class ClockedSparring implements AutoCloseable {
           "step_ns",
           SparringRoom.STEP_NANOS);
     }
-    if (words.length == 1 && words[0].equals("perf")) {
+    if (words[0].equals("perf")) {
+      requireSingleWord(words);
       return timing.report();
     }
     if (words[0].equals("view")) {
+      requireSingleWord(words);
       var result = new HashMap<String, Object>();
       result.put("enabled", true);
       result.put("armed", studio != null);
@@ -118,6 +146,7 @@ public final class ClockedSparring implements AutoCloseable {
       throw new IllegalStateException("choose a lesson before sending controls");
     }
     if (words[0].equals("state")) {
+      requireSingleWord(words);
       return snapshot();
     }
     if (CONTROL.contains(words[0])) {
@@ -126,6 +155,12 @@ public final class ClockedSparring implements AutoCloseable {
       return result;
     }
     throw new IllegalArgumentException("unsupported real-clock practice event");
+  }
+
+  private static void requireSingleWord(String[] words) {
+    if (words.length != 1) {
+      throw new IllegalArgumentException("wrong number of real-clock command arguments");
+    }
   }
 
   private Object snapshot() {
@@ -202,9 +237,19 @@ public final class ClockedSparring implements AutoCloseable {
         Object response = dispatch(line);
         System.out.println(AdminSupport.json(Map.of("ok", true, "value", response)));
       } catch (TimeoutException busy) {
-        System.out.println(AdminSupport.json(Map.of("ok", false, "retryable", true, "error", busy.getMessage())));
+        System.out.println(
+            AdminSupport.json(
+                Map.of(
+                    "ok",
+                    false,
+                    "retryable",
+                    true,
+                    "error",
+                    SparringConsole.errorMessage(busy))));
       } catch (IllegalArgumentException | IllegalStateException | SQLException problem) {
-        System.out.println(AdminSupport.json(Map.of("ok", false, "error", problem.getMessage())));
+        System.out.println(
+            AdminSupport.json(
+                Map.of("ok", false, "error", SparringConsole.errorMessage(problem))));
       }
     }
   }
