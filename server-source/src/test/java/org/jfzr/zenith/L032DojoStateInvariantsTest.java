@@ -20,6 +20,8 @@ public final class L032DojoStateInvariantsTest {
     verifyCounterBlockedDuringDodge();
     verifyWalkPlusDodgeSpeedCap();
     verifyDownedFreezesDodgeAndHabits();
+    verifyGuardBlockedDuringDodgeAndDowned();
+    verifySetWallRejectsOccupiedWallArea();
     verifyPositiveDamageAndDownedHurtContract();
     verifyHabitEstimatorStressStream();
     System.out.println("PASS L032DojoStateInvariantsTest");
@@ -143,6 +145,80 @@ public final class L032DojoStateInvariantsTest {
           "倒地后严禁向 BossHabitEstimator 写入伪样本");
     }
     require(!room.dodge(-1), "倒地后不可再次发起闪避");
+  }
+
+  private static void verifyGuardBlockedDuringDodgeAndDowned() throws Exception {
+    var room = new SparringRoom(40, SparringRoom.Mode.AUTHORED_PRACTICE);
+    room.initialPlayer(0, 0, 0);
+    Object player = field(SparringRoom.class, "player").get(room);
+    Method defense = player.getClass().getDeclaredMethod("defense", long.class);
+    defense.setAccessible(true);
+
+    // 正常站立状态允许开启/关闭格挡
+    room.guard(true);
+    require(Boolean.TRUE.equals(room.snapshot().get("player_guard")), "正常站立时 guard(true) 应生效");
+    room.guard(false);
+    require(Boolean.FALSE.equals(room.snapshot().get("player_guard")), "guard(false) 应解除格挡");
+
+    // 先 dodge(1) 再 guard(true)，快照必须保持 player_evading=true, player_guard=false
+    require(room.dodge(1), "正常闪避应启动成功");
+    room.guard(true);
+    var immediate = room.snapshot();
+    require(Boolean.TRUE.equals(immediate.get("player_evading")), "闪避中应保持 player_evading=true");
+    require(Boolean.FALSE.equals(immediate.get("player_guard")), "闪避中调用 guard(true) 必须保持 player_guard=false");
+
+    for (int step = 0; step < 5; step++) {
+      room.advance();
+      room.guard(true);
+      var snap = room.snapshot();
+      require(Boolean.TRUE.equals(snap.get("player_evading")), "闪避 5 拍内应保持闪避态，step=" + step);
+      require(Boolean.FALSE.equals(snap.get("player_guard")), "闪避 5 拍内调用 guard(true) 必须保持 false，step=" + step);
+    }
+
+    // 第 6 拍退出闪避后不得残留 guard 状态
+    room.advance();
+    var tick6Snap = room.snapshot();
+    long tick6 = longVal(tick6Snap, "tick");
+    require(Boolean.FALSE.equals(tick6Snap.get("player_evading")), "第 6 拍应退出闪避态");
+    require(Boolean.FALSE.equals(tick6Snap.get("player_guard")), "第 6 拍 player_guard 必须为 false");
+    require(!"guard".equals(invokeUnwrapped(defense, player, tick6)), "第 6 拍防御态不得为 guard");
+
+    // 倒地后调用 guard(true) 保持 player_guard=false，且 guard(false) 始终安全
+    Field hpField = field(player.getClass(), "hp");
+    hpField.setInt(player, 0);
+    room.guard(true);
+    require(Boolean.FALSE.equals(room.snapshot().get("player_guard")), "倒地后调用 guard(true) 必须保持 player_guard=false");
+    room.advance();
+    room.guard(true);
+    require(Boolean.FALSE.equals(room.snapshot().get("player_guard")), "倒地推进后调用 guard(true) 仍须保持 player_guard=false");
+    room.guard(false);
+    require(Boolean.FALSE.equals(room.snapshot().get("player_guard")), "倒地后调用 guard(false) 应保持 false 且不抛异常");
+  }
+
+  private static void verifySetWallRejectsOccupiedWallArea() {
+    // 玩家位于墙体占用区 (2.15, 0, 0) 时开启墙体必须被拒绝且墙体维持关闭
+    var playerInWall = new SparringRoom(40, SparringRoom.Mode.AUTHORED_PRACTICE);
+    playerInWall.initialPlayer(2.15, 0, 0);
+    expectIllegalState(() -> playerInWall.setWall(true), "玩家位于 (2.15, 0, 0) 时 setWall(true)");
+    require(Boolean.FALSE.equals(playerInWall.snapshot().get("wall")), "玩家占墙被拒后墙体必须维持关闭");
+
+    // 怪物位于墙体占用区 (2.15, 0, 0) 时开启墙体必须被拒绝且墙体维持关闭
+    var mobInWall = new SparringRoom(40, SparringRoom.Mode.AUTHORED_PRACTICE);
+    mobInWall.initialPlayer(0, 0, 0);
+    mobInWall.spawn(testActor(), false, 2.15, 0, 0);
+    expectIllegalState(() -> mobInWall.setWall(true), "怪物位于 (2.15, 0, 0) 时 setWall(true)");
+    require(Boolean.FALSE.equals(mobInWall.snapshot().get("wall")), "怪物占墙被拒后墙体必须维持关闭");
+
+    // 实体均不在墙区时允许开启、重复开启保持幂等、关闭正常生效
+    var clearRoom = new SparringRoom(40, SparringRoom.Mode.AUTHORED_PRACTICE);
+    clearRoom.initialPlayer(0, 0, 0);
+    clearRoom.spawn(testActor(), false, -2.0, 0, 0);
+    clearRoom.setWall(true);
+    require(Boolean.TRUE.equals(clearRoom.snapshot().get("wall")), "无实体占墙时 setWall(true) 应成功开启");
+    clearRoom.setWall(true);
+    require(Boolean.TRUE.equals(clearRoom.snapshot().get("wall")), "已启墙时重复 setWall(true) 应保持幂等");
+    clearRoom.setWall(false);
+    require(Boolean.FALSE.equals(clearRoom.snapshot().get("wall")), "setWall(false) 应正常关闭墙体");
   }
 
   private static void verifyPositiveDamageAndDownedHurtContract() throws Exception {
@@ -297,6 +373,17 @@ public final class L032DojoStateInvariantsTest {
       throw new AssertionError(label + " 抛出了非预期异常: " + other, other);
     }
     throw new AssertionError(label + " 必须抛出 IllegalArgumentException");
+  }
+
+  private static void expectIllegalState(ThrowingCall call, String label) {
+    try {
+      call.run();
+    } catch (IllegalStateException expected) {
+      return;
+    } catch (Exception other) {
+      throw new AssertionError(label + " 抛出了非预期异常: " + other, other);
+    }
+    throw new AssertionError(label + " 必须抛出 IllegalStateException");
   }
 
   private static void require(boolean condition, String message) {
