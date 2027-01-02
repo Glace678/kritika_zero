@@ -65,12 +65,6 @@ public final class SkillBlessings {
     if (player != actor || contact == null || book == null || send == null) {
       return;
     }
-    if (current != null) {
-      if (now - current.end() < 0) {
-        return;
-      }
-      clear();
-    }
     var entry = book.find(db, resources, contact.skillId());
     int serial = actor.playerSerial();
     if (entry == null || !bound(serial) || !living() || !permitted(db, entry.rule())) {
