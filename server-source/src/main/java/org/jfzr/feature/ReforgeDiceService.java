@@ -32,6 +32,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class ReforgeDiceService {
+  private static final int EQUIPMENT_TAB = 0;
   private static final int MIN_BODY_BYTES = 16;
   private static final int MAX_LOCK_SLOTS = 16;
   private static final int MAX_BODY_BYTES = 20 + MAX_LOCK_SLOTS * 4;
@@ -69,7 +70,7 @@ public final class ReforgeDiceService {
       return;
     }
     ReforgeDiceCatalog catalog = ReforgeDiceCatalog.loadConfigured(stateDao);
-    if (catalog == null) {
+    if (catalog == null || !catalog.hasDiceRules()) {
       overrides.put("Result", 1);
       return;
     }
@@ -157,7 +158,7 @@ public final class ReforgeDiceService {
     int tabIndex = (int) reader.u32();
     int slotIndex = (int) reader.u32();
     long instanceId = reader.u64();
-    if (instanceId < 0L || (instanceId == 0L && slotIndex < 0)) {
+    if (tabIndex < 0 || instanceId < 0L || (instanceId == 0L && slotIndex < 0)) {
       return null;
     }
     if (reader.remaining() == 0) {
@@ -225,40 +226,111 @@ public final class ReforgeDiceService {
 
   private static TargetDice resolveTargetDice(
       Connection connection, int characterId, ReforgeRequest request) throws SQLException {
-    String expireClause = unexpiredClause(connection);
-    if (request.instanceId() > 0L) {
-      String sql =
-          "SELECT id, item_id FROM character_inventory "
-              + "WHERE id = ? AND character_id = ? AND stack_count > 0"
-              + expireClause
-              + " LIMIT 1";
-      try (PreparedStatement query = connection.prepareStatement(sql)) {
-        query.setLong(1, request.instanceId());
-        query.setInt(2, characterId);
-        return readSingleTargetDice(query);
-      }
+    if (request.tabIndex() != EQUIPMENT_TAB) {
+      throw new BusinessRejectionException("Target dice must be in equipment tab: " + request.tabIndex());
     }
-    boolean hasTab =
-        request.tabIndex() >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    boolean hasEquipped = StockLedgerRows.hasColumn(connection, "character_inventory", "equipped");
+    String expireClause = unexpiredClause(connection);
+    TargetDice target =
+        request.instanceId() > 0L
+            ? resolveTargetByInstanceId(connection, characterId, request, hasTab, expireClause)
+            : resolveTargetByBagSlot(connection, characterId, request, hasTab, hasEquipped, expireClause);
+    verifyEquipmentCatalogIfPresent(connection, target.itemId());
+    return target;
+  }
+
+  private static TargetDice resolveTargetByInstanceId(
+      Connection connection,
+      int characterId,
+      ReforgeRequest request,
+      boolean hasTab,
+      String expireClause)
+      throws SQLException {
+    String tabCol = hasTab ? "tab" : "0";
     String sql =
-        hasTab
-            ? "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND stack_count > 0"
-                + expireClause
-                + " LIMIT 2"
-            : "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND stack_count > 0"
-                + expireClause
-                + " LIMIT 2";
+        "SELECT id, item_id, " + tabCol + ", slot_index FROM character_inventory "
+            + "WHERE id = ? AND character_id = ? AND stack_count = 1"
+            + expireClause
+            + " LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setInt(1, characterId);
+      query.setLong(1, request.instanceId());
+      query.setInt(2, characterId);
+      return readVerifiedInstanceTarget(query, request, hasTab);
+    }
+  }
+
+  private static TargetDice resolveTargetByBagSlot(
+      Connection connection,
+      int characterId,
+      ReforgeRequest request,
+      boolean hasTab,
+      boolean hasEquipped,
+      String expireClause)
+      throws SQLException {
+    String tabClause = hasTab ? " AND tab = ?" : "";
+    String equippedClause = hasEquipped ? " AND equipped = 0" : "";
+    String sql =
+        "SELECT id, item_id FROM character_inventory "
+            + "WHERE character_id = ?"
+            + tabClause
+            + " AND slot_index = ?"
+            + equippedClause
+            + " AND stack_count = 1"
+            + expireClause
+            + " LIMIT 2";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      int idx = 1;
+      query.setInt(idx++, characterId);
       if (hasTab) {
-        query.setInt(2, request.tabIndex());
-        query.setInt(3, request.slotIndex());
-      } else {
-        query.setInt(2, request.slotIndex());
+        query.setInt(idx++, request.tabIndex());
       }
+      query.setInt(idx, request.slotIndex());
       return readSingleTargetDice(query);
+    }
+  }
+
+  private static TargetDice readVerifiedInstanceTarget(
+      PreparedStatement query, ReforgeRequest request, boolean hasTab) throws SQLException {
+    try (ResultSet rows = query.executeQuery()) {
+      if (!rows.next()) {
+        throw new BusinessRejectionException("Target dice not found for character");
+      }
+      long instanceId = rows.getLong(1);
+      String itemId = rows.getString(2);
+      int rowTab = rows.getInt(3);
+      int rowSlot = rows.getInt(4);
+      if (itemId == null || itemId.isBlank()) {
+        throw new BusinessRejectionException("Ambiguous or invalid dice target");
+      }
+      if (hasTab && rowTab != request.tabIndex()) {
+        throw new BusinessRejectionException("Target dice tab mismatch");
+      }
+      if (request.slotIndex() >= 0 && rowSlot != request.slotIndex()) {
+        throw new BusinessRejectionException("Target dice slot mismatch");
+      }
+      return new TargetDice(instanceId, itemId);
+    }
+  }
+
+  private static void verifyEquipmentCatalogIfPresent(Connection connection, String itemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
+        || !TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipPart")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM ItemInfo WHERE Id = ? "
+            + "AND InventoryTab = 'EQUIPMENT_TAB' "
+            + "AND COALESCE(trim(EquipInfo_EquipPart), '') <> '' LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Target item is not catalog equipment: " + itemId);
+        }
+      }
     }
   }
 
