@@ -5,6 +5,7 @@
 
 package org.jfzr.zenith;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -27,6 +28,9 @@ public final class L038SahBvhDegradationTest {
         verifyI13SpanInfNoCollapse();
         verifyI14SkewedDepthBound();
         verifyCoincidentHundredThousandNoStackOverflow();
+        verifyCollinear1DNoCollapse();
+        verifyMicroScale1e200NoCollapse();
+        verifyCoincidentZeroAreaHundredThousandSingleLeaf();
         verifyNormalSceneConsistency();
         System.out.println("L038SahBvhDegradationTest PASSED");
     }
@@ -149,6 +153,99 @@ public final class L038SahBvhDegradationTest {
         SahBvh.Hit hit = bvh.nearest(sweep, work);
         check(hit.id() == 0 && hit.time() == 2.0, "重合图元并列应选中最小原始 ID 0: " + hit);
         System.out.println("Coincident 100k buildMs=" + elapsedMs);
+    }
+
+    private static void verifyCollinear1DNoCollapse() {
+        int count = 10_000;
+        List<Bounds3> boxes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            double x0 = i * 2.0;
+            boxes.add(new Bounds3(new Vec3(x0, 0, 0), new Vec3(x0 + 1.0, 0, 0)));
+        }
+        SahBvh bvh = new SahBvh(boxes);
+        int depth = readStackCapacity(bvh);
+        int maxAllowedDepth = (int) Math.ceil(Math.log(count) / Math.log(2.0)) + 2;
+        check(depth <= maxAllowedDepth,
+                "一维共线 10,000 图元树深超限: depth=" + depth + " limit=" + maxAllowedDepth);
+        SahBvh.Workspace work = bvh.workspace();
+        int[] targets = {0, 1, count / 4, count / 2, count - 2, count - 1};
+        int maxPrimTests = 0;
+        for (int target : targets) {
+            double cx = boxes.get(target).centroid(0);
+            Sweep sweep = new Sweep(new Vec3(cx, 0, -5), new Vec3(0, 0, 1), Vec3.ZERO, 10);
+            SahBvh.Hit hit = bvh.nearest(sweep, work);
+            SahBvh.Hit oracle = bvh.nearestLinear(sweep);
+            assertHitMatches("collinear1D target=" + target, hit, oracle);
+            maxPrimTests = Math.max(maxPrimTests, hit.primitiveTests());
+            check(hit.primitiveTests() <= 32,
+                    "一维共线发生单叶坍缩: primTests=" + hit.primitiveTests());
+        }
+        System.out.println("Collinear1D depth=" + depth + " maxPrimTests=" + maxPrimTests);
+    }
+
+    private static void verifyMicroScale1e200NoCollapse() {
+        int count = 2_000;
+        double unit = 1e-200;
+        List<Bounds3> boxes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            double x0 = i * 2.0 * unit;
+            boxes.add(new Bounds3(
+                    new Vec3(x0, 0.0, 0.0),
+                    new Vec3(x0 + unit, unit, unit)));
+        }
+        SahBvh bvh = new SahBvh(boxes);
+        int depth = readStackCapacity(bvh);
+        check(depth > 1, "微尺度 1e-200 分离盒坍缩为单叶: depth=" + depth);
+        SahBvh.Workspace work = bvh.workspace();
+        int[] targets = {0, 1, count / 4, count / 2, count - 2, count - 1};
+        int maxPrimTests = 0;
+        for (int target : targets) {
+            double cx = boxes.get(target).centroid(0);
+            Sweep sweep = new Sweep(
+                    new Vec3(cx, 0.5 * unit, -10.0 * unit),
+                    new Vec3(0, 0, 10.0 * unit),
+                    Vec3.ZERO,
+                    5.0);
+            SahBvh.Hit hit = bvh.nearest(sweep, work);
+            SahBvh.Hit oracle = bvh.nearestLinear(sweep);
+            assertHitMatches("micro1e-200 target=" + target, hit, oracle);
+            maxPrimTests = Math.max(maxPrimTests, hit.primitiveTests());
+            check(hit.primitiveTests() <= 32,
+                    "微尺度 1e-200 发生单叶坍缩: primTests=" + hit.primitiveTests());
+        }
+        System.out.println("Micro1e-200 depth=" + depth + " maxPrimTests=" + maxPrimTests);
+    }
+
+    private static void verifyCoincidentZeroAreaHundredThousandSingleLeaf() {
+        int count = 100_000;
+        Bounds3 point = new Bounds3(Vec3.ZERO, Vec3.ZERO);
+        List<Bounds3> boxes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            boxes.add(point);
+        }
+        long startNs = System.nanoTime();
+        SahBvh bvh = new SahBvh(boxes);
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+        int depth = readStackCapacity(bvh);
+        check(depth == 1, "100,000 零面积重合图元应收敛为单叶: depth=" + depth);
+        check(elapsedMs < 2_000L, "100,000 零面积重合图元建树耗时过长: " + elapsedMs + "ms");
+
+        SahBvh.Workspace work = bvh.workspace();
+        Sweep sweep = new Sweep(new Vec3(0, 0, -2), new Vec3(0, 0, 1), Vec3.ZERO, 5);
+        SahBvh.Hit hit = bvh.nearest(sweep, work);
+        SahBvh.Hit oracle = bvh.nearestLinear(sweep);
+        assertHitMatches("coincidentZeroArea", hit, oracle);
+        System.out.println("CoincidentZeroArea 100k depth=" + depth + " buildMs=" + elapsedMs);
+    }
+
+    private static int readStackCapacity(SahBvh bvh) {
+        try {
+            Field field = SahBvh.class.getDeclaredField("stackCapacity");
+            field.setAccessible(true);
+            return field.getInt(bvh);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("无法读取 SahBvh.stackCapacity", e);
+        }
     }
 
     private static void verifyNormalSceneConsistency() {
