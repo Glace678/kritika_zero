@@ -82,6 +82,7 @@ class LockedFrame:
     warning: str = ""
     error_type: str = ""
     error_message: str = ""
+    stream_hash: int = 0
 
     @property
     def failed(self) -> bool:
@@ -115,6 +116,9 @@ class FrameDiff:
     error_type: str = ""
     error_message: str = ""
     warning: str = ""
+    expected_stream_hash: int | None = None
+    actual_stream_hash: int | None = None
+    metadata_diff: tuple[tuple[str, object, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,6 +201,7 @@ def _lock_lzma_frame(
             warning=norm.warning,
             error_type=type(exc).__name__,
             error_message=str(exc),
+            stream_hash=norm.stream_hash,
         )
     assert decoded is not None
     return LockedFrame(
@@ -213,6 +218,7 @@ def _lock_lzma_frame(
         raw_body_sha256=raw_sha,
         metadata=dict(decoded.metadata),
         warning=norm.warning,
+        stream_hash=norm.stream_hash,
     )
 
 
@@ -245,6 +251,7 @@ def _lock_normalized_frame(
         sha256=raw_sha,
         raw_body_sha256=raw_sha,
         warning=norm.warning,
+        stream_hash=norm.stream_hash,
     )
 
 
@@ -324,17 +331,61 @@ def _diff_missing_side(
 
 def _make_error_diff(exp: LockedFrame, act: LockedFrame) -> FrameDiff:
     err_src = act if act.failed else exp
+    err_msg = err_src.error_message
+    if exp.failed and act.failed:
+        err_msg = f"{act.error_message} (expected also failed: [{exp.error_type}] {exp.error_message})"
     return FrameDiff(
-        path=act.path,
+        path=err_src.path,
         view=err_src.view,
-        direction=act.direction,
-        opcode_id=act.opcode_id,
-        opcode_label=act.resolution.display_label(),
+        direction=err_src.direction,
+        opcode_id=err_src.opcode_id,
+        opcode_label=err_src.resolution.display_label(),
         status="error",
         expected_sha256=exp.sha256,
         actual_sha256=act.sha256,
         error_type=err_src.error_type,
-        error_message=err_src.error_message,
+        error_message=err_msg,
+    )
+
+
+def _diff_metadata(
+    exp_meta: dict[str, object],
+    act_meta: dict[str, object],
+) -> tuple[tuple[str, object, object], ...]:
+    if exp_meta == act_meta:
+        return ()
+    diffs: list[tuple[str, object, object]] = []
+    for key in sorted(set(exp_meta) | set(act_meta)):
+        exp_val = exp_meta[key] if key in exp_meta else "<missing>"
+        act_val = act_meta[key] if key in act_meta else "<missing>"
+        if exp_val != act_val:
+            diffs.append((key, exp_val, act_val))
+    return tuple(diffs)
+
+
+def _make_pair_mismatch(
+    exp: LockedFrame,
+    act: LockedFrame,
+    status: str,
+    context_bytes: int,
+    expected_stream_hash: int | None = None,
+    actual_stream_hash: int | None = None,
+    metadata_diff: tuple[tuple[str, object, object], ...] = (),
+) -> FrameDiff:
+    return FrameDiff(
+        path=act.path,
+        view=act.view,
+        direction=act.direction,
+        opcode_id=act.opcode_id,
+        opcode_label=act.resolution.display_label(),
+        status=status,
+        expected_sha256=exp.sha256,
+        actual_sha256=act.sha256,
+        byte_diff=diff_bytes(exp.payload_bytes, act.payload_bytes, context_bytes),
+        warning=act.warning or exp.warning,
+        expected_stream_hash=expected_stream_hash,
+        actual_stream_hash=actual_stream_hash,
+        metadata_diff=metadata_diff,
     )
 
 
@@ -363,20 +414,24 @@ def _compare_pair(
             actual_sha256=act.sha256,
             byte_diff=diff_bytes(exp.payload_bytes, act.payload_bytes, context_bytes),
         )
+    meta_diff = _diff_metadata(exp.metadata, act.metadata)
+    if exp.stream_hash != act.stream_hash:
+        return _make_pair_mismatch(
+            exp,
+            act,
+            "stream_hash_mismatch",
+            context_bytes,
+            expected_stream_hash=exp.stream_hash,
+            actual_stream_hash=act.stream_hash,
+            metadata_diff=meta_diff,
+        )
+    if meta_diff:
+        return _make_pair_mismatch(
+            exp, act, "metadata_mismatch", context_bytes, metadata_diff=meta_diff
+        )
     if exp.sha256 == act.sha256 and exp.payload_bytes == act.payload_bytes:
         return None
-    return FrameDiff(
-        path=act.path,
-        view=act.view,
-        direction=act.direction,
-        opcode_id=act.opcode_id,
-        opcode_label=act.resolution.display_label(),
-        status="byte_mismatch",
-        expected_sha256=exp.sha256,
-        actual_sha256=act.sha256,
-        byte_diff=diff_bytes(exp.payload_bytes, act.payload_bytes, context_bytes),
-        warning=act.warning or exp.warning,
-    )
+    return _make_pair_mismatch(exp, act, "byte_mismatch", context_bytes)
 
 
 def compare_sessions(
@@ -406,7 +461,7 @@ def compare_sessions(
             matched += 1
             continue
         diffs.append(result)
-        if result.status == "error":
+        if result.status == "error" or bool(result.error_type):
             errors += 1
         else:
             mismatches += 1
