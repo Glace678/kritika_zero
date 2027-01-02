@@ -377,7 +377,7 @@ final class PvpPacketHandler {
       return true;
     }
     if (op == PvpMatchService.OP_GIVE_UP) {
-      boolean settled = settleForfeit(dao, characterId);
+      boolean settled = PvpMatchService.settleForfeit(dao, characterId);
       overrides.put("Result", settled ? 0 : 1);
       return true;
     }
@@ -959,27 +959,6 @@ final class PvpPacketHandler {
     overrides.put("RedTeamDirection", result.redTeamDirection());
     overrides.put("BlueTeamDirection", result.blueTeamDirection());
     overrides.put("Result", 0);
-  }
-
-  private static boolean settleForfeit(P12WaveStateDao dao, int loserId) {
-    return dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, loserId);
-      if (room <= 0) {
-        return false;
-      }
-      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
-      if (meta == null || !"PLAYING".equals(meta.state())) {
-        return false;
-      }
-      int winner = PvpMatchStore.findOpponentInRoom(conn, room, loserId);
-      if (winner <= 0) {
-        return false;
-      }
-      PvpMatchService.recordResult(
-          conn, room, meta.ranked(), winner, loserId, false, System.currentTimeMillis());
-      return true;
-    });
   }
 
   private static List<PvpScoreBoardQueries.ScoreBoardEntry> loadScoreBoardReadOnly(
