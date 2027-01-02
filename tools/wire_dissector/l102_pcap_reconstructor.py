@@ -389,6 +389,25 @@ class TcpSegment:
     payload: bytes
 
 
+VLAN_ETHERTYPES = (0x8100, 0x88A8, 0x9100)
+MAX_VLAN_TAGS = 4
+
+
+def _strip_vlan_tags(mv: memoryview, ethertype: int, off: int) -> tuple[int, memoryview] | None:
+    """Strip up to MAX_VLAN_TAGS 802.1Q/QinQ tags starting at offset off."""
+    n = len(mv)
+    for _ in range(MAX_VLAN_TAGS):
+        if ethertype not in VLAN_ETHERTYPES:
+            return ethertype, mv[off:]
+        if off + 4 > n:
+            return None
+        ethertype = (mv[off + 2] << 8) | mv[off + 3]
+        off += 4
+    if ethertype in VLAN_ETHERTYPES:
+        return None
+    return ethertype, mv[off:]
+
+
 def _strip_link_layer(link_type: int, raw: bytes) -> tuple[int, memoryview] | None:
     """Return (ethertype, ip_payload_view). Ethertype is 0x0800 (IPv4) or 0x86DD (IPv6)."""
     mv = memoryview(raw)
@@ -396,24 +415,17 @@ def _strip_link_layer(link_type: int, raw: bytes) -> tuple[int, memoryview] | No
     if link_type == LINKTYPE_ETHERNET:
         if n < 14:
             return None
-        ethertype = (mv[12] << 8) | mv[13]
-        off = 14
-        while ethertype in (0x8100, 0x88A8, 0x9100):
-            if off + 4 > n:
-                return None
-            ethertype = (mv[off + 2] << 8) | mv[off + 3]
-            off += 4
-        return ethertype, mv[off:]
+        return _strip_vlan_tags(mv, (mv[12] << 8) | mv[13], 14)
 
     if link_type == LINKTYPE_LINUX_SLL:
         if n < 16:
             return None
-        return (mv[14] << 8) | mv[15], mv[16:]
+        return _strip_vlan_tags(mv, (mv[14] << 8) | mv[15], 16)
 
     if link_type == LINKTYPE_LINUX_SLL2:
         if n < 20:
             return None
-        return (mv[0] << 8) | mv[1], mv[20:]
+        return _strip_vlan_tags(mv, (mv[0] << 8) | mv[1], 20)
 
     if link_type == LINKTYPE_RAW:
         if n < 1:
@@ -448,6 +460,9 @@ def _parse_ipv4(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, m
         return None
     ihl = (buf[0] & 0x0F) * 4
     total_len = (buf[2] << 8) | buf[3]
+    if total_len == 0:
+        # Linux TSO/GSO outbound frames leave IPv4 Total Length as 0 before NIC segmentation
+        total_len = len(buf)
     if ihl < 20 or total_len < ihl or len(buf) < ihl:
         return None
     frag_field = (buf[6] << 8) | buf[7]
@@ -467,7 +482,8 @@ def _parse_ipv6(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, m
         return None
     payload_len = (buf[4] << 8) | buf[5]
     next_hdr = buf[6]
-    end = min(len(buf), 40 + payload_len)
+    # Linux TSO/GSO outbound frames (and IPv6 Jumbograms) set Payload Length to 0
+    end = len(buf) if payload_len == 0 else min(len(buf), 40 + payload_len)
     off = 40
     # Skip common IPv6 extension headers
     while next_hdr in (0, 43, 44, 51, 60):
