@@ -268,7 +268,8 @@ public final class StarEngraveRuleCatalog {
       int level = readRequiredInt(node, "StarLevel", "Level");
       Map<String, Float> parsed = parseStatusElements(node);
       if (!parsed.isEmpty()) {
-        bonusesByLevel.put(level, parsed);
+        int targetStarLevel = level + 1;
+        bonusesByLevel.put(targetStarLevel, parsed);
       }
     }
     Element bonusContainer = findChild(scope, "StatusBonuses");
