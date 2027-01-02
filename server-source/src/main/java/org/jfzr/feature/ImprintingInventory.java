@@ -18,6 +18,7 @@ import java.util.Set;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.util.SlotKey;
 
 final class ImprintingInventory {
@@ -64,6 +65,13 @@ final class ImprintingInventory {
 
   private ImprintingInventory() {}
 
+  static void requireOwnedIdentity(Connection connection, long owner, long rowId)
+      throws SQLException {
+    if (StockIdentity.hasIdentityColumns(connection)) {
+      StockIdentity.owned(connection, owner, rowId);
+    }
+  }
+
   static Long tryAcquireEquippedInstance(
       Connection connection, long owner, String id, int grade) throws SQLException {
     SourceStack source = findFirstUnequippedStack(connection, owner, id, grade);
@@ -104,6 +112,7 @@ final class ImprintingInventory {
     if (instance == null) {
       throw new SQLException("Imprinting equipped instance was not found");
     }
+    requireOwnedIdentity(connection, owner, instanceId);
     if (instance.expired()) {
       deleteEquippedInstance(connection, owner, instanceId);
       return;
@@ -223,6 +232,7 @@ final class ImprintingInventory {
 
   private static void healDamagedEquippedInstance(
       Connection connection, long owner, long instanceId) throws SQLException {
+    requireOwnedIdentity(connection, owner, instanceId);
     int healed = ProgressionSchema.exec(
         connection,
         "UPDATE character_inventory SET equipped=1"
@@ -276,6 +286,7 @@ final class ImprintingInventory {
 
   private static void promoteSingleStackToEquipped(
       Connection connection, long owner, long rowId) throws SQLException {
+    requireOwnedIdentity(connection, owner, rowId);
     int changed = ProgressionSchema.exec(
         connection,
         "UPDATE character_inventory SET equipped=1, slot_index=-1, slot_key=0"
@@ -289,6 +300,7 @@ final class ImprintingInventory {
 
   private static void decrementStackForEquip(
       Connection connection, long owner, long rowId) throws SQLException {
+    requireOwnedIdentity(connection, owner, rowId);
     int changed = ProgressionSchema.exec(
         connection,
         "UPDATE character_inventory SET stack_count=stack_count-1"
@@ -337,6 +349,7 @@ final class ImprintingInventory {
       if (row.stackCount() >= maxStack) {
         continue;
       }
+      requireOwnedIdentity(connection, owner, row.id());
       int updated = ProgressionSchema.exec(
           connection,
           "UPDATE character_inventory SET stack_count=stack_count+1"
@@ -390,6 +403,7 @@ final class ImprintingInventory {
 
   private static void consumeStack(
       Connection connection, long owner, long rowId, int stack, int take) throws SQLException {
+    requireOwnedIdentity(connection, owner, rowId);
     String guard = unequippedBagGuard(connection);
     int changed = take >= stack
         ? ProgressionSchema.exec(
@@ -489,6 +503,7 @@ final class ImprintingInventory {
       if (space <= 0) {
         continue;
       }
+      requireOwnedIdentity(connection, owner, row.id());
       int add = Math.min(remaining, space);
       int changed = ProgressionSchema.exec(
           connection,
