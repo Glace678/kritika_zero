@@ -226,14 +226,6 @@ final class FeatureLedger {
     }
   }
 
-  private static LocalDateTime expire(String raw) {
-    try {
-      return FeaturePackets.parseExpire(raw);
-    } catch (java.time.DateTimeException invalidLegacyDate) {
-      return null;
-    }
-  }
-
   private static void extend(Connection connection, long account, int days, LocalDateTime now)
       throws SQLException {
     if (days < 1) {
@@ -241,7 +233,7 @@ final class FeatureLedger {
     }
 
     var previous =
-        expire(
+        FeaturePackets.parseExpire(
             text(
                 connection,
                 "SELECT membership_expire FROM account_vip WHERE account_id=?",
@@ -285,7 +277,7 @@ final class FeatureLedger {
         return false;
       }
 
-      var until = expire(snapshot.ticket());
+      var until = FeaturePackets.parseExpire(snapshot.ticket());
       long grant =
           (long) FeatureConfig.DAILY_VIP_POINT * (until != null && until.isAfter(now) ? 2 : 1);
       long next = Math.min(FeatureConfig.VIP_POINT_CAP, points + grant);
