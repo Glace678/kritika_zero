@@ -112,7 +112,6 @@ public final class FairPlayReportBridge {
   private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
 
   private static final double GROUND_CONTACT_EPSILON = 0.3;
-  private static final double GROUND_CONFIRM_DY_EPSILON = 0.05;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
   private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
   private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
@@ -569,7 +568,8 @@ public final class FairPlayReportBridge {
         MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
         signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
         if (signal.allowedEvent()
-            && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
+            && transition == MovementConsistencyValidator.Transition.NONE
+            && authority != KNOCKBACK_AUTHORITY
             && vec.y() - ground > MAX_UNSUPPORTED_AIR_HEIGHT) {
           signal =
               Signal.issue(
@@ -1894,7 +1894,7 @@ public final class FairPlayReportBridge {
       return;
     }
     double stepDy = current.y() - prevAccepted.y();
-    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
+    if (current.y() <= ground + GROUND_CONTACT_EPSILON && (stepDy <= 0.0 || current.y() <= ground)) {
       state.lastGroundedY = current.y();
       state.continuousSlopeGainY = 0.0;
       return;
@@ -1904,7 +1904,7 @@ public final class FairPlayReportBridge {
     if (stepDy > 0.0
         && dy > 0.0
         && dy <= MAX_SLOPE_STEP_Y
-        && planar >= dy * 2.0
+        && planar >= Math.max(stepDy, dy) * 2.0
         && state.continuousSlopeGainY + stepDy <= MAX_CONTINUOUS_SLOPE_GAIN_Y) {
       state.continuousSlopeGainY += stepDy;
       state.lastGroundedY = current.y();
