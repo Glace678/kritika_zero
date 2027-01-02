@@ -31,7 +31,7 @@ from l113_formula_extractor_pr1503 import (
     load_optional_sqlite,
     load_optional_xml_dir,
 )
-from l113_lp_simplex import maximize
+from l113_lp_simplex import ALL_ASSETS_OBJECTIVE, maximize, solve_hypergraph_arbitrage
 
 
 class TestL113FormulaExtractor(unittest.TestCase):
@@ -103,6 +103,37 @@ class TestL113SimplexSolver(unittest.TestCase):
         # x <= 1 and -x <= -2 (x >= 2) -> INFEASIBLE
         sol = maximize([[1.0], [-1.0]], [1.0, -2.0], [1.0])
         self.assertEqual(sol.status, "INFEASIBLE")
+
+    def test_hypergraph_pure_material_2x_duplication_and_conservation_control(self) -> None:
+        """验证纯材料 2x 复制回路检出及守恒对照组零误报。"""
+        dup_actions = [
+            {"name": "craft_m1_to_2m2", "inputs": {"M1": 1.0}, "outputs": {"M2": 2.0}, "fee": 0.0},
+            {"name": "disassemble_m2_to_m1", "inputs": {"M2": 1.0}, "outputs": {"M1": 1.0}, "fee": 0.0},
+        ]
+        dup_res = solve_hypergraph_arbitrage(["M1", "M2"], dup_actions)
+        self.assertTrue(dup_res.arbitrage_found)
+        self.assertEqual(dup_res.objective_asset, ALL_ASSETS_OBJECTIVE)
+        self.assertTrue(any(v > 1e-9 for v in dup_res.surplus_assets.values()))
+        self.assertGreater(dup_res.net_roi, 0.0)
+
+        conserved_actions = [
+            {"name": "craft_1to1", "inputs": {"M1": 1.0}, "outputs": {"M2": 1.0}, "fee": 0.0},
+            {"name": "disassemble_1to1", "inputs": {"M2": 1.0}, "outputs": {"M1": 1.0}, "fee": 0.0},
+        ]
+        conserved_res = solve_hypergraph_arbitrage(["M1", "M2"], conserved_actions)
+        self.assertFalse(conserved_res.arbitrage_found)
+
+    def test_hypergraph_non_gold_dia_currency_arbitrage(self) -> None:
+        """验证非金币货币 DIA 超图套利检出与精确 ROI 计算。"""
+        dia_actions = [
+            {"name": "buy_pkg", "inputs": {"DIA": 100.0}, "outputs": {"TokenA": 1.0, "TokenB": 1.0}, "fee": 0.0},
+            {"name": "ex_a", "inputs": {"TokenA": 1.0}, "outputs": {"DIA": 60.0}, "fee": 0.0},
+            {"name": "ex_b", "inputs": {"TokenB": 1.0}, "outputs": {"DIA": 60.0}, "fee": 0.0},
+        ]
+        dia_res = solve_hypergraph_arbitrage(["DIA", "TokenA", "TokenB"], dia_actions)
+        self.assertTrue(dia_res.arbitrage_found)
+        self.assertEqual(dia_res.objective_asset, "DIA")
+        self.assertLess(abs(dia_res.net_roi - 0.20), 1e-6)
 
 
 class TestL113ArbitrageSuite(unittest.TestCase):

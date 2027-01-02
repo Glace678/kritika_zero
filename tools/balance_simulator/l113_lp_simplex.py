@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 
 TOLERANCE = 1e-11
 PIVOT_TOL = 1e-12
+SURPLUS_TOL = 1e-9
 ITERATION_LIMIT = 20_000
+SECONDARY_CURRENCIES = ("CASH", "DIA")
+ALL_ASSETS_OBJECTIVE = "ALL_ASSETS"
 
 
 @dataclass(frozen=True)
@@ -298,6 +301,90 @@ class HypergraphLPResult:
     active_actions: list[tuple[int, float]]
     shadow_prices: dict[str, float]
     kkt_residual: float
+    objective_asset: str = "GOLD"
+    surplus_assets: dict[str, float] = field(default_factory=dict)
+
+
+def _action_net(act: dict[str, object], asset: str, gold_asset: str) -> float:
+    out_qty = float(act["outputs"].get(asset, 0.0))
+    in_qty = float(act["inputs"].get(asset, 0.0))
+    fee = float(act.get("fee", 0.0)) if asset == gold_asset else 0.0
+    return out_qty - in_qty - fee
+
+
+def _collect_all_assets(
+    assets: list[str], actions: list[dict[str, object]], gold_asset: str
+) -> list[str]:
+    ordered = list(dict.fromkeys(assets))
+    has_gold_fee = any(
+        gold_asset in act["inputs"]
+        or gold_asset in act["outputs"]
+        or abs(float(act.get("fee", 0.0))) > 0.0
+        for act in actions
+    )
+    if has_gold_fee and gold_asset not in ordered:
+        ordered.append(gold_asset)
+    return ordered
+
+
+def _prune_unproducible_actions(
+    actions: list[dict[str, object]], constrained: list[str], gold_asset: str
+) -> list[int]:
+    active_ids = list(range(len(actions)))
+    while active_ids:
+        produced = {
+            a for a in constrained
+            if any(_action_net(actions[i], a, gold_asset) > 1e-15 for i in active_ids)
+        }
+        kept = [
+            i for i in active_ids
+            if all(a in produced or _action_net(actions[i], a, gold_asset) >= -1e-15 for a in constrained)
+        ]
+        if len(kept) == len(active_ids):
+            return kept
+        active_ids = kept
+    return []
+
+
+def _expand_primal(n_actions: int, kept_ids: list[int], sol: SimplexSolution) -> SimplexSolution:
+    if len(kept_ids) == n_actions or sol.status != "OPTIMAL":
+        return sol
+    full_primal = [0.0] * n_actions
+    for local_idx, orig_idx in enumerate(kept_ids):
+        full_primal[orig_idx] = sol.primal[local_idx]
+    return SimplexSolution(
+        sol.status, full_primal, sol.dual, sol.objective, sol.primal_residual,
+        sol.dual_residual, sol.complementarity, sol.duality_gap, sol.phase_one_pivots, sol.phase_two_pivots,
+    )
+
+
+def _solve_target_lp(
+    all_assets: list[str],
+    actions: list[dict[str, object]],
+    target_asset: str | None,
+    gold_asset: str,
+) -> tuple[SimplexSolution, list[str]]:
+    constrained = list(all_assets) if target_asset is None else [a for a in all_assets if a != target_asset]
+    kept = _prune_unproducible_actions(actions, constrained, gold_asset)
+    if not kept:
+        return SimplexSolution("OPTIMAL", [0.0] * len(actions), [0.0] * len(constrained), 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0), constrained
+    sub_actions = [actions[i] for i in kept]
+    matrix: list[list[float]] = []
+    scales: dict[str, float] = {}
+    for asset in constrained:
+        nets = [_action_net(act, asset, gold_asset) for act in sub_actions]
+        matrix.append([-val for val in nets])
+        max_abs = max((abs(v) for v in nets), default=0.0)
+        scales[asset] = max_abs if max_abs > 1e-15 else 1.0
+    if target_asset is None:
+        objective = [sum(_action_net(act, a, gold_asset) / scales[a] for a in constrained) for act in sub_actions]
+    else:
+        objective = [_action_net(act, target_asset, gold_asset) for act in sub_actions]
+    if all(abs(c) <= TOLERANCE for c in objective):
+        return SimplexSolution("OPTIMAL", [0.0] * len(actions), [0.0] * len(constrained), 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0), constrained
+    matrix.append([1.0] * len(sub_actions))
+    rhs = [0.0] * len(constrained) + [1.0]
+    return _expand_primal(len(actions), kept, maximize(matrix, rhs, objective)), constrained
 
 
 def solve_hypergraph_arbitrage(
@@ -305,50 +392,70 @@ def solve_hypergraph_arbitrage(
     actions: list[dict[str, object]],
     gold_asset: str = "GOLD",
 ) -> HypergraphLPResult:
-    """Solve max c^T x s.t. A x >= 0 (non-gold conservation), 1^T x <= 1, x >= 0."""
+    """Solve hypergraph arbitrage: GOLD first, then CASH/DIA, then all-asset net surplus."""
     if not actions:
-        return HypergraphLPResult(False, 0.0, 0.0, 0.0, [], {}, 0.0)
-    non_gold = [a for a in assets if a != gold_asset]
-    n_actions = len(actions)
-    matrix: list[list[float]] = []
-    rhs: list[float] = []
-    for asset in non_gold:
-        row = [
-            float(act["inputs"].get(asset, 0.0)) - float(act["outputs"].get(asset, 0.0))
-            for act in actions
-        ]
-        matrix.append(row)
-        rhs.append(0.0)
-    matrix.append([1.0] * n_actions)
-    rhs.append(1.0)
-    objective = [
-        float(act["outputs"].get(gold_asset, 0.0))
-        - float(act["inputs"].get(gold_asset, 0.0))
-        - float(act.get("fee", 0.0))
-        for act in actions
-    ]
-    sol = maximize(matrix, rhs, objective)
-    if sol.status != "OPTIMAL" or sol.objective <= 1e-9:
-        shadows = {a: sol.dual[i] for i, a in enumerate(non_gold)} if sol.dual else {}
-        return HypergraphLPResult(False, max(0.0, sol.objective or 0.0), 0.0, 0.0, [], shadows, sol.kkt)
-    return _format_hypergraph_result(actions, non_gold, sol, gold_asset)
+        return HypergraphLPResult(False, 0.0, 0.0, 0.0, [], {}, 0.0, gold_asset, {})
+    all_assets = _collect_all_assets(assets, actions, gold_asset)
+    targets: list[str | None] = [gold_asset]
+    targets.extend(c for c in SECONDARY_CURRENCIES if c != gold_asset and c in all_assets)
+    targets.append(None)
+    gold_sol: SimplexSolution | None = None
+    non_gold: list[str] = []
+    for target in targets:
+        sol, constrained = _solve_target_lp(all_assets, actions, target, gold_asset)
+        if target == gold_asset:
+            gold_sol, non_gold = sol, constrained
+        if sol.status == "OPTIMAL" and sol.objective > SURPLUS_TOL:
+            formatted = _format_hypergraph_result(all_assets, actions, constrained, sol, target, gold_asset)
+            if formatted is not None:
+                return formatted
+    assert gold_sol is not None
+    shadows = {a: gold_sol.dual[i] for i, a in enumerate(non_gold)} if gold_sol.dual else {}
+    return HypergraphLPResult(
+        False, max(0.0, gold_sol.objective or 0.0), 0.0, 0.0, [], shadows, gold_sol.kkt, gold_asset, {}
+    )
 
 
 def _format_hypergraph_result(
+    all_assets: list[str],
     actions: list[dict[str, object]],
-    non_gold: list[str],
+    constrained: list[str],
     sol: SimplexSolution,
+    target_asset: str | None,
     gold_asset: str,
-) -> HypergraphLPResult:
-    active = [(idx, val) for idx, val in enumerate(sol.primal) if val > 1e-9]
+) -> HypergraphLPResult | None:
+    active = [(idx, val) for idx, val in enumerate(sol.primal) if val > SURPLUS_TOL]
+    if not active:
+        return None
+    raw_totals = {
+        a: sum(_action_net(actions[idx], a, gold_asset) * qty for idx, qty in active)
+        for a in all_assets
+    }
+    if any(raw_totals[a] < -SURPLUS_TOL for a in constrained):
+        return None
+    raw_surplus = {a: v for a, v in raw_totals.items() if v > SURPLUS_TOL}
+    if target_asset is None and not raw_surplus:
+        return None
+    if target_asset is not None and raw_totals.get(target_asset, 0.0) <= SURPLUS_TOL:
+        return None
     min_x = min(val for _, val in active)
     scale = 1.0 / min_x if min_x > 1e-12 else 1.0
     scaled_active = [(idx, val * scale) for idx, val in active]
-    gold_in = sum(
-        (float(actions[idx]["inputs"].get(gold_asset, 0.0)) + float(actions[idx].get("fee", 0.0))) * qty
-        for idx, qty in scaled_active
+    surplus = {a: v * scale for a, v in raw_surplus.items()}
+    shadows = {a: sol.dual[i] for i, a in enumerate(constrained)} if sol.dual else {}
+    if target_asset is None:
+        unit_net = sum(surplus.values())
+        asset_in = sum(float(actions[i]["inputs"].get(a, 0.0)) * q for i, q in scaled_active for a in surplus)
+        obj_name = ALL_ASSETS_OBJECTIVE
+    else:
+        unit_net = sol.objective * scale
+        fee_factor = 1.0 if target_asset == gold_asset else 0.0
+        asset_in = sum(
+            (float(actions[i]["inputs"].get(target_asset, 0.0)) + fee_factor * float(actions[i].get("fee", 0.0))) * q
+            for i, q in scaled_active
+        )
+        obj_name = target_asset
+    net_roi = (unit_net / asset_in) if asset_in > 1e-12 else math.inf
+    return HypergraphLPResult(
+        True, sol.objective, net_roi, unit_net, scaled_active, shadows, sol.kkt, obj_name, surplus
     )
-    unit_net_gold = sol.objective * scale
-    net_roi = (unit_net_gold / gold_in) if gold_in > 1e-12 else math.inf
-    shadows = {a: sol.dual[i] for i, a in enumerate(non_gold)}
-    return HypergraphLPResult(True, sol.objective, net_roi, unit_net_gold, scaled_active, shadows, sol.kkt)
