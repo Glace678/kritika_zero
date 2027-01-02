@@ -113,17 +113,42 @@ def zip_identity(name, stamp, directory):
     return entry
 
 
-def stable_jar(stage, candidate, stamp):
+def stamped_members(stage, classes):
+    """Map final archive names to their sources; .class output wins over a resource file."""
+    members = {path.relative_to(stage): path for path in stage.rglob("*")}
+    directories = {name: name for name, path in members.items() if path.is_dir()}
+    directories[Path(".")] = Path(".")
+    for cls in classes.rglob("*.class"):
+        relative = cls.relative_to(classes)
+        parent = Path(".")
+        for part in relative.parts[:-1]:
+            name = parent / part
+            if name not in directories:
+                if name in members:
+                    raise NotADirectoryError(stage / name)
+                directories[name] = name
+                members[name] = None
+            parent = directories[name]
+        name = parent / relative.name
+        if name in directories or cls.is_dir():
+            raise IsADirectoryError(cls)
+        members[name] = cls
+    return members
+
+
+def stable_jar(stage, classes, candidate, stamp):
     """Same payload bytes, Python and zlib yield one compressed JAR regardless of host mtimes or umask."""
     main = b"Manifest-Version: 1.0\r\nMain-Class: org.jfzr.ServerEntry\r\n\r\n"
     with zipfile.ZipFile(candidate, "x") as archive:
         archive.writestr(zip_identity("META-INF/", stamp, True), b"")
         archive.writestr(zip_identity("META-INF/MANIFEST.MF", stamp, False), main)
-        for path in sorted(stage.rglob("*"), key=lambda item: item.relative_to(stage).as_posix()):
-            name = path.relative_to(stage).as_posix()
+        members = stamped_members(stage, classes)
+        for relative in sorted(members, key=lambda name: name.as_posix()):
+            name = relative.as_posix()
+            path = members[relative]
             if name.upper() in {"META-INF", "META-INF/MANIFEST.MF"}:
                 continue
-            if path.is_dir():
+            if path is None or path.is_dir():
                 archive.writestr(zip_identity(name + "/", stamp, True), b"")
                 continue
             with path.open("rb") as source, archive.open(zip_identity(name, stamp, False), "w") as output:
@@ -230,15 +255,14 @@ def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=Non
                  "-C", str(stage), ".", "@" + str(members)],
                 cwd=classes, check=True,
             )
+        elif stamp is not None:
+            stable_jar(stage, classes, candidate, stamp)
         else:
             for cls in classes.rglob("*.class"):
                 dest = stage / cls.relative_to(classes)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(cls, dest)
-            if stamp is None:
-                pack_jar_python(stage, candidate, "org.jfzr.ServerEntry")
-            else:
-                stable_jar(stage, candidate, stamp)
+            pack_jar_python(stage, candidate, "org.jfzr.ServerEntry")
         os.replace(candidate, target)
 
 

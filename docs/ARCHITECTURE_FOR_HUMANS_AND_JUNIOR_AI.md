@@ -35,6 +35,7 @@ SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查�
 ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。
 
 ### CP029：商城时段与真实奖励投递
+固定 SOURCE_DATE_EPOCH 的构建由 server-source/build.py 原地读本轮生成的 .class，和私有资源树按实际归档名称合并；同名文件取新类，目录/文件冲突报错，旧 JAR 保持完整。无固定时间的 JDK jar 路径不变。
 单只宠物的背包关系由 PetRosterInventory 检查。完全没有绑定或库存痕迹的旧存档照常显示；一旦有历史痕迹，须有本角色且未到期的有效库存。一次请求只读一次库存布局，下一次事务重新取。
 关卡许可登记分两遍：先读全字节查是否变化；有变化时再用同一事务的六条 SQL 保存，从解析器实际读过的字节独立核对指纹。单个文档只用自己的 reader。当前文件失败时，前面文件不会先提交。
 组队小游戏从 PartyMiniGameService 的原公开入口进入。按工作找 Lobby（匹配/准备）、Board（行棋/圈速）、Roster（离队/顺序）、Packets（应答/广播）或 Timeouts（正常定时器）。落在奖励格只记待结物，结算写包后才同步槽位；重播结算不能重复发奖。
