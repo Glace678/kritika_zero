@@ -240,12 +240,14 @@ public final class EquipSlotUnlockService {
     if (!TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Missing game_character table");
     }
-    String sql = "SELECT level FROM game_character WHERE id = ? LIMIT 1";
+    String activeFilter =
+        hasGameCharacterDeleteAt(connection) ? " AND COALESCE(delete_at, '') = ''" : "";
+    String sql = "SELECT level FROM game_character WHERE id = ?" + activeFilter + " LIMIT 1";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       try (ResultSet rows = statement.executeQuery()) {
         if (!rows.next()) {
-          throw new BusinessRejectionException("Unknown character: " + characterId);
+          throw new BusinessRejectionException("Unknown or deleted character: " + characterId);
         }
         int level = rows.getInt(1);
         if (level < requiredLevel) {
@@ -254,6 +256,19 @@ public final class EquipSlotUnlockService {
         }
       }
     }
+  }
+
+  private static boolean hasGameCharacterDeleteAt(Connection connection) throws SQLException {
+    try (PreparedStatement statement =
+            connection.prepareStatement("PRAGMA table_info(game_character)");
+        ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if ("delete_at".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static List<P12StockSaveBridge.InventorySlotSync> deductUnlockTickets(

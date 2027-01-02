@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventorySerialAllocator;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.util.SlotKey;
 
 final class InventoryBagStore {
@@ -38,8 +39,39 @@ final class InventoryBagStore {
     }
   }
 
+  private static boolean hasGameCharacterDeleteAt(Connection connection)
+      throws java.sql.SQLException {
+    try (var query = connection.prepareStatement("PRAGMA table_info(game_character)");
+        var rows = query.executeQuery()) {
+      while (rows.next()) {
+        if ("delete_at".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static void requireActiveCharacter(Connection connection, long character)
+      throws java.sql.SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      return;
+    }
+    String filter = hasGameCharacterDeleteAt(connection) ? " AND COALESCE(delete_at, '') = ''" : "";
+    String sql = "SELECT 1 FROM game_character WHERE id=?" + filter + " LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, character);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Inactive or unknown character: " + character);
+        }
+      }
+    }
+  }
+
   private static FeatureDb.SlotMove swapSlotRows(Connection connection, long character, int tab,
       int sourceSlot, int targetSlot) throws Exception {
+    requireActiveCharacter(connection, character);
     requireTab(connection, tab);
     int capacity = InventoryCapacityDao.capacity(connection, character, tab);
     if (sourceSlot < 0 || targetSlot < 0 || sourceSlot >= capacity || targetSlot >= capacity) {

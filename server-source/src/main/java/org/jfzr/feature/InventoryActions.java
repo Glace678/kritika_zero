@@ -43,8 +43,11 @@ public final class InventoryActions {
     byte[] payload;
     try {
       InventoryActionCodec.Sort currentSort = InventoryActionCodec.readSort(packet.body());
-      if (clientSession.characterId() <= 0) {
-        throw new IllegalArgumentException("No selected character");
+      if (!WearSync.selected(this.context, clientSession)) {
+        throw new IllegalArgumentException("No selected owned role");
+      }
+      if (clientSession.combatPlayerHp() == 0.0) {
+        throw new IllegalArgumentException("Dead character cannot sort inventory");
       }
 
       this.dao.rearrange(
@@ -72,8 +75,8 @@ public final class InventoryActions {
     byte flag;
     try {
       InventoryActionCodec.Remove currentRemove = InventoryActionCodec.readRemove(packet.body());
-      if (clientSession.characterId() <= 0) {
-        throw new IllegalArgumentException("No selected character");
+      if (!WearSync.selected(this.context, clientSession)) {
+        throw new IllegalArgumentException("No selected owned role");
       }
 
       if (clientSession.combatPlayerHp() == 0.0) {

@@ -245,8 +245,28 @@ final class InventoryStorageStore {
     }
   }
 
+  private static boolean isActiveCharacter(Connection connection, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      return true;
+    }
+    Set<String> cols = loadColumns(connection, "game_character");
+    String filter = cols.contains("delete_at") ? " AND COALESCE(delete_at, '') = ''" : "";
+    String sql = "SELECT 1 FROM game_character WHERE id=?" + filter + " LIMIT 1";
+    try (PreparedStatement lookup = connection.prepareStatement(sql)) {
+      lookup.setLong(1, characterId);
+      try (ResultSet rows = lookup.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   static FeatureDb.ClaimTransfer transferCashStorage(FeatureDb owner, Connection connection,
       WriteTxn tx, long characterId, long orderId, int category) throws Exception {
+    if (!isActiveCharacter(connection, characterId)) {
+      tx.rollback();
+      return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
+    }
     StorageClaimRow row = loadStorageClaimRow(connection, characterId, orderId);
     if (row == null) {
       tx.rollback();

@@ -86,16 +86,15 @@ public final class EquipmentActions {
     boolean committed = false;
     try {
       EquipmentActionCodec.Request request = EquipmentActionCodec.read(packet.body());
+      if (!WearSync.selected(ctx, clientSession)) {
+        throw new IllegalArgumentException("No selected owned role");
+      }
       if (clientSession.combatPlayerHp() == 0.0) {
         this.reply(clientSession, enabled, 3);
         return true;
       }
 
       if (Phase3Gear.supports(request.equipTab())) {
-        if (!WearSync.selected(ctx, clientSession)) {
-          throw new IllegalArgumentException("No selected owned role");
-        }
-
         var result = Phase3Gear.change(ctx.database(), currentCharacter.id(), request, enabled);
         committed = true;
         publishAppearanceChange(clientSession, result);
