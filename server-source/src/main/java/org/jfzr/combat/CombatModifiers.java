@@ -23,7 +23,7 @@ public final class CombatModifiers {
 
   private record Effect(Map<String, Double> values, long end, boolean permanent) {}
 
-  private final Map<String, Effect> effects = new HashMap<>();
+  private final Map<String, Effect> effects = new LinkedHashMap<>();
   private long lastObservedNow;
   private boolean hasObservedNow;
 
@@ -119,6 +119,25 @@ public final class CombatModifiers {
     return Double.isFinite(fallback) ? fallback : 0.0;
   }
 
+  private static boolean needsRateFloorClamp(Map<String, Double> stats) {
+    for (String rateKey : MIN_BOUNDED_RATES) {
+      Double value = stats.get(rateKey);
+      if (value != null && value < MIN_DAMAGE_PLUS_RATE) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void clampRateFloors(Map<String, Double> stats) {
+    for (String rateKey : MIN_BOUNDED_RATES) {
+      Double value = stats.get(rateKey);
+      if (value != null && value < MIN_DAMAGE_PLUS_RATE) {
+        stats.put(rateKey, MIN_DAMAGE_PLUS_RATE);
+      }
+    }
+  }
+
   public synchronized void put(String source, Map<String, Double> delta, long until) {
     store(source, delta, until, until == Long.MAX_VALUE);
   }
@@ -127,7 +146,7 @@ public final class CombatModifiers {
     validateEntry(source, delta);
     observeNow(now);
     pruneExpired(now);
-    store(source, delta, until, false);
+    store(source, delta, until, until == Long.MAX_VALUE);
   }
 
   public synchronized void putPermanent(String source, Map<String, Double> delta) {
@@ -135,6 +154,7 @@ public final class CombatModifiers {
   }
 
   public synchronized void putPermanent(String source, Map<String, Double> delta, long now) {
+    validateEntry(source, delta);
     observeNow(now);
     pruneExpired(now);
     store(source, delta, 0L, true);
@@ -144,7 +164,12 @@ public final class CombatModifiers {
     observeNow(now);
     pruneExpired(now);
     if (effects.isEmpty()) {
-      return original;
+      if (original.isEmpty() || !needsRateFloorClamp(original)) {
+        return original;
+      }
+      Map<String, Double> clamped = new LinkedHashMap<>(original);
+      clampRateFloors(clamped);
+      return Map.copyOf(clamped);
     }
 
     Map<String, Double> lookup = new LinkedHashMap<>(original);
@@ -158,12 +183,7 @@ public final class CombatModifiers {
         lookup.put(key, merged);
       }
     }
-    for (String rateKey : MIN_BOUNDED_RATES) {
-      Double value = lookup.get(rateKey);
-      if (value != null && value < MIN_DAMAGE_PLUS_RATE) {
-        lookup.put(rateKey, MIN_DAMAGE_PLUS_RATE);
-      }
-    }
+    clampRateFloors(lookup);
     return Map.copyOf(lookup);
   }
 
