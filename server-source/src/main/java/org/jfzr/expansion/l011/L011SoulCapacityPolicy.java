@@ -62,15 +62,25 @@ public final class L011SoulCapacityPolicy {
     if (!TradeModels.tableExists(connection, PROGRESSION_TABLE)) {
       return BASE_SOUL_CAPACITY;
     }
-    Integer directCapacity = readProgressionLevel(connection, characterId, STATE_KEY_CAPACITY);
-    if (directCapacity != null) {
-      return clampCapacity(directCapacity);
+    Long directCapacity = readProgressionLevel(connection, characterId, STATE_KEY_CAPACITY);
+    Long rawDelta = readProgressionLevel(connection, characterId, STATE_KEY_CAPACITY_DELTA);
+    int explicitCandidate =
+        (directCapacity != null && directCapacity > 0L)
+            ? clampCapacity(directCapacity)
+            : BASE_SOUL_CAPACITY;
+    long effectiveDelta = (rawDelta != null && rawDelta > 0L) ? rawDelta : 0L;
+    int deltaCandidate = clampCapacity(safeAddLong(BASE_SOUL_CAPACITY, effectiveDelta));
+    return Math.max(explicitCandidate, deltaCandidate);
+  }
+
+  private static long safeAddLong(long left, long right) {
+    if (right > 0L && left > Long.MAX_VALUE - right) {
+      return Long.MAX_VALUE;
     }
-    Integer delta = readProgressionLevel(connection, characterId, STATE_KEY_CAPACITY_DELTA);
-    if (delta != null) {
-      return clampCapacity((long) BASE_SOUL_CAPACITY + delta);
+    if (right < 0L && left < Long.MIN_VALUE - right) {
+      return Long.MIN_VALUE;
     }
-    return BASE_SOUL_CAPACITY;
+    return left + right;
   }
 
   public static boolean canWriteToSlot(int slotIndex, int unlockedCapacity) {
@@ -106,7 +116,7 @@ public final class L011SoulCapacityPolicy {
     return (limit + SLOTS_PER_PAGE - 1) / SLOTS_PER_PAGE;
   }
 
-  private static Integer readProgressionLevel(
+  private static Long readProgressionLevel(
       Connection connection, long characterId, String stateKey) throws SQLException {
     String sql =
         "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
@@ -117,7 +127,8 @@ public final class L011SoulCapacityPolicy {
         if (!rs.next()) {
           return null;
         }
-        return rs.getInt(1);
+        long value = rs.getLong(1);
+        return rs.wasNull() ? null : value;
       }
     }
   }

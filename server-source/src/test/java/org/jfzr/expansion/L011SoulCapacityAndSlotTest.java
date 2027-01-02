@@ -54,6 +54,8 @@ public final class L011SoulCapacityAndSlotTest {
         seedSchema(db);
         testDefaultCapacity16AndRejection(db);
         testExpansionTo24DeltaFallbackAndClamp(db);
+        testDualKeyCapacityAndDeltaMerge(db);
+        testDualKeyDirtyNegativeAndOverflowClamp(db);
         testLegacyExcess20SoulsReadOnlyAndDisassemble(db);
         testSlotLockPagingAndToggleFlag(db);
       }
@@ -83,14 +85,16 @@ public final class L011SoulCapacityAndSlotTest {
             + "updated_at INTEGER NOT NULL,"
             + "PRIMARY KEY (character_id, state_key))");
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account VALUES (1,'u1'),(2,'u2'),(3,'u3'),(4,'u4')");
+    execSql(db, "INSERT INTO account VALUES (1,'u1'),(2,'u2'),(3,'u3'),(4,'u4'),(5,'u5'),(6,'u6')");
     execSql(
         db,
         "INSERT INTO game_character VALUES"
             + " (101,1,'HeroDefault',60,50000),"
             + " (102,2,'HeroExpanded',60,50000),"
             + " (103,3,'HeroLegacy',60,50000),"
-            + " (104,4,'HeroClamp',60,50000)");
+            + " (104,4,'HeroClamp',60,50000),"
+            + " (105,5,'HeroDualZero',60,50000),"
+            + " (106,6,'HeroDualBase',60,50000)");
     execSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire','MIDDLE'),('Soul_Ice','RARE')");
   }
 
@@ -178,8 +182,95 @@ public final class L011SoulCapacityAndSlotTest {
         db,
         "UPDATE p12_progression_state SET level_value=4 WHERE character_id=104 AND state_key='soul_capacity'");
     check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, clampOwner) == 24,
+        "低于基础值脏数据 soul_capacity=4 不屏蔽 soul_capacity_delta=8，仍解析为 24");
+
+    execSql(
+        db,
+        "DELETE FROM p12_progression_state WHERE character_id=104 AND state_key='soul_capacity_delta'");
+    check(
         L011SoulCapacityPolicy.resolveUnlockedCapacity(db, clampOwner) == 16,
-        "低于基础值脏数据 4 钳制为 16");
+        "无增量时低于基础值脏数据 4 钳制为 16");
+  }
+
+  private static void upsertCapacityState(Database db, long owner, String key, long value)
+      throws Exception {
+    execSql(
+        db,
+        "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
+            + " VALUES(" + owner + ",'" + key + "','TEST'," + value + ",3000)"
+            + " ON CONFLICT(character_id,state_key) DO UPDATE SET level_value=excluded.level_value");
+  }
+
+  private static void testDualKeyCapacityAndDeltaMerge(Database db) throws Exception {
+    long zeroOwner = 105L;
+    upsertCapacityState(db, zeroOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, 0L);
+    upsertCapacityState(db, zeroOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, 16L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, zeroOwner) == 32,
+        "soul_capacity=0 与 soul_capacity_delta=16 合并解析为 32");
+    SlotOpResult storeZero16 =
+        L011SoulSlotStore.storeAtSlot(db, zeroOwner, "Soul_Ice", 1, true, 16);
+    check(storeZero16.ok() && storeZero16.slotIndex() == 16 && storeZero16.unlockedCapacity() == 32,
+        "soul_capacity=0 + delta=16 时放行 storeAtSlot(16)");
+    SlotOpResult rejectZero32 =
+        L011SoulSlotStore.storeAtSlot(db, zeroOwner, "Soul_Ice", 1, true, 32);
+    check(rejectZero32.statusCode() == 1, "容量 32 时拒绝 slot=32");
+
+    long baseOwner = 106L;
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, 16L);
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, 16L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 32,
+        "soul_capacity=16 与 soul_capacity_delta=16 合并解析为 32");
+    SlotOpResult storeBase16 =
+        L011SoulSlotStore.storeAtSlot(db, baseOwner, "Soul_Fire", 1, true, 16);
+    check(storeBase16.ok() && storeBase16.slotIndex() == 16 && storeBase16.unlockedCapacity() == 32,
+        "soul_capacity=16 + delta=16 时放行 storeAtSlot(16)");
+
+    // 显式绝对值高于基线+增量时取较高者，避免双重叠加
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, 48L);
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, 16L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 48,
+        "soul_capacity=48 与 soul_capacity_delta=16 取较大值 48");
+
+    // 增量高于显式值时按基线+增量生效且不双重叠加
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, 32L);
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, 32L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 48,
+        "soul_capacity=32 与 soul_capacity_delta=32 合并解析为 48");
+  }
+
+  private static void testDualKeyDirtyNegativeAndOverflowClamp(Database db) throws Exception {
+    long baseOwner = 106L;
+    // 负值脏数据防拉低与 Long.MAX_VALUE 防溢出钳制验证
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, -10L);
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, 16L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 32,
+        "负值 soul_capacity=-10 不屏蔽 soul_capacity_delta=16");
+
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, 0L);
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, -8L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 16,
+        "负值 soul_capacity_delta=-8 钳制为默认容量 16");
+
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, 0L);
+    upsertCapacityState(
+        db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, Long.MAX_VALUE);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 256,
+        "soul_capacity_delta=Long.MAX_VALUE 防溢出钳制为 256");
+
+    upsertCapacityState(
+        db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY, Long.MAX_VALUE);
+    upsertCapacityState(db, baseOwner, L011SoulCapacityPolicy.STATE_KEY_CAPACITY_DELTA, 0L);
+    check(
+        L011SoulCapacityPolicy.resolveUnlockedCapacity(db, baseOwner) == 256,
+        "soul_capacity=Long.MAX_VALUE 钳制为 256");
   }
 
   private static void testLegacyExcess20SoulsReadOnlyAndDisassemble(Database db) throws Exception {
