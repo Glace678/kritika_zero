@@ -35,6 +35,7 @@ SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查�
 ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。
 
 ### CP029：商城时段与真实奖励投递
+GuildExpeditionService 保留旧公会接口与记录类型。GuildExpeditionRuns 管远征，GuildSiegePresence 管占城和出席，GuildBossStages / GuildBossProgress 管首领，GuildBattleSettlement 管一场战斗的一次结算。多人攻城同一事务只准备一次表，每个人仍单独核对所属公会。
 固定 SOURCE_DATE_EPOCH 的构建由 server-source/build.py 原地读本轮生成的 .class，和私有资源树按实际归档名称合并；同名文件取新类，目录/文件冲突报错，旧 JAR 保持完整。无固定时间的 JDK jar 路径不变。
 单只宠物的背包关系由 PetRosterInventory 检查。完全没有绑定或库存痕迹的旧存档照常显示；一旦有历史痕迹，须有本角色且未到期的有效库存。一次请求只读一次库存布局，下一次事务重新取。
 关卡许可登记分两遍：先读全字节查是否变化；有变化时再用同一事务的六条 SQL 保存，从解析器实际读过的字节独立核对指纹。单个文档只用自己的 reader。当前文件失败时，前面文件不会先提交。
