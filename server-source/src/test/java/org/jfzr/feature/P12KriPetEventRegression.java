@@ -90,6 +90,33 @@ public final class P12KriPetEventRegression {
     return new PacketWriter().u32(petIndex).toByteArray();
   }
 
+  private static long testPetSerial(int characterId, int petIndex) {
+    return characterId * 1000L + (petIndex + 1L) * 10L;
+  }
+
+  private static String canonicalRewardKey(int characterId, int petIndex, int stage) {
+    return "kripet_evolve_reward:serial_" + testPetSerial(characterId, petIndex) + ":stage_" + stage;
+  }
+
+  private static void seedPetsForCharacter(Connection connection, int characterId, int count)
+      throws Exception {
+    String sql =
+        "INSERT OR IGNORE INTO p19_pet_instance("
+            + "pet_serial, character_id, pet_id, level, exp, satiety, max_satiety, "
+            + "evolve_stage, summoned, shape_id, updated_at) "
+            + "VALUES (?, ?, ?, 1, 0, 100, 100, 0, 0, '', ?)";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      long now = System.currentTimeMillis();
+      for (int idx = 0; idx < count; idx++) {
+        ps.setLong(1, testPetSerial(characterId, idx));
+        ps.setInt(2, characterId);
+        ps.setString(3, "Pet_Kri_" + idx);
+        ps.setLong(4, now);
+        ps.executeUpdate();
+      }
+    }
+  }
+
   private static void seedInventoryTable(Database database) throws Exception {
     try (Connection connection = database.open();
         Statement statement = connection.createStatement()) {
@@ -135,6 +162,10 @@ public final class P12KriPetEventRegression {
           "INSERT OR IGNORE INTO ItemInfo VALUES (101, '"
               + P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID
               + "', 'MATERIAL', 99, 99, 'RARE', 100.0)");
+      PetAndServantLifecycleService.ensureSchema(connection);
+      for (int charId : new int[] {201, 202, 203, 204}) {
+        seedPetsForCharacter(connection, charId, 3);
+      }
     }
   }
 
@@ -288,7 +319,8 @@ public final class P12KriPetEventRegression {
     GrowthState s1 = P12KriPetEventService.loadGrowthState(dao, alice.characterId(), 1);
     check(s1.stage() == 1 && s1.exp() == 0 && s1.maxExp() == 250, "stage 1 state (0/250)");
     check(
-        dao.loadEventProgress(alice.characterId(), "kripet_evolve_reward:pet_1:stage_1") == 1,
+        dao.loadEventProgress(alice.characterId(), canonicalRewardKey(alice.characterId(), 1, 1))
+            == 1,
         "stage 1 reward recorded");
 
     // Feed PetIndex=2 once so relogin can verify two distinct pets
@@ -395,7 +427,9 @@ public final class P12KriPetEventRegression {
             Statement statement = connection.createStatement()) {
           statement.execute(
               "CREATE TRIGGER trg_kripet_fail_reward BEFORE INSERT ON p12_event_progress "
-                  + "WHEN NEW.event_key = 'kripet_evolve_reward:pet_2:stage_1' "
+                  + "WHEN NEW.event_key = '"
+                  + canonicalRewardKey(201, 2, 1)
+                  + "' "
                   + "BEGIN SELECT RAISE(ABORT, 'simulated_reward_fault'); END");
         }
         boolean evolveThrew = false;
@@ -412,7 +446,7 @@ public final class P12KriPetEventRegression {
                 && pet2AfterEvolveRollback.maxExp() == 100,
             "PetIndex=2 stage transition rolled back on reward write failure");
         check(
-            countEventProgressRows(reopened, 201, "kripet_evolve_reward:pet_2:stage_1") == 0,
+            countEventProgressRows(reopened, 201, canonicalRewardKey(201, 2, 1)) == 0,
             "reward row absent after evolve rollback");
       } finally {
         P12WaveRouter.shutdownBatchEngine(reopened);
@@ -556,7 +590,7 @@ public final class P12KriPetEventRegression {
     }
     check(evoOk == 1, "exactly 1 concurrent evolve succeeds");
     check(evoNotFull == threads - 1, "remaining concurrent evolves rejected");
-    String rewardKey = "kripet_evolve_reward:pet_1:stage_1";
+    String rewardKey = canonicalRewardKey(charId, 1, 1);
     check(dao.loadEventProgress(charId, rewardKey) == 1, "milestone reward value stays 1");
     check(countEventProgressRows(database, charId, rewardKey) == 1, "single milestone reward row");
   }
@@ -670,7 +704,7 @@ public final class P12KriPetEventRegression {
             rolledBack.stage() == 2 && rolledBack.exp() == 500 && rolledBack.maxExp() == 500,
             "full bag 0xA5C1 rolls back stage transition");
         check(
-            countEventProgressRows(database, 301, "kripet_evolve_reward:pet_1:stage_3") == 0,
+            countEventProgressRows(database, 301, canonicalRewardKey(301, 1, 3)) == 0,
             "full bag 0xA5C1 rolls back p12_event_progress row");
         try (Connection conn = database.open()) {
           check(
@@ -710,6 +744,8 @@ public final class P12KriPetEventRegression {
                   + "pet_serial INTEGER NOT NULL,"
                   + "repeat_count INTEGER NOT NULL DEFAULT 0,"
                   + "PRIMARY KEY(owner, slot))");
+          PetAndServantLifecycleService.ensureSchema(connection);
+          seedPetsForCharacter(connection, 205, 3);
         }
         Session eve = makeSession(205, "KriPetEve");
         P12WaveStateDao dao =
@@ -797,7 +833,7 @@ public final class P12KriPetEventRegression {
                     "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial, repeat_count) "
                         + "VALUES (?, 0, 'Pet_Kri_1', ?, 0)")) {
           ps.setInt(1, eve.characterId());
-          ps.setInt(2, 1);
+          ps.setLong(2, testPetSerial(eve.characterId(), 1));
           ps.executeUpdate();
         }
         Map<String, Object> evolveOnExpedition =
@@ -872,7 +908,70 @@ public final class P12KriPetEventRegression {
               + ", 100, 0, 1, 2, 201, '"
               + P12KriPetEventService.DEFAULT_EXP_CARD_ITEM_ID
               + "', 30, 0)");
+      PetAndServantLifecycleService.ensureSchema(conn);
+      seedPetsForCharacter(conn, characterId, 3);
     }
+  }
+
+  private static int countRowsForCharacter(Database database, String table, int characterId)
+      throws Exception {
+    try (Connection connection = database.open();
+        PreparedStatement ps =
+            connection.prepareStatement("SELECT COUNT(*) FROM " + table + " WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void verifyOwnershipGuardRejectsUnownedAndOutOfBounds(
+      Database database, P12WaveStateDao dao) throws Exception {
+    Session zeroPet = makeSession(206, "KriPetZero");
+    addExpCards(database, zeroPet.characterId(), 10);
+    for (int idx : new int[] {0, 1, P12KriPetEventService.MAX_PET_INDEX}) {
+      Map<String, Object> feedReply = dispatchAndDecode(database, zeroPet, OP_FEED, feedBody(idx, 2));
+      check(
+          asInt(feedReply, "Result") == P12KriPetEventService.RESULT_INVALID_REQUEST,
+          "zero-pet feed rejected for petIndex=" + idx);
+      Map<String, Object> evolveReply = dispatchAndDecode(database, zeroPet, OP_EVOLVE, evolveBody(idx));
+      check(
+          asInt(evolveReply, "Result") == P12KriPetEventService.RESULT_INVALID_REQUEST,
+          "zero-pet evolve rejected for petIndex=" + idx);
+    }
+    check(countExpCards(database, zeroPet.characterId()) == 10, "zero-pet exp cards untouched");
+    check(
+        countItem(database, zeroPet.characterId(), P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID)
+            == 0,
+        "zero-pet granted 0 enhance stones");
+    check(countRowsForCharacter(database, "p12_kripet_growth", zeroPet.characterId()) == 0,
+        "zero-pet writes 0 growth rows");
+    check(countRowsForCharacter(database, "p12_event_progress", zeroPet.characterId()) == 0,
+        "zero-pet writes 0 progress rows");
+
+    Session singlePet = makeSession(207, "KriPetSingle");
+    try (Connection conn = database.open()) {
+      seedPetsForCharacter(conn, singlePet.characterId(), 1);
+    }
+    addExpCards(database, singlePet.characterId(), 5);
+    Map<String, Object> oobFeed = dispatchAndDecode(database, singlePet, OP_FEED, feedBody(1, 1));
+    check(
+        asInt(oobFeed, "Result") == P12KriPetEventService.RESULT_INVALID_REQUEST,
+        "single-pet feed rejected for out-of-bounds petIndex=1");
+    Map<String, Object> oobEvolve = dispatchAndDecode(database, singlePet, OP_EVOLVE, evolveBody(1));
+    check(
+        asInt(oobEvolve, "Result") == P12KriPetEventService.RESULT_INVALID_REQUEST,
+        "single-pet evolve rejected for out-of-bounds petIndex=1");
+    check(countExpCards(database, singlePet.characterId()) == 5, "single-pet oob keeps cards");
+    Map<String, Object> validFeed = dispatchAndDecode(database, singlePet, OP_FEED, feedBody(0, 2));
+    check(asInt(validFeed, "Result") == P12KriPetEventService.RESULT_OK, "single-pet petIndex=0 feed ok");
+    Map<String, Object> validEvolve =
+        dispatchAndDecode(database, singlePet, OP_EVOLVE, evolveBody(0));
+    check(asInt(validEvolve, "Result") == P12KriPetEventService.RESULT_OK, "single-pet petIndex=0 evolve ok");
+    check(
+        dao.loadEventProgress(singlePet.characterId(), canonicalRewardKey(singlePet.characterId(), 0, 1))
+            == 1,
+        "single-pet canonical reward key recorded");
   }
 
   public static void main(String[] args) throws Exception {
@@ -892,6 +991,7 @@ public final class P12KriPetEventRegression {
           verifyEvolutionCurveAndMaxStage(database, dao, alice);
           verifyExpCardWhitelistAndLegalVariants(database, dao);
           verifyConcurrentLastCardAndRewardDedup(database, dao);
+          verifyOwnershipGuardRejectsUnownedAndOutOfBounds(database, dao);
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "0 WAL errors across normal and reject paths");
         } finally {
