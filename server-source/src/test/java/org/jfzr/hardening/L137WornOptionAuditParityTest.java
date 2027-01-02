@@ -4,6 +4,7 @@
 // 【入口】运行 main，打印 L137WornOptionAuditParityTest PASS 并以退出码 0 结束。
 package org.jfzr.hardening;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -33,6 +34,8 @@ public final class L137WornOptionAuditParityTest {
       verifySoloScaledBaseAndSnapshotStatusOverflow(soloDb);
       verifyNonSoloNoFalsePositives(vanillaDb);
       verifyEnhanceNotSoloScaledAndPanelOverridesStatusAttackPower(soloDb);
+      verifyDuplicateInstanceIdDeduplicatedInAggregate(vanillaDb);
+      verifyThreeArgAuditAutoLoadsFormulaTypes(tempDir);
     }
     System.out.println("L137WornOptionAuditParityTest PASS");
   }
@@ -147,6 +150,49 @@ public final class L137WornOptionAuditParityTest {
     check(!report.hasAnomalies(),
         "ENHANCE and panel-overridden STATUS AttackPower must not trigger Solo-scaled anomalies, got "
             + report.anomalies());
+  }
+
+  private static void verifyDuplicateInstanceIdDeduplicatedInAggregate(Database db) throws Exception {
+    EquipmentSnapshot.Item first = new EquipmentSnapshot.Item(
+        "MAIN_WEAPON", 1, 9209L, "WPN_DUP", 800_000_000.0, 1, 1L, 70, "EPIC",
+        100f, 1, Map.of(), Map.of(), 100f, 0, Map.of());
+    EquipmentSnapshot.Item duplicate = new EquipmentSnapshot.Item(
+        "MAIN_WEAPON_DUP", 2, 9209L, "WPN_DUP", 800_000_000.0, 1, 1L, 70, "EPIC",
+        100f, 1, Map.of(), Map.of(), 100f, 0, Map.of());
+    EquipmentSnapshot snapshot = new EquipmentSnapshot(CHAR_ID, List.of(first, duplicate), "rev-dup");
+    WornOptionAudit.AuditReport report = WornOptionAudit.audit(db, snapshot, emptyPublished());
+    check(!report.hasAnomalies(),
+        "Duplicate inventoryId > 0L must not double-count into cross-slot aggregate: " + report.anomalies());
+  }
+
+  private static void verifyThreeArgAuditAutoLoadsFormulaTypes(Path tempDir) throws Exception {
+    Path formulaDir = Files.createDirectories(tempDir.resolve("Resource/Common/Script/Formula"));
+    Files.writeString(formulaDir.resolve("PlayerStatus.lua"),
+        "PlayerStatus[\"DEFAULT\"][\"AttackPower\"].Basis = 100;\n"
+            + "PlayerStatus[\"DEFAULT\"][\"AttackPower\"].Increment = 10;\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(formulaDir.resolve("UpdateStatus.lua"),
+        "local hasFloatStatusList = {\"AttackPower\"}\n"
+            + "function CommonStatusInit(actor)\n"
+            + "  actor:SetFloat(\"AttackPower\", 100.0);\n"
+            + "end\n"
+            + "function CalculatePlayerStatus(actor)\n"
+            + "end\n",
+        StandardCharsets.UTF_8);
+    Path dbDir = Files.createDirectories(tempDir.resolve("server/data"));
+    try (Database db = new Database(dbDir.resolve("formula.db").toString(), SoloBalance.VANILLA)) {
+      seedSchema(db);
+      EquipmentSnapshot.Item item = new EquipmentSnapshot.Item(
+          "MAIN_WEAPON", 1, 9210L, "WPN_FORMULA", null, 1, 1L, 70, "EPIC",
+          100f, 1, Map.of("AttackPower", 100f, "SpoofedUnknownStat", 999_999f), Map.of(), 100f, 0, Map.of());
+      EquipmentSnapshot snapshot = new EquipmentSnapshot(CHAR_ID, List.of(item), "rev-formula");
+      WornOptionAudit.AuditReport report = WornOptionAudit.audit(db, snapshot, emptyPublished());
+      WornOptionAudit.Anomaly spoof = findAnomaly(report, "STATUS", "SpoofedUnknownStat");
+      check(spoof != null && spoof.status() == WornOptionAudit.Status.UNSUPPORTED_TYPE,
+          "3-arg audit must auto-load formulaTypes and reject SpoofedUnknownStat: " + report.anomalies());
+      check(findAnomaly(report, "STATUS", "AttackPower") == null,
+          "Known formula stat AttackPower must not be flagged: " + report.anomalies());
+    }
   }
 
   private static WornOptionAudit.Anomaly findAnomaly(

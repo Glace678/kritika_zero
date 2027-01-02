@@ -6,20 +6,27 @@
 
 package org.jfzr.game;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.PlayerStatusCalculator.Metadata;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class WornOptionAudit {
+  private static final Logger LOG = LoggerFactory.getLogger(WornOptionAudit.class);
   private static final String QUERY = """
       SELECT s.kind, COALESCE(s.source, ''), s.status_key, s.value
         FROM equipment_instance_status AS s
@@ -28,6 +35,8 @@ public final class WornOptionAudit {
          AND s.kind IN ('STATUS', 'ENHANCE')
        ORDER BY s.kind, s.status_key LIMIT 257
       """;
+  private static final ConcurrentHashMap<Path, StatusFormulaSource> FORMULA_SOURCES =
+      new ConcurrentHashMap<>();
 
   public enum Status {
     OK,
@@ -71,6 +80,19 @@ public final class WornOptionAudit {
     }
   }
 
+  private record AuditContext(
+      Database db,
+      long characterId,
+      PlayerStatusCalculator.Result published,
+      Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes,
+      boolean requireKnownType,
+      StatusItemProjection projection,
+      StatusItemProjection.P12Context p12,
+      List<Entry> entries,
+      List<Anomaly> anomalies,
+      Map<String, Double> aggregateByStat) {}
+
   private WornOptionAudit() {}
 
   public static List<Entry> inspect(Database db, EquipmentSnapshot equipment,
@@ -81,7 +103,8 @@ public final class WornOptionAudit {
   public static AuditReport audit(Database db, EquipmentSnapshot equipment,
       PlayerStatusCalculator.Result published) throws SQLException {
     Map<String, Metadata> metadata = StatusStatBounds.loadDefaultStatusMetadata(db);
-    return audit(db, equipment, published, metadata, Map.of());
+    Map<String, String> formulaTypes = loadFormulaTypes(db);
+    return audit(db, equipment, published, metadata, formulaTypes);
   }
 
   public static AuditReport audit(Database db, EquipmentSnapshot equipment,
@@ -89,123 +112,177 @@ public final class WornOptionAudit {
       Map<String, String> formulaTypes) throws SQLException {
     Map<String, Metadata> safeMeta = metadata == null ? Map.of() : metadata;
     Map<String, String> safeTypes = formulaTypes == null ? Map.of() : formulaTypes;
-    List<Entry> entries = new ArrayList<>();
-    List<Anomaly> anomalies = new ArrayList<>();
+    boolean requireKnownType = !safeMeta.isEmpty() || !safeTypes.isEmpty();
+    return audit(db, equipment, published, safeMeta, safeTypes, requireKnownType);
+  }
+
+  public static AuditReport audit(Database db, EquipmentSnapshot equipment,
+      PlayerStatusCalculator.Result published, Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes, boolean requireKnownType) throws SQLException {
+    Map<String, Metadata> safeMeta = metadata == null ? Map.of() : metadata;
+    Map<String, String> safeTypes = formulaTypes == null ? Map.of() : formulaTypes;
+    StatusItemProjection projection = new StatusItemProjection(db);
+    StatusItemProjection.P12Context p12 = projection.loadP12Context(equipment.characterId());
+    AuditContext ctx = new AuditContext(
+        db, equipment.characterId(), published, safeMeta, safeTypes, requireKnownType,
+        projection, p12, new ArrayList<>(), new ArrayList<>(), new LinkedHashMap<>());
     int steps = ZenithWeaponCurve.steps(db.solo(), equipment);
+    Set<Long> seenInstanceIds = new HashSet<>();
     try (Connection connection = db.open();
         PreparedStatement select = connection.prepareStatement(QUERY)) {
       select.setLong(1, equipment.characterId());
       for (var item : equipment.items()) {
+        boolean contributesToPanel = isPanelEligible(item, seenInstanceIds);
         select.setLong(2, item.inventoryId());
-        visit(db, select, equipment.characterId(), item, steps, published, safeMeta, safeTypes,
-            entries, anomalies);
+        visit(ctx, select, item, steps, contributesToPanel);
       }
     }
-    return new AuditReport(equipment.characterId(), entries, anomalies);
+    auditAggregates(ctx);
+    return new AuditReport(equipment.characterId(), ctx.entries(), ctx.anomalies());
   }
 
-  private static void visit(Database db, PreparedStatement select, long characterId,
-      EquipmentSnapshot.Item item, int steps, PlayerStatusCalculator.Result published,
-      Map<String, Metadata> metadata, Map<String, String> formulaTypes,
-      List<Entry> entries, List<Anomaly> anomalies) throws SQLException {
+  private static boolean isPanelEligible(
+      EquipmentSnapshot.Item item, Set<Long> seenInstanceIds) {
+    if (item.inventoryId() > 0L && !seenInstanceIds.add(item.inventoryId())) {
+      return false;
+    }
+    return !(item.maxDurability() > 0.0F && item.durability() <= 0.0F);
+  }
+
+  private static Map<String, String> loadFormulaTypes(Database db) {
+    Path formulaDir = resolveFormulaDir(db);
+    if (formulaDir == null
+        || !Files.isRegularFile(formulaDir.resolve("PlayerStatus.lua"))
+        || !Files.isRegularFile(formulaDir.resolve("UpdateStatus.lua"))) {
+      return Map.of();
+    }
+    StatusFormulaSource source = FORMULA_SOURCES.computeIfAbsent(formulaDir, StatusFormulaSource::new);
+    try {
+      synchronized (source) {
+        return source.load().types();
+      }
+    } catch (Exception failure) {
+      LOG.warn("[WornOptionAudit] Failed loading formula types from {}: {}",
+          formulaDir, failure.getMessage());
+      return Map.of();
+    }
+  }
+
+  private static Path resolveFormulaDir(Database db) {
+    String envRoot = System.getenv("JFZR_RESOURCE_ROOT");
+    if (envRoot != null && !envRoot.isBlank()) {
+      return Path.of(envRoot.trim()).toAbsolutePath().normalize().resolve("Common/Script/Formula");
+    }
+    if (db == null || db.file() == null || db.file().getParent() == null) {
+      return null;
+    }
+    return db.file().getParent().resolve("../../Resource/Common/Script/Formula")
+        .toAbsolutePath().normalize();
+  }
+
+  private static void visit(AuditContext ctx, PreparedStatement select,
+      EquipmentSnapshot.Item item, int steps, boolean contributesToPanel) throws SQLException {
     int fields = 0;
     int rank = ZenithWeaponCurve.primaryRank(item, steps);
     Set<String> auditedKeys = new HashSet<>();
     try (ResultSet rows = select.executeQuery()) {
       while (rows.next()) {
         if (++fields > 256) {
-          throw new SQLException("Invalid count of resolved item statuses");
+          ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(),
+              "STATUS", "equipment_instance_status", "*", fields,
+              Status.OUT_OF_BOUNDS, "ITEM_STATUS_ROW_LIMIT_EXCEEDED"));
+          break;
         }
         String kind = rows.getString(1);
         String source = rows.getString(2);
         String key = rows.getString(3);
         double rawValue = readRawDouble(rows, 4);
         auditedKeys.add(kind + "|" + key);
-        auditDbRow(db, characterId, item, rank, kind, source, key, rawValue, published,
-            metadata, formulaTypes, entries, anomalies);
+        auditDbRow(ctx, item, rank, kind, source, key, rawValue, contributesToPanel);
       }
     }
-    auditSnapshotOnly(db, characterId, item, rank, auditedKeys, metadata, formulaTypes, anomalies);
+    auditSnapshotOnly(ctx, item, rank, auditedKeys, contributesToPanel);
+    auditP12Bonuses(ctx, item, contributesToPanel);
   }
 
-  private static void auditDbRow(Database db, long characterId, EquipmentSnapshot.Item item,
-      int rank, String kind, String source, String key, double rawValue,
-      PlayerStatusCalculator.Result published, Map<String, Metadata> metadata,
-      Map<String, String> formulaTypes, List<Entry> entries, List<Anomaly> anomalies) {
+  private static void auditDbRow(AuditContext ctx, EquipmentSnapshot.Item item, int rank,
+      String kind, String source, String key, double rawValue, boolean contributesToPanel) {
     StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
-        key, rawValue, metadata.get(key), formulaTypes.get(key), false);
+        key, rawValue, ctx.metadata().get(key), ctx.formulaTypes().get(key), ctx.requireKnownType());
     if (!check.ok()) {
-      Status status = mapStatus(check.disposition());
-      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
-          key, rawValue, status, check.disposition().name()));
+      ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), kind,
+          source, key, rawValue, mapStatus(check.disposition()), check.disposition().name()));
       return;
     }
     float input = (float) rawValue;
     Float snapshot = "ENHANCE".equals(kind) ? item.enhanceFactors().get(key) : item.status().get(key);
     if (snapshot == null || !Float.isFinite(snapshot)
         || Float.floatToRawIntBits(input) != Float.floatToRawIntBits(snapshot)) {
-      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
-          key, rawValue, Status.SNAPSHOT_MISMATCH, "SNAPSHOT_MISMATCH"));
+      ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), kind,
+          source, key, rawValue, Status.SNAPSHOT_MISMATCH, "SNAPSHOT_MISMATCH"));
       return;
     }
-    double contribution = resolveContribution(db, item, rank, kind, key, input);
+    double contribution = resolveContribution(ctx.db(), item, rank, kind, key, input);
     StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
-        key, contribution, metadata.get(key), formulaTypes.get(key), false);
+        key, contribution, ctx.metadata().get(key), ctx.formulaTypes().get(key), ctx.requireKnownType());
     if (!effCheck.ok()) {
-      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
-          key, contribution, mapStatus(effCheck.disposition()), "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
+      ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), kind,
+          source, key, contribution, mapStatus(effCheck.disposition()),
+          "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
       return;
     }
-    double panelVal = published != null && published.values().containsKey(key)
-        ? published.values().get(key) : 0.0;
-    entries.add(new Entry(characterId, item.inventoryId(), item.slot(), kind, source,
+    double panelVal = publishedValue(ctx.published(), key);
+    ctx.entries().add(new Entry(ctx.characterId(), item.inventoryId(), item.slot(), kind, source,
         key, input, contribution, panelVal, Status.OK));
+    if (contributesToPanel && "STATUS".equals(kind) && StatusItemProjection.usesItemStatus(item, key)) {
+      ctx.aggregateByStat().merge(key, contribution, Double::sum);
+    }
   }
 
-  private static void auditSnapshotOnly(Database db, long characterId, EquipmentSnapshot.Item item,
-      int rank, Set<String> auditedKeys, Map<String, Metadata> metadata,
-      Map<String, String> formulaTypes, List<Anomaly> anomalies) {
-    scanSnapshotMap(db, characterId, item, rank, "STATUS", item.status(), auditedKeys, metadata,
-        formulaTypes, anomalies);
-    scanSnapshotMap(db, characterId, item, rank, "BASE", item.baseStatus(), auditedKeys, metadata,
-        formulaTypes, anomalies);
-    scanSnapshotMap(db, characterId, item, rank, "ENHANCE", item.enhanceFactors(), auditedKeys,
-        metadata, formulaTypes, anomalies);
-    auditPanelAttackPower(db, characterId, item, rank, metadata, formulaTypes, anomalies);
+  private static void auditSnapshotOnly(AuditContext ctx, EquipmentSnapshot.Item item, int rank,
+      Set<String> auditedKeys, boolean contributesToPanel) {
+    scanSnapshotMap(ctx, item, rank, "STATUS", item.status(), auditedKeys, contributesToPanel);
+    scanSnapshotMap(ctx, item, rank, "BASE", item.baseStatus(), auditedKeys, contributesToPanel);
+    scanSnapshotMap(ctx, item, rank, "ENHANCE", item.enhanceFactors(), auditedKeys, contributesToPanel);
+    auditPanelAttackPower(ctx, item, rank, contributesToPanel);
   }
 
-  private static void auditPanelAttackPower(Database db, long characterId,
-      EquipmentSnapshot.Item item, int rank, Map<String, Metadata> metadata,
-      Map<String, String> formulaTypes, List<Anomaly> anomalies) {
+  private static void auditPanelAttackPower(AuditContext ctx, EquipmentSnapshot.Item item, int rank,
+      boolean contributesToPanel) {
     if (item.panelAttackPower() == null) {
       return;
     }
     double panelAtk = item.panelAttackPower();
     StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
-        "AttackPower", panelAtk, metadata.get("AttackPower"), formulaTypes.get("AttackPower"), false);
+        "AttackPower", panelAtk, ctx.metadata().get("AttackPower"),
+        ctx.formulaTypes().get("AttackPower"), ctx.requireKnownType());
     if (!check.ok()) {
-      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
-          "AttackPower", panelAtk, mapStatus(check.disposition()), check.disposition().name()));
+      ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), "PANEL",
+          "snapshot", "AttackPower", panelAtk, mapStatus(check.disposition()), check.disposition().name()));
       return;
     }
     if (panelAtk < 0.0) {
-      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
-          "AttackPower", panelAtk, Status.OUT_OF_BOUNDS, "NEGATIVE_PANEL_ATTACK_POWER"));
+      ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), "PANEL",
+          "snapshot", "AttackPower", panelAtk, Status.OUT_OF_BOUNDS, "NEGATIVE_PANEL_ATTACK_POWER"));
       return;
     }
-    double scaled = db.solo().equipment("AttackPower", rank, panelAtk);
+    double scaled = ctx.db().solo().equipment("AttackPower", rank, panelAtk);
     StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
-        "AttackPower", scaled, metadata.get("AttackPower"), formulaTypes.get("AttackPower"), false);
+        "AttackPower", scaled, ctx.metadata().get("AttackPower"),
+        ctx.formulaTypes().get("AttackPower"), ctx.requireKnownType());
     if (!effCheck.ok()) {
-      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
-          "AttackPower", scaled, mapStatus(effCheck.disposition()),
+      ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), "PANEL",
+          "snapshot", "AttackPower", scaled, mapStatus(effCheck.disposition()),
           "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
+      return;
+    }
+    if (contributesToPanel) {
+      ctx.aggregateByStat().merge("AttackPower", scaled, Double::sum);
     }
   }
 
-  private static void scanSnapshotMap(Database db, long characterId, EquipmentSnapshot.Item item,
-      int rank, String kind, Map<String, Float> map, Set<String> auditedKeys,
-      Map<String, Metadata> metadata, Map<String, String> formulaTypes, List<Anomaly> anomalies) {
+  private static void scanSnapshotMap(AuditContext ctx, EquipmentSnapshot.Item item, int rank,
+      String kind, Map<String, Float> map, Set<String> auditedKeys, boolean contributesToPanel) {
     for (var entry : map.entrySet()) {
       String key = entry.getKey();
       if (auditedKeys.contains(kind + "|" + key)) {
@@ -214,24 +291,82 @@ public final class WornOptionAudit {
       Float val = entry.getValue();
       double raw = val == null ? Double.NaN : val.doubleValue();
       StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
-          key, raw, metadata.get(key), formulaTypes.get(key), false);
+          key, raw, ctx.metadata().get(key), ctx.formulaTypes().get(key), ctx.requireKnownType());
       if (!check.ok()) {
-        anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, "snapshot",
-            key, raw, mapStatus(check.disposition()), check.disposition().name()));
+        ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), kind,
+            "snapshot", key, raw, mapStatus(check.disposition()), check.disposition().name()));
         continue;
       }
       if ("ENHANCE".equals(kind)) {
         continue;
       }
-      double effective = resolveContribution(db, item, rank, kind, key, val);
+      double effective = resolveContribution(ctx.db(), item, rank, kind, key, val);
       StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
-          key, effective, metadata.get(key), formulaTypes.get(key), false);
+          key, effective, ctx.metadata().get(key), ctx.formulaTypes().get(key), ctx.requireKnownType());
       if (!effCheck.ok()) {
-        anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, "snapshot",
-            key, effective, mapStatus(effCheck.disposition()),
+        ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), kind,
+            "snapshot", key, effective, mapStatus(effCheck.disposition()),
             "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
+        continue;
+      }
+      if (contributesToPanel && ("BASE".equals(kind) || StatusItemProjection.usesItemStatus(item, key))) {
+        ctx.aggregateByStat().merge(key, effective, Double::sum);
       }
     }
+  }
+
+  private static void auditP12Bonuses(AuditContext ctx, EquipmentSnapshot.Item item,
+      boolean contributesToPanel) {
+    List<StatusItemProjection.P12SourceBonus> bonuses =
+        ctx.projection().collectItemP12SourceBonuses(item, ctx.p12());
+    for (StatusItemProjection.P12SourceBonus bonus : bonuses) {
+      String stat = bonus.stat();
+      float value = bonus.value();
+      StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
+          stat, value, ctx.metadata().get(stat), ctx.formulaTypes().get(stat), ctx.requireKnownType());
+      if (!check.ok()) {
+        ctx.anomalies().add(new Anomaly(ctx.characterId(), item.inventoryId(), item.slot(), "P12",
+            bonus.source(), stat, value, mapStatus(check.disposition()), check.disposition().name()));
+        continue;
+      }
+      double panelVal = publishedValue(ctx.published(), stat);
+      ctx.entries().add(new Entry(ctx.characterId(), item.inventoryId(), item.slot(), "P12",
+          bonus.source(), stat, value, value, panelVal, Status.OK));
+      if (contributesToPanel) {
+        ctx.aggregateByStat().merge(stat, (double) value, Double::sum);
+      }
+    }
+  }
+
+  private static void auditAggregates(AuditContext ctx) {
+    for (var entry : ctx.aggregateByStat().entrySet()) {
+      String stat = entry.getKey();
+      double total = entry.getValue();
+      if (!Double.isFinite(total)) {
+        ctx.anomalies().add(new Anomaly(ctx.characterId(), 0L, "AGGREGATE", "AGGREGATE",
+            "cross-slot", stat, total, Status.NON_FINITE, "AGGREGATE_NON_FINITE"));
+        continue;
+      }
+      Metadata meta = ctx.metadata().get(stat);
+      String type = meta != null ? meta.type() : ctx.formulaTypes().get(stat);
+      String effectiveType = type != null ? type : "Float";
+      Double explicitMin = meta != null ? meta.min() : null;
+      Double explicitMax = meta != null ? meta.max() : null;
+      StatusStatBounds.Range panelRange =
+          StatusStatBounds.effectivePanelRange(effectiveType, explicitMin, explicitMax);
+      double lowerBound = Math.min(0.0, panelRange.min());
+      if (total > panelRange.max() || total < lowerBound) {
+        ctx.anomalies().add(new Anomaly(ctx.characterId(), 0L, "AGGREGATE", "AGGREGATE",
+            "cross-slot", stat, total, Status.OUT_OF_BOUNDS, "AGGREGATE_OUT_OF_BOUNDS"));
+      }
+    }
+  }
+
+  private static double publishedValue(PlayerStatusCalculator.Result published, String key) {
+    if (published == null || !published.values().containsKey(key)) {
+      return 0.0;
+    }
+    return published.values().get(key);
   }
 
   private static double resolveContribution(Database db, EquipmentSnapshot.Item item,
