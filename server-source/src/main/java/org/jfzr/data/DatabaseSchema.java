@@ -1,6 +1,6 @@
 // 【模块职责】在一次 SQLite 写事务内安装服务表和经列结构验证的静态索引。
 // 【上游入口与下游输出】Database.applySchema 调用；DDL、历史兼容迁移与索引全部提交后才返回。
-// 【线程模型与不变量】仅修改传入数据库；不在读写热路径查询结构；可选静态表或视图不强建索引。
+// 【线程模型与不变量】仅修改传入数据库；安装索引只在迁移时执行；调用方显式查询已命名的实体表；可选静态表或视图不强建索引。
 // 【安全修改指南】复测旧角色表、按大小写冲突的合成名字、缺失或为视图的静态目录，以及失败回滚。
 package org.jfzr.data;
 
@@ -14,10 +14,21 @@ import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-final class DatabaseSchema {
+public final class DatabaseSchema {
   private static final Logger log = LoggerFactory.getLogger(Database.class);
 
   private DatabaseSchema() {}
+
+  /** Look up a main-catalog table by its exact stored name; views and indexes do not count. */
+  public static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
 
   static void install(Database database) {
     String text;

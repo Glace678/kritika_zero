@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import org.jfzr.data.DatabaseSchema;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -875,7 +876,7 @@ public final class P12EventSessionService {
     if (clientSession != null && clientSession.accountId() > 0L) {
       return clientSession.accountId();
     }
-    boolean hasGameCharacter = tableExists(connection, "game_character");
+    boolean hasGameCharacter = DatabaseSchema.tableExists(connection, "game_character");
     if (hasGameCharacter && characterId > 0) {
       try (PreparedStatement query =
           connection.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
@@ -890,7 +891,7 @@ public final class P12EventSessionService {
         }
       }
     }
-    boolean hasAccountTable = tableExists(connection, "account");
+    boolean hasAccountTable = DatabaseSchema.tableExists(connection, "account");
     if (hasAccountTable && clientSession != null && !clientSession.account().isBlank()) {
       try (PreparedStatement query =
           connection.prepareStatement("SELECT id FROM account WHERE login=?")) {
@@ -913,17 +914,6 @@ public final class P12EventSessionService {
       return characterId;
     }
     return -1L;
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement query =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      query.setString(1, tableName);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
   }
 
   private static void handleEvent(

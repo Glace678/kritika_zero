@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import org.jfzr.data.DatabaseSchema;
 import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -301,13 +302,13 @@ public final class P12CombatStageService {
   private static boolean checkDbGmAndStatus(
       P12WaveStateDao stateDao, String account, long accountId, boolean allowlisted) {
     try (Connection connection = stateDao.database().open()) {
-      if (accountId > 0L && tableExists(connection, "account") && isAccountBanned(connection, accountId)) {
+      if (accountId > 0L && DatabaseSchema.tableExists(connection, "account") && isAccountBanned(connection, accountId)) {
         return false;
       }
       if (allowlisted) {
         return true;
       }
-      if (!tableExists(connection, "p12_gm_privilege")) {
+      if (!DatabaseSchema.tableExists(connection, "p12_gm_privilege")) {
         return false;
       }
       try (PreparedStatement stmt =
@@ -330,16 +331,6 @@ public final class P12CombatStageService {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() && rows.getInt(1) != 0;
-      }
-    }
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      stmt.setString(1, tableName);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
       }
     }
   }

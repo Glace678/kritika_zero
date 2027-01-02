@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改线字段后复跑 ZenithGuildStageRegression 和并行选角进图回归。
 package org.jfzr.game;
 
+import org.jfzr.data.DatabaseSchema;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -449,7 +450,7 @@ public final class GuildSync {
     List<Map<String, Object>> zones = List.of();
     if (database != null && guildId > 0L) {
       try (Connection conn = database.open()) {
-        if (hasTable(conn, "guild_siege_stats")) {
+        if (DatabaseSchema.tableExists(conn, "guild_siege_stats")) {
           String sql =
               "SELECT point, attack_win_count, defence_win_count, "
                   + "weekly_donate_war_point, weekly_donate_war_point_time "
@@ -467,7 +468,7 @@ public final class GuildSync {
             }
           }
         }
-        if (hasTable(conn, "guild_siege_zone")) {
+        if (DatabaseSchema.tableExists(conn, "guild_siege_zone")) {
           List<Map<String, Object>> occupied = new ArrayList<>();
           String sql =
               "SELECT zone_id FROM guild_siege_zone "
@@ -507,7 +508,7 @@ public final class GuildSync {
       return;
     }
     try (Connection conn = database.open()) {
-      if (hasTable(conn, "guild_siege_member_progress")) {
+      if (DatabaseSchema.tableExists(conn, "guild_siege_member_progress")) {
         String sql =
             "SELECT siege_coin, total_siege_point, weekly_siege_point, "
                 + "weekly_donate_coin, attended_zones "
@@ -526,7 +527,7 @@ public final class GuildSync {
           }
         }
       }
-      if (hasTable(conn, "guild_siege_reward_claim")) {
+      if (DatabaseSchema.tableExists(conn, "guild_siege_reward_claim")) {
         List<Map<String, Object>> claims = new ArrayList<>();
         String sql =
             "SELECT zone_id, MAX(claimed_at) FROM guild_siege_reward_claim "
@@ -576,17 +577,6 @@ public final class GuildSync {
       }
     }
     return rows;
-  }
-
-  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
-    try (PreparedStatement ps =
-        conn.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
   }
 
   public static long clampU31(long value) {

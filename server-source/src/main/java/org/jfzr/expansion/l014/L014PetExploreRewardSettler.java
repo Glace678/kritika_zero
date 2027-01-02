@@ -4,6 +4,7 @@
 // 【修改后的验证入口】运行 L014PetExploreNoDoubleGrantTest 与 Phase9PetExpeditionRegression。
 package org.jfzr.expansion.l014;
 
+import org.jfzr.data.DatabaseSchema;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Connection;
@@ -57,9 +58,9 @@ public final class L014PetExploreRewardSettler {
     if (connection == null) {
       return false;
     }
-    return tableExists(connection, "character_inventory")
-        && tableExists(connection, "ItemInfo")
-        && tableExists(connection, "inventory_tab_map");
+    return DatabaseSchema.tableExists(connection, "character_inventory")
+        && DatabaseSchema.tableExists(connection, "ItemInfo")
+        && DatabaseSchema.tableExists(connection, "inventory_tab_map");
   }
 
   public static GrantedReward grantCatalogReward(
@@ -169,7 +170,7 @@ public final class L014PetExploreRewardSettler {
     if (deleted != 1) {
       throw new IllegalArgumentException("Failed to consume ready pet explore slot: " + slot);
     }
-    if (hasBinding && tableExists(connection, "p9_explore_pet_binding")) {
+    if (hasBinding && DatabaseSchema.tableExists(connection, "p9_explore_pet_binding")) {
       exec(
           connection,
           "DELETE FROM p9_explore_pet_binding WHERE owner=? AND slot=?",
@@ -180,7 +181,7 @@ public final class L014PetExploreRewardSettler {
 
   private static ExploreBinding readBindingOptional(
       Connection connection, long owner, int slot) throws SQLException {
-    if (!tableExists(connection, "p9_explore_pet_binding")) {
+    if (!DatabaseSchema.tableExists(connection, "p9_explore_pet_binding")) {
       return new ExploreBinding("", 0L, 0);
     }
     String sql =
@@ -228,7 +229,7 @@ public final class L014PetExploreRewardSettler {
     if (ticketItem == null || ticketItem.isBlank()) {
       throw new IllegalArgumentException("Missing special claim ticket item id");
     }
-    if (tableExists(connection, "p9_goods") && deductGoods(connection, owner, ticketItem, cost)) {
+    if (DatabaseSchema.tableExists(connection, "p9_goods") && deductGoods(connection, owner, ticketItem, cost)) {
       return;
     }
     if (inventoryReady && RewardInventory.count(connection, owner, ticketItem) >= cost) {
@@ -260,7 +261,7 @@ public final class L014PetExploreRewardSettler {
   private static String queryInventoryGrade(
       Connection connection, long owner, ExploreBinding binding) throws SQLException {
     if (binding.petId().isEmpty()
-        || !tableExists(connection, "character_inventory")
+        || !DatabaseSchema.tableExists(connection, "character_inventory")
         || !columnExists(connection, "character_inventory", "grade")) {
       return null;
     }
@@ -327,16 +328,6 @@ public final class L014PetExploreRewardSettler {
             item,
             cost);
     return updated == 1;
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
   }
 
   private static boolean columnExists(Connection connection, String tableName, String columnName)

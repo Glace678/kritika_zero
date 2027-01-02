@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import org.jfzr.data.DatabaseSchema;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -148,10 +149,10 @@ final class StagePracticeHandlers {
       return false;
     }
     try (Connection conn = stateDao.database().open()) {
-      if (!tableExists(conn, "p12_dice_reforge_state")) {
+      if (!DatabaseSchema.tableExists(conn, "p12_dice_reforge_state")) {
         return false;
       }
-      boolean hasInventory = tableExists(conn, "character_inventory");
+      boolean hasInventory = DatabaseSchema.tableExists(conn, "character_inventory");
       String sql =
           hasInventory
               ? "SELECT 1 FROM p12_dice_reforge_state r "
@@ -348,14 +349,4 @@ final class StagePracticeHandlers {
     return lo | (hi << 32);
   }
 
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      stmt.setString(1, tableName);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
 }

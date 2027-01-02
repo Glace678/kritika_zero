@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion.l017;
 
+import org.jfzr.data.DatabaseSchema;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -35,7 +36,7 @@ final class L017WorldBossRankStore {
 
   static boolean hasOverdueActiveReadOnly(Database db, long epochSec) throws SQLException {
     try (Connection conn = db.open()) {
-      if (!hasTable(conn, "wb_instances")) {
+      if (!DatabaseSchema.tableExists(conn, "wb_instances")) {
         return false;
       }
       String sql = "SELECT 1 FROM wb_instances WHERE status='ACTIVE' AND window_end<=? LIMIT 1";
@@ -54,7 +55,7 @@ final class L017WorldBossRankStore {
       return 0;
     }
     try (Connection conn = db.open()) {
-      if (!hasTable(conn, "wb_damage_log")) {
+      if (!DatabaseSchema.tableExists(conn, "wb_damage_log")) {
         return 0;
       }
       String sql = "SELECT 1 + (SELECT COUNT(*) FROM wb_damage_log better"
@@ -109,7 +110,7 @@ final class L017WorldBossRankStore {
       return metas;
     }
     try (Connection conn = db.open()) {
-      if (!hasTable(conn, "game_guild")) {
+      if (!DatabaseSchema.tableExists(conn, "game_guild")) {
         return metas;
       }
       String sql = "SELECT COALESCE(guild_id, ''), COALESCE(level, 0) FROM game_guild WHERE id=?";
@@ -127,13 +128,4 @@ final class L017WorldBossRankStore {
     return metas;
   }
 
-  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
 }

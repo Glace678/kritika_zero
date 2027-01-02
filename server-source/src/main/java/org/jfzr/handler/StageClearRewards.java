@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改奖励需同时检查第一次、重复与数据库中途失败；不改原数值。
 package org.jfzr.handler;
 
+import org.jfzr.data.DatabaseSchema;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.MessageDigest;
@@ -303,7 +304,7 @@ final class StageClearRewards {
 
   private static boolean alreadySettledByCard(Connection conn, long charId, String runId)
       throws SQLException {
-    if (tableExists(conn, "p3_stage_ledger")
+    if (DatabaseSchema.tableExists(conn, "p3_stage_ledger")
         && rowExists(
             conn,
             "SELECT 1 FROM p3_stage_ledger WHERE character_id=? AND run_id=? LIMIT 1",
@@ -311,7 +312,7 @@ final class StageClearRewards {
             runId)) {
       return true;
     }
-    return tableExists(conn, "stage_settlement_run")
+    return DatabaseSchema.tableExists(conn, "stage_settlement_run")
         && rowExists(
             conn,
             "SELECT 1 FROM stage_settlement_run WHERE character_id=? AND run_id=? AND claimed_at IS NOT NULL LIMIT 1",
@@ -321,10 +322,10 @@ final class StageClearRewards {
 
   private static long[] readStageClearRewards(Connection conn, String stageId, String difficulty)
       throws SQLException {
-    if (!tableExists(conn, "StageInfo")) {
+    if (!DatabaseSchema.tableExists(conn, "StageInfo")) {
       return new long[] {0L, 0L};
     }
-    boolean hasDiff = tableExists(conn, "StageDifficultySettingInfo");
+    boolean hasDiff = DatabaseSchema.tableExists(conn, "StageDifficultySettingInfo");
     String sql =
         hasDiff
             ? "SELECT COALESCE(s.ClearExp,0), COALESCE(s.ClearGold,0), d.StageClearBonus_ExpBonusRate, d.StageClearBonus_GoldBonusRate"
@@ -477,17 +478,6 @@ final class StageClearRewards {
           clearKey,
           failure.getMessage());
 
-    }
-  }
-
-  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
-    try (PreparedStatement ps =
-        conn.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
     }
   }
 

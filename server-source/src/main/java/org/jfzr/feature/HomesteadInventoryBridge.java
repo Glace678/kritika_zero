@@ -4,6 +4,7 @@
 // 【修改后的验证入口】运行 Phase9EndgameAndWaterRegression、PhaseFLifeGmRegression 与 LoopG06HomesteadLifecycleRegression。
 package org.jfzr.feature;
 
+import org.jfzr.data.DatabaseSchema;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -61,7 +62,7 @@ final class HomesteadInventoryBridge {
           connection, owner, itemId, count, rewardMeta, mailSourceKey, mailTitle, mailContent);
       return;
     }
-    if (hasTable(connection, "character_inventory")) {
+    if (DatabaseSchema.tableExists(connection, "character_inventory")) {
       grantItem(connection, owner, itemId, fallbackTabCode, fallbackGrade, count);
       return;
     }
@@ -105,7 +106,7 @@ final class HomesteadInventoryBridge {
       String mailContent,
       RewardInventory.Full full)
       throws Exception {
-    if (!hasTable(connection, "track2_mail")) {
+    if (!DatabaseSchema.tableExists(connection, "track2_mail")) {
       throw full;
     }
     Phase9Endgame.require(mailSourceKey != null && !mailSourceKey.isBlank());
@@ -148,7 +149,7 @@ final class HomesteadInventoryBridge {
         }
         String scope = rs.getString(3);
         if ("ROLE".equals(scope)
-            && (!hasTable(connection, "InventoryExtendLevelInfo")
+            && (!DatabaseSchema.tableExists(connection, "InventoryExtendLevelInfo")
                 || !hasGeneralCapacityConfig(connection))) {
           return null;
         }
@@ -164,10 +165,10 @@ final class HomesteadInventoryBridge {
   }
 
   private static boolean hasRewardInventorySchema(Connection connection) throws SQLException {
-    if (!hasTable(connection, "ItemInfo")
-        || !hasTable(connection, "inventory_tab_map")
-        || !hasTable(connection, "character_inventory")
-        || !hasTable(connection, "character_inventory_expansion")) {
+    if (!DatabaseSchema.tableExists(connection, "ItemInfo")
+        || !DatabaseSchema.tableExists(connection, "inventory_tab_map")
+        || !DatabaseSchema.tableExists(connection, "character_inventory")
+        || !DatabaseSchema.tableExists(connection, "character_inventory_expansion")) {
       return false;
     }
     Set<String> invCols = tableColumns(connection, "character_inventory");
@@ -461,7 +462,7 @@ final class HomesteadInventoryBridge {
 
   static int resolveTabValue(Connection connection, String tabCode) throws SQLException {
     int fallback = InventoryTabIndex.of(tabCode);
-    if (!hasTable(connection, "inventory_tab_map")) {
+    if (!DatabaseSchema.tableExists(connection, "inventory_tab_map")) {
       return fallback;
     }
     Set<String> mapCols = tableColumns(connection, "inventory_tab_map");
@@ -772,7 +773,7 @@ final class HomesteadInventoryBridge {
 
   private static int resolveTabForCode(
       Connection connection, String itemTabCode, String fallbackTabCode) throws SQLException {
-    if (hasTable(connection, "inventory_tab_map")) {
+    if (DatabaseSchema.tableExists(connection, "inventory_tab_map")) {
       Integer mapped = lookupTabValue(connection, itemTabCode);
       if (mapped != null) {
         return mapped;
@@ -799,9 +800,9 @@ final class HomesteadInventoryBridge {
   }
 
   static int resolveCapacity(Connection connection, long owner, int tab) throws Exception {
-    if (hasTable(connection, "inventory_tab_map")
-        && hasTable(connection, "InventoryExtendLevelInfo")
-        && hasTable(connection, "character_inventory_expansion")
+    if (DatabaseSchema.tableExists(connection, "inventory_tab_map")
+        && DatabaseSchema.tableExists(connection, "InventoryExtendLevelInfo")
+        && DatabaseSchema.tableExists(connection, "character_inventory_expansion")
         && hasGeneralCapacityConfig(connection)) {
       int cap = InventoryCapacityDao.capacity(connection, owner, tab);
       if (cap > 0) {
@@ -825,7 +826,7 @@ final class HomesteadInventoryBridge {
 
   private static ItemMeta resolveItemMeta(Connection connection, String itemId)
       throws SQLException {
-    if (!hasTable(connection, "ItemInfo")) {
+    if (!DatabaseSchema.tableExists(connection, "ItemInfo")) {
       return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null);
     }
     Set<String> cols = tableColumns(connection, "ItemInfo");
@@ -852,16 +853,6 @@ final class HomesteadInventoryBridge {
         String cleanTab = invTab == null || invTab.isBlank() ? null : invTab.trim();
         return new ItemMeta(
             rs.getLong(1), stack > 0 ? stack : DEFAULT_MAX_STACK, rs.getDouble(3), cleanTab);
-      }
-    }
-  }
-
-  private static boolean hasTable(Connection connection, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
       }
     }
   }

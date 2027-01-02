@@ -28,6 +28,59 @@ public final class L009MentorBreakGuardStore {
 
   private L009MentorBreakGuardStore() {}
 
+  record ActiveBreakTarget(
+      long bindingId, long mentorId, long apprenticeId, long breakRequesterId, long breakExpiresAt) {}
+
+  private static final String ACTIVE_BINDING =
+      "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at "
+          + "FROM p12_mentor_binding WHERE status='ACTIVE' AND ";
+
+  static ActiveBreakTarget findActiveBreakTarget(Connection conn, long actorId, long targetId)
+      throws SQLException {
+    // Both protocol versions give an owned active binding ID priority over a character ID.
+    ActiveBreakTarget binding = findActiveBindingById(conn, actorId, targetId);
+    if (binding != null) {
+      return binding;
+    }
+    String sql = ACTIVE_BINDING
+        + "((mentor_id=?1 AND apprentice_id=?2) OR (apprentice_id=?1 AND mentor_id=?2)) "
+        + "ORDER BY id DESC LIMIT 1";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setLong(1, actorId);
+      query.setLong(2, targetId);
+      return readBinding(query);
+    }
+  }
+
+  static ActiveBreakTarget findActiveBindingById(Connection conn, long actorId, long bindingId)
+      throws SQLException {
+    String sql = ACTIVE_BINDING + "id=?1 AND (mentor_id=?2 OR apprentice_id=?2)";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setLong(1, bindingId);
+      query.setLong(2, actorId);
+      return readBinding(query);
+    }
+  }
+
+  private static ActiveBreakTarget readBinding(PreparedStatement query) throws SQLException {
+    try (ResultSet row = query.executeQuery()) {
+      if (!row.next()) {
+        return null;
+      }
+      return new ActiveBreakTarget(
+          row.getLong(1), row.getLong(2), row.getLong(3), row.getLong(4), row.getLong(5));
+    }
+  }
+
+  static int exec(Connection connection, String sql, Object... args) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      for (int position = 0; position < args.length; position++) {
+        statement.setObject(position + 1, args[position]);
+      }
+      return statement.executeUpdate();
+    }
+  }
+
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
       st.execute(

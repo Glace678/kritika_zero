@@ -5,6 +5,7 @@
 
 package org.jfzr.expansion.l014;
 
+import org.jfzr.data.DatabaseSchema;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -66,7 +67,7 @@ public final class L014TitleSubGroupNotifier {
 
   public static Map<String, Integer> queryTitleSubGroupStepReward(
       Connection conn, long characterId) throws SQLException {
-    if (conn == null || characterId <= 0L || !hasTable(conn, "l014_title_subgroup_step")) {
+    if (conn == null || characterId <= 0L || !DatabaseSchema.tableExists(conn, "l014_title_subgroup_step")) {
       return Map.of();
     }
     Map<String, Integer> steps = new LinkedHashMap<>();
@@ -127,16 +128,6 @@ public final class L014TitleSubGroupNotifier {
         for (Map.Entry<String, Float> bonus : spec.statusBonuses().entrySet()) {
           totals.merge(bonus.getKey(), bonus.getValue(), Float::sum);
         }
-      }
-    }
-  }
-
-  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
       }
     }
   }

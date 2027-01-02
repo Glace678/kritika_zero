@@ -3,6 +3,7 @@
 // 【线程模型与不变量】覆盖并发结算、伪造 UID、满包回滚、崩溃恢复与手续费精确守恒；不碰真实存档。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增经济规则时同步补充对应负例与守恒断言。
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.charset.StandardCharsets;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -317,12 +318,6 @@ public final class PhaseDEconomyRegression {
     }
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static void testTradeLifecycleAndSecurity(Database db) throws Exception {
     var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
     var s = svc.beginTrade(1L, "Bob");
@@ -392,10 +387,10 @@ public final class PhaseDEconomyRegression {
           "inventory unchanged after IDOR attempts");
 
       // Blank target_name in legacy dirty row must also be rejected for any responder.
-      exec(db, "UPDATE trade_sessions SET target_name='   ' WHERE trade_id='" + tid + "'");
+      SqliteFixture.executeSql(db, "UPDATE trade_sessions SET target_name='   ' WHERE trade_id='" + tid + "'");
       expectFail(() -> svc.answerTrade(2L, tid, true), "blank target_name accept rejected");
       expectFail(() -> svc.answerTrade(2L, tid, false), "blank target_name reject rejected");
-      exec(db, "UPDATE trade_sessions SET target_name='Bob' WHERE trade_id='" + tid + "'");
+      SqliteFixture.executeSql(db, "UPDATE trade_sessions SET target_name='Bob' WHERE trade_id='" + tid + "'");
 
       // Intended target Bob accepts, trades gold/dia + items, and settles with full conservation.
       var opened = svc.answerTrade(2L, tid, true);
@@ -500,7 +495,7 @@ public final class PhaseDEconomyRegression {
     // Fill Bob's remaining configured equipment slots (slot zero holds 1001) to trigger full-bag rollback.
     int capacity = new InventoryCapacityDao(db).capacity(2, 0);
     for (int slot = 1; slot < capacity; slot++) {
-      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+      SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
           + "VALUES(2," + (900 + slot) + "," + slot + "," + (9000 + slot)
           + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
     }
@@ -513,7 +508,7 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == bobG0, "Bob gold unchanged after rollback");
     check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == bobD0, "Bob dia unchanged after rollback");
     check(mail.getQuartz(2L) == 0L, "Bob quartz unchanged after rollback");
-    exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial=9031");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial=9031");
     var claimed = mail.claimDetailed(2L, mailId);
     check(mailLedgerTxCount(db, 2L, mailId) == 2L, "retry claim records settlement tx");
     check(mailJournalRowCount(db, 2L, mailId) == 12L, "retry claim completes 12 gold+dia+item journal legs");
@@ -526,7 +521,7 @@ public final class PhaseDEconomyRegression {
     expectFail(() -> mail.claimDetailed(2L, mailId), "double claim rejected");
     mail.remove(2L, mailId);
     check(mail.list(2L).isEmpty(), "claimed mail deleted");
-    exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9000");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9000");
   }
 
   private static void testAuctionFullCategoriesAndAccounting(Database db) throws Exception {
@@ -653,7 +648,7 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=3 AND item_id='Equip_Blade_01'") == 1002L,
         "probe2 monotonic allocator assigns Carol fresh item_serial=1002");
     // Simulate a legacy colliding UID=1001 row to verify escrow settle/cancel/recovery self-healing.
-    exec(db, "UPDATE character_inventory SET item_serial=1001 WHERE character_id=3 AND item_id='Equip_Blade_01'");
+    SqliteFixture.executeSql(db, "UPDATE character_inventory SET item_serial=1001 WHERE character_id=3 AND item_id='Equip_Blade_01'");
     check(scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=3 AND item_id='Equip_Blade_01'") == 1001L,
         "probe2 Carol legacy row collides on item_serial=1001");
     assertProbe2Conservation(db, 15000L, 3000L, 0L, 3L, "after Carol collision");
@@ -684,7 +679,7 @@ public final class PhaseDEconomyRegression {
     try (Database db = openProbe2Db(dir.resolve("settle.db"))) {
       var svc = new TradeTransactionService(db);
       String tradeId = setupProbe2Collision(db, svc);
-      exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + tradeId + "'");
+      SqliteFixture.executeSql(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + tradeId + "'");
       var confirmed = svc.firstConfirm(1L, tradeId, svc.getSession(tradeId).version());
       var res = svc.secondConfirmAndSettle(2L, tradeId, confirmed.version());
       check("COMMITTED".equals(res.status()) && res.itemsMovedToPartner() == 1, "probe2 collision settle committed");
@@ -729,9 +724,9 @@ public final class PhaseDEconomyRegression {
       var svc = new TradeTransactionService(db);
       String tradeId = setupProbe2Collision(db, svc);
       // Inject a separate corrupted pending session to verify per-session isolation during startup recovery.
-      exec(db, "INSERT INTO trade_sessions(trade_id,initiator_id,partner_id,target_name,status,first_confirmer_id,version,created_at,updated_at) "
+      SqliteFixture.executeSql(db, "INSERT INTO trade_sessions(trade_id,initiator_id,partner_id,target_name,status,first_confirmer_id,version,created_at,updated_at) "
           + "VALUES('tr-corrupt-1',999999,2,'Bob','OPEN',0,0,1,1)");
-      exec(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) "
+      SqliteFixture.executeSql(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) "
           + "VALUES('tr-corrupt-1',999999,'GOLD',100,'HELD')");
       var rec = TradeTransactionService.recoverPendingEscrows(db);
       check(rec.sessionsRolledBack() == 1 && rec.itemsReturned() == 1
@@ -750,14 +745,14 @@ public final class PhaseDEconomyRegression {
           && scalar(db, "SELECT COUNT(*) FROM trade_escrow_currency WHERE trade_id='" + tradeId + "' AND state='HELD'") == 0L,
           "probe2 recovery held escrow cleared");
       // Remove synthetic corrupted row before verifying Alice/Bob/Carol global conservation.
-      exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='tr-corrupt-1'");
+      SqliteFixture.executeSql(db, "DELETE FROM trade_escrow_currency WHERE trade_id='tr-corrupt-1'");
       assertProbe2Conservation(db, 15000L, 3000L, 0L, 3L, "after crash recovery");
     }
   }
 
   private static void testMixedMailDoubleEntryConservation(Database db) throws Exception {
     var mail = new MailService(db);
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES "
         + "(1,701,10,7001,0,'Consume_Potion_01',12,'MIDDLE',0.0,1,0,1),"
         + "(1,702,11,7002,0,'Consume_Potion_01',12,'MIDDLE',0.0,1,0,1),"
@@ -854,16 +849,16 @@ public final class PhaseDEconomyRegression {
     }
     long uid = 3001L;
     int aliceSlot = freeEquipSlot(db, 1L);
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(1," + (300 + aliceSlot) + "," + aliceSlot + "," + uid
         + ",0,'Equip_Blade_01',10,'RARE',92.5,1,0,0,7,'CRIT+5')");
     long origInvId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
-    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
         + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
         + "VALUES(1," + origInvId + ",0,'ENCH_ATK_7','SCROLL_ATK_7','RARE','ATK','PLUS',42.5,0.125,77,1700000123)");
-    exec(db, "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(" + origInvId + ",1,4)");
-    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES("
+    SqliteFixture.executeSql(db, "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(" + origInvId + ",1,4)");
+    SqliteFixture.executeSql(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES("
         + origInvId + "," + uid + ",7,4)");
 
     // 1. Mail channel: send -> snapshot check -> full-bag rollback -> claim -> assert restoration.
@@ -874,7 +869,7 @@ public final class PhaseDEconomyRegression {
     int capacity = new InventoryCapacityDao(db).capacity(2, 0);
     for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
             + "VALUES(2," + (950 + slot) + "," + slot + "," + (9500 + slot)
             + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
@@ -882,11 +877,11 @@ public final class PhaseDEconomyRegression {
     }
     expectFail(() -> mail.claimDetailed(2L, sent.mailId()), "full bag mail claim rolls back with snapshot intact");
     assertSnapshotHeld(db, uid, "mail full-bag rollback");
-    exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9500 AND slot_index="
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9500 AND slot_index="
         + scalar(db, "SELECT max(slot_index) FROM character_inventory WHERE character_id=2 AND item_serial>=9500"));
     mail.claimDetailed(2L, sent.mailId());
     long bobInvId = assertEquipmentPreserved(db, uid, 2L, origInvId, "mail claim");
-    exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9500");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial>=9500");
 
     // 2. Trade channel: cancel return + double-confirm settlement with conservation checks.
     var trade = new TradeTransactionService(db);
@@ -905,7 +900,7 @@ public final class PhaseDEconomyRegression {
     trade.putCurrency(2L, settleSession.tradeId(), "GOLD", 100L);
     trade.putCurrency(1L, settleSession.tradeId(), "GOLD", 50L);
     assertSnapshotHeld(db, uid, "trade settle escrow");
-    exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + settleSession.tradeId() + "'");
+    SqliteFixture.executeSql(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + settleSession.tradeId() + "'");
     var confirmed = trade.firstConfirm(2L, settleSession.tradeId(),
         trade.getSession(settleSession.tradeId()).version());
     trade.secondConfirmAndSettle(1L, settleSession.tradeId(), confirmed.version());
@@ -928,12 +923,12 @@ public final class PhaseDEconomyRegression {
     check(totalGold(db) + sold.fee() == goldBeforeAuction, "auction buyout gold+fee conserved");
 
     // 4. Guardrails: existing snapshot UID collision rejected; partial stack split creates no snapshot.
-    exec(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) VALUES("
+    SqliteFixture.executeSql(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) VALUES("
         + uid + ",1,1,1)");
     int carolSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + carolInvId);
     expectFail(() -> Phase9Auction.listItem(db, 3L, 0, carolSlot, 1, 1000L, 0L, 1, 2040L),
         "duplicate escrow snapshot UID rejected");
-    exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + uid);
+    SqliteFixture.executeSql(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + uid);
     check(scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid) == carolInvId,
         "collision rollback keeps original inventory row");
     check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + carolInvId) == 1L,
@@ -1024,8 +1019,8 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("fallback.db").toString(), SoloBalance.VANILLA)) {
       try {
         initSchema(db);
-        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        SqliteFixture.executeSql(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) "
             + "VALUES (1,20,5,1099,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,'2027-01-01 00:00:00')");
         Session alice = fallbackSession(1, "Alice");
@@ -1102,7 +1097,7 @@ public final class PhaseDEconomyRegression {
         var tBefore = new P12SocialService.TradeEscrowState(tamperTid, 1, 2, "Bob", 50, 60, 20, 40, Set.of(), Set.of(), "LOCKED");
         var tAfter = new P12SocialService.TradeEscrowState(tamperTid, 1, 2, "Bob", 20, 40, 50, 60, Set.of(), Set.of(), "COMMITTED");
         dao.upsertTradeEscrow(tamperTid, 1, 2, 50, 20, 60, 40, "", "", "LOCKED");
-        exec(db, "UPDATE p12_trade_escrow SET dia_a=61 WHERE trade_id='" + tamperTid + "'");
+        SqliteFixture.executeSql(db, "UPDATE p12_trade_escrow SET dia_a=61 WHERE trade_id='" + tamperTid + "'");
         try (Connection conn = db.open()) {
           expectFail(() -> new TradeJournal(conn, tBefore, tAfter, null), "TradeJournal rejects tampered dia_a");
         }
@@ -1122,7 +1117,7 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("guard.db").toString(), SoloBalance.VANILLA)) {
       try {
         initSchema(db);
-        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        SqliteFixture.executeSql(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
         Session alice = fallbackSession(1, "Alice");
         Session bob = fallbackSession(2, "Bob");
         var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
@@ -1216,7 +1211,7 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("harden.db").toString(), SoloBalance.VANILLA)) {
       try {
         initSchema(db);
-        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        SqliteFixture.executeSql(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
         Session alice = fallbackSession(1, "Alice");
         Session bob = fallbackSession(2, "Bob");
         Session carol = fallbackSession(3, "Carol");
@@ -1426,7 +1421,7 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("sec09.db").toString(), SoloBalance.VANILLA)) {
       try {
         initSchema(db);
-        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        SqliteFixture.executeSql(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
         Session alice = fallbackSession(1, "Alice");
         Session bob = fallbackSession(2, "Bob");
         var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
@@ -1621,11 +1616,11 @@ public final class PhaseDEconomyRegression {
 
   private static void testLegacyEscrowSchemaMigration(Path dir) throws Exception {
     try (Database legacy = new Database(dir.resolve("legacy-escrow.db").toString(), SoloBalance.VANILLA)) {
-      exec(legacy, "CREATE TABLE p12_trade_escrow (trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL,"
+      SqliteFixture.executeSql(legacy, "CREATE TABLE p12_trade_escrow (trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL,"
           + " partner_id INTEGER NOT NULL, gold_a INTEGER NOT NULL CHECK(gold_a >= 0),"
           + " gold_b INTEGER NOT NULL CHECK(gold_b >= 0), items_a TEXT NOT NULL DEFAULT '',"
           + " items_b TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-      exec(legacy, "INSERT INTO p12_trade_escrow VALUES ('legacy-1',1,2,15,25,'','','LOCKED',1)");
+      SqliteFixture.executeSql(legacy, "INSERT INTO p12_trade_escrow VALUES ('legacy-1',1,2,15,25,'','','LOCKED',1)");
       var dao = new P12WaveStateDao(legacy);
       check("LOCKED".equals(dao.loadTradeEscrowState("legacy-1")), "legacy table migrated on first access");
       try (Connection conn = legacy.open()) {
@@ -1771,7 +1766,7 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void testTradeTargetValidationAndPendingTargetCancel(Database db) throws Exception {
-    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level,delete_at) "
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level,delete_at) "
         + "VALUES (29,'SoftDeletedChar',5000,1000,60,'2026-01-01')");
     var svc = new TradeTransactionService(db);
 
@@ -1823,7 +1818,7 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void testTradeTimeoutAutoSweep(Database db) throws Exception {
-    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES "
+    SqliteFixture.executeSql(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES "
         + "(4,'Dave',5000,1000,60),(5,'Eve',5000,1000,60)");
     var svc = new TradeTransactionService(db);
     AssetTotals initial = snapshotAssets(db);
@@ -1838,9 +1833,9 @@ public final class PhaseDEconomyRegression {
     svc.putItem(1L, staleOpen.tradeId(), aliceTab, aliceSlot, 1, 1001L);
     var freshPending = svc.beginTrade(4L, "Eve");
 
-    exec(db, "UPDATE trade_sessions SET updated_at=" + (now - 120L)
+    SqliteFixture.executeSql(db, "UPDATE trade_sessions SET updated_at=" + (now - 120L)
         + " WHERE trade_id='" + stalePending.tradeId() + "'");
-    exec(db, "UPDATE trade_sessions SET updated_at=" + (now - 400L)
+    SqliteFixture.executeSql(db, "UPDATE trade_sessions SET updated_at=" + (now - 400L)
         + " WHERE trade_id='" + staleOpen.tradeId() + "'");
     check(initial.equals(snapshotAssets(db)), "timeout scenario conserved while held");
 
@@ -2158,12 +2153,12 @@ public final class PhaseDEconomyRegression {
       mail.remove(1L, m.message().id());
     }
     // Prepare Alice's CONSUME_TAB (tab=1) as 32/32 full: slot 0 has 10 potions, slots 1..31 have full 99 stacks.
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(1,100,0,5000,0,'Consume_Potion_01',12,'MIDDLE',0.0,10,0,1,0,NULL)");
     int capacity = new InventoryCapacityDao(db).capacity(1, 1);
     for (int slot = 1; slot < capacity; slot++) {
-      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
+      SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
           + "VALUES(1," + (100 + slot) + "," + slot + "," + (5000 + slot)
           + ",0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1,0,NULL)");
     }
@@ -2207,12 +2202,12 @@ public final class PhaseDEconomyRegression {
     checkConserved(db, baseline, "full-bag partial stack after recovery");
 
     // 1c. Partial merge hitting MaxStackCount=99 overflows remainder to system mail.
-    exec(db, "UPDATE character_inventory SET stack_count=99 WHERE character_id=1 AND tab=1 AND slot_index=0");
+    SqliteFixture.executeSql(db, "UPDATE character_inventory SET stack_count=99 WHERE character_id=1 AND tab=1 AND slot_index=0");
     LedgerTotals overflowBase = snapshotTotals(db);
     var s3 = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putItem(1L, s3.tradeId(), 1, 0, 3, 5000L);
     // Simulate stack growing to 98 while 3 are escrowed (only 1 space remains in slot 0).
-    exec(db, "UPDATE character_inventory SET stack_count=98 WHERE character_id=1 AND tab=1 AND slot_index=0");
+    SqliteFixture.executeSql(db, "UPDATE character_inventory SET stack_count=98 WHERE character_id=1 AND tab=1 AND slot_index=0");
     LedgerTotals afterGrow = new LedgerTotals(overflowBase.gold(), overflowBase.dia(), overflowBase.items() + 2);
     svc.cancelTrade(1L, s3.tradeId());
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 99L,
@@ -2222,10 +2217,10 @@ public final class PhaseDEconomyRegression {
     check(overflowInbox.size() == 1 && overflowInbox.getFirst().attachments().size() == 1
         && overflowInbox.getFirst().attachments().getFirst().stackCount() == 2,
         "overflow remainder 2 delivered via system mail");
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=31");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=31");
     mail.claimDetailed(1L, overflowInbox.getFirst().message().id());
     mail.remove(1L, overflowInbox.getFirst().message().id());
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index>=1");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index>=1");
   }
 
   private static void testFullBagEquipmentRefundToMail(Database db) throws Exception {
@@ -2249,7 +2244,7 @@ public final class PhaseDEconomyRegression {
     int capacity = new InventoryCapacityDao(db).capacity(1, 0);
     for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
             + "VALUES(1," + (700 + slot) + "," + slot + "," + (7000 + slot)
             + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
         filled++;
@@ -2270,7 +2265,7 @@ public final class PhaseDEconomyRegression {
     var probe = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.cancelTrade(2L, probe.tradeId());
     // Free 1 slot and claim refunded equipment from mail.
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=7000 AND slot_index=31");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=7000 AND slot_index=31");
     LedgerTotals afterFree = new LedgerTotals(baseline.gold(), baseline.dia(), baseline.items() - 1);
     mail.claimDetailed(1L, inbox1.getFirst().message().id());
     mail.remove(1L, inbox1.getFirst().message().id());
@@ -2285,7 +2280,7 @@ public final class PhaseDEconomyRegression {
     var s2 = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putItem(1L, s2.tradeId(), 0, newEquipSlot, 1, 1001L);
     svc.putCurrencyOffer(1L, s2.tradeId(), 150L, 25L);
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
         + "VALUES(1,799," + newEquipSlot + ",7999,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
     LedgerTotals recBase = new LedgerTotals(afterFree.gold(), afterFree.dia(), afterFree.items() + 1);
     var rec1 = TradeTransactionService.recoverPendingEscrows(db);
@@ -2299,14 +2294,14 @@ public final class PhaseDEconomyRegression {
     check(inbox2.size() == 1 && inbox2.getFirst().attachments().size() == 1,
         "recovery created exactly one mail without duplicates");
     checkConserved(db, recBase, "full-bag equip recovery conserved");
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=7000");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=7000");
     mail.claimDetailed(1L, inbox2.getFirst().message().id());
     mail.remove(1L, inbox2.getFirst().message().id());
   }
 
   private static void testRecoveryIsolatesSingleCorruptSession(Database db) throws Exception {
     var svc = new TradeTransactionService(db);
-    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES (14,'Dave',1000,100,60)");
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES (14,'Dave',1000,100,60)");
     long aliceGold0 = gold(db, 1L);
     long aliceDia0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
     var bad = svc.beginOpenTrade(14L, 3L, "Carol");
@@ -2314,7 +2309,7 @@ public final class PhaseDEconomyRegression {
     var good = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putCurrencyOffer(1L, good.tradeId(), 250L, 40L);
     // Corrupt the bad session by removing Dave from game_character so refund throws non-full-bag error.
-    exec(db, "DELETE FROM game_character WHERE id=14");
+    SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=14");
 
     var report = TradeTransactionService.recoverPendingEscrows(db);
     check(report.sessionsRolledBack() == 1 && report.goldReturned() == 250L && report.diaReturned() == 40L,
@@ -2328,8 +2323,8 @@ public final class PhaseDEconomyRegression {
     var next = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.cancelTrade(1L, next.tradeId());
     // Clean up corrupt test fixture rows.
-    exec(db, "DELETE FROM trade_escrow_currency WHERE trade_id='" + bad.tradeId() + "'");
-    exec(db, "DELETE FROM trade_sessions WHERE trade_id='" + bad.tradeId() + "'");
+    SqliteFixture.executeSql(db, "DELETE FROM trade_escrow_currency WHERE trade_id='" + bad.tradeId() + "'");
+    SqliteFixture.executeSql(db, "DELETE FROM trade_sessions WHERE trade_id='" + bad.tradeId() + "'");
   }
 
   private static void testCrossChannelUidCollisionSnapshotRekey() throws Exception {
@@ -2362,27 +2357,27 @@ public final class PhaseDEconomyRegression {
       // Occupy the next 3 split UIDs in mail_attachments, auction_listings, and economy_escrow_pity
       // to verify escrowHasHeldUid skips all three channels.
       long seqBase = 0x5000000000000001L;
-      exec(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity) "
+      SqliteFixture.executeSql(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity) "
           + "VALUES(9001,3,-9001,'hold','hold',1,0,'Equip_Blade_01',1)");
-      exec(db, "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,grade,"
+      SqliteFixture.executeSql(db, "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,grade,"
           + "durability,stack_count,enhance_level,option_choice,tab,origin_slot,state) "
           + "VALUES(9001," + seqBase + "," + seqBase + ",'Equip_Blade_01',10,'RARE',100.0,1,0,NULL,0,0,'HELD')");
-      exec(db, "INSERT INTO auction_listings(listing_id,seller_id,item_uid,origin_uid,item_id,item_row_id,"
+      SqliteFixture.executeSql(db, "INSERT INTO auction_listings(listing_id,seller_id,item_uid,origin_uid,item_id,item_row_id,"
           + "category,grade,durability,item_level,stack_count,enhance_level,option_choice,tab,origin_slot,"
           + "buyout_price,start_bid,current_bid,current_bidder_id,fee_bps,created_at,expires_at,status) "
           + "VALUES(9002,3," + (seqBase + 1L) + "," + (seqBase + 1L)
           + ",'Equip_Blade_01',10,'010101','RARE',100.0,60,1,0,NULL,0,0,500,0,0,0,500,1000,99999,'ACTIVE')");
-      exec(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) "
+      SqliteFixture.executeSql(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) "
           + "VALUES(" + (seqBase + 2L) + ",1,1,1)");
       var confirmed1 = trade.firstConfirm(1L, t1.tradeId(), trade.getSession(t1.tradeId()).version());
       trade.secondConfirmAndSettle(2L, t1.tradeId(), confirmed1.version());
       long newUid1 = assertRekeyedEquipIntact(db, 2L, uid1, 3L, "CAROL_T1", "trade commit collision");
       check(newUid1 == seqBase + 3L, "reallocation skipped held mail/auction/snapshot UIDs");
-      exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + (seqBase + 2L));
-      exec(db, "DELETE FROM auction_listings WHERE listing_id=9002");
-      exec(db, "DELETE FROM mail_attachments WHERE mail_id=9001");
-      exec(db, "UPDATE track2_mail SET deleted=1 WHERE id=9001");
-      exec(db, "DELETE FROM track2_mail WHERE id=9001");
+      SqliteFixture.executeSql(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + (seqBase + 2L));
+      SqliteFixture.executeSql(db, "DELETE FROM auction_listings WHERE listing_id=9002");
+      SqliteFixture.executeSql(db, "DELETE FROM mail_attachments WHERE mail_id=9001");
+      SqliteFixture.executeSql(db, "UPDATE track2_mail SET deleted=1 WHERE id=9001");
+      SqliteFixture.executeSql(db, "DELETE FROM track2_mail WHERE id=9001");
 
       // 2. Trade cancel full-bag mail fallback with UID collision, then mail claim.
       long uid2 = 41002L;
@@ -2400,7 +2395,7 @@ public final class PhaseDEconomyRegression {
           "trade full-bag fallback delivered mail");
       long mailUid2 = refundInbox.getFirst().attachments().getFirst().itemUid();
       check(mailUid2 != uid2, "trade full-bag mail carries reallocated non-colliding UID");
-      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=8100");
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=8100");
       mail.claimDetailed(1L, refundInbox.getFirst().message().id());
       mail.remove(1L, refundInbox.getFirst().message().id());
       long newUid2 = assertRekeyedEquipIntact(db, 1L, uid2, 3L, "CAROL_T2", "trade full-bag mail claim");
@@ -2451,7 +2446,7 @@ public final class PhaseDEconomyRegression {
           "auction cancel full-bag fallback delivered mail");
       long mailUid6 = auctionInbox.getFirst().attachments().getFirst().itemUid();
       check(mailUid6 != uid6, "auction cancel full-bag mail carries reallocated UID");
-      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=8200");
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND item_serial>=8200");
       mail.claimDetailed(1L, auctionInbox.getFirst().message().id());
       mail.remove(1L, auctionInbox.getFirst().message().id());
       long newUid6 = assertRekeyedEquipIntact(db, 1L, uid6, 3L, "CAROL_A6", "auction cancel full-bag mail claim");
@@ -2461,19 +2456,19 @@ public final class PhaseDEconomyRegression {
 
   private static int seedEnchantedPityEquip(Database db, long ownerId, long uid) throws Exception {
     int slot = freeEquipSlot(db, ownerId);
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(" + ownerId + "," + (400 + slot) + "," + slot + "," + uid
         + ",0,'Equip_Blade_01',10,'RARE',91.0,1,0,0,9,'REKEY_OPT_" + uid + "')");
     long invId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=" + ownerId
         + " AND item_serial=" + uid + " AND item_serial_hi=0");
-    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
         + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
         + "VALUES(" + ownerId + "," + invId + ",0,'ENCH_" + uid + "','SCROLL_" + uid
         + "','RARE','ATK','PLUS',55.5,0.25,88,1700000999)");
-    exec(db, "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES("
+    SqliteFixture.executeSql(db, "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES("
         + invId + "," + ownerId + ",6)");
-    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES("
+    SqliteFixture.executeSql(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES("
         + invId + "," + uid + ",9,6)");
     return slot;
   }
@@ -2481,7 +2476,7 @@ public final class PhaseDEconomyRegression {
   private static void injectCollidingThirdPartyItem(
       Database db, long thirdPartyId, long uid, String marker) throws Exception {
     int slot = freeEquipSlot(db, thirdPartyId);
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(" + thirdPartyId + "," + (500 + slot) + "," + slot + "," + uid
         + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,2,'" + marker + "')");
@@ -2492,7 +2487,7 @@ public final class PhaseDEconomyRegression {
     for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=" + ownerId
           + " AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
             + "VALUES(" + ownerId + "," + (serialBase + slot) + "," + slot + "," + (serialBase + slot)
             + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
@@ -2544,8 +2539,8 @@ public final class PhaseDEconomyRegression {
     Path dir = Files.createTempDirectory("jfzr-wallet-cap-" + label + "-");
     try (Database db = new Database(dir.resolve("cap.db").toString(), SoloBalance.VANILLA)) {
       initSchema(db);
-      exec(db, "UPDATE game_character SET name='Charlie' WHERE id=3");
-      exec(db, "UPDATE game_character SET gold=50000, dia=50000 WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET name='Charlie' WHERE id=3");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET gold=50000, dia=50000 WHERE id=1");
       var svc = new TradeTransactionService(db);
       var mail = new MailService(db);
       mail.listDetailed(1L);
@@ -2559,9 +2554,9 @@ public final class PhaseDEconomyRegression {
 
       // Simulate external credit while trade is OPEN pushing Alice's wallet to Integer.MAX_VALUE - 100.
       if (isGold) {
-        exec(db, "UPDATE game_character SET gold=" + nearCap + " WHERE id=1");
+        SqliteFixture.executeSql(db, "UPDATE game_character SET gold=" + nearCap + " WHERE id=1");
       } else {
-        exec(db, "UPDATE game_character SET dia=" + nearCap + " WHERE id=1");
+        SqliteFixture.executeSql(db, "UPDATE game_character SET dia=" + nearCap + " WHERE id=1");
       }
       LedgerTotals expectedTotals = snapshotTotals(db);
 
@@ -2571,7 +2566,7 @@ public final class PhaseDEconomyRegression {
       } else if ("disconnect".equals(path)) {
         P12SocialService.onCharacterDisconnect(db, 1L);
       } else if ("expire".equals(path)) {
-        exec(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
+        SqliteFixture.executeSql(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
         var report = TradeTransactionService.expireStaleSessions(db, 1000L, 60L, 60L);
         check(report.sessionsRolledBack() == 1 && report.itemsReturned() == 1
             && report.goldReturned() == (isGold ? escrowAmount : 0L)
@@ -2626,7 +2621,7 @@ public final class PhaseDEconomyRegression {
     Path dir = Files.createTempDirectory("jfzr-wallet-cap-mixed-");
     try (Database db = new Database(dir.resolve("mixed.db").toString(), SoloBalance.VANILLA)) {
       initSchema(db);
-      exec(db, "UPDATE game_character SET gold=50000, dia=50000 WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET gold=50000, dia=50000 WHERE id=1");
       var svc = new TradeTransactionService(db);
       var mail = new MailService(db);
       mail.listDetailed(1L);
@@ -2670,7 +2665,7 @@ public final class PhaseDEconomyRegression {
       // 2. Simultaneous GOLD + DIA escrow where only GOLD overflows: GOLD -> mail, DIA -> wallet.
       long nearCap = (long) Integer.MAX_VALUE - 100L;
       svc.putCurrencyOffer(1L, tradeId, 10_000L, 500L);
-      exec(db, "UPDATE game_character SET gold=" + nearCap + " WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET gold=" + nearCap + " WHERE id=1");
       LedgerTotals expectedTotals = snapshotTotals(db);
 
       var cancelled = svc.cancelTrade(1L, tradeId);
@@ -2705,8 +2700,8 @@ public final class PhaseDEconomyRegression {
     Path dir = Files.createTempDirectory("jfzr-" + label + "-");
     try (Database db = new Database(dir.resolve("softdel.db").toString(), SoloBalance.VANILLA)) {
       initSchema(db);
-      exec(db, "UPDATE game_character SET gold=5000, dia=1000 WHERE id=1");
-      exec(db, "UPDATE game_character SET gold=10000, dia=1000 WHERE id=2");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET gold=5000, dia=1000 WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET gold=10000, dia=1000 WHERE id=2");
       var svc = new TradeTransactionService(db);
       new MailService(db).listDetailed(1L);
       long aliceEscrow = isGold ? 1_000L : 100L;
@@ -2717,7 +2712,7 @@ public final class PhaseDEconomyRegression {
       check(gold(db, 2L) == 6_000L, label + " Bob remaining wallet is 6000");
 
       String walletCol = isGold ? "gold" : "dia";
-      exec(db, "UPDATE game_character SET " + walletCol + "=" + Integer.MAX_VALUE
+      SqliteFixture.executeSql(db, "UPDATE game_character SET " + walletCol + "=" + Integer.MAX_VALUE
           + ", delete_at='2026-01-01' WHERE id=1");
       LedgerTotals expectedTotals = snapshotTotals(db);
       triggerTradeRefundPath(db, svc, tradeId, path, 2L);
@@ -2752,7 +2747,7 @@ public final class PhaseDEconomyRegression {
     } else if ("disconnect".equals(path)) {
       P12SocialService.onCharacterDisconnect(db, actorId);
     } else if ("expire".equals(path)) {
-      exec(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
+      SqliteFixture.executeSql(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
       var report = TradeTransactionService.expireStaleSessions(db, 1000L, 60L, 60L);
       check(report.sessionsRolledBack() == 1, path + " expireStaleSessions rolled back 1");
     } else {
@@ -2777,13 +2772,13 @@ public final class PhaseDEconomyRegression {
       for (int slot = 0; slot < capacity; slot++) {
         if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 "
             + "AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
-          exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+          SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
               + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
               + "VALUES(1," + (800 + slot) + "," + slot + "," + (8000 + slot)
               + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
         }
       }
-      exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
       LedgerTotals expectedTotals = snapshotTotals(db);
       triggerTradeRefundPath(db, svc, tradeId, path, 2L);
 
@@ -2810,13 +2805,13 @@ public final class PhaseDEconomyRegression {
       initSchema(db);
       var svc = new TradeTransactionService(db);
       new MailService(db).listDetailed(1L);
-      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
-      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
+      SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
           + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
           + "VALUES(1,100,0,5000,0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1)");
       int capacity = new InventoryCapacityDao(db).capacity(1, 1);
       for (int slot = 1; slot < capacity; slot++) {
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
             + "VALUES(1," + (100 + slot) + "," + slot + "," + (5000 + slot)
             + ",0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1)");
@@ -2825,9 +2820,9 @@ public final class PhaseDEconomyRegression {
       String tradeId = session.tradeId();
       svc.putItem(1L, tradeId, 1, 0, 3, 5000L);
       svc.putCurrency(2L, tradeId, "GOLD", 1_000L);
-      exec(db, "UPDATE character_inventory SET stack_count=98 WHERE character_id=1 AND tab=1 "
+      SqliteFixture.executeSql(db, "UPDATE character_inventory SET stack_count=98 WHERE character_id=1 AND tab=1 "
           + "AND slot_index=0");
-      exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
       LedgerTotals expectedTotals = snapshotTotals(db);
 
       svc.cancelTrade(2L, tradeId);
@@ -2849,9 +2844,9 @@ public final class PhaseDEconomyRegression {
     Path dir = Files.createTempDirectory("jfzr-softdel-guard-");
     try (Database db = new Database(dir.resolve("guard.db").toString(), SoloBalance.VANILLA)) {
       initSchema(db);
-      exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) "
+      SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) "
           + "VALUES (14,'Dave',5000,1000,60)");
-      exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
       new MailService(db).listDetailed(2L);
 
       // 1. Generic SYSTEM mail still rejects soft-deleted recipient.
@@ -2865,13 +2860,13 @@ public final class PhaseDEconomyRegression {
       check(rejectedSystem, "generic SYSTEM mail still rejects soft-deleted recipient");
 
       // 2. Physically deleted participant fails refund and is isolated by recoverPendingEscrows.
-      exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=1");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET delete_at=NULL WHERE id=1");
       var svc = new TradeTransactionService(db);
       var bad = svc.beginOpenTrade(14L, 3L, "Carol");
       svc.putCurrency(14L, bad.tradeId(), "GOLD", 500L);
       var good = svc.beginOpenTrade(1L, 2L, "Bob");
       svc.putCurrency(1L, good.tradeId(), "GOLD", 300L);
-      exec(db, "DELETE FROM game_character WHERE id=14");
+      SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=14");
 
       expectFail(() -> svc.cancelTrade(3L, bad.tradeId()),
           "physically deleted participant still fails cancelTrade");
@@ -2991,32 +2986,32 @@ public final class PhaseDEconomyRegression {
   private static long seedExtendedMetadataItem(Database db, long ownerId, long uid)
       throws Exception {
     int slot = freeEquipSlot(db, ownerId);
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(" + ownerId + "," + (400 + slot) + "," + slot + "," + uid
         + ",0,'Equip_Blade_01',10,'RARE',96.0,1,0,0,9,'CRIT+9')");
     long rowId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
-    exec(db, "INSERT INTO p3_dye(instance,channel,color) VALUES(" + rowId + ",0,1122867),(" + rowId + ",2,11189196)");
-    exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES"
+    SqliteFixture.executeSql(db, "INSERT INTO p3_dye(instance,channel,color) VALUES(" + rowId + ",0,1122867),(" + rowId + ",2,11189196)");
+    SqliteFixture.executeSql(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES"
         + "(" + rowId + ",'BASE','ATK',125.5,'BASE_ROLL'),"
         + "(" + rowId + ",'STATUS','CRIT_RATE',8.25,'IDENTIFY'),"
         + "(" + rowId + ",'ENHANCE','ATK',45.0,'ENHANCE_9')");
-    exec(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
         + "primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) "
         + "VALUES(" + ownerId + "," + rowId + ",2,'SHAPE_CIRCLE','SHAPE_STAR','JEWEL_ATK_5','JEWEL_CRIT_4',1700001001)");
-    exec(db, "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
+    SqliteFixture.executeSql(db, "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
         + "VALUES(" + ownerId + "," + rowId + ",3,1700001002)");
-    exec(db, "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) VALUES"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) VALUES"
         + "(" + ownerId + "," + rowId + ",0,1,5,1700001003),"
         + "(" + ownerId + "," + rowId + ",1,0,2,1700001004)");
-    exec(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
         + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) "
         + "VALUES(" + ownerId + "," + rowId + ",'BASE_ATK_TIER1',210.75,4,2,1700099999000,1700001005)");
-    exec(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
         + "event_option_id,reforge_count,updated_at) VALUES"
         + "(" + ownerId + "," + rowId + ",0,'EVT_OPT_CRIT_DMG',3,1700001006),"
         + "(" + ownerId + "," + rowId + ",1,'EVT_OPT_ATK_SPEED',5,1700001007)");
-    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+    SqliteFixture.executeSql(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
         + "VALUES(" + ownerId + "," + uid + ",'Blade_" + uid + "',1700001008)");
     return rowId;
   }
@@ -3139,22 +3134,22 @@ public final class PhaseDEconomyRegression {
     long rowId = seedExtendedMetadataItem(db, 1L, uid);
     int slot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + rowId);
     // A. Duplicate UID in new snapshot table must reject capture and roll back cleanly.
-    exec(db, "INSERT INTO economy_escrow_dye(item_uid,channel,color) VALUES(" + uid + ",0,1)");
+    SqliteFixture.executeSql(db, "INSERT INTO economy_escrow_dye(item_uid,channel,color) VALUES(" + uid + ",0,1)");
     expectFail(() -> Phase9Auction.listItem(db, 1L, 0, slot, 1, 500L, 0L, 1, 4000L),
         "duplicate dye snapshot UID rejected");
-    exec(db, "DELETE FROM economy_escrow_dye WHERE item_uid=" + uid);
+    SqliteFixture.executeSql(db, "DELETE FROM economy_escrow_dye WHERE item_uid=" + uid);
     check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId) == 2L,
         "snapshot collision rollback preserves p3_dye");
 
     // B. Mismatched character_id in P12 tables must reject capture instead of silently skipping.
-    exec(db, "UPDATE p12_item_jewel_sockets SET character_id=2 WHERE item_row_id=" + rowId);
+    SqliteFixture.executeSql(db, "UPDATE p12_item_jewel_sockets SET character_id=2 WHERE item_row_id=" + rowId);
     expectFail(() -> Phase9Auction.listItem(db, 1L, 0, slot, 1, 500L, 0L, 1, 4010L),
         "mismatched P12 owner rejected on capture");
-    exec(db, "UPDATE p12_item_jewel_sockets SET character_id=1 WHERE item_row_id=" + rowId);
+    SqliteFixture.executeSql(db, "UPDATE p12_item_jewel_sockets SET character_id=1 WHERE item_row_id=" + rowId);
 
     var trade = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
     var badOwnerSess = trade.beginOpenTrade(1L, 2L, "Bob");
-    exec(db, "UPDATE p12_dice_reforge_state SET character_id=2 WHERE instance_id=" + rowId + " AND option_slot=1");
+    SqliteFixture.executeSql(db, "UPDATE p12_dice_reforge_state SET character_id=2 WHERE instance_id=" + rowId + " AND option_slot=1");
     boolean rejectedDiceOwner = false;
     try {
       trade.putItem(1L, badOwnerSess.tradeId(), 0, slot, 1, uid);
@@ -3166,14 +3161,14 @@ public final class PhaseDEconomyRegression {
         "mismatched dice reforge owner rollback keeps item in inventory");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 0L,
         "mismatched dice reforge owner rollback leaves zero snapshot rows");
-    exec(db, "UPDATE p12_dice_reforge_state SET character_id=1 WHERE instance_id=" + rowId + " AND option_slot=1");
+    SqliteFixture.executeSql(db, "UPDATE p12_dice_reforge_state SET character_id=1 WHERE instance_id=" + rowId + " AND option_slot=1");
     trade.cancelTrade(1L, badOwnerSess.tradeId());
 
     // C. Missing target source table on restore must fail and keep snapshot intact.
     var sent = mail.sendMail(
         1L, "Bob", "MissingTable", "Guardrail", 0L, 0L, 0L,
         List.of(new AttachmentSpec(0, slot, 1)));
-    exec(db, "DROP TABLE p12_base_status_state");
+    SqliteFixture.executeSql(db, "DROP TABLE p12_base_status_state");
     expectFail(() -> mail.claimDetailed(2L, sent.mailId()),
         "missing target table rejects restore without dropping snapshot");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
@@ -3188,10 +3183,10 @@ public final class PhaseDEconomyRegression {
   private static void testSoftDeletedFullWalletBidderAntiDosAndExpiredBidOrphan(Database db)
       throws Exception {
     Phase9Auction.installSchema(db);
-    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
         + "(21,'Seller21',1000,100,60),(22,'BidderA22',5000,100,60),"
         + "(23,'BidderB23',50000,100,60),(24,'OrphanBid24',5000,100,60)");
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES "
         + "(21,2101,0,21001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5),"
         + "(21,2102,1,21002,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5),"
@@ -3200,7 +3195,7 @@ public final class PhaseDEconomyRegression {
     // 1. Outbid and buyout against a full-wallet soft-deleted bidder.
     var l1 = Phase9Auction.listItem(db, 21L, 0, 0, 1, 10_000L, 100L, 1, 50_000L);
     Phase9Auction.placeBid(db, 22L, l1.listingId(), 500L, 50_010L);
-    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + ", delete_at='2026-01-01' WHERE id=22");
+    SqliteFixture.executeSql(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + ", delete_at='2026-01-01' WHERE id=22");
     long sellerBefore = gold(db, 21L);
     long bidderBBefore = gold(db, 23L);
     var outbid = Phase9Auction.placeBid(db, 23L, l1.listingId(), 1000L, 50_020L);
@@ -3210,9 +3205,9 @@ public final class PhaseDEconomyRegression {
         "soft-deleted bidder received 500 gold refund mail on outbid");
 
     var l2 = Phase9Auction.listItem(db, 21L, 0, 1, 1, 8000L, 200L, 1, 50_030L);
-    exec(db, "UPDATE game_character SET gold=5000, delete_at=NULL WHERE id=22");
+    SqliteFixture.executeSql(db, "UPDATE game_character SET gold=5000, delete_at=NULL WHERE id=22");
     Phase9Auction.placeBid(db, 22L, l2.listingId(), 300L, 50_040L);
-    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + ", delete_at='2026-01-01' WHERE id=22");
+    SqliteFixture.executeSql(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + ", delete_at='2026-01-01' WHERE id=22");
     var sold = Phase9Auction.buyout(db, 23L, l2.listingId(), 50_050L);
     check("SOLD".equals(sold.status()) && sold.refundedBidderId() == 22L && sold.refundedAmount() == 300L,
         "buyout succeeded against soft-deleted full-wallet bidder");
@@ -3229,7 +3224,7 @@ public final class PhaseDEconomyRegression {
     // 2. settleBidExpired closes auction_bids to EXPIRED and forfeits physically deleted bidder funds.
     var l3 = Phase9Auction.listItem(db, 21L, 0, 2, 1, 0L, 100L, 1, 50_060L);
     Phase9Auction.placeBid(db, 24L, l3.listingId(), 400L, 50_070L);
-    exec(db, "DELETE FROM game_character WHERE id=24");
+    SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=24");
     long orphanBefore = tableExists(db, "economy_system_account")
         ? scalar(db, "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
         : 0L;
@@ -3250,16 +3245,16 @@ public final class PhaseDEconomyRegression {
     try (Connection conn = db.open()) {
       EnchantService.ensureSchema(conn);
     }
-    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
         + "(25,'Sender25',10000,500,60),(26,'Recip26',2000,100,60)");
     var mail = new MailService(db);
     mail.creditQuartz(25L, 80L);
     long uid = 25001L;
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(25,2501,0," + uid + ",0,'Equip_Blade_01',10,'RARE',92.5,1,0,0,7,'ATK+9')");
     long origInvId = scalar(db, "SELECT id FROM character_inventory WHERE item_serial=" + uid);
-    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
         + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
         + "VALUES(25," + origInvId + ",0,'ENCH_DEL_1','SCROLL_DEL_1','RARE','ATK','PLUS',55.0,0.15,88,1700000999)");
 
@@ -3268,7 +3263,7 @@ public final class PhaseDEconomyRegression {
     // Direct hard delete of recipient must be blocked by tr_track2_mail_protect_unclaimed.
     boolean blocked = false;
     try {
-      exec(db, "DELETE FROM game_character WHERE id=26");
+      SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=26");
     } catch (Exception expected) {
       blocked = expected.getMessage() != null
           && expected.getMessage().contains("UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED");
@@ -3295,7 +3290,7 @@ public final class PhaseDEconomyRegression {
     check(orphanAfter - orphanBefore == 0L,
         "returned mail liquidation must not forfeit to system:orphan_escrow");
 
-    exec(db, "DELETE FROM game_character WHERE id=26");
+    SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=26");
     check(scalar(db, "SELECT count(*) FROM game_character WHERE id=26") == 0L,
         "recipient physical delete succeeds after explicit liquidation");
 
@@ -3323,9 +3318,9 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void testEscrowGuardCoverage(Database db) throws Exception {
-    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
         + "(27,'Guard27',10000,500,60),(28,'Guard28',10000,500,60)");
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
         + "VALUES(27,2701,0,27001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5)");
     try (Connection conn = db.open()) {
@@ -3347,15 +3342,15 @@ public final class PhaseDEconomyRegression {
     // 2. Cash exchange order & economy_cash_escrow
     var waveDao = new P12WaveStateDao(db);
     long orderId = waveDao.insertCashExchangeOrder(27, 500L, 10.0f, "LISTED");
-    exec(db, "INSERT INTO economy_cash_escrow(order_id,seller,gold,dia) VALUES(" + orderId + ",27,500,50)");
+    SqliteFixture.executeSql(db, "INSERT INTO economy_cash_escrow(order_id,seller,gold,dia) VALUES(" + orderId + ",27,500,50)");
     try (Connection conn = db.open()) {
       var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
       check(EscrowGuard.hasActiveEscrow(conn, 27L)
           && sources.contains("p12_cash_exchange_order") && sources.contains("economy_cash_escrow"),
           "EscrowGuard detects cash exchange order and cash escrow");
     }
-    exec(db, "DELETE FROM economy_cash_escrow WHERE order_id=" + orderId);
-    exec(db, "UPDATE p12_cash_exchange_order SET status='CANCELLED' WHERE order_id=" + orderId);
+    SqliteFixture.executeSql(db, "DELETE FROM economy_cash_escrow WHERE order_id=" + orderId);
+    SqliteFixture.executeSql(db, "UPDATE p12_cash_exchange_order SET status='CANCELLED' WHERE order_id=" + orderId);
     try (Connection conn = db.open()) {
       check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after cash exchange cleanup");
     }
@@ -3394,7 +3389,7 @@ public final class PhaseDEconomyRegression {
     }
 
     // 3c. Orphaned HELD record in trade_escrow_items under terminal ROLLED_BACK session
-    exec(db, "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,item_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,item_id,"
         + "item_row_id,grade,durability,stack_count,enhance_level,tab,origin_slot,state) VALUES('"
         + pendingSession.tradeId() + "',27,27999,27999,'Equip_Blade_01',10,'RARE',95.0,1,0,0,0,'HELD')");
     try (Connection conn = db.open()) {
@@ -3402,7 +3397,7 @@ public final class PhaseDEconomyRegression {
       check(EscrowGuard.hasActiveEscrow(conn, 27L) && sources.contains("trade_escrow_items"),
           "EscrowGuard detects orphaned HELD trade_escrow_items");
     }
-    exec(db, "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id='"
+    SqliteFixture.executeSql(db, "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id='"
         + pendingSession.tradeId() + "' AND owner_id=27");
     try (Connection conn = db.open()) {
       check(!EscrowGuard.hasActiveEscrow(conn, 27L)
@@ -3411,14 +3406,14 @@ public final class PhaseDEconomyRegression {
     }
 
     // 3d. Orphaned HELD record in trade_escrow_currency under terminal ROLLED_BACK session
-    exec(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) VALUES('"
+    SqliteFixture.executeSql(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) VALUES('"
         + pendingSession.tradeId() + "',27,'GOLD',250,'HELD')");
     try (Connection conn = db.open()) {
       var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
       check(EscrowGuard.hasActiveEscrow(conn, 27L) && sources.contains("trade_escrow_currency"),
           "EscrowGuard detects orphaned HELD trade_escrow_currency");
     }
-    exec(db, "UPDATE trade_escrow_currency SET state='RETURNED' WHERE trade_id='"
+    SqliteFixture.executeSql(db, "UPDATE trade_escrow_currency SET state='RETURNED' WHERE trade_id='"
         + pendingSession.tradeId() + "' AND owner_id=27");
     try (Connection conn = db.open()) {
       check(!EscrowGuard.hasActiveEscrow(conn, 27L)
@@ -3427,7 +3422,7 @@ public final class PhaseDEconomyRegression {
     }
 
     // 3e. Bilateral trade escrow table p12_trade_escrow (OPEN/LOCKED active vs terminal states)
-    exec(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
         + "items_a,items_b,state,updated_at) VALUES('p12-tr-guard-1',27,28,100,0,0,0,'','','OPEN',1000)");
     try (Connection conn = db.open()) {
       check(EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
@@ -3438,14 +3433,14 @@ public final class PhaseDEconomyRegression {
           && EscrowGuard.listActiveNonMailEscrowSources(conn, 28L).contains("p12_trade_escrow"),
           "EscrowGuard detects OPEN p12_trade_escrow for partner");
     }
-    exec(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='p12-tr-guard-1'");
+    SqliteFixture.executeSql(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='p12-tr-guard-1'");
     try (Connection conn = db.open()) {
       check(EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
           && EscrowGuard.listActiveNonMailEscrowSources(conn, 27L).contains("p12_trade_escrow"),
           "EscrowGuard detects LOCKED p12_trade_escrow");
     }
     for (String terminal : List.of("COMMITTED", "ROLLED_BACK", "CONSERVATION_ERROR")) {
-      exec(db, "UPDATE p12_trade_escrow SET state='" + terminal + "' WHERE trade_id='p12-tr-guard-1'");
+      SqliteFixture.executeSql(db, "UPDATE p12_trade_escrow SET state='" + terminal + "' WHERE trade_id='p12-tr-guard-1'");
       try (Connection conn = db.open()) {
         check(!EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
             && !EscrowGuard.hasActiveEscrow(conn, 27L)
@@ -3476,8 +3471,8 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("mail-ledger.db").toString(), SoloBalance.VANILLA)) {
       initSchema(db);
       var mail = new MailService(db);
-      exec(db, "DELETE FROM character_inventory");
-      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory");
+      SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
           + "(1,1,0,51001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5'),"
           + "(1,2,1,51002,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5,'ATK+5'),"
@@ -3504,7 +3499,7 @@ public final class PhaseDEconomyRegression {
       var sentA2 = mail.sendMail(1L, "Bob", "CollideEquip", "100 dia + colliding blade", 0L, 100L, 0L,
           List.of(new AttachmentSpec(0, 1, 1)));
       String escrowA2 = "escrow:mail:2:" + sentA2.mailId();
-      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES "
           + "(3,99,5,51002,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
       mail.claimDetailed(2L, sentA2.mailId());
@@ -3555,8 +3550,8 @@ public final class PhaseDEconomyRegression {
       var sentC = mail.sendMail(3L, "Bob", "OrphanForfeit", "carol dia+item", 150L, 250L, 0L,
           List.of(new AttachmentSpec(0, 0, 1)));
       String escrowC = "escrow:mail:2:" + sentC.mailId();
-      exec(db, "DELETE FROM character_inventory WHERE character_id=3");
-      exec(db, "DELETE FROM game_character WHERE id=3");
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=3");
+      SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=3");
       int liquidatedC = TradeModels.runImmediate(
           db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 2L));
       check(liquidatedC == 1, "Scenario C liquidated 1 orphan mail");
@@ -3648,11 +3643,11 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("bound.db").toString(), SoloBalance.VANILLA)) {
       try {
         initSchema(db);
-        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
-        exec(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
-        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+        SqliteFixture.executeSql(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        SqliteFixture.executeSql(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+        SqliteFixture.executeSql(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
             + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,is_bound) VALUES "
             + "(1,301,10,3001,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,0),"
             + "(1,302,11,3002,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,1),"
@@ -3706,10 +3701,10 @@ public final class PhaseDEconomyRegression {
     try (Database db = new Database(dir.resolve("modified-boe.db").toString(), SoloBalance.VANILLA)) {
       try {
         initSchema(db);
-        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
-        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+        SqliteFixture.executeSql(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        SqliteFixture.executeSql(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
             + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
-        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES "
             + "(1,401,10,4001,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,5),"
             + "(1,402,11,4002,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0),"
@@ -3774,7 +3769,7 @@ public final class PhaseDEconomyRegression {
     Path dir = Files.createTempDirectory("jfzr-mail-return-rollover-");
     try (Database db = new Database(dir.resolve("rollover.db").toString(), SoloBalance.VANILLA)) {
       initSchema(db);
-      exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+      SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
           + "(101,'SenderA',10000,100,60),(102,'RecipB',2000,100,60),"
           + "(103,'DeletedSender',10000,100,60),(104,'RecipC',2000,100,60),"
           + "(105,'SecondLiqA',10000,100,60),(106,'SecondLiqB',2000,100,60),"
@@ -3811,7 +3806,7 @@ public final class PhaseDEconomyRegression {
       // Scenario B: Deleted sender -> B liquidated -> forfeited to system:orphan_escrow.
       long orphan1 = orphanEscrowGold(db);
       var sentB = mail.sendMail(103L, "RecipC", "OrphanB", "1500g", 1500L, 0L, 0L, List.of());
-      exec(db, "DELETE FROM game_character WHERE id=103");
+      SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=103");
       int liqB = TradeModels.runImmediate(
           db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 104L));
       check(liqB == 1, "Scenario B liquidated 1 mail");
@@ -3888,10 +3883,10 @@ public final class PhaseDEconomyRegression {
       }
 
       // Seed accounts and characters for scenarios A, B, C, D
-      exec(db, "INSERT OR IGNORE INTO account(id,login,password) VALUES "
+      SqliteFixture.executeSql(db, "INSERT OR IGNORE INTO account(id,login,password) VALUES "
           + "(201,'acc_alice',''),(202,'acc_bob',''),(203,'acc_seller',''),"
           + "(204,'acc_bidder',''),(205,'acc_buyer',''),(206,'acc_guard','')");
-      exec(db, "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,gold,dia,level) VALUES "
+      SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,gold,dia,level) VALUES "
           + "(201,201,0,'DelAlice',10000,500,60),"
           + "(202,202,0,'DelBob',5000,100,60),"
           + "(203,202,1,'DelBobAlt',5000,100,60),"
@@ -3899,7 +3894,7 @@ public final class PhaseDEconomyRegression {
           + "(205,204,0,'DelBidder',20000,500,60),"
           + "(206,205,0,'DelBuyer',50000,500,60),"
           + "(207,206,0,'DelGuard',10000,500,60)");
-      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
           + "(201,20101,0,201001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5'),"
           + "(204,20401,0,204001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5,NULL),"
@@ -3908,7 +3903,7 @@ public final class PhaseDEconomyRegression {
           + "(207,20702,0,207002,0,'Material_Ore_01',13,'LOW',100.0,4,0,3,0,NULL)");
       long aliceEquipInvId = scalar(db,
           "SELECT id FROM character_inventory WHERE character_id=201 AND item_serial=201001");
-      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+      SqliteFixture.executeSql(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
           + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
           + "VALUES(201," + aliceEquipInvId + ",0,'ENCH_DEL_B','SCROLL_DEL_B','RARE','ATK','PLUS',88.0,0.15,88,1700000999)");
       mailSvc.creditQuartz(201L, 300L);
@@ -3938,25 +3933,25 @@ public final class PhaseDEconomyRegression {
           org.jfzr.economy.zenith.AuctionEscrow.settle(conn, 207L, matOid, 2, 100_030L, true));
 
       long cashOrderId = waveDao.insertCashExchangeOrder(207, 500L, 10.0f, "LISTED");
-      exec(db, "INSERT INTO economy_cash_escrow(order_id,seller,gold,dia) VALUES(" + cashOrderId + ",207,500,50)");
+      SqliteFixture.executeSql(db, "INSERT INTO economy_cash_escrow(order_id,seller,gold,dia) VALUES(" + cashOrderId + ",207,500,50)");
       check(!charDao.markDeleted("acc_guard", "DelGuard"),
           "Scenario A: markDeleted blocks p12_cash_exchange_order/economy_cash_escrow");
-      exec(db, "DELETE FROM economy_cash_escrow WHERE order_id=" + cashOrderId);
-      exec(db, "UPDATE p12_cash_exchange_order SET status='CANCELLED' WHERE order_id=" + cashOrderId);
+      SqliteFixture.executeSql(db, "DELETE FROM economy_cash_escrow WHERE order_id=" + cashOrderId);
+      SqliteFixture.executeSql(db, "UPDATE p12_cash_exchange_order SET status='CANCELLED' WHERE order_id=" + cashOrderId);
 
       var trSession = tradeSvc.beginOpenTrade(207L, 206L, "DelBuyer");
       check(!charDao.markDeleted("acc_guard", "DelGuard"),
           "Scenario A: markDeleted blocks active trade_sessions");
       tradeSvc.cancelTrade(207L, trSession.tradeId());
 
-      exec(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
+      SqliteFixture.executeSql(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
           + "items_a,items_b,state,updated_at) VALUES('p12-del-guard',207,206,100,0,0,0,'','','OPEN',1000)");
       check(!charDao.markDeleted("acc_guard", "DelGuard"),
           "Scenario A: markDeleted blocks OPEN p12_trade_escrow");
-      exec(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='p12-del-guard'");
+      SqliteFixture.executeSql(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='p12-del-guard'");
       check(!charDao.markDeleted("acc_guard", "DelGuard"),
           "Scenario A: markDeleted blocks LOCKED p12_trade_escrow");
-      exec(db, "UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='p12-del-guard'");
+      SqliteFixture.executeSql(db, "UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='p12-del-guard'");
 
       mailSvc.sendMail(206L, "DelGuard", "BlockMail", "1g", 1L, 0L, 0L, List.of());
       check(!charDao.markDeleted("acc_guard", "DelGuard"),
@@ -3974,7 +3969,7 @@ public final class PhaseDEconomyRegression {
           201L, "DelBob", "MultiAsset", "all", 250L, 40L, 75L,
           List.of(new MailService.AttachmentSpec(0, 0, 1)));
       String past = java.time.LocalDateTime.now().minusHours(2).toString();
-      exec(db, "UPDATE game_character SET delete_at='" + past + "' WHERE id=202");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET delete_at='" + past + "' WHERE id=202");
       int purgedB = charDao.purgeExpiredByLogin("acc_bob");
       check(purgedB == 1, "Scenario B: purgeExpiredByLogin deleted expired Bob despite unclaimed mail");
       check(scalar(db, "SELECT count(*) FROM game_character WHERE id=202") == 0L,
@@ -4009,7 +4004,7 @@ public final class PhaseDEconomyRegression {
       TradeModels.runImmediate(db, conn ->
           org.jfzr.economy.zenith.AuctionEscrow.register(conn, 204L, sellerMatRow, 3, 200L, 999_999_999L));
       long sellerMatOid = scalar(db, "SELECT oid FROM p9_trades WHERE owner=204 LIMIT 1");
-      exec(db, "UPDATE game_character SET delete_at='" + past + "' WHERE id IN (204,205)");
+      SqliteFixture.executeSql(db, "UPDATE game_character SET delete_at='" + past + "' WHERE id IN (204,205)");
 
       check(charDao.purgeExpiredByLogin("acc_seller") == 0,
           "Scenario C: purgeExpiredByLogin skips expired seller with active auctions");
@@ -4038,8 +4033,8 @@ public final class PhaseDEconomyRegression {
 
   private static void verifyLegacyQuantityMailTrigger(Database db, long owner) throws Exception {
     // Scenario D: Legacy trigger migration adds OLD.quantity > 0 protection
-    exec(db, "DROP TRIGGER IF EXISTS tr_track2_mail_protect_unclaimed");
-    exec(db, "CREATE TRIGGER tr_track2_mail_protect_unclaimed "
+    SqliteFixture.executeSql(db, "DROP TRIGGER IF EXISTS tr_track2_mail_protect_unclaimed");
+    SqliteFixture.executeSql(db, "CREATE TRIGGER tr_track2_mail_protect_unclaimed "
         + "BEFORE DELETE ON track2_mail "
         + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
         + "OLD.gold > 0 "
@@ -4051,11 +4046,11 @@ public final class PhaseDEconomyRegression {
     try (Connection conn = db.open()) {
       MailService.ensureSchema(conn);
     }
-    exec(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted) "
+    SqliteFixture.executeSql(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted) "
         + "VALUES(99001," + owner + ",-99001,'LegacyItem','5 potions',1,0,'Potion_01',5,0,0)");
     boolean triggerBlocked = false;
     try {
-      exec(db, "DELETE FROM track2_mail WHERE id=99001");
+      SqliteFixture.executeSql(db, "DELETE FROM track2_mail WHERE id=99001");
     } catch (java.sql.SQLException expected) {
       triggerBlocked = expected.getMessage() != null
           && expected.getMessage().contains("UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED");
@@ -4063,7 +4058,7 @@ public final class PhaseDEconomyRegression {
     check(triggerBlocked,
         "Scenario D: migrated tr_track2_mail_protect_unclaimed blocks OLD.quantity > 0 delete");
     TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, owner));
-    exec(db, "DELETE FROM track2_mail WHERE id=99001");
+    SqliteFixture.executeSql(db, "DELETE FROM track2_mail WHERE id=99001");
     check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
         "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
   }

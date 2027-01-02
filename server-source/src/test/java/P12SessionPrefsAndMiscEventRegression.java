@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改会话偏好、活动窗口或活动发奖台账后运行本类 main。
  */
 
+import org.jfzr.testing.SqliteFixture;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -49,12 +50,6 @@ public final class P12SessionPrefsAndMiscEventRegression {
       throw new AssertionError("FAIL: " + message);
     }
     CHECKS.incrementAndGet();
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long queryLong(Database db, String sql) throws Exception {
@@ -199,15 +194,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
   }
 
   private static void testSessionPreferencesReadbackAndAnonymitySync(Database db) throws Exception {
-    exec(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT)");
-    exec(
+    SqliteFixture.executeSql(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT)");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS account_login_profile("
             + "account_id INTEGER PRIMARY KEY REFERENCES account(id), "
             + "is_anonymity INTEGER NOT NULL DEFAULT 0)");
     Session actor = makeSession(201, "PrefHero");
-    exec(db, "INSERT OR IGNORE INTO account(id) VALUES(" + actor.accountId() + ")");
-    exec(
+    SqliteFixture.executeSql(db, "INSERT OR IGNORE INTO account(id) VALUES(" + actor.accountId() + ")");
+    SqliteFixture.executeSql(
         db,
         "INSERT OR IGNORE INTO account_login_profile(account_id, is_anonymity) VALUES("
             + actor.accountId()
@@ -427,15 +422,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
         "oversized rejection preserves previously saved 64KiB payload");
 
     // 2) Seed account + account_login_profile for 0x7637 anonymity sync verification.
-    exec(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT)");
-    exec(
+    SqliteFixture.executeSql(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT)");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS account_login_profile("
             + "account_id INTEGER PRIMARY KEY, is_anonymity INTEGER NOT NULL DEFAULT 0)");
     Session hero = makeSession(260, "ReloginHero");
     long heroAccountId = hero.accountId();
-    exec(db, "INSERT OR IGNORE INTO account(id, login) VALUES(" + heroAccountId + ", 'ReloginHero')");
-    exec(
+    SqliteFixture.executeSql(db, "INSERT OR IGNORE INTO account(id, login) VALUES(" + heroAccountId + ", 'ReloginHero')");
+    SqliteFixture.executeSql(
         db,
         "INSERT OR IGNORE INTO account_login_profile(account_id, is_anonymity) VALUES("
             + heroAccountId
@@ -626,6 +621,27 @@ public final class P12SessionPrefsAndMiscEventRegression {
                 P12EventSessionService.loadCustomHudOffset(freshDao, 201))
             .isEmpty(),
         "arbitrary non-framed 0xDEDD bytes degrade safely to List.of()");
+  }
+
+  private static void testCompressedOptionOctets() throws Exception {
+    byte[] plain = "Audio=80;Camera=1.25;Hud=compact".getBytes(StandardCharsets.UTF_8);
+    var compressed = new java.io.ByteArrayOutputStream();
+    var deflater = new java.util.zip.Deflater(java.util.zip.Deflater.NO_COMPRESSION);
+    try (var stream = new java.util.zip.DeflaterOutputStream(compressed, deflater)) {
+      stream.write(plain);
+    } finally {
+      deflater.end();
+    }
+    byte[] encoded = compressed.toByteArray();
+    String octets = new String(encoded, StandardCharsets.ISO_8859_1);
+    check(octets.indexOf(0) >= 0, "real compressed options include a zero byte");
+    for (int opcode : new int[] {0x0867, 0xB554}) {
+      Packet packet = P12BinaryWireCodec.encodeS2c(opcode, Map.of("CompressedOption", octets));
+      var decoded = P12BinaryWireCodec.decodeS2c(opcode, packet.body());
+      String restored = (String) decoded.get("CompressedOption");
+      check(Arrays.equals(encoded, restored.getBytes(StandardCharsets.ISO_8859_1)),
+          "compressed account/player options retain every byte for " + opcode);
+    }
   }
 
   private static void testPlayerOptionNarrowStringUnwrap(Database db) throws Exception {
@@ -938,27 +954,27 @@ public final class P12SessionPrefsAndMiscEventRegression {
   }
 
   private static void seedFullInventorySchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT)");
-    exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
-    exec(
+    SqliteFixture.executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT)");
+    SqliteFixture.executeSql(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
-    exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
-    exec(
+    SqliteFixture.executeSql(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
             + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
             + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
             + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
             + "option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
-    exec(db, "INSERT INTO game_character VALUES(101, 40, 10000), (102, 35, 5000), (103, 30, 5000)");
-    exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
-    exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+    SqliteFixture.executeSql(db, "INSERT INTO game_character VALUES(101, 40, 10000), (102, 35, 5000), (103, 30, 5000)");
+    SqliteFixture.executeSql(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+    SqliteFixture.executeSql(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
     // MaxPossessionLimit = 5 lets us deterministically trigger RewardInventory.Full to prove atomic rollback.
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO ItemInfo VALUES(5, 'Event_Bind_EnhanceStone', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
   }
@@ -1001,7 +1017,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
 
     // 0x6008 rollback when RewardInventory.Full (char 103 already at MaxPossessionLimit 5).
     Session fullChar = makeSession(103, "Charlie");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
@@ -1361,7 +1377,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         "0x3B22 before cooldown expiry preserved password_hash");
 
     // Once cooldown expires, 0x3B22 clears password once and subsequent replay fails closed.
-    exec(
+    SqliteFixture.executeSql(
         db,
         "UPDATE account_secondary_password_state SET reset_effective_at_ms="
             + (System.currentTimeMillis() - 1_000L)
@@ -1394,6 +1410,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    testCompressedOptionOctets();
     Path fullDir = Files.createTempDirectory("p12-prefs-full-");
     Path fullDbPath = fullDir.resolve("full.db");
     Path minDir = Files.createTempDirectory("p12-prefs-min-");
@@ -1408,6 +1425,12 @@ public final class P12SessionPrefsAndMiscEventRegression {
         testSessionPreferencesReadbackAndAnonymitySync(fullDb);
         testAllFivePreferencesReloginRestoration(fullDb, cleanDb);
         testPlayerOptionNarrowStringUnwrap(fullDb);
+        if (args.length == 1 && "--ordinary-preference-restore".equals(args[0])) {
+          P12WaveRouter.flushBatchEngine(fullDb);
+          check(P12WaveRouter.batchEngineFor(fullDb).errors() == 0L, "preference writes completed");
+          System.out.println("PASS ordinary preference restoration, including compressed settings");
+          return;
+        }
         testSessionLifecycleAndTelemetryRoutes(fullDb, cleanDb);
         testSessionBoundaryAndEventEnvelopes(fullDb);
         testCaptchaFailClosed(fullDb);

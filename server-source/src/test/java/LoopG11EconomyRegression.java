@@ -3,12 +3,12 @@
 // 【线程模型与不变量】单测独占临时库，验证托管守恒、封盘拒注、原子派彩防重领、灯笼词条锁定扣费与无套利环。
 // 【安全修改指南】以 java -ea LoopG11EconomyRegression 运行，不得读写正式玩家存档或篡改原版经济数值。
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,23 +44,6 @@ public final class LoopG11EconomyRegression {
     s.playerSerial(charId * 10);
     s.account(name);
     return s;
-  }
-
-  private static long queryLong(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long[] wallet(Database db, int charId) throws Exception {
@@ -120,22 +103,22 @@ public final class LoopG11EconomyRegression {
   }
 
   private static void seedBaseSchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+    SqliteFixture.executeSql(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
         + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+    SqliteFixture.executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
         + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
         + " delete_at TEXT, updated_at TEXT)");
-    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+    SqliteFixture.executeSql(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
         + " price_point INTEGER, discount_price INTEGER DEFAULT 0, on_shelf INTEGER,"
         + " is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
         + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0)");
-    exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    SqliteFixture.executeSql(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
         + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
         + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
-    exec(db, "CREATE TABLE p12_lucky_config(round_id INTEGER PRIMARY KEY,"
+    SqliteFixture.executeSql(db, "CREATE TABLE p12_lucky_config(round_id INTEGER PRIMARY KEY,"
         + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER, active INTEGER)");
-    exec(db, "INSERT INTO account VALUES(1,'Alice',5000,0),(2,'Bob',5000,0),(3,'Carol',5000,0),(4,'Dave',5000,0)");
-    exec(db, "INSERT INTO game_character VALUES"
+    SqliteFixture.executeSql(db, "INSERT INTO account VALUES(1,'Alice',5000,0),(2,'Bob',5000,0),(3,'Carol',5000,0),(4,'Dave',5000,0)");
+    SqliteFixture.executeSql(db, "INSERT INTO game_character VALUES"
         + "(101,1,'Alice',10000,500,NULL,'now'),"
         + "(102,2,'Bob',10000,500,NULL,'now'),"
         + "(103,3,'Carol',10000,500,NULL,'now'),"
@@ -218,8 +201,8 @@ public final class LoopG11EconomyRegression {
     check(((Number) dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
         new PacketWriter().u64(order3).u32(500).u32(50).toByteArray()).get("Result")).intValue() == 1,
         "expired order cannot be purchased");
-    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L, "escrow table clean after sweep");
-    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+    check(SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L, "escrow table clean after sweep");
+    check(SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
         + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
         "double-entry journal strictly balanced");
   }
@@ -281,7 +264,7 @@ public final class LoopG11EconomyRegression {
   }
 
   private static void verifyLuckyNumbersLoop(Database db, P12WaveStateDao dao) throws Exception {
-    exec(db, "INSERT INTO p12_lucky_config VALUES(20, 1, 100, 100, 1)");
+    SqliteFixture.executeSql(db, "INSERT INTO p12_lucky_config VALUES(20, 1, 100, 100, 1)");
     Session alice = makeSession(101, 1L, "Alice");
     Session bob = makeSession(102, 2L, "Bob");
     long aliceGold = wallet(db, 101)[0];
@@ -312,8 +295,8 @@ public final class LoopG11EconomyRegression {
     check(wallet(db, 101)[0] == aliceGold - 300L, "reroll deducted 100 gold");
 
     // Insufficient gold blocks lantern affix lock
-    exec(db, "UPDATE game_character SET gold = 50 WHERE id = 102");
-    exec(db, "INSERT INTO p12_lucky_numbers(character_id,round_id,numbers_csv,status,updated_at)"
+    SqliteFixture.executeSql(db, "UPDATE game_character SET gold = 50 WHERE id = 102");
+    SqliteFixture.executeSql(db, "INSERT INTO p12_lucky_numbers(character_id,round_id,numbers_csv,status,updated_at)"
         + " VALUES(102,20,'LANTERN:88','PICKED',1000)");
     Map<String, Object> poorLock = new LinkedHashMap<>();
     P12EconomyService.handleWave2(dao, 102, bob, "LuckyNumbersSystem",
@@ -322,7 +305,7 @@ public final class LoopG11EconomyRegression {
     check(wallet(db, 102)[0] == 50L, "rejected affix lock leaves gold untouched");
 
     // Real leaderboard query (lantern vs normal draw)
-    exec(db, "INSERT INTO p12_lucky_numbers(character_id,round_id,numbers_csv,status,updated_at)"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_lucky_numbers(character_id,round_id,numbers_csv,status,updated_at)"
         + " VALUES(103,20,'DRAW:77','PICKED',1000)");
     var lanternBoard = P12EconomyService.loadLuckyLeaderboard(dao, true, 10);
     var drawBoard = P12EconomyService.loadLuckyLeaderboard(dao, false, 10);
@@ -338,7 +321,7 @@ public final class LoopG11EconomyRegression {
   }
 
   private static void verifyCashShopQuotas(Database db, P12WaveStateDao dao) throws Exception {
-    exec(db, "INSERT INTO cash_product VALUES"
+    SqliteFixture.executeSql(db, "INSERT INTO cash_product VALUES"
         + "('entitlement_c6d4',1001,200,0,1,1,0,0,0),"
         + "('entitlement_c6c4',1002,100,0,1,1,0,0,0),"
         + "('entitlement_e2c7',1003,150,0,1,1,0,0,0),"
@@ -346,7 +329,7 @@ public final class LoopG11EconomyRegression {
         + "('entitlement_fd93',1005,150,0,1,1,0,0,0),"
         + "('entitlement_40',1006,300,0,1,1,0,0,0)");
     Session alice = makeSession(101, 1L, "Alice");
-    long cashStart = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    long cashStart = SqliteFixture.longOrZero(db, "SELECT cash_point FROM account WHERE id=1");
 
     // MultiPet one-time unlock (max 1)
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_MULTI_PET, new byte[0]).get("Result")).intValue() == 0,
@@ -354,7 +337,7 @@ public final class LoopG11EconomyRegression {
     check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "multi_pet_unlock") == 1, "MultiPet quota persisted");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_MULTI_PET, new byte[0]).get("Result")).intValue() == 1,
         "2nd MultiPet unlock rejected by quota");
-    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashStart - 200L,
+    check(SqliteFixture.longOrZero(db, "SELECT cash_point FROM account WHERE id=1") == cashStart - 200L,
         "rejected MultiPet did not deduct cash");
 
     // PlantSlot max 4
@@ -376,7 +359,7 @@ public final class LoopG11EconomyRegression {
         "expansion quotas persisted");
 
     // PeriodPackage + 0x0353 CheckBuyable (official period package 121008436, 30 days)
-    exec(db, "CREATE TABLE IF NOT EXISTS direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+    SqliteFixture.executeSql(db, "CREATE TABLE IF NOT EXISTS direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
         + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, item_count INTEGER NOT NULL DEFAULT 1,"
         + " price INTEGER NOT NULL, discount_price INTEGER NOT NULL DEFAULT 0,"
         + " category INTEGER NOT NULL DEFAULT 0, expire_product INTEGER NOT NULL DEFAULT 0,"
@@ -387,7 +370,7 @@ public final class LoopG11EconomyRegression {
         + " sale_period_start TEXT NOT NULL DEFAULT '', sale_period_end TEXT NOT NULL DEFAULT '',"
         + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0,"
         + " enabled INTEGER NOT NULL DEFAULT 1)");
-    exec(db, "INSERT OR REPLACE INTO direct_purchase_product(oid_product,product_id,product_name,price,discount_price)"
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO direct_purchase_product(oid_product,product_id,product_name,price,discount_price)"
         + " VALUES(121008436,'period_pkg_fuse_sub','PeriodPkg30d',300,300)");
     byte[] periodPkgBody = new PacketWriter().u32(121008436).toByteArray();
     Map<String, Object> beforeBuyable = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, periodPkgBody);
@@ -400,17 +383,17 @@ public final class LoopG11EconomyRegression {
     check(((Number) afterBuyable.get("Result")).intValue() == 1
         && ((Number) afterBuyable.get("RemainDate")).longValue() == 30L,
         "0x0353 reports active period package with RemainDate=30");
-    long cashAfterPeriod = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    long cashAfterPeriod = SqliteFixture.longOrZero(db, "SELECT cash_point FROM account WHERE id=1");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, periodPkgBody).get("Result")).intValue() == 1,
         "duplicate active PeriodPackage rejected");
-    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterPeriod,
+    check(SqliteFixture.longOrZero(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterPeriod,
         "rejected PeriodPackage did not deduct cash");
   }
 
   private static void verifyArbitrageAudit(Database db) throws Exception {
     P12ContentCatalogDao.applyContentSchema(db);
-    exec(db, "INSERT OR REPLACE INTO p12_content_item_price VALUES('FairPotion','Item.xml','NORMAL',1,50,200,1)");
-    exec(db, "INSERT OR REPLACE INTO p12_content_shop_item VALUES('s:1','NPC','FairPotion','ITEM',200,1,'Shop.xml')");
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO p12_content_item_price VALUES('FairPotion','Item.xml','NORMAL',1,50,200,1)");
+    SqliteFixture.executeSql(db, "INSERT OR REPLACE INTO p12_content_shop_item VALUES('s:1','NPC','FairPotion','ITEM',200,1,'Shop.xml')");
     P12EconomyService.clearArbitrageCache(db);
     var fair = P12EconomyService.auditRuntimeShopArbitrage(new P12ContentCatalogDao(db));
     check(fair.offersAudited() == 1 && !fair.arbitrageDetected(), "fair shop has zero arbitrage cycle");

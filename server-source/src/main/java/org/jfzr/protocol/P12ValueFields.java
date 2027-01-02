@@ -25,6 +25,8 @@ import static org.jfzr.protocol.P12BinaryWireCodec.s2cSchema;
 final class P12ValueFields {
   private static final int MAX_CONTAINER_ELEMENTS = 65535;
   private static final int MAX_WIRE_STRING_LENGTH = 65534;
+  private static final int ACCOUNT_OPTION = 0x0867;
+  private static final int PLAYER_OPTION = 0xB554;
   private static final int WORLD_NOTICE = 0x2DBC;
   private static final int S2C_REFORGE_DICE = 0x6768;
   private static final int TAG_CHANGE_EVENT_OPTIONS = 55673;
@@ -45,7 +47,7 @@ final class P12ValueFields {
           supplied = values.get(fieldSpec.name());
         }
       }
-      writeField(writer, fieldSpec, supplied);
+      writeField(s2cOpcode, writer, fieldSpec, supplied);
     }
     return new Packet(s2cOpcode, writer.toByteArray());
   }
@@ -69,7 +71,8 @@ final class P12ValueFields {
     return Collections.unmodifiableMap(decoded);
   }
 
-  private static void writeField(PacketWriter writer, FieldSpec fieldSpec, Object supplied) {
+  private static void writeField(
+      int opcode, PacketWriter writer, FieldSpec fieldSpec, Object supplied) {
     switch (fieldSpec.type()) {
       case "bool" -> writer.u8(asBoolean(supplied) ? 1 : 0);
       case "u8", "i8" -> writer.u8((int) asLong(supplied));
@@ -79,7 +82,7 @@ final class P12ValueFields {
       case "f32" -> writer.f32(asFloat(supplied, fieldSpec.name()));
       case "f64" -> writer.f64(asDouble(supplied, fieldSpec.name()));
       case "wstring" -> writeWideString(writer, asString(supplied));
-      case "string" -> writeNarrowString(writer, asString(supplied));
+      case "string" -> writeNarrowString(writer, asString(supplied), compressedOptions(opcode, fieldSpec));
       case "vec2f" -> writeVec(writer, 2, supplied, fieldSpec.name());
       case "vec3f" -> writeVec(writer, 3, supplied, fieldSpec.name());
       case "vec4f" -> writeVec(writer, 4, supplied, fieldSpec.name());
@@ -146,7 +149,7 @@ final class P12ValueFields {
       case "f32" -> requireFiniteFloat(Float.intBitsToFloat((int) reader.u32()), fieldSpec.name());
       case "f64" -> requireFiniteDouble(Double.longBitsToDouble(reader.u64()), fieldSpec.name());
       case "wstring" -> readWideString(reader);
-      case "string" -> readNarrowString(reader);
+      case "string" -> readNarrowString(reader, compressedOptions(s2cOpcode, fieldSpec));
       case "vec2f" -> readVec(reader, 2, fieldSpec.name());
       case "vec3f" -> readVec(reader, 3, fieldSpec.name());
       case "vec4f" -> readVec(reader, 4, fieldSpec.name());
@@ -222,8 +225,13 @@ final class P12ValueFields {
     writer.u16(0);
   }
 
-  private static void writeNarrowString(PacketWriter writer, String text) {
-    if (text.length() > MAX_WIRE_STRING_LENGTH || text.indexOf('\0') >= 0) {
+  // An option record carries compressed bytes in a counted narrow field, not a text C string.
+  private static boolean compressedOptions(int opcode, FieldSpec field) {
+    return (opcode == ACCOUNT_OPTION || opcode == PLAYER_OPTION) && field.name().equals("CompressedOption");
+  }
+
+  private static void writeNarrowString(PacketWriter writer, String text, boolean binary) {
+    if (text.length() > MAX_WIRE_STRING_LENGTH || (!binary && text.indexOf('\0') >= 0)) {
       throw new IllegalArgumentException("Invalid narrow string");
     }
     for (int index = 0; index < text.length(); index++) {
@@ -237,7 +245,7 @@ final class P12ValueFields {
     writer.u8(0);
   }
 
-  private static String readNarrowString(PacketReader reader) {
+  private static String readNarrowString(PacketReader reader, boolean binary) {
     int count = reader.u16();
     if (count < 1 || count > reader.remaining()) {
       throw new IllegalArgumentException("Invalid narrow string length: " + count);
@@ -247,7 +255,7 @@ final class P12ValueFields {
       throw new IllegalArgumentException("Unterminated narrow string");
     }
     String decoded = new String(raw, 0, count - 1, StandardCharsets.ISO_8859_1);
-    if (decoded.indexOf('\0') >= 0) {
+    if (!binary && decoded.indexOf('\0') >= 0) {
       throw new IllegalArgumentException("Embedded narrow string NUL");
     }
     return decoded;

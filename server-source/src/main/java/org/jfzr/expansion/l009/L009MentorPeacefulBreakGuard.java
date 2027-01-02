@@ -6,9 +6,8 @@
 
 package org.jfzr.expansion.l009;
 
+import org.jfzr.expansion.l009.L009MentorBreakGuardStore.ActiveBreakTarget;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
@@ -47,13 +46,6 @@ public final class L009MentorPeacefulBreakGuard {
 
   private static volatile Clock clock = Clock.systemUTC();
   private static volatile MentorPushHook pushHook;
-
-  private record ActiveBreakTarget(
-      long bindingId,
-      long mentorId,
-      long apprenticeId,
-      long breakRequesterId,
-      long breakExpiresAt) {}
 
   private record AgreeOutcome(long mentorId, long apprenticeId, long deniedRequesterId) {}
 
@@ -161,7 +153,7 @@ public final class L009MentorPeacefulBreakGuard {
     P12FriendMentorService.ensureMentorSchema(conn);
     L009MentorBreakGuardStore.ensureSchema(conn);
     long now = nowEpochSecond();
-    ActiveBreakTarget target = findActiveBreakTarget(conn, oid, targetId);
+    ActiveBreakTarget target = L009MentorBreakGuardStore.findActiveBreakTarget(conn, oid, targetId);
     SocialBody.require(target != null, "active_binding_not_found");
     if (requestType == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE) {
       return applyNegotiateBreak(conn, oid, target, now);
@@ -178,7 +170,7 @@ public final class L009MentorPeacefulBreakGuard {
         "break_request_already_pending");
     long expiresAt = now + P12FriendMentorService.BREAK_NEGOTIATE_WINDOW_SECONDS;
     int updated =
-        exec(
+        L009MentorBreakGuardStore.exec(
             conn,
             "UPDATE p12_mentor_binding SET break_requester_id=?, break_requested_at=?, "
                 + "break_expires_at=?, updated_at=? WHERE id=? AND status='ACTIVE'",
@@ -194,7 +186,7 @@ public final class L009MentorPeacefulBreakGuard {
   private static long applyForceBreak(
       Connection conn, long oid, ActiveBreakTarget target, long now) throws SQLException {
     int updated =
-        exec(
+        L009MentorBreakGuardStore.exec(
             conn,
             "UPDATE p12_mentor_binding SET status='BROKEN', break_requester_id=0, "
                 + "break_requested_at=0, break_expires_at=0, updated_at=? "
@@ -203,7 +195,7 @@ public final class L009MentorPeacefulBreakGuard {
             target.bindingId());
     SocialBody.require(updated == 1, "active_binding_not_found");
     long penaltyExpireAt = now + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS;
-    exec(
+    L009MentorBreakGuardStore.exec(
         conn,
         "INSERT INTO p12_mentor_penalty(character_id, penalty_expire_at, reason, updated_at) "
             + "VALUES(?, ?, ?, ?) "
@@ -227,7 +219,7 @@ public final class L009MentorPeacefulBreakGuard {
     P12FriendMentorService.ensureMentorSchema(conn);
     L009MentorBreakGuardStore.ensureSchema(conn);
     long now = nowEpochSecond();
-    ActiveBreakTarget target = findActiveBindingById(conn, oid, bindingId);
+    ActiveBreakTarget target = L009MentorBreakGuardStore.findActiveBindingById(conn, oid, bindingId);
     SocialBody.require(target != null, "active_binding_not_found");
     SocialBody.require(
         target.breakRequesterId() != 0L
@@ -243,7 +235,7 @@ public final class L009MentorPeacefulBreakGuard {
   private static AgreeOutcome applyPeacefulAgree(
       Connection conn, ActiveBreakTarget target, long now) throws SQLException {
     int updated =
-        exec(
+        L009MentorBreakGuardStore.exec(
             conn,
             "UPDATE p12_mentor_binding SET status='BROKEN', break_requester_id=0, "
                 + "break_requested_at=0, break_expires_at=0, updated_at=? "
@@ -260,7 +252,7 @@ public final class L009MentorPeacefulBreakGuard {
   private static AgreeOutcome applyPeacefulDeny(
       Connection conn, ActiveBreakTarget target, long now) throws SQLException {
     int updated =
-        exec(
+        L009MentorBreakGuardStore.exec(
             conn,
             "UPDATE p12_mentor_binding SET break_requester_id=0, "
                 + "break_requested_at=0, break_expires_at=0, updated_at=? "
@@ -297,52 +289,6 @@ public final class L009MentorPeacefulBreakGuard {
     return actor.characterId();
   }
 
-  private static ActiveBreakTarget findActiveBreakTarget(
-      Connection conn, long actorId, long targetId) throws SQLException {
-    ActiveBreakTarget byBindingId = findActiveBindingById(conn, actorId, targetId);
-    if (byBindingId != null) {
-      return byBindingId;
-    }
-    String sql =
-        "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at "
-            + "FROM p12_mentor_binding WHERE status='ACTIVE' "
-            + "AND ((mentor_id=? AND apprentice_id=?) OR (apprentice_id=? AND mentor_id=?)) "
-            + "ORDER BY id DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, actorId);
-      ps.setLong(2, targetId);
-      ps.setLong(3, actorId);
-      ps.setLong(4, targetId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ActiveBreakTarget(
-            rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5));
-      }
-    }
-  }
-
-  private static ActiveBreakTarget findActiveBindingById(
-      Connection conn, long actorId, long bindingId) throws SQLException {
-    String sql =
-        "SELECT id, mentor_id, apprentice_id, break_requester_id, break_expires_at "
-            + "FROM p12_mentor_binding "
-            + "WHERE id=? AND status='ACTIVE' AND (mentor_id=? OR apprentice_id=?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, bindingId);
-      ps.setLong(2, actorId);
-      ps.setLong(3, actorId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ActiveBreakTarget(
-            rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5));
-      }
-    }
-  }
-
   private static void emitPush(
       long targetCharacterId, int s2cOpcode, Map<String, Object> fields) {
     MentorPushHook hook = pushHook;
@@ -377,12 +323,4 @@ public final class L009MentorPeacefulBreakGuard {
     }
   }
 
-  private static int exec(Connection conn, String sql, Object... args) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      return ps.executeUpdate();
-    }
-  }
 }
