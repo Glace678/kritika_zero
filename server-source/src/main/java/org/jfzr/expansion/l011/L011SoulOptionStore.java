@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 
 /**
  * Persistence store for {@code l011_soul_options} supporting {@code 0x632F} ({@code IdentifySoul})
@@ -40,6 +41,8 @@ public final class L011SoulOptionStore {
   public static final int MAX_OPTIONS = 3;
 
   private record StatPoolEntry(String statKey, double minBase, double maxBase) {}
+
+  private record GradeRollRule(int minCount, int maxCount, double scale) {}
 
   private static final List<StatPoolEntry> STAT_POOL =
       List.of(
@@ -107,7 +110,8 @@ public final class L011SoulOptionStore {
    *   <li>{@code LOW} / {@code NORMAL} / {@code COMMON}: 1 option (1.0x)
    *   <li>{@code MIDDLE} / {@code UNCOMMON} / {@code MAGIC}: 1–2 options (1.25x)
    *   <li>{@code HIGH} / {@code RARE} / {@code UNIQUE}: 2–3 options (1.6x)
-   *   <li>{@code LEGEND} / {@code MYTH} / {@code EPIC}: 3 options (2.0x)
+   *   <li>{@code LEGEND} / {@code LEGENDARY} / {@code MYTH} / {@code MYTHIC} / {@code EPIC}: 3
+   *       options (2.0x)
    * </ul>
    */
   public static List<SoulOption> rollOptionsForGrade(String grade) {
@@ -116,41 +120,11 @@ public final class L011SoulOptionStore {
 
   public static List<SoulOption> rollOptionsForGrade(String grade, Random rng) {
     Random random = rng == null ? ThreadLocalRandom.current() : rng;
-    String normalized = grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
-    int minCount;
-    int maxCount;
-    double scale;
-    switch (normalized) {
-      case "LOW", "NORMAL", "COMMON" -> {
-        minCount = 1;
-        maxCount = 1;
-        scale = 1.0;
-      }
-      case "MIDDLE", "UNCOMMON", "MAGIC" -> {
-        minCount = 1;
-        maxCount = 2;
-        scale = 1.25;
-      }
-      case "HIGH", "RARE", "UNIQUE" -> {
-        minCount = 2;
-        maxCount = 3;
-        scale = 1.6;
-      }
-      case "LEGEND", "MYTH", "EPIC" -> {
-        minCount = 3;
-        maxCount = 3;
-        scale = 2.0;
-      }
-      default -> {
-        minCount = 1;
-        maxCount = 2;
-        scale = 1.0;
-      }
-    }
+    GradeRollRule rule = resolveGradeRule(grade);
     int count =
-        minCount == maxCount
-            ? minCount
-            : minCount + random.nextInt(maxCount - minCount + 1);
+        rule.minCount == rule.maxCount
+            ? rule.minCount
+            : rule.minCount + random.nextInt(rule.maxCount - rule.minCount + 1);
     count = Math.max(MIN_OPTIONS, Math.min(MAX_OPTIONS, count));
 
     List<StatPoolEntry> candidates = new ArrayList<>(STAT_POOL);
@@ -159,10 +133,24 @@ public final class L011SoulOptionStore {
       int pick = random.nextInt(candidates.size());
       StatPoolEntry entry = candidates.remove(pick);
       double raw = entry.minBase + random.nextDouble() * (entry.maxBase - entry.minBase);
-      double scaled = Math.round(raw * scale * 10.0) / 10.0;
+      double scaled = Math.round(raw * rule.scale * 10.0) / 10.0;
       rolled.add(new SoulOption(i, entry.statKey, scaled));
     }
     return List.copyOf(rolled);
+  }
+
+  private static String normalizeGrade(String grade) {
+    return grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
+  }
+
+  private static GradeRollRule resolveGradeRule(String grade) {
+    return switch (normalizeGrade(grade)) {
+      case "LOW", "NORMAL", "COMMON" -> new GradeRollRule(1, 1, 1.0);
+      case "MIDDLE", "UNCOMMON", "MAGIC" -> new GradeRollRule(1, 2, 1.25);
+      case "HIGH", "RARE", "UNIQUE" -> new GradeRollRule(2, 3, 1.6);
+      case "LEGEND", "LEGENDARY", "MYTH", "MYTHIC", "EPIC" -> new GradeRollRule(3, 3, 2.0);
+      default -> new GradeRollRule(1, 2, 1.0);
+    };
   }
 
   /**
@@ -174,29 +162,20 @@ public final class L011SoulOptionStore {
     if (db == null) {
       throw new IllegalArgumentException("Database must not be null");
     }
-    try (Connection conn = db.open()) {
-      boolean prevAutoCommit = conn.getAutoCommit();
-      conn.setAutoCommit(false);
-      try {
-        List<SoulOption> result = identifyAndPersistOptions(conn, owner, oid, grade, rng);
-        conn.commit();
-        return result;
-      } catch (SQLException | RuntimeException ex) {
-        try {
-          conn.rollback();
-        } catch (SQLException ignored) {
-          // Preserve primary exception.
-        }
-        throw ex;
-      } finally {
-        conn.setAutoCommit(prevAutoCommit);
-      }
+    validateOwnerAndOid(owner, oid);
+    try (Connection conn = db.open();
+        WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      List<SoulOption> result = identifyAndPersistOptions(conn, owner, oid, grade, rng);
+      tx.commit();
+      return result;
     }
   }
 
   public static List<SoulOption> identifyAndPersistOptions(
       Connection conn, long owner, long oid, String grade, Random rng) throws SQLException {
+    validateConnection(conn);
     validateOwnerAndOid(owner, oid);
+    requireSoulOwnership(conn, owner, oid);
     install(conn);
     List<SoulOption> existing = loadOptions(conn, owner, oid);
     if (!existing.isEmpty()) {
@@ -211,11 +190,13 @@ public final class L011SoulOptionStore {
 
   public static void saveOptions(
       Connection conn, long owner, long oid, List<SoulOption> options) throws SQLException {
+    validateConnection(conn);
     validateOwnerAndOid(owner, oid);
     if (options == null || options.isEmpty() || options.size() > MAX_OPTIONS) {
       throw new IllegalArgumentException(
           "Soul options size must be in [" + MIN_OPTIONS + ", " + MAX_OPTIONS + "]");
     }
+    requireSoulOwnership(conn, owner, oid);
     install(conn);
     deleteOptions(conn, owner, oid);
     try (PreparedStatement ps =
@@ -396,6 +377,34 @@ public final class L011SoulOptionStore {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
+    }
+  }
+
+  private static void requireSoulOwnership(Connection conn, long owner, long oid)
+      throws SQLException {
+    if (!hasOwnedSoul(conn, owner, oid)) {
+      throw new IllegalStateException(
+          "Soul ownership verification failed for owner=" + owner + ", oid=" + oid);
+    }
+  }
+
+  private static boolean hasOwnedSoul(Connection conn, long owner, long oid) throws SQLException {
+    if (!tableExists(conn, "p9_souls")) {
+      return false;
+    }
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT 1 FROM p9_souls WHERE owner = ? AND oid = ? LIMIT 1")) {
+      ps.setLong(1, owner);
+      ps.setLong(2, oid);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void validateConnection(Connection conn) {
+    if (conn == null) {
+      throw new IllegalArgumentException("Connection must not be null");
     }
   }
 

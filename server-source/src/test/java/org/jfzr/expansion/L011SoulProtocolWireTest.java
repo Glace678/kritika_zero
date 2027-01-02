@@ -7,6 +7,8 @@ package org.jfzr.expansion;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -16,6 +18,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l011.L011Opcode0x4498Disambiguator;
@@ -24,6 +29,7 @@ import org.jfzr.expansion.l011.L011SoulWireCodec;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.Phase9WireSoulInventory;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
@@ -63,12 +69,26 @@ public final class L011SoulProtocolWireTest {
     }
   }
 
+  private static int countOptionRows(Database db, long owner, long oid) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM l011_soul_options WHERE owner=? AND oid=?")) {
+      ps.setLong(1, owner);
+      ps.setLong(2, oid);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("l011-soul-wire-test-");
     try {
       testOpcode0x4498Disambiguation();
       testWireCodecRoundTripAndCompatibility();
       testOptionStoreAndEndToEndProjection(tmpDir);
+      testOptionStoreOwnershipGradeAliasesAndWriteTxnContention(tmpDir);
       System.out.println("PASS L011SoulProtocolWireTest assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -375,6 +395,134 @@ public final class L011SoulProtocolWireTest {
             L011SoulOptionStore.loadOptions(conn, 101L, oid2).isEmpty(),
             "unidentified soul has no options");
       }
+    }
+  }
+
+  private static void testOptionStoreOwnershipGradeAliasesAndWriteTxnContention(Path tmpDir)
+      throws Exception {
+    // 1. Grade alias normalization: LEGEND/LEGENDARY/MYTH/MYTHIC produce identical 3x 2.0x rolls
+    List<L011SoulOptionStore.SoulOption> legend =
+        L011SoulOptionStore.rollOptionsForGrade("LEGEND", new Random(77L));
+    List<L011SoulOptionStore.SoulOption> legendary =
+        L011SoulOptionStore.rollOptionsForGrade("LEGENDARY", new Random(77L));
+    List<L011SoulOptionStore.SoulOption> myth =
+        L011SoulOptionStore.rollOptionsForGrade("MYTH", new Random(77L));
+    List<L011SoulOptionStore.SoulOption> mythic =
+        L011SoulOptionStore.rollOptionsForGrade("MYTHIC", new Random(77L));
+    List<L011SoulOptionStore.SoulOption> lowerMythic =
+        L011SoulOptionStore.rollOptionsForGrade(" mythic ", new Random(77L));
+    List<L011SoulOptionStore.SoulOption> lowerLegendary =
+        L011SoulOptionStore.rollOptionsForGrade(" legendary ", new Random(77L));
+    check(legend.size() == 3, "LEGEND rolls 3 options");
+    check(legendary.equals(legend), "LEGENDARY matches LEGEND 3x 2.0x roll exactly");
+    check(myth.equals(legend), "MYTH matches LEGEND 3x 2.0x roll exactly");
+    check(mythic.equals(legend), "MYTHIC matches LEGEND 3x 2.0x roll exactly");
+    check(lowerMythic.equals(legend), "trimmed lowercase mythic matches top tier");
+    check(lowerLegendary.equals(legend), "trimmed lowercase legendary matches top tier");
+
+    // Verify 2.0x scale exceeds 1.0x default roll on same seed (prevents 47% top-tier regression)
+    List<L011SoulOptionStore.SoulOption> low =
+        L011SoulOptionStore.rollOptionsForGrade("LOW", new Random(77L));
+    check(low.size() == 1, "LOW grade remains 1 option");
+    check(
+        mythic.getFirst().statValue() >= low.getFirst().statValue() * 1.9,
+        "MYTHIC 2.0x scale is not downgraded to default 1.0x");
+
+    String dbPath = tmpDir.resolve("l011-store-guards.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT)");
+      Phase9Endgame.install(db);
+      L011SoulOptionStore.install(db);
+
+      execSql(
+          db,
+          "INSERT INTO SoulInfo VALUES"
+              + " ('Soul_Legend','LEGENDARY'),('Soul_Myth','MYTHIC')");
+      execSql(
+          db,
+          "INSERT INTO p9_souls(oid, owner, kind, lvl, identified, equipped) VALUES"
+              + " (5001, 101, 'Soul_Legend', 1, 1, 0),"
+              + " (5002, 101, 'Soul_Myth', 1, 1, 0)");
+
+      // 2. Ownership enforcement: cross-owner and non-existent oid rejected with dbRows=0
+      long foreignOwner = 202L;
+      long missingOid = 999999L;
+      rejects(
+          () ->
+              L011SoulOptionStore.identifyAndPersistOptions(
+                  db, foreignOwner, 5001L, "LEGENDARY", new Random(1L)),
+          "cross-owner identifyAndPersistOptions rejected");
+      check(
+          countOptionRows(db, foreignOwner, 5001L) == 0,
+          "cross-owner identify wrote 0 rows");
+      check(countOptionRows(db, 101L, 5001L) == 0, "real owner soul untouched after cross-owner");
+
+      rejects(
+          () ->
+              L011SoulOptionStore.identifyAndPersistOptions(
+                  db, 101L, missingOid, "MYTHIC", new Random(2L)),
+          "non-existent oid identifyAndPersistOptions rejected");
+      check(
+          countOptionRows(db, 101L, missingOid) == 0,
+          "non-existent oid identify wrote 0 rows");
+
+      try (Connection conn = db.open()) {
+        rejects(
+            () -> L011SoulOptionStore.saveOptions(conn, foreignOwner, 5001L, legendary),
+            "cross-owner saveOptions rejected");
+        rejects(
+            () -> L011SoulOptionStore.saveOptions(conn, 101L, missingOid, mythic),
+            "non-existent oid saveOptions rejected");
+      }
+      check(countOptionRows(db, foreignOwner, 5001L) == 0, "cross-owner save wrote 0 rows");
+      check(countOptionRows(db, 101L, missingOid) == 0, "missing oid save wrote 0 rows");
+
+      // Catalog-resolved LEGENDARY persists 3x 2.0x options for legitimate owner
+      List<L011SoulOptionStore.SoulOption> persistedLegend =
+          L011SoulOptionStore.identifyAndPersistOptions(db, 101L, 5001L, null, new Random(77L));
+      check(
+          persistedLegend.equals(legend),
+          "catalog-resolved LEGENDARY soul persists 3x 2.0x options");
+      check(countOptionRows(db, 101L, 5001L) == 3, "LEGENDARY soul persisted 3 rows");
+
+      // 3. 400ms concurrent WriteTxn contention: BEGIN IMMEDIATE waits cleanly via busy_timeout
+      CountDownLatch lockHeld = new CountDownLatch(1);
+      AtomicReference<Throwable> holderFailure = new AtomicReference<>();
+      Thread writer =
+          new Thread(
+              () -> {
+                try (Connection holdConn = db.open();
+                    WriteTxn holdTx = WriteTxn.withFiveSecondWait(holdConn)) {
+                  try (Statement st = holdConn.createStatement()) {
+                    st.execute("UPDATE p9_souls SET lvl = lvl WHERE owner=101 AND oid=5002");
+                  }
+                  lockHeld.countDown();
+                  Thread.sleep(400L);
+                  holdTx.commit();
+                } catch (Throwable ex) {
+                  holderFailure.set(ex);
+                  lockHeld.countDown();
+                }
+              },
+              "l011-write-lock-holder");
+      writer.start();
+      check(lockHeld.await(5, TimeUnit.SECONDS), "background writer acquired WriteTxn");
+
+      long startMs = System.nanoTime() / 1_000_000L;
+      List<L011SoulOptionStore.SoulOption> contendedMyth =
+          L011SoulOptionStore.identifyAndPersistOptions(db, 101L, 5002L, null, new Random(77L));
+      long elapsedMs = (System.nanoTime() / 1_000_000L) - startMs;
+      writer.join(5_000L);
+      check(holderFailure.get() == null, "background writer completed cleanly");
+      check(
+          contendedMyth.equals(mythic),
+          "identifyAndPersistOptions succeeded under 400ms write contention with MYTHIC 3x 2.0x");
+      check(countOptionRows(db, 101L, 5002L) == 3, "contended MYTHIC soul persisted 3 rows");
+      check(
+          elapsedMs >= 300L,
+          "identifyAndPersistOptions waited for concurrent WriteTxn instead of failing fast: "
+              + elapsedMs
+              + "ms");
     }
   }
 }
