@@ -76,7 +76,9 @@ public final class Phase9WireCardCollection {
     exec(
         connection,
         "INSERT INTO account_login_card(account_id,card_id,count) VALUES(?,?,?)"
-            + " ON CONFLICT(account_id,card_id) DO UPDATE SET count=count+excluded.count",
+            + " ON CONFLICT(account_id,card_id) DO UPDATE SET"
+            + " count=CASE WHEN count>=2147483647-excluded.count THEN 2147483647"
+            + " ELSE MAX(0, count)+excluded.count END",
         acct,
         key,
         n);
@@ -126,7 +128,7 @@ public final class Phase9WireCardCollection {
       return confirm(connection, acct, grade, null);
     }
 
-    int total = 0;
+    long totalLong = 0L;
     try (var findAccountLoginCard =
         connection.prepareStatement(
             "SELECT card_id,count FROM account_login_card WHERE account_id=?"
@@ -135,10 +137,13 @@ public final class Phase9WireCardCollection {
       findAccountLoginCard.setString(2, grade);
       try (var rows = findAccountLoginCard.executeQuery()) {
         while (rows.next()) {
-          total = Math.addExact(total, rows.getInt(2) - 1);
+          long count = rows.getLong(2);
+          long redeemable = Math.max(0L, Math.min(count, (long) Integer.MAX_VALUE) - 1L);
+          totalLong = Math.min((long) Integer.MAX_VALUE, totalLong + redeemable);
         }
       }
     }
+    int total = Math.toIntExact(totalLong);
     require(total > 0);
     exec(
         connection,

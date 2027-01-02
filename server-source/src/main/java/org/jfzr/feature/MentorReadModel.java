@@ -515,12 +515,13 @@ final class MentorReadModel {
   }
 
   private static MentorBinding readBinding(ResultSet rs) throws SQLException {
+    int milestonePoints = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, rs.getLong(5)));
     return new MentorBinding(
         rs.getLong(1),
         rs.getLong(2),
         rs.getLong(3),
         rs.getString(4),
-        rs.getInt(5),
+        milestonePoints,
         rs.getInt(6) == 1,
         rs.getLong(7));
   }

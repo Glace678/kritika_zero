@@ -665,7 +665,7 @@ public final class RaidInstanceService {
 
   private static int advancePhaseInternal(
       P12WaveStateDao dao, int raidSerial, int expectedPhase, int progressDelta, String stageId) {
-    if (dao == null || raidSerial <= 0) {
+    if (dao == null || raidSerial <= 0 || progressDelta <= 0) {
       return -1;
     }
     AdvanceResult result = dao.runAtomic(true, conn -> {
@@ -673,7 +673,7 @@ public final class RaidInstanceService {
       int current = 0;
       int max = 0;
       String state = "";
-      int progress = 0;
+      long currentProgress = 0L;
       try (PreparedStatement ps = conn.prepareStatement(
           "SELECT current_phase, max_phases, state, progress_point FROM raid_instance WHERE raid_serial=?")) {
         ps.setInt(1, raidSerial);
@@ -684,7 +684,7 @@ public final class RaidInstanceService {
           current = rs.getInt(1);
           max = rs.getInt(2);
           state = rs.getString(3);
-          progress = rs.getInt(4);
+          currentProgress = rs.getLong(4);
         }
       }
       if (!"IN_PROGRESS".equals(state) || current >= max) {
@@ -693,16 +693,16 @@ public final class RaidInstanceService {
       if (expectedPhase > 0 && current != expectedPhase) {
         return new AdvanceResult(-1, 0, 0, 0L, List.of(), List.of());
       }
-      int delta = Math.max(0, progressDelta);
+      long safeCurrentProgress = Math.max(0L, Math.min(Integer.MAX_VALUE, currentProgress));
       int next = current + 1;
-      int nextProgress = progress + delta;
+      int nextProgress = (int) Math.min(Integer.MAX_VALUE, safeCurrentProgress + (long) progressDelta);
       long now = System.currentTimeMillis();
       try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE raid_instance SET current_phase=?, progress_point=progress_point+?, "
+          "UPDATE raid_instance SET current_phase=?, progress_point=?, "
               + "updated_at=? WHERE raid_serial=? AND state='IN_PROGRESS' "
               + "AND current_phase=? AND current_phase < max_phases")) {
         up.setInt(1, next);
-        up.setInt(2, delta);
+        up.setInt(2, nextProgress);
         up.setLong(3, now);
         up.setInt(4, raidSerial);
         up.setInt(5, current);
