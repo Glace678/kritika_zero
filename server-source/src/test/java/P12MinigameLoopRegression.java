@@ -222,7 +222,8 @@ public final class P12MinigameLoopRegression {
             "Case3c: token deduction must roll back atomically when reward grant fails on full bag");
         check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 0, "Case3c: no reward inserted when bag full");
 
-        // 3d) Wrong answer: free a slot, open quiz box, submit wrong answer -> rejected, session stays OPEN, no reward.
+        // 3d) Wrong answer: free a slot, open quiz box, submit wrong answer -> rejected, session marked FAILED, no reward;
+        // immediate retry with correct answer must be rejected; opening a new box starts a fresh OPEN session and pays out.
         execSql(db, "DELETE FROM character_inventory WHERE character_id = " + CHAR_ID + " AND slot_index >= 2");
         Map<String, Object> opened =
             dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
@@ -233,7 +234,32 @@ public final class P12MinigameLoopRegression {
         check(intField(wrongAns, "Result") != 0 && "".equals(wrongAns.get("QuizId")) && Boolean.FALSE.equals(wrongAns.get("IsJackpot")),
             "Case3d: wrong quiz answer must be rejected");
         check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 0, "Case3d: wrong answer grants no reward");
-        check("OPEN".equals(queryQuizStatus(db, CHAR_ID)), "Case3d: session remains OPEN after wrong answer");
+        check("FAILED".equals(queryQuizStatus(db, CHAR_ID)), "Case3d: session marked FAILED after wrong answer");
+
+        Map<String, Object> retryCorrect =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, QUIZ_ANSWER));
+        check(intField(retryCorrect, "Result") != 0
+                && "".equals(retryCorrect.get("QuizId"))
+                && Boolean.FALSE.equals(retryCorrect.get("IsJackpot")),
+            "Case3d: correct answer submitted after FAILED must be rejected");
+        check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 0, "Case3d: retry after FAILED grants no reward");
+        check("FAILED".equals(queryQuizStatus(db, CHAR_ID)), "Case3d: session remains FAILED after rejected retry");
+
+        Map<String, Object> reopenAfterFail =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+        check(intField(reopenAfterFail, "Result") == 0 && QUIZ_ID.equals(reopenAfterFail.get("QuizId")),
+            "Case3d: opening a new quiz box after FAILED must start a fresh session");
+        check(countItem(db, CHAR_ID, QUIZ_BOX_ID) == 0, "Case3d: second quiz box consumed after FAILED (2->1->0)");
+        check("OPEN".equals(queryQuizStatus(db, CHAR_ID)), "Case3d: new session status must be OPEN");
+
+        Map<String, Object> correctAfterReopen =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, QUIZ_ANSWER));
+        check(intField(correctAfterReopen, "Result") == 0
+                && QUIZ_ID.equals(correctAfterReopen.get("QuizId"))
+                && Boolean.TRUE.equals(correctAfterReopen.get("IsJackpot")),
+            "Case3d: answering new session correctly after FAILED must succeed");
+        check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 1, "Case3d: new session grants quiz reward");
+        check("COMPLETED".equals(queryQuizStatus(db, CHAR_ID)), "Case3d: new session marked COMPLETED");
         check(engine.errors() == 0L, "Case3: shared WAL engine errors must be 0");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
@@ -385,11 +411,11 @@ public final class P12MinigameLoopRegression {
             dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
         check(intField(open3, "Result") == 0 && countItem(db, CHAR_ID, QUIZ_BOX_ID) == 1,
             "Case6a: expired OPEN session allows overwriting with new box (2->1)");
-        // Unexpired wrong answer still keeps session OPEN.
+        // Unexpired wrong answer marks session FAILED (distinct from EXPIRED).
         Map<String, Object> wrongFresh =
             dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, "999"));
-        check(intField(wrongFresh, "Result") != 0 && "OPEN".equals(queryQuizStatus(db, CHAR_ID)),
-            "Case6a: unexpired wrong answer still keeps session OPEN");
+        check(intField(wrongFresh, "Result") != 0 && "FAILED".equals(queryQuizStatus(db, CHAR_ID)),
+            "Case6a: unexpired wrong answer must mark session FAILED");
 
         // 6b) Online town-alive gate: reject when not in town or dead, allow when alive in town.
         Session onlineSession = makeOnlineSession(CHAR_ID, channel, false, 500.0);
