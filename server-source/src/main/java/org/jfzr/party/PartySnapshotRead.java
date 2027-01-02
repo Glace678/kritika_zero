@@ -1,3 +1,8 @@
+// 【职责】为队伍号或角色号读取当前队伍及队员资料。
+// 【输入输出】从存活会话和角色资料生成公开的 PartySnapshot。
+// 【不变量】资料查询不占队伍锁；只写回同一队伍、同一成员和同一会话。
+// 【复核】角色解散并重建队伍时，旧查询不可覆盖新队伍状态。
+
 package org.jfzr.party;
 
 import java.util.ArrayList;
@@ -12,7 +17,6 @@ import org.jfzr.party.PartyState.MutableParty;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
-/** Assemble current party state without holding its lock across character-profile lookups. */
 final class PartySnapshotRead {
   private record Target(MutableMember member, Session session) {}
   private record Update(Target target, MemberProfile profile) {}

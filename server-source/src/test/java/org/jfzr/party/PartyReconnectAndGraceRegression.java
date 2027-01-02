@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -315,7 +316,34 @@ public final class PartyReconnectAndGraceRegression {
     }
   }
 
+  private static void testPublishedDungeonSnapshotsStayFrozen() {
+    Fixture group = makeActiveTwoMemberRun();
+    PartyDungeonSync runs = group.parties.dungeonSync();
+    var wave = runs.advanceWave(group.partySerial, 2, Map.of(701, 80L, 702, 150L));
+    var first = runs.assignDrop(group.partySerial, "chest-1", "OldItem", 1, group.alice.characterId());
+    var dropped = runs.snapshot(group.partySerial);
+    runs.applyMonsterDamage(group.partySerial, 701, 20, group.alice.characterId());
+    var wounded = runs.snapshot(group.partySerial);
+    runs.syncMemberVitals(group.partySerial, group.bob.characterId(), 20, 500, 5, 50);
+    var newVitals = runs.snapshot(group.partySerial);
+    runs.removeMemberFromActiveRun(group.partySerial, group.bob.characterId());
+    runs.advanceWave(group.partySerial, 3, Map.of(703, 91L));
+    var repeated = runs.assignDrop(group.partySerial, "chest-1", "OtherItem", 99, group.alice.characterId());
+    var current = runs.snapshot(group.partySerial);
+    check(wave.monsters().get(701).hp() == 80 && wave.drops().isEmpty(), "published wave retained");
+    check(dropped.monsters().get(701).hp() == 80 && dropped.drops().equals(List.of(first)),
+        "old drops and monster HP survive later updates");
+    check(wounded.monsters().get(701).hp() == 60 && wounded.memberVitals().get(2).maxHp() != 500,
+        "previous vitals unchanged after a new observation");
+    check(newVitals.memberVitals().get(2).maxHp() == 500 && newVitals.memberVitals().size() == 2,
+        "departing member remains visible only in old snapshots");
+    check(current.memberVitals().size() == 1 && current.monsters().keySet().equals(Set.of(703)),
+        "current wave and active membership visible");
+    check(repeated.equals(first) && current.drops().equals(List.of(first)), "repeat does not republish a drop");
+  }
+
   public static void main(String[] args) {
+    testPublishedDungeonSnapshotsStayFrozen();
     testProfileReadDoesNotCrossReformedParty();
     testOnlineReconnectSurvivesPastGracePeriod();
     testTryRejoinRefreshesActorSerialAndRejectsExpired();
@@ -323,6 +351,6 @@ public final class PartyReconnectAndGraceRegression {
     testLastOnlineMemberLeaveDisbandsAllDisconnectedParty();
     testAllMembersDisconnectTriggersOnRunAbortedOutsideLock();
     testOfflineLeaderReconcileDisbandsAllDisconnectedParty();
-    System.out.println("PASS: PartyReconnectAndGraceRegression (all 7 cases)");
+    System.out.println("PASS: PartyReconnectAndGraceRegression (all 8 cases)");
   }
 }
