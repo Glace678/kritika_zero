@@ -23,7 +23,7 @@ public final class NpcVitalDao {
   public OptionalLong maximum(String npc, String stage) {
     String sql = """
         SELECT n.RaceId,n.ClassType,n.Rank,n.Ignorable,n.DeltaLevel,n.Level,
-               d.hit_counter,d.absolute_hp,d.hp_rate,d.little_hp
+               d.hit_counter,d.absolute_hp,COALESCE(d.hp_rate, 1.0),d.little_hp
           FROM Npc n LEFT JOIN npc_vital_default d ON d.npc_id=n.Id WHERE n.Id=?
          ORDER BY CASE WHEN COALESCE(n._parent_type,'')='' THEN 0 ELSE 1 END,n.row_id LIMIT 1
         """;
