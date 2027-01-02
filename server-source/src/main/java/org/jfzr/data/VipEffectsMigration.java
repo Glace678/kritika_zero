@@ -18,8 +18,6 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 
 public final class VipEffectsMigration {
-  private static final String SOURCE = "VipInfo.xml";
-
   private VipEffectsMigration() {}
 
   public static void apply(Database database, String applyKey) {
