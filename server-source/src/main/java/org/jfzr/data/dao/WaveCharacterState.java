@@ -220,18 +220,20 @@ public final class WaveCharacterState {
   static String loadProgressionValue(
       P12WaveStateDao storage,
       int characterId, String stateKey, String fallback) {
-    String selectSql =
-        "SELECT state_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
-    return storage.runRead(
-        connection -> {
-          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-            statement.setInt(1, characterId);
-            statement.setString(2, stateKey);
-            try (ResultSet rows = statement.executeQuery()) {
-              return rows.next() ? rows.getString(1) : fallback;
-            }
-          }
-        });
+    return storage.runRead(connection -> readProgressionValue(connection, characterId, stateKey, fallback));
+  }
+
+  /** Use the same SQLite snapshot as related writes (for example a character's peak score). */
+  public static String readProgressionValue(Connection connection, int characterId,
+      String stateKey, String fallback) throws SQLException {
+    String sql = "SELECT state_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, stateKey);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getString(1) : fallback;
+      }
+    }
   }
 
   static int loadEventProgress(P12WaveStateDao storage, int characterId, String eventKey) {

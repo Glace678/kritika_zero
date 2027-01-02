@@ -192,6 +192,57 @@ public final class VillageDpsAndMonsterWaveRegression {
     }
   }
 
+  private static void verifyDpsRollback(Database db, P12WaveStateDao dao, boolean reset) throws Exception {
+    int id = reset ? 8402 : 8401;
+    String name = reset ? "ResetHero" : "UpdateHero";
+    seedAuthoritativeCharacter(db, id, name, 7000);
+    Session hero = makeOfflineSession(id, name);
+    hero.currentStage("Ep01Village01");
+    long power = TownCombatPowerSync.computeAuthoritativeCombatPower(db, hero, id).orElseThrow();
+    long sessionBefore = 37L, peakBefore = 91L;
+    String currentKey = StageLobbyStateStore.KEY_VILLAGE_DPS_SESSION;
+    String peakKey = StageLobbyStateStore.KEY_VILLAGE_DPS_PEAK;
+    dao.upsertProgressionState(id, currentKey, "37", 37);
+    dao.upsertProgressionState(id, peakKey, "91", 91);
+    check(power > peakBefore && P12CombatStageService.peakVillageDps(dao, id) == peakBefore,
+        "seed legitimate reference power and previously published peak");
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TRIGGER refuse_peak BEFORE INSERT ON p12_progression_state "
+          + "WHEN NEW.character_id=" + id + " AND NEW.state_key='village_dps_peak' "
+          + "BEGIN SELECT RAISE(ABORT,'training peak unavailable'); END");
+      try {
+        if (reset) {
+          P12CombatStageService.resetVillageDpsPeak(dao, id);
+        } else {
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+              new PacketWriter().u64(power).toByteArray());
+        }
+        throw new AssertionError("failed storage returned success");
+      } catch (IllegalStateException failure) {
+        Throwable cause = failure;
+        while (cause.getCause() != null) {
+          cause = cause.getCause();
+        }
+        check(cause instanceof java.sql.SQLException && cause.getMessage().contains("training peak unavailable"),
+            "keep SQLite rollback reason");
+      } finally {
+        st.execute("DROP TRIGGER refuse_peak");
+      }
+    }
+    long remembered = P12CombatStageService.peakVillageDps(id);
+    long current = P12CombatStageService.currentVillageDps(dao, id);
+    long persisted = Long.parseLong(dao.loadProgressionValue(id, peakKey, "-1"));
+    check(remembered == peakBefore && current == sessionBefore && persisted == peakBefore,
+        "DPS rollback split: reset=" + reset + " cache=" + remembered + " current=" + current + " peak=" + persisted);
+    Map<String, Object> retry = dispatchAndDecode(db, hero, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+        new PacketWriter().u64(power).toByteArray());
+    check(asLong(retry, "Value") == power && P12CombatStageService.currentVillageDps(dao, id) == power
+        && P12CombatStageService.peakVillageDps(dao, id) == power, "legitimate retry commits both values");
+    P12CombatStageService.resetVillageDpsPeak(dao, id);
+    check(P12CombatStageService.peakVillageDps(id) == 0L && P12CombatStageService.currentVillageDps(dao, id) == 0L
+        && Long.parseLong(dao.loadProgressionValue(id, peakKey, "-1")) == 0L, "reset commits both scores and cache");
+  }
+
   private static void verifyMultiDbIsolation() throws Exception {
     Path dir = Files.createTempDirectory("jfzr-vdps-iso-");
     Path pathA = dir.resolve("dbA.db");
@@ -448,6 +499,8 @@ public final class VillageDpsAndMonsterWaveRegression {
     try {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       verifyVillageDpsResetAndOnlineGuards(db, dao);
+      verifyDpsRollback(db, dao, false);
+      verifyDpsRollback(db, dao, true);
       verifyMonsterWavePaginationAndSearch(db, dao);
       verifyOnlineAuthoritativeUnavailableFallback(db, dbPath, dao);
       System.out.println("{\"villageDpsAndMonsterWaveAssertions\":" + assertions + ",\"status\":\"PASS\"}");

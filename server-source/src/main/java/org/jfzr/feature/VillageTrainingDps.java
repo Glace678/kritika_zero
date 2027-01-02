@@ -5,10 +5,13 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.WaveCharacterState;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -21,7 +24,6 @@ import static org.jfzr.feature.StageLobbyStateStore.KEY_VILLAGE_DPS_PEAK;
 import static org.jfzr.feature.StageLobbyStateStore.KEY_VILLAGE_DPS_SESSION;
 import static org.jfzr.feature.StageLobbyStateStore.MAX_VALID_VILLAGE_DPS;
 import static org.jfzr.feature.StageLobbyStateStore.log;
-import static org.jfzr.feature.StageLobbyStateStore.now;
 
 final class VillageTrainingDps {
   private VillageTrainingDps() {}
@@ -47,13 +49,9 @@ final class VillageTrainingDps {
       Packet packet,
       ConcurrentHashMap<Integer, Long> peakCache,
       Map<String, Object> overrides) {
-    long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
-    if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 8) {
-      overrides.put("Value", existingPeak);
-      return;
-    }
-    if (!canUpdateVillageDps(clientSession)) {
-      overrides.put("Value", existingPeak);
+    if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 8
+        || !canUpdateVillageDps(clientSession)) {
+      overrides.put("Value", loadPersistedVillageDps(dao, characterId, peakCache));
       return;
     }
     long reported = new PacketReader(packet.body()).u64();
@@ -64,26 +62,42 @@ final class VillageTrainingDps {
             : TownCombatPowerSync.computeAuthoritativeCombatPower(
                 dao.database(), clientSession, characterId);
     if (authoritativeOpt.isEmpty()) {
+      long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
       warnVillageDpsAnomaly(characterId, reported, existingPeak, -1L, "authoritative_unavailable");
       overrides.put("Value", existingPeak);
       return;
     }
     long authoritativePower = authoritativeOpt.getAsLong();
     if (authoritativePower < 0L || authoritativePower > MAX_VALID_VILLAGE_DPS) {
+      long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
       warnVillageDpsAnomaly(characterId, reported, existingPeak, authoritativePower, "out_of_range");
       overrides.put("Value", existingPeak);
       return;
     }
+    long previous = dao.runAtomic(true, conn -> {
+      long last = parseNonNegativeLong(WaveCharacterState.readProgressionValue(
+          conn, characterId, KEY_VILLAGE_DPS_PEAK, "0"));
+      writeScores(conn, characterId, authoritativePower, Math.max(last, authoritativePower));
+      return last;
+    });
     if (reported != authoritativePower) {
-      warnVillageDpsAnomaly(characterId, reported, existingPeak, authoritativePower, "client_mismatch");
+      warnVillageDpsAnomaly(characterId, reported, previous, authoritativePower, "client_mismatch");
     }
-    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, authoritativePower);
-    long newPeak = Math.max(existingPeak, authoritativePower);
     if (peakCache != null) {
-      peakCache.put(characterId, newPeak);
+      peakCache.merge(characterId, Math.max(previous, authoritativePower), Math::max);
     }
-    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_PEAK, newPeak);
     overrides.put("Value", authoritativePower);
+  }
+
+  private static void writeScores(Connection conn, int id, long session, long peak) throws SQLException {
+    long now = System.currentTimeMillis();
+    writeScore(conn, id, KEY_VILLAGE_DPS_SESSION, session, now);
+    writeScore(conn, id, KEY_VILLAGE_DPS_PEAK, peak, now);
+  }
+
+  private static void writeScore(Connection conn, int id, String key, long value, long now) throws SQLException {
+    WaveCharacterState.writeProgressionValue(conn, id, key, Long.toString(value),
+        (int) Math.min(Integer.MAX_VALUE, value), now);
   }
 
   private static void warnVillageDpsAnomaly(
@@ -140,8 +154,10 @@ final class VillageTrainingDps {
     if (dao == null || characterId <= 0) {
       return;
     }
-    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, 0L);
-    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_PEAK, 0L);
+    dao.runAtomic(true, conn -> {
+      writeScores(conn, characterId, 0L, 0L);
+      return null;
+    });
   }
 
   private static long loadVillageDpsKey(P12WaveStateDao dao, int characterId, String key) {

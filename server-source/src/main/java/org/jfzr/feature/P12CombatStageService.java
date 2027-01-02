@@ -121,10 +121,10 @@ public final class P12CombatStageService {
       return;
     }
     ConcurrentHashMap<Integer, Long> cache = villageDpsCacheFor(stateDao);
+    StageLobbyStateStore.resetVillageDpsAll(stateDao, characterId);
     if (cache != null) {
       cache.remove(characterId);
     }
-    StageLobbyStateStore.resetVillageDpsAll(stateDao, characterId);
   }
 
   public static void resetVillageDpsPeak(Database database) {

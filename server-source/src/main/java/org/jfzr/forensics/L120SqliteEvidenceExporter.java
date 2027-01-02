@@ -1,7 +1,7 @@
 // 【模块职责】只读聚合 FairPlay 证据表、封禁表、会话摘要、遥测复核及 L116–L119 扩展切片。
 // 【上游入口与下游输出】接收只读 SQLite Connection、CaseRequest 与 ExportInputs，输出不可变 EvidenceBundle 与规范 JSON。
 // 【线程模型与不变量】无状态纯只读；仅执行参数化 SELECT，绝不执行 DDL/DML，绝不将 ReviewFamily.Report 计入评分或封禁。
-// 【安全修改指南（供人类与轻量 AI 阅读）】保留 sqlite_master 预检与秒转毫秒边界；修改后运行 L120EvidenceBundleExporter_PR1444Test。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保留 sqlite_master 预检与秒转毫秒边界；修改后运行 L120SqliteEvidenceExportTest。
 
 package org.jfzr.forensics;
 
@@ -20,13 +20,13 @@ import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
-import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.*;
+import org.jfzr.forensics.L120EvidenceBundleModels.*;
 
 /**
  * Zero-mutation, read-only multi-source forensic evidence bundle exporter for L120 appeals and
  * audits.
  */
-public final class L120EvidenceBundleExporter_PR1444 {
+public final class L120SqliteEvidenceExporter {
   private static final String TABLE_EXISTS_SQL =
       "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
   private static final String TABLE_EVIDENCE = "p9_fairplay_evidence";
@@ -56,7 +56,7 @@ public final class L120EvidenceBundleExporter_PR1444 {
           + "AND target_type = 'CHARACTER' AND target_value = ? "
           + "ORDER BY created_at ASC, id ASC LIMIT ?";
 
-  private L120EvidenceBundleExporter_PR1444() {}
+  private L120SqliteEvidenceExporter() {}
 
   public static EvidenceBundle export(Connection readOnlyConnection, CaseRequest request)
       throws SQLException {
@@ -90,9 +90,9 @@ public final class L120EvidenceBundleExporter_PR1444 {
 
     BundleMeta unsignedMeta =
         new BundleMeta(
-            L120EvidenceBundleModels_PR1444.SCHEMA_VERSION,
+            L120EvidenceBundleModels.SCHEMA_VERSION,
             request.caseId(),
-            L120EvidenceBundleCodec_PR1444.redactValue(
+            L120EvidenceBundleCodec.redactValue(
                 request.accountId(), request.redactionMode(), request.hmacKey()),
             request.characterId(),
             request.windowStartMs(),
@@ -113,15 +113,15 @@ public final class L120EvidenceBundleExporter_PR1444 {
             sessionSummary,
             telemetryReview,
             extensions);
-    return L120EvidenceBundleCodec_PR1444.signBundle(unsignedBundle, request.hmacKey());
+    return L120EvidenceBundleCodec.signBundle(unsignedBundle, request.hmacKey());
   }
 
   public static String toJson(EvidenceBundle bundle) {
-    return L120EvidenceBundleCodec_PR1444.toJson(bundle);
+    return L120EvidenceBundleCodec.toJson(bundle);
   }
 
   public static boolean verifyIntegrity(EvidenceBundle bundle, String hmacKey) {
-    return L120EvidenceBundleCodec_PR1444.verifyIntegrity(bundle, hmacKey);
+    return L120EvidenceBundleCodec.verifyIntegrity(bundle, hmacKey);
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws SQLException {
@@ -238,7 +238,7 @@ public final class L120EvidenceBundleExporter_PR1444 {
     String rawTarget = nonNull(rs.getString(5));
     String displayTarget =
         "ACCOUNT".equalsIgnoreCase(targetType)
-            ? L120EvidenceBundleCodec_PR1444.redactValue(rawTarget, redactionMode, hmacKey)
+            ? L120EvidenceBundleCodec.redactValue(rawTarget, redactionMode, hmacKey)
             : rawTarget;
     Long unbannedAtSec = nullableLong(rs.getObject(9));
     Long unbannedAtMs = unbannedAtSec == null ? null : Math.multiplyExact(unbannedAtSec, 1000L);
