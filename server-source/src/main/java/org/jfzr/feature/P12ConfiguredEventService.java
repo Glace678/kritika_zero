@@ -12,13 +12,15 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.P12WaveStateDao;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.P12EventConfigStore.LuckyDrawConfig;
+import org.jfzr.feature.P12EventConfigStore.LuckyDrawPoolEntry;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
@@ -35,29 +37,22 @@ public final class P12ConfiguredEventService {
   private static final int DEFAULT_LUCKY_DRAW_DAILY_LIMIT = 3;
   private static final int DEFAULT_PRESENT_DAILY_LIMIT = 3;
 
-  private static final RewardEntry[] LUCKY_DRAW_POOL = {
-    new RewardEntry(0, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 100L),
-    new RewardEntry(1, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 200L),
-    new RewardEntry(2, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 300L),
-    new RewardEntry(3, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 400L),
-    new RewardEntry(4, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 500L),
-    new RewardEntry(5, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 600L),
-    new RewardEntry(6, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 800L),
-    new RewardEntry(7, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 1_000L)
-  };
-
   private static final P12ConfiguredEventService DEFAULT_INSTANCE =
       new P12ConfiguredEventService(Clock.systemUTC());
 
   private final Clock clock;
 
-  private record RewardEntry(int index, String itemId, int quantity, long gold) {}
+  private record CostDeduction(
+      List<P12StockSaveBridge.InventorySlotSync> removedSlots, boolean goldDeducted) {}
 
   private record SchoolOutcome(
       int attendCount, List<FeatureDb.InventoryChange> changes, boolean goldUpdated) {}
 
   private record LuckyDrawOutcome(
-      List<Integer> rewardIndexes, List<FeatureDb.InventoryChange> changes, boolean goldUpdated) {}
+      List<Integer> rewardIndexes,
+      List<FeatureDb.InventoryChange> changes,
+      List<P12StockSaveBridge.InventorySlotSync> removedSlots,
+      boolean goldUpdated) {}
 
   private record PresentOutcome(
       int receiveCount, List<FeatureDb.InventoryChange> changes, long targetOwner) {}
@@ -123,6 +118,9 @@ public final class P12ConfiguredEventService {
     require(
         P12EventConfigStore.isEventActive(stateDao, configKey, nowMillis),
         "unregistered or inactive lucky draw event");
+    require(
+        P12EventConfigStore.hasValidLuckyDrawConfig(stateDao, configKey),
+        "lucky draw cost or pool configuration missing");
     P12EventRewardSupport.ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(clock.instant()).toString();
     LuckyDrawOutcome outcome =
@@ -133,6 +131,7 @@ public final class P12ConfiguredEventService {
                     connection, characterId, configKey, requestedCount, businessDay, nowMillis));
     overrides.put("EventId", eventId);
     overrides.put("RewardIndexes", P12EventRewardSupport.encodeU32Array(outcome.rewardIndexes()));
+    P12EventRewardBridge.markInventorySync(overrides, outcome.removedSlots());
     P12EventRewardSupport.applyStockSyncOverrides(
         overrides, outcome.changes(), outcome.goldUpdated());
   }
@@ -237,68 +236,129 @@ public final class P12ConfiguredEventService {
     require(
         P12EventConfigStore.isEventActiveInTx(connection, eventKey, nowMillis),
         "unregistered or inactive lucky draw event");
+    LuckyDrawConfig config = P12EventConfigStore.loadLuckyDrawConfigInTx(connection, eventKey);
+    require(config != null, "lucky draw cost or pool configuration missing");
     require(
         P12EventRewardSupport.hasFullInventorySchema(connection)
             && P12EventRewardSupport.hasStockCharacter(connection, characterId),
         "lucky draw reward inventory unavailable");
-    String usableItem =
-        P12EventRewardSupport.findFirstUsableItem(
-            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
-    require(!usableItem.isEmpty(), "lucky draw reward item missing in catalog");
+    validateLuckyDrawCatalogInTx(connection, config);
     int usedToday =
         P12EventRewardSupport.loadDailyPlayCount(connection, characterId, eventKey, businessDay);
     int remaining = Math.max(0, DEFAULT_LUCKY_DRAW_DAILY_LIMIT - usedToday);
     require(remaining > 0, "daily event limit reached");
-    int drawCount = Math.min(requestedCount, remaining);
+    require(requestedCount <= remaining, "daily event limit exceeded");
+    CostDeduction costDeduction =
+        deductLuckyDrawCostInTx(connection, characterId, config, requestedCount);
     require(
         P12EventRewardSupport.consumeDailyQuota(
             connection,
             characterId,
             eventKey,
             businessDay,
-            drawCount,
+            requestedCount,
             DEFAULT_LUCKY_DRAW_DAILY_LIMIT,
             nowMillis),
         "daily event limit reached");
-    P12EventRewardSupport.incrementProgress(connection, characterId, eventKey, drawCount, nowMillis);
-    return grantLuckyDrawEntries(connection, characterId, eventKey, usableItem, drawCount, nowMillis);
+    P12EventRewardSupport.incrementProgress(
+        connection, characterId, eventKey, requestedCount, nowMillis);
+    return grantLuckyDrawEntries(
+        connection, characterId, eventKey, config, requestedCount, costDeduction, nowMillis);
+  }
+
+  private void validateLuckyDrawCatalogInTx(Connection connection, LuckyDrawConfig config)
+      throws SQLException {
+    if (!config.costItemId().isEmpty()) {
+      P12EventRewardBridge.requireUsableItemInTx(connection, config.costItemId());
+    }
+    for (LuckyDrawPoolEntry entry : config.pool()) {
+      P12EventRewardBridge.requireUsableItemInTx(connection, entry.itemId());
+    }
+  }
+
+  private CostDeduction deductLuckyDrawCostInTx(
+      Connection connection, int characterId, LuckyDrawConfig config, int drawCount)
+      throws SQLException {
+    int totalItemQty;
+    long totalGoldCost;
+    try {
+      totalItemQty = Math.multiplyExact(config.costItemQty(), drawCount);
+      totalGoldCost = Math.multiplyExact(config.costGold(), (long) drawCount);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("lucky draw cost overflow");
+    }
+    List<P12StockSaveBridge.InventorySlotSync> removedSlots = List.of();
+    if (!config.costItemId().isEmpty() && totalItemQty > 0) {
+      removedSlots =
+          P12EventRewardSupport.consumeItemStrict(
+              connection, characterId, config.costItemId(), totalItemQty);
+    }
+    boolean goldDeducted = false;
+    if (totalGoldCost > 0L) {
+      goldDeducted = P12EventRewardSupport.deductGoldStrict(connection, characterId, totalGoldCost);
+    }
+    require(!removedSlots.isEmpty() || goldDeducted, "lucky draw requires positive cost deduction");
+    return new CostDeduction(removedSlots, goldDeducted);
   }
 
   private LuckyDrawOutcome grantLuckyDrawEntries(
       Connection connection,
       int characterId,
       String eventKey,
-      String itemId,
+      LuckyDrawConfig config,
       int drawCount,
+      CostDeduction costDeduction,
       long nowMillis)
       throws SQLException {
+    long totalWeight = config.totalWeight();
+    require(totalWeight > 0L, "lucky draw pool weight invalid");
     List<Integer> rewardIndexes = new ArrayList<>(drawCount);
     List<FeatureDb.InventoryChange> allChanges = new ArrayList<>();
-    int totalItems = 0;
+    Map<String, int[]> ledgerByItem = new LinkedHashMap<>();
     long totalGold = 0L;
     for (int i = 0; i < drawCount; i++) {
-      int poolSlot = ThreadLocalRandom.current().nextInt(LUCKY_DRAW_POOL.length);
-      RewardEntry entry = LUCKY_DRAW_POOL[poolSlot];
-      rewardIndexes.add(entry.index());
+      LuckyDrawPoolEntry entry = config.pickWeighted(ThreadLocalRandom.current().nextLong(totalWeight));
+      rewardIndexes.add(entry.slotIndex());
       allChanges.addAll(
-          P12EventRewardSupport.grantItemStrict(connection, characterId, itemId, entry.quantity()));
-      totalItems += entry.quantity();
-      totalGold += entry.gold();
+          P12EventRewardSupport.grantItemStrict(
+              connection, characterId, entry.itemId(), entry.quantity()));
+      int[] counts = ledgerByItem.computeIfAbsent(entry.itemId(), unused -> new int[2]);
+      counts[0] += 1;
+      counts[1] += entry.quantity();
+      totalGold = Math.addExact(totalGold, entry.gold());
     }
-    boolean goldUpdated =
+    boolean rewardGoldUpdated =
         P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, totalGold);
-    P12EventRewardSupport.insertRewardLedger(
-        connection,
-        characterId,
-        P12EventSessionService.OP_EVENT_LUCKY_DRAW,
-        eventKey,
-        0L,
-        drawCount,
-        itemId,
-        totalItems,
-        P12EventRewardSupport.STATUS_GRANTED,
-        nowMillis);
-    return new LuckyDrawOutcome(List.copyOf(rewardIndexes), List.copyOf(allChanges), goldUpdated);
+    writeLuckyDrawLedgerRows(connection, characterId, eventKey, ledgerByItem, nowMillis);
+    boolean goldUpdated = costDeduction.goldDeducted() || rewardGoldUpdated;
+    return new LuckyDrawOutcome(
+        List.copyOf(rewardIndexes),
+        List.copyOf(allChanges),
+        costDeduction.removedSlots(),
+        goldUpdated);
+  }
+
+  private void writeLuckyDrawLedgerRows(
+      Connection connection,
+      int characterId,
+      String eventKey,
+      Map<String, int[]> ledgerByItem,
+      long nowMillis)
+      throws SQLException {
+    for (Map.Entry<String, int[]> itemRow : ledgerByItem.entrySet()) {
+      int[] counts = itemRow.getValue();
+      P12EventRewardSupport.insertRewardLedger(
+          connection,
+          characterId,
+          P12EventSessionService.OP_EVENT_LUCKY_DRAW,
+          eventKey,
+          0L,
+          counts[0],
+          itemRow.getKey(),
+          counts[1],
+          P12EventRewardSupport.STATUS_GRANTED,
+          nowMillis);
+    }
   }
 
   private PresentOutcome executePresentReadyInTx(

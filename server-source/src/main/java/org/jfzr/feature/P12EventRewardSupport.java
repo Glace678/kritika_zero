@@ -222,6 +222,50 @@ final class P12EventRewardSupport {
         connection, ownerId, itemId, quantity, null, "event reward inventory rejected: full");
   }
 
+  static List<P12StockSaveBridge.InventorySlotSync> consumeItemStrict(
+      Connection connection, long ownerId, String itemId, int quantity) throws SQLException {
+    if (ownerId <= 0L || itemId == null || itemId.isBlank() || quantity <= 0) {
+      throw new BusinessRejectionException("invalid event item cost parameters");
+    }
+    P12EventRewardBridge.requireFullRewardSchemaInTx(connection);
+    try {
+      List<org.jfzr.data.dao.RewardInventory.Removed> removed =
+          org.jfzr.data.dao.RewardInventory.remove(connection, ownerId, itemId, quantity);
+      return P12EventRewardBridge.toRemovedSlots(removed);
+    } catch (SQLException sqlFailure) {
+      throw sqlFailure;
+    } catch (IllegalArgumentException insufficient) {
+      throw new BusinessRejectionException("insufficient event ticket item: " + itemId);
+    } catch (Exception failure) {
+      throw new BusinessRejectionException("event item cost deduction failed: " + failure.getMessage());
+    }
+  }
+
+  static boolean deductGoldStrict(Connection connection, int characterId, long goldCost)
+      throws SQLException {
+    if (goldCost <= 0L) {
+      throw new BusinessRejectionException("invalid nonpositive event gold cost: " + goldCost);
+    }
+    P12EventRewardBridge.requireStockCharacterInTx(connection, characterId);
+    if (TradeModels.columnExists(connection, "game_character", "dia")
+        && TradeModels.columnExists(connection, "game_character", "updated_at")) {
+      StockLedgerRows.adjustCharacterWallet(connection, characterId, -goldCost, 0L);
+      return true;
+    }
+    String sql =
+        "UPDATE game_character SET gold = gold - ? "
+            + "WHERE id = ? AND typeof(gold) = 'integer' AND gold >= ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, goldCost);
+      stmt.setInt(2, characterId);
+      stmt.setLong(3, goldCost);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("insufficient gold for event cost");
+      }
+      return true;
+    }
+  }
+
   static boolean grantGoldStrict(Connection connection, int characterId, long goldDelta)
       throws SQLException {
     return P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, goldDelta);
