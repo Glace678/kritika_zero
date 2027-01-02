@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP098",
+  "checkpoint": "CP099",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T15:50:30.957303+00:00",
+  "utc": "2027-01-02T16:12:51.791710+00:00",
   "parents": {
-    "kritika_zero": "0648deb37e50d9371a8fcc577cab97dc4df0ed5c",
-    "kritika123": "a79b34765077194c10e6453dbfc1355555b84470"
+    "kritika_zero": "9b7ec78b7f476347156ae3bde4a34bf7b27c5244",
+    "kritika123": "7a101269b278e5b435936a4eccd628509d0e78a1"
   },
   "previous_index": {
-    "server_commit": "0648deb37e50d9371a8fcc577cab97dc4df0ed5c",
+    "server_commit": "9b7ec78b7f476347156ae3bde4a34bf7b27c5244",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "683e344d2d58e402d77029a050f0982d86bd8e4361073a7b1abb69bd1432c37b"
+    "sha256": "d4d9055b3a1f2abce4756663728bc623456bc8330d0145c604bb75a2ac372846"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,12 +19,12 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Immutable ordinary party dungeon views with per-write invalidation; native owned motion and matched CPU raster quality measurements; independent manifests bind their actual source dependencies. Missing Vulkan SDK, natural M12 windows and normal tutorial shopping are distinguished.",
+  "scope": "Kirenos dual original reward tables, normal authorized tutorial/shop, strictly pinned owned Windows native optics, separate empty and ten-session retained memory. No change to main, user assets, permissions or original executables.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP098 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP099 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "0648deb37e50d9371a8fcc577cab97dc4df0ed5c",
+      "source_tree": "9b7ec78b7f476347156ae3bde4a34bf7b27c5244",
       "groups": {
         "main": {
           "files": 1993,
@@ -42,187 +42,300 @@
         }
       }
     },
-    "change_since_frozen_CP097": {
-      "main": 61,
-      "test": 27
+    "change_since_frozen_CP098": {
+      "main": 0,
+      "test": 0
     },
-    "Stage7_party_run_snapshots": {
-      "parent": "0648deb37e50d9371a8fcc577cab97dc4df0ed5c",
-      "normal_entry": {
-        "org.jfzr.party.PartyReconnectAndGraceRegression": {
-          "exit": 0,
-          "raw": "live-PartyReconnectAndGraceRegression.log",
-          "sha256": "4ea31aeb58354858ba47a4e0555aac5764244c1e6dd8d3664ccc0976f265dd66",
-          "reason": null
-        },
-        "org.jfzr.party.PartyReconcileAndLockRegression": {
-          "exit": 0,
-          "raw": "live-PartyReconcileAndLockRegression.log",
-          "sha256": "f23e1d2ddd91f49da46c1f5eb38f14634ab2ba92b6f4f24605aba4c6e6954a13",
-          "reason": null
-        },
-        "org.jfzr.party.PartyLifecycleObserverAndMazeRegression": {
-          "exit": 0,
-          "raw": "live-PartyLifecycleObserverAndMazeRegression.log",
-          "sha256": "b50b8eefe45ce75082ddaf934a849621baf067b0efe8bf66a2f6940493e6af6d",
-          "reason": null
-        },
-        "org.jfzr.party.PartyWireRegression": {
-          "exit": 0,
-          "raw": "live-PartyWireRegression.log",
-          "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8",
-          "reason": null
-        },
-        "PartyLimitsAndFrameBudgetRegression": {
-          "exit": 0,
-          "raw": "live-PartyLimitsAndFrameBudgetRegression.log",
-          "sha256": "92d1596ce97acf2c391592ab8826d02b4d50c39e073fbd5f9f69aaa3a021cdfd",
-          "reason": null
-        },
-        "PartyEnterWaitingAndDedupRegression": {
-          "exit": 0,
-          "raw": "live-PartyEnterWaitingAndDedupRegression.log",
-          "sha256": "74ad511e3b3bee0bf06c4871bdf164054df4fe43fb715e09aee7e50ffdd2608d",
-          "reason": null
-        }
-      },
-      "actual_mixed_smoke": {
-        "exit": 0,
-        "raw": "live-regular-run-view.log",
-        "sha256": "cc129f4191a26034d1adf6f722a1f1556db6d09c3b34da8993078f74ee14f2be"
-      },
-      "normal_jar": "f135a4a1665b45a0a3a87c546714dd86813af43b581e4307eca62b983c54dddd",
-      "median": {
-        "mixed": {
+    "M03_rank_season_rows": {
+      "status_at_cutoff": "not adopted: unchanged pre-existing full-suite failure",
+      "formally_closed_gate": false,
+      "last_observed_events": {},
+      "complete": false,
+      "accepted": null,
+      "cause": null,
+      "targeted_not_full": {
+        "begin": "2027-01-02T16:12:35.270247+00:00",
+        "complete": true,
+        "formal_adoption": false,
+        "reason": "Original full A and candidate full B both stop on the same existing DPS uplink assertion. Do not accept under the preregistered full-suite gate; do not modify authentication, self-reported DPS or test expectations. The repository-provided reward/weekly modes and direct candidate measurements below are scoped additional data, never a full pass.",
+        "current_production_files_changed": false,
+        "abi": "46cbc7cabfd5cd22df0669c904f2d6637b5b204d3fa8289dee662bd52e24e642",
+        "both_rank_outputs": "e401b6d1dc221f6fbe69dddb53c64def52d01b3a3981e8561da2c3bf6a0db6e9",
+        "rows_bytes": 117231,
+        "same_full_failure": "0x0492 reflects OP_UPDATE_DPS GLOBAL write",
+        "scoped": {
           "A": {
-            "elapsed_ms": 55.2432,
-            "allocated_bytes": 32829048
+            "--reward-payload": {
+              "exit": 0,
+              "raw": "A-scoped-reward-payload.log",
+              "sha": "732e75ee6d15a5b85ccc3d14b822e7b142f1d9581e8c3cdc9d97f1d7b806f5a8"
+            },
+            "--weekly-archive": {
+              "exit": 0,
+              "raw": "A-scoped-weekly-archive.log",
+              "sha": "c8adb36f7fe6f53b46f1d9abce645ac5b941a775b591836656fb4d965103bd92"
+            }
           },
           "B": {
-            "elapsed_ms": 35.4614,
-            "allocated_bytes": 8519256
+            "--reward-payload": {
+              "exit": 0,
+              "raw": "B-scoped-reward-payload.log",
+              "sha": "a4fc111f949e8859a61857b8744e6509868b3f7c5b3a0cfa142dffb1227011eb"
+            },
+            "--weekly-archive": {
+              "exit": 0,
+              "raw": "B-scoped-weekly-archive.log",
+              "sha": "3dea4fa3e8462e4ef80a3a646f3eb6d6f5fb2b470f286f6bafedcba747184cfa"
+            }
           }
         },
-        "hits": {
+        "pairs": [
+          {
+            "A": {
+              "sum": 269074579620,
+              "ms": 24.1577,
+              "allocated_B": 49369760,
+              "raw": {
+                "exit": 0,
+                "raw": "A-scoped-lookup1.log",
+                "sha": "8ecb665f73ea4a56b3a346408ca84f8627492f1892d6bdb9ddc08e95b005f505"
+              }
+            },
+            "B": {
+              "sum": 269074579620,
+              "ms": 23.6116,
+              "allocated_B": 49369760,
+              "raw": {
+                "exit": 0,
+                "raw": "B-scoped-lookup1.log",
+                "sha": "df690fa78eba7ba350dcbc7758ef62f9dc8e07385380fa29b738ad2168de2790"
+              }
+            }
+          },
+          {
+            "B": {
+              "sum": 269074579620,
+              "ms": 28.0913,
+              "allocated_B": 49369760,
+              "raw": {
+                "exit": 0,
+                "raw": "B-scoped-lookup2.log",
+                "sha": "556dd77111296237452219f0939aa288a2b0cab25173816753c3cd9d0046fe83"
+              }
+            },
+            "A": {
+              "sum": 269074579620,
+              "ms": 30.4815,
+              "allocated_B": 49369760,
+              "raw": {
+                "exit": 0,
+                "raw": "A-scoped-lookup2.log",
+                "sha": "5e80f1253a28077a041a453e9fa64fff0e817c644951212c5944b80478b31def"
+              }
+            }
+          },
+          {
+            "A": {
+              "sum": 269074579620,
+              "ms": 28.3081,
+              "allocated_B": 49369760,
+              "raw": {
+                "exit": 0,
+                "raw": "A-scoped-lookup3.log",
+                "sha": "ee762e6a904f0b3dc5a024b8e0bde5a8abcfa801db8764aba53ee7966e80a7c3"
+              }
+            },
+            "B": {
+              "sum": 269074579620,
+              "ms": 25.1351,
+              "allocated_B": 49369760,
+              "raw": {
+                "exit": 0,
+                "raw": "B-scoped-lookup3.log",
+                "sha": "c08d2c98162ca26f6de5698fe033f38366c6f953d9d7d008a2737bff8c896434"
+              }
+            }
+          }
+        ],
+        "end": "2027-01-02T16:12:41.790774+00:00",
+        "medians": {
           "A": {
-            "elapsed_ms": 53.7735,
-            "allocated_bytes": 32811608
+            "ms": 28.3081,
+            "allocated_B": 49369760
           },
           "B": {
-            "elapsed_ms": 50.0638,
-            "allocated_bytes": 29180864
+            "ms": 25.1351,
+            "allocated_B": 49369760
           }
         }
-      },
-      "scope": "Keep owned party run event snapshots immutable, in their original insertion order. Reuse only unchanged monster, vitals and drop views, rebuilding the particular view after its own real writes. Preserve the listener timing, locks, public nested packet-independent record types, rewards, monster HP, loot rules, disconnect and ordinary event order.",
-      "matrix_sha": "7143869f37631400e72367167138e92d283d071049076b308978cacaa60fdc50"
+      }
     },
-    "owned_ribbon_image_quality": {
-      "physical": {
-        "tools/zenith_vulkan_temporal/ribbon_history.py": [
-          519,
-          428
-        ],
-        "tools/zenith_vulkan_temporal/ribbon_quality.py": [
-          0,
-          137
-        ],
-        "tools/zenith_vulkan_temporal/audit_ribbon_history.py": [
-          239,
-          248
-        ],
-        "tools/zenith_vulkan_temporal/test_l166_ghosting_audit.py": [
-          206,
-          224
-        ]
-      },
-      "normal_entry": {
-        "test_l166_ghosting_audit.py": {
-          "exit": 0,
-          "log": "live-test_l166_ghosting_audit.log",
-          "sha": "02794721d97b0981139e1ae4898441d77752fb0b166f29e5c82c044feab987f7",
-          "ran": "Ran 8 tests in 5.565s",
-          "outcome": "OK"
+    "native_software_optics": {
+      "status_at_cutoff": "adopted",
+      "formally_closed_gate": false,
+      "owned_receipt": {
+        "complete": true,
+        "files": {
+          "tools/zenith_vulkan_temporal/run_ribbon_history.py": "3921b11c28e5bdee156af21f3c45ca7bd81c433403ce0d871b32bfbfcb4b9eab",
+          "tools/zenith_vulkan_temporal/ribbon_history.py": "1d69e89d058f0fe2b1dd286e82431566fedbf27e39cc69928104797f8e253ec8",
+          "tools/zenith_vulkan_temporal/audit_ribbon_history.py": "3b095533ca3ce47e5828bab8c0fc8ab8065e20fe582bb17435ffc3c351fddd2e",
+          "zenith/optics/egl32.py": "947a6a6347d518af44cc1d244e8220eda550dc40d9c2b3926de6a3e7d379ec6a",
+          "tools/zenith_vulkan_temporal/draw.cpp": "baf52f36174a3609ecc9872abc7670da6b99e0a32469bc8da72005a9468a7bb6",
+          "zenith/optics/temporal_pixels.hlsl": "9c7739b913e679765349f5d8ea76cf67e7f017b51273ae461e9df83afebc8e38",
+          "zenith/optics/temporal_math.hlsl": "996dd862a3387dae9380765645d2abb8264c55d59ef6b959161891266d4f91ad",
+          "zenith/optics/temporal_reference.py": "aa7561dfcfb6a07755022ea4560be4444ed1007c7f50ab312c9327f7e270f88e"
         },
-        "test_l166_pass_timer.py": {
-          "exit": 0,
-          "log": "live-test_l166_pass_timer.log",
-          "sha": "21414014728ddb9744b4eb7a1a0705e4d6e0f9494fd5a96e4b06b581eea065e7",
-          "ran": "Ran 11 tests in 0.929s",
-          "outcome": "OK"
+        "normal": "real three independent MinGW/SwiftShader Vulkan plus ANGLE D3D11 WARP GLES full captures; original gates unchanged",
+        "actual_source": "7a101269b278e5b435936a4eccd628509d0e78a1",
+        "candidate_and_live": [
+          [
+            "candidate-full-r3",
+            "7b8d58ed04aa58a80cbc02a002861523a9a28dc0050ea7612bbbee308118a8b2"
+          ],
+          [
+            "live-full-r3",
+            "d1ddae14c788683781da01e4677b2876592e769f824f307318089a3d92a68175"
+          ]
+        ],
+        "tools": {
+          "angle_egl": "2e603ae1ea5d8eb267dd4dac8f699521a4bdc295fdab068ce54b739ac4d7c9a6",
+          "angle_gles": "82bf37938f74d0209892d9e8d60a813e7867a49119285ee240ecad94d60127dd",
+          "cxx": "9c2577eacb115c305d7a1a0b10aa0b16d0b7b697824e151d190c62b21dd2eb8c",
+          "dxc": "b72f208e5df4d40c7eb52a241942f49f88dccc377af6701b4b575f80a8b1cc0c",
+          "icd": "32d83ff113fef532a9f97e0d2831f8656628ab1c99e9060f0332b1532839afd9",
+          "icd_library": "a346f0649a194fa6dbcb37ea6b586411d7a2b72552e53a057797997d24dda67d",
+          "vulkan_core": "f1f57a08d25dfa5c8b6527e956f696efe272d2dfe0b6fc39dfa05c8863be6f6e",
+          "vulkan_loader": "13fac1972a674651f5fd9f192bcc8e024ae9a76452eebd05a4de205a4352e6bb"
         },
-        "test_l166_bounds_resize.py": {
-          "exit": 1,
-          "log": "live-test_l166_bounds_resize.log",
-          "sha": "9eb00a6652b05854919a5b6f65f03729d6d3a2a7d4fe223f9ce6b656b0f64f34",
-          "ran": "Ran 6 tests in 0.177s",
-          "outcome": "FAILED (errors=1)"
+        "summary": {
+          "max_roi_clamping_violation_current": 0.0,
+          "min_exposed_psnr_current": 84.31334471592038,
+          "min_exposed_ssim_current": 0.999997159403251,
+          "worst_local_current": 7.266074132305649e-05,
+          "worst_local_gles": 7.266074132305649e-05
         },
-        "test_l166_cold_start_nan.py": {
-          "exit": 0,
-          "log": "live-test_l166_cold_start_nan.log",
-          "sha": "fd1cc81745cc52f888723c120c53a1e13fd02c433a370028515fd3bab56420b1",
-          "ran": "Ran 0 tests in 0.002s",
-          "outcome": "OK (skipped=1)"
-        }
-      },
-      "retained_three_paired_ms": {
-        "A": 2783.4775,
-        "B": 2099.0918
-      },
-      "scores_sha": "eabbadcc5aaaee109e54b5fb2119781e5be1a164e812b494bbc463222dbc87cd",
-      "native_dll_sha": "306a44e35796c81f4dfe2551fe308ae5ef5d00f31ed0fcb6fba6eee4492cdedf",
-      "three_native_cases": 3,
-      "original_standalone_manifest_files": 6,
-      "split_manifest_files": 7,
-      "normal_gpu_not_claimed": true,
-      "scope": "Compute the original YCoCg neighbourhood bounds once for each actually rendered frame within its own measurement. Preserve full-frame and strict ROI masks per mode, ordered frame histories and all numeric floors. Stop false green on NaN/Infinity tolerances, invalid motion footprint and nonfinite gate metrics. A/B only measured where inputs and reports (including altered/ghosting controls) agree. Do not call original JFZR. Native ribbon+CPU optical reference, independent receipt fixtures and software validation are not GPU frame performance. Recheck the standalone original and new reporter with the current offline reader. Its artifact manifest is derived from the measured source rather than from a receipt option.",
-      "matrix_sha": "c5904f766812c360967815f7217dbf9a6f9ac7a711e31b7b2e6a8a8b193eaec4",
-      "accepted_cpu_scope": true,
-      "true_device_validation": false,
-      "missing": "Native draw setup could not compile vulkan/vulkan_core.h; cold-start suite ran zero tests (one skipped). Real signed local Edge SwiftShader loader present; Windows Kits DXC does not provide SPIR-V code generation. No physical GPU claim."
+        "formal_phase23_gpu_or_G19": false,
+        "matrix_sha": "b18191b8f195c1f145e69053d5b91689fb36be03bd6fc3bc620db24ec96cd488"
+      }
     },
     "M12_new_ordinary_six_arm": {
       "source": "cp093-ten-session-snapshot/run.json",
-      "immutable_first_pair": "cp097-first-m12-pair.json",
-      "clock": "2027-01-02T15:50:25.118212+00:00",
-      "arms_started": [
-        [
-          "A",
-          1,
-          true,
-          10,
-          true
-        ],
-        [
-          "B",
-          1,
-          true,
-          10,
-          true
-        ],
-        [
-          "B",
-          2,
-          false,
-          10,
-          true
-        ]
-      ],
-      "all_six": false,
       "frozen_refs": {
         "A": "c76e293b7c4418ee9f28afb345869eede2877633",
         "B": "76a86553a589cf3f9d52f962dd2d6271896049ed"
       },
-      "empty_180_MiB_gate": "Not met by either completed first arm",
-      "normal_authorization": true,
-      "limitation": "Frozen CP092 candidate only. Do not clear M12 or conflate lifetime/old generation with total heap."
+      "all_complete": false,
+      "formal_M12": false,
+      "arms": [
+        {
+          "pair": 1,
+          "side": "A",
+          "begin": "2027-01-02T14:39:39.862476+00:00",
+          "end": "2027-01-02T15:06:32.493062+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 125.69140625,
+            "last_180s_max_MiB": 208.15234375,
+            "all_steady_le_180_MiB": false
+          },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 88.6171875,
+            "last_180s_max_MiB": 163.2421875,
+            "all_steady_le_180_MiB": true
+          },
+          "gc_diagnostic": {
+            "retained_live_KiB_per_min": 0.20786654530178444,
+            "old_gen_slope_KiB_per_min": null
+          },
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "unique_selected_by_server_log": 10,
+          "persisted_unique_roles": 10
+        },
+        {
+          "pair": 1,
+          "side": "B",
+          "begin": "2027-01-02T15:06:36.226727+00:00",
+          "end": "2027-01-02T15:33:28.801850+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 129.22265625,
+            "last_180s_max_MiB": 216.17578125,
+            "all_steady_le_180_MiB": false
+          },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 119.1875,
+            "last_180s_max_MiB": 170.33203125,
+            "all_steady_le_180_MiB": true
+          },
+          "gc_diagnostic": {
+            "retained_live_KiB_per_min": 0.23448520804776224,
+            "old_gen_slope_KiB_per_min": null
+          },
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "unique_selected_by_server_log": 10,
+          "persisted_unique_roles": 10
+        },
+        {
+          "pair": 2,
+          "side": "B",
+          "begin": "2027-01-02T15:33:39.501070+00:00",
+          "end": "2027-01-02T16:00:31.605554+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 143.3828125,
+            "last_180s_max_MiB": 235.54296875,
+            "all_steady_le_180_MiB": false
+          },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 152.1015625,
+            "last_180s_max_MiB": 166.625,
+            "all_steady_le_180_MiB": true
+          },
+          "gc_diagnostic": {
+            "retained_live_KiB_per_min": 0.10470913988891224,
+            "old_gen_slope_KiB_per_min": null
+          },
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "unique_selected_by_server_log": 10,
+          "persisted_unique_roles": 10
+        },
+        {
+          "pair": 2,
+          "side": "A",
+          "begin": "2027-01-02T16:00:37.153444+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 124.1640625,
+            "last_180s_max_MiB": 203.96484375,
+            "all_steady_le_180_MiB": false
+          }
+        }
+      ],
+      "important": "One natural sample over 180 MiB already fails a strict window; later jcmd is separate. Non-generational old-gen slope is null."
     },
-    "Stage7_authenticated_tutorial_and_pet_shop": {
-      "source": "cp098-ordinary-tutorial-and-shop/result.json",
-      "complete_at_cutoff": false,
-      "ordinary_events_at_cutoff": 0,
-      "no_transaction_claim": true
+    "Stage7_auth_tutorial_and_pet_shop": {
+      "normal_jar": "cp097-party-read/live-release/server.jar",
+      "scope": "Only normal registered disposable account, full static SQLite/real resource tree, 127.0.0.1, own user-created role. The correct catalog token is explicitly provisioned before the test while disconnected; no shop or permission is seeded. No real customer balances or sessions. This run must legally finish the opening dungeon and re-enter town through the registered first-party journey; no scene or visibility gates are modified or skipped. If the ordinary role cannot reach a pet vendor, the sale remains unverified.",
+      "started": "2027-01-02T15:37:45.080951+00:00",
+      "last_stage": "new ordinary role selected; server requires its opening tutorial before town",
+      "complete": false,
+      "stopped_on": "AssertionError: normal hit did not reduce HP",
+      "observed_shop_response": null,
+      "same_snapshot_as_last_observed": true,
+      "event_count": 5
     },
     "M12_existing_six_arm": {
       "medians_MiB": {
@@ -249,25 +362,25 @@
     },
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
-    "limitations": "Domain fixtures are not an authenticated instance finish. Native motion DLL + CPU raster scores and mock-timer unit checks do not establish Vulkan GPU rendering. Six-arm M12 is incomplete, and neither a real pet transaction nor a PR or final gate is asserted from the early receipts.",
+    "limitations": "Data cleanup keeps both different expected payout contracts. A real positive partial optical frame is not full evaluated WARP/Vulkan output and no CPU software run equals discrete GPU or original client. Newly captured natural RSS trial belongs to frozen CP092, not this checkpoint.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "0648deb37e50d9371a8fcc577cab97dc4df0ed5c",
+          "sha": "9b7ec78b7f476347156ae3bde4a34bf7b27c5244",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP097.bundle",
-          "bundle_sha256": "d4db8c9eccde02ff4b76295a0a68a296e825de61fd9a3537cb0ddec7a5a2159e",
-          "remote_readback_at": "2027-01-02T15:42:25.230484+00:00"
+          "bundle": "kritika_zero-CP098.bundle",
+          "bundle_sha256": "7f7ed4409f8d3e775fb2749d903bbc50de8cf95893f42c9ccef20129f360bf89",
+          "remote_readback_at": "2027-01-02T15:50:50.931770+00:00"
         },
         "kritika123": {
-          "sha": "a79b34765077194c10e6453dbfc1355555b84470",
+          "sha": "7a101269b278e5b435936a4eccd628509d0e78a1",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP097.bundle",
-          "bundle_sha256": "de870355ee248293e418eadd0667d61f01d1d1a57b7bd9461b19340f54073ea3",
-          "remote_readback_at": "2027-01-02T15:42:33.074595+00:00"
+          "bundle": "kritika123-CP098.bundle",
+          "bundle_sha256": "b5c1305d56271e024a31637158dccd0525e2cb6551237330931c5f8d47eace8b",
+          "remote_readback_at": "2027-01-02T15:50:48.198917+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP098\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP099\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -343,405 +456,381 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP097"
+      "last_fully_verified_parent_checkpoint": "CP098"
     }
   },
   "receipts": {
-    "checkpoints/CP097/kritika123-exact-status.json": {
+    "checkpoints/CP098/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "4f85018dac1a866e9e4d81faeef3e4d0db9f33a6231342939a435af52d13d5ed"
+      "sha256": "24644c4a36b6600d5abc9f22bb4c37ae2abac0a02d39b61c8918c4670a50b70b"
     },
-    "checkpoints/CP097/kritika_zero-exact-status.json": {
+    "checkpoints/CP098/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "8328ad72966356651b08fca48a5c6f4d6edcbbb38b32508e07c2b38ce808c0b3"
-    },
-    "cp093-ten-session-snapshot/fixtures.py": {
-      "bytes": 2765,
-      "sha256": "d638cd035f2958c544dc2059dbeea43d4c1dccfe96a84440eacc51b61f8ca6f6"
-    },
-    "cp093-ten-session-snapshot/measure.py": {
-      "bytes": 11651,
-      "sha256": "ad9b2a972bdf22341a23e955a783627864a2fb451212d1a1e0971df6f04f0e04"
+      "sha256": "493b52030127e7d271260d6f6d95c2fcb32b7f63de87abaa34cbb13d0787f479"
     },
     "cp097-first-m12-pair.json": {
       "bytes": 51046,
       "sha256": "7ec634a1a5207fd8d93e48267b870f037004cc98c4167b148691634a00bcd2ce"
     },
-    "cp097-ribbon-metrics/1A-timed-same-frames-nativeenv.log": {
-      "bytes": 94,
-      "sha256": "43f35781c85d80fc5d457a648d38c8788e18acf57d1c3ae659677de11df96fd1"
-    },
-    "cp097-ribbon-metrics/1B-timed-same-frames-nativeenv.log": {
-      "bytes": 94,
-      "sha256": "c9212d5b50e52261518dc6c67a2df273bbd14418872cb595695d9d909b46762d"
-    },
-    "cp097-ribbon-metrics/2A-timed-same-frames-nativeenv.log": {
-      "bytes": 94,
-      "sha256": "63e6e309c8fbef226d77abce16c7ffcb9f97ccae0895d1f3339336bba8f7f392"
-    },
-    "cp097-ribbon-metrics/2B-timed-same-frames-nativeenv.log": {
-      "bytes": 94,
-      "sha256": "6dc9e3cfbb7e256e9a69bc02fa70c840ed6e4abb2f1b765c9a6591e496b0d3b7"
-    },
-    "cp097-ribbon-metrics/3A-timed-same-frames-nativeenv.log": {
-      "bytes": 94,
-      "sha256": "9ab5f3af4b80fab3668d292d23209c7656a6535f2cacd02fdb26717ae4b4fb8b"
-    },
-    "cp097-ribbon-metrics/3B-timed-same-frames-nativeenv.log": {
-      "bytes": 94,
-      "sha256": "c2996816855f756e4774ef7a1aaeed404846eb9113ece6234c9b7bab94775854"
-    },
-    "cp097-ribbon-metrics/A-observation-boundaries-nativeenv.log": {
-      "bytes": 596,
-      "sha256": "c060170bd278cd66145a7a3b30b45c7007997ab0c7cfbd20846956891d77281b"
-    },
-    "cp097-ribbon-metrics/B-observation-boundaries-nativeenv.log": {
-      "bytes": 421,
-      "sha256": "87f7fd6db1206378b4b97e858763888743be9a2237feb52c3968e4550a1f493c"
-    },
-    "cp097-ribbon-metrics/cached-numpy.json": {
-      "bytes": 527,
-      "sha256": "94eb772fc8fcdd2ef00621862b54e2701b66af0e36c7005e2404eace3e3e4cda"
-    },
-    "cp097-ribbon-metrics/capture-real-native-raster-nativeenv.log": {
-      "bytes": 11,
-      "sha256": "524c5f3a3d504b80e1a7c0de781c1e8bb7961e7d75183a894eca0094ffee7185"
-    },
-    "cp097-ribbon-metrics/captures.json": {
-      "bytes": 3424,
-      "sha256": "2fd3c40d8f7b195045ba0180935e1396e46d63a40420b02cdcc1e9a99e79db24"
-    },
-    "cp097-ribbon-metrics/local-validated-dependencies.py": {
-      "bytes": 324,
-      "sha256": "deaddb6a94599a418a3ac2d8a1aca46a2a62fad0485e172e2162ab8ca04341e7"
-    },
-    "cp097-ribbon-metrics/matrix.json": {
-      "bytes": 7392,
-      "sha256": "467f380d81f96dba2bef182ac9f114db2fbf9dc1a2fb3996de0c5b55b63b29ae"
-    },
-    "cp097-ribbon-metrics/measure-real-motion.py": {
-      "bytes": 4108,
-      "sha256": "562f5eb057863418cd0ebd909d7bbbe31941e2c11f111fbfa20ef8414306bf27"
-    },
-    "cp097-ribbon-metrics/motion.dll": {
-      "bytes": 510810,
-      "sha256": "306a44e35796c81f4dfe2551fe308ae5ef5d00f31ed0fcb6fba6eee4492cdedf"
-    },
-    "cp097-ribbon-metrics/native-Win-motion-build.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp097-ribbon-metrics/native-cpu-case-0.npz": {
-      "bytes": 3215080,
-      "sha256": "8f67348982ad7a47ab81ede3db007e9b4da98329de1adc7394dc1d46ebaccfb4"
-    },
-    "cp097-ribbon-metrics/native-cpu-case-1.npz": {
-      "bytes": 3215080,
-      "sha256": "52af4f56caf47ff65b526d78c48c53fa769599b805fb098fdccea753af59a4d2"
-    },
-    "cp097-ribbon-metrics/native-cpu-case-2.npz": {
-      "bytes": 3215080,
-      "sha256": "9c1886d1b0448897c37bcaba22a97fa3801d503dded101db9b0527d173748ac4"
-    },
-    "cp097-ribbon-metrics/plan.json": {
-      "bytes": 1769,
-      "sha256": "9a9b44c939754f96da3707296d3d9328b35615e9367234248d0d88696de57a86"
-    },
-    "cp097-ribbon-metrics/verify-with-win-motion.py": {
-      "bytes": 6035,
-      "sha256": "8f19491b54ac7d776e862308170166e0382eb901bcab0f017e0004d72e810ec3"
-    },
-    "cp098-dungeon-snapshots/1A-hits.log": {
-      "bytes": 84,
-      "sha256": "e38ca67164865b3bf26a50edc8cd4b414d8d471fe5f580045b12951b570da336"
-    },
-    "cp098-dungeon-snapshots/1A-mixed.log": {
-      "bytes": 88,
-      "sha256": "bb2df90dec50ddeb794dd95999cbd037fb4a9aff73be81f28b415801d2e7cdc0"
-    },
-    "cp098-dungeon-snapshots/1B-hits.log": {
-      "bytes": 84,
-      "sha256": "7f80153f4b070fe3ae7b516226600a4ab84e6e4296c44e4d7b9778500b1561b6"
-    },
-    "cp098-dungeon-snapshots/1B-mixed.log": {
-      "bytes": 87,
-      "sha256": "2860630f3fa0d28f9d745f852e46204b223b74af28a243d8e284c0c956fe6e71"
-    },
-    "cp098-dungeon-snapshots/2A-hits.log": {
-      "bytes": 84,
-      "sha256": "7b7e1960b5b5161b5ed999eddb03be81575ec1795f47f45008d4fccd1faa2a0c"
-    },
-    "cp098-dungeon-snapshots/2A-mixed.log": {
-      "bytes": 88,
-      "sha256": "aef72a7fbb4e7bea164f70c60baddbdb3c091b2bf51fc65cb15fe2c9774f546e"
-    },
-    "cp098-dungeon-snapshots/2B-hits.log": {
-      "bytes": 84,
-      "sha256": "8a35fa7a1f8cfdde5b3f3a1b349b0a5061aeceeebe1c53e503bcb2a392fcdb19"
-    },
-    "cp098-dungeon-snapshots/2B-mixed.log": {
-      "bytes": 87,
-      "sha256": "f4850a4face69d9d46ccf1be132ed5e35bd7f53edeb3c1bf59c1c5c0443bae58"
-    },
-    "cp098-dungeon-snapshots/3A-hits.log": {
-      "bytes": 84,
-      "sha256": "617df7e2b7f593e66f534b52d8317b408185f5ad7d6595d16f12b80f832076f7"
-    },
-    "cp098-dungeon-snapshots/3A-mixed.log": {
-      "bytes": 88,
-      "sha256": "1c550edb303eaa78d1997a8ce69b098067f9fd73304e4c2f516d4a9e62c6f699"
-    },
-    "cp098-dungeon-snapshots/3B-hits.log": {
-      "bytes": 84,
-      "sha256": "ffa28849675649efb38c3b46a4dd5c7f2fd274639df437b6978e2fd01ba26d0c"
-    },
-    "cp098-dungeon-snapshots/3B-mixed.log": {
-      "bytes": 87,
-      "sha256": "42f03c1222520b3b10ca7bb29b26e52227e165e42be7608291bec5f0356821cf"
-    },
-    "cp098-dungeon-snapshots/A-PartyEnterWaitingAndDedupRegression.log": {
-      "bytes": 8528,
-      "sha256": "bc8ae19a73697a1c413971cf82a03418185820e4421b9e9ee00a435c3cf68a0d"
-    },
-    "cp098-dungeon-snapshots/A-PartyLifecycleObserverAndMazeRegression.log": {
-      "bytes": 4357,
-      "sha256": "a759920e84b5c4d180fcac3c1158216f363c3c5591224e61b0b78c55f778a99b"
-    },
-    "cp098-dungeon-snapshots/A-PartyLimitsAndFrameBudgetRegression.log": {
-      "bytes": 34215,
-      "sha256": "c5c7169a2da0cab55bf3bd2b94bbd8e44db15a6f8b0cef0f7d0d98cd76f4ea96"
-    },
-    "cp098-dungeon-snapshots/A-PartyReconcileAndLockRegression.log": {
-      "bytes": 10347,
-      "sha256": "852a78137d1f812820d5143831d4712de9e32aa7e2f5ca3f7e9646da6962776e"
-    },
-    "cp098-dungeon-snapshots/A-PartyReconnectAndGraceRegression.log": {
-      "bytes": 5245,
-      "sha256": "c6ecda3f8ee1290cfd8749f678c379985965f5b48b3e3876b052c0a8db014df3"
-    },
-    "cp098-dungeon-snapshots/A-PartyWireRegression.log": {
-      "bytes": 87,
-      "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8"
-    },
-    "cp098-dungeon-snapshots/B-PartyEnterWaitingAndDedupRegression.log": {
-      "bytes": 8528,
-      "sha256": "286d1dd6d8f00b336369a9f001ca58a8eb980f5789cec3983c15c542021d724a"
-    },
-    "cp098-dungeon-snapshots/B-PartyLifecycleObserverAndMazeRegression.log": {
-      "bytes": 4357,
-      "sha256": "4be9bd2ba3d19351344a3c3e908a5e50f5d179217fcf9f4ad79c8b2467729d0e"
-    },
-    "cp098-dungeon-snapshots/B-PartyLimitsAndFrameBudgetRegression.log": {
-      "bytes": 34215,
-      "sha256": "7833c798f4b2d075d2a73dc311d87de87d0757048a66075f0aec9aecb0050244"
-    },
-    "cp098-dungeon-snapshots/B-PartyReconcileAndLockRegression.log": {
-      "bytes": 10347,
-      "sha256": "fca40db893d6914c5f2ec9eb97956b8f8164778d3552d019be306cfa5f335bc9"
-    },
-    "cp098-dungeon-snapshots/B-PartyReconnectAndGraceRegression.log": {
-      "bytes": 5245,
-      "sha256": "e0f3f794997679d295c531589a8e0af88ace502d35c1aacd8f9c5009166a09c3"
-    },
-    "cp098-dungeon-snapshots/B-PartyWireRegression.log": {
-      "bytes": 87,
-      "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8"
-    },
-    "cp098-dungeon-snapshots/DungeonViews.java": {
-      "bytes": 4382,
-      "sha256": "c49d3727c2923f22f4a553c2157d62f4d4d9eb0b229f6c5c45b75ae5dd32ec0c"
-    },
-    "cp098-dungeon-snapshots/build.json": {
-      "bytes": 1386,
-      "sha256": "d36314ca584f3e8af1872b2c1e0e59b10a326261204a25a8579ae299a46cc340"
-    },
-    "cp098-dungeon-snapshots/build.py": {
-      "bytes": 2570,
-      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
-    },
-    "cp098-dungeon-snapshots/decision.json": {
-      "bytes": 3520,
-      "sha256": "94a9171d3b70ca833b502551985a8c2c15c6398cc3f74d215568348e07487687"
-    },
-    "cp098-dungeon-snapshots/javac-A.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp098-dungeon-snapshots/javac-B.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp098-dungeon-snapshots/live-PartyEnterWaitingAndDedupRegression.log": {
-      "bytes": 8528,
-      "sha256": "74ad511e3b3bee0bf06c4871bdf164054df4fe43fb715e09aee7e50ffdd2608d"
-    },
-    "cp098-dungeon-snapshots/live-PartyLifecycleObserverAndMazeRegression.log": {
-      "bytes": 4356,
-      "sha256": "b50b8eefe45ce75082ddaf934a849621baf067b0efe8bf66a2f6940493e6af6d"
-    },
-    "cp098-dungeon-snapshots/live-PartyLimitsAndFrameBudgetRegression.log": {
-      "bytes": 34215,
-      "sha256": "92d1596ce97acf2c391592ab8826d02b4d50c39e073fbd5f9f69aaa3a021cdfd"
-    },
-    "cp098-dungeon-snapshots/live-PartyReconcileAndLockRegression.log": {
-      "bytes": 10347,
-      "sha256": "f23e1d2ddd91f49da46c1f5eb38f14634ab2ba92b6f4f24605aba4c6e6954a13"
-    },
-    "cp098-dungeon-snapshots/live-PartyReconnectAndGraceRegression.log": {
-      "bytes": 5245,
-      "sha256": "4ea31aeb58354858ba47a4e0555aac5764244c1e6dd8d3664ccc0976f265dd66"
-    },
-    "cp098-dungeon-snapshots/live-PartyWireRegression.log": {
-      "bytes": 87,
-      "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8"
-    },
-    "cp098-dungeon-snapshots/live-diff-check.log": {
-      "bytes": 488,
-      "sha256": "0315ea26e899c981ec6e35f3f6ed7e8be6ae2b0e65020a4b21a10c2866f7c370"
-    },
-    "cp098-dungeon-snapshots/live-normal-rebuild.log": {
-      "bytes": 117,
-      "sha256": "e2a1285d324bf603d2f86ebd434ff54d96916598f97312d106b0ad8d7fdb9580"
-    },
-    "cp098-dungeon-snapshots/live-regular-run-view.log": {
-      "bytes": 87,
-      "sha256": "cc129f4191a26034d1adf6f722a1f1556db6d09c3b34da8993078f74ee14f2be"
-    },
-    "cp098-dungeon-snapshots/matrix.json": {
-      "bytes": 9886,
-      "sha256": "7143869f37631400e72367167138e92d283d071049076b308978cacaa60fdc50"
-    },
-    "cp098-dungeon-snapshots/normal-build.log": {
-      "bytes": 152,
-      "sha256": "07381c5dab0229fe2ede558239901470581ef89cbaed4e3841fcb0a5a6485d36"
-    },
-    "cp098-dungeon-snapshots/plan.json": {
-      "bytes": 2135,
-      "sha256": "23a2988cd2c0c0805322f74b6753bb1fc92d35fa24d9f1113e7171394e89e1c1"
-    },
-    "cp098-dungeon-snapshots/prepare.py": {
-      "bytes": 8931,
-      "sha256": "461a8b03a057c1c1fae476f61dabefa9f5495457d806ff8f96ffff4ff03ddb39"
-    },
-    "cp098-dungeon-snapshots/production-plan.json": {
-      "bytes": 2205,
-      "sha256": "b9c98b00aa5d3d34f210754d43f3d0a0d5087ea76b5ec0a45b662e799f5422cd"
-    },
-    "cp098-dungeon-snapshots/verify.py": {
-      "bytes": 6327,
-      "sha256": "2e7b4b2ab9d2389ad0aa57582b5c76c62ceccb6e22eeb4383bbd3bbb52ad7333"
-    },
-    "cp098-freeze-inputs.json": {
-      "bytes": 13583,
-      "sha256": "dbdd4a75525f93c1210814a41dba530bbaa0fb924bc697ca35d517ecf409f514"
-    },
-    "cp098-native-optics-preflight/available.json": {
-      "bytes": 1449,
-      "sha256": "d396310d40dc31a7d7c275088be1dd1d8867962a74eea31c096272f242e1f86c"
-    },
-    "cp098-native-optics-preflight/real-dxc.log": {
-      "bytes": 93,
-      "sha256": "b140d0e62d094626668788c475548646044343f6a2d5ffb15ac7c56ecb8611c5"
-    },
-    "cp098-ordinary-tutorial-and-shop/run.py": {
-      "bytes": 8566,
-      "sha256": "dadbf0d7e9ba7e2d34633e82203c355d5a1d117ea72b3d40459102cb129f8e63"
-    },
-    "cp098-owned-sloc/current.json": {
+    "cp098-ordinary-tutorial-and-shop/result.json": {
+      "bytes": 2438,
+      "sha256": "bab1eeec8579029b424211a7b9d1a743b7c5cfd41a63d4b1873e525069fadfef"
+    },
+    "cp099-freeze-inputs.json": {
+      "bytes": 17490,
+      "sha256": "6dc065eea4f20e58e4b4aa2ad1608d9383abc6071a05a46d8606a2673ab41ea4"
+    },
+    "cp099-m12-second-candidate-arm.json": {
+      "bytes": 24041,
+      "sha256": "49ea9e35b7e3697f16880f98e50cdf22b483d4c2d8613c14894bededaa04f46f"
+    },
+    "cp099-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "cdd64d0837a59d5ed1aad3dc54e4063ee2e5eae11832f71bef821a14095701e2"
+      "sha256": "40e5bc95848038408e0d1dd52605f323b33450a46c4537e075c5af67203c3e30"
     },
-    "cp098-owned-sloc/run.py": {
+    "cp099-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "77aad6e7c80428523e15cc016477fc77017b8c48cb6ea0433c533cece7b26d62"
+      "sha256": "07c5315619e7efd1e62102b53cc95557fd93799c478906688880f65cca43a44f"
     },
-    "cp098-ribbon-entry/A-test_l166_bounds_resize.log": {
-      "bytes": 881,
-      "sha256": "596c0b5f930ae5746aba2459fc855c1cd791fe58f3d04a074898326c1c774b5d"
+    "cp099-owned-vulkan/acquire.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp098-ribbon-entry/A-test_l166_cold_start_nan.log": {
-      "bytes": 116,
-      "sha256": "fd1cc81745cc52f888723c120c53a1e13fd02c433a370028515fd3bab56420b1"
+    "cp099-owned-vulkan/acquire.py": {
+      "bytes": 4044,
+      "sha256": "416a6f04c72a9aab8cdada828d7e6c242841a42c6e92d7b6759cfa5b9b6b56bc"
     },
-    "cp098-ribbon-entry/A-test_l166_ghosting_audit.log": {
-      "bytes": 110,
-      "sha256": "ea7ad8f4e9dc4e4c6bf4115315066019a6d7a977b7f402e8cd128fed602776c0"
+    "cp099-owned-vulkan/actual-software-egl-context.log": {
+      "bytes": 202,
+      "sha256": "624459377db2fbe42e52a1238d2e5cc94b4e9175ad338254bb6e4ec74a53c697"
     },
-    "cp098-ribbon-entry/A-test_l166_pass_timer.log": {
-      "bytes": 115,
-      "sha256": "7ff1d0b4acda7bf34f1630b43ed8c3c053588018661338ceac995d1b80fd8abe"
+    "cp099-owned-vulkan/candidate-full-r2/receipts/fixed-case-0/raw.npz": {
+      "bytes": 40813,
+      "sha256": "bc8ed2d78608628797866fb876188e8525e76587b354aaab9e382a88ac365fda"
     },
-    "cp098-ribbon-entry/A-through-new-reader.log": {
-      "bytes": 186,
-      "sha256": "42e011215463c4d21b888b70885118d9bc15dc60d4f9300266b9d0c347110f92"
+    "cp099-owned-vulkan/candidate-full-r2/receipts/fixed-case-0/receipt.json": {
+      "bytes": 24063,
+      "sha256": "4a821cda503488110a6305ea0dc258144812082b9855cad57c6e39cd3c8b4d9d"
     },
-    "cp098-ribbon-entry/B-test_l166_bounds_resize.log": {
-      "bytes": 881,
-      "sha256": "9eff2cc86ebedd8f774452f76c26af74d46bc0c27990d3a0135f2000890d03fa"
+    "cp099-owned-vulkan/candidate-full-r2/receipts/fixed-case-1/raw.npz": {
+      "bytes": 43448,
+      "sha256": "974981be5a143f2e330efc38c4ccbd1d5339d62d081a68ea1866aa88ed4a9c70"
     },
-    "cp098-ribbon-entry/B-test_l166_cold_start_nan.log": {
-      "bytes": 116,
-      "sha256": "fd1cc81745cc52f888723c120c53a1e13fd02c433a370028515fd3bab56420b1"
+    "cp099-owned-vulkan/candidate-full-r2/receipts/fixed-case-1/receipt.json": {
+      "bytes": 24013,
+      "sha256": "ed3e3eb92bc253a6eaeb2375fda7714e2db0af60a3182180834e100123406c56"
     },
-    "cp098-ribbon-entry/B-test_l166_ghosting_audit.log": {
-      "bytes": 111,
-      "sha256": "e09a123fe6ef222531b577255d28a6c225e1bea39b39af235f745b99df87bfac"
+    "cp099-owned-vulkan/candidate-full-r2/receipts/fixed-case-2/raw.npz": {
+      "bytes": 49563,
+      "sha256": "feb90eafa6622cfb548dbaf658950963fd0e8f4d8101177bebfc3ba8cf19e1ad"
     },
-    "cp098-ribbon-entry/B-test_l166_pass_timer.log": {
-      "bytes": 115,
-      "sha256": "94bd6cba595d9217e81fc9e3d65efaafd2a5e6ed6c7c53d158c71b3c003def3f"
+    "cp099-owned-vulkan/candidate-full-r2/receipts/fixed-case-2/receipt.json": {
+      "bytes": 24084,
+      "sha256": "da519c891c71ab421a0c1dc55bdb33f1bbc2792955f7841fe85d1f73cb560d1e"
     },
-    "cp098-ribbon-entry/B-through-new-reader.log": {
+    "cp099-owned-vulkan/candidate-full-r3/independent.json": {
+      "bytes": 4929,
+      "sha256": "7b8d58ed04aa58a80cbc02a002861523a9a28dc0050ea7612bbbee308118a8b2"
+    },
+    "cp099-owned-vulkan/candidate-full-r3/receipts/fixed-case-0/raw.npz": {
+      "bytes": 40838,
+      "sha256": "6c89c510a8ad5684113c0d9b3a052014e48db2e0fad38048bed5de93e0b6c474"
+    },
+    "cp099-owned-vulkan/candidate-full-r3/receipts/fixed-case-0/receipt.json": {
+      "bytes": 24055,
+      "sha256": "acb4a8cc5b118bee58a57e49045fff145c30cc2590aed2a7f1dab5c27e874390"
+    },
+    "cp099-owned-vulkan/candidate-full-r3/receipts/fixed-case-1/raw.npz": {
+      "bytes": 43411,
+      "sha256": "5b13da0a2b2feaf36897507f2010feee97d54c2ec37a2c0d4e9664e48568b61d"
+    },
+    "cp099-owned-vulkan/candidate-full-r3/receipts/fixed-case-1/receipt.json": {
+      "bytes": 24002,
+      "sha256": "04a9a7bb4ef5c90a694b802370c07662ae49c16454ee115a5bfc34b51f5a2724"
+    },
+    "cp099-owned-vulkan/candidate-full-r3/receipts/fixed-case-2/raw.npz": {
+      "bytes": 49597,
+      "sha256": "9e29ed6a9ad427b8f9616cc3bf9debb4ef6dbcfae31b63f80b7bb108eebe59aa"
+    },
+    "cp099-owned-vulkan/candidate-full-r3/receipts/fixed-case-2/receipt.json": {
+      "bytes": 24066,
+      "sha256": "0e4c0c280e090bf059fe1fbaa30acc83178cd4a651bb11bca7ae32488e36101b"
+    },
+    "cp099-owned-vulkan/candidate-real-owned-entry.log": {
+      "bytes": 1305,
+      "sha256": "bda0775e909a2f393a97f6f43ed472b34cc3e48d91d573702ffbcebbf01bef67"
+    },
+    "cp099-owned-vulkan/decision.json": {
+      "bytes": 2517,
+      "sha256": "8250a8fa72f6af9dc8b787fe626959ba20a6c58ace7c6a148b6d60840d4a5209"
+    },
+    "cp099-owned-vulkan/installed-graphics-deps.json": {
+      "bytes": 1270,
+      "sha256": "70f111538834c393948c97e2263922bc713bc5ac27f129a697055a53ff8d1458"
+    },
+    "cp099-owned-vulkan/live-full-r3/independent.json": {
+      "bytes": 4929,
+      "sha256": "d1ddae14c788683781da01e4677b2876592e769f824f307318089a3d92a68175"
+    },
+    "cp099-owned-vulkan/live-full-r3/receipts/fixed-case-0/raw.npz": {
+      "bytes": 40838,
+      "sha256": "6c89c510a8ad5684113c0d9b3a052014e48db2e0fad38048bed5de93e0b6c474"
+    },
+    "cp099-owned-vulkan/live-full-r3/receipts/fixed-case-0/receipt.json": {
+      "bytes": 24030,
+      "sha256": "c502c068dd8e135b565c436c4b33ec678d77b7e1bc0a6dd2cffb00c34db0eb46"
+    },
+    "cp099-owned-vulkan/live-full-r3/receipts/fixed-case-1/raw.npz": {
+      "bytes": 43411,
+      "sha256": "5b13da0a2b2feaf36897507f2010feee97d54c2ec37a2c0d4e9664e48568b61d"
+    },
+    "cp099-owned-vulkan/live-full-r3/receipts/fixed-case-1/receipt.json": {
+      "bytes": 23977,
+      "sha256": "79b2301fd3447c31dc33806390173916eaf7246936beb8802b9fdd9600b7871c"
+    },
+    "cp099-owned-vulkan/live-full-r3/receipts/fixed-case-2/raw.npz": {
+      "bytes": 49597,
+      "sha256": "9e29ed6a9ad427b8f9616cc3bf9debb4ef6dbcfae31b63f80b7bb108eebe59aa"
+    },
+    "cp099-owned-vulkan/live-full-r3/receipts/fixed-case-2/receipt.json": {
+      "bytes": 24041,
+      "sha256": "31622d76a51a2a37e9503ddd82c8bb6d932c663527844bf3acdc6bfce20d917b"
+    },
+    "cp099-owned-vulkan/matrix-r2.json": {
+      "bytes": 1589,
+      "sha256": "9a3fa33df53841ae0a63a86a1583e6a073c4c06fac2a3b15ae16c8139628d165"
+    },
+    "cp099-owned-vulkan/matrix-r3.json": {
+      "bytes": 4318,
+      "sha256": "b18191b8f195c1f145e69053d5b91689fb36be03bd6fc3bc620db24ec96cd488"
+    },
+    "cp099-owned-vulkan/matrix.json": {
+      "bytes": 1580,
+      "sha256": "223ad6dee83f7fba61caba47ae1d79ab25f7e0d837b063f4fa3ea972e393902c"
+    },
+    "cp099-owned-vulkan/parity-r3.py": {
+      "bytes": 3621,
+      "sha256": "05e1c5394a7c5b7ad32d0e202d46319c089a86b8203e5747407a0a7a950629c9"
+    },
+    "cp099-owned-vulkan/plan-r2.json": {
+      "bytes": 1740,
+      "sha256": "f8929b1d654d94063f5b218330dd9898d8487b9dcdbd69b83d9537736a6aa636"
+    },
+    "cp099-owned-vulkan/plan-r3.json": {
+      "bytes": 2702,
+      "sha256": "11fdc9f5e868121ce58818fbba7a5611fceb119e50c129cf0b5be1da695761ea"
+    },
+    "cp099-owned-vulkan/plan.json": {
+      "bytes": 1331,
+      "sha256": "8b309681a7c99a107aca9696738475c75504430fed73ca559b3895a5f2e8648d"
+    },
+    "cp099-owned-vulkan/prepare.py": {
+      "bytes": 7501,
+      "sha256": "adb15d0216b0857883da15a176c41445df43a91001fa3239dbf4024f7f990b1f"
+    },
+    "cp099-owned-vulkan/probe.py": {
+      "bytes": 1807,
+      "sha256": "5e5af484a5df7caab8f6f5287337f560168fa22f2a9a82dd5a491ffecdabbcaa"
+    },
+    "cp099-owned-vulkan/r2-actual-software-egl-context.log": {
+      "bytes": 202,
+      "sha256": "624459377db2fbe42e52a1238d2e5cc94b4e9175ad338254bb6e4ec74a53c697"
+    },
+    "cp099-owned-vulkan/r2-candidate-real-owned-entry.log": {
+      "bytes": 1719,
+      "sha256": "1c92eb4ee870ff570bdadf7cd81f6a6bdcae7133e46441da6659c270986c8056"
+    },
+    "cp099-owned-vulkan/r2-windows-input-validation.log": {
+      "bytes": 1312,
+      "sha256": "2529e8f64905643665861dbbd0156415ea30a0814d7ad87623ad522da8fcb97b"
+    },
+    "cp099-owned-vulkan/r3-actual-software-egl-context.log": {
+      "bytes": 202,
+      "sha256": "624459377db2fbe42e52a1238d2e5cc94b4e9175ad338254bb6e4ec74a53c697"
+    },
+    "cp099-owned-vulkan/r3-candidate-real-owned-entry.log": {
+      "bytes": 4929,
+      "sha256": "7b8d58ed04aa58a80cbc02a002861523a9a28dc0050ea7612bbbee308118a8b2"
+    },
+    "cp099-owned-vulkan/r3-historical-and-current-new.log": {
       "bytes": 207,
       "sha256": "4f7024f2a309bf1b0b5ff8e1623d8b8a1cc743aa15e3fa9ae487069efac01ec2"
     },
-    "cp098-ribbon-entry/actual-original-cli-usage.log": {
-      "bytes": 1027,
-      "sha256": "1e91bdb97bdf1afddcdf76e1ae716173b1dbfcdde0cf467f0c61b8961be83630"
-    },
-    "cp098-ribbon-entry/decision.json": {
-      "bytes": 3278,
-      "sha256": "7c06dd99759077c147d21f3d972d267ae7b1e39a37a91b632075c60528f80318"
-    },
-    "cp098-ribbon-entry/historical-input-current-actual-reader.log": {
+    "cp099-owned-vulkan/r3-historical-and-current-old.log": {
       "bytes": 186,
       "sha256": "42e011215463c4d21b888b70885118d9bc15dc60d4f9300266b9d0c347110f92"
     },
-    "cp098-ribbon-entry/legacy-and-current.py": {
-      "bytes": 978,
-      "sha256": "c3715aec6164c982f280de76a030f0e72a23df1402c36aba434c6e680766519b"
+    "cp099-owned-vulkan/r3-live-diff-check.log": {
+      "bytes": 670,
+      "sha256": "e272524f8d32d9269d62df69f4834190a32a49c071f661ede7ab429632801b87"
     },
-    "cp098-ribbon-entry/live-test_l166_bounds_resize.log": {
-      "bytes": 833,
-      "sha256": "9eb00a6652b05854919a5b6f65f03729d6d3a2a7d4fe223f9ce6b656b0f64f34"
+    "cp099-owned-vulkan/r3-live-real-owned-entry.log": {
+      "bytes": 4929,
+      "sha256": "d1ddae14c788683781da01e4677b2876592e769f824f307318089a3d92a68175"
     },
-    "cp098-ribbon-entry/live-test_l166_cold_start_nan.log": {
-      "bytes": 116,
-      "sha256": "fd1cc81745cc52f888723c120c53a1e13fd02c433a370028515fd3bab56420b1"
+    "cp099-owned-vulkan/r3-windows-input-validation.log": {
+      "bytes": 1312,
+      "sha256": "2529e8f64905643665861dbbd0156415ea30a0814d7ad87623ad522da8fcb97b"
     },
-    "cp098-ribbon-entry/live-test_l166_ghosting_audit.log": {
-      "bytes": 111,
-      "sha256": "02794721d97b0981139e1ae4898441d77752fb0b166f29e5c82c044feab987f7"
+    "cp099-owned-vulkan/sources.json": {
+      "bytes": 10779,
+      "sha256": "7423f57a5e34b61fb72822232aa768cb724e3c80a326d1793b9440861d494976"
     },
-    "cp098-ribbon-entry/live-test_l166_pass_timer.log": {
-      "bytes": 115,
-      "sha256": "21414014728ddb9744b4eb7a1a0705e4d6e0f9494fd5a96e4b06b581eea065e7"
+    "cp099-owned-vulkan/verify-r2.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp098-ribbon-entry/matrix.json": {
-      "bytes": 9767,
-      "sha256": "c5904f766812c360967815f7217dbf9a6f9ac7a711e31b7b2e6a8a8b193eaec4"
+    "cp099-owned-vulkan/verify-r2.py": {
+      "bytes": 5479,
+      "sha256": "b99326727873686f82e12616c5c203e51a045d62afb6698a8aaa877e70d7145f"
     },
-    "cp098-ribbon-entry/normal-entry-current-acquired-frames.log": {
-      "bytes": 94,
-      "sha256": "d0a01f878775c581c71a3cf92d26ad3428e98353f839242282cc86c9d16440b2"
+    "cp099-owned-vulkan/verify-r3.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp098-ribbon-entry/plan.json": {
-      "bytes": 2352,
-      "sha256": "9eb520ce869d5ea2be72abad7603daa1592ac7ecad3175861c87e23aa1467d32"
+    "cp099-owned-vulkan/verify-r3.py": {
+      "bytes": 5912,
+      "sha256": "ff7bc46f47a1accc6a74ae012edf874051a1e671e3c53f2c3e99c2cd00c0ea13"
     },
-    "cp098-ribbon-entry/verify.py": {
-      "bytes": 4189,
-      "sha256": "c5b84a30af6a0f409c66e2ce2d9769f6e924e3f4e3511e8767d02e8586b7b007"
+    "cp099-owned-vulkan/verify.py": {
+      "bytes": 5434,
+      "sha256": "c7585508fe8102fbc3fdad903c8b9685a7298471eca8fd156529b8b90ccd2817"
+    },
+    "cp099-owned-vulkan/windows-input-validation.log": {
+      "bytes": 1312,
+      "sha256": "2529e8f64905643665861dbbd0156415ea30a0814d7ad87623ad522da8fcb97b"
+    },
+    "cp099-rank-contracts/A-DpsKnightsRankingArchiveRegression.log": {
+      "bytes": 1045,
+      "sha256": "9bf2c191d48ce4176e7f1ec14860b08f09bbcca8cfb9162b4ab8ad0c1baee939"
+    },
+    "cp099-rank-contracts/A-javap.log": {
+      "bytes": 4694,
+      "sha256": "46cbc7cabfd5cd22df0669c904f2d6637b5b204d3fa8289dee662bd52e24e642"
+    },
+    "cp099-rank-contracts/A-ordered-public-ranks.log": {
+      "bytes": 117231,
+      "sha256": "e401b6d1dc221f6fbe69dddb53c64def52d01b3a3981e8561da2c3bf6a0db6e9"
+    },
+    "cp099-rank-contracts/A-scoped-lookup1.log": {
+      "bytes": 38,
+      "sha256": "8ecb665f73ea4a56b3a346408ca84f8627492f1892d6bdb9ddc08e95b005f505"
+    },
+    "cp099-rank-contracts/A-scoped-lookup2.log": {
+      "bytes": 38,
+      "sha256": "5e80f1253a28077a041a453e9fa64fff0e817c644951212c5944b80478b31def"
+    },
+    "cp099-rank-contracts/A-scoped-lookup3.log": {
+      "bytes": 38,
+      "sha256": "ee762e6a904f0b3dc5a024b8e0bde5a8abcfa801db8764aba53ee7966e80a7c3"
+    },
+    "cp099-rank-contracts/A-scoped-reward-payload.log": {
+      "bytes": 160,
+      "sha256": "732e75ee6d15a5b85ccc3d14b822e7b142f1d9581e8c3cdc9d97f1d7b806f5a8"
+    },
+    "cp099-rank-contracts/A-scoped-weekly-archive.log": {
+      "bytes": 363,
+      "sha256": "c8adb36f7fe6f53b46f1d9abce645ac5b941a775b591836656fb4d965103bd92"
+    },
+    "cp099-rank-contracts/B-DpsKnightsRankingArchiveRegression.log": {
+      "bytes": 1047,
+      "sha256": "d08aeb55a7dab1027541a3582a11fa98cee2bca260333c916ffa5c10115b88e5"
+    },
+    "cp099-rank-contracts/B-javap.log": {
+      "bytes": 4694,
+      "sha256": "46cbc7cabfd5cd22df0669c904f2d6637b5b204d3fa8289dee662bd52e24e642"
+    },
+    "cp099-rank-contracts/B-ordered-public-ranks.log": {
+      "bytes": 117231,
+      "sha256": "e401b6d1dc221f6fbe69dddb53c64def52d01b3a3981e8561da2c3bf6a0db6e9"
+    },
+    "cp099-rank-contracts/B-scoped-lookup1.log": {
+      "bytes": 38,
+      "sha256": "df690fa78eba7ba350dcbc7758ef62f9dc8e07385380fa29b738ad2168de2790"
+    },
+    "cp099-rank-contracts/B-scoped-lookup2.log": {
+      "bytes": 38,
+      "sha256": "556dd77111296237452219f0939aa288a2b0cab25173816753c3cd9d0046fe83"
+    },
+    "cp099-rank-contracts/B-scoped-lookup3.log": {
+      "bytes": 38,
+      "sha256": "c08d2c98162ca26f6de5698fe033f38366c6f953d9d7d008a2737bff8c896434"
+    },
+    "cp099-rank-contracts/B-scoped-reward-payload.log": {
+      "bytes": 160,
+      "sha256": "a4fc111f949e8859a61857b8744e6509868b3f7c5b3a0cfa142dffb1227011eb"
+    },
+    "cp099-rank-contracts/B-scoped-weekly-archive.log": {
+      "bytes": 363,
+      "sha256": "3dea4fa3e8462e4ef80a3a646f3eb6d6f5fb2b470f286f6bafedcba747184cfa"
+    },
+    "cp099-rank-contracts/RankContracts.java": {
+      "bytes": 4593,
+      "sha256": "d366243de44734668c7f3cfc1ea9f44567c9ea18e87ce420ecddda83c9a12a23"
+    },
+    "cp099-rank-contracts/build.json": {
+      "bytes": 1142,
+      "sha256": "a144610e39bfd48da44be6c77158ecf9ffc4e9ccb063716f5a17810bf375e33d"
+    },
+    "cp099-rank-contracts/build.py": {
+      "bytes": 2570,
+      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
+    },
+    "cp099-rank-contracts/driver-r2.log": {
+      "bytes": 615,
+      "sha256": "d8e05272b836e79d82870410454840cf1d3aab040b04ba261d87c2c151e652c5"
+    },
+    "cp099-rank-contracts/driver-r3.log": {
+      "bytes": 476,
+      "sha256": "81b151d29b9360bec0d6ca2e1793391b577f5c0710bc280fee702e16d212fdd0"
+    },
+    "cp099-rank-contracts/first-party-build.log": {
+      "bytes": 1050,
+      "sha256": "1f83e8042731c52928d001cd380397205041e8f687b8053efc177f752e251604"
+    },
+    "cp099-rank-contracts/matrix.json": {
+      "bytes": 1718,
+      "sha256": "4e76db7b50b951a05b6bc6b627d2a19995247498df0c5c49de167174ad560f00"
+    },
+    "cp099-rank-contracts/normal-build.log": {
+      "bytes": 149,
+      "sha256": "b927369f68ccd5eb292b24bfeb3f2689a25b092bad7bb48aab911abeae4119e7"
+    },
+    "cp099-rank-contracts/prepare.py": {
+      "bytes": 6727,
+      "sha256": "e8587e35818eaf0489d11699092565105fcf2d04f5aaf435b97aa100bd043890"
+    },
+    "cp099-rank-contracts/production-plan.json": {
+      "bytes": 1105,
+      "sha256": "17abb40af159bbd94c687b734d9d94a4bb87cabe7e68ad6ac9b9a02ebd109924"
+    },
+    "cp099-rank-contracts/registered-javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp099-rank-contracts/scoped-after-full-red.json": {
+      "bytes": 3602,
+      "sha256": "a1b96c2c619778a773c4fa87f6326963b559166b264cb56ea83aa044f4805f00"
+    },
+    "cp099-rank-contracts/scoped-after-full-red.py": {
+      "bytes": 2948,
+      "sha256": "3e1cdc0e33bb2baa2875655a57151931072e30faab0b2e1889a08b6fc5202e10"
+    },
+    "cp099-rank-contracts/scoped-driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp099-rank-contracts/verify-r2.py": {
+      "bytes": 5716,
+      "sha256": "f2600a75da349a2bfdf7cafb03c79e2304aa43097d9b496c7dc99fd1b2e040fe"
+    },
+    "cp099-rank-contracts/verify-r3.py": {
+      "bytes": 5719,
+      "sha256": "0132dabd4a3236445a0016886aaa01a72ecd22e988d732945c6fe13dd79a8423"
+    },
+    "cp099-rank-contracts/verify.py": {
+      "bytes": 5215,
+      "sha256": "1cc704533e4b3d1fc7a09649820524dbcd180b5b99cc8a512ac70afc5be205ab"
     }
   }
 }
