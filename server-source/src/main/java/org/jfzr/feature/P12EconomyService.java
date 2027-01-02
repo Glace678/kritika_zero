@@ -984,7 +984,9 @@ public final class P12EconomyService {
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT t.round_id FROM p12_betting_ticket t JOIN p12_betting_round r ON r.round_id = t.round_id"
         + " WHERE t.character_id = ? AND t.status = 'PLACED' AND r.state = 'SETTLED'"
-        + " ORDER BY CASE WHEN t.option_id = r.winning_option THEN 0 ELSE 1 END ASC, t.ticket_id ASC LIMIT 1";
+        + " ORDER BY CASE WHEN t.option_id = r.winning_option"
+        + " OR (r.settled_win_pool = 0 AND r.settled_total_pool > 0) THEN 0 ELSE 1 END ASC,"
+        + " t.ticket_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -997,7 +999,7 @@ public final class P12EconomyService {
       Connection conn, int characterId, int roundId, int winOpt,
       long totalPool, long distributable, long winPool, long now)
       throws SQLException {
-    long totalPayout = 0L;
+    long claimedStake = 0L;
     boolean refundAll = winPool == 0L && totalPool > 0L;
     List<long[]> tickets = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(
@@ -1012,18 +1014,24 @@ public final class P12EconomyService {
       }
     }
     for (long[] t : tickets) {
-      long ticketPayout = settleSingleTicketInTx(conn, t, winOpt, refundAll, distributable, winPool, now);
+      long eligibleStake = settleSingleTicketInTx(conn, t, winOpt, refundAll, winPool, now);
       try {
-        totalPayout = Math.addExact(totalPayout, ticketPayout);
+        claimedStake = Math.addExact(claimedStake, eligibleStake);
       } catch (ArithmeticException overflow) {
         throw new BusinessRejectionException("Betting total payout overflow");
       }
     }
-    return totalPayout;
+    if (claimedStake <= 0L) {
+      return 0L;
+    }
+    if (refundAll) {
+      return claimedStake;
+    }
+    return computeTicketPayout(claimedStake, distributable, winPool);
   }
 
   private static long settleSingleTicketInTx(
-      Connection conn, long[] ticket, int winOpt, boolean refundAll, long distributable, long winPool, long now)
+      Connection conn, long[] ticket, int winOpt, boolean refundAll, long winPool, long now)
       throws SQLException {
     boolean won = !refundAll && ticket[1] == winOpt && winPool > 0L;
     String nextStatus = "LOST";
@@ -1041,13 +1049,10 @@ public final class P12EconomyService {
         return 0L;
       }
     }
-    if (refundAll) {
+    if (refundAll || won) {
       return ticket[2];
     }
-    if (!won) {
-      return 0L;
-    }
-    return computeTicketPayout(ticket[2], distributable, winPool);
+    return 0L;
   }
 
   private static BettingRound loadLatestBettingRound(Connection conn) throws SQLException {
@@ -1182,7 +1187,7 @@ public final class P12EconomyService {
   }
 
   private static long readBettingStake(byte[] body) {
-    if (body == null || body.length < 8) {
+    if (body == null || body.length < 8 || body.length > MAX_BETTING_PAYLOAD_BYTES) {
       return 0L;
     }
     PacketReader reader = new PacketReader(body);
@@ -1191,12 +1196,12 @@ public final class P12EconomyService {
       long rawStake = reader.u32();
       return rawStake > 0L && rawStake <= MAX_BET_STAKE ? rawStake : 0L;
     }
-    if (body.length != 12 && body.length != 16) {
+    if (body.length < 12) {
       return 0L;
     }
     int tag16 = reader.u16();
     int type16 = reader.u16();
-    if (body.length == 12 && type16 == 14652 && tag16 > 0) {
+    if (type16 == 14652 && tag16 > 0) {
       long count = reader.u32();
       if (count <= 0L || count > 1000L) {
         return 0L;
@@ -1205,7 +1210,8 @@ public final class P12EconomyService {
       if (rem != 0 && rem != count * 4L && rem != count * 8L) {
         return 0L;
       }
-      return count * 100L;
+      long stake = count * 100L;
+      return stake > 0L && stake <= MAX_BET_STAKE ? stake : 0L;
     }
     if (tag16 != 0 || type16 != 0) {
       return 0L;
@@ -1214,7 +1220,10 @@ public final class P12EconomyService {
       long stake32 = reader.u32();
       return stake32 > 0L && stake32 <= MAX_BET_STAKE ? stake32 : 0L;
     }
-    long stake64 = reader.u64();
-    return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
+    if (body.length == 16) {
+      long stake64 = reader.u64();
+      return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
+    }
+    return 0L;
   }
 }
