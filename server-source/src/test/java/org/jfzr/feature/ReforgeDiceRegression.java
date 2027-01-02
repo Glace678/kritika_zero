@@ -97,6 +97,8 @@ public final class ReforgeDiceRegression {
         verifyMissingXmlFailClosed(db, resourceDir, player1);
         verifyCashExchange0xC843Intact(db, player1);
         verifyInventorySlotSyncAndWire60812(dbPath.getParent().resolve("dice-sync.db"), resourceDir);
+        verifyNegativeSlotMaterialAndNegativeTabGuards(
+            dbPath.getParent().resolve("dice-negative-guards.db"), resourceDir);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -806,6 +808,73 @@ public final class ReforgeDiceRegression {
       }
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyNegativeSlotMaterialAndNegativeTabGuards(Path dbPath, Path resourceDir)
+      throws Exception {
+    writeXmlFixtures(resourceDir);
+    System.setProperty("jfzr.resourceRoot", resourceDir.toString());
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedStockSchema(db);
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("DELETE FROM character_inventory WHERE id IN (1004, 2001)");
+          st.execute(
+              "INSERT INTO character_inventory VALUES "
+                  + "(1004, 101, 0, 5, 'Item_Dice_Single_01', 1, 0), "
+                  + "(1006, 101, 0, -1, 'Item_Dice_Single_01', 1, 0), "
+                  + "(2101, 101, 1, -1, 'Mat_Dice_Stone', 1, 0), "
+                  + "(2102, 101, 1, 2, 'Mat_Dice_Stone', 3, 0)");
+        }
+        Session player = makeSession(101, 10001, "DiceTester1");
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+
+        // 1. Negative tabIndex with instanceId=0 must return Result=1 with zero mutations.
+        DecodedReforgeReply negTab = sendReforge(db, player, OP_REFORGE_DICE, -1, 5, 0L);
+        check(negTab.result() == 1 && negTab.options().isEmpty(),
+            "negative tabIndex with instanceId=0 rejected with Result=1");
+        check(readGold(db, 101) == 50000L, "negative tabIndex leaves gold unchanged");
+        check(readRowStack(db, 2101L) == 1, "negative tabIndex leaves slot=-1 material unchanged");
+        check(readRowStack(db, 2102L) == 3, "negative tabIndex leaves slot=2 material unchanged");
+        check(readReforgeCount(db, 101, 1004L) == 0, "negative tabIndex writes 0 reforge rows");
+
+        // 2. Detached unequipped negative-slot dice referenced by instanceId > 0 must be rejected.
+        DecodedReforgeReply detachedDice = sendReforge(db, player, OP_REFORGE_DICE, 0, 0, 1006L);
+        check(detachedDice.result() == 1 && detachedDice.options().isEmpty(),
+            "detached negative-slot dice by instanceId rejected with Result=1");
+        check(readGold(db, 101) == 50000L, "detached dice leaves gold unchanged");
+        check(readRowStack(db, 2101L) == 1 && readRowStack(db, 2102L) == 3,
+            "detached dice leaves materials unchanged");
+        check(readReforgeCount(db, 101, 1006L) == 0, "detached dice writes 0 reforge rows");
+
+        // 3. Valid 0xC844 skips slot_index=-1 material, deducts slot_index=2 (3 -> 2), syncs only slot=2.
+        Map<String, Object> overrides = new LinkedHashMap<>();
+        byte[] validBody = new PacketWriter().u32(0).u32(5).u64(1004L).toByteArray();
+        ReforgeDiceService.handleReforgeDice(
+            dao, 101, player, new Packet(OP_REFORGE_DICE, validBody), overrides);
+        check(Integer.valueOf(0).equals(overrides.get("Result")),
+            "0xC844 with coexisting slot=-1 and slot=2 succeeds with Result=0");
+        check(readRowStack(db, 2101L) == 1, "slot_index=-1 material row must remain untouched");
+        check(readRowStack(db, 2102L) == 2, "slot_index=2 material row must decrement 3 -> 2");
+        check(
+            List.of(new InventorySlotSync(1, 2, 0))
+                .equals(overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+            "InventorySlotSync must contain only slot=2");
+
+        // 4. Only slot_index=-1 material remaining must fail closed without touching negative row.
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("DELETE FROM character_inventory WHERE id = 2102");
+        }
+        long goldBefore = readGold(db, 101);
+        DecodedReforgeReply onlyNegMat = sendReforge(db, player, OP_REFORGE_DICE, 0, 5, 1004L);
+        check(onlyNegMat.result() == 1 && onlyNegMat.options().isEmpty(),
+            "negative-slot-only material fails closed with Result=1");
+        check(readRowStack(db, 2101L) == 1, "negative-slot-only material row untouched");
+        check(readGold(db, 101) == goldBefore, "negative-slot-only material leaves gold unchanged");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
     }
   }
 
