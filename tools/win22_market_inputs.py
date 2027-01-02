@@ -131,15 +131,24 @@ def weapons(db, gear, quotes, repair):
     return result
 
 
+def shop_terms(row):
+    # Absent and explicitly empty fields differ in the original rows; do not invent defaults.
+    return tuple(child.get("value") if child is not None else None
+                 for child in (row.find(key) for key in
+                               ("Id", "RequiredLevelRange", "Probability", "RequiredTierAttackPowerRange")))
+
+
 def xml_quotes(file):
     quotes = defaultdict(set)
-    for row in ET.parse(file).iter():
+    for row in ET.parse(file).iter("item"):
+        if row.get("type") != "Apple::Sdb::ShopInfo::SellItem":
+            continue
         key, stack, price = row.find("OutputItemId"), row.find("OutputItemStackCount"), row.find("Price")
         if key is None or stack is None or price is None or len(price) != 1 or price[0].tag != "Gold":
             continue
         pair = int(price[0].attrib["value"]), int(stack.attrib["value"])
         if min(pair) > 0:
-            quotes[key.attrib["value"]].add(pair)
+            quotes[key.attrib["value"]].add((*pair, *shop_terms(row)))
     return quotes
 
 
@@ -182,7 +191,7 @@ def shops(db, resource):
     base = (resource / "Common/Database").resolve(strict=True)
     sql = """
         SELECT s.row_id,s.src_file,s.OutputItemId,s.Price_Gold,s.OutputItemStackCount,i.SellPrice,
-               s.RequiredLevelRange,s.Probability,s.RequiredTierAttackPowerRange
+               s.RequiredLevelRange,s.Probability,s.RequiredTierAttackPowerRange,s.Id
         FROM SellItem s JOIN ItemInfo i ON i.row_id=s.OutputItem_row_id AND i.Id=s.OutputItemId
         WHERE i._parent_table IS NULL AND s.RowKind='GOODS' AND s._parent_table='ShopInfo'
           AND CAST(s.Price_Gold AS INTEGER)>0 AND CAST(s.OutputItemStackCount AS INTEGER)>0
@@ -195,7 +204,7 @@ def shops(db, resource):
     ]
     sql += "".join(' AND CAST(COALESCE(s."' + col + '",0) AS INTEGER)=0' for col in extra)
     chosen, cache = {}, {}
-    for row, rel, key, gold, stack, vendor, level, prob, tier in db.execute(
+    for row, rel, key, gold, stack, vendor, level, prob, tier, sale_id in db.execute(
         sql + " ORDER BY s.OutputItemId,s.row_id"
     ):
         f = (base / rel).resolve(strict=True)
@@ -204,7 +213,7 @@ def shops(db, resource):
         if rel not in cache:
             cache[rel] = xml_quotes(f)
         pair = int(gold), int(stack)
-        if key not in chosen and pair in cache[rel].get(key, ()):
+        if key not in chosen and (*pair, sale_id, level, prob, tier) in cache[rel].get(key, ()):
             chosen[key] = dict(
                 item=key,
                 gold=pair[0],
