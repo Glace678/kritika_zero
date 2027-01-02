@@ -2501,8 +2501,7 @@ final class PvpMatchStore {
       return new ListTypeOutcome(false, 0, 0, 0);
     }
     if (listType == 1) {
-      updateMemberSeat(conn, roomSerial, actorId, 1, 0, -1);
-      return new ListTypeOutcome(true, 1, 0, 0);
+      return switchToSpectator(conn, roomSerial, actorId, members);
     }
     int targetTeam = reqTeam == 1 || reqTeam == 2 ? reqTeam : (self.team() == 1 ? 2 : 1);
     int maxTeamCap = Math.max(1, room.maxPlayers() / 2);
@@ -2521,6 +2520,35 @@ final class PvpMatchStore {
     }
     updateMemberSeat(conn, roomSerial, actorId, 0, targetTeam, targetSlot);
     return new ListTypeOutcome(true, 0, targetTeam, targetSlot);
+  }
+
+  private static ListTypeOutcome switchToSpectator(
+      Connection conn, int roomSerial, int actorId, List<Seat> members) throws SQLException {
+    RoomMeta meta = loadRoomMeta(conn, roomSerial);
+    int nextHost = 0;
+    if (meta != null && meta.hostId() == actorId) {
+      nextHost = findNextCombatantHost(members, actorId);
+      if (nextHost <= 0) {
+        return new ListTypeOutcome(false, 0, 0, 0);
+      }
+    }
+    updateMemberSeat(conn, roomSerial, actorId, 1, 0, -1);
+    if (nextHost > 0) {
+      updateRoomHost(conn, roomSerial, nextHost, System.currentTimeMillis());
+      ensureTeam1PresentForHost(conn, roomSerial, nextHost);
+    }
+    return new ListTypeOutcome(true, 1, 0, 0);
+  }
+
+  private static int findNextCombatantHost(List<Seat> members, int excludeId) {
+    int best = 0;
+    for (Seat s : members) {
+      if (s.owner() > 0 && s.owner() != excludeId && s.listType() == 0
+          && (best == 0 || s.owner() < best)) {
+        best = s.owner();
+      }
+    }
+    return best;
   }
 
   private static int resolveTargetSlot(
