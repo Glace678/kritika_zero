@@ -577,7 +577,6 @@ public final class MonsterAiBrain {
       return null;
     }
     interruptWindow = false;
-    comboStep = Math.max(1, comboStep);
     lastAttackInHitWindow = hasTarget && dist <= profile.attackRange() * ATTACK_HIT_WINDOW_FACTOR;
     return transition(State.ATTACK, nowMs);
   }
@@ -661,7 +660,7 @@ public final class MonsterAiBrain {
   }
 
   private AiEvent checkBossEnrage(long nowMs) {
-    if (profile.tier() != Tier.BOSS || maxHp <= 0.0) {
+    if (profile.tier() != Tier.BOSS) {
       return null;
     }
     double ratio = hp / maxHp;
