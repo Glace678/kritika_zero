@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,8 +45,8 @@ public final class QuestInitialRegistrationRegression {
     Path root = Path.of(args[0]).toRealPath();
     Path seed = Path.of(args[1]).toRealPath();
     Path work = Path.of(args[2]).toRealPath();
-    check(seed.getFileName().toString().equals("static-only.db"), "Expected known static seed");
-    check(!work.startsWith(root), "Do not write into Resource");
+    require(seed.getFileName().toString().equals("static-only.db"), "Expected known static seed");
+    require(!work.startsWith(root), "Do not write into Resource");
     String url = "jdbc:sqlite:" + seed.toUri().toASCIIString() + "?mode=ro&immutable=1";
     try (var reference = DriverManager.getConnection(url)) {
       empty(reference);
@@ -67,23 +68,23 @@ public final class QuestInitialRegistrationRegression {
 
   private static void empty(Connection db) throws Exception {
     for (String table : List.of("account", "game_character", "character_quest")) {
-      check(number(db, "SELECT COUNT(*) FROM " + table) == 0, "Nonempty synthetic seed");
+      require(number(db, "SELECT COUNT(*) FROM " + table) == 0, "Nonempty synthetic seed");
     }
     checkUntouched(db);
   }
 
   private static void checkUntouched(Connection db) throws Exception {
     for (String table : UNTOUCHED) {
-      check(number(db, "SELECT COUNT(*) FROM " + table) == 0, "Unexpected change: " + table);
+      require(number(db, "SELECT COUNT(*) FROM " + table) == 0, "Unexpected change: " + table);
     }
     String changed = "SELECT COUNT(*) FROM game_character WHERE level<>1 OR exp<>0 OR gold<>0 OR dia<>0";
-    check(number(db, changed) == 0, "Unexpected wallet or level");
-    check(number(db, "SELECT COUNT(*) FROM character_quest WHERE state<>'AVAILABLE'") == 0, "Unexpected state");
+    require(number(db, changed) == 0, "Unexpected wallet or level");
+    require(number(db, "SELECT COUNT(*) FROM character_quest WHERE state<>'AVAILABLE'") == 0, "Unexpected state");
   }
 
   private static long number(Connection db, String sql) throws Exception {
     try (var statement = db.createStatement(); var rows = statement.executeQuery(sql)) {
-      check(rows.next(), "Missing aggregate");
+      require(rows.next(), "Missing aggregate");
       return rows.getLong(1);
     }
   }
@@ -115,10 +116,10 @@ public final class QuestInitialRegistrationRegression {
         """;
     try (var statement = connection.createStatement(); var rows = statement.executeQuery(query)) {
       while (rows.next()) {
-        check(result.put(rows.getInt(1), rows.getString(2)) == null, "Duplicate template");
+        require(result.put(rows.getInt(1), rows.getString(2)) == null, "Duplicate template");
       }
     }
-    check(result.size() == 12 && new HashSet<>(result.values()).size() == 12, "Template set");
+    require(result.size() == 12 && new HashSet<>(result.values()).size() == 12, "Template set");
     return result;
   }
 
@@ -131,16 +132,16 @@ public final class QuestInitialRegistrationRegression {
         for (int id : List.of(first, first + 1)) {
           account.setInt(1, id);
           account.setString(2, "qa_account_" + id);
-          check(account.executeUpdate() == 1, "Synthetic account");
+          require(account.executeUpdate() == 1, "Synthetic account");
           character.setInt(1, id);
           character.setInt(2, id);
           character.setString(3, "qa_role_" + id);
           character.setInt(4, type);
-          check(character.executeUpdate() == 1, "Synthetic starting character");
+          require(character.executeUpdate() == 1, "Synthetic starting character");
         }
       }
     }
-    check(number(db, "SELECT COUNT(*) FROM game_character") == 24, "Distinct paired roles");
+    require(number(db, "SELECT COUNT(*) FROM game_character") == 24, "Distinct paired roles");
     checkUntouched(db);
   }
 
@@ -151,26 +152,26 @@ public final class QuestInitialRegistrationRegression {
   private static Services services(Database db) {
     var index = new QuestRuntimeDao(db, true);
     var fallback = new QuestRuntimeDao(db, false);
-    check(index.hasStageIndex() && !fallback.hasStageIndex(), "Missing service branch");
+    require(index.hasStageIndex() && !fallback.hasStageIndex(), "Missing service branch");
     return new Services(index, fallback, new QuestDao(db).allQuestIds());
   }
 
   private static void rejects(Connection db, Services services, Path root) throws Exception {
     var source = QuestXmlCorpus.read(root.resolve("Common/Database"));
     var omitted = new TreeSet<>(services.candidates());
-    check(omitted.equals(source.rawIds()) && omitted.size() == 2107, "Raw identity set");
+    require(omitted.equals(source.rawIds()) && omitted.size() == 2107, "Raw identity set");
     omitted.removeAll(source.enabled().keySet());
-    check(omitted.size() == 40, "Unexpected non-rule IDs");
+    require(omitted.size() == 40, "Unexpected non-rule IDs");
     long items = omitted.stream().filter(source.itemIds()::contains).count();
-    check(items == 37, "Misclassified item IDs");
+    require(items == 37, "Misclassified item IDs");
     long version = number(db, "PRAGMA data_version");
     for (String key : omitted) {
-      check(QuestRulesDao.find(db, key) == null, "Unexpected enabled rule");
-      check(services.index().registerStageAvailable(owner(1), List.of(key), false) == 0, "Indexed inert ID");
-      check(services.fallback().registerAvailable(owner(1) + 1, List.of(key)) == 0, "Fallback inert ID");
+      require(QuestRulesDao.find(db, key) == null, "Unexpected enabled rule");
+      require(services.index().registerStageAvailable(owner(1), List.of(key), false) == 0, "Indexed inert ID");
+      require(services.fallback().registerAvailable(owner(1) + 1, List.of(key)) == 0, "Fallback inert ID");
     }
-    check(number(db, "SELECT COUNT(*) FROM character_quest") == 0, "Inert ID inserted");
-    check(version == number(db, "PRAGMA data_version"), "Unexpected inert mutation");
+    require(number(db, "SELECT COUNT(*) FROM character_quest") == 0, "Inert ID inserted");
+    require(version == number(db, "PRAGMA data_version"), "Unexpected inert mutation");
     System.out.printf("registrationRejected=%d items=%d disabled=%d calls=%d writes=0%n",
         omitted.size(), items, omitted.size() - items, 2 * omitted.size());
   }
@@ -183,12 +184,12 @@ public final class QuestInitialRegistrationRegression {
     int second = services.fallback().registerAvailable(plain, services.candidates());
     var indexedRows = rows(db, indexed);
     var fallbackRows = rows(db, plain);
-    check(first > 0 && first == indexedRows.size() && second == fallbackRows.size(), "Registration count");
+    require(first > 0 && first == indexedRows.size() && second == fallbackRows.size(), "Registration count");
     var ids = identities(indexedRows);
-    check(ids.equals(identities(fallbackRows)), "Different initial candidate sets for " + code);
-    check(services.index().registerStageAvailable(indexed, List.of(), true) == 0, "Indexed repeat");
-    check(services.fallback().registerAvailable(plain, services.candidates()) == 0, "Fallback repeat");
-    check(indexedRows.equals(rows(db, indexed)) && fallbackRows.equals(rows(db, plain)), "Repeat mutation");
+    require(ids.equals(identities(fallbackRows)), "Different initial candidate sets for " + code);
+    require(services.index().registerStageAvailable(indexed, List.of(), true) == 0, "Indexed repeat");
+    require(services.fallback().registerAvailable(plain, services.candidates()) == 0, "Fallback repeat");
+    require(indexedRows.equals(rows(db, indexed)) && fallbackRows.equals(rows(db, plain)), "Repeat mutation");
     beforeClose.put(indexed, indexedRows);
     beforeClose.put(plain, fallbackRows);
     byte[] bytes = String.join("\n", ids).getBytes(StandardCharsets.UTF_8);
@@ -209,11 +210,11 @@ public final class QuestInitialRegistrationRegression {
       statement.setInt(1, owner);
       try (var rows = statement.executeQuery()) {
         while (rows.next()) {
-          check(rows.getString(4).equals("AVAILABLE") && rows.getInt(5) == 0, "Not merely available");
-          check(rows.getString(6).equals("quest-runtime"), "Unexpected registration source");
-          check(rows.getString(7) == null && rows.getString(8) == null, "Unexpected acceptance");
-          check(rows.getInt(9) == 1 && rows.getString(10).isEmpty(), "Unexpected category or progress");
-          check(result.add(new Snapshot(rows.getLong(1), rows.getString(2), rows.getString(3))), "Duplicate");
+          require(rows.getString(4).equals("AVAILABLE") && rows.getInt(5) == 0, "Not merely available");
+          require(rows.getString(6).equals("quest-runtime"), "Unexpected registration source");
+          require(rows.getString(7) == null && rows.getString(8) == null, "Unexpected acceptance");
+          require(rows.getInt(9) == 1 && rows.getString(10).isEmpty(), "Unexpected category or progress");
+          require(result.add(new Snapshot(rows.getLong(1), rows.getString(2), rows.getString(3))), "Duplicate");
         }
       }
     }
@@ -223,7 +224,7 @@ public final class QuestInitialRegistrationRegression {
   private static Set<String> identities(Set<Snapshot> rows) {
     var ids = new TreeSet<String>();
     for (var row : rows) {
-      check(ids.add(row.id()), "Duplicate ID");
+      require(ids.add(row.id()), "Duplicate ID");
     }
     return ids;
   }
@@ -232,32 +233,27 @@ public final class QuestInitialRegistrationRegression {
       throws Exception {
     int total = 0;
     try (var db = new Database(file.toString()); var connection = db.open()) {
-      check(templates.equals(templates(connection)), "Changed templates");
+      require(templates.equals(templates(connection)), "Changed templates");
       var services = services(db);
       for (int type : templates.keySet()) {
         int first = owner(type);
-        check(services.fallback().registerAvailable(first, services.candidates()) == 0, "Fallback crossover");
-        check(services.index().registerStageAvailable(first + 1, List.of(), true) == 0, "Index crossover");
+        require(services.fallback().registerAvailable(first, services.candidates()) == 0, "Fallback crossover");
+        require(services.index().registerStageAvailable(first + 1, List.of(), true) == 0, "Index crossover");
         for (int id : List.of(first, first + 1)) {
-          check(prior.get(id).equals(rows(connection, id)), "Persistence or path crossover mismatch");
+          require(prior.get(id).equals(rows(connection, id)), "Persistence or path crossover mismatch");
           total += prior.get(id).size();
         }
       }
-      check(number(connection, "SELECT COUNT(*) FROM character_quest") == total, "Unexpected rows");
-      check(number(connection, "SELECT COUNT(*) FROM game_character") == prior.size(), "Role changes");
+      require(number(connection, "SELECT COUNT(*) FROM character_quest") == total, "Unexpected rows");
+      require(number(connection, "SELECT COUNT(*) FROM game_character") == prior.size(), "Role changes");
       checkUntouched(connection);
       try (var statement = connection.createStatement();
           var integrity = statement.executeQuery("PRAGMA foreign_key_check(character_quest)")) {
-        check(!integrity.next(), "Orphan registration");
+        require(!integrity.next(), "Orphan registration");
       }
     }
     System.out.printf("registrationRows=%d owners=%d crossovers=%d level=1 completed=0 awards=0 licenses=0%n",
         total, prior.size(), prior.size());
   }
 
-  private static void check(boolean success, String message) {
-    if (!success) {
-      throw new AssertionError(message);
-    }
-  }
 }

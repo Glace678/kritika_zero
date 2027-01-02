@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -96,9 +97,4 @@ public final class QuestTopologyStoreRegression {
     return result;
   }
 
-  private static void require(boolean condition, String label) {
-    if (!condition) {
-      throw new AssertionError(label);
-    }
-  }
 }

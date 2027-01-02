@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成数据库与合成祝福规则，验证入口为本类 main(dbPath)。
 package org.jfzr.combat;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.nio.file.Files;
@@ -29,12 +30,6 @@ public final class SkillBlessingsResetClearRegression {
   private static final String STAGE_ID = "TestStage01";
   private static final String STAT_KEY = "ElementalEnchantFireLevel";
   private static final double STAT_DELTA = 25.0;
-
-  private static void require(boolean ok, String why) {
-    if (!ok) {
-      throw new AssertionError(why);
-    }
-  }
 
   private static Database openSoloDatabase(Path dbPath) throws Exception {
     Properties props = new Properties();

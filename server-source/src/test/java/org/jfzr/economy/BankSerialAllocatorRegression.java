@@ -5,6 +5,7 @@
 
 package org.jfzr.economy;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -275,9 +276,4 @@ public final class BankSerialAllocatorRegression {
     }
   }
 
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

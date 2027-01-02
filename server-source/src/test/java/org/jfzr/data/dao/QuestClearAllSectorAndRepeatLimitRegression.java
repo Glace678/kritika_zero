@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变动全扇区清理或重复上限规则时重跑本回归及 Phase18QuestSnapshotProof。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -215,13 +216,13 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
 
   private static void verifyClearAllSectorZeroCount(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_ALL_ZERO").ok(), "accept Q_ALL_ZERO failed");
+    require(runtime.accept(OWNER, "Q_ALL_ZERO").ok(), "accept Q_ALL_ZERO failed");
     checkCounter(db, "Q_ALL_ZERO", "CLEAR_ALL_SECTOR", STAGE, 1, 1);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=? AND quest_id='Q_ALL_ZERO' AND kind='CLEAR'", 0);
     checkState(db, "Q_ALL_ZERO", "ACCEPTED");
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-normal-1", null, false);
     checkCounter(db, "Q_ALL_ZERO", "CLEAR_ALL_SECTOR", STAGE, 1, 1);
-    check(!runtime.complete(OWNER, "Q_ALL_ZERO", "", false).ok(), "normal clear must not complete ClearAllSector");
+    require(!runtime.complete(OWNER, "Q_ALL_ZERO", "", false).ok(), "normal clear must not complete ClearAllSector");
     runtime.stageEvent(OWNER, STAGE, 1, false, "run-enter-1", null, true);
     checkCounter(db, "Q_ALL_ZERO", "CLEAR_ALL_SECTOR", STAGE, 1, 1);
     runtime.stageEvent(OWNER, OTHER_STAGE, 1, true, "run-other-1", null, true);
@@ -229,12 +230,12 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-all-1", null, true);
     checkCounter(db, "Q_ALL_ZERO", "CLEAR_ALL_SECTOR", STAGE, 1, 0);
     checkState(db, "Q_ALL_ZERO", "COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_ALL_ZERO", "", false).ok(), "all-sector clear must complete Q_ALL_ZERO");
+    require(runtime.complete(OWNER, "Q_ALL_ZERO", "", false).ok(), "all-sector clear must complete Q_ALL_ZERO");
   }
 
   private static void verifyClearAllSectorMultiCount(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_ALL_TWO").ok(), "accept Q_ALL_TWO failed");
+    require(runtime.accept(OWNER, "Q_ALL_TWO").ok(), "accept Q_ALL_TWO failed");
     checkCounter(db, "Q_ALL_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 2);
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-m1", null, true);
     checkCounter(db, "Q_ALL_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 1);
@@ -244,17 +245,17 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-m3", null, true);
     checkCounter(db, "Q_ALL_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 0);
     checkState(db, "Q_ALL_TWO", "COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_ALL_TWO", "", false).ok(), "second all-sector clear must complete Q_ALL_TWO");
+    require(runtime.complete(OWNER, "Q_ALL_TWO", "", false).ok(), "second all-sector clear must complete Q_ALL_TWO");
   }
 
   private static void verifyOrdinaryClearUnaffected(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_ORD_ONE").ok(), "accept Q_ORD_ONE failed");
+    require(runtime.accept(OWNER, "Q_ORD_ONE").ok(), "accept Q_ORD_ONE failed");
     checkCounter(db, "Q_ORD_ONE", "CLEAR", STAGE, 1, 1);
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-ord-1", null, false);
     checkCounter(db, "Q_ORD_ONE", "CLEAR", STAGE, 1, 0);
     checkState(db, "Q_ORD_ONE", "COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_ORD_ONE", "", false).ok(), "ordinary clear must complete Q_ORD_ONE");
+    require(runtime.complete(OWNER, "Q_ORD_ONE", "", false).ok(), "ordinary clear must complete Q_ORD_ONE");
   }
 
   private static void verifyLegacyClearCompatibility(Database db) throws Exception {
@@ -270,48 +271,48 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     checkCount(db, "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=? AND quest_id='Q_LEGACY_ACTIVE' AND kind='CLEAR_ALL_SECTOR'", 0);
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-legacy-1", null, false);
     checkState(db, "Q_LEGACY_ACTIVE", "COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_LEGACY_ACTIVE", "", false).ok(), "legacy active quest must complete");
-    check(runtime.complete(OWNER, "Q_LEGACY_DONE", "", false).ok(), "legacy completable quest must complete");
+    require(runtime.complete(OWNER, "Q_LEGACY_ACTIVE", "", false).ok(), "legacy active quest must complete");
+    require(runtime.complete(OWNER, "Q_LEGACY_DONE", "", false).ok(), "legacy completable quest must complete");
   }
 
   private static void verifyRepeatLimitEnforcement(Database db) throws Exception {
     var rules = new QuestRulesDao(db);
-    check(rules.find("Q_REP_TWO").repeatCount() == 2, "Rule.repeatCount must expose 2");
+    require(rules.find("Q_REP_TWO").repeatCount() == 2, "Rule.repeatCount must expose 2");
     var plain = new QuestRuntimeDao(db, false);
     var indexed = new QuestRuntimeDao(db, true);
-    check(indexed.hasStageIndex(), "indexed runtime expected");
-    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_TWO"), false) == 1, "initial index registration");
+    require(indexed.hasStageIndex(), "indexed runtime expected");
+    require(indexed.registerStageAvailable(OWNER, List.of("Q_REP_TWO"), false) == 1, "initial index registration");
     completeRepeatCycle(plain, "Q_REP_TWO");
-    check(plain.registerAvailable(OWNER, List.of("Q_REP_TWO")) == 1, "second registration allowed");
+    require(plain.registerAvailable(OWNER, List.of("Q_REP_TWO")) == 1, "second registration allowed");
     completeRepeatCycle(plain, "Q_REP_TWO");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='Q_REP_TWO' AND event='COMPLETE'", 2);
-    check(plain.registerAvailable(OWNER, List.of("Q_REP_TWO")) == 0, "non-indexed must exclude after limit");
-    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_TWO"), false) == 0, "indexed must exclude after limit");
-    check(indexed.registerStageAvailable(OWNER, List.of(), true) >= 0, "whole-stage scan must succeed");
+    require(plain.registerAvailable(OWNER, List.of("Q_REP_TWO")) == 0, "non-indexed must exclude after limit");
+    require(indexed.registerStageAvailable(OWNER, List.of("Q_REP_TWO"), false) == 0, "indexed must exclude after limit");
+    require(indexed.registerStageAvailable(OWNER, List.of(), true) >= 0, "whole-stage scan must succeed");
     checkCount(db, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id='Q_REP_TWO'", 0);
     var third = plain.accept(OWNER, "Q_REP_TWO");
-    check(!third.ok() && "QUEST_REPEAT_LIMIT".equals(third.code()), "expected QUEST_REPEAT_LIMIT, got " + third.code());
+    require(!third.ok() && "QUEST_REPEAT_LIMIT".equals(third.code()), "expected QUEST_REPEAT_LIMIT, got " + third.code());
   }
 
   private static void verifyUnlimitedRepeatCompatibility(Database db) throws Exception {
     var rules = new QuestRulesDao(db);
-    check(rules.find("Q_REP_ZERO").repeatCount() == 0, "repeatCount=0 expected");
-    check(rules.find("Q_REP_OMIT").repeatCount() == 0, "omitted repeatCount defaults to 0");
+    require(rules.find("Q_REP_ZERO").repeatCount() == 0, "repeatCount=0 expected");
+    require(rules.find("Q_REP_OMIT").repeatCount() == 0, "omitted repeatCount defaults to 0");
     var plain = new QuestRuntimeDao(db, false);
     var indexed = new QuestRuntimeDao(db, true);
     for (int i = 0; i < 3; i++) {
       completeRepeatCycle(plain, "Q_REP_ZERO");
       completeRepeatCycle(plain, "Q_REP_OMIT");
     }
-    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ZERO", "Q_REP_OMIT"), false) == 2,
+    require(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ZERO", "Q_REP_OMIT"), false) == 2,
         "unlimited repeat quests must stay available");
-    check(plain.accept(OWNER, "Q_REP_ZERO").ok(), "4th accept of repeatCount=0 must succeed");
-    check(plain.accept(OWNER, "Q_REP_OMIT").ok(), "4th accept of omitted repeatCount must succeed");
+    require(plain.accept(OWNER, "Q_REP_ZERO").ok(), "4th accept of repeatCount=0 must succeed");
+    require(plain.accept(OWNER, "Q_REP_OMIT").ok(), "4th accept of omitted repeatCount must succeed");
   }
 
   private static void verifyBlankRunIdRejected(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_RUNID_TWO").ok(), "accept Q_RUNID_TWO failed");
+    require(runtime.accept(OWNER, "Q_RUNID_TWO").ok(), "accept Q_RUNID_TWO failed");
     checkCounter(db, "Q_RUNID_TWO", "CLEAR", STAGE, 2, 2);
     runtime.stageEvent(OWNER, STAGE, 1, true, null, null, false);
     runtime.stageEvent(OWNER, STAGE, 1, true, "", null, false);
@@ -329,7 +330,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     checkState(db, "Q_RUNID_TWO", "ACCEPTED");
     checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_TWO' AND run_id='run-dedup-1'", 1);
 
-    check(runtime.accept(OWNER, "Q_RUNID_CONC").ok(), "accept Q_RUNID_CONC failed");
+    require(runtime.accept(OWNER, "Q_RUNID_CONC").ok(), "accept Q_RUNID_CONC failed");
     var start = new CountDownLatch(1);
     var failure = new AtomicReference<Throwable>();
     Thread first = startConcurrentStageEvent(runtime, start, failure, "run-concurrent-1");
@@ -337,7 +338,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     start.countDown();
     first.join();
     second.join();
-    check(failure.get() == null, "concurrent stageEvent failed: " + failure.get());
+    require(failure.get() == null, "concurrent stageEvent failed: " + failure.get());
     checkCounter(db, "Q_RUNID_CONC", "CLEAR", STAGE, 2, 1);
     checkState(db, "Q_RUNID_CONC", "ACCEPTED");
     checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_RUNID_CONC' AND run_id='run-concurrent-1'", 1);
@@ -366,8 +367,8 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
   private static void verifyClearAllSectorSameRunFollowupAndConcurrent(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, false);
     // 场景 1：同 runId 先传 (true, false) 再传 (true, true)，全清任务正常扣减并转为 COMPLETABLE
-    check(runtime.accept(OWNER, "Q_ALL_FOLLOWUP").ok(), "accept Q_ALL_FOLLOWUP failed");
-    check(runtime.accept(OWNER, "Q_ORD_FOLLOWUP_TWO").ok(), "accept Q_ORD_FOLLOWUP_TWO failed");
+    require(runtime.accept(OWNER, "Q_ALL_FOLLOWUP").ok(), "accept Q_ALL_FOLLOWUP failed");
+    require(runtime.accept(OWNER, "Q_ORD_FOLLOWUP_TWO").ok(), "accept Q_ORD_FOLLOWUP_TWO failed");
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-followup-1", null, false);
     checkCounter(db, "Q_ALL_FOLLOWUP", "CLEAR_ALL_SECTOR", STAGE, 1, 1);
     checkState(db, "Q_ALL_FOLLOWUP", "ACCEPTED");
@@ -378,13 +379,13 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     checkState(db, "Q_ALL_FOLLOWUP", "COMPLETABLE");
     checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_ALL_FOLLOWUP'"
         + " AND run_id='run-followup-1' AND event IN ('CLEAR','CLEAR_ALL_SECTOR')", 2);
-    check(runtime.complete(OWNER, "Q_ALL_FOLLOWUP", "", false).ok(), "same-run followup must complete Q_ALL_FOLLOWUP");
+    require(runtime.complete(OWNER, "Q_ALL_FOLLOWUP", "", false).ok(), "same-run followup must complete Q_ALL_FOLLOWUP");
     // 场景 3：同 runId 先 (true, false) 后 (true, true) 时普通 CLEAR 任务不重复扣减
     checkCounter(db, "Q_ORD_FOLLOWUP_TWO", "CLEAR", STAGE, 2, 1);
     checkState(db, "Q_ORD_FOLLOWUP_TWO", "ACCEPTED");
 
     // 场景 2：同 runId 连续两次传 (true, true) 不双扣 CLEAR_ALL_SECTOR
-    check(runtime.accept(OWNER, "Q_ALL_DUP_TWO").ok(), "accept Q_ALL_DUP_TWO failed");
+    require(runtime.accept(OWNER, "Q_ALL_DUP_TWO").ok(), "accept Q_ALL_DUP_TWO failed");
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-dup-all-1", null, true);
     runtime.stageEvent(OWNER, STAGE, 1, true, " run-dup-all-1 ", null, true);
     checkCounter(db, "Q_ALL_DUP_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 1);
@@ -393,7 +394,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
         + " AND run_id='run-dup-all-1' AND event IN ('CLEAR','CLEAR_ALL_SECTOR')", 2);
 
     // 场景 4：并发混合 (true, false) 与 (true, true) 仅扣减 1 次 CLEAR_ALL_SECTOR
-    check(runtime.accept(OWNER, "Q_ALL_CONC_TWO").ok(), "accept Q_ALL_CONC_TWO failed");
+    require(runtime.accept(OWNER, "Q_ALL_CONC_TWO").ok(), "accept Q_ALL_CONC_TWO failed");
     var start = new CountDownLatch(1);
     var failure = new AtomicReference<Throwable>();
     Thread normalClear = startConcurrentStageEvent(runtime, start, failure, "run-conc-all-1", false);
@@ -401,7 +402,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     start.countDown();
     normalClear.join();
     fullClear.join();
-    check(failure.get() == null, "concurrent mixed stageEvent failed: " + failure.get());
+    require(failure.get() == null, "concurrent mixed stageEvent failed: " + failure.get());
     checkCounter(db, "Q_ALL_CONC_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 1);
     checkState(db, "Q_ALL_CONC_TWO", "ACCEPTED");
     checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_ALL_CONC_TWO'"
@@ -410,7 +411,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
 
   private static void verifyStageEventPartialFailureRollback(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_RUNID_ROLLBACK").ok(), "accept Q_RUNID_ROLLBACK failed");
+    require(runtime.accept(OWNER, "Q_RUNID_ROLLBACK").ok(), "accept Q_RUNID_ROLLBACK failed");
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("CREATE TRIGGER stage_rollback_fault BEFORE UPDATE OF remaining_count "
           + "ON character_quest_counter WHEN OLD.quest_id='Q_RUNID_ROLLBACK' "
@@ -420,7 +421,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       runtime.stageEvent(OWNER, STAGE, 1, true, "run-rollback-1", null, false);
       throw new AssertionError("expected counter update failure");
     } catch (IllegalStateException expected) {
-      check(expected.getCause() != null
+      require(expected.getCause() != null
           && expected.getCause().getMessage().contains("stage-counter-update-fault"),
           "unexpected rollback failure cause: " + expected);
     }
@@ -440,36 +441,36 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     var plain = new QuestRuntimeDao(db, false);
     var indexed = new QuestRuntimeDao(db, true);
     var rules = new QuestRulesDao(db);
-    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE"), false) == 2,
+    require(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE"), false) == 2,
         "initial registration for InacceptableWhenCompleted quests failed");
     completeRepeatCycle(plain, "Q_REP_ONCE");
     completeRepeatCycle(plain, "Q_DAILY_ONCE");
     try (var conn = db.open()) {
-      check("QUEST_ALREADY_COMPLETED".equals(
+      require("QUEST_ALREADY_COMPLETED".equals(
           QuestEligibilityRules.eligibilityFailure(conn, OWNER, rules.find("Q_REP_ONCE"), false)),
           "eligibilityFailure must reject completed REPEAT quest with InacceptableWhenCompleted=true");
-      check("QUEST_ALREADY_COMPLETED".equals(
+      require("QUEST_ALREADY_COMPLETED".equals(
           QuestEligibilityRules.eligibilityFailure(conn, OWNER, rules.find("Q_DAILY_ONCE"), false)),
           "eligibilityFailure must reject completed DAILY quest with InacceptableWhenCompleted=true");
     }
-    check(plain.registerAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE")) == 0,
+    require(plain.registerAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE")) == 0,
         "plain registerAvailable must exclude InacceptableWhenCompleted quests");
-    check(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE"), false) == 0,
+    require(indexed.registerStageAvailable(OWNER, List.of("Q_REP_ONCE", "Q_DAILY_ONCE"), false) == 0,
         "indexed registerStageAvailable must exclude InacceptableWhenCompleted quests");
     var repReaccept = plain.accept(OWNER, "Q_REP_ONCE");
-    check(!repReaccept.ok() && "QUEST_ALREADY_COMPLETED".equals(repReaccept.code()),
+    require(!repReaccept.ok() && "QUEST_ALREADY_COMPLETED".equals(repReaccept.code()),
         "expected QUEST_ALREADY_COMPLETED for Q_REP_ONCE, got " + repReaccept.code());
     var dailyReaccept = plain.accept(OWNER, "Q_DAILY_ONCE");
-    check(!dailyReaccept.ok() && "QUEST_ALREADY_COMPLETED".equals(dailyReaccept.code()),
+    require(!dailyReaccept.ok() && "QUEST_ALREADY_COMPLETED".equals(dailyReaccept.code()),
         "expected QUEST_ALREADY_COMPLETED for Q_DAILY_ONCE, got " + dailyReaccept.code());
     insertActive(db, "Q_REP_ONCE", "重复");
     var report = QuestDeadlockDoctor.inspect(dbFile, 1L, OWNER);
     var expectedFinding = new QuestDeadlockDoctor.Finding(
         QuestDeadlockDoctor.Code.COMPLETED_ONCE, "Q_REP_ONCE", "", 0);
-    check(report.findings().contains(expectedFinding),
+    require(report.findings().contains(expectedFinding),
         "QuestDeadlockDoctor must report COMPLETED_ONCE for InacceptableWhenCompleted=true");
     var staleComplete = plain.complete(OWNER, "Q_REP_ONCE", "", false);
-    check(!staleComplete.ok() && "QUEST_ALREADY_COMPLETED".equals(staleComplete.code()),
+    require(!staleComplete.ok() && "QUEST_ALREADY_COMPLETED".equals(staleComplete.code()),
         "stale active InacceptableWhenCompleted quest must be rejected on complete, got " + staleComplete.code());
     deleteActive(db, "Q_REP_ONCE");
   }
@@ -483,11 +484,11 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertActive(db, "Q_EXCL_B", "支线");
     long goldBefore = goldOf(db);
     var first = runtime.complete(OWNER, "Q_EXCL_A", "", false);
-    check(first.ok(), "first exclusive quest Q_EXCL_A must complete");
+    require(first.ok(), "first exclusive quest Q_EXCL_A must complete");
     var second = runtime.complete(OWNER, "Q_EXCL_B", "", false);
-    check(!second.ok() && "EXCLUSIVE_QUEST_ACTIVE|Q_EXCL_A".equals(second.code()),
+    require(!second.ok() && "EXCLUSIVE_QUEST_ACTIVE|Q_EXCL_A".equals(second.code()),
         "expected EXCLUSIVE_QUEST_ACTIVE|Q_EXCL_A, got " + second.code());
-    check(goldOf(db) == goldBefore + 500L, "second exclusive quest must not grant gold");
+    require(goldOf(db) == goldBefore + 500L, "second exclusive quest must not grant gold");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_EXCL_A'", 1);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_EXCL_B'", 0);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='Q_EXCL_B'", 0);
@@ -509,13 +510,13 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       start.countDown();
       var outA = futureA.get();
       var outB = futureB.get();
-      check(outA.ok() ^ outB.ok(), "exactly one concurrent exclusive quest must succeed");
+      require(outA.ok() ^ outB.ok(), "exactly one concurrent exclusive quest must succeed");
       String winner = outA.ok() ? "Q_CONC_A" : "Q_CONC_B";
       var loser = outA.ok() ? outB : outA;
-      check(("EXCLUSIVE_QUEST_ACTIVE|" + winner).equals(loser.code()),
+      require(("EXCLUSIVE_QUEST_ACTIVE|" + winner).equals(loser.code()),
           "expected EXCLUSIVE_QUEST_ACTIVE|" + winner + ", got " + loser.code());
     }
-    check(goldOf(db) == goldBefore + 700L, "concurrent exclusive quests must only grant one reward");
+    require(goldOf(db) == goldBefore + 700L, "concurrent exclusive quests must only grant one reward");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id IN ('Q_CONC_A','Q_CONC_B')", 1);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id IN ('Q_CONC_A','Q_CONC_B')", 1);
     deleteActive(db, "Q_CONC_A");
@@ -557,9 +558,9 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
   }
 
   private static void completeRepeatCycle(QuestRuntimeDao runtime, String questId) {
-    check(runtime.accept(OWNER, questId).ok(), "accept failed for " + questId);
+    require(runtime.accept(OWNER, questId).ok(), "accept failed for " + questId);
     runtime.refresh(OWNER);
-    check(runtime.complete(OWNER, questId, "", false).ok(), "complete failed for " + questId);
+    require(runtime.complete(OWNER, questId, "", false).ok(), "complete failed for " + questId);
   }
 
   private static void verifyExpiryAndTimedItemFiltering(Database db) throws Exception {
@@ -570,39 +571,39 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     var runtime = new QuestRuntimeDao(db, false);
     var rules = new QuestRulesDao(db);
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, OWNER, "ITEM_COLLECT", true) == 3L, "allowExpirable=true must be 3");
-      check(RewardInventory.count(conn, OWNER, "ITEM_COLLECT", false) == 1L, "allowExpirable=false must be 1");
-      check(runtime.accept(OWNER, "Q_EXP_DISALLOW").ok(), "accept Q_EXP_DISALLOW failed");
-      check(!QuestCollectionProgress.ready(conn, OWNER, rules.find("Q_EXP_DISALLOW")),
+      require(RewardInventory.count(conn, OWNER, "ITEM_COLLECT", true) == 3L, "allowExpirable=true must be 3");
+      require(RewardInventory.count(conn, OWNER, "ITEM_COLLECT", false) == 1L, "allowExpirable=false must be 1");
+      require(runtime.accept(OWNER, "Q_EXP_DISALLOW").ok(), "accept Q_EXP_DISALLOW failed");
+      require(!QuestCollectionProgress.ready(conn, OWNER, rules.find("Q_EXP_DISALLOW")),
           "timed/expired items must not satisfy IsAllowExpirableItems=false");
       var drops = new ArrayList<MonsterLootDao.Item>();
       QuestCollectionProgress.appendCollectibles(
           conn, OWNER, "run-exp", "sec-1", STAGE, "NORMAL", "NPC_DROP", "NORMAL", drops,
           new java.util.Random(1L));
-      check(drops.size() == 1 && "ITEM_COLLECT".equals(drops.get(0).id()),
+      require(drops.size() == 1 && "ITEM_COLLECT".equals(drops.get(0).id()),
           "drop deficit must ignore expirable items when IsAllowExpirableItems=false");
     }
     var denied = runtime.complete(OWNER, "Q_EXP_DISALLOW", "", false);
-    check(!denied.ok() && "NOT_COMPLETABLE".equals(denied.code()),
+    require(!denied.ok() && "NOT_COMPLETABLE".equals(denied.code()),
         "expected NOT_COMPLETABLE, got " + denied.code());
     checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
         + " AND item_id='ITEM_COLLECT'", 6);
     insertInv(db, 3, "ITEM_COLLECT", 1L, 1, null);
-    check(runtime.complete(OWNER, "Q_EXP_DISALLOW", "", false).ok(), "2 permanent items must complete");
+    require(runtime.complete(OWNER, "Q_EXP_DISALLOW", "", false).ok(), "2 permanent items must complete");
     checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
         + " AND item_id='ITEM_COLLECT' AND coalesce(expire_time,'')=''", 0);
     checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
         + " AND item_id='ITEM_COLLECT' AND expire_time='2099-01-01 00:00:00'", 2);
     checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
         + " AND item_id='ITEM_COLLECT' AND expire_time='2020-01-01 00:00:00'", 3);
-    check(runtime.accept(OWNER, "Q_EXP_ALLOW").ok(), "accept Q_EXP_ALLOW failed");
-    check(runtime.complete(OWNER, "Q_EXP_ALLOW", "", false).ok(), "default quest must accept non-expired timed");
+    require(runtime.accept(OWNER, "Q_EXP_ALLOW").ok(), "accept Q_EXP_ALLOW failed");
+    require(runtime.complete(OWNER, "Q_EXP_ALLOW", "", false).ok(), "default quest must accept non-expired timed");
     checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
         + " AND item_id='ITEM_COLLECT' AND expire_time='2099-01-01 00:00:00'", 0);
     checkCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=?"
         + " AND item_id='ITEM_COLLECT' AND expire_time='2020-01-01 00:00:00'", 3);
     var acceptDenied = runtime.accept(OWNER, "Q_ACCEPT_ITEM");
-    check(!acceptDenied.ok() && "ACCEPT_ITEM_REQUIRED|ITEM_COLLECT|1".equals(acceptDenied.code()),
+    require(!acceptDenied.ok() && "ACCEPT_ITEM_REQUIRED|ITEM_COLLECT|1".equals(acceptDenied.code()),
         "expired item must not satisfy accept requirement, got " + acceptDenied.code());
   }
 
@@ -623,10 +624,10 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertInv(db, 2, "ITEM_FILLER", 3L, 1, null);
     insertInv(db, 3, "ITEM_FILLER", 3L, 1, null);
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_EXP_FULL").ok(), "accept Q_EXP_FULL failed");
+    require(runtime.accept(OWNER, "Q_EXP_FULL").ok(), "accept Q_EXP_FULL failed");
     runtime.refresh(OWNER);
     var full = runtime.complete(OWNER, "Q_EXP_FULL", "", false);
-    check(!full.ok() && "INVENTORY_FULL".equals(full.code()), "expected INVENTORY_FULL, got " + full.code());
+    require(!full.ok() && "INVENTORY_FULL".equals(full.code()), "expected INVENTORY_FULL, got " + full.code());
     checkState(db, "Q_EXP_FULL", "COMPLETABLE");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_EXP_FULL'", 0);
     checkCount(db, "SELECT stack_count FROM character_inventory WHERE character_id=? AND item_id='ITEM_COLLECT'", 3);
@@ -638,7 +639,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     clearInventory(db);
     insertInv(db, 0, "ITEM_COLLECT", 1L, 4, null);
     var runtime = new QuestRuntimeDao(db, false);
-    check(runtime.accept(OWNER, "Q_CONCURRENT").ok(), "accept Q_CONCURRENT failed");
+    require(runtime.accept(OWNER, "Q_CONCURRENT").ok(), "accept Q_CONCURRENT failed");
     runtime.refresh(OWNER);
     var barrier = new CyclicBarrier(2);
     var pool = Executors.newFixedThreadPool(2);
@@ -656,7 +657,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       long rejected = outcomes.stream()
           .filter(o -> !o.ok() && ("NOT_ACTIVE".equals(o.code()) || "QUEST_ALREADY_COMPLETED".equals(o.code())))
           .count();
-      check(okCount == 1 && rejected == 1, "expected 1 OK + 1 rejected, got " + outcomes);
+      require(okCount == 1 && rejected == 1, "expected 1 OK + 1 rejected, got " + outcomes);
     } finally {
       pool.shutdownNow();
     }
@@ -700,8 +701,8 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       ps.setString(3, kind);
       ps.setString(4, target);
       try (var rows = ps.executeQuery()) {
-        check(rows.next(), "missing counter " + quest + "/" + kind + "/" + target);
-        check(rows.getInt(1) == required && rows.getInt(2) == remaining,
+        require(rows.next(), "missing counter " + quest + "/" + kind + "/" + target);
+        require(rows.getInt(1) == required && rows.getInt(2) == remaining,
             "unexpected counter " + quest + "/" + kind + ": req=" + rows.getInt(1) + " rem=" + rows.getInt(2));
       }
     }
@@ -710,20 +711,15 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
   private static void checkState(Database db, String quest, String expected) throws Exception {
     try (var conn = db.open()) {
       String actual = QuestProgressStore.readState(conn, OWNER, quest, "");
-      check(expected.equals(actual), "state mismatch for " + quest + ": expected=" + expected + " actual=" + actual);
+      require(expected.equals(actual), "state mismatch for " + quest + ": expected=" + expected + " actual=" + actual);
     }
   }
 
   private static void checkCount(Database db, String sql, long expected) throws Exception {
     try (var conn = db.open()) {
       long actual = QuestEligibilityRules.number(conn, sql, OWNER);
-      check(actual == expected, "count mismatch: expected=" + expected + " actual=" + actual + " sql=" + sql);
+      require(actual == expected, "count mismatch: expected=" + expected + " actual=" + actual + " sql=" + sql);
     }
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

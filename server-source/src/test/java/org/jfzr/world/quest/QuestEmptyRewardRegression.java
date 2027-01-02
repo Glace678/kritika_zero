@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,13 +38,13 @@ public final class QuestEmptyRewardRegression {
   private QuestEmptyRewardRegression() {}
 
   public static void main(String[] args) throws Exception {
-    check(args.length == 3 || args.length == 4,
+    require(args.length == 3 || args.length == 4,
         "Expected Resource, static-only.db, work and optional failure case");
     Path root = Path.of(args[0]).toRealPath();
     Path seed = Path.of(args[1]).toRealPath();
     Path work = Path.of(args[2]).toRealPath();
-    check(seed.getFileName().toString().equals("static-only.db"), "Wrong seed");
-    check(!work.startsWith(root), "Do not write inside Resource");
+    require(seed.getFileName().toString().equals("static-only.db"), "Wrong seed");
+    require(!work.startsWith(root), "Do not write inside Resource");
     String url = "jdbc:sqlite:" + seed.toUri().toASCIIString() + "?mode=ro&immutable=1";
     try (var reference = DriverManager.getConnection(url)) {
       clean(reference, 0);
@@ -75,7 +76,7 @@ public final class QuestEmptyRewardRegression {
       QuestRulesMigration.apply(db, root.toString());
       entries = select(connection, root);
       var service = new QuestRuntimeDao(db, true);
-      check(service.hasStageIndex(), "Missing stage registration index");
+      require(service.hasStageIndex(), "Missing stage registration index");
       for (var entry : entries.values()) {
         prepare(connection, service, entry);
       }
@@ -83,7 +84,7 @@ public final class QuestEmptyRewardRegression {
       repeat(connection, service, entries, first);
     }
     try (var db = new Database(file.toString()); var connection = db.open()) {
-      check(first.equals(snapshot(connection, entries)), "Reopen changed state");
+      require(first.equals(snapshot(connection, entries)), "Reopen changed state");
       repeat(connection, new QuestRuntimeDao(db, false), entries, first);
     }
     receipt(entries, first);
@@ -98,13 +99,13 @@ public final class QuestEmptyRewardRegression {
       if (group == null) {
         continue;
       }
-      check(rule.equals(QuestRulesDao.find(db, rule.id())), "XML and DAO rule disagree");
-      check(rule.reward("ACCEPT").name().equals("AcceptReward"), "Missing accept reward structure");
-      check(rule.reward("ACCEPT").children().stream().allMatch(QuestRulesDao.Value::empty),
+      require(rule.equals(QuestRulesDao.find(db, rule.id())), "XML and DAO rule disagree");
+      require(rule.reward("ACCEPT").name().equals("AcceptReward"), "Missing accept reward structure");
+      require(rule.reward("ACCEPT").children().stream().allMatch(QuestRulesDao.Value::empty),
           "Nonempty reward in test group");
       entries.put(rule.id(), new Entry(4000 + entries.size(), rule.id(), group));
     }
-    check(entries.size() == 42 && entries.containsKey(CONTROL), "Review XML selection");
+    require(entries.size() == 42 && entries.containsKey(CONTROL), "Review XML selection");
     return entries;
   }
 
@@ -127,7 +128,7 @@ public final class QuestEmptyRewardRegression {
     if (rule.accept().children().stream().anyMatch(QuestEmptyRewardRegression::otherCondition)) {
       return null;
     }
-    check(names.size() == 1, "Expected exactly one unsupported field");
+    require(names.size() == 1, "Expected exactly one unsupported field");
     return names.first();
   }
 
@@ -147,19 +148,19 @@ public final class QuestEmptyRewardRegression {
         var character = db.prepareStatement(role)) {
       account.setInt(1, entry.owner());
       account.setString(2, "qa_accept_account_" + entry.owner());
-      check(account.executeUpdate() == 1, "Missing account");
+      require(account.executeUpdate() == 1, "Missing account");
       character.setInt(1, entry.owner());
       character.setInt(2, entry.owner());
       character.setString(3, "qa_accept_role_" + entry.owner());
-      check(character.executeUpdate() == 1, "Missing role");
+      require(character.executeUpdate() == 1, "Missing role");
     }
-    check(service.registerStageAvailable(entry.owner(), List.of(entry.id()), false) == 1, "Not registered");
+    require(service.registerStageAvailable(entry.owner(), List.of(entry.id()), false) == 1, "Not registered");
     String sql = "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=? AND state='AVAILABLE'";
     try (var available = db.prepareStatement(sql)) {
       available.setInt(1, entry.owner());
       available.setString(2, entry.id());
       try (var row = available.executeQuery()) {
-        check(row.next() && row.getInt(1) == 1, "Wrong available record");
+        require(row.next() && row.getInt(1) == 1, "Wrong available record");
       }
     }
   }
@@ -172,7 +173,7 @@ public final class QuestEmptyRewardRegression {
       var service = new QuestRuntimeDao(db, true);
       makeAvailable(connection, service, entry);
       boolean ignored = mode.equals("refuse-accept");
-      check(ignored || mode.equals("rollback-notice"), "Unknown failure fixture");
+      require(ignored || mode.equals("rollback-notice"), "Unknown failure fixture");
       String target = ignored ? "state" : "on_notice";
       String expression = ignored ? "NEW.state='ACCEPTED'" : "NEW.on_notice=1";
       String refusal = ignored ? "IGNORE" : "ROLLBACK,'authored notice not saved'";
@@ -187,18 +188,18 @@ public final class QuestEmptyRewardRegression {
       }
       String cause = failure == null ? "" : failure.getCause().toString();
       String expected = ignored ? "Quest acceptance did not persist" : "authored notice not saved";
-      check(cause.contains(expected), "original acceptance error missing: " + cause);
+      require(cause.contains(expected), "original acceptance error missing: " + cause);
       if (!ignored) {
-        check(failure.getCause().getSuppressed().length == 1, "Secondary rollback failure was not retained");
+        require(failure.getCause().getSuppressed().length == 1, "Secondary rollback failure was not retained");
       }
-      check(number(connection, "SELECT count(*) FROM character_quest WHERE state='AVAILABLE'") == 1,
+      require(number(connection, "SELECT count(*) FROM character_quest WHERE state='AVAILABLE'") == 1,
           "Failed request changed quest state");
-      check(number(connection, "SELECT count(*) FROM character_quest_reward_event") == 0,
+      require(number(connection, "SELECT count(*) FROM character_quest_reward_event") == 0,
           "A failed acceptance produced a receipt");
       sql.execute("DROP TRIGGER fixture");
       accept(service, entry, true);
       accept(service, entry, false);
-      check(number(connection, "SELECT count(*) FROM character_quest_reward_event WHERE event='ACCEPT'") == 1,
+      require(number(connection, "SELECT count(*) FROM character_quest_reward_event WHERE event='ACCEPT'") == 1,
           "Retry or replay duplicated a receipt");
       System.out.println("Active DAO preserved original error and rollback; "
           + "retry and replay recorded once: " + mode);
@@ -207,10 +208,10 @@ public final class QuestEmptyRewardRegression {
 
   private static void accept(QuestRuntimeDao service, Entry entry, boolean first) {
     var result = service.accept(entry.owner(), entry.id());
-    check(result.ok() && result.changed() == first, "Unexpected accept transition");
-    check(result.items().isEmpty() && result.removed().isEmpty(), "Inventory changed");
-    check(result.gold() == 0 && result.oldGold() == 0, "Wallet changed");
-    check(result.promotion() == null && result.progression() == null, "Unexpected progression");
+    require(result.ok() && result.changed() == first, "Unexpected accept transition");
+    require(result.items().isEmpty() && result.removed().isEmpty(), "Inventory changed");
+    require(result.gold() == 0 && result.oldGold() == 0, "Wallet changed");
+    require(result.promotion() == null && result.progression() == null, "Unexpected progression");
   }
 
   private static void repeat(Connection db, QuestRuntimeDao service, Map<String, Entry> entries,
@@ -218,10 +219,10 @@ public final class QuestEmptyRewardRegression {
     long version = number(db, "PRAGMA data_version");
     for (var entry : entries.values()) {
       accept(service, entry, false);
-      check(service.refresh(entry.owner()).isEmpty(), "Refresh changed state");
+      require(service.refresh(entry.owner()).isEmpty(), "Refresh changed state");
     }
-    check(number(db, "PRAGMA data_version") == version, "Unexpected repeat write");
-    check(first.equals(snapshot(db, entries)), "Repeated accept or refresh changed persistence");
+    require(number(db, "PRAGMA data_version") == version, "Unexpected repeat write");
+    require(first.equals(snapshot(db, entries)), "Repeated accept or refresh changed persistence");
   }
 
   private static Map<String, State> snapshot(Connection db, Map<String, Entry> entries) throws Exception {
@@ -238,38 +239,38 @@ public final class QuestEmptyRewardRegression {
     try (var statement = db.createStatement(); var row = statement.executeQuery(sql)) {
       while (row.next()) {
         String id = row.getString(2);
-        check(row.getInt(1) == entries.get(id).owner(), "Owner mismatch");
+        require(row.getInt(1) == entries.get(id).owner(), "Owner mismatch");
         boolean control = id.equals(CONTROL);
-        check(row.getString(4).equals(control ? "COMPLETABLE" : "ACCEPTED"), "Unexpected state");
-        check(row.getInt(5) == (control ? 1 : 3), "Unexpected state code");
+        require(row.getString(4).equals(control ? "COMPLETABLE" : "ACCEPTED"), "Unexpected state");
+        require(row.getInt(5) == (control ? 1 : 3), "Unexpected state code");
         var state = new State(row.getLong(3), row.getString(4), row.getString(6), row.getString(7),
             row.getLong(8), row.getString(9), row.getString(10));
-        check(rows.put(id, state) == null, "Duplicate quest or event");
+        require(rows.put(id, state) == null, "Duplicate quest or event");
       }
     }
-    check(rows.keySet().equals(entries.keySet()), "Missing persisted records");
+    require(rows.keySet().equals(entries.keySet()), "Missing persisted records");
     return rows;
   }
 
   private static void clean(Connection db, int size) throws Exception {
     for (String table : List.of("account", "game_character", "character_quest", "character_quest_reward_event")) {
-      check(number(db, "SELECT COUNT(*) FROM " + table) == size, "Unexpected state count: " + table);
+      require(number(db, "SELECT COUNT(*) FROM " + table) == size, "Unexpected state count: " + table);
     }
     for (String table : UNTOUCHED) {
-      check(number(db, "SELECT COUNT(*) FROM " + table) == 0, "Unexpected change: " + table);
+      require(number(db, "SELECT COUNT(*) FROM " + table) == 0, "Unexpected change: " + table);
     }
     String initial = "SELECT COUNT(*) FROM class_template WHERE class_type=27";
-    check(number(db, initial) == 1, "Missing starting class");
+    require(number(db, initial) == 1, "Missing starting class");
     String changed = """
         SELECT COUNT(*) FROM game_character
         WHERE level<>1 OR exp<>0 OR gold<>0 OR dia<>0 OR class_id<>27 OR account_id<>id
         """;
-    check(number(db, changed) == 0, "Unexpected level, class, owner or wallet");
+    require(number(db, changed) == 0, "Unexpected level, class, owner or wallet");
   }
 
   private static long number(Connection db, String sql) throws Exception {
     try (var statement = db.createStatement(); var rows = statement.executeQuery(sql)) {
-      check(rows.next(), "Missing aggregate");
+      require(rows.next(), "Missing aggregate");
       return rows.getLong(1);
     }
   }
@@ -292,9 +293,4 @@ public final class QuestEmptyRewardRegression {
         first.size(), first.size(), 2 * entries.size(), 2 * entries.size(), entries.size());
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

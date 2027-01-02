@@ -5,6 +5,7 @@
 
 package org.jfzr.handler;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -113,9 +114,4 @@ public final class GuildExpeditionQueryRegression {
     }
   }
 
-  private static void require(boolean value, String message) {
-    if (!value) {
-      throw new AssertionError(message);
-    }
-  }
 }

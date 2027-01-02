@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建服务端后编译并运行本类，覆盖单交/批交、领邮、重登同步与回滚路径。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -265,23 +266,23 @@ public final class PromotionRewardDeliveryRegression {
   private static void verifySinglePromotionSelectionAndThirdClassRollback(
       Database db, QuestRuntimeDao runtime) throws Exception {
     var rejected = runtime.complete(CHAR_SINGLE, "Q_PROMO_SELECT", "mage_staff", false);
-    check(!rejected.ok() && "INVALID_SELECTION".equals(rejected.code()),
+    require(!rejected.ok() && "INVALID_SELECTION".equals(rejected.code()),
         "third-class equip on promotion must fail with INVALID_SELECTION");
     try (var conn = db.open()) {
-      check(classId(conn, CHAR_SINGLE) == 1, "rejected promotion must keep old class");
-      check(RewardInventory.count(conn, CHAR_SINGLE, "mage_staff") == 0, "mage_staff not granted");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=" + CHAR_SINGLE) == 0,
+      require(classId(conn, CHAR_SINGLE) == 1, "rejected promotion must keep old class");
+      require(RewardInventory.count(conn, CHAR_SINGLE, "mage_staff") == 0, "mage_staff not granted");
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=" + CHAR_SINGLE) == 0,
           "rejected promotion must not archive");
     }
 
     var ok = runtime.complete(CHAR_SINGLE, "Q_PROMO_SELECT", "berserker_gs", false);
-    check(ok.ok() && ok.changed() && ok.promotion() != null,
+    require(ok.ok() && ok.changed() && ok.promotion() != null,
         "target-class exclusive weapon on promotion must succeed: " + ok.code());
     try (var conn = db.open()) {
-      check(classId(conn, CHAR_SINGLE) == 2, "class_id must change to BERSERKER(2)");
-      check(RewardInventory.count(conn, CHAR_SINGLE, "berserker_gs") == 1,
+      require(classId(conn, CHAR_SINGLE) == 2, "class_id must change to BERSERKER(2)");
+      require(RewardInventory.count(conn, CHAR_SINGLE, "berserker_gs") == 1,
           "berserker_gs must be in character_inventory");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id="
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id="
           + CHAR_SINGLE + " AND quest_id='Q_PROMO_SELECT' AND reward='berserker_gs'") == 1,
           "promotion quest must archive with berserker_gs");
     }
@@ -290,13 +291,13 @@ public final class PromotionRewardDeliveryRegression {
   private static void verifyBatchPromotionAutoSelection(Database db, QuestRuntimeDao runtime)
       throws Exception {
     var ok = runtime.complete(CHAR_BATCH, "Q_PROMO_BATCH", "", true);
-    check(ok.ok() && ok.changed() && ok.promotion() != null,
+    require(ok.ok() && ok.changed() && ok.promotion() != null,
         "batch promotion must auto-select target-class weapon: " + ok.code());
     try (var conn = db.open()) {
-      check(classId(conn, CHAR_BATCH) == 2, "batch promotion must update class_id to 2");
-      check(RewardInventory.count(conn, CHAR_BATCH, "berserker_gs") == 1,
+      require(classId(conn, CHAR_BATCH) == 2, "batch promotion must update class_id to 2");
+      require(RewardInventory.count(conn, CHAR_BATCH, "berserker_gs") == 1,
           "batch promotion must grant berserker_gs");
-      check(RewardInventory.count(conn, CHAR_BATCH, "mage_staff") == 0,
+      require(RewardInventory.count(conn, CHAR_BATCH, "mage_staff") == 0,
           "batch promotion must not grant mage_staff");
     }
   }
@@ -304,26 +305,26 @@ public final class PromotionRewardDeliveryRegression {
   private static void verifyMailAndBuffDeliveryAndIdempotency(Database db, QuestRuntimeDao runtime)
       throws Exception {
     var ok = runtime.complete(CHAR_MAIL_BUFF, "Q_PROMO_MAIL_BUFF", "", false);
-    check(ok.ok() && ok.changed(), "mail+buff promotion must succeed: " + ok.code());
+    require(ok.ok() && ok.changed(), "mail+buff promotion must succeed: " + ok.code());
 
     var mailService = new MailService(db);
     var mails = mailService.listDetailed(CHAR_MAIL_BUFF);
-    check(mails.size() == 2, "expected 2 system mails in track2_mail, got " + mails.size());
+    require(mails.size() == 2, "expected 2 system mails in track2_mail, got " + mails.size());
     for (var detail : mails) {
-      check("SYSTEM".equals(detail.mailKind()), "mail_kind must be SYSTEM");
-      check("冒险者协会".equals(detail.senderName()), "sender must be default system sender");
+      require("SYSTEM".equals(detail.mailKind()), "mail_kind must be SYSTEM");
+      require("冒险者协会".equals(detail.senderName()), "sender must be default system sender");
       mailService.claim(CHAR_MAIL_BUFF, detail.message().id());
     }
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, CHAR_MAIL_BUFF, "promo_avatar_box") == 1,
+      require(RewardInventory.count(conn, CHAR_MAIL_BUFF, "promo_avatar_box") == 1,
           "claimed mail must grant promo_avatar_box");
-      check(RewardInventory.count(conn, CHAR_MAIL_BUFF, "promo_celebration_scroll") == 2,
+      require(RewardInventory.count(conn, CHAR_MAIL_BUFF, "promo_celebration_scroll") == 2,
           "claimed mail must grant 2 promo_celebration_scroll");
     }
 
     var aux = new QuestAuxiliaryDao(db);
     var buffs = aux.activeBuffs(CHAR_MAIL_BUFF);
-    check(buffs.size() == 1 && "BUFF_PROMO_CELEBRATE".equals(buffs.getFirst().buffId())
+    require(buffs.size() == 1 && "BUFF_PROMO_CELEBRATE".equals(buffs.getFirst().buffId())
         && buffs.getFirst().expiresAt() > System.currentTimeMillis() / 1000L,
         "validated buff must be persisted with positive expiry");
 
@@ -334,9 +335,9 @@ public final class PromotionRewardDeliveryRegression {
       activateQuest(st, CHAR_MAIL_BUFF, "Q_PROMO_MAIL_BUFF", "CLASS");
     }
     var replay = runtime.complete(CHAR_MAIL_BUFF, "Q_PROMO_MAIL_BUFF", "", false);
-    check(!replay.ok() && "QUEST_CYCLE_COMPLETED".equals(replay.code()),
+    require(!replay.ok() && "QUEST_CYCLE_COMPLETED".equals(replay.code()),
         "replayed completion must be rejected by reward event idempotency: " + replay.code());
-    check(mailService.listDetailed(CHAR_MAIL_BUFF).size() == 2,
+    require(mailService.listDetailed(CHAR_MAIL_BUFF).size() == 2,
         "replayed completion must not send duplicate system mails");
   }
 
@@ -358,12 +359,12 @@ public final class PromotionRewardDeliveryRegression {
       first.playerSerial(9001);
       QuestAuxiliarySync.publish(ctx, first);
       List<Integer> firstOpcodes = drainOpcodes(ch1);
-      check(firstOpcodes.contains(6758), "online sync must push 0x1A66 buff packet");
-      check(firstOpcodes.contains(49492), "online sync must push 0xC154 MailArrived packet");
+      require(firstOpcodes.contains(6758), "online sync must push 0x1A66 buff packet");
+      require(firstOpcodes.contains(49492), "online sync must push 0xC154 MailArrived packet");
 
       QuestAuxiliarySync.publish(ctx, first);
       List<Integer> repeatOpcodes = drainOpcodes(ch1);
-      check(!repeatOpcodes.contains(6758) && !repeatOpcodes.contains(49492),
+      require(!repeatOpcodes.contains(6758) && !repeatOpcodes.contains(49492),
           "same-session repeat publish must deduplicate buff and mail arrival");
 
       Session relogin = new Session("promo-sync-2", ch2, Stage.GAME);
@@ -371,8 +372,8 @@ public final class PromotionRewardDeliveryRegression {
       relogin.playerSerial(9002);
       QuestAuxiliarySync.publish(ctx, relogin);
       List<Integer> reloginOpcodes = drainOpcodes(ch2);
-      check(reloginOpcodes.contains(6758), "relogin sync must re-push unexpired buff");
-      check(reloginOpcodes.contains(49492), "relogin sync must re-push unread mail red dot");
+      require(reloginOpcodes.contains(6758), "relogin sync must re-push unexpired buff");
+      require(reloginOpcodes.contains(49492), "relogin sync must re-push unread mail red dot");
 
       // Expire the buff and mark mail read -> relogin should not push either.
       try (var conn = db.open(); var st = conn.createStatement()) {
@@ -384,8 +385,8 @@ public final class PromotionRewardDeliveryRegression {
       afterExpiry.playerSerial(9003);
       QuestAuxiliarySync.publish(ctx, afterExpiry);
       List<Integer> expiredOpcodes = drainOpcodes(ch3);
-      check(!expiredOpcodes.contains(6758), "expired buff must not be pushed on relogin");
-      check(!expiredOpcodes.contains(49492), "read mail must not trigger MailArrived");
+      require(!expiredOpcodes.contains(6758), "expired buff must not be pushed on relogin");
+      require(!expiredOpcodes.contains(49492), "read mail must not trigger MailArrived");
     } finally {
       ch1.finishAndReleaseAll();
       ch2.finishAndReleaseAll();
@@ -402,13 +403,13 @@ public final class PromotionRewardDeliveryRegression {
     } catch (IllegalStateException expected) {
       threw = true;
     }
-    check(threw, "missing target class in ClassInfo must fail and roll back");
+    require(threw, "missing target class in ClassInfo must fail and roll back");
     try (var conn = db.open()) {
-      check(classId(conn, CHAR_BAD_TARGET) == 1, "bad target class must keep old class");
-      check(RewardInventory.count(conn, CHAR_BAD_TARGET, "berserker_gs") == 0, "no bag write");
-      check(count(conn, "SELECT COUNT(*) FROM track2_mail WHERE owner=" + CHAR_BAD_TARGET) == 0,
+      require(classId(conn, CHAR_BAD_TARGET) == 1, "bad target class must keep old class");
+      require(RewardInventory.count(conn, CHAR_BAD_TARGET, "berserker_gs") == 0, "no bag write");
+      require(count(conn, "SELECT COUNT(*) FROM track2_mail WHERE owner=" + CHAR_BAD_TARGET) == 0,
           "no mail write on rollback");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id="
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id="
           + CHAR_BAD_TARGET) == 0, "no archive on rollback");
     }
   }
@@ -421,14 +422,14 @@ public final class PromotionRewardDeliveryRegression {
     } catch (IllegalStateException expected) {
       threw = true;
     }
-    check(threw, "unknown BuffsToGive id not in BuffList must fail and roll back");
+    require(threw, "unknown BuffsToGive id not in BuffList must fail and roll back");
     try (var conn = db.open()) {
-      check(classId(conn, CHAR_BAD_BUFF) == 1, "bad buff must roll back class change");
-      check(count(conn, "SELECT COUNT(*) FROM track2_mail WHERE owner=" + CHAR_BAD_BUFF) == 0,
+      require(classId(conn, CHAR_BAD_BUFF) == 1, "bad buff must roll back class change");
+      require(count(conn, "SELECT COUNT(*) FROM track2_mail WHERE owner=" + CHAR_BAD_BUFF) == 0,
           "bad buff must roll back mail write");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_buff WHERE character_id="
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_buff WHERE character_id="
           + CHAR_BAD_BUFF) == 0, "bad buff must not persist");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id="
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE character_id="
           + CHAR_BAD_BUFF) == 0, "bad buff must not archive quest");
     }
   }
@@ -458,9 +459,4 @@ public final class PromotionRewardDeliveryRegression {
     return QuestEligibilityRules.number(conn, sql);
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

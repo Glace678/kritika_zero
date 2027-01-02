@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -39,33 +40,33 @@ public final class QuestPredicateRegression {
         var rows = query.executeQuery("SELECT name,wire_value FROM stage_difficulty_enum ORDER BY name")) {
       while (rows.next()) {
         int code = rows.getInt(2);
-        check(!rows.wasNull() && values.add(code), "Missing or ambiguous difficulty value");
-        check(limits.put(rows.getString(1), code) == null, "Repeated difficulty name");
+        require(!rows.wasNull() && values.add(code), "Missing or ambiguous difficulty value");
+        require(limits.put(rows.getString(1), code) == null, "Repeated difficulty name");
       }
     }
-    check(!values.isEmpty() && values.first() == 0, "Missing base difficulty");
+    require(!values.isEmpty() && values.first() == 0, "Missing base difficulty");
   }
 
   public static void main(String[] args) throws Exception {
-    check(args.length == 3, "Expected Resource, static-only.db and surface exclusion IDs");
+    require(args.length == 3, "Expected Resource, static-only.db and surface exclusion IDs");
     Path root = Path.of(args[0]).toRealPath().resolve("Common/Database");
     Path seed = Path.of(args[1]).toRealPath();
-    check(seed.getFileName().toString().equals("static-only.db"), "Only an empty seed is allowed");
+    require(seed.getFileName().toString().equals("static-only.db"), "Only an empty seed is allowed");
     var catalog = QuestXmlCorpus.read(root);
-    check(catalog.sources().size() == 22, "Unexpected file count");
+    require(catalog.sources().size() == 22, "Unexpected file count");
     try (var db = DriverManager.getConnection("jdbc:sqlite:" + seed.toUri().toASCIIString()
         + "?mode=ro&immutable=1"); var statement = db.createStatement()) {
       statement.execute("PRAGMA query_only=ON");
       try (var query = statement.executeQuery("PRAGMA query_only")) {
-        check(query.next() && query.getInt(1) == 1, "Seed is not read only");
+        require(query.next() && query.getInt(1) == 1, "Seed is not read only");
       }
       try (var query = statement.executeQuery("SELECT COUNT(*) FROM quest_rule_definition")) {
-        check(query.next() && query.getLong(1) == catalog.enabled().size(), "Stored rule count mismatch");
+        require(query.next() && query.getLong(1) == catalog.enabled().size(), "Stored rule count mismatch");
       }
       new QuestPredicateRegression(db).run(db, catalog);
       topology(catalog, Set.of(args[2].split(",", -1)));
       try (var query = statement.executeQuery("SELECT total_changes()")) {
-        check(query.next() && query.getLong(1) == 0, "Unexpected changes");
+        require(query.next() && query.getLong(1) == 0, "Unexpected changes");
       }
     }
   }
@@ -74,7 +75,7 @@ public final class QuestPredicateRegression {
     var rules = new TreeMap<>(catalog.enabled());
     for (var entry : rules.entrySet()) {
       var stored = QuestRulesDao.find(db, entry.getKey());
-      check(entry.getValue().rule().equals(stored), "Stored rule differs from active XML: " + entry.getKey());
+      require(entry.getValue().rule().equals(stored), "Stored rule differs from active XML: " + entry.getKey());
       verifyDifficulty(db, stored);
       observe(stored);
     }
@@ -107,7 +108,7 @@ public final class QuestPredicateRegression {
         }
       }
     }
-    check(gates.keySet().containsAll(surface), "Unknown surface exclusion");
+    require(gates.keySet().containsAll(surface), "Unknown surface exclusion");
     measure("topology", gates);
     gates.keySet().removeAll(surface);
     measure("surface", gates);
@@ -135,7 +136,7 @@ public final class QuestPredicateRegression {
       probes.add(values.first());
       probes.add(values.last());
     } else {
-      check(limits.containsKey(name), "Unknown difficulty");
+      require(limits.containsKey(name), "Unknown difficulty");
       threshold = limits.get(name);
       probes.add(threshold);
       if (values.lower(threshold) != null) {
@@ -147,7 +148,7 @@ public final class QuestPredicateRegression {
     }
     for (int wire : probes) {
       boolean allowed = QuestRuntimeDao.allowsDifficulty(db, rule.id(), wire);
-      check(allowed == (wire >= threshold), "Unexpected difficulty result");
+      require(allowed == (wire >= threshold), "Unexpected difficulty result");
       feed(checks, rule.id());
       feed(checks, name);
       number(checks, wire);
@@ -163,12 +164,12 @@ public final class QuestPredicateRegression {
   private void observe(QuestRulesDao.Rule rule) {
     var exclusive = rule.accept().child("InacceptableWhenCompleted");
     if (!exclusive.text().isBlank()) {
-      check(exclusive.type().equals("bool") && exclusive.strings().isEmpty(), "Unexpected exclusion shape");
+      require(exclusive.type().equals("bool") && exclusive.strings().isEmpty(), "Unexpected exclusion shape");
       add("exclusionScalar");
     }
     var expiry = rule.complete().child("IsAllowExpirableItems");
     if (!expiry.text().isBlank()) {
-      check(expiry.type().equals("bool") && expiry.text().equalsIgnoreCase("false"), "New expiry shape");
+      require(expiry.type().equals("bool") && expiry.text().equalsIgnoreCase("false"), "New expiry shape");
       add("expiryFalse");
     }
     for (var target : rule.complete().child("NpcConditions").children()) {
@@ -213,7 +214,7 @@ public final class QuestPredicateRegression {
     for (var entry : rules.entrySet()) {
       var root = entry.getValue().rule().root();
       var matches = root.children().stream().filter(child -> child.name().equals(name)).toList();
-      check(matches.size() <= 1, "Duplicate condition section");
+      require(matches.size() <= 1, "Duplicate condition section");
       feed(digest, entry.getKey());
       feed(digest, entry.getValue().source());
       number(digest, matches.size());
@@ -248,9 +249,4 @@ public final class QuestPredicateRegression {
     digest.update(bytes);
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

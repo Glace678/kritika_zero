@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】面板两个状态是线格式测试，不表示获得资格、礼品或日疲劳。
  */
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
@@ -25,12 +26,6 @@ public final class ReturneePolicyRegression {
   private static final LocalDateTime FIXED = LocalDateTime.of(2026, 12, 18, 8, 30);
   private static final String WELCOME = "CN_Returnee_WelcomeBox_01_A_Bind";
 
-  private static void check(boolean result, String reason) {
-    if (!result) {
-      throw new AssertionError(reason);
-    }
-  }
-
   private static byte[] panel(LoginProtocolCodec.Returnee returnee) {
     var day = new LoginProtocolCodec.Attendance(0, 0, 0);
     var vip = new LoginProtocolCodec.Vip(0, 0, "", "", "", false);
@@ -42,45 +37,45 @@ public final class ReturneePolicyRegression {
 
   private static void wide(PacketReader reader) {
     int units = reader.u16();
-    check(units >= 1, "bad text length");
+    require(units >= 1, "bad text length");
     reader.bytes((units - 1) * 2);
-    check(reader.u16() == 0, "bad text terminator");
+    require(reader.u16() == 0, "bad text terminator");
   }
 
   private static void wire(LoginProtocolCodec.Returnee flags) {
     var read = new PacketReader(panel(flags));
-    check(read.u32() == 0, "logon result");
+    require(read.u32() == 0, "logon result");
     wide(read);
-    check(read.u32() == 0 && read.u32() == 0 && read.u32() == 0, "front scalars");
-    check(read.u32() == 0, "front flags");
+    require(read.u32() == 0 && read.u32() == 0 && read.u32() == 0, "front scalars");
+    require(read.u32() == 0, "front flags");
     wide(read);
     wide(read);
     wide(read);
-    check(read.u64() == 77, "fixture account");
-    check(read.u16() == 37632 && read.u16() == 36892, "native ReturneeInfo");
+    require(read.u64() == 77, "fixture account");
+    require(read.u16() == 37632 && read.u16() == 36892, "native ReturneeInfo");
     int enabled = 0;
     if (flags.isReturnee()) {
       enabled = 1;
     }
-    check(read.u8() == enabled, "returnee flag");
-    check(read.u16() == 61409 && read.u16() == 30425, "native expiration tag");
-    check(read.u64() == flags.returnExpiration() && read.u32() == flags.returneeGrade(), "expiry and grade");
-    check(read.u32() == flags.yesterdayFatigueUsed() && read.u32() == flags.returnAttendCount(), "counts");
-    check(read.u32() == flags.returneeFatigueSeedGrade()
+    require(read.u8() == enabled, "returnee flag");
+    require(read.u16() == 61409 && read.u16() == 30425, "native expiration tag");
+    require(read.u64() == flags.returnExpiration() && read.u32() == flags.returneeGrade(), "expiry and grade");
+    require(read.u32() == flags.yesterdayFatigueUsed() && read.u32() == flags.returnAttendCount(), "counts");
+    require(read.u32() == flags.returneeFatigueSeedGrade()
         && read.u32() == flags.leaveDays(), "seed and leave days");
-    check(read.u8() == 0 && read.u16() == 15175, "membership fields remain in place");
+    require(read.u8() == 0 && read.u16() == 15175, "membership fields remain in place");
   }
 
   private static void policy(Path xml) throws Exception {
     var policy = ReturneePolicyAudit.read(xml);
     var grade = policy.grades().get(1);
-    check(policy.enabled() && policy.grades().size() == 1, "original grade count");
-    check(policy.experienceRate() == .2 && policy.extraItems() == 2, "original stage bonuses");
-    check(policy.migrationGrade() == 1 && grade.absenceDays() == 28 && grade.durationDays() == 14,
+    require(policy.enabled() && policy.grades().size() == 1, "original grade count");
+    require(policy.experienceRate() == .2 && policy.extraItems() == 2, "original stage bonuses");
+    require(policy.migrationGrade() == 1 && grade.absenceDays() == 28 && grade.durationDays() == 14,
         "native inactivity is not 7 days");
-    check(grade.welcome().equals(new ReturneePolicyAudit.Gift(WELCOME, 1)), "exact welcome");
-    check(grade.bands().size() == 3 && grade.attendance().size() == 14, "original schedules");
-    check(policy.fatigueSeeds().size() == 3
+    require(grade.welcome().equals(new ReturneePolicyAudit.Gift(WELCOME, 1)), "exact welcome");
+    require(grade.bands().size() == 3 && grade.attendance().size() == 14, "original schedules");
+    require(policy.fatigueSeeds().size() == 3
         && policy.fatigueSeeds().values().stream().allMatch(seed -> seed.size() == 6), "original seed rewards");
     long expiration = LoginProtocolCodec.appleMicroseconds(FIXED.plusDays(grade.durationDays()));
     wire(new LoginProtocolCodec.Returnee(false, 0, 0, 0, 0, 0, 0));
@@ -93,7 +88,7 @@ public final class ReturneePolicyRegression {
       ReturneePolicyAudit.read(original);
       throw new AssertionError("original malformed source silently accepted");
     } catch (SAXParseException expected) {
-      check(expected.getLineNumber() == 148, "unexpected original failure");
+      require(expected.getLineNumber() == 148, "unexpected original failure");
     }
   }
 
@@ -121,8 +116,8 @@ public final class ReturneePolicyRegression {
     }
     String receipt = capture.toString(StandardCharsets.UTF_8);
     String matching = "verified_static_gifts=" + expected + "/21";
-    check(receipt.lines().anyMatch(matching::equals), "exact gift check");
-    check(receipt.contains("verified_offline_clock=false")
+    require(receipt.lines().anyMatch(matching::equals), "exact gift check");
+    require(receipt.contains("verified_offline_clock=false")
         && receipt.contains("eligibility_or_rewards_changed=false"), "static evidence overstated");
   }
 

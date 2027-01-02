@@ -4,6 +4,7 @@
 // 【安全修改指南】不连接游戏服，不读写真实玩家数据；不要将构造关卡当作原版任务实测。
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Statement;
@@ -13,12 +14,6 @@ import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.QuestRuntimeDao;
 
 public final class Phase18QuestDaoParity {
-  private static void need(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
-
   private static void schema(Statement sql) throws Exception {
     sql.execute("CREATE TABLE character_quest(character_id INTEGER,quest_id TEXT,state TEXT,state_num INTEGER,"
         + "source TEXT,progress TEXT,accepted_at TEXT,completed_at TEXT,updated_at TEXT,"
@@ -41,21 +36,21 @@ public final class Phase18QuestDaoParity {
     db.execute("INSERT INTO StageInfo VALUES(1,'Town:North'),(2,'Town')");
     db.execute("INSERT INTO Sector VALUES(11,'Gate','StageInfo','1'),(22,'North:Gate','StageInfo','2')");
     db.execute("INSERT INTO PopInfo VALUES(101,'keeper','Sector','11','0'),(202,'lake','Sector','22','0')");
-    need("keeper".equals(quests.npcForPopInfo("Town:North", "Gate", 0)), "first composite location");
-    need("lake".equals(quests.npcForPopInfo("Town", "North:Gate", 0)), "distinct stage/sector location");
-    need(quests.npcForPopInfo("Town", "North:Gate", 1) == null, "missing occurrence");
+    require("keeper".equals(quests.npcForPopInfo("Town:North", "Gate", 0)), "first composite location");
+    require("lake".equals(quests.npcForPopInfo("Town", "North:Gate", 0)), "distinct stage/sector location");
+    require(quests.npcForPopInfo("Town", "North:Gate", 1) == null, "missing occurrence");
     db.execute("INSERT INTO PopInfo VALUES(203,'clerk','Sector','22','1')");
-    need("clerk".equals(quests.npcForPopInfo("Town", "North:Gate", 1)), "missing location is not cached");
+    require("clerk".equals(quests.npcForPopInfo("Town", "North:Gate", 1)), "missing location is not cached");
   }
 
   private static void registered(QuestDao quests) {
-    need(quests.stateOrNull(7,"TEST") == null, "missing quest must remain null");
-    need(quests.markAvailableIfAbsent(7,"TEST",2,"test"), "first registration");
-    need(!quests.markAvailableIfAbsent(7,"TEST",2,"test"), "duplicate registration");
+    require(quests.stateOrNull(7,"TEST") == null, "missing quest must remain null");
+    require(quests.markAvailableIfAbsent(7,"TEST",2,"test"), "first registration");
+    require(!quests.markAvailableIfAbsent(7,"TEST",2,"test"), "duplicate registration");
     quests.upsert(7,"TEST","ACCEPTED",3,"test");
     quests.upsert(8,"TEST","ACCEPTED",3,"test");
     quests.setNotice(7,"TEST",true,1);
-    need(quests.noticeList(7).equals(List.of("TEST")), "original notice path");
+    require(quests.noticeList(7).equals(List.of("TEST")), "original notice path");
   }
 
   private static void forcedRollback(Statement sql, QuestDao quests) throws Exception {
@@ -70,28 +65,28 @@ public final class Phase18QuestDaoParity {
       while (cause.getCause() != null) {
         cause = cause.getCause();
       }
-      need(cause.getMessage().contains("phase18-test-rollback"), "unexpected failure: " + cause);
+      require(cause.getMessage().contains("phase18-test-rollback"), "unexpected failure: " + cause);
     }
-    need(quests.stateOf(7, "TEST").equals("ACCEPTED"), "failed delete rolled back state");
-    need(quests.noticeList(7).equals(List.of("TEST")), "failed delete rolled back notice");
+    require(quests.stateOf(7, "TEST").equals("ACCEPTED"), "failed delete rolled back state");
+    require(quests.noticeList(7).equals(List.of("TEST")), "failed delete rolled back notice");
     sql.execute("DROP TRIGGER refuse_delete");
-    need(quests.giveUp(7, "TEST") && !quests.giveUp(7, "TEST"), "only first give-up may change state");
-    need(quests.stateOf(8, "TEST").equals("ACCEPTED"), "other role isolation");
+    require(quests.giveUp(7, "TEST") && !quests.giveUp(7, "TEST"), "only first give-up may change state");
+    require(quests.stateOf(8, "TEST").equals("ACCEPTED"), "other role isolation");
     try (var rows = sql.executeQuery("SELECT character_id FROM character_quest_objective ORDER BY 1")) {
-      need(rows.next() && rows.getLong(1)==8 && !rows.next(), "only target owner's objective removed");
+      require(rows.next() && rows.getLong(1)==8 && !rows.next(), "only target owner's objective removed");
     }
   }
 
   private static void runtime(Database db, QuestDao quests) {
     var runtime = new QuestRuntimeDao(db);
-    need(!runtime.hasStageIndex(), "default live path");
-    need(runtime.accept(7,"NO_QUEST").code().equals("UNKNOWN_QUEST"), "original rejection code");
-    need(!runtime.allowsDifficulty("NO_QUEST",8), "missing quest difficulty");
-    need(!runtime.allowsDifficulty("TEST",3) && runtime.allowsDifficulty("TEST",4), "difficulty boundary");
+    require(!runtime.hasStageIndex(), "default live path");
+    require(runtime.accept(7,"NO_QUEST").code().equals("UNKNOWN_QUEST"), "original rejection code");
+    require(!runtime.allowsDifficulty("NO_QUEST",8), "missing quest difficulty");
+    require(!runtime.allowsDifficulty("TEST",3) && runtime.allowsDifficulty("TEST",4), "difficulty boundary");
     quests.archiveCompleted(7,"TEST","fixture-reward","fixture");
-    need(quests.stateOrNull(7,"TEST") == null, "completed row archived");
-    need(quests.completedHistory(7).equals(List.of("TEST")), "completion history");
-    need(quests.completedHistory(8).isEmpty(), "private owner history");
+    require(quests.stateOrNull(7,"TEST") == null, "completed row archived");
+    require(quests.completedHistory(7).equals(List.of("TEST")), "completion history");
+    require(quests.completedHistory(8).isEmpty(), "private owner history");
   }
 
   private static void ignoredAbandon(Path file, String mode) throws Exception {
@@ -115,20 +110,20 @@ public final class Phase18QuestDaoParity {
         throw new AssertionError("false successful quest abandonment " + mode
             + " state=" + quests.stateOf(7, "TEST"));
       } catch (IllegalStateException expected) {
-        need(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+        require(expected.getCause() instanceof java.sql.SQLException, expected.toString());
       }
-      need(quests.stateOf(7, "TEST").equals("ACCEPTED") && quests.noticeList(7).equals(List.of("TEST")),
+      require(quests.stateOf(7, "TEST").equals("ACCEPTED") && quests.noticeList(7).equals(List.of("TEST")),
           "state and notice must roll back");
-      need(count(sql, "character_quest_objective", 7) == 1 && count(sql, "character_quest_counter", 7) == 1,
+      require(count(sql, "character_quest_objective", 7) == 1 && count(sql, "character_quest_counter", 7) == 1,
           "one or both progress tables lost their prior values");
       sql.execute("DROP TRIGGER ignored_abandon");
-      need(giveUp(quests, runtime, legacy) && !giveUp(quests, runtime, legacy), "ordinary retry exactly once");
-      need(count(sql, "character_quest_objective", 7) == 0
+      require(giveUp(quests, runtime, legacy) && !giveUp(quests, runtime, legacy), "ordinary retry exactly once");
+      require(count(sql, "character_quest_objective", 7) == 0
           && count(sql, "character_quest_counter", 7) == (legacy ? 1 : 0),
           "abandon cleanup did not preserve the normal path scope");
-      need(count(sql, "character_quest_objective", 8) == 1 && count(sql, "character_quest_counter", 8) == 1,
+      require(count(sql, "character_quest_objective", 8) == 1 && count(sql, "character_quest_counter", 8) == 1,
           "another role was altered");
-      need(quests.stateOf(8, "TEST").equals("ACCEPTED"), "another role state changed");
+      require(quests.stateOf(8, "TEST").equals("ACCEPTED"), "another role state changed");
       System.out.println("PASS ordinary abandoned quest rollback and retry " + mode);
     }
   }
@@ -139,7 +134,7 @@ public final class Phase18QuestDaoParity {
 
   private static long count(Statement sql, String table, int character) throws Exception {
     try (var row = sql.executeQuery("SELECT count(*) FROM " + table + " WHERE character_id=" + character)) {
-      need(row.next(), "missing count");
+      require(row.next(), "missing count");
       return row.getLong(1);
     }
   }
@@ -260,27 +255,27 @@ public final class Phase18QuestDaoParity {
   }
 
   private static void objectiveExpected(Statement sql, QuestDao quests, String operation) throws Exception {
-    need("ACCEPTED".equals(quests.stateOf(7, OBJECTIVE)), "normal objective state");
+    require("ACCEPTED".equals(quests.stateOf(7, OBJECTIVE)), "normal objective state");
     var rows = objectiveSnapshot(sql, false);
-    need(rows.stream().anyMatch(row -> row.equals("7|OwnedKill|ID|" + BIRD + "|2|2|Field")),
+    require(rows.stream().anyMatch(row -> row.equals("7|OwnedKill|ID|" + BIRD + "|2|2|Field")),
         "normal second objective");
     int wolf = operation.equals("accept") ? 3 : 2;
-    need(rows.stream().anyMatch(row -> row.equals("7|OwnedKill|ID|" + WOLF + "|3|" + wolf + "|Field")),
+    require(rows.stream().anyMatch(row -> row.equals("7|OwnedKill|ID|" + WOLF + "|3|" + wolf + "|Field")),
         "normal first objective");
-    need(rows.stream().anyMatch(row -> row.equals("8|OwnedKill|ID|OwnedWolf|3|3|Field")),
+    require(rows.stream().anyMatch(row -> row.equals("8|OwnedKill|ID|OwnedWolf|3|3|Field")),
         "other synthetic role unaffected");
     if (operation.equals("accept")) {
-      need(quests.noticeList(7).equals(List.of(OBJECTIVE)), "ordinary acceptance notice");
-      need(!objectiveOperation(quests, operation), "duplicate acceptance false");
+      require(quests.noticeList(7).equals(List.of(OBJECTIVE)), "ordinary acceptance notice");
+      require(!objectiveOperation(quests, operation), "duplicate acceptance false");
     }
     if (operation.equals("kill")) {
-      need(!quests.recordKill(7, OBJECTIVE, "Elsewhere", WOLF), "stage mismatch false");
-      need(!quests.recordKill(7, OBJECTIVE, "Field", "UnknownOwnedNpc"), "different target false");
+      require(!quests.recordKill(7, OBJECTIVE, "Elsewhere", WOLF), "stage mismatch false");
+      require(!quests.recordKill(7, OBJECTIVE, "Field", "UnknownOwnedNpc"), "different target false");
     }
     if (operation.equals("init")) {
       quests.initializeObjectives(7, OBJECTIVE);
     }
-    need(objectiveSnapshot(sql, false).equals(rows), "normal repeat or inapplicable operation changed rows");
+    require(objectiveSnapshot(sql, false).equals(rows), "normal repeat or inapplicable operation changed rows");
   }
 
   private static void objectiveReceipts(Path file, String mode) throws Exception {
@@ -294,7 +289,7 @@ public final class Phase18QuestDaoParity {
       if (fault) {
         verifyObjectiveFault(sql, quests, mode, operation);
       }
-      need(objectiveOperation(quests, operation), "normal ordinary objective action did not succeed");
+      require(objectiveOperation(quests, operation), "normal ordinary objective action did not succeed");
       objectiveExpected(sql, quests, operation);
       System.out.println("PASS ordinary objective " + mode + " exact " + objectiveSnapshot(sql, false));
     }
@@ -309,18 +304,18 @@ public final class Phase18QuestDaoParity {
       throw new AssertionError("ordinary objective silently succeeded or lost write: " + mode
           + " returned=" + returned + " rows=" + objectiveSnapshot(sql, true));
     } catch (IllegalStateException expected) {
-      need(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      require(expected.getCause() instanceof java.sql.SQLException, expected.toString());
     }
-    need(objectiveSnapshot(sql, true).equals(before), "ordinary objective rollback must restore every row");
+    require(objectiveSnapshot(sql, true).equals(before), "ordinary objective rollback must restore every row");
     sql.execute("DROP TRIGGER refuse_objective");
   }
 
   public static void main(String[] argv) throws Exception {
     boolean fault = argv.length == 3 && argv[0].equals("--giveup-fault");
     boolean objective = argv.length == 3 && argv[0].equals("--objective-receipt");
-    need(argv.length == 1 || fault || objective, "one new temporary file");
+    require(argv.length == 1 || fault || objective, "one new temporary file");
     Path file = Path.of(argv[fault || objective ? 1 : 0]).toAbsolutePath().normalize();
-    need(Files.notExists(file) && file.getParent().getFileName().toString().startsWith("phase18-quest-"),
+    require(Files.notExists(file) && file.getParent().getFileName().toString().startsWith("phase18-quest-"),
         "only a new file in a dedicated test directory");
     if (objective) {
       objectiveReceipts(file, argv[2]);

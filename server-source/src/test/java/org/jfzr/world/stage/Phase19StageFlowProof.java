@@ -4,17 +4,12 @@
 // 【复核】与生产编译结果及 Netty 房间回归同跑；不能替代 Win11 副本操作。
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.jfzr.protocol.WarpGateTable;
 
 public final class Phase19StageFlowProof {
-  private static void check(boolean pass, String message) {
-    if (!pass) {
-      throw new AssertionError(message);
-    }
-  }
-
   private static String stage(int level) {
     return """
         <allm><Stage><item type="Apple::Sdb::StageInfo">
@@ -42,17 +37,17 @@ public final class Phase19StageFlowProof {
     Files.writeString(db.resolve("Stage/b.xml"), stage(2));
     registry(db, "b.xml", "a.xml");
     var catalog = UniversalStageCatalog.load(root);
-    check(catalog.stage("Fixture").level() == 1 && catalog.activeStages().size() == 1, "registry order");
-    check(catalog.records().size() == 2, "unregistered definitions discarded");
+    require(catalog.stage("Fixture").level() == 1 && catalog.activeStages().size() == 1, "registry order");
+    require(catalog.records().size() == 2, "unregistered definitions discarded");
     registry(db, "a.xml", "b.xml");
-    check(UniversalStageCatalog.load(root).stage("Fixture").level() == 2, "reverse registry order");
+    require(UniversalStageCatalog.load(root).stage("Fixture").level() == 2, "reverse registry order");
     WarpGateTable.bindResourceRoot(root.toString());
     var spawn = WarpGateTable.spawn("Fixture", "A", "G");
-    check(spawn[0] == 14 && spawn[1] == 5 && spawn[2] == 20, "radius absent; retain fixed margin");
+    require(spawn[0] == 14 && spawn[1] == 5 && spawn[2] == 20, "radius absent; retain fixed margin");
     float[] origin = {12.5f, -30, 1};
-    check(StageWaveRuntime.sameLanding(new float[]{Math.nextUp(12.5f), -30, 1}, origin), "round trip");
-    check(!StageWaveRuntime.sameLanding(new float[]{12.6f, -30, 1}, origin), "too far");
-    check(!StageWaveRuntime.sameLanding(new float[]{Float.NaN, -30, 1}, origin), "non-finite");
+    require(StageWaveRuntime.sameLanding(new float[]{Math.nextUp(12.5f), -30, 1}, origin), "round trip");
+    require(!StageWaveRuntime.sameLanding(new float[]{12.6f, -30, 1}, origin), "too far");
+    require(!StageWaveRuntime.sameLanding(new float[]{Float.NaN, -30, 1}, origin), "non-finite");
     System.out.println("PASS registry order both directions, graph count, portal, landing round-trip/distance/NaN");
   }
 }

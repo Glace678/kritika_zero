@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,15 +33,15 @@ public final class QuestGoalReadRegression {
   }
 
   public static void main(String[] args) throws Exception {
-    check(args.length == 2, "Expected static-only.db and a new projected database");
+    require(args.length == 2, "Expected static-only.db and a new projected database");
     Path seed = Path.of(args[0]).toRealPath();
     Path file = Path.of(args[1]).toRealPath();
     Path work = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
-    check(seed.getFileName().toString().equals("static-only.db") && !seed.startsWith(work), "Wrong seed");
-    check(file.getParent().getParent().equals(work) && file.getFileName().toString().equals("goals.db"),
+    require(seed.getFileName().toString().equals("static-only.db") && !seed.startsWith(work), "Wrong seed");
+    require(file.getParent().getParent().equals(work) && file.getFileName().toString().equals("goals.db"),
         "Wrong test directory");
-    check(file.getParent().getFileName().toString().startsWith("only-goals-"), "Not a test database");
-    check(!Files.isSameFile(file, seed) && Files.size(file) < 250L * 1024 * 1024, "Unexpected input size");
+    require(file.getParent().getFileName().toString().startsWith("only-goals-"), "Not a test database");
+    require(!Files.isSameFile(file, seed) && Files.size(file) < 250L * 1024 * 1024, "Unexpected input size");
     var ids = readKeys(seed);
     try (var db = new Database(file.toString()); var observer = db.open()) {
       try (var sql = observer.createStatement()) {
@@ -48,7 +49,7 @@ public final class QuestGoalReadRegression {
       }
       long version = checkEmpty(observer);
       new QuestGoalReadRegression().inspect(new QuestDao(db), ids);
-      check(checkEmpty(observer) == version, "Database changed during goal reads");
+      require(checkEmpty(observer) == version, "Database changed during goal reads");
     }
   }
 
@@ -63,7 +64,7 @@ public final class QuestGoalReadRegression {
         }
       }
     }
-    check(!ids.isEmpty(), "Expected enabled definitions");
+    require(!ids.isEmpty(), "Expected enabled definitions");
     return List.copyOf(ids);
   }
 
@@ -72,13 +73,13 @@ public final class QuestGoalReadRegression {
     try (var sql = db.createStatement()) {
       String query = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN " + allowed;
       try (var tables = sql.executeQuery(query)) {
-        check(!tables.next(), "Unexpected table in static projection");
+        require(!tables.next(), "Unexpected table in static projection");
       }
       try (var rows = sql.executeQuery("SELECT 1 FROM character_quest LIMIT 1")) {
-        check(!rows.next(), "Progress data is not allowed");
+        require(!rows.next(), "Progress data is not allowed");
       }
       try (var rows = sql.executeQuery("PRAGMA data_version")) {
-        check(rows.next(), "Version missing");
+        require(rows.next(), "Version missing");
         return rows.getLong(1);
       }
     }
@@ -87,7 +88,7 @@ public final class QuestGoalReadRegression {
   private void inspect(QuestDao dao, List<String> ids) {
     for (String id : ids) {
       var definition = dao.definition(id);
-      check(definition != null && id.equals(definition.questId()), "Wrong definition");
+      require(definition != null && id.equals(definition.questId()), "Wrong definition");
       digestDefinition(definition);
       text(targets, id);
       try {
@@ -133,8 +134,8 @@ public final class QuestGoalReadRegression {
       throw failure;
     }
     String id = definition.questId();
-    check(("Read quest objectives: " + id).equals(failure.getMessage()), "Unexpected failure location");
-    check("Cannot parse null string".equals(cause.getMessage()), "Review new numeric error");
+    require(("Read quest objectives: " + id).equals(failure.getMessage()), "Unexpected failure location");
+    require("Cannot parse null string".equals(cause.getMessage()), "Review new numeric error");
     int caller = daoLine(failure);
     int parse = daoLine(cause);
     try {
@@ -142,9 +143,9 @@ public final class QuestGoalReadRegression {
       throw new AssertionError("Original failure did not reproduce");
     } catch (IllegalStateException repeated) {
       var again = repeated.getCause();
-      check(again instanceof NumberFormatException && again.getMessage().equals(cause.getMessage()),
+      require(again instanceof NumberFormatException && again.getMessage().equals(cause.getMessage()),
           "Different parse result on retry");
-      check(daoLine(repeated) == caller && daoLine(again) == parse, "Different failure lines on retry");
+      require(daoLine(repeated) == caller && daoLine(again) == parse, "Different failure lines on retry");
     }
     failures++;
     number(targets, -1);
@@ -177,9 +178,4 @@ public final class QuestGoalReadRegression {
     }
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

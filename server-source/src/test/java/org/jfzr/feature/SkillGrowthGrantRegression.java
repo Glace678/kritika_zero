@@ -4,6 +4,7 @@
 // 【复核】普通首次成长、已有付费来源、拒写、完整回滚以及再次同步。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -18,12 +19,6 @@ import org.jfzr.data.dao.CharacterTutorialDao;
 import org.jfzr.data.dao.SkillGrowthDao;
 
 public final class SkillGrowthGrantRegression {
-  private static void require(boolean ok, String why) {
-    if (!ok) {
-      throw new AssertionError(why);
-    }
-  }
-
   static void schema(Connection db) throws SQLException {
     try (var sql = db.createStatement()) {
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER,exp INTEGER,class_id INTEGER)");

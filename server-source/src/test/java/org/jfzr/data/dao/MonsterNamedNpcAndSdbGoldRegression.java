@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试数据，不访问真实存档或静态库。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -55,14 +56,14 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
       var dao = new MonsterLootDao(db, new Random(17));
       List<MonsterLootDao.Ground> drops1 =
           dao.death(11L, "run-named", "St1", "NORMAL", "sec1", 101, "NamedVariantBoss", 1f, 0f, 1f);
-      check(
+      require(
           drops1.size() == 1 && "BossRelic".equals(drops1.get(0).item().id()),
           "NamedVariantBoss must inherit BaseBoss loot, got " + drops1);
 
       List<MonsterLootDao.Ground> drops2 =
           dao.death(
               11L, "run-named", "St1", "NORMAL", "sec1", 102, "NamedVariantBossTier2", 2f, 0f, 2f);
-      check(
+      require(
           drops2.size() == 1 && "BossRelic".equals(drops2.get(0).item().id()),
           "Multi-hop NamedNpc must inherit BaseBoss loot, got " + drops2);
       System.out.println("  [OK] Case 1: NamedNpc inherits base monster_loot_npc (1-hop & 2-hop)");
@@ -91,7 +92,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
       var dao = new MonsterLootDao(db, new Random(19));
       List<MonsterLootDao.Ground> drops =
           dao.death(11L, "run-cycle", "St1", "NORMAL", "sec1", 201, "CycleA", 1f, 0f, 1f);
-      check(
+      require(
           drops.size() == 1 && "FallbackGem".equals(drops.get(0).item().id()),
           "Cyclic NamedNpc must terminate safely and fall back to currentValue, got " + drops);
       System.out.println("  [OK] Case 2: cyclic NamedNpc terminates safely and falls back");
@@ -119,7 +120,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
       var dao = new MonsterLootDao(db, new Random(23));
       List<MonsterLootDao.Ground> drops =
           dao.death(11L, "run-sdb-gold", "St1", "NORMAL", "sec1", 301, "GoldMob", 1f, 0f, 1f);
-      check(
+      require(
           drops.size() == 1
               && "Gold".equals(drops.get(0).item().id())
               && drops.get(0).item().gold() == 500L,
@@ -151,7 +152,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
       List<MonsterLootDao.Ground> drops =
           dao.death(11L, "run-legacy-gold", "St1", "NORMAL", "sec1", 401, "LegacyMob", 1f, 0f, 1f);
       // Dynamic gold formula: (Basis=10 + Increment=5 * (Level=10 - 1)) * WARRIOR=1 = 55
-      check(
+      require(
           drops.size() == 1
               && "Gold".equals(drops.get(0).item().id())
               && drops.get(0).item().gold() == 55L,
@@ -198,12 +199,6 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
         "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
             + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
             + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
-  }
-
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
   }
 
   private static void deleteRecursively(Path root) throws Exception {

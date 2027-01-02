@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 SkillCast 持久化或时钟钳位逻辑后必跑本回归与 ZenithCastBoundaryRegression。
 package org.jfzr.combat;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -68,12 +69,6 @@ public final class SkillCooldownPersistenceRegression {
       """;
 
   private SkillCooldownPersistenceRegression() {}
-
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static byte[] castBody(String skillId) {
     return new PacketWriter()

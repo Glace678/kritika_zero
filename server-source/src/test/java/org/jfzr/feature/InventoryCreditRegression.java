@@ -4,6 +4,7 @@
 // 【修改指南】修改物品、槽位或事务时，同时核对已提交目录、堆叠、无空间及提交失败。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -1190,9 +1191,4 @@ public final class InventoryCreditRegression {
     }
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

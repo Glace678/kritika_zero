@@ -6,6 +6,7 @@
 
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -43,12 +44,6 @@ public final class InitialNpcRosterGateRegression {
   private static final int LOAD_END = 0x9F65;
   private static final int WAVE_ACTOR = 0x6D54;
 
-  private static void need(boolean yes, String explanation) {
-    if (!yes) {
-      throw new AssertionError(explanation);
-    }
-  }
-
   private static GameContext setup(String[] args) throws Exception {
     var method = RoomIdentityOwnerRegression.class.getDeclaredMethod("setup", String[].class);
     method.setAccessible(true);
@@ -67,7 +62,7 @@ public final class InitialNpcRosterGateRegression {
   private static Packet seat(GameContext game, Session session) {
     var account = game.accounts().findOrCreate("initial-roster-fixture", "");
     var role = game.characters().create(account.id(), 0, "RosterProof", 28);
-    need(role != null, "normal owned role creation");
+    require(role != null, "normal owned role creation");
     session.account("initial-roster-fixture");
     session.accountId(account.id());
     session.selectCharacter(role);
@@ -91,13 +86,13 @@ public final class InitialNpcRosterGateRegression {
     var room = session.stageRoom();
     game.sendPacket(session, wave);
     int baseId = room.combat().baseSerial(0);
-    need(baseId == BASE_SERIAL && room.combat().baseSerial(0) == baseId, "entry ordinal identity drifted");
+    require(baseId == BASE_SERIAL && room.combat().baseSerial(0) == baseId, "entry ordinal identity drifted");
     session.questNpc(baseId, NPC);
     var base = new Packet(BASE_ACTOR,
         StageCombatState.buildCreatePopInfoNpc(0, baseId, session.playerSerial(), 620, 620));
     game.sendRaw(session, base);
     var registered = room.combat().monsterSerials();
-    need(registered.size() == 2 && registered.containsKey(NPC_SERIAL) && registered.containsKey(BASE_SERIAL),
+    require(registered.size() == 2 && registered.containsKey(NPC_SERIAL) && registered.containsKey(BASE_SERIAL),
         "production sender did not register wave and base NPC");
     return new ActorFrames(wave, base);
   }
@@ -106,18 +101,18 @@ public final class InitialNpcRosterGateRegression {
     var frames = new StageBusinessFrames(game);
     var room = session.stageRoom();
     var load = frames.loadEnd(session);
-    need(roster(room) == null, "load end encoding published a roster before actual wire");
+    require(roster(room) == null, "load end encoding published a roster before actual wire");
     game.sendRaw(session, new Packet(LOAD_END, load.body().clone()));
-    need(roster(room) == null, "equal body bytes claimed the roster");
-    need(session.gate().open("authored-load"), "suspend loading gate required");
+    require(roster(room) == null, "equal body bytes claimed the roster");
+    require(session.gate().open("authored-load"), "suspend loading gate required");
     game.sendPacket(session, load);
-    need(roster(room) == null, "roster published while load was suspended");
+    require(roster(room) == null, "roster published while load was suspended");
     return load;
   }
 
   private static ActorFrames register(GameContext game, Session session, Packet wave) throws Exception {
     var room = session.stageRoom();
-    need(roster(room) == null, "new room exposed roster before observing NPCs");
+    require(roster(room) == null, "new room exposed roster before observing NPCs");
     var started = new CountDownLatch(1);
     var running = new AtomicReference<Thread>();
     boolean legacy = Boolean.getBoolean("fixture.actorRegistryLegacy");
@@ -128,13 +123,13 @@ public final class InitialNpcRosterGateRegression {
         started.countDown();
         return registerOnOwner(game, session, wave);
       });
-      need(started.await(5, TimeUnit.SECONDS), "real actor registration did not start");
+      require(started.await(5, TimeUnit.SECONDS), "real actor registration did not start");
       if (legacy) {
         waitForActorMonitor(running);
       } else {
         registered.get(5, TimeUnit.SECONDS);
       }
-      need(roster(room) == null, "uncommitted registration presented a complete roster");
+      require(roster(room) == null, "uncommitted registration presented a complete roster");
     }
     var frames = registered.get(5, TimeUnit.SECONDS);
     System.out.printf("ACTOR_REGISTRY_LANE pid=%d registrationBlocked=%s packets=2%n",
@@ -184,24 +179,24 @@ public final class InitialNpcRosterGateRegression {
         return session.gate().close(session, (owner, opcode, body) ->
             game.sendRaw(owner, new Packet(opcode, body)), "authored ready");
       });
-      need(started.await(5, TimeUnit.SECONDS), "real gate release did not start");
+      require(started.await(5, TimeUnit.SECONDS), "real gate release did not start");
       if (legacy) {
         verifyCaptureBlocked(running);
       } else {
-        need(released.get(5, TimeUnit.SECONDS) == 1 && roster(session.stageRoom()) != null,
+        require(released.get(5, TimeUnit.SECONDS) == 1 && roster(session.stageRoom()) != null,
             "real gate release waited for unrelated room monitor");
       }
     }
-    need(released.get(5, TimeUnit.SECONDS) == 1, "real gate did not release exactly one load end");
+    require(released.get(5, TimeUnit.SECONDS) == 1, "real gate did not release exactly one load end");
     System.out.printf("ROSTER_COMMIT_LANE pid=%d captureBlocked=%s published=true%n",
         ProcessHandle.current().pid(), legacy);
   }
 
   private static void examine(StageRoom room) throws Exception {
     Object published = roster(room);
-    need(published != null, "actual Gate release did not publish real registered actors");
+    require(published != null, "actual Gate release did not publish real registered actors");
     var immutable = (Map<?, ?>) published.getClass().getMethod("actors").invoke(published);
-    need(immutable.size() == 2 && immutable.containsKey(NPC_SERIAL) && immutable.containsKey(BASE_SERIAL),
+    require(immutable.size() == 2 && immutable.containsKey(NPC_SERIAL) && immutable.containsKey(BASE_SERIAL),
         "observer saw partial/foreign roster");
     inspect(immutable.get(NPC_SERIAL));
     inspect(immutable.get(BASE_SERIAL));
@@ -209,7 +204,7 @@ public final class InitialNpcRosterGateRegression {
 
   private static void inspect(Object actor) throws Exception {
     var type = actor.getClass();
-    need(NPC.equals(type.getMethod("npcId").invoke(actor))
+    require(NPC.equals(type.getMethod("npcId").invoke(actor))
         && "HOSTILE".equals(type.getMethod("kind").invoke(actor).toString())
         && Boolean.TRUE.equals(type.getMethod("alive").invoke(actor))
         && Boolean.FALSE.equals(type.getMethod("destroyed").invoke(actor)), "initial NPC facts changed");
@@ -241,14 +236,14 @@ public final class InitialNpcRosterGateRegression {
         started.countDown();
         return room.baseSerial(1);
       });
-      need(started.await(5, TimeUnit.SECONDS), "allocation did not start");
+      require(started.await(5, TimeUnit.SECONDS), "allocation did not start");
       if (legacy) {
         awaitBlocked(executing);
       } else {
-        need(issued.get(5, TimeUnit.SECONDS) == BASE_SERIAL + 1, "owner allocation blocked or rewound");
+        require(issued.get(5, TimeUnit.SECONDS) == BASE_SERIAL + 1, "owner allocation blocked or rewound");
       }
     }
-    need(issued.get(5, TimeUnit.SECONDS) == BASE_SERIAL + 1, "next ordinal did not retain monotonic namespace");
+    require(issued.get(5, TimeUnit.SECONDS) == BASE_SERIAL + 1, "next ordinal did not retain monotonic namespace");
   }
 
   private static void mustReject(Runnable work) {
@@ -264,24 +259,24 @@ public final class InitialNpcRosterGateRegression {
     var room = session.stageRoom();
     var first = roster(room);
     room.combat().setCurrentSector(session, "Sector01");
-    need(roster(room) == first, "ordinary duplicate discarded earlier roster");
-    need(room.combat().baseSerial(0) == BASE_SERIAL, "ordinary duplicate changed base serial");
+    require(roster(room) == first, "ordinary duplicate discarded earlier roster");
+    require(room.combat().baseSerial(0) == BASE_SERIAL, "ordinary duplicate changed base serial");
     room.combat().enterSectorAfterGate(session, "Sector01");
-    need(room.combat().baseSerial(0) == BASE_SERIAL + 2, "same-name authoritative entry re-used old serial");
-    need(roster(room) == null, "same-name reentry retained roster");
+    require(room.combat().baseSerial(0) == BASE_SERIAL + 2, "same-name authoritative entry re-used old serial");
+    require(roster(room) == null, "same-name reentry retained roster");
     var stale = new StageBusinessFrames(game).loadEnd(session);
-    need(session.gate().open("stale-generation-fixture"), "suspend loading gate required");
+    require(session.gate().open("stale-generation-fixture"), "suspend loading gate required");
     game.sendPacket(session, stale);
     room.combat().enterSectorAfterGate(session, "Sector01");
     session.gate().close(session, (owner, opcode, body) ->
         game.sendRaw(owner, new Packet(opcode, body)), "same-name test ready");
-    need(roster(room) == null, "same old body pointer crossed generation");
+    require(roster(room) == null, "same old body pointer crossed generation");
     session.leaveStageRoom();
-    need(roster(room) == null, "retired room leaked old roster");
+    require(roster(room) == null, "retired room leaked old roster");
     if (!legacy) {
       mustReject(() -> room.combat().baseSerial(1));
     }
-    need(session.stageRoom().combat().baseSerial(0) == BASE_SERIAL, "fresh room inherited prior namespace");
+    require(session.stageRoom().combat().baseSerial(0) == BASE_SERIAL, "fresh room inherited prior namespace");
     return stale;
   }
 
@@ -325,7 +320,7 @@ public final class InitialNpcRosterGateRegression {
       int next = 0;
       while (next < data.length) {
         var verdict = FrameCodec.validate(data, next, data.length - next);
-        need(!verdict.fatal(), "invalid known normal frame");
+        require(!verdict.fatal(), "invalid known normal frame");
         if (!verdict.ok()) {
           break;
         }
@@ -347,7 +342,7 @@ public final class InitialNpcRosterGateRegression {
 
   private static void verifyNext(LinkedBlockingQueue<Packet> wire, Packet expected) throws Exception {
     var actual = wire.poll(5, TimeUnit.SECONDS);
-    need(actual != null && actual.opcode() == expected.opcode() && Arrays.equals(actual.body(), expected.body()),
+    require(actual != null && actual.opcode() == expected.opcode() && Arrays.equals(actual.body(), expected.body()),
         "exact normal wave or deferred load-end changed");
   }
 
@@ -394,7 +389,7 @@ public final class InitialNpcRosterGateRegression {
       verifyNext(wire, stale);
       channel.close().syncUninterruptibly();
       listener.close().syncUninterruptibly();
-      observer.next().submit(() -> need(failure.get() == null, "wire observer failed: " + failure.get()))
+      observer.next().submit(() -> require(failure.get() == null, "wire observer failed: " + failure.get()))
           .get(8, TimeUnit.SECONDS);
       System.out.printf(
         "INITIAL_ROSTER pid=%d actors=2 gate=true cloneIgnored=true staleIgnored=true wireExact=true%n",

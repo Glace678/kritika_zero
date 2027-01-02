@@ -6,6 +6,7 @@
 
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -39,12 +40,6 @@ public final class StageRoomRetirementRegression {
   private static final String SECTOR = "Sector01";
   private static final String NPC = "AuthoredTimerGuide";
   private static final int PLAYER = 771;
-
-  private static void require(boolean value, String message) {
-    if (!value) {
-      throw new AssertionError(message);
-    }
-  }
 
   private static void await(CountDownLatch event) {
     try {

@@ -4,6 +4,7 @@
 // 【复核】只核查本机自有组件，不宣称原版客户端或在线游戏验证。
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -14,12 +15,6 @@ import org.jfzr.data.dao.QuestDao;
 import org.jfzr.pvp.arena.PracticeTimebox;
 
 public final class OrdinaryNpcQuestPresentationRegression {
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
-
   private static void rejected(Runnable operation, String reason) {
     try {
       operation.run();

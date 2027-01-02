@@ -4,6 +4,7 @@
 // 【复核指南】所有失败由测试夹具写入触发器产生，不修改业务权限或原版数值。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -38,13 +39,13 @@ public final class GuildInvitationStorageRegression {
       }
       checkInvite(guild);
       var decline = answer(guild, false);
-      check(decline.changed() && decline.result() == 8 && invitation(db) == 0, "normal decline");
+      require(decline.changed() && decline.result() == 8 && invitation(db) == 0, "normal decline");
       checkInvite(guild);
       var accepted = answer(guild, true);
-      check(accepted.changed() && accepted.result() == 0 && guild.current(21).oid() == 1,
+      require(accepted.changed() && accepted.result() == 0 && guild.current(21).oid() == 1,
           "normal acceptance");
-      check(invitation(db) == 0 && !answer(guild, true).changed(), "repeat must not change membership");
-      check(scalar(db, "SELECT count(*) FROM guild_invitation WHERE guild_id=2 AND character_id=22") == 1,
+      require(invitation(db) == 0 && !answer(guild, true).changed(), "repeat must not change membership");
+      require(scalar(db, "SELECT count(*) FROM guild_invitation WHERE guild_id=2 AND character_id=22") == 1,
           "other invitation changed");
       System.out.println("OWNED_GUILD_INVITATION " + mode + " normal retry and other guild intact");
     }
@@ -57,13 +58,13 @@ public final class GuildInvitationStorageRegression {
         new GuildDao.FloatingLabel("Novice", "Novice Hall", "Welcome"),
         new GuildDao.FloatingLabel("Other", "Other", "Other title"),
         new GuildDao.FloatingLabel("Novice", "Novice Hall", "Welcome"));
-    check(guild.floatingLabels(List.of("Guest", "Owner", "Novice", "Missing", "Other", "Novice"))
+    require(guild.floatingLabels(List.of("Guest", "Owner", "Novice", "Missing", "Other", "Novice"))
         .equals(expected), "ordinary labels, missing name and novice override order");
   }
 
   private static void checkInvite(GuildDao guild) {
     var result = guild.invite(10, "Practice", "Owner", "Guest");
-    check(result.changed() && result.result() == 0 && result.target() == 21, "normal invitation");
+    require(result.changed() && result.result() == 0 && result.target() == 21, "normal invitation");
   }
 
   private static GuildDao.Change answer(GuildDao guild, boolean accepted) {
@@ -100,7 +101,7 @@ public final class GuildInvitationStorageRegression {
     String after = snapshot(db);
     System.out.printf("OWNED_GUILD_INVITATION_FAULT %s rejected=%s same=%s%n",
         mode, rejected, before.equals(after));
-    check(rejected && before.equals(after), "ordinary invitation wrote partial state or false success");
+    require(rejected && before.equals(after), "ordinary invitation wrote partial state or false success");
     sql(db, "DROP TRIGGER unavailable_invitation");
   }
 
@@ -124,7 +125,7 @@ public final class GuildInvitationStorageRegression {
     try (var connection = db.open();
         var query = connection.createStatement();
         var rows = query.executeQuery(sql)) {
-      check(rows.next(), "expected a fixture count");
+      require(rows.next(), "expected a fixture count");
       return rows.getLong(1);
     }
   }
@@ -156,9 +157,4 @@ public final class GuildInvitationStorageRegression {
     }
   }
 
-  private static void check(boolean okay, String message) {
-    if (!okay) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -46,26 +47,26 @@ public final class QuestRawXmlImportRegression {
       titleFault(Path.of(args[1]).toRealPath(), Path.of(args[2]), args[3]);
       return;
     }
-    check(args.length == CASES.size() + 3, "Expected exactly twelve static XML sources");
+    require(args.length == CASES.size() + 3, "Expected exactly twelve static XML sources");
     Path root = Path.of(args[0]).toRealPath();
     Path work = Path.of(args[1]).toRealPath();
     Path jar = Path.of(args[2]).toRealPath();
-    check(!work.startsWith(root), "Choose separate scratch space");
+    require(!work.startsWith(root), "Choose separate scratch space");
     for (var type : List.of(Database.class, SdbImporter.class, SdbImporter.TableResult.class)) {
       Path loaded = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
-      check(loaded.toRealPath().equals(jar), "Unexpected business class origin");
+      require(loaded.toRealPath().equals(jar), "Unexpected business class origin");
     }
     var queue = new TreeMap<String, Input>();
     for (int i = 3; i < args.length; i++) {
       String[] pair = args[i].split("=", -1);
-      check(pair.length == 2 && CASES.contains(pair[0]), "Unknown XML candidate");
+      require(pair.length == 2 && CASES.contains(pair[0]), "Unknown XML candidate");
       Path path = root.resolve(pair[0]);
-      check(path.toRealPath().equals(path) && path.startsWith(root), "Indirect source");
+      require(path.toRealPath().equals(path) && path.startsWith(root), "Indirect source");
       var input = new Input(pair[0], path, pair[1]);
       validate(input);
-      check(queue.put(input.relative(), input) == null, "Repeated input");
+      require(queue.put(input.relative(), input) == null, "Repeated input");
     }
-    check(queue.keySet().equals(CASES), "Missing source");
+    require(queue.keySet().equals(CASES), "Missing source");
     for (var input : queue.values()) {
       isolated(input, work);
     }
@@ -74,11 +75,11 @@ public final class QuestRawXmlImportRegression {
 
   private static void validate(Input input) throws Exception {
     Path file = input.file();
-    check(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS), "Need regular input");
-    check(!Files.isWritable(file), "Need read-only source");
-    check(file.toRealPath().equals(file), "Changing source path");
+    require(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS), "Need regular input");
+    require(!Files.isWritable(file), "Need read-only source");
+    require(file.toRealPath().equals(file), "Changing source path");
     var digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file));
-    check(HexFormat.of().formatHex(digest).equals(input.digest()), "Unexpected input hash");
+    require(HexFormat.of().formatHex(digest).equals(input.digest()), "Unexpected input hash");
   }
 
   private static void isolated(Input input, Path work) throws Exception {
@@ -89,11 +90,11 @@ public final class QuestRawXmlImportRegression {
     try {
       validate(input);
       Files.createDirectories(link.getParent());
-      check(link.getParent().toRealPath().startsWith(scratch), "Unexpected mirror parent");
+      require(link.getParent().toRealPath().startsWith(scratch), "Unexpected mirror parent");
       Files.createSymbolicLink(link, input.file());
-      check(Files.isSymbolicLink(link) && link.toRealPath().equals(input.file()), "Link mismatch");
+      require(Files.isSymbolicLink(link) && link.toRealPath().equals(input.file()), "Link mismatch");
       compare(db, mirror, input);
-      check(link.toRealPath().equals(input.file()), "Changing mirror");
+      require(link.toRealPath().equals(input.file()), "Changing mirror");
       validate(input);
     } finally {
       if (Files.isSymbolicLink(link)) {
@@ -113,20 +114,20 @@ public final class QuestRawXmlImportRegression {
   private static void compare(Path file, Path mirror, Input input) throws Exception {
     Attempt first;
     Counts counts;
-    check(!Files.exists(file), "Expected empty database");
+    require(!Files.exists(file), "Expected empty database");
     try (var database = new Database(file.toString())) {
       first = invoke(database, mirror, input.relative());
       counts = verify(database, input, first.ok());
-      check(first.reportedRows() == counts.rows(), "Row count mismatch");
-      check(first.reportedTables() == counts.tables(), "Table count mismatch");
+      require(first.reportedRows() == counts.rows(), "Row count mismatch");
+      require(first.reportedTables() == counts.tables(), "Table count mismatch");
     }
     validate(input);
     try (var database = new Database(file.toString())) {
-      check(counts.equals(verify(database, input, first.ok())), "Reopen changed persisted state");
+      require(counts.equals(verify(database, input, first.ok())), "Reopen changed persisted state");
       Attempt again = invoke(database, mirror, input.relative());
-      check(again.reportedRows() == 0 && again.reportedTables() == 0, "Repeated import added rows");
-      check(again.ok() == first.ok() && (first.ok() || first.equals(again)), "Inconsistent parser error");
-      check(counts.equals(verify(database, input, again.ok())), "Unexpected second import result");
+      require(again.reportedRows() == 0 && again.reportedTables() == 0, "Repeated import added rows");
+      require(again.ok() == first.ok() && (first.ok() || first.equals(again)), "Inconsistent parser error");
+      require(counts.equals(verify(database, input, again.ok())), "Unexpected second import result");
     }
     String error = first.ok() ? "none" : first.technicalError();
     System.out.printf("xmlInput=%s ok=%s line=%d column=%d tables=%d rows=%d stamps=%d "
@@ -142,9 +143,9 @@ public final class QuestRawXmlImportRegression {
       return new Attempt(0, 0, "", result.size(), rows);
     } catch (IllegalStateException failure) {
       if (failure.getCause() instanceof XMLStreamException parser) {
-        check(failure.getMessage().replace('\\', '/').equals("SDB import stopped at " + name), "Wrong source");
+        require(failure.getMessage().replace('\\', '/').equals("SDB import stopped at " + name), "Wrong source");
         String text = parser.getMessage();
-        check(text.length() < 1024 && StandardCharsets.US_ASCII.newEncoder().canEncode(text), "Review error");
+        require(text.length() < 1024 && StandardCharsets.US_ASCII.newEncoder().canEncode(text), "Review error");
         var location = parser.getLocation();
         int line = location == null ? -1 : location.getLineNumber();
         int column = location == null ? -1 : location.getColumnNumber();
@@ -165,15 +166,15 @@ public final class QuestRawXmlImportRegression {
         }
       }
       if (!ok) {
-        check(tables.isEmpty(), "Failed import left persistent metadata or rows");
+        require(tables.isEmpty(), "Failed import left persistent metadata or rows");
         return new Counts(0, 0, 0);
       }
-      check(tables.remove("sdb_source_import_state"), "Missing source stamp table");
-      check(tables.remove("sdb_source_field_map"), "Missing field map");
+      require(tables.remove("sdb_source_import_state"), "Missing source stamp table");
+      require(tables.remove("sdb_source_field_map"), "Missing field map");
       String stamps = "SELECT * FROM sdb_source_import_state";
       try (var query = db.createStatement(); var rows = query.executeQuery(stamps)) {
-        check(rows.next() && input.relative().equals(rows.getString(1)), "Wrong stamp name");
-        check(input.digest().equals(rows.getString(2)) && !rows.next(), "Missing or duplicate input digest");
+        require(rows.next() && input.relative().equals(rows.getString(1)), "Wrong stamp name");
+        require(input.digest().equals(rows.getString(2)) && !rows.next(), "Missing or duplicate input digest");
       }
       long total = 0;
       for (String table : tables) {
@@ -189,14 +190,14 @@ public final class QuestRawXmlImportRegression {
     try (var query = db.prepareStatement(sql)) {
       query.setString(1, source);
       try (var rows = query.executeQuery()) {
-        check(rows.next() && rows.getLong(1) == rows.getLong(2), "Wrong source rows");
+        require(rows.next() && rows.getLong(1) == rows.getLong(2), "Wrong source rows");
         return rows.getLong(1);
       }
     }
   }
 
   private static void progressionFault(Path resource, Path scratch, String fault) throws Exception {
-    check(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
+    require(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
         "fresh separate progression fixture");
     Files.createDirectories(scratch);
     try (var db = new Database(scratch.resolve("owned-progression.sqlite").toString());
@@ -235,9 +236,9 @@ public final class QuestRawXmlImportRegression {
       throw new AssertionError("false successful ordinary progression " + fault + " rows="
           + rowCount(sql, "SELECT count(*) FROM character_exp_curve"));
     } catch (IllegalStateException failure) {
-      check(failure.getCause() instanceof java.sql.SQLException, failure.toString());
+      require(failure.getCause() instanceof java.sql.SQLException, failure.toString());
     }
-    check(rowCount(sql, "SELECT count(*) FROM character_exp_curve") == 1
+    require(rowCount(sql, "SELECT count(*) FROM character_exp_curve") == 1
         && rowCount(sql, "SELECT count(*) FROM gameplay_setting") == 0, "partial progression import");
     sql.execute("DROP TRIGGER rejected_progression");
   }
@@ -257,15 +258,15 @@ public final class QuestRawXmlImportRegression {
     int maximum = Integer.parseInt(max.getAttribute("value"));
     try (var rows = sql.executeQuery("SELECT level,required_exp,source FROM character_exp_curve ORDER BY level")) {
       for (int index = 0; index < values.size(); index++) {
-        check(rows.next() && rows.getInt(1) == index + 1, "missing original level");
+        require(rows.next() && rows.getInt(1) == index + 1, "missing original level");
         long expected = index == 0 ? 123456 : values.get(index);
-        check(rows.getLong(2) == expected, "source experience mismatch");
+        require(rows.getLong(2) == expected, "source experience mismatch");
         String source = index == 0 ? "administrator" : "ExpTable.xml#ExpTable[" + index + "]";
-        check(source.equals(rows.getString(3)), "curve source mismatch");
+        require(source.equals(rows.getString(3)), "curve source mismatch");
       }
-      check(!rows.next(), "extra levels");
+      require(!rows.next(), "extra levels");
     }
-    check(rowCount(sql, "SELECT CAST(value AS INTEGER) FROM gameplay_setting WHERE key='progression.max_level'")
+    require(rowCount(sql, "SELECT CAST(value AS INTEGER) FROM gameplay_setting WHERE key='progression.max_level'")
         == maximum, "original maximum mismatch");
     System.out.printf("PROGRESSION_ROWS levels=%d maximum=%d original_admin=123456%n", values.size(), maximum);
   }
@@ -287,17 +288,17 @@ public final class QuestRawXmlImportRegression {
     long maximum = rowCount(sql, "SELECT maximum FROM progression_attempts");
     verifyProgressionRows(sql, resource);
     if (checked) {
-      check(curve == 0 && maximum == 0, "warm progression retried already existing definitions");
+      require(curve == 0 && maximum == 0, "warm progression retried already existing definitions");
     }
     System.out.printf("PROGRESSION_WARM attempted_curve=%d attempted_maximum=%d%n", curve, maximum);
   }
 
   private static void titleFault(Path resource, Path scratch, String fault) throws Exception {
-    check(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
+    require(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
         "fresh separate title fixture");
     Files.createDirectories(scratch);
     var expected = titleIds(resource);
-    check(expected.size() > 1, "original title definitions unavailable");
+    require(expected.size() > 1, "original title definitions unavailable");
     var ids = expected.iterator();
     String local = ids.next(), rejected = ids.next();
     try (var db = new Database(scratch.resolve("owned-title.sqlite").toString());
@@ -313,17 +314,17 @@ public final class QuestRawXmlImportRegression {
         org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
         throw new AssertionError("false successful title catalog " + fault + " rows=" + titleCount(sql));
       } catch (IllegalStateException expectedFailure) {
-        check(expectedFailure.getCause() instanceof java.sql.SQLException, expectedFailure.toString());
+        require(expectedFailure.getCause() instanceof java.sql.SQLException, expectedFailure.toString());
       }
-      check(titleCount(sql) == 1 && rowCount(sql, "SELECT count(*) FROM gameplay_import_state") == 0,
+      require(titleCount(sql) == 1 && rowCount(sql, "SELECT count(*) FROM gameplay_import_state") == 0,
           "title migration partial commit");
       sql.execute("DROP TRIGGER ignored_title");
       org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
       org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
-      check(titleCount(sql) == expected.size(), "missing original definitions after retry");
-      check(rowCount(sql, "SELECT count(*) FROM gameplay_import_state WHERE source='quest-title-v1'") == 1,
+      require(titleCount(sql) == expected.size(), "missing original definitions after retry");
+      require(rowCount(sql, "SELECT count(*) FROM gameplay_import_state WHERE source='quest-title-v1'") == 1,
           "title marker should survive replay once");
-      check(rowCount(sql, "SELECT count(*) FROM quest_title_definition WHERE definition_xml='administrator'") == 1,
+      require(rowCount(sql, "SELECT count(*) FROM quest_title_definition WHERE definition_xml='administrator'") == 1,
           "local title override changed");
       System.out.println("PASS actual title catalog " + expected.size()
           + " rows with write rollback, exact retry and replay");
@@ -376,9 +377,4 @@ public final class QuestRawXmlImportRegression {
     }
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

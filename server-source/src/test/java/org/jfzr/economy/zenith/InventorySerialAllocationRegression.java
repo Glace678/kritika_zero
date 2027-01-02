@@ -6,6 +6,7 @@
 
 package org.jfzr.economy.zenith;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -405,12 +406,6 @@ public final class InventorySerialAllocationRegression {
       return frame.getUnsignedShortLE(4);
     } finally {
       frame.release();
-    }
-  }
-
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
     }
   }
 

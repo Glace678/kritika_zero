@@ -212,6 +212,10 @@ public final class StageQuestSpawnAndSummonRegression {
     try (var db = new Database(dbPath.toString())) {
       db.applySchema();
       try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        // The real promotion migration creates an index on this existing static catalog.
+        st.execute("CREATE TABLE Npc(row_id INTEGER PRIMARY KEY, Id TEXT, DefaultActionId TEXT,"
+            + " Scale TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT,"
+            + " DeltaLevel TEXT, Level TEXT, _parent_type TEXT, AiScript TEXT, HpGaugeLine TEXT, ActionListId TEXT)");
         for (String res : List.of(
             "/gameplay_defaults.sql",
             "/quest_runtime_defaults.sql",
@@ -284,9 +288,6 @@ public final class StageQuestSpawnAndSummonRegression {
         + " Scale TEXT, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT)");
     st.execute("CREATE TABLE FixedNpcByQuest(row_id INTEGER PRIMARY KEY, Visible TEXT, QuestId TEXT,"
         + " QuestType TEXT, MinimumDifficulty TEXT, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT)");
-    st.execute("CREATE TABLE Npc(row_id INTEGER PRIMARY KEY, Id TEXT, DefaultActionId TEXT,"
-        + " Scale TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT,"
-        + " DeltaLevel TEXT, Level TEXT, _parent_type TEXT, AiScript TEXT, HpGaugeLine TEXT)");
     st.execute("CREATE TABLE npc_vital_default(npc_id TEXT PRIMARY KEY, hit_counter INTEGER,"
         + " absolute_hp INTEGER, hp_rate REAL, little_hp INTEGER)");
     st.execute("CREATE TABLE ClassInfo(ClassType TEXT, Id TEXT, EquipCategories TEXT, DefaultQuest TEXT)");
@@ -317,11 +318,13 @@ public final class StageQuestSpawnAndSummonRegression {
     st.execute("INSERT INTO Sector VALUES(10, '" + SECTOR + "', 'StageInfo', '1', '0')");
     st.execute("INSERT INTO FixedNpc VALUES(1, '" + NPC_FIXED
         + "', '(0, 0)', '(0, 0, 1)', '(1, 1, 1)', 'Sector', '10', '0')");
-    st.execute("INSERT INTO Npc VALUES(1, '" + NPC_FIXED + "', 'Stand', '(1, 1, 1)', 'Human',"
+    String npcColumns = "(row_id,Id,DefaultActionId,Scale,RaceId,ClassType,Rank,Ignorable,"
+        + "DeltaLevel,Level,_parent_type,AiScript,HpGaugeLine)";
+    st.execute("INSERT INTO Npc" + npcColumns + " VALUES(1, '" + NPC_FIXED + "', 'Stand', '(1, 1, 1)', 'Human',"
         + " 'NPC', 'NORMAL', 'false', '0', '1', '', '', '')");
-    st.execute("INSERT INTO Npc VALUES(2, '" + NPC_DYN + "', 'Idle01', '(1.2, 1.2, 1.2)', 'Monster',"
+    st.execute("INSERT INTO Npc" + npcColumns + " VALUES(2, '" + NPC_DYN + "', 'Idle01', '(1.2, 1.2, 1.2)', 'Monster',"
         + " 'MONSTER', 'BOSS', 'true', '0', '1', '', 'BossAI', '5')");
-    st.execute("INSERT INTO Npc VALUES(3, '" + NPC_MISC + "', 'Stand', '(1, 1, 1)', 'Destructibleobject',"
+    st.execute("INSERT INTO Npc" + npcColumns + " VALUES(3, '" + NPC_MISC + "', 'Stand', '(1, 1, 1)', 'Destructibleobject',"
         + " 'MISC', 'NORMAL', 'false', '0', '1', '', '', '')");
     st.execute("INSERT INTO npc_vital_default VALUES('" + NPC_FIXED + "', 0, 1000, 1.0, 0),"
         + " ('" + NPC_DYN + "', 0, 5000, 1.0, 0), ('" + NPC_MISC + "', 1, 100, 1.0, 0)");

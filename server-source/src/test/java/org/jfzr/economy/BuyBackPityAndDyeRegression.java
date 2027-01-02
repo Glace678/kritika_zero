@@ -5,6 +5,7 @@
 
 package org.jfzr.economy;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -25,7 +26,7 @@ public final class BuyBackPityAndDyeRegression {
   private BuyBackPityAndDyeRegression() {}
 
   public static void main(String[] args) throws Exception {
-    need(!Boolean.getBoolean("jfzr.p14.merchantRecoveryVault"), "vault must be disabled by default");
+    require(!Boolean.getBoolean("jfzr.p14.merchantRecoveryVault"), "vault must be disabled by default");
     Path dir = Files.createTempDirectory("buyback-pity-dye-");
     Path dbPath = dir.resolve("test.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
@@ -47,7 +48,7 @@ public final class BuyBackPityAndDyeRegression {
     EconomyTransaction.write(
         db,
         c -> {
-          need(queryLong(c, "PRAGMA foreign_keys") == 1L, "foreign_keys must be ON");
+          require(queryLong(c, "PRAGMA foreign_keys") == 1L, "foreign_keys must be ON");
           try (var st = c.createStatement()) {
             st.execute(
                 "CREATE TABLE IF NOT EXISTS character_inventory("
@@ -163,28 +164,28 @@ public final class BuyBackPityAndDyeRegression {
     TownShopSync.sell(db, OWNER, VENDOR, 0, 2, 1);
     BuyBackService service = new BuyBackService(db);
     List<BuyBackService.Offer> offers = service.list(OWNER, VENDOR);
-    need(offers.size() == 1, "expected 1 buyback offer");
+    require(offers.size() == 1, "expected 1 buyback offer");
     long ticket = offers.get(0).ticket();
 
     try (Connection c = db.open()) {
-      need(count(c, "SELECT count(*) FROM character_inventory WHERE id=?", instance) == 0, "sold");
-      need(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", instance) == 0, "pity cascaded");
-      need(count(c, "SELECT count(*) FROM p3_dye WHERE instance=?", instance) == 0, "dye cascaded");
-      need(count(c, "SELECT count(*) FROM track2_merchant_pity WHERE sale=? AND level=12 AND misses=15", ticket) == 1, "pity snapshot");
-      need(count(c, "SELECT count(*) FROM track2_merchant_dye WHERE sale=?", ticket) == 2, "dye snapshot");
+      require(count(c, "SELECT count(*) FROM character_inventory WHERE id=?", instance) == 0, "sold");
+      require(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", instance) == 0, "pity cascaded");
+      require(count(c, "SELECT count(*) FROM p3_dye WHERE instance=?", instance) == 0, "dye cascaded");
+      require(count(c, "SELECT count(*) FROM track2_merchant_pity WHERE sale=? AND level=12 AND misses=15", ticket) == 1, "pity snapshot");
+      require(count(c, "SELECT count(*) FROM track2_merchant_dye WHERE sale=?", ticket) == 2, "dye snapshot");
     }
 
     BuyBackService.Restored restored = service.restore(OWNER, VENDOR, ticket);
-    need(restored.instance() == instance && restored.tab() == 0 && restored.slot() == 2, "same id/slot");
+    require(restored.instance() == instance && restored.tab() == 0 && restored.slot() == 2, "same id/slot");
 
     try (Connection c = db.open()) {
-      need(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=12 AND misses=15", instance, uid) == 1, "pity restored");
-      need(count(c, "SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=? AND misses=10", instance) == 1, "blessing restored");
-      need(count(c, "SELECT count(*) FROM p3_dye WHERE instance=? AND channel=0 AND color=?", instance, 0x112233) == 1, "dye ch0 restored");
-      need(count(c, "SELECT count(*) FROM p3_dye WHERE instance=? AND channel=1 AND color=?", instance, 0x445566) == 1, "dye ch1 restored");
-      need(count(c, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=? AND status_key='ATK'", instance) == 1, "status restored");
-      need(count(c, "SELECT count(*) FROM track2_merchant_pity WHERE sale=?", ticket) == 0, "pity snapshot cleaned");
-      need(count(c, "SELECT count(*) FROM track2_merchant_dye WHERE sale=?", ticket) == 0, "dye snapshot cleaned");
+      require(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=12 AND misses=15", instance, uid) == 1, "pity restored");
+      require(count(c, "SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=? AND misses=10", instance) == 1, "blessing restored");
+      require(count(c, "SELECT count(*) FROM p3_dye WHERE instance=? AND channel=0 AND color=?", instance, 0x112233) == 1, "dye ch0 restored");
+      require(count(c, "SELECT count(*) FROM p3_dye WHERE instance=? AND channel=1 AND color=?", instance, 0x445566) == 1, "dye ch1 restored");
+      require(count(c, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=? AND status_key='ATK'", instance) == 1, "status restored");
+      require(count(c, "SELECT count(*) FROM track2_merchant_pity WHERE sale=?", ticket) == 0, "pity snapshot cleaned");
+      require(count(c, "SELECT count(*) FROM track2_merchant_dye WHERE sale=?", ticket) == 0, "dye snapshot cleaned");
     }
   }
 
@@ -212,15 +213,15 @@ public final class BuyBackPityAndDyeRegression {
         });
 
     BuyBackService.Restored restored = new BuyBackService(db).restore(OWNER, VENDOR, ticket);
-    need(restored.instance() == instance && restored.slot() != 3, "must fall back to free slot");
+    require(restored.instance() == instance && restored.slot() != 3, "must fall back to free slot");
 
     try (Connection c = db.open()) {
       long newLo = queryLong(c, "SELECT item_serial FROM character_inventory WHERE id=?", instance);
       long newHi = queryLong(c, "SELECT COALESCE(item_serial_hi,0) FROM character_inventory WHERE id=?", instance);
       long expectedUid = (newHi << 32) | (newLo & 0xffffffffL);
-      need(expectedUid != serialLo, "serial collision must reallocate serial");
-      need(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=15 AND misses=22", instance, expectedUid) == 1, "recomputed uid pity restored");
-      need(count(c, "SELECT count(*) FROM p3_dye WHERE instance=? AND channel=2 AND color=?", instance, 0x778899) == 1, "dye restored on fallback");
+      require(expectedUid != serialLo, "serial collision must reallocate serial");
+      require(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=15 AND misses=22", instance, expectedUid) == 1, "recomputed uid pity restored");
+      require(count(c, "SELECT count(*) FROM p3_dye WHERE instance=? AND channel=2 AND color=?", instance, 0x778899) == 1, "dye restored on fallback");
     }
   }
 
@@ -243,10 +244,10 @@ public final class BuyBackPityAndDyeRegression {
     TownShopSync.sell(db, OWNER, VENDOR, 1, 4, 2);
     long ticket = new BuyBackService(db).list(OWNER, VENDOR).get(0).ticket();
     BuyBackService.Restored restored = new BuyBackService(db).restore(OWNER, VENDOR, ticket);
-    need(restored.instance() != stackId, "partial stack must allocate new row");
+    require(restored.instance() != stackId, "partial stack must allocate new row");
     try (Connection c = db.open()) {
-      need(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", restored.instance()) == 0, "no pity for partial stack");
-      need(count(c, "SELECT count(*) FROM p3_dye WHERE instance=?", restored.instance()) == 0, "no dye for partial stack");
+      require(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", restored.instance()) == 0, "no pity for partial stack");
+      require(count(c, "SELECT count(*) FROM p3_dye WHERE instance=?", restored.instance()) == 0, "no dye for partial stack");
     }
   }
 
@@ -268,9 +269,9 @@ public final class BuyBackPityAndDyeRegression {
     }
 
     try (Connection c = db.open()) {
-      need(count(c, "SELECT count(*) FROM track2_merchant_sale WHERE owner=?", OWNER) == 16, "capped at 16 sales");
-      need(count(c, "SELECT count(*) FROM track2_merchant_pity") == 16, "evicted pity cascaded");
-      need(count(c, "SELECT count(*) FROM track2_merchant_dye") == 16, "evicted dye cascaded");
+      require(count(c, "SELECT count(*) FROM track2_merchant_sale WHERE owner=?", OWNER) == 16, "capped at 16 sales");
+      require(count(c, "SELECT count(*) FROM track2_merchant_pity") == 16, "evicted pity cascaded");
+      require(count(c, "SELECT count(*) FROM track2_merchant_dye") == 16, "evicted dye cascaded");
     }
   }
 
@@ -292,8 +293,8 @@ public final class BuyBackPityAndDyeRegression {
     long ticket = new BuyBackService(db).list(OWNER, VENDOR).get(0).ticket();
     new BuyBackService(db).restore(OWNER, VENDOR, ticket);
     try (Connection c = db.open()) {
-      need(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=501 AND misses=33") == 1, "lazy pity restored");
-      need(count(c, "SELECT count(*) FROM p3_dye WHERE instance=501 AND channel=3 AND color=?", 0xABCDEF) == 1, "lazy dye restored");
+      require(count(c, "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=501 AND misses=33") == 1, "lazy pity restored");
+      require(count(c, "SELECT count(*) FROM p3_dye WHERE instance=501 AND channel=3 AND color=?", 0xABCDEF) == 1, "lazy dye restored");
     }
   }
 
@@ -312,7 +313,7 @@ public final class BuyBackPityAndDyeRegression {
     TownShopSync.sell(db, OWNER, VENDOR, 0, 30, 1);
     long ticket = new BuyBackService(db).list(OWNER, VENDOR).get(0).ticket();
     BuyBackService.Restored restored = new BuyBackService(db).restore(OWNER, VENDOR, ticket);
-    need(restored.instance() == 502L && restored.slot() == 30, "restore works without optional tables");
+    require(restored.instance() == 502L && restored.slot() == 30, "restore works without optional tables");
   }
 
   private static void insertGear(
@@ -368,7 +369,7 @@ public final class BuyBackPityAndDyeRegression {
         ps.setObject(i + 1, args[i]);
       }
       try (ResultSet rs = ps.executeQuery()) {
-        need(rs.next(), "empty scalar query: " + sql);
+        require(rs.next(), "empty scalar query: " + sql);
         return rs.getLong(1);
       }
     }
@@ -381,9 +382,4 @@ public final class BuyBackPityAndDyeRegression {
     }
   }
 
-  private static void need(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

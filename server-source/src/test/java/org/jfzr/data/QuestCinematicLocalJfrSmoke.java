@@ -7,6 +7,7 @@
 package org.jfzr.data;
 
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -112,17 +113,17 @@ public final class QuestCinematicLocalJfrSmoke {
       while (recording.hasMoreEvents()) {
         var event = recording.readEvent();
         if (QuestCinematicRecording.EVENT_TYPE.equals(event.getEventType().getName())) {
-          need(QUEST.equals(event.getString("quest")) && "COMPLETED".equals(event.getString("phase"))
+          require(QUEST.equals(event.getString("quest")) && "COMPLETED".equals(event.getString("phase"))
               && "F_WARRIOR".equals(event.getString("profession"))
               && "CD_Ep02Stage03_004".equals(event.getString("script")), "wrong JFR cue");
           var fields = event.getEventType().getFields().stream().map(jdk.jfr.ValueDescriptor::getName).toList();
-          need(!fields.contains("account") && !fields.contains("role") && !fields.contains("text"),
+          require(!fields.contains("account") && !fields.contains("role") && !fields.contains("text"),
               "private field");
           count++;
         }
       }
     }
-    need(count == 1, "expected one event after rejected and duplicate submissions");
+    require(count == 1, "expected one event after rejected and duplicate submissions");
     System.out.println("cueJfrEvents=1 metadataOnly=true normalLocalApplicationPath=true");
   }
 
@@ -153,15 +154,15 @@ public final class QuestCinematicLocalJfrSmoke {
   private static void assureRules(GameContext game) {
     var definition = game.quests().definition(QUEST);
     var rule = new QuestRulesDao(game.database()).find(QUEST);
-    need(rule.level() == 5 && rule.accept().child("PrecedingQuests").strings().isEmpty(),
+    require(rule.level() == 5 && rule.accept().child("PrecedingQuests").strings().isEmpty(),
         "source changed prerequisites");
-    need(definition.acceptNpc().equals(FROM) && definition.completeNpc().equals(TO), "source changed actors");
-    need(rule.accept().child("Classes").strings().isEmpty(), "source changed profession");
-    need(rule.complete().child("NpcConditions").children().isEmpty()
+    require(definition.acceptNpc().equals(FROM) && definition.completeNpc().equals(TO), "source changed actors");
+    require(rule.accept().child("Classes").strings().isEmpty(), "source changed profession");
+    require(rule.complete().child("NpcConditions").children().isEmpty()
         && rule.complete().child("StageConditions").children().isEmpty()
         && rule.complete().child("Items").pairs().isEmpty(), "source changed village handoff");
     var reward = rule.reward("COMPLETE");
-    need(reward.child("ItemsToGive").pairs().isEmpty() && reward.child("SelectableItems").pairs().isEmpty()
+    require(reward.child("ItemsToGive").pairs().isEmpty() && reward.child("SelectableItems").pairs().isEmpty()
         && reward.value("ExpRate").isBlank() && reward.number("BonusExp", 0) == 0
         && reward.number("Gold", 0) == 0, "source changed reward");
   }
@@ -171,7 +172,7 @@ public final class QuestCinematicLocalJfrSmoke {
     try (var connection = game.database().open();
         var sql = connection.createStatement();
         var row = sql.executeQuery("SELECT ClassType FROM ClassInfo WHERE Id='F_WARRIOR' LIMIT 1")) {
-      need(row.next(), "missing original female warrior class");
+      require(row.next(), "missing original female warrior class");
       classType = row.getInt(1);
     }
     var owner = game.accounts().findOrCreate(OWNER, "");
@@ -179,7 +180,7 @@ public final class QuestCinematicLocalJfrSmoke {
     try (var connection = game.database().open();
         var sql = connection.prepareStatement("UPDATE game_character SET level=5 WHERE id=?")) {
       sql.setLong(1, role.id());
-      need(sql.executeUpdate() == 1, "isolated role");
+      require(sql.executeUpdate() == 1, "isolated role");
     }
     return role.id();
   }
@@ -203,10 +204,10 @@ public final class QuestCinematicLocalJfrSmoke {
     try (var connection = game.database().open();
         var sql = connection.createStatement();
         var reward = sql.executeQuery("SELECT exp,gold FROM quest_reward_by_level WHERE level=5")) {
-      need(reward.next(), "missing original level-five reward bracket");
+      require(reward.next(), "missing original level-five reward bracket");
       long xp = Math.multiplyExact(reward.getLong(1), ExperiencePolicy.get(connection));
       long gold = reward.getLong(2);
-      need(xp > 0 && gold > 0, "expected ordinary positive reward");
+      require(xp > 0 && gold > 0, "expected ordinary positive reward");
       return new Reward(xp, gold);
     }
   }
@@ -214,27 +215,27 @@ public final class QuestCinematicLocalJfrSmoke {
   private static Reward deliver(GameContext game, Session actor, LocalCapture channel, long id)
       throws Exception {
     var handler = new GameHandler(game);
-    need(!actor.hasQuestNpc(FROM) && !actor.hasQuestNpc(TO), "no preinstalled NPC IDs");
+    require(!actor.hasQuestNpc(FROM) && !actor.hasQuestNpc(TO), "no preinstalled NPC IDs");
     complete(handler, actor);
     refusal(channel.drain(), 20);
     for (var packet : new StageBusinessFrames(game).fixedNpcs(actor)) {
       game.sendPacket(actor, packet);
     }
-    need(actor.hasQuestNpc(FROM) && actor.hasQuestNpc(TO), "actual village fixed-spawn registration");
-    need(!channel.drain().isEmpty(), "no fixed scenery frames");
+    require(actor.hasQuestNpc(FROM) && actor.hasQuestNpc(TO), "actual village fixed-spawn registration");
+    require(!channel.drain().isEmpty(), "no fixed scenery frames");
     complete(handler, actor);
     refusal(channel.drain(), 3);
     wallet(game, id, 0, 0);
 
     handler.onPacket(actor, new Packet(1202, RoleListBuilder.wstr(QUEST)));
-    need(channel.drain().stream().noneMatch(packet -> packet.opcode() == 3695), "normal pickup refused");
-    need("COMPLETABLE".equals(game.quests().stateOf(id, QUEST)), "open handoff should be ready after acceptance");
+    require(channel.drain().stream().noneMatch(packet -> packet.opcode() == 3695), "normal pickup refused");
+    require("COMPLETABLE".equals(game.quests().stateOf(id, QUEST)), "open handoff should be ready after acceptance");
 
     var expected = expectedReward(game);
     complete(handler, actor);
     var packets = channel.drain();
-    need(packets.stream().noneMatch(packet -> packet.opcode() == 46427), "normal handoff rejected");
-    need(packets.stream().noneMatch(packet -> packet.opcode() == 0xCC7D),
+    require(packets.stream().noneMatch(packet -> packet.opcode() == 46427), "normal handoff rejected");
+    require(packets.stream().noneMatch(packet -> packet.opcode() == 0xCC7D),
         "Current gameplay has unexpectedly acquired native playback");
     completedHistory(packets);
     System.out.println("cinematicExpected=CD_Ep02Stage03_004 observedPlaybackFrames=0");
@@ -254,9 +255,9 @@ public final class QuestCinematicLocalJfrSmoke {
 
   private static void refusal(List<Packet> frames, int code) {
     var failures = frames.stream().filter(packet -> packet.opcode() == 46427).toList();
-    need(failures.size() == 1, "expected one handoff refusal");
+    require(failures.size() == 1, "expected one handoff refusal");
     var reader = new PacketReader(failures.getFirst().body());
-    need(reader.u32() == code && QuestCodec.readString(reader).equals(QUEST), "wrong handoff refusal");
+    require(reader.u32() == code && QuestCodec.readString(reader).equals(QUEST), "wrong handoff refusal");
   }
 
   private static void wallet(GameContext game, long id, long xp, long gold) throws Exception {
@@ -264,7 +265,7 @@ public final class QuestCinematicLocalJfrSmoke {
         var select = db.prepareStatement("SELECT level,exp,gold FROM game_character WHERE id=?")) {
       select.setLong(1, id);
       try (var row = select.executeQuery()) {
-        need(row.next() && row.getInt(1) == 5 && row.getLong(2) == xp && row.getLong(3) == gold,
+        require(row.next() && row.getInt(1) == 5 && row.getLong(2) == xp && row.getLong(3) == gold,
             "stored balance differs from original reward");
       }
     }
@@ -275,20 +276,20 @@ public final class QuestCinematicLocalJfrSmoke {
     try (var connection = game.database().open();
         var sql = connection.createStatement()) {
       try (var row = sql.executeQuery("SELECT quest_id,state FROM character_quest_history ORDER BY quest_id")) {
-        need(row.next() && row.getString(1).equals(QUEST) && row.getString(2).equals("COMPLETED"), "lost handoff");
-        need(!row.next(), "unexpected supplemental history");
+        require(row.next() && row.getString(1).equals(QUEST) && row.getString(2).equals("COMPLETED"), "lost handoff");
+        require(!row.next(), "unexpected supplemental history");
       }
       try (var row = sql.executeQuery("SELECT amount FROM character_exp_event")) {
-        need(row.next() && row.getLong(1) == reward.xp() && !row.next(), "expected one actual XP event");
+        require(row.next() && row.getLong(1) == reward.xp() && !row.next(), "expected one actual XP event");
       }
       try (var row = sql.executeQuery("SELECT quest_id FROM character_quest_reward_event WHERE event='COMPLETE'")) {
-        need(row.next() && row.getString(1).equals(QUEST) && !row.next(), "expected one official completion");
+        require(row.next() && row.getString(1).equals(QUEST) && !row.next(), "expected one official completion");
       }
       if (Boolean.getBoolean("fixture.questGoldLedger")) {
         verifyGoldJournal(connection, id, reward.gold());
       }
       try (var row = sql.executeQuery("SELECT 1 FROM character_inventory LIMIT 1")) {
-        need(!row.next(), "wrong item award");
+        require(!row.next(), "wrong item award");
       }
     }
   }
@@ -300,11 +301,11 @@ public final class QuestCinematicLocalJfrSmoke {
         FROM economy_double_entry_journal WHERE reason_opcode=0x0138 ORDER BY side
         """;
     try (var statement = db.createStatement(); var rows = statement.executeQuery(query)) {
-      need(rows.next() && "system:quest".equals(rows.getString(1))
+      require(rows.next() && "system:quest".equals(rows.getString(1))
           && ("character:" + owner).equals(rows.getString(2)) && rows.getLong(3) == -official
           && "GOLD".equals(rows.getString(5)) && rows.getLong(6) == 0, "quest world debit mismatch");
       long transaction = rows.getLong(7);
-      need(rows.next() && "system:quest".equals(rows.getString(1))
+      require(rows.next() && "system:quest".equals(rows.getString(1))
           && ("character:" + owner).equals(rows.getString(2)) && rows.getLong(3) == official
           && rows.getLong(4) == official && "GOLD".equals(rows.getString(5)) && rows.getLong(6) == 0
           && rows.getLong(7) == transaction && !rows.next(), "quest player credit mismatch or duplicate");
@@ -355,11 +356,11 @@ public final class QuestCinematicLocalJfrSmoke {
     var input = java.nio.file.Path.of(args[0]).toRealPath();
     var scratch = java.nio.file.Path.of(args[1]).toRealPath();
     resources = java.nio.file.Path.of(args[2]).toRealPath();
-    need(!scratch.startsWith(resources) && !resources.startsWith(scratch)
+    require(!scratch.startsWith(resources) && !resources.startsWith(scratch)
         && !input.startsWith(scratch) && scratch.getFileName().toString().startsWith("scene-trial-"),
         "isolated test directory overlaps approved input");
     try (var entries = java.nio.file.Files.list(scratch)) {
-      need(entries.findAny().isEmpty(), "isolated test directory must be new");
+      require(entries.findAny().isEmpty(), "isolated test directory must be new");
     }
     testFile = scratch.resolve("owned-cinematic.db");
     var digest = java.security.MessageDigest.getInstance("SHA-256");
@@ -367,7 +368,7 @@ public final class QuestCinematicLocalJfrSmoke {
       stream.transferTo(java.io.OutputStream.nullOutputStream());
     }
     String pin = java.util.HexFormat.of().formatHex(digest.digest());
-    need(pin.equals("7696f0125507d24ce363254ee7c93aa4f851d92ec104f9e3069f29bb90b57497"),
+    require(pin.equals("7696f0125507d24ce363254ee7c93aa4f851d92ec104f9e3069f29bb90b57497"),
         "not the privately generated tiny static projection");
     java.nio.file.Files.copy(input, testFile);
     System.setProperty("jfzr.db.path", testFile.toString());
@@ -453,15 +454,10 @@ public final class QuestCinematicLocalJfrSmoke {
     int length = row.readUnsignedShortLE();
     row.readUnsignedShortLE();
     int opcode = row.readUnsignedShortLE();
-    need(length == row.readableBytes() + org.jfzr.protocol.FrameCodec.HEADER_LEN, "frame length");
+    require(length == row.readableBytes() + org.jfzr.protocol.FrameCodec.HEADER_LEN, "frame length");
     byte[] body = new byte[row.readableBytes()];
     row.readBytes(body);
     return new Packet(opcode, body);
   }
 
-  private static void need(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
 }

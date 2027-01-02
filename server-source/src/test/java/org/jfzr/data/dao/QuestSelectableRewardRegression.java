@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建服务端后编译并运行本类，同时覆盖本职业装备、异职业装备、通用道具与全不匹配边界。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -48,14 +49,14 @@ public final class QuestSelectableRewardRegression {
       checkCatalogReward(catalog, 125L, "Scholar");
       sql.execute("ALTER TABLE Quest DROP COLUMN CompleteReward_Gold");
       checkCatalogReward(catalog, 0L, "Scholar");
-      check(catalog.findQuestReward("missing-quest").isEmpty(), "absent quest remains absent");
+      require(catalog.findQuestReward("missing-quest").isEmpty(), "absent quest remains absent");
       sql.execute("DROP TABLE Quest");
     }
   }
 
   private static void checkCatalogReward(P12ContentCatalogDao catalog, long gold, String title) {
     var expected = new P12ContentCatalogDao.QuestRewardRecord("catalog-quest", 7, gold, title);
-    check(expected.equals(catalog.findQuestReward("catalog-quest").orElseThrow()),
+    require(expected.equals(catalog.findQuestReward("catalog-quest").orElseThrow()),
         "independent quest rewards: gold=" + gold + ", title=" + title);
   }
 
@@ -131,69 +132,69 @@ public final class QuestSelectableRewardRegression {
     var warrior = new QuestRuntimeDao.Role(10, "WARRIOR", "HEAVYARMOR|GREATSWORD", 500L);
     var noCats = new QuestRuntimeDao.Role(10, "NOVICE", null, 500L);
     try (var conn = db.open()) {
-      check(QuestRewardGrantor.isSelectableForRole(conn, warrior, "war_armor"), "same-class allowed");
-      check(!QuestRewardGrantor.isSelectableForRole(conn, warrior, "mage_robe"), "cross-class blocked");
-      check(QuestRewardGrantor.isSelectableForRole(conn, warrior, "common_potion"), "null category allowed");
-      check(QuestRewardGrantor.isSelectableForRole(conn, warrior, "blank_cat_mat"), "blank category allowed");
-      check(!QuestRewardGrantor.isSelectableForRole(conn, warrior, "unknown_item"), "missing item blocked");
-      check(QuestRewardGrantor.isSelectableForRole(conn, noCats, "common_potion"), "null role cats + common");
-      check(!QuestRewardGrantor.isSelectableForRole(conn, noCats, "war_armor"), "null role cats + equip");
+      require(QuestRewardGrantor.isSelectableForRole(conn, warrior, "war_armor"), "same-class allowed");
+      require(!QuestRewardGrantor.isSelectableForRole(conn, warrior, "mage_robe"), "cross-class blocked");
+      require(QuestRewardGrantor.isSelectableForRole(conn, warrior, "common_potion"), "null category allowed");
+      require(QuestRewardGrantor.isSelectableForRole(conn, warrior, "blank_cat_mat"), "blank category allowed");
+      require(!QuestRewardGrantor.isSelectableForRole(conn, warrior, "unknown_item"), "missing item blocked");
+      require(QuestRewardGrantor.isSelectableForRole(conn, noCats, "common_potion"), "null role cats + common");
+      require(!QuestRewardGrantor.isSelectableForRole(conn, noCats, "war_armor"), "null role cats + equip");
     }
   }
 
   private static void verifyCrossClassRejectedAndSameClassAccepted(Database db, QuestRuntimeDao runtime)
       throws Exception {
     var rejected = runtime.complete(WARRIOR_ID, "Q_MULTI", "mage_robe", false);
-    check(!rejected.ok() && "INVALID_SELECTION".equals(rejected.code()), "cross-class must fail");
+    require(!rejected.ok() && "INVALID_SELECTION".equals(rejected.code()), "cross-class must fail");
     try (var conn = db.open()) {
-      check("COMPLETABLE".equals(questState(conn, "Q_MULTI")), "active quest must stay COMPLETABLE");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE quest_id='Q_MULTI'") == 0,
+      require("COMPLETABLE".equals(questState(conn, "Q_MULTI")), "active quest must stay COMPLETABLE");
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE quest_id='Q_MULTI'") == 0,
           "rejected quest must not be archived");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_reward_event WHERE quest_id='Q_MULTI'") == 0,
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_reward_event WHERE quest_id='Q_MULTI'") == 0,
           "rejected quest must not record reward event");
-      check(RewardInventory.count(conn, WARRIOR_ID, "quest_token") == 1, "token must not be removed");
-      check(RewardInventory.count(conn, WARRIOR_ID, "mage_robe") == 0, "mage_robe must not be granted");
-      check(gold(conn) == 500L, "gold must stay unchanged");
+      require(RewardInventory.count(conn, WARRIOR_ID, "quest_token") == 1, "token must not be removed");
+      require(RewardInventory.count(conn, WARRIOR_ID, "mage_robe") == 0, "mage_robe must not be granted");
+      require(gold(conn) == 500L, "gold must stay unchanged");
     }
     var accepted = runtime.complete(WARRIOR_ID, "Q_MULTI", "war_armor", false);
-    check(accepted.ok() && accepted.changed(), "same-class equip must succeed: " + accepted.code());
+    require(accepted.ok() && accepted.changed(), "same-class equip must succeed: " + accepted.code());
     try (var conn = db.open()) {
-      check(questState(conn, "Q_MULTI").isEmpty(), "completed quest must leave active table");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history "
+      require(questState(conn, "Q_MULTI").isEmpty(), "completed quest must leave active table");
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history "
           + "WHERE quest_id='Q_MULTI' AND reward='war_armor'") == 1, "history must record war_armor");
-      check(RewardInventory.count(conn, WARRIOR_ID, "quest_token") == 0, "token must be consumed");
-      check(RewardInventory.count(conn, WARRIOR_ID, "war_armor") == 1, "war_armor must be granted");
+      require(RewardInventory.count(conn, WARRIOR_ID, "quest_token") == 0, "token must be consumed");
+      require(RewardInventory.count(conn, WARRIOR_ID, "war_armor") == 1, "war_armor must be granted");
     }
   }
 
   private static void verifyUnrestrictedItemAccepted(Database db, QuestRuntimeDao runtime) throws Exception {
     var ok = runtime.complete(WARRIOR_ID, "Q_COMMON", "common_potion", false);
-    check(ok.ok() && ok.changed(), "common potion must succeed for any class");
+    require(ok.ok() && ok.changed(), "common potion must succeed for any class");
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, WARRIOR_ID, "common_potion") == 3, "potion count mismatch");
+      require(RewardInventory.count(conn, WARRIOR_ID, "common_potion") == 3, "potion count mismatch");
     }
   }
 
   private static void verifyAllIncompatibleBoundary(Database db, QuestRuntimeDao runtime) throws Exception {
     var normal = runtime.complete(WARRIOR_ID, "Q_ALL_BAD", "mage_robe", false);
-    check(!normal.ok() && "INVALID_SELECTION".equals(normal.code()), "normal all-incompatible rejected");
+    require(!normal.ok() && "INVALID_SELECTION".equals(normal.code()), "normal all-incompatible rejected");
     var batch = runtime.complete(WARRIOR_ID, "Q_ALL_BAD", "", true);
-    check(!batch.ok() && "INVALID_SELECTION".equals(batch.code()), "batch all-incompatible rejected");
+    require(!batch.ok() && "INVALID_SELECTION".equals(batch.code()), "batch all-incompatible rejected");
     try (var conn = db.open()) {
-      check("COMPLETABLE".equals(questState(conn, "Q_ALL_BAD")), "all-bad quest remains COMPLETABLE");
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE quest_id='Q_ALL_BAD'") == 0,
+      require("COMPLETABLE".equals(questState(conn, "Q_ALL_BAD")), "all-bad quest remains COMPLETABLE");
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE quest_id='Q_ALL_BAD'") == 0,
           "all-bad quest not archived");
-      check(RewardInventory.count(conn, WARRIOR_ID, "mage_robe") == 0, "mage_robe never granted");
+      require(RewardInventory.count(conn, WARRIOR_ID, "mage_robe") == 0, "mage_robe never granted");
     }
   }
 
   private static void verifyNoSelectableItems(Database db, QuestRuntimeDao runtime) throws Exception {
     var bad = runtime.complete(WARRIOR_ID, "Q_NO_SELECT", "common_potion", false);
-    check(!bad.ok() && "INVALID_SELECTION".equals(bad.code()), "unexpected selection must fail");
+    require(!bad.ok() && "INVALID_SELECTION".equals(bad.code()), "unexpected selection must fail");
     var ok = runtime.complete(WARRIOR_ID, "Q_NO_SELECT", "", false);
-    check(ok.ok() && ok.changed(), "empty selection must succeed when SelectableItems is empty");
+    require(ok.ok() && ok.changed(), "empty selection must succeed when SelectableItems is empty");
     try (var conn = db.open()) {
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE quest_id='Q_NO_SELECT'") == 1,
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history WHERE quest_id='Q_NO_SELECT'") == 1,
           "no-select quest must archive");
     }
   }
@@ -210,9 +211,4 @@ public final class QuestSelectableRewardRegression {
     return QuestEligibilityRules.number(conn, "SELECT gold FROM game_character WHERE id=?", WARRIOR_ID);
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

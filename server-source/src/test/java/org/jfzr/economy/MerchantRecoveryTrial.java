@@ -4,6 +4,7 @@
 // 【安全修改指南】临时前置状态不代表客户端实机；关闭开关、冲突和满仓须保持原库存。
 package org.jfzr.economy;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -60,20 +61,20 @@ public final class MerchantRecoveryTrial {
   private MerchantRecoveryTrial() {}
 
   public static void main(String[] paths) throws Exception {
-    need(paths.length == 4 && PROJECTION.equals(paths[1]), "expected fixed original inputs");
+    require(paths.length == 4 && PROJECTION.equals(paths[1]), "expected fixed original inputs");
     Path original = Path.of(paths[0]).toRealPath();
     Path target = Path.of(paths[2]).toRealPath();
     Path resource = Path.of(paths[3]).toRealPath();
-    need(QuestXmlCorpus.digest(original).equals(PROJECTION),
+    require(QuestXmlCorpus.digest(original).equals(PROJECTION),
         "require the verified compact fixture");
-    need(!target.startsWith(resource) && !resource.startsWith(target) && !original.startsWith(target),
+    require(!target.startsWith(resource) && !resource.startsWith(target) && !original.startsWith(target),
         "isolate writes from source");
     try (var files = Files.list(target)) {
-      need(files.findAny().isEmpty(), "fresh temporary directory required");
+      require(files.findAny().isEmpty(), "fresh temporary directory required");
     }
     Path saved = Files.copy(original, target.resolve("test-only.db"));
     SoloBalance solo = SoloBalance.from(new Properties());
-    need(solo.enabled(), "expected solo rules");
+    require(solo.enabled(), "expected solo rules");
     SaleTrail recorded;
     try (var database = new Database(saved.toString(), solo)) {
       setup(database, resource);
@@ -141,7 +142,7 @@ public final class MerchantRecoveryTrial {
                item_serial,item_serial_hi,stack_count,grade,durability,enhance_level)
         SELECT ?,1,row_id,Id,?,?,?,?,1,?,COALESCE(Grade,'LOW'),63.5,0 FROM ItemInfo WHERE Id=?
         """, 200 + slot, tab, (tab << 16) | slot, slot, 7000 + slot, units, item);
-    need(changed == 1, "unique original resource for material " + item);
+    require(changed == 1, "unique original resource for material " + item);
   }
 
   private static void addGear(Connection connection, Gear gear) throws SQLException {
@@ -150,7 +151,7 @@ public final class MerchantRecoveryTrial {
                item_serial,item_serial_hi,stack_count,grade,durability,enhance_level)
         SELECT ?,1,row_id,Id,0,?,?,?,1,1,Grade,63.5,? FROM ItemInfo WHERE Id=?
         """, gear.row(), gear.slot(), gear.slot(), gear.serialLow(), gear.plus(), GEAR);
-    need(changed == 1, "expected unique original weapon definition");
+    require(changed == 1, "expected unique original weapon definition");
   }
 
   private static void bind(Database database, Path resource) {
@@ -161,40 +162,40 @@ public final class MerchantRecoveryTrial {
     long before = warm(database);
     byte[] item = identify(database, resource, before);
     long wallet = TownShopSync.sell(database, OWNER, FIRST, 0, RICH_SLOT, 1);
-    need(wallet == before - 5100 + PRICE, "first verified purchase price");
+    require(wallet == before - 5100 + PRICE, "first verified purchase price");
     Link rotated = link(database, RICH_ROW);
-    need(Arrays.equals(item, preview(database, rotated.nativeTicket())), "native shop preview differs");
+    require(Arrays.equals(item, preview(database, rotated.nativeTicket())), "native shop preview differs");
     Link last = sellOtherGear(database, wallet);
     var legacy = new BuyBackService(database);
-    need(legacy.list(OWNER, FIRST).size() == 8 && legacy.list(OWNER, SECOND).size() == 8,
+    require(legacy.list(OWNER, FIRST).size() == 8 && legacy.list(OWNER, SECOND).size() == 8,
         "native last 16 and vendor ownership");
-    need(number(database, NATIVE_ENTRIES) == 16 && number(database, VAULT_ENTRIES) == 17,
+    require(number(database, NATIVE_ENTRIES) == 16 && number(database, VAULT_ENTRIES) == 17,
         "ordinary native rotation lost a proof snapshot");
-    need(new SalvageRecoveryVault(database).offers(OWNER).isEmpty(), "merchant rows leaked into salvage");
+    require(new SalvageRecoveryVault(database).offers(OWNER).isEmpty(), "merchant rows leaked into salvage");
     return new SaleTrail(item, rotated, last, wallet + 16 * PRICE);
   }
 
   private static long warm(Database database) throws Exception {
     System.clearProperty(FLAG);
-    need(TownShopSync.sell(database, OWNER, FIRST, 1, 9, 1) == START + 3, "legacy partial sale");
-    need(number(database, "SELECT stack_count FROM character_inventory WHERE id=209") == 7,
+    require(TownShopSync.sell(database, OWNER, FIRST, 1, 9, 1) == START + 3, "legacy partial sale");
+    require(number(database, "SELECT stack_count FROM character_inventory WHERE id=209") == 7,
         "legacy stack quantity");
     try (var connection = database.open()) {
-      need(!MerchantRecoveryVault.exists(connection), "toggle off created optional schema");
+      require(!MerchantRecoveryVault.exists(connection), "toggle off created optional schema");
     }
     System.setProperty(FLAG, "true");
     seedGear(database, new Gear(90, 0, 1000, 0));
-    need(TownShopSync.sell(database, OWNER, FIRST, 0, 0, 1) == START + 3 + PRICE, "warm paid sale");
+    require(TownShopSync.sell(database, OWNER, FIRST, 0, 0, 1) == START + 3 + PRICE, "warm paid sale");
     Link warm = link(database, 90);
     var restored = new BuyBackService(database).restore(OWNER, FIRST, warm.nativeTicket());
-    need(restored.instance() == 90 && restored.wallet() == START + 3, "native path returns warm original");
+    require(restored.instance() == 90 && restored.wallet() == START + 3, "native path returns warm original");
     return restored.wallet();
   }
 
   private static byte[] identify(Database database, Path resource, long openingWallet) throws Exception {
     seedGear(database, new Gear(RICH_ROW, RICH_SLOT, 1255, 13));
     var result = new RepairAndOptionService(database, resource).identifyBag(OWNER, 0, RICH_SLOT, 2L);
-    need(result.rolls().size() == 4 && result.wallet() == openingWallet - 5100, "actual identification");
+    require(result.rolls().size() == 4 && result.wallet() == openingWallet - 5100, "actual identification");
     EconomyTransaction.write(database, connection -> {
       EconomyTransaction.change(connection,
           "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(1,1,3)");
@@ -204,7 +205,7 @@ public final class MerchantRecoveryTrial {
     });
     byte[] actual = encoded(database, RICH_ROW, RICH_SLOT);
     String sha = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(actual));
-    need(actual.length == 529 && EXPECTED.equals(sha), "exact fixed native layout");
+    require(actual.length == 529 && EXPECTED.equals(sha), "exact fixed native layout");
     return actual;
   }
 
@@ -217,7 +218,7 @@ public final class MerchantRecoveryTrial {
         vendor = SECOND;
       }
       long paid = TownShopSync.sell(database, OWNER, vendor, 0, owned.slot(), 1);
-      need(paid == wallet + ordinal * PRICE, "wrong original price after ordinary sell");
+      require(paid == wallet + ordinal * PRICE, "wrong original price after ordinary sell");
     }
     return link(database, 1016);
   }
@@ -226,25 +227,25 @@ public final class MerchantRecoveryTrial {
     Link item = recorded.rotated();
     var nativeShop = new BuyBackService(database);
     var merchant = new MerchantRecoveryVault(database);
-    need(merchant.offers(OWNER).size() == 17, "restart lost records");
+    require(merchant.offers(OWNER).size() == 17, "restart lost records");
     long before = number(database, LEDGER);
     expect(() -> nativeShop.restore(OWNER, item.vendor(), item.nativeTicket()),
         "No such sale");
     originalSlotConflict(database, merchant, item.vault());
     uidConflict(database, merchant, item.vault());
     goldShortage(database, merchant, item.vault(), recorded.wallet());
-    need(number(database, LEDGER) == before && wallet(database) == recorded.wallet(),
+    require(number(database, LEDGER) == before && wallet(database) == recorded.wallet(),
         "refused operations changed wallet or ledger");
     var result = merchant.restore(OWNER, item.vault());
-    need(result.instance() == RICH_ROW && result.slot() == RICH_SLOT
+    require(result.instance() == RICH_ROW && result.slot() == RICH_SLOT
         && result.wallet() == recorded.wallet() - PRICE,
         "rotated record did not restore the original");
-    need(Arrays.equals(recorded.before(), encoded(database, RICH_ROW, RICH_SLOT)), "all native bytes must match");
-    need(number(database, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=1") == 3, "legacy pity");
-    need(number(database, "SELECT misses FROM economy_enhance_pity WHERE instance_id=1 AND level=14") == 5,
+    require(Arrays.equals(recorded.before(), encoded(database, RICH_ROW, RICH_SLOT)), "all native bytes must match");
+    require(number(database, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=1") == 3, "legacy pity");
+    require(number(database, "SELECT misses FROM economy_enhance_pity WHERE instance_id=1 AND level=14") == 5,
         "unified pity");
     expect(() -> merchant.restore(OWNER, item.vault()), "No valid merchant recovery for this character");
-    need(number(database, VAULT_ENTRIES) == 16 && number(database, NATIVE_ENTRIES) == 16,
+    require(number(database, VAULT_ENTRIES) == 16 && number(database, NATIVE_ENTRIES) == 16,
         "rotated no advert debit");
   }
 
@@ -262,7 +263,7 @@ public final class MerchantRecoveryTrial {
       merchant.restore(OWNER, ticket);
       throw new AssertionError("occupied physical identity must not be returned");
     } catch (BusinessRejectionException rejection) {
-      need("Non-unique or absent stock identity".equals(rejection.getMessage()), rejection.getMessage());
+      require("Non-unique or absent stock identity".equals(rejection.getMessage()), rejection.getMessage());
     }
     dropFixture(database, 4101);
   }
@@ -271,7 +272,7 @@ public final class MerchantRecoveryTrial {
       throws Exception {
     EconomyTransaction.write(database, connection -> EconomyTransaction.gold(connection, OWNER, -gold));
     expect(() -> merchant.restore(OWNER, ticket), "Insufficient gold or wallet limit");
-    need(wallet(database) == 0 && number(database, VAULT_ENTRIES) == 17, "unsuccessful payment moved stock");
+    require(wallet(database) == 0 && number(database, VAULT_ENTRIES) == 17, "unsuccessful payment moved stock");
     EconomyTransaction.write(database, connection -> EconomyTransaction.gold(connection, OWNER, gold));
   }
 
@@ -288,7 +289,7 @@ public final class MerchantRecoveryTrial {
       System.setProperty(FLAG, "true");
     }
     long funds = recorded.wallet() - PRICE;
-    need(wallet(database) == funds && number(database, LEDGER) == before && number(database, NATIVE_ENTRIES) == 16,
+    require(wallet(database) == funds && number(database, LEDGER) == before && number(database, NATIVE_ENTRIES) == 16,
         "disabled linked sale must not fall through");
     var ready = new CountDownLatch(2);
     try (var threads = Executors.newFixedThreadPool(2)) {
@@ -296,24 +297,24 @@ public final class MerchantRecoveryTrial {
           () -> nativeShop.restore(OWNER, SECOND, last.nativeTicket()), ready, "No such sale"));
       var retained = threads.submit(() -> race(
           () -> merchant.restore(OWNER, last.vault()), ready, "No valid merchant recovery for this character"));
-      need(ordinary.get(10, TimeUnit.SECONDS) + retained.get(10, TimeUnit.SECONDS) == 1,
+      require(ordinary.get(10, TimeUnit.SECONDS) + retained.get(10, TimeUnit.SECONDS) == 1,
           "one owner and one compensation for two honest simultaneous selections");
     }
     long finalGold = funds - PRICE;
-    need(wallet(database) == finalGold && number(database, LEDGER) == before + 1, "single native restoration");
-    need(number(database, VAULT_ENTRIES) == 15 && number(database, NATIVE_ENTRIES) == 15, "same ticket consumed");
-    need(encoded(database, 1016, LAST_SLOT).length > 0, "last item is present in original slot");
+    require(wallet(database) == finalGold && number(database, LEDGER) == before + 1, "single native restoration");
+    require(number(database, VAULT_ENTRIES) == 15 && number(database, NATIVE_ENTRIES) == 15, "same ticket consumed");
+    require(encoded(database, 1016, LAST_SLOT).length > 0, "last item is present in original slot");
     return finalGold;
   }
 
   private static int race(Attempt<BuyBackService.Restored> work, CountDownLatch ready, String required)
       throws Exception {
     ready.countDown();
-    need(ready.await(5, TimeUnit.SECONDS), "two legal selections did not start");
+    require(ready.await(5, TimeUnit.SECONDS), "two legal selections did not start");
     try {
       return work.run().instance() == 1016L ? 1 : 0;
     } catch (IllegalArgumentException rejection) {
-      need(required.equals(rejection.getMessage()), "unexpected race reason: " + rejection.getMessage());
+      require(required.equals(rejection.getMessage()), "unexpected race reason: " + rejection.getMessage());
       return 0;
     }
   }
@@ -324,18 +325,18 @@ public final class MerchantRecoveryTrial {
     var merchant = new MerchantRecoveryVault(database);
     var first = salvage.execute(OWNER, placeBatch(database, 5000, 32));
     var second = salvage.execute(OWNER, placeBatch(database, 5100, 17));
-    need(first.fee() == 32 * SALVAGE_FEE && second.fee() == 17 * SALVAGE_FEE, "original disassembly fee");
-    need(salvageVault.offers(OWNER).size() == 49 && merchant.offers(OWNER).size() == 15,
+    require(first.fee() == 32 * SALVAGE_FEE && second.fee() == 17 * SALVAGE_FEE, "original disassembly fee");
+    require(salvageVault.offers(OWNER).size() == 49 && merchant.offers(OWNER).size() == 15,
         "two native types share a 64-entry stock");
     long charged = startingWallet - 49 * SALVAGE_FEE;
-    need(wallet(database) == charged && number(database, VAULT_ENTRIES) == 64, "exact shared cap");
+    require(wallet(database) == charged && number(database, VAULT_ENTRIES) == 64, "exact shared cap");
     seedGear(database, new Gear(6100, PENDING_SLOT, 6100, 13));
     verifyCapacityRefusal(database, salvage, charged);
     Link oldest = link(database, 1001);
     var redeemed = merchant.restore(OWNER, oldest.vault());
-    need(redeemed.wallet() == charged - PRICE, "released plot consumes original sale price");
+    require(redeemed.wallet() == charged - PRICE, "released plot consumes original sale price");
     long resold = TownShopSync.sell(database, OWNER, FIRST, 0, PENDING_SLOT, 1);
-    need(resold == charged && number(database, VAULT_ENTRIES) == 64, "released cap can be reused");
+    require(resold == charged && number(database, VAULT_ENTRIES) == 64, "released cap can be reused");
     return resold;
   }
 
@@ -345,9 +346,9 @@ public final class MerchantRecoveryTrial {
     expect(() -> TownShopSync.sell(database, OWNER, FIRST, 0, PENDING_SLOT, 1), "Full salvage recovery vault");
     expect(() -> salvage.execute(OWNER, List.of(new DisassembleService.Slot(0, PENDING_SLOT))),
         "Full salvage recovery vault");
-    need(number(database, LEDGER) == before && wallet(database) == wallet && number(database, VAULT_ENTRIES) == 64,
+    require(number(database, LEDGER) == before && wallet(database) == wallet && number(database, VAULT_ENTRIES) == 64,
         "full refuses before any item or money move");
-    need(number(database, "SELECT stack_count FROM character_inventory WHERE id=6100") == 1,
+    require(number(database, "SELECT stack_count FROM character_inventory WHERE id=6100") == 1,
         "full refusal preserves stock");
   }
 
@@ -380,7 +381,7 @@ public final class MerchantRecoveryTrial {
 
   private static void dropFixture(Database database, long row) throws Exception {
     EconomyTransaction.write(database, connection -> {
-      need(EconomyTransaction.change(connection, "DELETE FROM character_inventory WHERE id=?", row) == 1,
+      require(EconomyTransaction.change(connection, "DELETE FROM character_inventory WHERE id=?", row) == 1,
           "remove a generated occupancy witness");
       return null;
     });
@@ -394,9 +395,9 @@ public final class MerchantRecoveryTrial {
     try (var connection = database.open(); var read = connection.prepareStatement(query)) {
       read.setLong(1, original);
       try (var rows = read.executeQuery()) {
-        need(rows.next(), "expected retained merchant token");
+        require(rows.next(), "expected retained merchant token");
         var record = new Link(rows.getLong(1), rows.getLong(2), rows.getString(3));
-        need(!rows.next(), "only one original owner token");
+        require(!rows.next(), "only one original owner token");
         return record;
       }
     }
@@ -407,7 +408,7 @@ public final class MerchantRecoveryTrial {
     try (var connection = database.open(); var read = connection.prepareStatement(query)) {
       read.setLong(1, id);
       try (var rows = read.executeQuery()) {
-        need(rows.next(), "expected production merchant preview");
+        require(rows.next(), "expected production merchant preview");
         return rows.getBytes(1);
       }
     }
@@ -418,10 +419,10 @@ public final class MerchantRecoveryTrial {
     try (var connection = database.open(); var read = connection.prepareStatement(query)) {
       read.setLong(1, id);
       try (var row = read.executeQuery()) {
-        need(row.next(), "expected exact original stock row");
+        require(row.next(), "expected exact original stock row");
         var stock = new FeatureDb.InvRow(id, slot, 0, row.getLong(1), GEAR, 1, false, row.getString(2));
         if (id == RICH_ROW) {
-          need(StockIdentity.owned(connection, OWNER, id) == RICH_UID, "original physical identity");
+          require(StockIdentity.owned(connection, OWNER, id) == RICH_UID, "original physical identity");
         }
         return NativeItemCodec.encode(InventoryItemBusiness.inventory(connection, stock, 1));
       }
@@ -434,10 +435,10 @@ public final class MerchantRecoveryTrial {
           SELECT tx_id,pair_no FROM economy_double_entry_journal GROUP BY tx_id,pair_no
           HAVING SUM(delta_amount)<>0 OR count(*)<>2)
         """;
-    need(number(database, broken) == 0, "unbalanced authoritative journal");
-    need(number(database, "SELECT count(*) FROM pragma_foreign_key_check") == 0, "dangling escrow stock");
+    require(number(database, broken) == 0, "unbalanced authoritative journal");
+    require(number(database, "SELECT count(*) FROM pragma_foreign_key_check") == 0, "dangling escrow stock");
     long expected = START + 3 + 15 * PRICE - 5100 - 49 * SALVAGE_FEE;
-    need(recorded == expected, "independent round gold equation");
+    require(recorded == expected, "independent round gold equation");
     try (var connection = database.open()) {
       StockIdentity.assertWallet(connection, OWNER, expected, 0);
     }
@@ -464,15 +465,10 @@ public final class MerchantRecoveryTrial {
     try {
       work.run();
     } catch (IllegalArgumentException refused) {
-      need(message.equals(refused.getMessage()), "wrong stage: " + refused.getMessage());
+      require(message.equals(refused.getMessage()), "wrong stage: " + refused.getMessage());
       return;
     }
     throw new AssertionError("operation should reject: " + message);
   }
 
-  private static void need(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

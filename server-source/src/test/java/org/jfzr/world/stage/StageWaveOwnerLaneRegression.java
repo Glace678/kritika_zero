@@ -6,6 +6,7 @@
 
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -35,20 +36,14 @@ public final class StageWaveOwnerLaneRegression {
   private static final WaveSpawner.WaveNpc NPC = new WaveSpawner.WaveNpc(
       "AuthoredStageObserver", 1, 2, 0, 0, 1, 1, "", 1, 1, 1, 620);
 
-  private static void need(boolean yes, String message) {
-    if (!yes) {
-      throw new AssertionError(message);
-    }
-  }
-
   private static int emit(Session owner, int expected) {
     var room = owner.stageRoom();
     var combat = room.combat();
     int serial = combat.nextWaveSerial();
-    need(serial == expected, "namespace replay or discontinuity");
+    require(serial == expected, "namespace replay or discontinuity");
     byte[] payload = WaveSpawner.buildCreateNpc(NPC, serial, PLAYER);
     combat.noteFrame(owner, 1, 0x6D54, payload);
-    need(NPC.npcId.equals(owner.questNpcId(serial)), "body did not enter the actual stage registry");
+    require(NPC.npcId.equals(owner.questNpcId(serial)), "body did not enter the actual stage registry");
     combat.noteWaveSerial(serial);
     combat.noteWaveSerial(serial);
     owner.channel().writeAndFlush(new Packet(0x6D54, payload));
@@ -98,37 +93,37 @@ public final class StageWaveOwnerLaneRegression {
     combat.setCurrentSector(owner, "Sector01");
     bindAuthoredSector(owner);
     var waves = owner.stageRoom().waves();
-    need(waves.passage(owner, combat, "AuthoredStage", "OtherSector") == StageWaveRuntime.Passage.WRONG_SECTOR,
+    require(waves.passage(owner, combat, "AuthoredStage", "OtherSector") == StageWaveRuntime.Passage.WRONG_SECTOR,
         "wrong sector diagnostic");
     owner.pendingSectorName("Sector01");
-    need(waves.passage(owner, combat, "AuthoredStage", "Sector01") == StageWaveRuntime.Passage.LOAD_IN_PROGRESS,
+    require(waves.passage(owner, combat, "AuthoredStage", "Sector01") == StageWaveRuntime.Passage.LOAD_IN_PROGRESS,
         "load in progress diagnostic");
     owner.pendingSectorName(null);
     int first = emit(owner, START + 1);
     int second = emit(owner, START + 2);
     owner.channel().writeAndFlush(StageWaveProtocol.success(HEADER));
-    need(combat.waveSpawnedCount() == 2, "same serial counted twice");
-    need(combat.sectorAliveCount() == 2, "author-defined hostile NPCs were not registered");
-    need(!combat.onMonsterDeath(owner, first), "sector cleared before second actor died");
-    need(combat.onMonsterDeath(owner, second), "genuine ordinary sector did not clear");
-    need(owner.clearedSectors().contains("AuthoredStage/Sector01"), "sector clear not routed into Session");
-    need(combat.waveSpawnedCount() == 2, "death incorrectly reset cumulative wave serials");
-    need(combat.monsterSerials().containsKey(second), "death removed sibling");
+    require(combat.waveSpawnedCount() == 2, "same serial counted twice");
+    require(combat.sectorAliveCount() == 2, "author-defined hostile NPCs were not registered");
+    require(!combat.onMonsterDeath(owner, first), "sector cleared before second actor died");
+    require(combat.onMonsterDeath(owner, second), "genuine ordinary sector did not clear");
+    require(owner.clearedSectors().contains("AuthoredStage/Sector01"), "sector clear not routed into Session");
+    require(combat.waveSpawnedCount() == 2, "death incorrectly reset cumulative wave serials");
+    require(combat.monsterSerials().containsKey(second), "death removed sibling");
   }
 
   private static void observerRoute(Session owner, Channel observer, boolean guarded) {
     observer.eventLoop().submit(() -> {
-      need(!owner.channel().eventLoop().inEventLoop(), "fake same thread");
+      require(!owner.channel().eventLoop().inEventLoop(), "fake same thread");
       var combat = owner.stageRoom().combat();
-      need(combat.waveSpawnedCount() == 2, "published observer count is stale");
-      need(owner.stageRoom().waves().passage(owner, combat, "AuthoredStage", "Sector01")
+      require(combat.waveSpawnedCount() == 2, "published observer count is stale");
+      require(owner.stageRoom().waves().passage(owner, combat, "AuthoredStage", "Sector01")
           == StageWaveRuntime.Passage.WRONG_OWNER, "observer must not authorize a portal");
       if (guarded) {
         try {
           combat.resetWaveSerials();
           throw new AssertionError("off-owner reset was not rejected");
         } catch (IllegalStateException expected) {
-          need(combat.waveSpawnedCount() == 2, "illegal reset changed state");
+          require(combat.waveSpawnedCount() == 2, "illegal reset changed state");
         }
       }
     }).syncUninterruptibly();
@@ -138,10 +133,10 @@ public final class StageWaveOwnerLaneRegression {
     owner.channel().eventLoop().submit(() -> {
       var old = owner.stageRoom();
       old.combat().setCurrentSector(owner, "Sector02");
-      need(old.combat().waveSpawnedCount() == 0, "same room sector failed to clear its count");
-      need(emit(owner, START + 3) == START + 3, "same room sector rewound namespace");
+      require(old.combat().waveSpawnedCount() == 0, "same room sector failed to clear its count");
+      require(emit(owner, START + 3) == START + 3, "same room sector rewound namespace");
       owner.leaveStageRoom();
-      need(owner.stageRoom().combat().waveSpawnedCount() == 0, "new room inherited count");
+      require(owner.stageRoom().combat().waveSpawnedCount() == 0, "new room inherited count");
       emit(owner, START + 1);
     }).syncUninterruptibly();
   }
@@ -152,17 +147,17 @@ public final class StageWaveOwnerLaneRegression {
     var digest = MessageDigest.getInstance("SHA-256");
     for (int i = 0; i < expected.length; i++) {
       var packet = packets.poll(10, TimeUnit.SECONDS);
-      need(packet != null && packet.opcode() == expected[i], "native publication order changed");
+      require(packet != null && packet.opcode() == expected[i], "native publication order changed");
       if (i == 2) {
-        need(java.util.Arrays.equals(packet.body(), StageWaveProtocol.success(HEADER).body()), "ack changed");
+        require(java.util.Arrays.equals(packet.body(), StageWaveProtocol.success(HEADER).body()), "ack changed");
       } else {
         var npc = NpcSpawnCodec.decodeCreateNpc(packet.body()).value();
-        need(npc.serial() == serials[i] && npc.ownerSerial() == PLAYER && npc.npcId().equals(NPC.npcId),
+        require(npc.serial() == serials[i] && npc.ownerSerial() == PLAYER && npc.npcId().equals(NPC.npcId),
             "wire owner or serial changed");
       }
       digest.update(packet.body());
     }
-    need(packets.isEmpty(), "unexpected extra packet");
+    require(packets.isEmpty(), "unexpected extra packet");
     return HexFormat.of().formatHex(digest.digest());
   }
 

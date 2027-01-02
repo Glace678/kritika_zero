@@ -4,6 +4,7 @@
 // 【安全修改指南】只注入自有虚构角色，不使用任何玩家存档。
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -111,9 +112,4 @@ public final class SkillActionsMarkerRegression {
     return result;
   }
 
-  private static void require(boolean result, String message) {
-    if (!result) {
-      throw new AssertionError(message);
-    }
-  }
 }

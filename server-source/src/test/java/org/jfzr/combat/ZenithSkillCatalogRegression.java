@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改清单顺序、编码或数值检查后，必须从 XML、静态表和归档重新核实。
 package org.jfzr.combat;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -30,12 +31,6 @@ public final class ZenithSkillCatalogRegression {
   private static int cases;
 
   private ZenithSkillCatalogRegression() {}
-
-  private static void require(boolean value, String message) {
-    if (!value) {
-      throw new AssertionError(message);
-    }
-  }
 
   private static String table(String items) {
     return "<allm><Skills>" + items + "</Skills></allm>";

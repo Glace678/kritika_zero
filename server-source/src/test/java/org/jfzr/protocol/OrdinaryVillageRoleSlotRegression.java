@@ -4,6 +4,7 @@
 // 【修改指南】只测自有组件；无母本、无真实账号、无原版客户端或网络登入。
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.OutputStream;
@@ -21,12 +22,6 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class OrdinaryVillageRoleSlotRegression {
-  private static void require(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
-
   private static Session actor() {
     var session = new Session("owned-ordinary-village", null, Stage.GAME);
     session.characterId(42);

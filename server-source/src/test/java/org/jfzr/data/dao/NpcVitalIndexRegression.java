@@ -4,6 +4,7 @@
 // 【修改指南】仅测实际组件查询；不替代正常启动、战斗或全量验收。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.DataOutputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -24,12 +25,6 @@ public final class NpcVitalIndexRegression {
   private static final String CHILD = "CP346OwnedNpcOnlyChild";
   private static final String ABSENT = "CP346OwnedNpcAbsent";
   private static final String INDEX = "idx_p22_npc_vital_identity";
-
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static Path station(String argument) throws Exception {
     Path path = Path.of(argument).toAbsolutePath().normalize();

@@ -5,6 +5,7 @@
  */
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -17,12 +18,6 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 
 public final class DailyAchievementSnapshotRegression {
-  private static void require(boolean valid, String message) {
-    if (!valid) {
-      throw new AssertionError(message);
-    }
-  }
-
   private static int count(Database db, String query) throws Exception {
     try (var connection = db.open();
         var sql = connection.createStatement();

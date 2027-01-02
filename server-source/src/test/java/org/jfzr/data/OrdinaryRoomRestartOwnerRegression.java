@@ -6,6 +6,7 @@
 
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -54,9 +55,9 @@ public final class OrdinaryRoomRestartOwnerRegression {
     var original = Path.of(args[2]).toRealPath();
     var scratch = Path.of(args[1]).toRealPath();
     var seed = Path.of(args[0]).toRealPath();
-    need(!scratch.startsWith(original) && scratch.getFileName().toString().startsWith("owned-loop-"),
+    require(!scratch.startsWith(original) && scratch.getFileName().toString().startsWith("owned-loop-"),
         "private test scratch required");
-    need(SEED.equals(QuestXmlCorpus.digest(seed)), "wrong approved zero-player seed");
+    require(SEED.equals(QuestXmlCorpus.digest(seed)), "wrong approved zero-player seed");
     var db = Files.copy(seed, scratch.resolve("test-only.db"));
     System.setProperty("jfzr.db.path", db.toString());
     System.setProperty("jfzr.resource.root", Path.of(args[3]).toRealPath().toString());
@@ -80,7 +81,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
       for (String resource : List.of("/gameplay_defaults.sql", "/quest_runtime_defaults.sql",
           "/quest_auxiliary_defaults.sql", "/inventory_capacity_defaults.sql", "/promotion_defaults.sql")) {
         try (var in = OrdinaryRoomRestartOwnerRegression.class.getResourceAsStream(resource)) {
-          need(in != null, "missing fixture SQL: " + resource);
+          require(in != null, "missing fixture SQL: " + resource);
           var script = new String(in.readAllBytes(), StandardCharsets.UTF_8);
           for (var text : Database.splitStatements(script)) {
             statement.execute(text);
@@ -89,7 +90,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
       }
       try (var in = OrdinaryRoomRestartOwnerRegression.class.getResourceAsStream("/stage_difficulty_enum.tsv");
           var insert = connection.prepareStatement("INSERT OR IGNORE INTO stage_difficulty_enum VALUES(?,?,?)")) {
-        need(in != null, "missing first-party difficulty mapping");
+        require(in != null, "missing first-party difficulty mapping");
         String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         for (String line : text.lines().filter(x -> !x.isBlank() && !x.startsWith("#")
             && !x.startsWith("name\t")).toList()) {
@@ -146,7 +147,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
           .connect(server.localAddress()).sync().channel();
       var channel = accepted.get(5, TimeUnit.SECONDS);
       var session = channel.eventLoop().submit(() -> seat(game, channel)).get(5, TimeUnit.SECONDS);
-      need(channel.eventLoop() != peer.eventLoop(), "observer reused owner");
+      require(channel.eventLoop() != peer.eventLoop(), "observer reused owner");
       var trial = new Trial(new GameHandler(game), session, inbox);
       trial.run();
       assertPreparedWithoutStaticRead(game);
@@ -168,10 +169,10 @@ public final class OrdinaryRoomRestartOwnerRegression {
     unavailable.close();
     var prepared = game.stageInfos().preparedInitial(unavailable, "Ep01Stage01", "Sector01");
     try (var connection = game.database().open()) {
-      need(prepared.equals(game.stageInfos().verifiedInitial(connection, "Ep01Stage01", "Sector01")),
+      require(prepared.equals(game.stageInfos().verifiedInitial(connection, "Ep01Stage01", "Sector01")),
           "reused immutable layout differs from the independently verified source");
     }
-    need(prepared == game.stageInfos().preparedInitial(unavailable, "Ep01Stage01", "Sector01"),
+    require(prepared == game.stageInfos().preparedInitial(unavailable, "Ep01Stage01", "Sector01"),
         "validated layout wasn't reused");
   }
 
@@ -201,15 +202,15 @@ public final class OrdinaryRoomRestartOwnerRegression {
       var currentTail = new CountDownLatch(1);
       session.channel().eventLoop().submit(() ->
           room.transfers().deferEntryTail(session, 1, currentTail::countDown)).get(5, TimeUnit.SECONDS);
-      need(currentTail.await(5, TimeUnit.SECONDS), "same generation did not deliver its ordinary tail");
+      require(currentTail.await(5, TimeUnit.SECONDS), "same generation did not deliver its ordinary tail");
       var previous = reservePreviousTail();
       var restart = enter(true);
-      need(session.stageRoom() == room && !start.run().equals(restart.run())
+      require(session.stageRoom() == room && !start.run().equals(restart.run())
           && restart.generation() > start.generation(), "restart must create a new run and room generation");
       var after = load();
-      need(before.equals(after), "same official stage must reload the same indexed HP");
+      require(before.equals(after), "same official stage must reload the same indexed HP");
       previous.get(5, TimeUnit.SECONDS);
-      need(inbox.failure.get() == null, "invalid ordinary outbound frame stream");
+      require(inbox.failure.get() == null, "invalid ordinary outbound frame stream");
       System.out.printf("pid=%d legacy=%s first_and_restart=2 actors=%d hostile45=6 stale=0 old=%d new=%d%n",
           ProcessHandle.current().pid(), Boolean.getBoolean("fixture.entryLegacy"), after.size(),
           start.generation(), restart.generation());
@@ -222,7 +223,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
         // Use the actual deferral queue. Only the delivery callbacks are test counters.
         transfers.deferEntryTail(session, 3000, deliveries::incrementAndGet);
         return session.channel().eventLoop().schedule(() ->
-            need(deliveries.get() == 0, "ordinary stale entry tail survived the restart"),
+            require(deliveries.get() == 0, "ordinary stale entry tail survived the restart"),
             3100, TimeUnit.MILLISECONDS);
       }).get(5, TimeUnit.SECONDS);
     }
@@ -233,7 +234,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
       var packets = inbox.await(START);
       var reply = packets.getLast();
       var facts = StageLifecycleNativeCodec.decode(START, reply.body()).values();
-      need(((Number) facts.get("IsRestart")).intValue() == (restart ? 1 : 0), "wrong restart wire");
+      require(((Number) facts.get("IsRestart")).intValue() == (restart ? 1 : 0), "wrong restart wire");
       return result;
     }
 
@@ -244,12 +245,12 @@ public final class OrdinaryRoomRestartOwnerRegression {
       for (var packet : inbox.await(LOAD_END)) {
         if (packet.opcode() == BASE) {
           var row = NpcSpawnCodec.decodeCreatePopInfoNpc(packet.body()).value();
-          need(records.put(row.index(), new Spawn(row.maxHp(), row.hp())) == null, "duplicate base actor index");
+          require(records.put(row.index(), new Spawn(row.maxHp(), row.hp())) == null, "duplicate base actor index");
         }
       }
       long hostiles = records.entrySet().stream()
           .filter(entry -> entry.getKey() >= 2 && entry.getValue().equals(new Spawn(45, 45))).count();
-      need(records.size() == 8 && hostiles == 6, "expected the eight original actor rows and six 45 HP trolls");
+      require(records.size() == 8 && hostiles == 6, "expected the eight original actor rows and six 45 HP trolls");
       return records;
     }
 
@@ -267,7 +268,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
       }
       synchronized (combat) {
         job = schedule(request, seen, began);
-        need(began.await(5, TimeUnit.SECONDS), "owner never began ordinary dispatch");
+        require(began.await(5, TimeUnit.SECONDS), "owner never began ordinary dispatch");
         if (legacy) {
           System.out.println("LEGACY_OWNER_STACK opcode=" + Integer.toHexString(request.opcode())
               + " " + Arrays.toString(requireTowerBlock(seen.get())));
@@ -284,10 +285,10 @@ public final class OrdinaryRoomRestartOwnerRegression {
         seen.set(Thread.currentThread());
         began.countDown();
         handler.onPacket(session, request);
-        need("Ep01Stage01".equals(session.currentStage()) && !session.villageEntry()
+        require("Ep01Stage01".equals(session.currentStage()) && !session.villageEntry()
             && !session.stageRoom().combat().hasTower(), "not a normal licensed original stage");
         if (request.opcode() == 0xD20F) {
-          need("Sector01".equals(session.combatSector())
+          require("Sector01".equals(session.combatSector())
               && session.stageRoom().combat().aliveSerials().length == 0, "old actors present before reloading");
         }
         return new Entry(session.dungeonRunId(), session.stageRoom().combat().sectorEntryGeneration());
@@ -336,7 +337,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
       int offset = 0;
       while (offset < combined.length) {
         var verdict = FrameCodec.validate(combined, offset, combined.length - offset);
-        need(!verdict.fatal(), "invalid native frame: " + verdict.reject());
+        require(!verdict.fatal(), "invalid native frame: " + verdict.reject());
         if (!verdict.ok()) {
           break;
         }
@@ -367,9 +368,4 @@ public final class OrdinaryRoomRestartOwnerRegression {
     }
   }
 
-  private static void need(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 }

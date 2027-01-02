@@ -4,6 +4,7 @@
  * 【修改指南】字段树改动后同时比对原始 568 份关卡、181 个注册图与实际波次。 */
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.StringReader;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
@@ -343,10 +344,5 @@ public final class StageSpawnFieldsRegression {
 
   private static StageNode xml(String fields) throws Exception {
     return new StageNode.Reader().read(new InputSource(new StringReader("<item>" + fields + "</item>")));
-  }
-  private static void require(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
   }
 }

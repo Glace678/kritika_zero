@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行 python3 server-source/build.py 后编译并执行本类，确保全部断言通过。
 package org.jfzr.economy;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -936,9 +937,4 @@ public final class BankExtendedAttributesRegression {
     throw new AssertionError("Expected IllegalArgumentException: " + message);
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

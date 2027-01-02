@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】覆盖空值拒绝、错图拦截、合法回填、单关继承、缺规则与同键多目标。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -34,17 +35,17 @@ public final class QuestBlankApprovedStagesRegression {
   }
 
   private static void verifyApprovedSemantics() {
-    check(!QuestSceneDao.approved("", "STAGE_WRONG_MAP"), "empty approved_stages must return false");
-    check(!QuestSceneDao.approved(null, "STAGE_WRONG_MAP"), "null approved_stages must return false");
-    check(!QuestSceneDao.approved("   ", "STAGE_A"), "blank approved_stages must return false");
-    check(!QuestSceneDao.approved("STAGE_A", ""), "empty input stage must return false");
-    check(!QuestSceneDao.approved("STAGE_A", null), "null input stage must return false");
-    check(!QuestSceneDao.approved("STAGE_A", "   "), "blank input stage must return false");
-    check(!QuestSceneDao.approved("STAGE_A|STAGE_B", "STAGE_A|STAGE_B"), "pipe input must return false");
-    check(!QuestSceneDao.approved("STAGE_A_EXT", "STAGE_A"), "prefix must not match");
-    check(QuestSceneDao.approved("STAGE_A", "STAGE_A"), "exact single stage must match");
-    check(QuestSceneDao.approved("STAGE_A|STAGE_B", "STAGE_B"), "exact multi stage must match");
-    check(QuestSceneDao.approved("|STAGE_A|", "STAGE_A"), "non-empty segment must match");
+    require(!QuestSceneDao.approved("", "STAGE_WRONG_MAP"), "empty approved_stages must return false");
+    require(!QuestSceneDao.approved(null, "STAGE_WRONG_MAP"), "null approved_stages must return false");
+    require(!QuestSceneDao.approved("   ", "STAGE_A"), "blank approved_stages must return false");
+    require(!QuestSceneDao.approved("STAGE_A", ""), "empty input stage must return false");
+    require(!QuestSceneDao.approved("STAGE_A", null), "null input stage must return false");
+    require(!QuestSceneDao.approved("STAGE_A", "   "), "blank input stage must return false");
+    require(!QuestSceneDao.approved("STAGE_A|STAGE_B", "STAGE_A|STAGE_B"), "pipe input must return false");
+    require(!QuestSceneDao.approved("STAGE_A_EXT", "STAGE_A"), "prefix must not match");
+    require(QuestSceneDao.approved("STAGE_A", "STAGE_A"), "exact single stage must match");
+    require(QuestSceneDao.approved("STAGE_A|STAGE_B", "STAGE_B"), "exact multi stage must match");
+    require(QuestSceneDao.approved("|STAGE_A|", "STAGE_A"), "non-empty segment must match");
   }
 
   private static void seedBaseSchema(Database db) throws Exception {
@@ -103,15 +104,15 @@ public final class QuestBlankApprovedStagesRegression {
         npcCondition("ID", "MOB_EXPLICIT", 2, List.of("STAGE_A")));
     insertQuestAndObjective(db, quest, xml, "MOB_EXPLICIT", 2, 2, "");
 
-    check(!dao.recordKill(CHAR_ID, quest, "STAGE_WRONG_MAP", "MOB_EXPLICIT"),
+    require(!dao.recordKill(CHAR_ID, quest, "STAGE_WRONG_MAP", "MOB_EXPLICIT"),
         "wrong stage must be rejected for blank approved_stages");
     assertObjective(db, quest, "MOB_EXPLICIT", 2, "");
 
-    check(dao.recordKill(CHAR_ID, quest, "STAGE_A", "MOB_EXPLICIT"),
+    require(dao.recordKill(CHAR_ID, quest, "STAGE_A", "MOB_EXPLICIT"),
         "legal stage must succeed and backfill blank approved_stages");
     assertObjective(db, quest, "MOB_EXPLICIT", 1, "STAGE_A");
 
-    check(!dao.recordKill(CHAR_ID, quest, "STAGE_WRONG_MAP", "MOB_EXPLICIT"),
+    require(!dao.recordKill(CHAR_ID, quest, "STAGE_WRONG_MAP", "MOB_EXPLICIT"),
         "wrong stage must remain rejected after backfill");
     assertObjective(db, quest, "MOB_EXPLICIT", 1, "STAGE_A");
   }
@@ -123,11 +124,11 @@ public final class QuestBlankApprovedStagesRegression {
         npcConditionOmittedStages("ID", "MOB_INHERIT", 2));
     insertQuestAndObjective(db, quest, xml, "MOB_INHERIT", 2, 2, "");
 
-    check(!dao.recordKill(CHAR_ID, quest, "STAGE_WRONG_MAP", "MOB_INHERIT"),
+    require(!dao.recordKill(CHAR_ID, quest, "STAGE_WRONG_MAP", "MOB_INHERIT"),
         "wrong stage must be rejected for inherited single stage");
     assertObjective(db, quest, "MOB_INHERIT", 2, "");
 
-    check(dao.recordKill(CHAR_ID, quest, "STAGE_INHERIT", "MOB_INHERIT"),
+    require(dao.recordKill(CHAR_ID, quest, "STAGE_INHERIT", "MOB_INHERIT"),
         "inherited single stage must succeed and backfill");
     assertObjective(db, quest, "MOB_INHERIT", 1, "STAGE_INHERIT");
   }
@@ -138,7 +139,7 @@ public final class QuestBlankApprovedStagesRegression {
     String xmlEmpty = questXml(List.of("STAGE_A"),
         npcCondition("ID", "MOB_EMPTY", 1, List.of()));
     insertQuestAndObjective(db, qEmptyArray, xmlEmpty, "MOB_EMPTY", 1, 1, "");
-    check(!dao.recordKill(CHAR_ID, qEmptyArray, "STAGE_A", "MOB_EMPTY"),
+    require(!dao.recordKill(CHAR_ID, qEmptyArray, "STAGE_A", "MOB_EMPTY"),
         "explicit empty ApprovedStages must reject every stage");
     assertObjective(db, qEmptyArray, "MOB_EMPTY", 1, "");
 
@@ -146,7 +147,7 @@ public final class QuestBlankApprovedStagesRegression {
     String xmlMulti = questXml(List.of("STAGE_A", "STAGE_B"),
         npcConditionOmittedStages("ID", "MOB_MULTI", 1));
     insertQuestAndObjective(db, qMultiRoot, xmlMulti, "MOB_MULTI", 1, 1, "");
-    check(!dao.recordKill(CHAR_ID, qMultiRoot, "STAGE_A", "MOB_MULTI"),
+    require(!dao.recordKill(CHAR_ID, qMultiRoot, "STAGE_A", "MOB_MULTI"),
         "omitted ApprovedStages with multiple root StageIds must reject every stage");
     assertObjective(db, qMultiRoot, "MOB_MULTI", 1, "");
   }
@@ -156,13 +157,13 @@ public final class QuestBlankApprovedStagesRegression {
     String quest = "Q_NO_RULE";
     insertQuestAndObjective(db, quest, null, "MOB_NORULE", 2, 2, "");
 
-    check(!dao.recordKill(CHAR_ID, quest, "STAGE_A", "MOB_NORULE"),
+    require(!dao.recordKill(CHAR_ID, quest, "STAGE_A", "MOB_NORULE"),
         "missing XML rule with blank approved_stages must fail closed");
     assertObjective(db, quest, "MOB_NORULE", 2, "");
 
     String questValidDb = "Q_NO_RULE_VALID_DB";
     insertQuestAndObjective(db, questValidDb, null, "MOB_VALID_DB", 2, 2, "STAGE_A");
-    check(dao.recordKill(CHAR_ID, questValidDb, "STAGE_A", "MOB_VALID_DB"),
+    require(dao.recordKill(CHAR_ID, questValidDb, "STAGE_A", "MOB_VALID_DB"),
         "existing non-blank approved_stages must remain functional");
     assertObjective(db, questValidDb, "MOB_VALID_DB", 1, "STAGE_A");
   }
@@ -175,11 +176,11 @@ public final class QuestBlankApprovedStagesRegression {
             + npcCondition("ID", "MOB_DUP", 5, List.of("STAGE_B")));
     insertQuestAndObjective(db, quest, xml, "MOB_DUP", 5, 5, "");
 
-    check(!dao.recordKill(CHAR_ID, quest, "STAGE_A", "MOB_DUP"),
+    require(!dao.recordKill(CHAR_ID, quest, "STAGE_A", "MOB_DUP"),
         "kill for STAGE_A (required=3) must not backfill or decrement STAGE_B row (required=5)");
     assertObjective(db, quest, "MOB_DUP", 5, "");
 
-    check(dao.recordKill(CHAR_ID, quest, "STAGE_B", "MOB_DUP"),
+    require(dao.recordKill(CHAR_ID, quest, "STAGE_B", "MOB_DUP"),
         "kill for STAGE_B (required=5) must match and backfill STAGE_B row");
     assertObjective(db, quest, "MOB_DUP", 4, "STAGE_B");
   }
@@ -192,13 +193,13 @@ public final class QuestBlankApprovedStagesRegression {
         npcCondition("ID", "MOB_SCENE", 1, List.of("STAGE_A")));
     insertQuestAndObjective(db, quest, xml, "MOB_SCENE", 1, 1, "");
 
-    check(sceneDao.scenery(CHAR_ID, "STAGE_WRONG_MAP", "SEC_WRONG", 0, 1) == null,
+    require(sceneDao.scenery(CHAR_ID, "STAGE_WRONG_MAP", "SEC_WRONG", 0, 1) == null,
         "scenery must not match blank approved_stages in wrong stage");
-    check(sceneDao.scenery(CHAR_ID, "STAGE_A", "SEC_A", 0, 1) != null,
+    require(sceneDao.scenery(CHAR_ID, "STAGE_A", "SEC_A", 0, 1) != null,
         "scenery must match blank approved_stages in XML authoritative stage");
-    check(sceneDao.targetSectors(CHAR_ID, "STAGE_WRONG_MAP", 1).isEmpty(),
+    require(sceneDao.targetSectors(CHAR_ID, "STAGE_WRONG_MAP", 1).isEmpty(),
         "targetSectors must not match blank approved_stages in wrong stage");
-    check(sceneDao.targetSectors(CHAR_ID, "STAGE_A", 1).equals(List.of("SEC_A")),
+    require(sceneDao.targetSectors(CHAR_ID, "STAGE_A", 1).equals(List.of("SEC_A")),
         "targetSectors must match blank approved_stages in XML authoritative stage");
 
     clearActiveQuests(db);
@@ -206,9 +207,9 @@ public final class QuestBlankApprovedStagesRegression {
     String xmlNoStage = questXml(List.of("STAGE_A"),
         npcCondition("ID", "MOB_SCENE", 1, List.of()));
     insertQuestAndObjective(db, qNoStage, xmlNoStage, "MOB_SCENE", 1, 1, "");
-    check(sceneDao.scenery(CHAR_ID, "STAGE_A", "SEC_A", 0, 1) == null,
+    require(sceneDao.scenery(CHAR_ID, "STAGE_A", "SEC_A", 0, 1) == null,
         "scenery must fail closed when XML lacks valid ApprovedStages");
-    check(sceneDao.targetSectors(CHAR_ID, "STAGE_A", 1).isEmpty(),
+    require(sceneDao.targetSectors(CHAR_ID, "STAGE_A", 1).isEmpty(),
         "targetSectors must fail closed when XML lacks valid ApprovedStages");
   }
 
@@ -261,11 +262,11 @@ public final class QuestBlankApprovedStagesRegression {
       ps.setString(2, quest);
       ps.setString(3, key);
       try (var rows = ps.executeQuery()) {
-        check(rows.next(), "missing objective row for " + quest + "/" + key);
+        require(rows.next(), "missing objective row for " + quest + "/" + key);
         int rem = rows.getInt(1);
         String stages = rows.getString(2);
-        check(rem == expectedRemaining, quest + "/" + key + " remaining=" + rem + " expected=" + expectedRemaining);
-        check(expectedStages.equals(stages), quest + "/" + key + " stages=" + stages + " expected=" + expectedStages);
+        require(rem == expectedRemaining, quest + "/" + key + " remaining=" + rem + " expected=" + expectedRemaining);
+        require(expectedStages.equals(stages), quest + "/" + key + " stages=" + stages + " expected=" + expectedStages);
       }
     }
   }
@@ -303,9 +304,4 @@ public final class QuestBlankApprovedStagesRegression {
         + "</item>";
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -5,6 +5,7 @@
  */
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -66,12 +67,6 @@ public final class QuestSignatureReceiptRegression {
       return new Outcome(action.call(), "");
     } catch (Exception failure) {
       return new Outcome("", failure.getClass().getName());
-    }
-  }
-
-  private static void require(boolean valid, String message) {
-    if (!valid) {
-      throw new AssertionError(message);
     }
   }
 

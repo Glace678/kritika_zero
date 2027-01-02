@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建服务端后编译并运行本类，覆盖丢道具重接自救、防刷回收、双入口不可放弃与 COMPLETE 保护。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -120,32 +121,32 @@ public final class QuestAbandonAcceptItemRegression {
   private static void verifyLostItemAbandonReacceptComplete(Database db, QuestRuntimeDao runtime)
       throws Exception {
     var first = runtime.accept(HERO_ID, "Q_LOST_RECOVER");
-    check(first.ok() && first.changed(), "first accept must succeed: " + first.code());
+    require(first.ok() && first.changed(), "first accept must succeed: " + first.code());
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, HERO_ID, "quest_badge") == 1, "first accept itemCount=1");
-      check(acceptEventCount(conn, "Q_LOST_RECOVER") == 1, "first accept ACCEPT row=1");
+      require(RewardInventory.count(conn, HERO_ID, "quest_badge") == 1, "first accept itemCount=1");
+      require(acceptEventCount(conn, "Q_LOST_RECOVER") == 1, "first accept ACCEPT row=1");
       RewardInventory.remove(conn, HERO_ID, "quest_badge", 1, true);
-      check(RewardInventory.count(conn, HERO_ID, "quest_badge") == 0, "simulated item loss");
+      require(RewardInventory.count(conn, HERO_ID, "quest_badge") == 0, "simulated item loss");
     }
 
-    check(runtime.giveUp(HERO_ID, "Q_LOST_RECOVER"), "abandon after item loss must succeed");
+    require(runtime.giveUp(HERO_ID, "Q_LOST_RECOVER"), "abandon after item loss must succeed");
     try (var conn = db.open()) {
-      check("AVAILABLE".equals(questState(conn, "Q_LOST_RECOVER")), "state back to AVAILABLE");
-      check(acceptEventCount(conn, "Q_LOST_RECOVER") == 0, "ACCEPT row cleared on abandon");
+      require("AVAILABLE".equals(questState(conn, "Q_LOST_RECOVER")), "state back to AVAILABLE");
+      require(acceptEventCount(conn, "Q_LOST_RECOVER") == 0, "ACCEPT row cleared on abandon");
     }
 
     var reaccept = runtime.accept(HERO_ID, "Q_LOST_RECOVER");
-    check(reaccept.ok() && reaccept.changed(), "re-accept must succeed: " + reaccept.code());
+    require(reaccept.ok() && reaccept.changed(), "re-accept must succeed: " + reaccept.code());
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, HERO_ID, "quest_badge") == 1, "re-accept itemCount=1");
+      require(RewardInventory.count(conn, HERO_ID, "quest_badge") == 1, "re-accept itemCount=1");
       String state = questState(conn, "Q_LOST_RECOVER");
-      check("ACCEPTED".equals(state) || "COMPLETABLE".equals(state), "re-accepted state=" + state);
+      require("ACCEPTED".equals(state) || "COMPLETABLE".equals(state), "re-accepted state=" + state);
     }
 
     var complete = runtime.complete(HERO_ID, "Q_LOST_RECOVER", "", false);
-    check(complete.ok() && complete.changed(), "complete must return OK: " + complete.code());
+    require(complete.ok() && complete.changed(), "complete must return OK: " + complete.code());
     try (var conn = db.open()) {
-      check(count(conn, "SELECT COUNT(*) FROM character_quest_history"
+      require(count(conn, "SELECT COUNT(*) FROM character_quest_history"
           + " WHERE character_id=201 AND quest_id='Q_LOST_RECOVER'") == 1, "history recorded");
     }
   }
@@ -154,9 +155,9 @@ public final class QuestAbandonAcceptItemRegression {
       throws Exception {
     for (int round = 1; round <= 3; round++) {
       var accept = runtime.accept(HERO_ID, "Q_ANTI_DUPE");
-      check(accept.ok() && accept.changed(), "round " + round + " accept failed");
+      require(accept.ok() && accept.changed(), "round " + round + " accept failed");
       try (var conn = db.open(); var sql = conn.createStatement()) {
-        check(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "round " + round + " count=1");
+        require(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "round " + round + " count=1");
         sql.execute("CREATE TABLE IF NOT EXISTS p3_quest_stage_event("
             + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, quest_id TEXT NOT NULL,"
             + " event TEXT NOT NULL, PRIMARY KEY(character_id, run_id, quest_id, event))");
@@ -164,20 +165,20 @@ public final class QuestAbandonAcceptItemRegression {
             + "','Q_ANTI_DUPE','CLEAR')");
       }
       var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_ANTI_DUPE");
-      check(outcome.changed(), "round " + round + " giveUpWithOutcome must change");
-      check(outcome.removed().size() == 1
+      require(outcome.changed(), "round " + round + " giveUpWithOutcome must change");
+      require(outcome.removed().size() == 1
           && "quest_seal".equals(outcome.removed().getFirst().before().itemId()),
           "round " + round + " removed must include quest_seal");
       try (var conn = db.open()) {
-        check(RewardInventory.count(conn, HERO_ID, "quest_seal") == 0, "reclaimed to 0");
-        check(count(conn, "SELECT COUNT(*) FROM p3_quest_stage_event"
+        require(RewardInventory.count(conn, HERO_ID, "quest_seal") == 0, "reclaimed to 0");
+        require(count(conn, "SELECT COUNT(*) FROM p3_quest_stage_event"
             + " WHERE character_id=201 AND quest_id='Q_ANTI_DUPE'") == 0, "stage event cleared");
       }
     }
     var finalAccept = runtime.accept(HERO_ID, "Q_ANTI_DUPE");
-    check(finalAccept.ok() && finalAccept.changed(), "final accept must succeed");
+    require(finalAccept.ok() && finalAccept.changed(), "final accept must succeed");
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "final total must stay 1");
+      require(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "final total must stay 1");
     }
   }
 
@@ -186,19 +187,19 @@ public final class QuestAbandonAcceptItemRegression {
     for (String questId : List.of("Q_CANNOT_GIVEUP", "Q_UNABLE_GIVEUP")) {
       String itemId = "Q_CANNOT_GIVEUP".equals(questId) ? "main_key" : "lock_key";
       var accept = runtime.accept(HERO_ID, questId);
-      check(accept.ok() && accept.changed(), "accept protected quest " + questId);
+      require(accept.ok() && accept.changed(), "accept protected quest " + questId);
       try (var conn = db.open(); var sql = conn.createStatement()) {
         sql.execute("INSERT INTO character_quest_counter VALUES(201,'" + questId + "','STAGE','S1',1,1)");
       }
-      check(!runtime.giveUp(HERO_ID, questId), "runtime.giveUp must reject " + questId);
-      check(!legacy.giveUp(HERO_ID, questId), "legacy.giveUp must reject " + questId);
+      require(!runtime.giveUp(HERO_ID, questId), "runtime.giveUp must reject " + questId);
+      require(!legacy.giveUp(HERO_ID, questId), "legacy.giveUp must reject " + questId);
       try (var conn = db.open()) {
-        check("ACCEPTED".equals(questState(conn, questId))
+        require("ACCEPTED".equals(questState(conn, questId))
             || "COMPLETABLE".equals(questState(conn, questId)), "state unchanged for " + questId);
-        check(count(conn, "SELECT COUNT(*) FROM character_quest_counter"
+        require(count(conn, "SELECT COUNT(*) FROM character_quest_counter"
             + " WHERE character_id=201 AND quest_id='" + questId + "'") == 1, "counter unchanged");
-        check(acceptEventCount(conn, questId) == 1, "ACCEPT key unchanged for " + questId);
-        check(RewardInventory.count(conn, HERO_ID, itemId) == 1, "item unchanged for " + questId);
+        require(acceptEventCount(conn, questId) == 1, "ACCEPT key unchanged for " + questId);
+        require(RewardInventory.count(conn, HERO_ID, itemId) == 1, "item unchanged for " + questId);
       }
     }
   }
@@ -206,12 +207,12 @@ public final class QuestAbandonAcceptItemRegression {
   private static void verifyCompleteIdempotencyProtected(
       Database db, QuestRuntimeDao runtime, QuestDao legacy) throws Exception {
     try (var conn = db.open()) {
-      check(completeEventCount(conn, "Q_LOST_RECOVER") == 1, "COMPLETE row must exist");
+      require(completeEventCount(conn, "Q_LOST_RECOVER") == 1, "COMPLETE row must exist");
     }
-    check(!runtime.giveUp(HERO_ID, "Q_LOST_RECOVER"), "completed quest cannot be given up (runtime)");
-    check(!legacy.giveUp(HERO_ID, "Q_LOST_RECOVER"), "completed quest cannot be given up (legacy)");
+    require(!runtime.giveUp(HERO_ID, "Q_LOST_RECOVER"), "completed quest cannot be given up (runtime)");
+    require(!legacy.giveUp(HERO_ID, "Q_LOST_RECOVER"), "completed quest cannot be given up (legacy)");
     try (var conn = db.open()) {
-      check(completeEventCount(conn, "Q_LOST_RECOVER") == 1, "COMPLETE row must remain intact");
+      require(completeEventCount(conn, "Q_LOST_RECOVER") == 1, "COMPLETE row must remain intact");
     }
   }
 
@@ -232,11 +233,11 @@ public final class QuestAbandonAcceptItemRegression {
         sql.execute("DROP TRIGGER IF EXISTS abort_counter_delete");
       }
     }
-    check(threw, "forced abort must throw");
+    require(threw, "forced abort must throw");
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "reclaim rolled back");
-      check(acceptEventCount(conn, "Q_ANTI_DUPE") == 1, "ACCEPT deletion rolled back");
-      check("COMPLETABLE".equals(questState(conn, "Q_ANTI_DUPE"))
+      require(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "reclaim rolled back");
+      require(acceptEventCount(conn, "Q_ANTI_DUPE") == 1, "ACCEPT deletion rolled back");
+      require("COMPLETABLE".equals(questState(conn, "Q_ANTI_DUPE"))
           || "ACCEPTED".equals(questState(conn, "Q_ANTI_DUPE")), "quest state rolled back");
     }
   }
@@ -263,9 +264,4 @@ public final class QuestAbandonAcceptItemRegression {
     return QuestEligibilityRules.number(conn, sql);
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变动 QuestNpcScope 或 GotHitBySpecificNpcs 校验时重跑本回归。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -143,21 +144,21 @@ public final class QuestFailClosedConditionsRegression {
 
   private static void verifyAvailabilityFiltersUnsupportedQuests(Database db) throws Exception {
     var indexed = new QuestRuntimeDao(db, true);
-    check(indexed.hasStageIndex(), "Expected prewarmed stage availability index");
+    require(indexed.hasStageIndex(), "Expected prewarmed stage availability index");
     int registered = indexed.registerStageAvailable(OWNER, List.of(), true);
-    check(registered == 2, "Expected only 2 supported quests registered via index, got " + registered);
+    require(registered == 2, "Expected only 2 supported quests registered via index, got " + registered);
     try (var conn = db.open()) {
-      check(count(conn, "character_quest", "Q_NPC_GRADE") == 0, "Q_NPC_GRADE must not be available");
-      check(count(conn, "character_quest", "Q_HIT_SPECIFIC") == 0, "Q_HIT_SPECIFIC must not be available");
-      check(count(conn, "character_quest", "Q_HIT_NONE_KEY") == 0, "Q_HIT_NONE_KEY must not be available");
-      check(count(conn, "character_quest", "Q_NPC_ID_OK") == 1, "Q_NPC_ID_OK must be available");
-      check(count(conn, "character_quest", "Q_HIT_ALL_OK") == 1, "Q_HIT_ALL_OK must be available");
+      require(count(conn, "character_quest", "Q_NPC_GRADE") == 0, "Q_NPC_GRADE must not be available");
+      require(count(conn, "character_quest", "Q_HIT_SPECIFIC") == 0, "Q_HIT_SPECIFIC must not be available");
+      require(count(conn, "character_quest", "Q_HIT_NONE_KEY") == 0, "Q_HIT_NONE_KEY must not be available");
+      require(count(conn, "character_quest", "Q_NPC_ID_OK") == 1, "Q_NPC_ID_OK must be available");
+      require(count(conn, "character_quest", "Q_HIT_ALL_OK") == 1, "Q_HIT_ALL_OK must be available");
     }
 
     var unindexed = new QuestRuntimeDao(db, false);
     int extra = unindexed.registerAvailable(
         OWNER, List.of("Q_NPC_GRADE", "Q_HIT_SPECIFIC", "Q_HIT_NONE_KEY"));
-    check(extra == 0, "Unindexed registerAvailable must reject unsupported quests, got " + extra);
+    require(extra == 0, "Unindexed registerAvailable must reject unsupported quests, got " + extra);
   }
 
   private static void verifyUnsupportedNpcGradeRejected(Database db) throws Exception {
@@ -166,13 +167,13 @@ public final class QuestFailClosedConditionsRegression {
     var rules = new QuestRulesDao(db);
     try (var conn = db.open()) {
       String problem = QuestNpcScope.problem(conn, OWNER, rules.find("Q_NPC_GRADE"));
-      check(QuestNpcScope.TYPE.equals(problem), "Expected NpcConditionType problem, got " + problem);
+      require(QuestNpcScope.TYPE.equals(problem), "Expected NpcConditionType problem, got " + problem);
     }
     var outcome = runtime.accept(OWNER, "Q_NPC_GRADE");
-    check(!outcome.ok(), "Q_NPC_GRADE accept must fail");
-    check(("ACCEPT_CONDITION_UNSUPPORTED|" + QuestNpcScope.TYPE).equals(outcome.code()),
+    require(!outcome.ok(), "Q_NPC_GRADE accept must fail");
+    require(("ACCEPT_CONDITION_UNSUPPORTED|" + QuestNpcScope.TYPE).equals(outcome.code()),
         "Unexpected refusal code: " + outcome.code());
-    check(!questDao.accept(OWNER, questDao.definition("Q_NPC_GRADE")),
+    require(!questDao.accept(OWNER, questDao.definition("Q_NPC_GRADE")),
         "Legacy QuestDao.accept must reject Q_NPC_GRADE");
     assertNoQuestRows(db, "Q_NPC_GRADE");
   }
@@ -181,8 +182,8 @@ public final class QuestFailClosedConditionsRegression {
     var runtime = new QuestRuntimeDao(db, true);
     for (String questId : List.of("Q_HIT_SPECIFIC", "Q_HIT_NONE_KEY")) {
       var outcome = runtime.accept(OWNER, questId);
-      check(!outcome.ok(), questId + " accept must fail");
-      check("ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs".equals(outcome.code()),
+      require(!outcome.ok(), questId + " accept must fail");
+      require("ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs".equals(outcome.code()),
           "Unexpected refusal code for " + questId + ": " + outcome.code());
       assertNoQuestRows(db, questId);
     }
@@ -192,45 +193,45 @@ public final class QuestFailClosedConditionsRegression {
     var runtime = new QuestRuntimeDao(db, true);
     var questDao = new QuestDao(db);
     var accepted = runtime.accept(OWNER, "Q_NPC_ID_OK");
-    check(accepted.ok(), "Q_NPC_ID_OK accept failed: " + accepted.code());
-    check("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_NPC_ID_OK")), "Expected ACCEPTED state");
-    check(questDao.recordKill(OWNER, "Q_NPC_ID_OK", STAGE, "M_SLIME_1"), "First kill must decrement");
-    check("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_NPC_ID_OK")), "Still ACCEPTED after 1/2 kills");
-    check(questDao.recordKill(OWNER, "Q_NPC_ID_OK", STAGE, "M_SLIME_1"), "Second kill must decrement");
-    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_NPC_ID_OK")), "Expected COMPLETABLE after 2/2 kills");
+    require(accepted.ok(), "Q_NPC_ID_OK accept failed: " + accepted.code());
+    require("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_NPC_ID_OK")), "Expected ACCEPTED state");
+    require(questDao.recordKill(OWNER, "Q_NPC_ID_OK", STAGE, "M_SLIME_1"), "First kill must decrement");
+    require("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_NPC_ID_OK")), "Still ACCEPTED after 1/2 kills");
+    require(questDao.recordKill(OWNER, "Q_NPC_ID_OK", STAGE, "M_SLIME_1"), "Second kill must decrement");
+    require("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_NPC_ID_OK")), "Expected COMPLETABLE after 2/2 kills");
     var completed = runtime.complete(OWNER, "Q_NPC_ID_OK", "", false);
-    check(completed.ok(), "Q_NPC_ID_OK complete failed: " + completed.code());
+    require(completed.ok(), "Q_NPC_ID_OK complete failed: " + completed.code());
   }
 
   private static void verifyValidAllNpcHitCapQuestCompletes(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db, true);
     var questDao = new QuestDao(db);
     var accepted = runtime.accept(OWNER, "Q_HIT_ALL_OK");
-    check(accepted.ok(), "Q_HIT_ALL_OK accept failed: " + accepted.code());
-    check("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_HIT_ALL_OK")), "Expected ACCEPTED state");
+    require(accepted.ok(), "Q_HIT_ALL_OK accept failed: " + accepted.code());
+    require("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_HIT_ALL_OK")), "Expected ACCEPTED state");
 
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-hit-fail",
         new RunMetrics.QuestEvidence(3L, Map.of(), Map.of()));
-    check("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_HIT_ALL_OK")), "3 hits must not satisfy <3 cap");
+    require("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_HIT_ALL_OK")), "3 hits must not satisfy <3 cap");
     var premature = runtime.complete(OWNER, "Q_HIT_ALL_OK", "", false);
-    check(!premature.ok() && "NOT_COMPLETABLE".equals(premature.code()),
+    require(!premature.ok() && "NOT_COMPLETABLE".equals(premature.code()),
         "Expected NOT_COMPLETABLE, got " + premature.code());
 
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-hit-pass",
         new RunMetrics.QuestEvidence(2L, Map.of(), Map.of()));
-    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_HIT_ALL_OK")), "2 hits must satisfy <3 cap");
+    require("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_HIT_ALL_OK")), "2 hits must satisfy <3 cap");
     var completed = runtime.complete(OWNER, "Q_HIT_ALL_OK", "", false);
-    check(completed.ok(), "Q_HIT_ALL_OK complete failed: " + completed.code());
+    require(completed.ok(), "Q_HIT_ALL_OK complete failed: " + completed.code());
   }
 
   private static void assertNoQuestRows(Database db, String questId) throws Exception {
     try (var conn = db.open()) {
-      check(count(conn, "character_quest", questId) == 0, "Unexpected character_quest row for " + questId);
-      check(count(conn, "character_quest_objective", questId) == 0,
+      require(count(conn, "character_quest", questId) == 0, "Unexpected character_quest row for " + questId);
+      require(count(conn, "character_quest_objective", questId) == 0,
           "Unexpected character_quest_objective row for " + questId);
-      check(count(conn, "character_quest_counter", questId) == 0,
+      require(count(conn, "character_quest_counter", questId) == 0,
           "Unexpected character_quest_counter row for " + questId);
-      check(count(conn, "character_quest_reward_event", questId) == 0,
+      require(count(conn, "character_quest_reward_event", questId) == 0,
           "Unexpected character_quest_reward_event row for " + questId);
     }
   }
@@ -262,9 +263,4 @@ public final class QuestFailClosedConditionsRegression {
         + "</StageConditions></CompleteCondition></Quest>";
   }
 
-  private static void check(boolean valid, String message) {
-    if (!valid) {
-      throw new AssertionError(message);
-    }
-  }
 }

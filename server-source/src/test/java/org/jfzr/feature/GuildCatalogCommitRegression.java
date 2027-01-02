@@ -4,6 +4,7 @@
 // 【修改指南】只构造私有规则表，绝不使用玩家记录或原始数据库。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Path;
 import java.nio.file.Files;
 import java.sql.SQLException;
@@ -136,9 +137,4 @@ public final class GuildCatalogCommitRegression {
     }
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

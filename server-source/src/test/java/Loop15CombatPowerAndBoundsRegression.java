@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单线程隔离执行，不接触真实存档，退出前清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行 javac 编译后直接执行 main，断言失败即抛 AssertionError。
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.StringReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -42,7 +43,7 @@ public final class Loop15CombatPowerAndBoundsRegression {
     try (Database emptyDb = new Database(tempDir.resolve("empty.db").toString())) {
       var calc = new StageCombatPowerCalculator(emptyDb);
       var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
-      check(breakdown.usedFallback(), "empty DB breakdown must report usedFallback=true");
+      require(breakdown.usedFallback(), "empty DB breakdown must report usedFallback=true");
       expectIllegalState(
           () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
           "stage_combat_power_setting",
@@ -54,9 +55,9 @@ public final class Loop15CombatPowerAndBoundsRegression {
       seedFullCombatPowerTables(fullDb);
       var calc = new StageCombatPowerCalculator(fullDb);
       var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
-      check(!breakdown.usedFallback(), "complete tables must set usedFallback=false");
+      require(!breakdown.usedFallback(), "complete tables must set usedFallback=false");
       float authoritative = calc.calculateAuthoritative("WARRIOR", 70, stats);
-      check(
+      require(
           Math.abs(authoritative - 31860.0F) < 0.01F,
           "expected authoritative combat power 31860.0, got " + authoritative);
 
@@ -128,14 +129,14 @@ public final class Loop15CombatPowerAndBoundsRegression {
       double expectedArmor = 10.0 + 20.0 + 3.0 + 4.0 + 7.0;
       double expectedStrength = db.solo().equipment("Strength", 0, 5f);
 
-      check(
+      require(
           Double.isFinite(stats.getOrDefault("AttackPower", Double.NaN))
               && Math.abs(stats.get("AttackPower") - expectedAttack) < 0.01,
           "invalid panelAttackPower must be skipped without stacking fallback status AttackPower: " + stats);
-      check(
+      require(
           Math.abs(stats.getOrDefault("Armor", -1.0) - expectedArmor) < 0.01,
           "other equipment stats must still be accumulated: " + stats);
-      check(
+      require(
           Math.abs(stats.getOrDefault("Strength", -1.0) - expectedStrength) < 0.01,
           "baseStatus must still be accumulated: " + stats);
     }
@@ -177,7 +178,7 @@ public final class Loop15CombatPowerAndBoundsRegression {
     } finally {
       equipReader.close();
     }
-    check(
+    require(
         equipValues.equals(Map.of("AttackPower", 120.5f, "Armor", 42.0f)),
         "equipment XML must filter NaN/Infinity: " + equipValues);
 
@@ -188,7 +189,7 @@ public final class Loop15CombatPowerAndBoundsRegression {
     } finally {
       baseReader.close();
     }
-    check(
+    require(
         baseValues.equals(Map.of("Strength", 15.0f)),
         "base status XML must filter NaN/Infinity: " + baseValues);
     System.out.println("PASS: InventoryStatusSource XML non-finite float filter");
@@ -243,7 +244,7 @@ public final class Loop15CombatPowerAndBoundsRegression {
       throw new AssertionError(context + ": expected IllegalStateException");
     } catch (IllegalStateException expected) {
       String msg = expected.getMessage();
-      check(
+      require(
           msg != null && msg.contains(expectedToken),
           context + ": expected message containing '" + expectedToken + "', got: " + msg);
     }
@@ -252,12 +253,6 @@ public final class Loop15CombatPowerAndBoundsRegression {
   private static void exec(Database db, String sql) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(sql);
-    }
-  }
-
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
     }
   }
 

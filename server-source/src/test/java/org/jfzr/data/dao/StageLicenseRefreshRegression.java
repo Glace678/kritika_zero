@@ -4,6 +4,7 @@
 // 【安全修改指南】不要修改生产规则或用真实角色存档运行本例。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -32,10 +33,10 @@ public final class StageLicenseRefreshRegression {
       }
       var first = dao.refresh(101);
       var second = dao.refresh(101);
-      check(first.equals(second), "Repeat changed the actual license identity");
-      check(first.stream().map(StageLicenseDao.License::stageId).toList()
+      require(first.equals(second), "Repeat changed the actual license identity");
+      require(first.stream().map(StageLicenseDao.License::stageId).toList()
           .equals(List.of("alpha", "beta", "existing")), "Valid configured set not persisted");
-      check(rows(db).equals("101:alpha;101:beta;101:existing;102:beta"),
+      require(rows(db).equals("101:alpha;101:beta;101:existing;102:beta"),
           "Wrong owner or unconfigured static grant");
       System.out.println("OWNED_LICENSE_REFRESH " + mode + " ordinary/repeat exact");
     }
@@ -61,7 +62,7 @@ public final class StageLicenseRefreshRegression {
     }
     String after = rows(db);
     System.out.printf("OWNED_LICENSE_FAULT %s rejected=%s rows=%s%n", mode, rejected, after);
-    check(rejected && after.equals("101:existing;102:beta"), "Partial refresh committed");
+    require(rejected && after.equals("101:existing;102:beta"), "Partial refresh committed");
     sql(db, "DROP TRIGGER missing_license");
   }
 
@@ -112,9 +113,4 @@ public final class StageLicenseRefreshRegression {
     }
   }
 
-  private static void check(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 }

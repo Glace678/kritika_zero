@@ -4,6 +4,7 @@
 // 【安全修改指南】保持旧CAST数值语义和扇区排序，不用强制索引语句替代实际执行计划。
 package org.jfzr.game;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.DataOutputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -173,9 +174,4 @@ public final class StageFixedRosterIndexRegression {
     return values;
   }
 
-  private static void require(boolean valid, String reason) {
-    if (!valid) {
-      throw new AssertionError(reason);
-    }
-  }
 }

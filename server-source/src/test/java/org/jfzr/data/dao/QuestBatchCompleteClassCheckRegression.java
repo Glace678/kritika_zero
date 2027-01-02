@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建服务端后编译并运行本回归，覆盖未转职阻断、已接取阻断、转职后放行与空职业列表兼容。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -135,15 +136,15 @@ public final class QuestBatchCompleteClassCheckRegression {
     var rules = new QuestRulesDao(db);
     var restricted = rules.find("Q_MAIN_WARRIOR_TO_BERSERKER");
     var open = rules.find("Q_MAIN_OPEN_COMPLETE");
-    check(!QuestCollectionProgress.matchesCompleteClasses(restricted, "WARRIOR"),
+    require(!QuestCollectionProgress.matchesCompleteClasses(restricted, "WARRIOR"),
         "WARRIOR must not match BERSERKER complete classes");
-    check(QuestCollectionProgress.matchesCompleteClasses(restricted, "BERSERKER"),
+    require(QuestCollectionProgress.matchesCompleteClasses(restricted, "BERSERKER"),
         "BERSERKER must match BERSERKER complete classes");
-    check(!QuestCollectionProgress.matchesCompleteClasses(restricted, null),
+    require(!QuestCollectionProgress.matchesCompleteClasses(restricted, null),
         "null classCode must not match restricted complete classes");
-    check(QuestCollectionProgress.matchesCompleteClasses(open, "WARRIOR"),
+    require(QuestCollectionProgress.matchesCompleteClasses(open, "WARRIOR"),
         "empty CompleteCondition.Classes must allow WARRIOR");
-    check(QuestCollectionProgress.matchesCompleteClasses(open, null),
+    require(QuestCollectionProgress.matchesCompleteClasses(open, null),
         "empty CompleteCondition.Classes must allow null classCode");
   }
 
@@ -151,9 +152,9 @@ public final class QuestBatchCompleteClassCheckRegression {
       Database db, QuestRuntimeDao runtime) throws Exception {
     long goldBefore = goldOf(db);
     var outcome = runtime.complete(CHAR_ID, "Q_MAIN_WARRIOR_TO_BERSERKER", "", true);
-    check(!outcome.ok() && "INELIGIBLE".equals(outcome.code()),
+    require(!outcome.ok() && "INELIGIBLE".equals(outcome.code()),
         "WARRIOR batch complete must fail with INELIGIBLE, got " + outcome.code());
-    check(goldOf(db) == goldBefore, "gold must remain unchanged after rejected batch complete");
+    require(goldOf(db) == goldBefore, "gold must remain unchanged after rejected batch complete");
     checkCount(db, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id='Q_MAIN_WARRIOR_TO_BERSERKER'", 0);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_MAIN_WARRIOR_TO_BERSERKER'", 0);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='Q_MAIN_WARRIOR_TO_BERSERKER'", 0);
@@ -161,13 +162,13 @@ public final class QuestBatchCompleteClassCheckRegression {
 
   private static void verifyUnpromotedWarriorBlockedWhenAlreadyAccepted(
       Database db, QuestRuntimeDao runtime) throws Exception {
-    check(runtime.accept(CHAR_ID, "Q_MAIN_SHARED_TO_BERSERKER").ok(),
+    require(runtime.accept(CHAR_ID, "Q_MAIN_SHARED_TO_BERSERKER").ok(),
         "WARRIOR must be able to accept Q_MAIN_SHARED_TO_BERSERKER");
     long goldBefore = goldOf(db);
     var outcome = runtime.complete(CHAR_ID, "Q_MAIN_SHARED_TO_BERSERKER", "", true);
-    check(!outcome.ok() && "INELIGIBLE".equals(outcome.code()),
+    require(!outcome.ok() && "INELIGIBLE".equals(outcome.code()),
         "accepted WARRIOR batch complete must fail with INELIGIBLE, got " + outcome.code());
-    check(goldOf(db) == goldBefore, "gold must remain unchanged for accepted WARRIOR rejection");
+    require(goldOf(db) == goldBefore, "gold must remain unchanged for accepted WARRIOR rejection");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_MAIN_SHARED_TO_BERSERKER'", 0);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='Q_MAIN_SHARED_TO_BERSERKER' AND event='COMPLETE'", 0);
   }
@@ -177,8 +178,8 @@ public final class QuestBatchCompleteClassCheckRegression {
     setCharacterClass(db, 10);
     long goldBefore = goldOf(db);
     var outcome = runtime.complete(CHAR_ID, "Q_MAIN_SHARED_TO_BERSERKER", "", true);
-    check(outcome.ok(), "BERSERKER batch complete must succeed, got " + outcome.code());
-    check(goldOf(db) == goldBefore + 9999L, "BERSERKER must receive 9999 gold reward");
+    require(outcome.ok(), "BERSERKER batch complete must succeed, got " + outcome.code());
+    require(goldOf(db) == goldBefore + 9999L, "BERSERKER must receive 9999 gold reward");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_MAIN_SHARED_TO_BERSERKER'", 1);
     checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='Q_MAIN_SHARED_TO_BERSERKER' AND event='COMPLETE'", 1);
   }
@@ -188,8 +189,8 @@ public final class QuestBatchCompleteClassCheckRegression {
     setCharacterClass(db, 1);
     long goldBefore = goldOf(db);
     var outcome = runtime.complete(CHAR_ID, "Q_MAIN_OPEN_COMPLETE", "", true);
-    check(outcome.ok(), "unrestricted MAIN quest batch complete must succeed, got " + outcome.code());
-    check(goldOf(db) == goldBefore + 500L, "unrestricted MAIN quest must grant 500 gold reward");
+    require(outcome.ok(), "unrestricted MAIN quest batch complete must succeed, got " + outcome.code());
+    require(goldOf(db) == goldBefore + 500L, "unrestricted MAIN quest must grant 500 gold reward");
     checkCount(db, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id='Q_MAIN_OPEN_COMPLETE'", 1);
   }
 
@@ -211,13 +212,8 @@ public final class QuestBatchCompleteClassCheckRegression {
   private static void checkCount(Database db, String sql, long expected) throws Exception {
     try (var conn = db.open()) {
       long actual = QuestEligibilityRules.number(conn, sql, CHAR_ID);
-      check(actual == expected, "count mismatch: expected=" + expected + " actual=" + actual + " sql=" + sql);
+      require(actual == expected, "count mismatch: expected=" + expected + " actual=" + actual + " sql=" + sql);
     }
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

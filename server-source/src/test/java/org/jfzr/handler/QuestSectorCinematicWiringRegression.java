@@ -5,6 +5,7 @@
 
 package org.jfzr.handler;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
@@ -95,19 +96,19 @@ public final class QuestSectorCinematicWiringRegression {
       List<Packet> freshPackets = drainPackets(channel);
       Packet sectorClear = findPacket(freshPackets, OP_SECTOR_CLEAR);
       Packet enableGate = findPacket(freshPackets, OP_ENABLE_WARP_GATE);
-      need(sectorClear != null, "fresh clear must send 0x3D5E");
-      need(enableGate != null, "fresh clear must send 0x43D1");
+      require(sectorClear != null, "fresh clear must send 0x3D5E");
+      require(enableGate != null, "fresh clear must send 0x43D1");
       int expectedBodyLen = 4 + 4 + (MOVIE_PATH.length() * 2) + 1;
-      need(sectorClear.body().length == expectedBodyLen,
+      require(sectorClear.body().length == expectedBodyLen,
           "expected 0x3D5E body len=" + expectedBodyLen + " got=" + sectorClear.body().length);
-      need(MOVIE_PATH.equals(readSectorClearMoviePath(sectorClear.body())),
+      require(MOVIE_PATH.equals(readSectorClearMoviePath(sectorClear.body())),
           "0x3D5E moviePath mismatch: " + readSectorClearMoviePath(sectorClear.body()));
-      need(recorded.size() == 1
+      require(recorded.size() == 1
           && recorded.getFirst().phase() == When.CLEAR_SECTOR
           && "CD_Wire_Clear_S2".equals(recorded.getFirst().scriptId())
           && MOVIE_PATH.equals(recorded.getFirst().moviePath()),
           "expected exactly 1 CLEAR_SECTOR cue on fresh intermediate clear");
-      need(countStageEvents(ctx, role.id()) == stageEventsBefore,
+      require(countStageEvents(ctx, role.id()) == stageEventsBefore,
           "intermediate sector clear must not touch p3_quest_stage_event");
 
       // Scenario 2: Re-entering already-cleared sector via StageLoadRouter.flushPendingSector (freshClear=false)
@@ -115,16 +116,16 @@ public final class QuestSectorCinematicWiringRegression {
       session.pendingSectorTail(new int[] {1, 0, 1, 0, 0, -1});
       session.pendingReopenGate(SECTOR_2);
       boolean flushed = StageLoadRouter.flushPendingSector(handler, session);
-      need(flushed, "flushPendingSector should flush pending tail");
+      require(flushed, "flushPendingSector should flush pending tail");
       List<Packet> reopenPackets = drainPackets(channel);
       Packet reopenClear = findPacket(reopenPackets, OP_SECTOR_CLEAR);
       Packet reopenGate = findPacket(reopenPackets, OP_ENABLE_WARP_GATE);
-      need(reopenClear != null && reopenGate != null, "reopen must send 0x3D5E and 0x43D1");
-      need(reopenClear.body().length == 9,
+      require(reopenClear != null && reopenGate != null, "reopen must send 0x3D5E and 0x43D1");
+      require(reopenClear.body().length == 9,
           "reopen 0x3D5E body must be 9 bytes empty path, got=" + reopenClear.body().length);
-      need(readSectorClearMoviePath(reopenClear.body()).isEmpty(),
+      require(readSectorClearMoviePath(reopenClear.body()).isEmpty(),
           "reopen 0x3D5E moviePath must be empty");
-      need(recorded.isEmpty(), "reopen (freshClear=false) must not dispatch CLEAR_SECTOR");
+      require(recorded.isEmpty(), "reopen (freshClear=false) must not dispatch CLEAR_SECTOR");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -148,11 +149,11 @@ public final class QuestSectorCinematicWiringRegression {
       // Scenario 3a: Mid-stage transfer into uncleared Sector02 -> 1 ENTER_SECTOR, 0 DB stage events
       StageSectorRouter.enterLinkedSector(
           handler, session, STAGE_ID, SECTOR_1, "WarpGate01", destS2, planS2);
-      need(recorded.size() == 1
+      require(recorded.size() == 1
           && recorded.getFirst().phase() == When.ENTER_SECTOR
           && "CD_Wire_Enter_S2".equals(recorded.getFirst().scriptId()),
           "mid-stage enter into uncleared sector must dispatch 1 ENTER_SECTOR cue");
-      need(countStageEvents(ctx, role.id()) == stageEventsBefore,
+      require(countStageEvents(ctx, role.id()) == stageEventsBefore,
           "mid-stage enter must not modify p3_quest_stage_event");
 
       // Scenario 3b: Returning to already-cleared Sector02 -> 0 ENTER_SECTOR cues
@@ -160,7 +161,7 @@ public final class QuestSectorCinematicWiringRegression {
       session.clearedSectors().add(STAGE_ID + "/" + SECTOR_2);
       StageSectorRouter.enterLinkedSector(
           handler, session, STAGE_ID, SECTOR_3, "WarpGate02", destS2, planS2);
-      need(recorded.isEmpty(),
+      require(recorded.isEmpty(),
           "returning to already-cleared sector must not dispatch ENTER_SECTOR");
     } finally {
       channel.finishAndReleaseAll();
@@ -184,7 +185,7 @@ public final class QuestSectorCinematicWiringRegression {
 
       // Scenario 4: All sectors cleared triggers stageEvent(true, true) -> CLEAR_SECTOR dispatched ONCE
       CombatActionRouter.sendWarpGateOpen(handler, session, "0x8C56");
-      need(recorded.size() == 1
+      require(recorded.size() == 1
           && recorded.getFirst().phase() == When.CLEAR_SECTOR
           && "CD_Wire_Clear_S3".equals(recorded.getFirst().scriptId()),
           "all-sectors-cleared must dispatch CLEAR_SECTOR exactly once, got=" + recorded.size());
@@ -192,7 +193,7 @@ public final class QuestSectorCinematicWiringRegression {
       // Even when all sectors are cleared, freshClear=false must not re-dispatch CLEAR_SECTOR
       recorded.clear();
       CombatActionRouter.sendWarpGateOpen(handler, session, "reopen-all-cleared", false);
-      need(recorded.isEmpty(),
+      require(recorded.isEmpty(),
           "freshClear=false with all sectors cleared must not dispatch CLEAR_SECTOR");
     } finally {
       channel.finishAndReleaseAll();
@@ -219,9 +220,9 @@ public final class QuestSectorCinematicWiringRegression {
 
       CombatActionRouter.sendWarpGateOpen(handler, session, "0x8C56");
       List<Packet> packets = drainPackets(channel);
-      need(findPacket(packets, OP_SECTOR_CLEAR) != null,
+      require(findPacket(packets, OP_SECTOR_CLEAR) != null,
           "throwing sink must not block 0x3D5E");
-      need(findPacket(packets, OP_ENABLE_WARP_GATE) != null,
+      require(findPacket(packets, OP_ENABLE_WARP_GATE) != null,
           "throwing sink must not block 0x43D1");
 
       // Scenario 5b: Invalid moviePath (overlong > 65534) safely degrades to ""
@@ -229,12 +230,12 @@ public final class QuestSectorCinematicWiringRegression {
       Session badSession = bindDungeonSession(badRole, channel, SECTOR_2, "run-wire-bad");
       handler.questSync.accept(badSession, RoleListBuilder.wstr(QUEST_BAD_MOVIE));
       drainPackets(channel);
-      need(QuestSceneSync.sectorClearMoviePath(ctx, badSession, true).isEmpty(),
+      require(QuestSceneSync.sectorClearMoviePath(ctx, badSession, true).isEmpty(),
           "overlong moviePath must degrade to empty string");
       CombatActionRouter.sendWarpGateOpen(handler, badSession, "0x8C56");
       List<Packet> badPackets = drainPackets(channel);
       Packet badClear = findPacket(badPackets, OP_SECTOR_CLEAR);
-      need(badClear != null && badClear.body().length == 9
+      require(badClear != null && badClear.body().length == 9
           && readSectorClearMoviePath(badClear.body()).isEmpty(),
           "overlong moviePath must still send 9-byte empty 0x3D5E");
 
@@ -252,17 +253,17 @@ public final class QuestSectorCinematicWiringRegression {
             drop.execute("DROP TABLE stage_difficulty_enum");
           }
           String degraded = QuestSceneSync.sectorClearMoviePath(brokenCtx, session, true);
-          need(degraded.isEmpty(), "DB fault in sectorClearMoviePath must degrade to empty string");
+          require(degraded.isEmpty(), "DB fault in sectorClearMoviePath must degrade to empty string");
           var brokenHandler = new GameHandler(brokenCtx);
           drainPackets(channel);
           CombatActionRouter.sendWarpGateOpen(brokenHandler, session, "0x8C56-db-fault");
           List<Packet> faultPackets = drainPackets(channel);
           Packet faultClear = findPacket(faultPackets, OP_SECTOR_CLEAR);
           Packet faultGate = findPacket(faultPackets, OP_ENABLE_WARP_GATE);
-          need(faultClear != null && faultClear.body().length == 9
+          require(faultClear != null && faultClear.body().length == 9
               && readSectorClearMoviePath(faultClear.body()).isEmpty(),
               "DB fault must still send 9-byte empty 0x3D5E");
-          need(faultGate != null, "DB fault must still send 0x43D1");
+          require(faultGate != null, "DB fault must still send 0x43D1");
         }
       }
     } finally {
@@ -320,10 +321,10 @@ public final class QuestSectorCinematicWiringRegression {
   }
 
   private static String readSectorClearMoviePath(byte[] body) {
-    need(body != null && body.length >= 9, "0x3D5E body too short");
+    require(body != null && body.length >= 9, "0x3D5E body too short");
     Object[] parsed = RoleListBuilder.readWstr(body, 4);
     int bytesConsumed = (Integer) parsed[1];
-    need(4 + bytesConsumed + 1 == body.length, "0x3D5E trailing clearFlag mismatch");
+    require(4 + bytesConsumed + 1 == body.length, "0x3D5E trailing clearFlag mismatch");
     return (String) parsed[0];
   }
 
@@ -609,9 +610,4 @@ public final class QuestSectorCinematicWiringRegression {
     }
   }
 
-  private static void need(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
 }

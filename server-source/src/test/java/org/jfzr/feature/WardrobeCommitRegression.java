@@ -4,6 +4,7 @@
 // 【修改指南】同时保留忽略 INSERT / UPDATE 与正常重试；这里不是原版客户端或 TCP 验收。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Path;
@@ -579,9 +580,4 @@ public final class WardrobeCommitRegression {
     SoloGuildProgress.configure(db, rules);
   }
 
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
 }

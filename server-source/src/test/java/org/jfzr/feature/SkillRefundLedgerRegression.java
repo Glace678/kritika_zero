@@ -4,6 +4,7 @@
 // 【复核】缺少退款游标、最后一步异常、普通重试、重复使用、其他角色和未购被动技能。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import static org.jfzr.feature.SkillGrowthGrantRegression.number;
 
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -20,12 +21,6 @@ import org.jfzr.session.Stage;
 
 public final class SkillRefundLedgerRegression {
   private static final ConsumableUseCodec.Request SLOT = new ConsumableUseCodec.Request(1, 3);
-
-  private static void require(boolean ok, String why) {
-    if (!ok) {
-      throw new AssertionError(why);
-    }
-  }
 
   private static void schema(Connection db) throws SQLException {
     SkillGrowthGrantRegression.schema(db);

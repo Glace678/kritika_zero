@@ -4,6 +4,7 @@
 // 【验证入口】先运行 server-source/build.py，再用 javac/java 执行本类 main 方法。
 package org.jfzr.loadlab;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,13 +48,13 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
       long[] tokens = new long[slots];
       for (int s = 0; s < slots; s++) {
         tokens[s] = guard.tryBorrow();
-        assertTrue(tokens[s] != L098_ArenaPacketPoolEpochGuard_PR1276.INVALID_TOKEN, "borrow failed");
+        require(tokens[s] != L098_ArenaPacketPoolEpochGuard_PR1276.INVALID_TOKEN, "borrow failed");
       }
       assertEquals(L098_ArenaPacketPoolEpochGuard_PR1276.INVALID_TOKEN, guard.tryBorrow(), "must return sentinel when full");
       assertCapacityInvariant(guard.snapshot(), slots, 0, slots);
       assertEquals(1L, guard.snapshot().get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_MISSES), "misses must increment");
       for (long token : tokens) {
-        assertTrue(guard.release(token), "release failed");
+        require(guard.release(token), "release failed");
       }
       assertCapacityInvariant(guard.snapshot(), slots, slots, 0);
     }
@@ -64,19 +65,19 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
     long t1 = guard.tryBorrow();
     int[][] buf1 = guard.bufferFor(t1);
     buf1[0][5] = 42;
-    assertTrue(guard.release(t1), "first release must succeed");
-    assertTrue(!guard.release(t1), "second release must be rejected as double free");
+    require(guard.release(t1), "first release must succeed");
+    require(!guard.release(t1), "second release must be rejected as double free");
     assertEquals(1L, guard.snapshot().get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_DOUBLE_FREE_REJECTED), "double free count");
     assertEquals(0L, guard.snapshot().get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_ABA_REJECTED), "aba count before reuse");
 
     long t2 = guard.tryBorrow();
     assertEquals(L098_ArenaPacketPoolEpochGuard_PR1276.slotIndexOf(t1), L098_ArenaPacketPoolEpochGuard_PR1276.slotIndexOf(t2), "same slot");
-    assertTrue(L098_ArenaPacketPoolEpochGuard_PR1276.epochOf(t2) != L098_ArenaPacketPoolEpochGuard_PR1276.epochOf(t1), "epoch must advance");
-    assertTrue(!guard.release(t1), "stale token must be rejected as ABA");
+    require(L098_ArenaPacketPoolEpochGuard_PR1276.epochOf(t2) != L098_ArenaPacketPoolEpochGuard_PR1276.epochOf(t1), "epoch must advance");
+    require(!guard.release(t1), "stale token must be rejected as ABA");
     assertEquals(1L, guard.snapshot().get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_ABA_REJECTED), "aba count after reuse");
     assertEquals(42, guard.bufferFor(t2)[0][5], "active lease buffer must remain accessible");
     expectIllegalState(() -> guard.bufferFor(t1));
-    assertTrue(guard.release(t2), "active lease release must succeed");
+    require(guard.release(t2), "active lease release must succeed");
     verifyConcurrentDoubleRelease(guard);
   }
 
@@ -119,7 +120,7 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
     long[] held = new long[STRESS_SLOTS];
     for (int i = 0; i < STRESS_SLOTS; i++) {
       held[i] = guard.tryBorrow();
-      assertTrue(held[i] != L098_ArenaPacketPoolEpochGuard_PR1276.INVALID_TOKEN, "slot borrow failed");
+      require(held[i] != L098_ArenaPacketPoolEpochGuard_PR1276.INVALID_TOKEN, "slot borrow failed");
     }
     for (int i = 0; i < 64; i++) {
       assertEquals(L098_ArenaPacketPoolEpochGuard_PR1276.INVALID_TOKEN, guard.tryBorrow(), "exhausted pool must return sentinel");
@@ -129,12 +130,12 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
     assertEquals(64L, exhausted.get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_MISSES), "exhaustion misses mismatch");
 
     for (int i = 0; i < STRESS_SLOTS / 2; i++) {
-      assertTrue(guard.release(held[i]), "half release failed");
+      require(guard.release(held[i]), "half release failed");
     }
     assertCapacityInvariant(guard.snapshot(), STRESS_SLOTS, STRESS_SLOTS / 2, STRESS_SLOTS / 2);
 
     for (int i = STRESS_SLOTS / 2; i < STRESS_SLOTS; i++) {
-      assertTrue(guard.release(held[i]), "rest release failed");
+      require(guard.release(held[i]), "rest release failed");
     }
     assertCapacityInvariant(guard.snapshot(), STRESS_SLOTS, STRESS_SLOTS, 0);
 
@@ -163,7 +164,7 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
     assertEquals(0L, snap.get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_ABA_REJECTED), "unexpected aba");
     assertEquals(0L, snap.get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_MISSES), "512 slots with 64 threads must have zero spurious misses");
     assertEquals((long) TOTAL_OPS, snap.get(L098_ArenaPacketPoolEpochGuard_PR1276.KEY_BORROWS), "borrows must equal total ops");
-    assertTrue(p99Ns < P99_SUB_MS_LIMIT_NS, "p99 exceeded sub-millisecond baseline: " + (p99Ns / 1000.0) + "us");
+    require(p99Ns < P99_SUB_MS_LIMIT_NS, "p99 exceeded sub-millisecond baseline: " + (p99Ns / 1000.0) + "us");
     System.out.printf(
         "L098_GUARD_512x64 samples=%d p50=%.2fus p99=%.2fus p999=%.2fus borrows=%d misses=%d available=%d in_use=%d%n",
         samples.length,
@@ -196,7 +197,7 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
     long elapsedNs = Math.max(1L, System.nanoTime() - wallStart);
     double opsPerSec = ((long) THREAD_COUNT * opsPerThread) * 1_000_000_000.0 / elapsedNs;
     if (opsPerThread == OPS_PER_THREAD) {
-      assertTrue(opsPerSec >= MIN_THROUGHPUT_OPS_PER_SEC, "throughput collapsed: " + opsPerSec);
+      require(opsPerSec >= MIN_THROUGHPUT_OPS_PER_SEC, "throughput collapsed: " + opsPerSec);
       System.out.printf("L098_GUARD_512x64_THROUGHPUT ops=%d elapsedMs=%.2f opsPerSec=%.0f%n",
           TOTAL_OPS, elapsedNs / 1_000_000.0, opsPerSec);
     }
@@ -275,12 +276,6 @@ public final class L098_ArenaPacketPoolChurnStressTest_PR1276 {
       return;
     }
     throw new AssertionError("expected UnsupportedOperationException");
-  }
-
-  private static void assertTrue(boolean cond, String msg) {
-    if (!cond) {
-      throw new AssertionError(msg);
-    }
   }
 
   private static void assertEquals(Object expected, Object actual, String msg) {

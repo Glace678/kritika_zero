@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更回包需证明原生语义，不得填充假成员。
 package org.jfzr.handler;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -30,16 +31,16 @@ public final class RaidListReadOnlyRegression {
 
   public static void main(String[] args) throws Exception {
     Path file = Path.of(args[0]);
-    check(!Files.exists(file), "requires a new database");
+    require(!Files.exists(file), "requires a new database");
     boolean baseline = args.length == 2 && "baseline".equals(args[1]);
     var routes = GameHandler.buildRoutes();
-    check("binary".equals(routes.resolve(REQUEST, true, false).name()), "missing real solo fallback route");
+    require("binary".equals(routes.resolve(REQUEST, true, false).name()), "missing real solo fallback route");
     try (var db = new Database(file.toString())) {
       db.applySchema();
-      check(scalar(db, "SELECT count(*) FROM account") == 0, "not an empty player fixture");
+      require(scalar(db, "SELECT count(*) FROM account") == 0, "not an empty player fixture");
       var owner = new AccountDao(db).findOrCreate("raid_observer_fixture", "");
       var actor = new CharacterDao(db).create(owner.id(), 0, "RaidObserverFixture", 11);
-      check(actor.id() > 0, "fixture creation failed");
+      require(actor.id() > 0, "fixture creation failed");
       try {
         exercise(db, actor, baseline);
       } finally {
@@ -59,7 +60,7 @@ public final class RaidListReadOnlyRegression {
       Session session = new Session("raid-regression", channel, Stage.GAME);
       session.account("raid_observer_fixture");
       var preCharReplies = new ArrayList<Packet>();
-      check(
+      require(
           !P12WaveRouter.dispatch(db, session, new Packet(REQUEST, new byte[0]), preCharReplies::add)
               && preCharReplies.isEmpty(),
           "unselected session must be rejected by P12WaveRouter");
@@ -69,14 +70,14 @@ public final class RaidListReadOnlyRegression {
       }
       if (baseline) {
         P12WaveRouter.flushBatchEngine(db);
-        check(P12SocialService.currentPartyRoster(character) != null, "old in-memory mutation not seen");
-        check(scalar(db, "SELECT count(*) FROM p12_party_roster") == 2, "old persistent mutation not seen");
-        check(scalar(db, "SELECT sum(hit_count) FROM p12_wave_audit_log") == 4, "old audit writes not seen");
+        require(P12SocialService.currentPartyRoster(character) != null, "old in-memory mutation not seen");
+        require(scalar(db, "SELECT count(*) FROM p12_party_roster") == 2, "old persistent mutation not seen");
+        require(scalar(db, "SELECT sum(hit_count) FROM p12_wave_audit_log") == 4, "old audit writes not seen");
       } else {
-        check(P12WaveRouter.batchEngineFor(db) == null, "query must not start batch engine");
-        check(P12SocialService.currentPartyRoster(character) == null, "party created in memory");
-        check(P12SocialService.currentPartyRoster(0) == null, "unselected session acquired a party");
-        check(scalar(db, "SELECT count(*) FROM sqlite_master") == schemaBefore, "query initialized tables");
+        require(P12WaveRouter.batchEngineFor(db) == null, "query must not start batch engine");
+        require(P12SocialService.currentPartyRoster(character) == null, "party created in memory");
+        require(P12SocialService.currentPartyRoster(0) == null, "unselected session acquired a party");
+        require(scalar(db, "SELECT count(*) FROM sqlite_master") == schemaBefore, "query initialized tables");
         preserveExistingParty(db, session, character);
       }
     } finally {
@@ -87,22 +88,22 @@ public final class RaidListReadOnlyRegression {
 
   private static void preserveExistingParty(Database db, Session session, int character) throws Exception {
     Packet create = new Packet(P12SocialService.OP_PARTY_CREATE, new byte[0]);
-    check(
+    require(
         !P12WaveRouter.dispatch(db, session, create, reply -> {}),
         "direct-owned party create must be rejected by P12WaveRouter");
     try (var connection = db.open(); var query = connection.createStatement()) {
       long before = revision(query);
       send(db, session);
       P12WaveRouter.flushBatchEngine(db);
-      check(before == revision(query), "query committed a SQLite transaction");
+      require(before == revision(query), "query committed a SQLite transaction");
     }
-    check(P12SocialService.currentPartyRoster(character) == null, "query created a party");
-    check(P12WaveRouter.batchEngineFor(db) == null, "query started batch engine");
+    require(P12SocialService.currentPartyRoster(character) == null, "query created a party");
+    require(P12WaveRouter.batchEngineFor(db) == null, "query started batch engine");
   }
 
   private static long revision(java.sql.Statement query) throws Exception {
     try (var result = query.executeQuery("PRAGMA data_version")) {
-      check(result.next(), "SQLite revision missing");
+      require(result.next(), "SQLite revision missing");
       return result.getLong(1);
     }
   }
@@ -110,14 +111,14 @@ public final class RaidListReadOnlyRegression {
   private static void send(Database db, Session session) {
     var replies = new ArrayList<Packet>();
     var request = new Packet(REQUEST, new byte[0]);
-    check(P12WaveRouter.dispatch(db, session, request, replies::add), "normal dispatcher did not handle");
-    check(replies.size() == 1 && replies.get(0).opcode() == RESPONSE, "missing existing response");
+    require(P12WaveRouter.dispatch(db, session, request, replies::add), "normal dispatcher did not handle");
+    require(replies.size() == 1 && replies.get(0).opcode() == RESPONSE, "missing existing response");
     byte[] payload = replies.get(0).body();
     var read = new PacketReader(payload);
-    check(read.u8() == 0, "changed unavailable result");
-    check(read.u16() == 37753 && read.u16() == 14652, "native array tags");
-    check(read.u32() == 0 && read.u32() == 0 && read.u32() == 0, "unexpected list statistics");
-    check(read.remaining() == 0, "unexpected response data");
+    require(read.u8() == 0, "changed unavailable result");
+    require(read.u16() == 37753 && read.u16() == 14652, "native array tags");
+    require(read.u32() == 0 && read.u32() == 0 && read.u32() == 0, "unexpected list statistics");
+    require(read.remaining() == 0, "unexpected response data");
     System.out.println("raid_list_wire=" + HexFormat.of().formatHex(payload));
   }
 
@@ -125,14 +126,9 @@ public final class RaidListReadOnlyRegression {
     try (var connection = db.open();
         var statement = connection.createStatement();
         var rows = statement.executeQuery(sql)) {
-      check(rows.next(), "count missing");
+      require(rows.next(), "count missing");
       return rows.getLong(1);
     }
   }
 
-  private static void check(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 }

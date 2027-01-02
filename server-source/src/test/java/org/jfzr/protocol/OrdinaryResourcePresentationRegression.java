@@ -4,6 +4,7 @@
 // 【复核】既有W03业务夹具另跑，不把本测试冒称原版客户端体验。
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.MessageDigest;
@@ -15,12 +16,6 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class OrdinaryResourcePresentationRegression {
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
-
   private static void notices(MessageDigest digest) {
     int opcode = org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.OP_WORLD_NOTICE_BY_USER;
     var names = List.of("A", "B");

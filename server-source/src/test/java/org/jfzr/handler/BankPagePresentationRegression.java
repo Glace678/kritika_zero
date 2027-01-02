@@ -5,6 +5,7 @@
 
 package org.jfzr.handler;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -432,9 +433,4 @@ public final class BankPagePresentationRegression {
     executeBankSql(database, "DROP TRIGGER skip_item_write");
   }
 
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】不使用玩家库，不把该时延当作完整网络往返或回归奖励证明。
 package org.jfzr.game;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -81,9 +82,4 @@ public final class ReturneeSqlThreadWitness {
     return false;
   }
 
-  private static void require(boolean value, String message) {
-    if (!value) {
-      throw new AssertionError(message);
-    }
-  }
 }

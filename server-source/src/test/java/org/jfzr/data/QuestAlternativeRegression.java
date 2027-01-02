@@ -5,6 +5,7 @@
  */
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.jfzr.data.dao.QuestDao;
@@ -65,9 +66,9 @@ public final class QuestAlternativeRegression {
         definitions.add(rows.getString(1));
       }
     }
-    need(!definitions.isEmpty(), "static quest input contains no definitions");
+    require(!definitions.isEmpty(), "static quest input contains no definitions");
     var bean = ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class);
-    need(bean.isThreadAllocatedMemorySupported(), "thread allocation measurements unavailable");
+    require(bean.isThreadAllocatedMemorySupported(), "thread allocation measurements unavailable");
     bean.setThreadAllocatedMemoryEnabled(true);
     for (int i = 0; i < Math.min(64, definitions.size()); i++) {
       QuestRulesDao.parse(definitions.get(i));
@@ -81,7 +82,7 @@ public final class QuestAlternativeRegression {
     long allNodes = 0;
     for (String raw : definitions) {
       var reference = QuestRulesDao.read(QuestRulesDao.documentText(raw).getDocumentElement());
-      need(reference.equals(QuestRulesDao.parse(raw)), "quest value did not preserve the reference tree");
+      require(reference.equals(QuestRulesDao.parse(raw)), "quest value did not preserve the reference tree");
       allNodes += countNodes(reference);
     }
     System.out.printf("static quest value corpus: definitions=%d direct=%d nodes=%d allocated=%d%n",
@@ -105,36 +106,36 @@ public final class QuestAlternativeRegression {
           <Unicode value="&#x6708;"/><Empty/><q:Namespaced value="z"/>
         </q:Quest>""";
     var expected = QuestRulesDao.read(QuestRulesDao.documentText(raw).getDocumentElement());
-    need(QuestRulesDao.parse(raw).equals(expected), "full ordered quest value tree differs from DOM");
+    require(QuestRulesDao.parse(raw).equals(expected), "full ordered quest value tree differs from DOM");
     var ordered = QuestRulesDao.parse(raw);
-    need(ordered.value("Step").equals("one"), "lookup did not keep the first duplicate");
-    need(ordered.child("absent") == QuestRulesDao.EMPTY, "missing child sentinel changed");
+    require(ordered.value("Step").equals("one"), "lookup did not keep the first duplicate");
+    require(ordered.child("absent") == QuestRulesDao.EMPTY, "missing child sentinel changed");
     String layered = "<Quest><A><Inner value='x'/></A><Empty/>"
         + "<B><Deep><Leaf value='y'/></Deep></B><After value='z'/></Quest>";
     var layeredDom = QuestRulesDao.read(QuestRulesDao.documentText(layered).getDocumentElement());
     var firstRead = QuestRulesDao.parse(layered);
-    need(firstRead.equals(layeredDom), "finished sibling frame leaked children to its next sibling");
+    require(firstRead.equals(layeredDom), "finished sibling frame leaked children to its next sibling");
     QuestRulesDao.parse("<Quest><Different value='later'/></Quest>");
-    need(firstRead.equals(layeredDom), "the next parse modified an already published quest tree");
+    require(firstRead.equals(layeredDom), "the next parse modified an already published quest tree");
     String similar = "<Quest><Field type='number' value='Aa'/><Field type='number' value='BB'/>"
         + "<Field type='text' value='Aa'/><Field type='number' value='Aa'><Child/></Field></Quest>";
     var reference = QuestRulesDao.read(QuestRulesDao.documentText(similar).getDocumentElement());
-    need(QuestRulesDao.parse(similar).equals(reference), "hash collision or nested field fused different data");
+    require(QuestRulesDao.parse(similar).equals(reference), "hash collision or nested field fused different data");
     try {
       QuestRulesDao.parse("<Quest><unfinished></Quest>");
       throw new AssertionError("incomplete quest accepted");
     } catch (org.xml.sax.SAXParseException expectedFailure) {
-      need(expectedFailure.getLineNumber() > 0, "missing XML error location");
+      require(expectedFailure.getLineNumber() > 0, "missing XML error location");
     }
     String next = "<Quest><Only value='again'/></Quest>";
-    need(QuestRulesDao.parse(next).children().size() == 1, "partial previous quest survived");
-    need(QuestRulesDao.parse(next).value("Only").equals("again"), "next valid quest was damaged");
+    require(QuestRulesDao.parse(next).children().size() == 1, "partial previous quest survived");
+    require(QuestRulesDao.parse(next).value("Only").equals("again"), "next valid quest was damaged");
   }
 
   private static void executeResource(Connection connection, String resource) throws Exception {
     try (var input = QuestAlternativeRegression.class.getResourceAsStream(resource);
         var sql = connection.createStatement()) {
-      need(input != null, "missing required test schema");
+      require(input != null, "missing required test schema");
       var text = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
       for (var statement : Database.splitStatements(text)) {
         sql.execute(statement);
@@ -180,13 +181,13 @@ public final class QuestAlternativeRegression {
         var xml = Files.readString(original.resolve("mission-" + index + ".xml"));
         var rule = QuestRulesDao.parse(xml);
         String expected = java.util.List.of(FIRST, SECOND, SINGLE).get(index);
-        need(rule.value("Id").equals(expected), "wrong real authored quest");
+        require(rule.value("Id").equals(expected), "wrong real authored quest");
         insert.setString(1, expected);
         insert.setString(2, rule.value("Category"));
         insert.setInt(3, (int) rule.number("Level", 1));
         insert.setString(4, xml);
         insert.setString(5, "Quest/Quest_CN.xml");
-        need(insert.executeUpdate() == 1, "missing rule");
+        require(insert.executeUpdate() == 1, "missing rule");
       }
     }
   }
@@ -204,7 +205,7 @@ public final class QuestAlternativeRegression {
             : runtime.registerAvailable(owner, candidates);
         throw new AssertionError("ignored availability reported normally: " + result);
       } catch (IllegalStateException failure) {
-        need(failure.getCause() instanceof java.sql.SQLException
+        require(failure.getCause() instanceof java.sql.SQLException
             && failure.getCause().getMessage().contains("was not"), "lost missing availability receipt");
       }
       checkCount(sql, "SELECT level FROM game_character WHERE id=" + owner, 75);
@@ -228,31 +229,31 @@ public final class QuestAlternativeRegression {
         throw new AssertionError("registration reported success after database rollback");
       } catch (IllegalStateException failed) {
         var cause = failed.getCause();
-        need(cause instanceof java.sql.SQLException, "missing database cause");
-        need(cause.getMessage().contains("ordinary quest registration store failure"),
+        require(cause instanceof java.sql.SQLException, "missing database cause");
+        require(cause.getMessage().contains("ordinary quest registration store failure"),
             "original registration failure was lost: " + cause.getMessage());
       } finally {
         sql.execute("DROP TRIGGER registration_reject");
       }
       try (var rows = sql.executeQuery("SELECT count(*) FROM character_quest WHERE character_id IN (1,2)")) {
-        need(rows.next() && rows.getInt(1) == 0, "failed registration changed either player");
+        require(rows.next() && rows.getInt(1) == 0, "failed registration changed either player");
       }
     }
-    need(runtime.registerAvailable(1, duplicate) == 1, "one real registration after retry");
-    need(runtime.registerAvailable(1, duplicate) == 0, "duplicate replay changed a registration");
+    require(runtime.registerAvailable(1, duplicate) == 1, "one real registration after retry");
+    require(runtime.registerAvailable(1, duplicate) == 0, "duplicate replay changed a registration");
     System.out.println("registrationRollback=original-cause-preserved retry=1 replay=0 other-owner=0");
   }
 
   private static void indexedEligibilityAfterLevelChange(Database db) throws Exception {
     var indexed = new QuestRuntimeDao(db, true);
-    need(indexed.hasStageIndex(), "missing real fixture index");
+    require(indexed.hasStageIndex(), "missing real fixture index");
     var candidate = java.util.List.of(FIRST, FIRST);
     try (var connection = db.open(); var sql = connection.createStatement()) {
-      need(sql.executeUpdate("UPDATE game_character SET level=74 WHERE id=2") == 1, "role level 74");
-      need(indexed.registerStageAvailable(2, candidate, false) == 0, "offered below level 75");
-      need(sql.executeUpdate("UPDATE game_character SET level=75 WHERE id=2") == 1, "role level 75");
-      need(indexed.registerStageAvailable(2, candidate, false) == 1, "missing at minimum level");
-      need(indexed.registerStageAvailable(2, candidate, false) == 0, "indexed ordinary replay wrote again");
+      require(sql.executeUpdate("UPDATE game_character SET level=74 WHERE id=2") == 1, "role level 74");
+      require(indexed.registerStageAvailable(2, candidate, false) == 0, "offered below level 75");
+      require(sql.executeUpdate("UPDATE game_character SET level=75 WHERE id=2") == 1, "role level 75");
+      require(indexed.registerStageAvailable(2, candidate, false) == 1, "missing at minimum level");
+      require(indexed.registerStageAvailable(2, candidate, false) == 0, "indexed ordinary replay wrote again");
     }
     System.out.println("indexedRegistration=original-minimum-75 below=0 at=1 replay=0");
   }
@@ -267,8 +268,8 @@ public final class QuestAlternativeRegression {
         var accepted = runtime.accept(3, FIRST);
         throw new AssertionError("missing initial NPC objective accepted: " + accepted.code());
       } catch (IllegalStateException failure) {
-        need(failure.getCause() instanceof java.sql.SQLException, "missing database failure");
-        need(failure.getCause().getMessage().contains("Quest NPC objective was not persisted"),
+        require(failure.getCause() instanceof java.sql.SQLException, "missing database failure");
+        require(failure.getCause().getMessage().contains("Quest NPC objective was not persisted"),
             "lost initial NPC objective failure");
       }
       checkCount(sql, "SELECT level FROM game_character WHERE id=3", 75);
@@ -282,7 +283,7 @@ public final class QuestAlternativeRegression {
 
   private static void checkCount(java.sql.Statement sql, String query, int expected) throws Exception {
     try (var rows = sql.executeQuery(query)) {
-      need(rows.next() && rows.getInt(1) == expected && !rows.next(), "unexpected partial NPC write");
+      require(rows.next() && rows.getInt(1) == expected && !rows.next(), "unexpected partial NPC write");
     }
   }
 
@@ -293,17 +294,17 @@ public final class QuestAlternativeRegression {
       int i = (owner - 1) % 4;
       String quest = owner <= 4 ? FIRST : SECOND;
       var accepted = runtime.accept(owner, quest);
-      need(accepted.ok(), accepted.code());
-      need(!dao.recordKill(owner, quest, VILLAGE, NPC[i]), "wrong stage accepted");
-      need(!dao.recordKill(owner, quest, STAGES[i], NPC[i] + "_Extra"), "prefix collided");
-      need(!dao.recordKill(owner, quest, STAGES[i], NPC[i].substring(11)), "suffix collided");
-      need(dao.recordKill(owner, quest, STAGES[i], NPC[i]),
+      require(accepted.ok(), accepted.code());
+      require(!dao.recordKill(owner, quest, VILLAGE, NPC[i]), "wrong stage accepted");
+      require(!dao.recordKill(owner, quest, STAGES[i], NPC[i] + "_Extra"), "prefix collided");
+      require(!dao.recordKill(owner, quest, STAGES[i], NPC[i].substring(11)), "suffix collided");
+      require(dao.recordKill(owner, quest, STAGES[i], NPC[i]),
           "valid authored alternative ignored " + quest + "/" + NPC[i]);
-      need(!dao.recordKill(owner, quest, STAGES[i], NPC[i]), "same objective advanced again");
+      require(!dao.recordKill(owner, quest, STAGES[i], NPC[i]), "same objective advanced again");
     }
     runtime.refresh(9);
-    need(!dao.recordKill(9, SINGLE, "Ep01Stage03", "Boggart_Ba_X"), "control accepted prefix");
-    need(dao.recordKill(9, SINGLE, "Ep01Stage03", "Boggart_Ba"), "ordinary exact objective broke");
+    require(!dao.recordKill(9, SINGLE, "Ep01Stage03", "Boggart_Ba_X"), "control accepted prefix");
+    require(dao.recordKill(9, SINGLE, "Ep01Stage03", "Boggart_Ba"), "ordinary exact objective broke");
     verify(db, false);
   }
 
@@ -317,25 +318,20 @@ public final class QuestAlternativeRegression {
         query.setLong(1, owner);
         query.setString(2, quest);
         try (var row = query.executeQuery()) {
-          need(row.next() && row.getString(1).equals(String.join("|", NPC)), "authored key rewritten");
-          need(row.getInt(2) == 1 && row.getInt(3) == 0, "not exactly one counted objective");
-          need(row.getString(4).equals(String.join("|", STAGES)) && !row.next(), "objective scope changed");
+          require(row.next() && row.getString(1).equals(String.join("|", NPC)), "authored key rewritten");
+          require(row.getInt(2) == 1 && row.getInt(3) == 0, "not exactly one counted objective");
+          require(row.getString(4).equals(String.join("|", STAGES)) && !row.next(), "objective scope changed");
         }
-        need("COMPLETABLE".equals(dao.stateOf(owner, quest)), "ready state not durable");
+        require("COMPLETABLE".equals(dao.stateOf(owner, quest)), "ready state not durable");
         if (reopened) {
-          need(!dao.recordKill(owner, quest, STAGES[0], NPC[0]), "reopened state allowed another kill");
+          require(!dao.recordKill(owner, quest, STAGES[0], NPC[0]), "reopened state allowed another kill");
         }
       }
       try (var queryState = connection.createStatement();
           var grants = queryState.executeQuery("SELECT count(*) FROM character_quest_reward_event WHERE event='COMPLETE'")) {
-        need(grants.next() && grants.getInt(1) == 0, "kill was treated as a reward grant");
+        require(grants.next() && grants.getInt(1) == 0, "kill was treated as a reward grant");
       }
     }
   }
 
-  private static void need(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
 }

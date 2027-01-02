@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】直属字段、具名继承、大整数与未知归属须分开验证。
  */
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,12 +23,6 @@ public final class NpcSpawnTraitsRegression {
   }
 
   private static final Expected UNKNOWN = new Expected(0x3f800000, 0x3f800000, 0x3f800000, 0);
-
-  private static void require(boolean valid, String message) {
-    if (!valid) {
-      throw new AssertionError(message);
-    }
-  }
 
   private static void fixture(Path root) throws Exception {
     Path npc = Files.createDirectories(root.resolve("Common/Database/NpcList"));

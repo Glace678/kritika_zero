@@ -2,6 +2,7 @@
 // 【上下游】正常 Phase9Endgame 播种及收获业务，独立 SQLite 角色与临时目录。
 // 【不变量】种子20金、成熟35金及2精华/1物品保持原值；不误增装备、异页签或其他角色。
 // 【复核】覆盖多槽、普通新建、写入失败及恢复后唯一领取。
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -200,9 +201,4 @@ public final class Phase9HomesteadInventoryRegression {
     }
   }
 
-  private static void require(boolean ok, String reason) {
-    if (!ok) {
-      throw new AssertionError(reason);
-    }
-  }
 }

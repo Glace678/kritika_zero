@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建服务端后编译并运行本类，覆盖透传校验、冲突回滚、日周常首通与重接去重。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -50,21 +51,21 @@ public final class QuestCycleSnapshotAndRollbackRegression {
       tx.execute("BEGIN IMMEDIATE");
       var acceptFail = QuestAcceptanceRules.prepareQuestAcceptance(
           conn, tx, OWNER, dailyRule, role, "", syntheticCycle);
-      assertTrue(acceptFail != null && "QUEST_CYCLE_COMPLETED".equals(acceptFail.code()),
+      require(acceptFail != null && "QUEST_CYCLE_COMPLETED".equals(acceptFail.code()),
           "prepareQuestAcceptance must use caller-supplied cycle without re-reading clock");
       assertNoLingeringTransaction(tx);
 
       tx.execute("BEGIN IMMEDIATE");
       var normalFail = QuestAcceptanceRules.prepareNormalCompletion(
           conn, tx, OWNER, dailyRule, "COMPLETABLE", syntheticCycle);
-      assertTrue(normalFail != null && "QUEST_CYCLE_COMPLETED".equals(normalFail.code()),
+      require(normalFail != null && "QUEST_CYCLE_COMPLETED".equals(normalFail.code()),
           "prepareNormalCompletion must use caller-supplied cycle without re-reading clock");
       assertNoLingeringTransaction(tx);
 
       tx.execute("BEGIN IMMEDIATE");
       var batchFail = QuestAcceptanceRules.prepareBatchCompletion(
           conn, tx, OWNER, mainRule, role, "", syntheticCycle);
-      assertTrue(batchFail != null && "INELIGIBLE".equals(batchFail.code()),
+      require(batchFail != null && "INELIGIBLE".equals(batchFail.code()),
           "prepareBatchCompletion must forward caller-supplied cycle to eligibility check");
       assertNoLingeringTransaction(tx);
     }
@@ -85,14 +86,14 @@ public final class QuestCycleSnapshotAndRollbackRegression {
           runtime, conn, tx, OWNER, "Q_DAILY_CONFLICT", "", false, false,
           rule, role, "COMPLETE", cycle, rule.reward("COMPLETE"), Map.of());
 
-      assertTrue("QUEST_CYCLE_COMPLETED".equals(outcome.code()),
+      require("QUEST_CYCLE_COMPLETED".equals(outcome.code()),
           "COMPLETE conflict must return QUEST_CYCLE_COMPLETED, got " + outcome.code());
-      assertTrue(!outcome.ok() && !outcome.changed() && !outcome.freshCompletionReceipt(),
+      require(!outcome.ok() && !outcome.changed() && !outcome.freshCompletionReceipt(),
           "COMPLETE conflict outcome must be failed and unchanged");
-      assertTrue(readGold(conn) == goldBefore, "Gold must remain unchanged on COMPLETE conflict");
-      assertTrue(countActiveQuest(conn, "Q_DAILY_CONFLICT") == 1,
+      require(readGold(conn) == goldBefore, "Gold must remain unchanged on COMPLETE conflict");
+      require(countActiveQuest(conn, "Q_DAILY_CONFLICT") == 1,
           "Active character_quest row must not be archived/deleted on COMPLETE conflict");
-      assertTrue(countQuestHistory(conn, "Q_DAILY_CONFLICT") == 0,
+      require(countQuestHistory(conn, "Q_DAILY_CONFLICT") == 0,
           "character_quest_history must not record quest on COMPLETE conflict");
       assertNoLingeringTransaction(tx);
     }
@@ -106,18 +107,18 @@ public final class QuestCycleSnapshotAndRollbackRegression {
       long goldStart = readGold(conn);
 
       var daily = runtime.complete(OWNER, "Q_DAILY_OK", "", false);
-      assertTrue(daily.ok() && daily.freshCompletionReceipt(),
+      require(daily.ok() && daily.freshCompletionReceipt(),
           "Normal DAILY completion must succeed with freshCompletionReceipt=true");
-      assertTrue(readGold(conn) == goldStart + 120L, "DAILY gold reward must be applied");
-      assertTrue(countActiveQuest(conn, "Q_DAILY_OK") == 0
+      require(readGold(conn) == goldStart + 120L, "DAILY gold reward must be applied");
+      require(countActiveQuest(conn, "Q_DAILY_OK") == 0
           && countQuestHistory(conn, "Q_DAILY_OK") == 1,
           "DAILY quest must be archived after normal completion");
 
       var weekly = runtime.complete(OWNER, "Q_WEEKLY_OK", "", false);
-      assertTrue(weekly.ok() && weekly.freshCompletionReceipt(),
+      require(weekly.ok() && weekly.freshCompletionReceipt(),
           "Normal WEEKLY completion must succeed with freshCompletionReceipt=true");
-      assertTrue(readGold(conn) == goldStart + 370L, "WEEKLY gold reward must be applied");
-      assertTrue(countActiveQuest(conn, "Q_WEEKLY_OK") == 0
+      require(readGold(conn) == goldStart + 370L, "WEEKLY gold reward must be applied");
+      require(countActiveQuest(conn, "Q_WEEKLY_OK") == 0
           && countQuestHistory(conn, "Q_WEEKLY_OK") == 1,
           "WEEKLY quest must be archived after normal completion");
     }
@@ -127,20 +128,20 @@ public final class QuestCycleSnapshotAndRollbackRegression {
       Database db, QuestRuntimeDao runtime) throws Exception {
     try (var conn = db.open()) {
       var firstAccept = runtime.accept(OWNER, "Q_DAILY_REACCEPT");
-      assertTrue(firstAccept.ok() && !firstAccept.freshCompletionReceipt(),
+      require(firstAccept.ok() && !firstAccept.freshCompletionReceipt(),
           "First ACCEPT must succeed");
-      assertTrue(RewardInventory.count(conn, OWNER, "accept_token") == 1L,
+      require(RewardInventory.count(conn, OWNER, "accept_token") == 1L,
           "First ACCEPT must grant accept item reward once");
 
-      assertTrue(runtime.giveUp(OWNER, "Q_DAILY_REACCEPT"),
+      require(runtime.giveUp(OWNER, "Q_DAILY_REACCEPT"),
           "Abandoning active quest must succeed");
 
       var secondAccept = runtime.accept(OWNER, "Q_DAILY_REACCEPT");
-      assertTrue(secondAccept.ok() && secondAccept.changed(),
+      require(secondAccept.ok() && secondAccept.changed(),
           "Re-accepting quest in same cycle must succeed");
-      assertTrue(RewardInventory.count(conn, OWNER, "accept_token") == 1L,
+      require(RewardInventory.count(conn, OWNER, "accept_token") == 1L,
           "Re-accepting in same cycle must skip duplicate accept reward");
-      assertTrue(countActiveQuest(conn, "Q_DAILY_REACCEPT") == 1,
+      require(countActiveQuest(conn, "Q_DAILY_REACCEPT") == 1,
           "Re-accepted quest must be active");
     }
   }
@@ -272,9 +273,4 @@ public final class QuestCycleSnapshotAndRollbackRegression {
     }
   }
 
-  private static void assertTrue(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

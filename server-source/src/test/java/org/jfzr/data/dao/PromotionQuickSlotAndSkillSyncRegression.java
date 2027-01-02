@@ -6,6 +6,7 @@
 
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -18,12 +19,6 @@ import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.ClassPromotionSync;
 
 public final class PromotionQuickSlotAndSkillSyncRegression {
-  private static void require(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
-
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("promotion-slot-skill-sync-");
     Path dbPath = dir.resolve("regression.sqlite");

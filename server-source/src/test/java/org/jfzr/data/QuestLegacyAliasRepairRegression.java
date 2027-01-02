@@ -5,6 +5,7 @@
  */
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,7 +37,7 @@ public final class QuestLegacyAliasRepairRegression {
       setup(db, home);
     }
     var original = QuestDeadlockDoctor.inspect(proof, 1, 1);
-    need(original.findings().stream().anyMatch(finding ->
+    require(original.findings().stream().anyMatch(finding ->
         finding.quest().equals(QUEST) && finding.code().name().equals("UNVERIFIED_NPC_TYPE")),
         "missing old diagnosis");
     firstRestore(proof);
@@ -46,10 +47,10 @@ public final class QuestLegacyAliasRepairRegression {
   }
 
   private static void verifySeed(Path seed) throws Exception {
-    need(seed.getFileName().toString().equals("owned-static.db") && Files.size(seed) < 300_000, "bad proof seed");
+    require(seed.getFileName().toString().equals("owned-static.db") && Files.size(seed) < 300_000, "bad proof seed");
     byte[] data = Files.readAllBytes(seed);
     String approved = "c0b38c6505502b665ba06b47d662f94bd019c1f455db48cf9dcb553b03a754c2";
-    need(approved.equals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data))),
+    require(approved.equals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data))),
         "not the approved empty-player proof projection");
   }
 
@@ -88,7 +89,7 @@ public final class QuestLegacyAliasRepairRegression {
   private static void installDifficulty(Connection connection) throws Exception {
     try (var source = QuestLegacyAliasRepairRegression.class.getResourceAsStream("/stage_difficulty_enum.tsv");
          var install = connection.prepareStatement("INSERT INTO stage_difficulty_enum VALUES(?,?,?)")) {
-      need(source != null, "missing canonical difficulty table");
+      require(source != null, "missing canonical difficulty table");
       String table = new String(source.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
       String[] fields = table.lines().filter(line -> line.startsWith("HELL\t4\t"))
           .findFirst().orElseThrow().split("\t", 3);
@@ -102,7 +103,7 @@ public final class QuestLegacyAliasRepairRegression {
   private static void executeResource(Connection connection, String resource) throws Exception {
     try (var stream = QuestLegacyAliasRepairRegression.class.getResourceAsStream(resource);
         var sql = connection.createStatement()) {
-      need(stream != null, "missing schema");
+      require(stream != null, "missing schema");
       var text = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
       for (var fragment : Database.splitStatements(text)) {
         sql.execute(fragment);
@@ -159,7 +160,7 @@ public final class QuestLegacyAliasRepairRegression {
         killed(service, session, "Ep04Stage0C", FIRST, 4, 43);
         killed(service, session, "Ep04Stage0D", ALIAS, 4, 44);
         expectRow(reopened, 1, "ID", 0, "Ep04Stage0D");
-        need("COMPLETABLE".equals(game.quests().stateOf(1, QUEST)), "real HELL objectives did not progress");
+        require("COMPLETABLE".equals(game.quests().stateOf(1, QUEST)), "real HELL objectives did not progress");
         noGrants(reopened);
       } finally {
         channel.finishAndReleaseAll();
@@ -189,7 +190,7 @@ public final class QuestLegacyAliasRepairRegression {
       query.setString(3, kind);
       query.setString(4, ALIAS);
       try (var row = query.executeQuery()) {
-        need(row.next() && row.getInt(1) == 1 && row.getInt(2) == remaining && row.getString(3).equals(stage)
+        require(row.next() && row.getInt(1) == 1 && row.getInt(2) == remaining && row.getString(3).equals(stage)
             && !row.next(), "legacy row check " + owner + " expected " + kind + "/" + remaining);
       }
     }
@@ -201,15 +202,10 @@ public final class QuestLegacyAliasRepairRegression {
           "SELECT 1 FROM game_character WHERE gold<>0 OR exp<>0",
           "SELECT 1 FROM character_quest_history WHERE quest_id='" + QUEST + "' AND character_id<>5")) {
         try (var check = sql.executeQuery(query)) {
-          need(!check.next(), "repair manufactured rewards/history");
+          require(!check.next(), "repair manufactured rewards/history");
         }
       }
     }
   }
 
-  private static void need(boolean okay, String message) {
-    if (!okay) {
-      throw new AssertionError(message);
-    }
-  }
 }

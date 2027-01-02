@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整完成条件白名单、非 ID 击杀或强化推进后重跑本回归。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,57 +46,57 @@ public final class QuestSubObjectivesRegression {
     var runtime = new QuestRuntimeDao(db);
     var questDao = new QuestDao(db);
 
-    check(runtime.accept(OWNER, "Q_KILL_RANK").ok(), "RANK quest accept failed");
-    check(!questDao.recordKill(OWNER, "Q_KILL_RANK", STAGE, "NPC_NORMAL_1"), "NORMAL must not match ELITE");
-    check(!questDao.recordKill(OWNER, "Q_KILL_RANK", OTHER_STAGE, "NPC_ELITE_1"), "Wrong stage must not match");
-    check(remainingObjective(db, "Q_KILL_RANK", "RANK", "ELITE") == 1, "RANK count changed on negative control");
-    check("NOT_COMPLETABLE".equals(runtime.complete(OWNER, "Q_KILL_RANK", "", false).code()), "RANK premature complete");
-    check(questDao.recordKill(OWNER, "Q_KILL_RANK", STAGE, "NPC_ELITE_1"), "ELITE kill must match RANK");
-    check(remainingObjective(db, "Q_KILL_RANK", "RANK", "ELITE") == 0, "RANK remaining_count must be 0");
-    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_KILL_RANK")), "RANK must transition to COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_KILL_RANK", "", false).ok(), "RANK complete failed");
+    require(runtime.accept(OWNER, "Q_KILL_RANK").ok(), "RANK quest accept failed");
+    require(!questDao.recordKill(OWNER, "Q_KILL_RANK", STAGE, "NPC_NORMAL_1"), "NORMAL must not match ELITE");
+    require(!questDao.recordKill(OWNER, "Q_KILL_RANK", OTHER_STAGE, "NPC_ELITE_1"), "Wrong stage must not match");
+    require(remainingObjective(db, "Q_KILL_RANK", "RANK", "ELITE") == 1, "RANK count changed on negative control");
+    require("NOT_COMPLETABLE".equals(runtime.complete(OWNER, "Q_KILL_RANK", "", false).code()), "RANK premature complete");
+    require(questDao.recordKill(OWNER, "Q_KILL_RANK", STAGE, "NPC_ELITE_1"), "ELITE kill must match RANK");
+    require(remainingObjective(db, "Q_KILL_RANK", "RANK", "ELITE") == 0, "RANK remaining_count must be 0");
+    require("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_KILL_RANK")), "RANK must transition to COMPLETABLE");
+    require(runtime.complete(OWNER, "Q_KILL_RANK", "", false).ok(), "RANK complete failed");
 
-    check(runtime.accept(OWNER, "Q_KILL_RACE").ok(), "RACE quest accept failed");
-    check(!questDao.recordKill(OWNER, "Q_KILL_RACE", STAGE, "NPC_ELITE_1"), "Undead must not match Goblin");
-    check(questDao.recordKill(OWNER, "Q_KILL_RACE", STAGE, "NAMED_GOBLIN_CHIEF"), "NamedNpc inherited RACE must match");
-    check(remainingObjective(db, "Q_KILL_RACE", "RACE", "Goblin") == 0, "RACE remaining_count must be 0");
-    check(runtime.complete(OWNER, "Q_KILL_RACE", "", false).ok(), "RACE complete failed");
+    require(runtime.accept(OWNER, "Q_KILL_RACE").ok(), "RACE quest accept failed");
+    require(!questDao.recordKill(OWNER, "Q_KILL_RACE", STAGE, "NPC_ELITE_1"), "Undead must not match Goblin");
+    require(questDao.recordKill(OWNER, "Q_KILL_RACE", STAGE, "NAMED_GOBLIN_CHIEF"), "NamedNpc inherited RACE must match");
+    require(remainingObjective(db, "Q_KILL_RACE", "RACE", "Goblin") == 0, "RACE remaining_count must be 0");
+    require(runtime.complete(OWNER, "Q_KILL_RACE", "", false).ok(), "RACE complete failed");
 
-    check(runtime.accept(OWNER, "Q_KILL_GROUP").ok(), "GROUP quest accept failed");
-    check(!questDao.recordKill(OWNER, "Q_KILL_GROUP", STAGE, "NPC_NORMAL_1"), "Wrong GroupId must not match");
-    check(questDao.recordKill(OWNER, "Q_KILL_GROUP", OTHER_STAGE, "NPC_GROUP_1"), "Matching GroupId must match");
-    check(remainingObjective(db, "Q_KILL_GROUP", "GROUP", "BanditSquad") == 0, "GROUP remaining_count must be 0");
-    check(runtime.complete(OWNER, "Q_KILL_GROUP", "", false).ok(), "GROUP complete failed");
+    require(runtime.accept(OWNER, "Q_KILL_GROUP").ok(), "GROUP quest accept failed");
+    require(!questDao.recordKill(OWNER, "Q_KILL_GROUP", STAGE, "NPC_NORMAL_1"), "Wrong GroupId must not match");
+    require(questDao.recordKill(OWNER, "Q_KILL_GROUP", OTHER_STAGE, "NPC_GROUP_1"), "Matching GroupId must match");
+    require(remainingObjective(db, "Q_KILL_GROUP", "GROUP", "BanditSquad") == 0, "GROUP remaining_count must be 0");
+    require(runtime.complete(OWNER, "Q_KILL_GROUP", "", false).ok(), "GROUP complete failed");
 
-    check(runtime.accept(OWNER, "Q_KILL_ID").ok(), "ID quest accept failed");
-    check(questDao.recordKill(OWNER, "Q_KILL_ID", STAGE, "NPC_NORMAL_1"), "ID kill parity failed");
-    check(runtime.complete(OWNER, "Q_KILL_ID", "", false).ok(), "ID complete failed");
+    require(runtime.accept(OWNER, "Q_KILL_ID").ok(), "ID quest accept failed");
+    require(questDao.recordKill(OWNER, "Q_KILL_ID", STAGE, "NPC_NORMAL_1"), "ID kill parity failed");
+    require(runtime.complete(OWNER, "Q_KILL_ID", "", false).ok(), "ID complete failed");
   }
 
   private static void verifyGeneralizedEnhance(Database db) throws Exception {
     var runtime = new QuestRuntimeDao(db);
     var questDao = new QuestDao(db);
 
-    check(runtime.accept(OWNER, "Q_ENH_MAIN_ID").ok(), "MAIN specific ItemId enhance accept failed");
-    check(triggerEnhance(db, 2002L, 2, 3).isEmpty(), "Wrong ItemId must not advance specific enhance quest");
-    check(triggerEnhance(db, 2001L, 1, 2).isEmpty(), "Below target level must not advance");
-    check(triggerEnhance(db, 2001L, 3, 3).isEmpty(), "Non-incrementing enhance must not advance");
-    check("NOT_COMPLETABLE".equals(runtime.complete(OWNER, "Q_ENH_MAIN_ID", "", false).code()), "Premature enhance complete");
-    check(Set.of("Q_ENH_MAIN_ID").equals(triggerEnhance(db, 2001L, 2, 3)), "Matching ItemId enhance must advance");
-    check(remainingCounter(db, "Q_ENH_MAIN_ID", "ENHANCE", "authored_item_grade") == 0, "ENHANCE counter must be 0");
-    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_ENH_MAIN_ID")), "MAIN enhance must be COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_ENH_MAIN_ID", "", false).ok(), "MAIN enhance complete failed");
+    require(runtime.accept(OWNER, "Q_ENH_MAIN_ID").ok(), "MAIN specific ItemId enhance accept failed");
+    require(triggerEnhance(db, 2002L, 2, 3).isEmpty(), "Wrong ItemId must not advance specific enhance quest");
+    require(triggerEnhance(db, 2001L, 1, 2).isEmpty(), "Below target level must not advance");
+    require(triggerEnhance(db, 2001L, 3, 3).isEmpty(), "Non-incrementing enhance must not advance");
+    require("NOT_COMPLETABLE".equals(runtime.complete(OWNER, "Q_ENH_MAIN_ID", "", false).code()), "Premature enhance complete");
+    require(Set.of("Q_ENH_MAIN_ID").equals(triggerEnhance(db, 2001L, 2, 3)), "Matching ItemId enhance must advance");
+    require(remainingCounter(db, "Q_ENH_MAIN_ID", "ENHANCE", "authored_item_grade") == 0, "ENHANCE counter must be 0");
+    require("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_ENH_MAIN_ID")), "MAIN enhance must be COMPLETABLE");
+    require(runtime.complete(OWNER, "Q_ENH_MAIN_ID", "", false).ok(), "MAIN enhance complete failed");
 
-    check(runtime.accept(OWNER, "Q_ENH_SUB_ALL").ok(), "SUB ALL enhance accept failed");
-    check(triggerEnhance(db, 2004L, 15, 16).isEmpty(), "NORMAL grade must not satisfy MAGIC..LEGEND");
-    check(Set.of("Q_ENH_SUB_ALL").equals(triggerEnhance(db, 2003L, 16, 17)), "current >= level above 15 must advance");
-    check(runtime.complete(OWNER, "Q_ENH_SUB_ALL", "", false).ok(), "SUB ALL enhance complete failed");
+    require(runtime.accept(OWNER, "Q_ENH_SUB_ALL").ok(), "SUB ALL enhance accept failed");
+    require(triggerEnhance(db, 2004L, 15, 16).isEmpty(), "NORMAL grade must not satisfy MAGIC..LEGEND");
+    require(Set.of("Q_ENH_SUB_ALL").equals(triggerEnhance(db, 2003L, 16, 17)), "current >= level above 15 must advance");
+    require(runtime.complete(OWNER, "Q_ENH_SUB_ALL", "", false).ok(), "SUB ALL enhance complete failed");
 
-    check(runtime.accept(OWNER, "Q_ENH_MULTI").ok(), "Multi-spec enhance accept failed");
-    check(triggerEnhance(db, 2001L, 1, 2).isEmpty(), "First of two specs must not complete quest yet");
-    check("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_ENH_MULTI")), "Multi-spec must stay ACCEPTED after 1/2");
-    check(Set.of("Q_ENH_MULTI").equals(triggerEnhance(db, 2005L, 1, 2)), "Second spec must complete multi-spec quest");
-    check(runtime.complete(OWNER, "Q_ENH_MULTI", "", false).ok(), "Multi-spec enhance complete failed");
+    require(runtime.accept(OWNER, "Q_ENH_MULTI").ok(), "Multi-spec enhance accept failed");
+    require(triggerEnhance(db, 2001L, 1, 2).isEmpty(), "First of two specs must not complete quest yet");
+    require("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_ENH_MULTI")), "Multi-spec must stay ACCEPTED after 1/2");
+    require(Set.of("Q_ENH_MULTI").equals(triggerEnhance(db, 2005L, 1, 2)), "Second spec must complete multi-spec quest");
+    require(runtime.complete(OWNER, "Q_ENH_MULTI", "", false).ok(), "Multi-spec enhance complete failed");
   }
 
   private static void verifyUnsupportedGatingAndDoctor(Database db, Path file) throws Exception {
@@ -103,29 +104,29 @@ public final class QuestSubObjectivesRegression {
     var questDao = new QuestDao(db);
 
     var specificHit = runtime.accept(OWNER, "Q_HIT_SPECIFIC");
-    check(!specificHit.ok() && "ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs".equals(specificHit.code()),
+    require(!specificHit.ok() && "ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs".equals(specificHit.code()),
         "Specific GotHitBySpecificNpcs must be rejected on accept: " + specificHit.code());
-    check(questDao.stateOf(OWNER, "Q_HIT_SPECIFIC") == null, "Rejected quest must not write character_quest");
+    require(questDao.stateOf(OWNER, "Q_HIT_SPECIFIC") == null, "Rejected quest must not write character_quest");
 
     var unknownNpc = runtime.accept(OWNER, "Q_NPC_UNKNOWN");
-    check(!unknownNpc.ok() && "ACCEPT_CONDITION_UNSUPPORTED|NpcConditionType".equals(unknownNpc.code()),
+    require(!unknownNpc.ok() && "ACCEPT_CONDITION_UNSUPPORTED|NpcConditionType".equals(unknownNpc.code()),
         "Unknown NpcConditions.Type must be rejected: " + unknownNpc.code());
-    check(questDao.stateOf(OWNER, "Q_NPC_UNKNOWN") == null, "Unknown NPC quest must not persist");
+    require(questDao.stateOf(OWNER, "Q_NPC_UNKNOWN") == null, "Unknown NPC quest must not persist");
 
     var badEnhance = runtime.accept(OWNER, "Q_ENH_INVALID");
-    check(!badEnhance.ok() && "ACCEPT_CONDITION_UNSUPPORTED|EnhanceItems".equals(badEnhance.code()),
+    require(!badEnhance.ok() && "ACCEPT_CONDITION_UNSUPPORTED|EnhanceItems".equals(badEnhance.code()),
         "Malformed EnhanceItems must be rejected: " + badEnhance.code());
 
     var unknownField = runtime.accept(OWNER, "Q_FIELD_UNKNOWN");
-    check(!unknownField.ok() && "ACCEPT_CONDITION_UNSUPPORTED|UnknownFutureGoal".equals(unknownField.code()),
+    require(!unknownField.ok() && "ACCEPT_CONDITION_UNSUPPORTED|UnknownFutureGoal".equals(unknownField.code()),
         "Unknown CompleteCondition field must be rejected: " + unknownField.code());
 
-    check(runtime.accept(OWNER, "Q_HIT_GLOBAL").ok(), "Global GotHitBySpecificNpcs must be accepted");
+    require(runtime.accept(OWNER, "Q_HIT_GLOBAL").ok(), "Global GotHitBySpecificNpcs must be accepted");
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-global-fail", new RunMetrics.QuestEvidence(5, Map.of(), Map.of()));
-    check("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_HIT_GLOBAL")), "hits >= cap must stay ACCEPTED");
+    require("ACCEPTED".equals(questDao.stateOf(OWNER, "Q_HIT_GLOBAL")), "hits >= cap must stay ACCEPTED");
     runtime.stageEvent(OWNER, STAGE, 1, true, "run-global-pass", new RunMetrics.QuestEvidence(2, Map.of(), Map.of()));
-    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_HIT_GLOBAL")), "hits < cap must transition to COMPLETABLE");
-    check(runtime.complete(OWNER, "Q_HIT_GLOBAL", "", false).ok(), "Global GotHitBySpecificNpcs complete failed");
+    require("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_HIT_GLOBAL")), "hits < cap must transition to COMPLETABLE");
+    require(runtime.complete(OWNER, "Q_HIT_GLOBAL", "", false).ok(), "Global GotHitBySpecificNpcs complete failed");
 
     insertLegacyAccepted(db, "Q_HIT_SPECIFIC");
     var report = QuestDeadlockDoctor.inspect(file, ACCOUNT, OWNER);
@@ -133,7 +134,7 @@ public final class QuestSubObjectivesRegression {
         f.code() == QuestDeadlockDoctor.Code.UNSUPPORTED_COMPLETION_CONDITION
             && "Q_HIT_SPECIFIC".equals(f.quest())
             && "GotHitBySpecificNpcs".equals(f.requirement()));
-    check(diagnosed, "QuestDeadlockDoctor must diagnose legacy unsupported completion condition");
+    require(diagnosed, "QuestDeadlockDoctor must diagnose legacy unsupported completion condition");
   }
 
   private static Set<String> triggerEnhance(Database db, long itemId, int previous, int current) throws Exception {
@@ -144,7 +145,7 @@ public final class QuestSubObjectivesRegression {
         update.setInt(1, current);
         update.setLong(2, itemId);
         update.setLong(3, OWNER);
-        check(update.executeUpdate() == 1, "Inventory item missing: " + itemId);
+        require(update.executeUpdate() == 1, "Inventory item missing: " + itemId);
       }
       var changed = QuestRuntimeDao.recordSuccessfulEnhancement(conn, OWNER, itemId, previous, current, GRADES);
       tx.execute("COMMIT");
@@ -161,7 +162,7 @@ public final class QuestSubObjectivesRegression {
       query.setString(3, type);
       query.setString(4, key);
       try (var rows = query.executeQuery()) {
-        check(rows.next(), "Missing objective row: " + quest + "/" + type + "/" + key);
+        require(rows.next(), "Missing objective row: " + quest + "/" + type + "/" + key);
         return rows.getInt(1);
       }
     }
@@ -176,7 +177,7 @@ public final class QuestSubObjectivesRegression {
       query.setString(3, kind);
       query.setString(4, target);
       try (var rows = query.executeQuery()) {
-        check(rows.next(), "Missing counter row: " + quest + "/" + kind + "/" + target);
+        require(rows.next(), "Missing counter row: " + quest + "/" + kind + "/" + target);
         return rows.getInt(1);
       }
     }
@@ -352,9 +353,4 @@ public final class QuestSubObjectivesRegression {
         + "</StageConditions></CompleteCondition></Quest>";
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

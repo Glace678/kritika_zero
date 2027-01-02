@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP087",
+  "checkpoint": "CP088",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T12:41:01.071162+00:00",
+  "utc": "2027-01-02T13:00:26.427801+00:00",
   "parents": {
-    "kritika_zero": "162a2a88b6eb6b79d6d84258e51c41e373b09e96",
-    "kritika123": "84b1090fb1e7c92760a7d10e100d0658e892094c"
+    "kritika_zero": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
+    "kritika123": "3709f66702a7dcb6459a5e3950cdf7c31e06950b"
   },
   "previous_index": {
-    "server_commit": "162a2a88b6eb6b79d6d84258e51c41e373b09e96",
+    "server_commit": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "fcdfd6fae283d88c88b6398ae146faf6ce9f136e7ce30fcfaee15490fc9be4a8"
+    "sha256": "5763e85f214fc8d9fa59b5cf42be27222711f3baa53358701bbc6dc7c12b772a"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,12 +19,12 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Separate commits for six existing player startup migrations, complete XML/SQLite quest reachability, optional historical player schema and HUD functional diagnostics with no concealed original failure.",
+  "scope": "Shared existing normal game assertions, a repaired real quest-spawn/summon fixture, an inactive original quest-table decoder, and rejected 13-migration and subtitle candidates with measured boundaries.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP087 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP088 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "162a2a88b6eb6b79d6d84258e51c41e373b09e96",
+      "source_tree": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
       "groups": {
         "main": {
           "files": 1979,
@@ -34,199 +34,353 @@
           "ordered_count_list_sha256": "901d285b3a252c7596a91e76be9fd1517cfe2e7a44935b9f66975a8635eb26d0"
         },
         "test": {
-          "files": 1426,
-          "sloc": 513399,
-          "physical_lines": 576447,
+          "files": 1427,
+          "sloc": 513038,
+          "physical_lines": 576050,
           "over_450_sloc": 250,
-          "ordered_count_list_sha256": "19d8475534e673834aed0acb8b05378d26fa7d9e8bcf790f2e4ced724e74c01f"
+          "ordered_count_list_sha256": "94bf3ae89313732183a66593fb76f5e0b82a4253a62e8d38a9b79e7ab43f08c3"
         }
       }
     },
-    "change_since_frozen_CP086": {
-      "main": 4,
-      "test": 0
+    "change_since_frozen_CP087": {
+      "main": 0,
+      "test": -361
     },
-    "M02_M10_M11_separate_settings_migrations": {
+    "M05_owned_business_assertions_and_startup_candidate": {
       "complete": true,
-      "selected": true,
-      "files": {
-        "server-source/src/main/java/org/jfzr/data/LoginProtocolMigration.java": "efc5e8073c6042063d5faba7eaa73174657e8c7a2d475875cfefc3114a154f18",
-        "server-source/src/main/java/org/jfzr/data/InputCommandMigration.java": "3019aed4452ae912162ae9424d9d68ec7db240900c9aa20e9a319ed8d3bcfb84",
-        "server-source/src/main/java/org/jfzr/data/SessionValuesMigration.java": "146493673e0940aa95463020c7e6452cd8c26debbd3930db5525382ff656532b",
-        "server-source/src/main/java/org/jfzr/data/DungeonReturnMigration.java": "51a6beeea6ced6f1faa964c6e64292fd15557a3b1642bb1a467dd22eef840150",
-        "server-source/src/main/java/org/jfzr/data/LoginConfigurationMigration.java": "52af9024ab221644d1c3cfcece3748458f5992e07d2e209c66dfabcb9f0b6764",
-        "server-source/src/main/java/org/jfzr/data/RoleProtocolMigration.java": "8713c95fe5f4e507c93aed3552bd7757b8a4d197ae4ec2c249517bdb6c4897cf",
-        "server-source/src/main/java/org/jfzr/data/GameplayMigration.java": "84a11c8948525e8ec2dbac6bc41f7395d081dfab59278f34ead6591c8521925e",
-        "server-source/src/main/java/org/jfzr/data/PlayerSetupStep.java": "4c87e19001f099da09c0b41b83d2c249b10dfd77efff8f70c957e7853e600120"
+      "source_files": {
+        "server-source/src/test/java/ClassSkillSlotsRegression.java": "4b6e1632f3ce95f77fe9375b6d5b135ca615922b5e28d7982b97ba89dae251ee",
+        "server-source/src/test/java/Loop15CombatPowerAndBoundsRegression.java": "7c0639dc7ab28c48b66b38d2da2d12781a1b7be80f3d94d0ed0574041f66e0c9",
+        "server-source/src/test/java/NpcSpawnTraitsRegression.java": "7536d6573d35b72ea88cd17a938e575c3b86fc19f6a92763a86a0b1c19315bcf",
+        "server-source/src/test/java/NpcVitalSyncBoundsRegression.java": "327ac7848eecb74111e0f75ba623ba0dcb61fd0166e2e4b358d8c3488e2c2923",
+        "server-source/src/test/java/org/jfzr/combat/SkillBlessingsResetClearRegression.java": "6d58c99c106becbebeeb418ec5a8d2cdd3265499d238263197312abb64825287",
+        "server-source/src/test/java/org/jfzr/combat/SkillCooldownPersistenceRegression.java": "51812f0805fb98c9539ae6ddcb5632e847325f9789834f0abb2e3a25bba69873",
+        "server-source/src/test/java/org/jfzr/combat/ZenithSkillCatalogRegression.java": "bd569dd4fdf7588d203b9226aa8166f4f20ab81d53db5921c41abb53b7801374",
+        "server-source/src/test/java/org/jfzr/data/dao/GuildInvitationStorageRegression.java": "a51e0e0ec2b719b4336926cfb74edbf87e6974390e6b41f58b0bee6fb0c306f4",
+        "server-source/src/test/java/org/jfzr/data/dao/GuildMigrationStorageCases.java": "8f56dc4f5524bc1ff16b835e8849621aa7455994def76f3c13a4d455e561fc78",
+        "server-source/src/test/java/org/jfzr/data/dao/MonsterDropConditionRegression.java": "220783ebe1a17ab589c3b24cf515dcb037b1f3e76a2d88c5ccba52c53bea43b3",
+        "server-source/src/test/java/org/jfzr/data/dao/MonsterNamedNpcAndSdbGoldRegression.java": "ed94c8b0f18b1545196d675678917ccef3516163e07b84e8dd8d17a0fc064f20",
+        "server-source/src/test/java/org/jfzr/data/dao/NpcVitalIndexRegression.java": "0cce4cd6352047092d35b64c2c919639b347916b21be004e759755a9d887c23e",
+        "server-source/src/test/java/org/jfzr/data/dao/Phase18GuildEquipmentParity.java": "a2c5d888aca791ac5f1e5de4c83c0ba8caf5cd1b83f792e34f597314274a322a",
+        "server-source/src/test/java/org/jfzr/data/dao/Phase18RewardTransfersParity.java": "f6fcb11c13c48ff4a9027cb45710a3e872c1dcff9ef92031c9164554af2e48ad",
+        "server-source/src/test/java/org/jfzr/data/dao/PromotionQuickSlotAndSkillSyncRegression.java": "635ee6eb0b2ecc2a10075057fb4ddfae4c5c4364ec89263716d857259664310d",
+        "server-source/src/test/java/org/jfzr/data/dao/PromotionRewardDeliveryRegression.java": "807086c6936411135dba65a8ebfba25d674fd68c8d535b8a0d398f1891a7eeb7",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestAbandonAcceptItemRegression.java": "64011a1eb2e60906d8e1fc739a8bb9ffda5bbb29e48ba7911c54012463705a94",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestBatchCompleteClassCheckRegression.java": "45520949032e869df6c7008a8bc0c130128566b317952cc3d5633b79e30c7fd7",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestBlankApprovedStagesRegression.java": "de57b6d4d76b185dcde0a2f67a6e36fbc1f41eeb1bf2709a492672ca44e24533",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestClearAllSectorAndRepeatLimitRegression.java": "83360c999126cbe910199afd9fdde661bd1ae6f75c521b9c71371a4ffaf6e71e",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestCycleSnapshotAndRollbackRegression.java": "03dacb0d4b00bb53e497063d5cae6c9c89df6df87310d289c2d88b9eddb11581",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestFailClosedConditionsRegression.java": "87fa6279c195d616601b7bf20db326455b61ce89f14ef66060f3364cd9668583",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestSceneryBatchRegression.java": "b493c5599c2e9e76760698e1a574abc5c9bb7fff5171a87166a6ce59b6bb8924",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestSelectableRewardRegression.java": "6f04e765a3c09278697a45ea7753c1bbc12f775467570073157bca7928826c55",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestSubObjectivesRegression.java": "82b8c713b219d9b5cf42116bbd3f223b0b386133db70656499323f39e9d79fc0",
+        "server-source/src/test/java/org/jfzr/data/dao/QuestWeeklyBusinessWeekRegression.java": "6b89c739d1a6a8592625f72aa5b974ebcfbdcc2ba09091f9174ab85b998da159",
+        "server-source/src/test/java/org/jfzr/data/dao/StageLicenseRefreshRegression.java": "d4ffd8864fe266ed37aba1f02caac24be8abb0decc290abf287df290d48015ad",
+        "server-source/src/test/java/org/jfzr/data/dao/StageStartingPositionsRegression.java": "fbc9eaefaa981d67dfdceb79177870fe8f0877695e88da854e132d113f6fcc5d",
+        "server-source/src/test/java/org/jfzr/data/InitialNpcRosterGateRegression.java": "89a4c16d133be57c42795b28bbe465dc02d19d44cbee36beaa1c75b909bf7b92",
+        "server-source/src/test/java/org/jfzr/data/NormalPracticeStageTrial.java": "8ab13359fe3ca20e99708497ee2db45c069dbfeb1d6c3d52e517d3aa15c32ad7",
+        "server-source/src/test/java/org/jfzr/data/OrdinaryRoomRestartOwnerRegression.java": "31fb9a2f0828c498c2c89e6c90c2c132af10c9ef4aca82cb57e03bb12bf22967",
+        "server-source/src/test/java/org/jfzr/data/QuestAlternativeRegression.java": "70792d80bbf479b17aebd9d01bb484aba6a89924ecc6f98c551af00657419531",
+        "server-source/src/test/java/org/jfzr/data/QuestCinematicLocalJfrSmoke.java": "2b517ae25277bceaa9dcc4c6021c1c294fbd5b501fe20866f1e5864a04318a94",
+        "server-source/src/test/java/org/jfzr/data/QuestLegacyAliasRepairRegression.java": "3fa67741f826dc3761118cf717a49452a8c3dbc4679c1fec4fd1d42ebbedcf30",
+        "server-source/src/test/java/org/jfzr/data/QuestRepairPublicationTrial.java": "2e3e8cf4375904b539c9f51af0582f7725119cd764973041f6cf5b758060625f",
+        "server-source/src/test/java/org/jfzr/data/QuestSignatureReceiptRegression.java": "859434f0036a0733c06d5046b3ff5d723d2b064c8789d931f8c0dc337caf827d",
+        "server-source/src/test/java/org/jfzr/data/SkillActionsMarkerRegression.java": "e9b489547450a9315feed96a0c03edecbf202a252fff0999f54d155dbd16998c",
+        "server-source/src/test/java/org/jfzr/economy/BankExtendedAttributesRegression.java": "639ed5fd3d56f35e0bd80875fcfcf2f48ab48184a49ca343d01e148cce71c902",
+        "server-source/src/test/java/org/jfzr/economy/BankSerialAllocatorRegression.java": "09b1c405a8dff176f5467e8110b1e05443aa4d4b64e844bfe6689033f9169b2e",
+        "server-source/src/test/java/org/jfzr/economy/BuyBackPityAndDyeRegression.java": "72f1ecc67bddf485a0ca6a30faa00583b389a38fc585f4178997d18a075c1575",
+        "server-source/src/test/java/org/jfzr/economy/MerchantRecoveryTrial.java": "4b5aa2e68a0269c1ff4a8013e05df7eefd904c884cab4e9cdf556543a2af1151",
+        "server-source/src/test/java/org/jfzr/economy/zenith/InventorySerialAllocationRegression.java": "36285e11a08da9258fd83a35f67740f80289484458893cd6ba40b7d05b8f0044",
+        "server-source/src/test/java/org/jfzr/expansion/L020GuildIsolationPushTest.java": "1f55847f50c6094cdf93f26c6386fa15db0879f4fc7cf838fcdeacabc502454e",
+        "server-source/src/test/java/org/jfzr/feature/GuildCatalogCommitRegression.java": "008dc47a927b1cfe9800e4f5bcf44174c9f99890ef22f3e9dc4bc60a911bc632",
+        "server-source/src/test/java/org/jfzr/feature/InventoryBagStoreSqlErrorRegression.java": "49d694a0a826868d0bb09197c703dcd040fca185eb1fcb2d9b72beda3375dc24",
+        "server-source/src/test/java/org/jfzr/feature/InventoryCreditRegression.java": "a69ff3a671c162ab88261600b4ec50db014831bd763aebbd68f3c9626342ebfb",
+        "server-source/src/test/java/org/jfzr/feature/LevelRewardMinLevelRegression.java": "b0c4a9a6a3b4e3c61733ef987cb8cd97746b7d37120e65034b5951f4022fd9e8",
+        "server-source/src/test/java/org/jfzr/feature/SkillGrowthGrantRegression.java": "040a43b5b96f6f598dd708e32a03efb325898d408e8d5223460ce9db283433d6",
+        "server-source/src/test/java/org/jfzr/feature/SkillRefundLedgerRegression.java": "35258b1cb839d1d5c27f5455b8d4fedf324e7e5e7358852a4f7042ae712d4771",
+        "server-source/src/test/java/org/jfzr/feature/SkillVillageGateRegression.java": "c75f5afa252dc24e96a568efc082dafbebe8575620df7253c7d42322f2fb3007",
+        "server-source/src/test/java/org/jfzr/feature/WardrobeCommitRegression.java": "f9205db39f6afa8370fadb7ef0c36d60d12ee79190c1b3d70784fc31644d26ca",
+        "server-source/src/test/java/org/jfzr/game/GuildCompetitionAndRankRegression.java": "7c048be3de6e7224a7b272aa915e8de190286b6e4bceccbf0a7aa3653cbc5b74",
+        "server-source/src/test/java/org/jfzr/game/ReturneeSqlThreadWitness.java": "d2c831eeb32f90e4d7d505b37f2af2708dcc8fbdfb1a492d19bd8beada2ca9aa",
+        "server-source/src/test/java/org/jfzr/game/StageFixedRosterIndexRegression.java": "39b7efa17b8d155788940bc7d480a579451baa0215a030b2bb38c284b949613f",
+        "server-source/src/test/java/org/jfzr/handler/BankDepositPityRegression.java": "80b5086bd9a7a004a9635448121af2bd8f758d6d54d41fc09df37f7e5e5d6624",
+        "server-source/src/test/java/org/jfzr/handler/BankPagePresentationRegression.java": "27285904a10b7b15368f374460297354c8d48b3fecc1200ba79c8b6249c83e9b",
+        "server-source/src/test/java/org/jfzr/handler/GuildExpeditionQueryRegression.java": "50074d8278072c43cd54c296c64aeef40edd3210d7ff1dbb6cc2c0d5fce806bb",
+        "server-source/src/test/java/org/jfzr/handler/QuestSectorCinematicWiringRegression.java": "2e0b7bc51d05a9cd4c673b6e8e2ca2a89a5b545f04ae3482eee5641f19a0065f",
+        "server-source/src/test/java/org/jfzr/handler/RaidListReadOnlyRegression.java": "ffc07fa583a24a8cee88b374b47e61e95814da1963cc0349250d658ccddf000b",
+        "server-source/src/test/java/org/jfzr/loadlab/L098_ArenaPacketPoolChurnStressTest_PR1276.java": "f66d3c9dc39c2d48817519744ef18b47dec7aac601bf63290e704aeeb0070821",
+        "server-source/src/test/java/org/jfzr/net/ZenithStageObserverCheck.java": "8a892f08e56b6a450d1fe34a19343a8e52265e8e8617aedb0ecf64bd918d1650",
+        "server-source/src/test/java/org/jfzr/protocol/DailyAchievementSnapshotRegression.java": "219ba7f01e3a5b2408654c93ccc1a879f5771b9262f03b259dd1a98278c88879",
+        "server-source/src/test/java/org/jfzr/protocol/OrdinaryBusinessPresentationRegression.java": "c6adc6c74b167e97b0b1df306a685816cdf9fd7fea27d921e2d5b7f0a3c87bff",
+        "server-source/src/test/java/org/jfzr/protocol/OrdinaryDataCodecRegression.java": "feb8cfc51ba500c080e55d0005b0dbeae4fcabd5dc145c9e5c1598ca8b2097ce",
+        "server-source/src/test/java/org/jfzr/protocol/OrdinaryNpcQuestPresentationRegression.java": "2e9df835b947608de5f8469e9456fdd81fd7af9750f190f58e1efc6c576f7423",
+        "server-source/src/test/java/org/jfzr/protocol/OrdinaryNpcVitalPresentationRegression.java": "e04ec48067aaf8fb7d6d8a1db91322826b96ff35bbabb3304a05e8db87d7fdbd",
+        "server-source/src/test/java/org/jfzr/protocol/OrdinaryResourcePresentationRegression.java": "816f9c17a5642da4f4bc4c9374a80e904994d7d5319699f5d03b1df9aa9a4cc0",
+        "server-source/src/test/java/org/jfzr/protocol/OrdinaryVillageRoleSlotRegression.java": "7bc0af33f9eee243ccf5141de05fc0bcc5d425c249142f0cb9c6f5d2bf965a74",
+        "server-source/src/test/java/org/jfzr/protocol/ReturneePanelRegression.java": "e5a8d440b23bb6b9ade252bfc0a6b1703b9569170f77d30dc91ea1d0eb77c3a9",
+        "server-source/src/test/java/org/jfzr/protocol/StageSettlementMultiBossRegression.java": "f3a9dfea785f27da11d35221b2c202b00e5e852ee76001b1bdbaf95caba90f37",
+        "server-source/src/test/java/org/jfzr/world/quest/Phase18QuestDaoParity.java": "3c4329f3b210147872f29db795f50f888bdf7a2c05a3a959063c8605aab36a35",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestCinematicDispatcherRegression.java": "a2072c82a2ce2ec80b03e9749a956bc3420032f303c31fe6c68d969e39ef95be",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestCompletionRegression.java": "a3c30faf2834f3f01e781959749460c7f495613d34bf6770f0f66c72010b33fe",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestEmptyRewardRegression.java": "d706ce6c28a37c8d689206bd96b506fa0f546c8b228f7e7473d62aa9b1e92fd1",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestGoalReadRegression.java": "3235ee1f5acaf730d6c848f59388c3eec057fe83061b24bbbd146215eac0df6a",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestInitialRegistrationRegression.java": "d52978c4e35fc1963f2e8339b564e927bb5421c0efa6ba1254208038840cf997",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestLevelCapRegression.java": "e1559cd185b05dfa4e719b8dd680a58fec41e11c6979c1b50deb76e4567d3678",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestNpcScopeRegression.java": "06420418aa6fc77b5dc2f081d3ede93961303137c6083141a3a361d0e86945d6",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestPredicateRegression.java": "1e33529e125e7e69beee6e5b3b854db88f5c52202aa7f23a4eada1ed77fca344",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestRawXmlImportRegression.java": "2ed600be251a17d0841ea742b2858d12a3fbfa5036665a44bf711db02e034eac",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestTopologyStoreRegression.java": "584655e261a6a3b3711c71febb650cab9ac74c9c5028677c53917b8ecfe58012",
+        "server-source/src/test/java/org/jfzr/world/quest/QuestXmlSemanticRegression.java": "50f26c12e647c1489edfd825463214189b8ad3ea9312f2acc570783146d99d46",
+        "server-source/src/test/java/org/jfzr/world/stage/Phase19StageFlowProof.java": "4a80bc088bc9174d24284680bf5453757cef3a773c78df4b5aa41ba46c2c13b1",
+        "server-source/src/test/java/org/jfzr/world/stage/StageMonsterHealthOwnerRegression.java": "b2e63f31422527d927d5e6f01d7f650d174b3956b41ba0b19e4e60b5518575e5",
+        "server-source/src/test/java/org/jfzr/world/stage/StageRoomRetirementRegression.java": "c20cacfb1122f4f836aadcbe9e0be7075069edcf04aaac045afdbb96b7c7c70d",
+        "server-source/src/test/java/org/jfzr/world/stage/StageSpawnFieldsRegression.java": "3d192da73f8084fd9c822bedd2eff9c91441950ef49188ebaa9957099e5dd721",
+        "server-source/src/test/java/org/jfzr/world/stage/StageWaveOwnerLaneRegression.java": "0f7008a83b400e53a0d12926e4a1cb61ca91966d14895eeb42c6589b90d2a912",
+        "server-source/src/test/java/org/jfzr/world/stage/StageXmlEncodingRegression.java": "81684dcedc5e6ac3b40540c0cb8fcfd18654832d1f47b63cca6143433dde95f8",
+        "server-source/src/test/java/org/jfzr/zenith/L047RequestGroupCompatTest.java": "03cd25d756493b3669b5e0d0e48c9ff3f13f3e95f067b4a18d2b0b7d672ff214",
+        "server-source/src/test/java/org/jfzr/zenith/L049P18ArenaPoolSafetyTest.java": "93222e5e0c0d4080b9caa779404f1d5488389c4b345a04c5c39154fb72c121ff",
+        "server-source/src/test/java/Phase9HomesteadInventoryRegression.java": "c554c7e40408fd919e068bfff61ad2dcde5e69dd3e20e887c6b7b8c4b216022e",
+        "server-source/src/test/java/ReturneePolicyRegression.java": "19232ae474d08944e8b132c8e5b16974217c8452dccbf6185466c9bd13c55f9f",
+        "server-source/src/test/java/StageRoomOwnerLaneRegression.java": "69768c00779cd8eb05b19a7b43dc180ce55e79f244edb0111599e10b11355d17",
+        "server-source/src/test/java/org/jfzr/testing/GameAssertions.java": "ac1fc7719b710521589d84cc02b8e34cdd53d9fae59019b054cedbfa9ae00a5f"
       },
-      "stock": "162a2a88b6eb6b79d6d84258e51c41e373b09e96",
-      "stock_jar": "c2c1a3aa85b8959267d5383b598fc019888d543222db7180c0963ab16bb40f2e",
+      "base": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
       "jar": "dc6f1678187eaa709a795a438a2e2b46449f765f1a37a46bc7936a453d60e47d",
-      "build_log": "d80df90b853aef4deb920725f427f2fb3425e2507d7e212e57eaa0d67476a0fd",
-      "changed_classes": [
-        "org/jfzr/data/DungeonReturnMigration.class",
-        "org/jfzr/data/GameplayMigration$HotIndex.class",
-        "org/jfzr/data/GameplayMigration$ReturnSegment.class",
-        "org/jfzr/data/GameplayMigration.class",
-        "org/jfzr/data/InputCommandMigration$Binding.class",
-        "org/jfzr/data/InputCommandMigration.class",
-        "org/jfzr/data/LoginConfigurationMigration.class",
-        "org/jfzr/data/LoginProtocolMigration.class",
-        "org/jfzr/data/PlayerSetupStep$Restore.class",
-        "org/jfzr/data/PlayerSetupStep.class",
-        "org/jfzr/data/RoleProtocolMigration$StatusDefinition.class",
-        "org/jfzr/data/RoleProtocolMigration.class",
-        "org/jfzr/data/SessionValuesMigration.class"
-      ],
-      "public_api_fingerprints": {
-        "LoginProtocolMigration": "509b95813315a05f7be59275bd20adf98f3f416d2311fd4c539073a3f0c99673",
-        "InputCommandMigration": "80aa825878c4cc111fc7a70ade83e4397b2b82bb10a294486b108d2146c89d58",
-        "SessionValuesMigration": "54b6e851711b3f2654a2693ab1c5e2a1318ef8200c6c19609b12052f7ed04340",
-        "DungeonReturnMigration": "458ebeba1f1f2f6f8784595c982e058a0e4ba6b02e2aeba6d12bb42db14df538",
-        "LoginConfigurationMigration": "da32994652a29ba255980a263035ceb15eb2cb3b5c22c116713e066b7073465f",
-        "RoleProtocolMigration": "f30ec85496908125e2abe3d022088b0a9125362628c60a1538a666ac8911c0bd",
-        "GameplayMigration": "729010d110e4576cfd75dbf87183ca78cca4b961742cfa2729f44ca61ab152f1"
+      "before_jar": "dc6f1678187eaa709a795a438a2e2b46449f765f1a37a46bc7936a453d60e47d",
+      "build_log": "b42714577b468fec6fd1324b09013508c2ca6545709fdad0862ffb050a7c43b5",
+      "prod_equivalent_class_entries_diff": [],
+      "public_signatures": {
+        "org.jfzr.data.LoginProtocolMigration": "509b95813315a05f7be59275bd20adf98f3f416d2311fd4c539073a3f0c99673",
+        "org.jfzr.data.InputCommandMigration": "80aa825878c4cc111fc7a70ade83e4397b2b82bb10a294486b108d2146c89d58",
+        "org.jfzr.data.SessionValuesMigration": "54b6e851711b3f2654a2693ab1c5e2a1318ef8200c6c19609b12052f7ed04340",
+        "org.jfzr.data.DungeonReturnMigration": "458ebeba1f1f2f6f8784595c982e058a0e4ba6b02e2aeba6d12bb42db14df538",
+        "org.jfzr.data.LoginConfigurationMigration": "da32994652a29ba255980a263035ceb15eb2cb3b5c22c116713e066b7073465f",
+        "org.jfzr.data.RoleProtocolMigration": "f30ec85496908125e2abe3d022088b0a9125362628c60a1538a666ac8911c0bd",
+        "org.jfzr.data.GameplayMigration": "729010d110e4576cfd75dbf87183ca78cca4b961742cfa2729f44ca61ab152f1"
       },
-      "matrix_sha": "6e332ed9b784196c82cd05530c0986eda160116c347c7a2491c4f9266294c5eb",
-      "medians": {
-        "A": {
-          "first_ms": 542.1959,
-          "next_7_ms": 699.0836,
-          "total_ms": 1246.7584
+      "production_rollup_adopted": false,
+      "migrations": {
+        "medians": {
+          "A": {
+            "first_ms": 646.7672,
+            "next_7_ms": 529.0844,
+            "total_ms": 1339.0499
+          },
+          "B": {
+            "first_ms": 851.692,
+            "next_7_ms": 319.847,
+            "total_ms": 1164.3038
+          }
         },
-        "B": {
-          "first_ms": 358.5606,
-          "next_7_ms": 324.8959,
-          "total_ms": 683.4565
+        "wins": 2,
+        "gain": 0.13050006575557793,
+        "trace": {
+          "A": [
+            3,
+            13,
+            0
+          ],
+          "B": [
+            1,
+            13,
+            0
+          ]
+        },
+        "failure": {
+          "A": [
+            2,
+            8,
+            1
+          ],
+          "B": [
+            1,
+            8,
+            1
+          ]
+        },
+        "tables": 54,
+        "rows": 28856,
+        "matrix": "8b6063ac04d55be26580595d9dc50a8b9f904a3c38e6c724d3453aa710f72203",
+        "actual_next": "eccbb3d663c9bbc39e47a5ce35a74429b005808eefe28c48b60f39d2ee2ea32e",
+        "actual_rollback": "c6f637db57d7391fa72beb0e272486e2f5c4dd58b46336b017fcfa318a1fc89b"
+      },
+      "test_owners": 93,
+      "test_classfiles": 145,
+      "test_methods": 1976,
+      "test_assertion_sites": 2691,
+      "code_equivalence": "b0410e21ede60375e662119b91fb28bba5a7ffdc83368060e2d9fe68c6d55529",
+      "normal_three_observations_each": [
+        {
+          "class": "Loop15CombatPowerAndBoundsRegression",
+          "rc": 0,
+          "sha": "fd7183a233e2f8741861f651b8818c2c0b0c0426230abf55488a76aa6351a87e"
+        },
+        {
+          "class": "org.jfzr.combat.SkillCooldownPersistenceRegression",
+          "rc": 0,
+          "sha": "82cb6497dff88e613b5e2002010b1b7cbeff6318d20bb74617dc84f225cc3cf1"
+        },
+        {
+          "class": "org.jfzr.data.dao.MonsterDropConditionRegression",
+          "rc": 0,
+          "sha": "684fb8065e5eb3021bc0d92c8e0409f0f8b195e54cdadc249e8ae53adac1318e"
+        },
+        {
+          "class": "org.jfzr.data.dao.MonsterNamedNpcAndSdbGoldRegression",
+          "rc": 0,
+          "sha": "3a3f59375492f35852d54c72f3714f22421286b8e9c9052ec705bbab17f15dbd"
+        },
+        {
+          "class": "org.jfzr.data.dao.PromotionQuickSlotAndSkillSyncRegression",
+          "rc": 0,
+          "sha": "23049d028a41b1081029ef8afdd31e473c6dac524a2605ab7e0e9bf5889fd503"
+        },
+        {
+          "class": "org.jfzr.data.dao.PromotionRewardDeliveryRegression",
+          "rc": 0,
+          "sha": "2b7ee83e9e40e710a1d07b75a42660d3b168dffc4453fcf937845452658cc61a"
+        },
+        {
+          "class": "org.jfzr.data.dao.QuestAbandonAcceptItemRegression",
+          "rc": 0,
+          "sha": "3b60497edd3ed161cad15ff158d52bcf11e19802c59b08273042202804456cc3"
+        },
+        {
+          "class": "org.jfzr.data.dao.QuestBatchCompleteClassCheckRegression",
+          "rc": 0,
+          "sha": "9d5355a95156cb926a346308518506f09142f916c1f1cafa6fc63dfab7c7cc6d"
+        },
+        {
+          "class": "org.jfzr.data.dao.QuestBlankApprovedStagesRegression",
+          "rc": 0,
+          "sha": "ee21d73e6bc32854da0381ceb6068ce78267467c603e85051e469af27254769b"
+        },
+        {
+          "class": "org.jfzr.data.dao.QuestSelectableRewardRegression",
+          "rc": 0,
+          "sha": "cddfe458f16e2592d078a575f40118d275226697c3b702aad8a05af4c125d9b5"
+        },
+        {
+          "class": "org.jfzr.economy.zenith.InventorySerialAllocationRegression",
+          "rc": 0,
+          "sha": "0d844c8acb22be0ad92dcbf1adc9580fd906a99c5acfec56735dad0dc64354e8"
+        },
+        {
+          "class": "org.jfzr.feature.LevelRewardMinLevelRegression",
+          "rc": 0,
+          "sha": "65dbbd8c29e308be2e099866243cfb64aa3781971b4032b0129aa4ad164753a1"
+        },
+        {
+          "class": "org.jfzr.game.GuildCompetitionAndRankRegression",
+          "rc": 0,
+          "sha": "1aec2581d35e3172acd5c1cb2cf78b202cb0b9d2f912d8f3af659a68efcc19ad"
+        },
+        {
+          "class": "org.jfzr.protocol.StageSettlementMultiBossRegression",
+          "rc": 0,
+          "sha": "ad6b1a65e781f2f27b8ed0258c6fd8881fa3ea637b0a7830f33b3a68a0df66c7"
         }
-      },
-      "gain": 0.45181319813044774,
-      "wins": 3,
-      "trace": {
-        "A": [
-          6,
-          6,
-          0
-        ],
-        "B": [
-          1,
-          6,
-          0
-        ]
-      },
-      "failure_trace": {
-        "A": [
-          4,
-          3,
-          1
-        ],
-        "B": [
-          1,
-          3,
-          1
-        ]
-      },
-      "failure_preserves_prior_and_skips_later": true,
-      "business_tables": 20,
-      "business_rows": 1394,
-      "entry_suites": [
-        {
-          "side": "A",
-          "name": "input-commands",
-          "rc": 0,
-          "log_sha": "299a9b55532e0350368c9f0000c72f93dc73ba1d02ebba3b4b4c4031e132f294",
-          "normal": true,
-          "last": "PASS stored keys and source digest came from the same immutable input"
-        },
-        {
-          "side": "B",
-          "name": "input-commands",
-          "rc": 0,
-          "log_sha": "51a3a846b43868c5cef6328f90430169aa70a7dfe87a56539b235911b220703f",
-          "normal": true,
-          "last": "PASS stored keys and source digest came from the same immutable input"
-        },
-        {
-          "side": "A",
-          "name": "status-script-real",
-          "rc": 0,
-          "log_sha": "20c294f7ac2547d730b2f4f1e3a40d3f06784aa663bbf02c60b713bc108401a0",
-          "normal": true,
-          "last": "PASS STATIC_STATUS real SHA fffb49f5a2b5d5ebb7fef61ff31ee4f109bfe704534c878382c7b1ad47272e88"
-        },
-        {
-          "side": "B",
-          "name": "status-script-real",
-          "rc": 0,
-          "log_sha": "b092303d8d2282751279d612ca34eb992a93360213758da85bd619f1a0a41489",
-          "normal": true,
-          "last": "PASS STATIC_STATUS real SHA fffb49f5a2b5d5ebb7fef61ff31ee4f109bfe704534c878382c7b1ad47272e88"
-        },
-        {
-          "side": "A",
-          "name": "status-script-legacy",
-          "rc": 0,
-          "log_sha": "e02f45df1f5c9532e5e46a13189d81f2bec072f94bb9343a1a5b4e653da32c4c",
-          "normal": true,
-          "last": "PASS STATIC_STATUS legacy SHA 2a270e12b9774b248b2dc370f0fb1f91489eae3857b941760cc7ebe3562e3ca6"
-        },
-        {
-          "side": "B",
-          "name": "status-script-legacy",
-          "rc": 0,
-          "log_sha": "5ed50fc8fc5897836aea5cd0192d165a50cb331c33eb8399c1647f8be26756ac",
-          "normal": true,
-          "last": "PASS STATIC_STATUS legacy SHA 2a270e12b9774b248b2dc370f0fb1f91489eae3857b941760cc7ebe3562e3ca6"
-        },
-        {
-          "side": "A",
-          "name": "stage-arrival",
-          "rc": 0,
-          "log_sha": "2819f37b8eaee7f487d19d5c743ea45a7c91c0ff96d59521fe5ea14826c28018",
-          "normal": true,
-          "last": "CROSS_STAGE_TRANSFER_REGRESSION OK"
-        },
-        {
-          "side": "B",
-          "name": "stage-arrival",
-          "rc": 0,
-          "log_sha": "a38d70fffe4706ffb104e36e04b9a59358dc40f14cf4941c5428f65e60bbfb3c",
-          "normal": true,
-          "last": "CROSS_STAGE_TRANSFER_REGRESSION OK"
-        }
       ],
-      "actual_trace": "8d9cc6b3492c117d7f1c2b599e9ea2d48202fcc820972765df707105e05a56f1",
-      "actual_failure": "99bfa269430f425585e290a7469ff0e883cd5c88e38e1029d2319197ee26d7b9",
-      "utc": "2027-01-02T12:38:32.913973+00:00",
-      "scope": "Six ordinary player setup migrations, one local connection per series, one independent transaction per item. Full startup is measured separately; do not attribute timings to a single part."
+      "excluded_live_failures": [
+        "org/jfzr/economy/BankBindAndStatusRegression.java",
+        "org/jfzr/economy/BankTakeItemBoundsRegression.java",
+        "org/jfzr/game/DungeonEntryResourceLimitsRegression.java",
+        "org/jfzr/game/StageQuestSpawnAndSummonRegression.java",
+        "org/jfzr/handler/StageEnterPrevalidationRegression.java"
+      ],
+      "requires_distinct_runtime_fixtures_count": 79,
+      "ended": "2027-01-02T12:59:10.213473+00:00",
+      "scope": "Logical assertion bodies and every other instruction/field/exception handler/constant independently compared after relocating identical assertions. Debug positions are excluded, not executable branches. Runtime not claimed for fixture-dependent tests. Candidate production changes never bundled as improvements when paired thresholds fail."
     },
-    "M17_M22_stage7_quest_projection": {
+    "ordinary_quest_spawns_and_summons_regression": {
+      "complete": true,
+      "files": {
+        "server-source/src/test/java/org/jfzr/game/StageQuestSpawnAndSummonRegression.java": "a823cd45658fe6a7aea68c83423101eaff78fa2534bdd0cd48e2cd1aace4cc2e"
+      },
+      "qualified": "281acca205cd7eac7e6a004b0256a4d52ee4d4699430ec831539b1215f8c357a",
+      "original": "44a1bd3684328704d43b4e4d212d8591f73ab279b773ccb4876c3172a8668c99",
+      "normal_cloned_game_db_old_fail_new_pass": [
+        {
+          "side": "A",
+          "rc": 1,
+          "proved": "original SQL missing table",
+          "log_sha": "ad628fa67378ffb50363860abc36abe126035defda6c19b23b2523fe2754252c"
+        },
+        {
+          "side": "B",
+          "rc": 0,
+          "proved": "normal real Java quest spawn/summon roundtrip passed",
+          "log_sha": "8381d613900e1fcf89f8966f1a57bb2b8424fa9e1056f9115e74ebae37a987c7"
+        },
+        {
+          "side": "B",
+          "rc": 0,
+          "proved": "normal real Java quest spawn/summon roundtrip passed",
+          "log_sha": "1e59d43fa555c5d92c9c5906e1cec0a4c2f22ef54d48d21b07fea9630765bab2"
+        },
+        {
+          "side": "A",
+          "rc": 1,
+          "proved": "original SQL missing table",
+          "log_sha": "f5637c7363de7bde67cb499ead81f3512e85d9ad5d118787cf22a165ba20ed69"
+        },
+        {
+          "side": "A",
+          "rc": 1,
+          "proved": "original SQL missing table",
+          "log_sha": "2539d6d1aaf8a7d3a14057484a75ce558e2df608f8b6121e181c4d40e9ed0863"
+        },
+        {
+          "side": "B",
+          "rc": 0,
+          "proved": "normal real Java quest spawn/summon roundtrip passed",
+          "log_sha": "9ed45c0be429c304452865e4db08c6ac8dbf351a2089d1c1a7cba6ef1187b71e"
+        }
+      ],
+      "root_cause": "Existing test previously ran the real Npc(ActionListId,Id) index before defining Npc, and lacked its real nullable column. Preserve seed rows and every combat, attribution and persistence assertion; only install the real source schema in the required order.",
+      "original_index_sha": "61df4f3389fc653851eb2758f2c5c816e1b589c18cf52ed91e32eb0f421ea862",
+      "real_column": [
+        [
+          "ActionListId",
+          "TEXT",
+          0,
+          null
+        ]
+      ],
+      "actual": {
+        "side": "B",
+        "rc": 0,
+        "proved": "normal real Java quest spawn/summon roundtrip passed",
+        "log_sha": "60ecd053e0e5532966515530e1f45e48185b078b768052ed385501e2a3dff691"
+      },
+      "resource_scope": "The regression uses its own seeded SQLite/test actors; the final normal working-tree entry reads the existing resource-minimal as declared. This is not original 3D or full-resource startup.",
+      "end": "2027-01-02T12:59:14.910046+00:00"
+    },
+    "M17_Stage7_quest_XML_readback": {
       "complete": true,
       "adopted": true,
       "files": {
-        "tools/p18_quest_xml_proof.py": "cc2666ee048545050118943f95d85570b04fc128e6e9d69d5a978c87b9481c12"
+        "tools/p18_quest_xml_proof.py": "0f46a0c19160696f688c5425b2223bad13c0f3b4cc6394eef2ed2441f17d7559"
       },
-      "matrix_sha": "93a8ef50e5841d2fae14accdb7dcdd95664db62afa0f7972b8aa2f04b60e9e11",
       "medians": {
         "A": {
-          "closure_16_ms": 1639.8219999973662,
-          "check_ms": 926.7080999852624,
-          "peak": 84103168,
-          "private": 75251712
+          "inactive_ms": 314.74130001151934,
+          "check_ms": 723.1614000047557,
+          "peak": 84385792,
+          "private": 75218944
         },
         "B": {
-          "closure_16_ms": 22.356800007401034,
-          "check_ms": 767.1484999882523,
-          "peak": 83980288,
-          "private": 75177984
+          "inactive_ms": 169.04199999407865,
+          "check_ms": 614.1535999777261,
+          "peak": 83345408,
+          "private": 74792960
         }
       },
       "wins": 3,
-      "real_quest_tables": 23,
-      "membership": 2065,
-      "quests": 2067,
-      "predecessor_edges": 1295,
-      "real_summary": {
+      "matrix_sha": "e7fcc4d823869622e26a6f17d6c94eb7fb05dc47392acbcd7cdac737ffa4633b",
+      "source_bytes": 12386064,
+      "inactive_files": 13,
+      "parity": {
         "full_row_parity": {
           "quest": 2067,
           "requirement": 1295,
@@ -236,33 +390,42 @@
         "missing_parent_count": 3,
         "missing_found_in_inactive_quest_tables": 0
       },
-      "fixture_logical_cases": {
-        "input": 10,
-        "reachable": [
-          "and",
-          "and-also-or",
-          "both",
-          "choice",
-          "root",
-          "self"
-        ]
+      "normal_proof_sha": "f158dd73c169bd324c119ffa9f7c541b16b0dd2c322dc399fd9420ec903d0e55",
+      "normal_codex_sha": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61",
+      "normal_graph_recovery": {
+        "new_index_exact_sha256": "c43bf586ceeace4e2f837aacefeef5df49dcac7264cdaa31879e3b56a9ed5c1d",
+        "damaged_untouched": true,
+        "diff": {
+          "source_file": {
+            "missing_or_changed": 0,
+            "extra_or_changed": 0
+          },
+          "quest": {
+            "missing_or_changed": 1,
+            "extra_or_changed": 1
+          },
+          "requirement": {
+            "missing_or_changed": 1,
+            "extra_or_changed": 0
+          },
+          "item_need": {
+            "missing_or_changed": 0,
+            "extra_or_changed": 0
+          }
+        }
       },
-      "full_cli_sha": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61",
-      "full_cli_seconds": 20.85056269998313,
-      "full_cli_bytes": 857240,
-      "full_item_sources": 183,
-      "residual_parent_rows": 3,
-      "scope": "First-party independent XML-to-SQL row parity, preserving every AND prerequisite, at least one when OR is present, CN source precedence, unavailable parents, inactive definitions and cycles. Require 3 paired stock/candidate, >=5% plus 2/3 on actual whole-graph closure, complete same outputs, whole-process peak working set/private and full XML check no >3% regression. Unchanged final user-facing codex-items must reproduce entire previous original report at same bytes."
+      "published": "2027-01-02T12:51:15.105654+00:00",
+      "scope": "Only first group/direct first ID of inactive, fully parsed real files. Listed originals retain all their own facts. No change to unknown parents or game rules; original failed-source records kept."
     },
     "M16_normal_genuine_login": {
       "step": "real normal localhost enrollment and admission",
       "started": "2027-01-02T11:52:06.583069+00:00",
-      "last_confirmed": "2027-01-02T12:38:57.781700+00:00",
+      "last_confirmed": "2027-01-02T12:58:42.759253+00:00",
       "complete": false,
       "requested": 50,
-      "registered": 21,
-      "created_and_selected": 21,
-      "connected_simultaneously": 21,
+      "registered": 30,
+      "created_and_selected": 30,
+      "connected_simultaneously": 30,
       "minimum_interval_s": 130,
       "candidate_ref": "1da2437c31a4c34ec32943f9b09cf53e16eec8d5",
       "candidate_jar": "b59d70f8b1e45ac592f0e46a9653fff3053764c5cc916e43c3d79b12f6592bbc",
@@ -270,138 +433,84 @@
       "observed_rounds": 0,
       "scope": "Normal own launcher and isolated loopback game world, one account and selected role at a time, clocks remain live; not mixed 50 users, pet trades or GC acceptance. Do not disclose fixture account values."
     },
-    "M19_M20_HUD": {
-      "stock": "b8d779a4cfb4ba8d1a6d34f01b7fe9f7afe5f7dab51f3f67e0bbd9dd6c1b1ff8",
-      "candidate": "ea0f8a8d4000819f1f65271a27b826a9859835b46b1bee8e11bbe9a2898b4e57",
-      "initial_error": "RuntimeError: existing-v2-candidate returned 1",
-      "first_functional_receipt": "61624fac73ede397f3f0620410cb5aa98d21e5ea859825b6c122da711d2f5cda",
-      "later_diagnostic": {
-        "scope": "New independent fixed functional diagnostics after original candidate normal report failed. Not pooled into original or used for G54/acceptance. No timeouts changed.",
-        "original_failure": "61624fac73ede397f3f0620410cb5aa98d21e5ea859825b6c122da711d2f5cda",
-        "runs": [
-          {
-            "pair": 1,
-            "side": "stock",
-            "exit": 0,
-            "sha": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-          },
-          {
-            "pair": 1,
-            "side": "candidate",
-            "exit": 0,
-            "sha": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-          },
-          {
-            "pair": 2,
-            "side": "candidate",
-            "exit": 0,
-            "sha": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-          },
-          {
-            "pair": 2,
-            "side": "stock",
-            "exit": 0,
-            "sha": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-          },
-          {
-            "pair": 3,
-            "side": "stock",
-            "exit": 0,
-            "sha": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-          },
-          {
-            "pair": 3,
-            "side": "candidate",
-            "exit": 0,
-            "sha": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-          }
-        ],
-        "complete": true,
-        "fixed_geometry_exit": 0,
-        "fixed_geometry_output": "8eed494822e78ac901dee5fdd185262830d183a867472d84710148b1dac6a6df",
-        "source_deployed": false,
-        "formal_edge_20s": 0,
-        "reason": "Original candidate normal loopback report contract failed. Do not silently retry it into a green; no timed/adoption claim."
-      },
-      "policy": "Initial candidate normal owner report returned null instead of lesson 2. Three later A/B functional repeats passed and real frozen 320/640/1280 pixels/layout matched, but those cannot erase the original failure; timed gate not launched and prospective code not deployed."
-    },
-    "CP084_optional_schema_in_separate_receipts": {
-      "original": {
-        "runs": 5,
-        "failure_log_sha": "112af331ddf2fcab1e46715e0707454b1e88581fbb07fb0d67de3bf08cda2f62",
-        "cause": "SQLITE_BUSY opening original scratch; cause not attributed"
-      },
-      "early_copy_guard": "A separate attempt stopped before any trial because original scan left a zero-byte WAL/SHM. Original not erased. Subsequent read-only seed checks permitted a zero-sized WAL, verified exact complete source bytes, and used newly isolated targets.",
-      "new_sha": "86784baf135e702984ba4f0d12c4036d88802a4b838c7596e78190f67fcd6467",
-      "new_three_pair_18_arms_and_historical_3": true,
-      "selected": "B",
-      "outcomes": {
-        "small": {
-          "median": {
-            "A": {
-              "schema_320_ms": 36.3087,
-              "writes_24_ms": 647.61,
-              "reads_48_pairs_ms": 159.3799
-            },
-            "B": {
-              "schema_320_ms": 39.6204,
-              "writes_24_ms": 944.9242,
-              "reads_48_pairs_ms": 235.0196
-            },
-            "C": {
-              "schema_320_ms": 31.0739,
-              "writes_24_ms": 675.9271,
-              "reads_48_pairs_ms": 157.0885
-            }
-          },
-          "schema_gain": 0.2157095839517016,
-          "schema_wins": 2,
-          "ordinary_write_cost": -0.2846758501898883
+    "M19_native_caption": {
+      "source_deployed": false,
+      "unchanged_registered_layouts": {
+        "A": {
+          "original_registered": "pass",
+          "public_sorted_shuffled_descending_shapes": 384,
+          "public_geometry_bytes": 6057976,
+          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
+          "formal_exe_sha": "ebcd417fee15aaaac4e7426ea54ca0589017d8b1a4d098731426990b48d20f36"
         },
-        "world": {
-          "median": {
-            "A": {
-              "schema_320_ms": 59.8912,
-              "writes_24_ms": 2061.4358,
-              "reads_48_pairs_ms": 2003.3509
-            },
-            "B": {
-              "schema_320_ms": 53.0583,
-              "writes_24_ms": 2086.4426,
-              "reads_48_pairs_ms": 1676.2336
-            },
-            "C": {
-              "schema_320_ms": 129.0576,
-              "writes_24_ms": 1572.9079,
-              "reads_48_pairs_ms": 1266.0561
-            }
-          },
-          "schema_gain": -1.4323734458133788,
-          "schema_wins": 0,
-          "ordinary_write_cost": -0.24612932078744942
+        "B": {
+          "original_registered": "pass",
+          "public_sorted_shuffled_descending_shapes": 384,
+          "public_geometry_bytes": 6057976,
+          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
+          "formal_exe_sha": "d0710598ea61d4413e760106b69bb36a0dfa8e818e6b79245e9e367e509c8cb9"
         }
       },
-      "not_shipped": true
+      "boundaries": {
+        "A": {
+          "bytes": 1822464,
+          "sha256": "a41febc5b060ac6b20b3c876a3703512a9f1e3d9be203ec6a3cf5296f8312591"
+        },
+        "B": {
+          "bytes": 1822464,
+          "sha256": "a41febc5b060ac6b20b3c876a3703512a9f1e3d9be203ec6a3cf5296f8312591"
+        }
+      },
+      "seats": {
+        "A": {
+          "occupied_output_sha256": "e3b37910df6442ba074323b36bd6662a1c8e64e3e8bebee926526f853f790674",
+          "bytes": 384024,
+          "per_viewport_grid_bytes": 1560,
+          "exe": "b3debff91207a36c2f37284df50e24735e42e2cdaef9550fc1f686bdb31a1c92"
+        },
+        "B": {
+          "occupied_output_sha256": "e3b37910df6442ba074323b36bd6662a1c8e64e3e8bebee926526f853f790674",
+          "bytes": 384024,
+          "per_viewport_grid_bytes": 544,
+          "exe": "eb52a87aedbd92229ba44bba3938c926ed709cd64f5144e1bea08f3cf3e2e9b0"
+        }
+      },
+      "p95_ns": {
+        "A": 5500.0,
+        "B": 6100.0
+      },
+      "over_15us_spikes_by_24": {
+        "A": 33,
+        "B": 54
+      },
+      "group_wins": 0,
+      "raw_sha256": "a3953c1dda3fd3d3e6bfe31a9167fe17bee8b7ec5aee0a7a4ca6e3007891ea46"
     },
-    "gate_boundaries": "The six startup steps share one connection but individually commit; table/data parity and injected ordinary missing prerequisite do not equal three whole-server default-port cold/warm A/B readiness runs. Those are queued after the independently active fifty-session endurance test. 2,065 of 2,067 reachable quest IDs are structural XML/SQLite proof, not gameplay completion or W07 acceptance. Only 4,125/6/522 from full original W07 last ran. M19, M20, M10, M11, M12, M15, M16 and final Stage 7 not promoted. Original commercial game EXE not touched.",
+    "currently_unresolved_of_five_normally_launched_suites": [
+      "org/jfzr/economy/BankBindAndStatusRegression.java",
+      "org/jfzr/economy/BankTakeItemBoundsRegression.java",
+      "org/jfzr/game/DungeonEntryResourceLimitsRegression.java",
+      "org/jfzr/handler/StageEnterPrevalidationRegression.java"
+    ],
+    "gate_boundaries": "Owned game test helpers only: fourteen original, candidate and final selected-JAR runtime observations; 79 other suites are bytecode-equivalence-only, not runtime passes. Four prior independently failing suites remain red; the original quest-spawn/summon fixture is repaired and separately measured. Normal JAR has no changed production class entries. Broader 13-step startup candidate kept its 13 commit boundaries but first install regressed, rejected. Fifty normal game sessions are separate from mixed game/GC acceptance. The client improves genuine original inactive quest-table decoding, not full W07 coverage. The same registered G19 geometry does not cancel poorer tails. M01–M24 and stage 7 are not all accepted; W07 remains last full 4125/6/522 and no third-party game program was used.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "162a2a88b6eb6b79d6d84258e51c41e373b09e96",
+          "sha": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP086.bundle",
-          "bundle_sha256": "5c5f20edb921b4f4423c6a42d7d025d61df9e16d8a3e50db1617bd41df40bd1f",
-          "remote_readback_at": "2027-01-02T12:22:46.546597+00:00"
+          "bundle": "kritika_zero-CP087.bundle",
+          "bundle_sha256": "db7f8c280810aaf3e9f98e3dc998fb69535afe1e72e159ee137d5a5042b5af86",
+          "remote_readback_at": "2027-01-02T12:41:18.924292+00:00"
         },
         "kritika123": {
-          "sha": "84b1090fb1e7c92760a7d10e100d0658e892094c",
+          "sha": "3709f66702a7dcb6459a5e3950cdf7c31e06950b",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP086.bundle",
-          "bundle_sha256": "8736f3dbc68d11920e488f0d3f8ca4d47265ecf65ee0d8b418a74c88a9f04e6e",
-          "remote_readback_at": "2027-01-02T12:22:46.023479+00:00"
+          "bundle": "kritika123-CP087.bundle",
+          "bundle_sha256": "74cb18e80a90f909a8936c880442b7bf64b6bf5df6cfca9d7b3975890474425a",
+          "remote_readback_at": "2027-01-02T12:41:17.472893+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP087\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP088\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -477,425 +586,453 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP086"
+      "last_fully_verified_parent_checkpoint": "CP087"
     }
   },
   "receipts": {
-    "checkpoints/CP086/kritika123-exact-status.json": {
+    "checkpoints/CP087/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "ebb6201c32ee19aa2f37750a6d1552b2c49e5cf5ec8005cbc579be7f561f21db"
+      "sha256": "f45ba7d0dde4fceb3163a19c21326123e6a836404814cd5a89261dfec18635b6"
     },
-    "checkpoints/CP086/kritika_zero-exact-status.json": {
+    "checkpoints/CP087/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "69023a6589715d18505fc0dbc343063570726fbd860fe9cce55fcb26072f220a"
-    },
-    "cp084-pet-catalog/1-world-C.log": {
-      "bytes": 1572,
-      "sha256": "112af331ddf2fcab1e46715e0707454b1e88581fbb07fb0d67de3bf08cda2f62"
-    },
-    "cp084-pet-catalog/result.json": {
-      "bytes": 7558,
-      "sha256": "9bfa217222223362c023da9950f231d30051ac30259d70fb2b26737aaec51be7"
-    },
-    "cp087-freeze-inputs.json": {
-      "bytes": 1142,
-      "sha256": "7bbeb9b4ff2c5e0683b5e2948e4ab32937ccd2abead549c97a4be9ee3794b26c"
-    },
-    "cp087-hud/candidate-1280-fixed-display.png": {
-      "bytes": 43145,
-      "sha256": "b4e74a991a51c4b04a705677e971d1a0da8c646cb9f241cca70d6d5821097409"
-    },
-    "cp087-hud/candidate-320-fixed-display.png": {
-      "bytes": 26222,
-      "sha256": "c5bce057227866710c70746f0dd69dc845755d94f427734fe02e9666e2683114"
-    },
-    "cp087-hud/candidate-640-fixed-display.png": {
-      "bytes": 33921,
-      "sha256": "16f8cb43b27c53589742b5a29c7605fd6dc07762e9cf168766ecc89199f84393"
-    },
-    "cp087-hud/display-equivalence.json": {
-      "bytes": 2306,
-      "sha256": "8eed494822e78ac901dee5fdd185262830d183a867472d84710148b1dac6a6df"
-    },
-    "cp087-hud/driver.log": {
-      "bytes": 496,
-      "sha256": "c889bb46c758a64cd7747c3e159cef8e69c3cddec1e68a4f79fa38da279795c4"
-    },
-    "cp087-hud/equiv.py": {
-      "bytes": 4793,
-      "sha256": "86f98d8628b533517078d3b094b3d93210ec39ee054c15688423109b72f31a67"
-    },
-    "cp087-hud/existing-v2-candidate.log": {
-      "bytes": 1028,
-      "sha256": "61624fac73ede397f3f0620410cb5aa98d21e5ea859825b6c122da711d2f5cda"
-    },
-    "cp087-hud/existing-v2-stock.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-1-candidate.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-1-stock.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-2-candidate.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-2-stock.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-3-candidate.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-3-stock.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp087-hud/functional-results.json": {
-      "bytes": 1580,
-      "sha256": "03b624045c18d8933b4cfe86d5ed86020b3cf9bb8478fbebb03a539b8077b7dc"
-    },
-    "cp087-hud/inputs.json": {
-      "bytes": 898,
-      "sha256": "0426a4464a94fba80cbf209036c87e70aff1c3cd4f2c766096f68fd42b165023"
-    },
-    "cp087-hud/prepare.py": {
-      "bytes": 3630,
-      "sha256": "9191fd5bd4f695a618c7f4da273e4fbd01e65885f3f3ae9ea184d143ef957377"
-    },
-    "cp087-hud/qualify.py": {
-      "bytes": 1671,
-      "sha256": "d445d245c7cb134fc6ce6a7cf4946b099f48d8c0821a86e42c008815d8c7dcab"
-    },
-    "cp087-hud/result-full.json": {
-      "bytes": 1673,
-      "sha256": "85bff1968bfe9c587096e7fcfc15372378dd3c58254cc398c81039299959a79d"
-    },
-    "cp087-hud/run.py": {
-      "bytes": 4149,
-      "sha256": "e9ec8e22f1270f7bc5365d605aa43566001a1bb1cca46fd773aa2a2014a9de53"
-    },
-    "cp087-hud/stock-1280-fixed-display.png": {
-      "bytes": 43145,
-      "sha256": "b4e74a991a51c4b04a705677e971d1a0da8c646cb9f241cca70d6d5821097409"
-    },
-    "cp087-hud/stock-320-fixed-display.png": {
-      "bytes": 26222,
-      "sha256": "c5bce057227866710c70746f0dd69dc845755d94f427734fe02e9666e2683114"
-    },
-    "cp087-hud/stock-640-fixed-display.png": {
-      "bytes": 33921,
-      "sha256": "16f8cb43b27c53589742b5a29c7605fd6dc07762e9cf168766ecc89199f84393"
+      "sha256": "4d51bd6bb8126dc798540c35933b4e0f669d53367b7876b4389142475228e097"
     },
     "cp087-normal-startup/run.py": {
       "bytes": 8308,
       "sha256": "53104deb8b00f304ccf2f0dfe211110cac27ff1dda87ce6c072acc6176eeba16"
     },
-    "cp087-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "827a738264ecb0a8c63229a3f92041594c63e54c1bbf8c4ef7f67ae8979cf185"
+    "cp088-caption-storage/plan.json": {
+      "bytes": 4025,
+      "sha256": "4846b62229e8d98dcd1e4ce4014fc85e86ee3ed276c4c7ed11fd4c1f2bc48740"
     },
-    "cp087-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "2b169de5b0cb5b0756c71cd70a9fe36418a9e9988e4b7a6ca4c82c28b547c5ff"
+    "cp088-caption-storage/prepare.py": {
+      "bytes": 5533,
+      "sha256": "5a2e5c3541b138a980be73bdc7725bf74bc1c9ad5ba1c7924a4606949ec9f48d"
     },
-    "cp087-player-setup/actual-final-failure.log": {
-      "bytes": 251,
-      "sha256": "99bfa269430f425585e290a7469ff0e883cd5c88e38e1029d2319197ee26d7b9"
+    "cp088-caption-storage/result.json": {
+      "bytes": 28033,
+      "sha256": "a3953c1dda3fd3d3e6bfe31a9167fe17bee8b7ec5aee0a7a4ca6e3007891ea46"
     },
-    "cp087-player-setup/actual-final-trace.log": {
-      "bytes": 163,
-      "sha256": "8d9cc6b3492c117d7f1c2b599e9ea2d48202fcc820972765df707105e05a56f1"
+    "cp088-caption-storage/seats.json": {
+      "bytes": 510,
+      "sha256": "83f4c47b072b261e7b2d0f3d3f0b7787b00f06b9db189d8412a76937d07a459f"
     },
-    "cp087-player-setup/bench.py": {
-      "bytes": 6861,
-      "sha256": "25ae312c60153b842f57b7758b3d528d01038e8a343c07ad9c62d34be853dc4b"
+    "cp088-caption-storage/verify.py": {
+      "bytes": 5545,
+      "sha256": "436435284da805439ac82d79f3922551c8df5620eab270a567171bd67d042c60"
     },
-    "cp087-player-setup/canonical-build.log": {
-      "bytes": 112,
-      "sha256": "d80df90b853aef4deb920725f427f2fb3425e2507d7e212e57eaa0d67476a0fd"
+    "cp088-client-quest-roundtrip/actual-1-A.log": {
+      "bytes": 2381,
+      "sha256": "f5fb4e44741e8453904d4ce3a4f3a8937ec9c485b1d38ffda7e786b386350d1a"
     },
-    "cp087-player-setup/decision.json": {
-      "bytes": 6422,
-      "sha256": "449a22df832a8bff95fc912d1600a7331d7170d9c99b790d4082c30433f76e3f"
+    "cp088-client-quest-roundtrip/actual-1-B.log": {
+      "bytes": 2381,
+      "sha256": "e1f40102b8c95e1244b9394bc20b656b44f6c0c8fb9576c404a9a8e06169ffea"
     },
-    "cp087-player-setup/entry-input-commands-A.log": {
-      "bytes": 154,
-      "sha256": "71c7e8fbd23f8395d8b0e67cd0e3108a55f7673954ff3500f58068562bd8e8c3"
+    "cp088-client-quest-roundtrip/actual-2-A.log": {
+      "bytes": 2380,
+      "sha256": "dddb50da7ddac3b8789547307dabfbf75f73d1519f812f0842071a1d673b1bc7"
     },
-    "cp087-player-setup/entry-input-commands-B.log": {
-      "bytes": 154,
-      "sha256": "71c7e8fbd23f8395d8b0e67cd0e3108a55f7673954ff3500f58068562bd8e8c3"
+    "cp088-client-quest-roundtrip/actual-2-B.log": {
+      "bytes": 2380,
+      "sha256": "4831fdeaf17a562da47506766e43ad112c0cd5f76b230805ab4872e3bdaf3d8f"
     },
-    "cp087-player-setup/entry-suites.json": {
-      "bytes": 2159,
-      "sha256": "988c292c88aa2e8cbf25293ae0897cd5c32c948c7124c2fc77a3d307d2e6d91f"
+    "cp088-client-quest-roundtrip/actual-3-A.log": {
+      "bytes": 2381,
+      "sha256": "29a50fe21e8d531d4e9ff0b311282cced84cc574ab5f3aab7886cec2d666cd64"
     },
-    "cp087-player-setup/entry2-input-commands-A.log": {
-      "bytes": 237,
-      "sha256": "299a9b55532e0350368c9f0000c72f93dc73ba1d02ebba3b4b4c4031e132f294"
+    "cp088-client-quest-roundtrip/actual-3-B.log": {
+      "bytes": 2381,
+      "sha256": "d5240e7990943f6abeb76ac18f0c400bdcb817b6d41d0dc1a00f2cee5ccedbcb"
     },
-    "cp087-player-setup/entry2-input-commands-B.log": {
-      "bytes": 237,
-      "sha256": "51a3a846b43868c5cef6328f90430169aa70a7dfe87a56539b235911b220703f"
+    "cp088-client-quest-roundtrip/bench.py": {
+      "bytes": 2828,
+      "sha256": "107ba7d14804ed7c5f9ac7a258b0d1441b366964bf0cb59c8ba7961fa140efbc"
     },
-    "cp087-player-setup/entry2-stage-arrival-A.log": {
-      "bytes": 22040,
-      "sha256": "2819f37b8eaee7f487d19d5c743ea45a7c91c0ff96d59521fe5ea14826c28018"
+    "cp088-client-quest-roundtrip/decision.json": {
+      "bytes": 1921,
+      "sha256": "5d82e9d124683f8755f900fd65cae6ba607e058539986304e0417f69bf446a65"
     },
-    "cp087-player-setup/entry2-stage-arrival-B.log": {
-      "bytes": 22528,
-      "sha256": "a38d70fffe4706ffb104e36e04b9a59358dc40f14cf4941c5428f65e60bbfb3c"
+    "cp088-client-quest-roundtrip/matrix.json": {
+      "bytes": 29363,
+      "sha256": "e7fcc4d823869622e26a6f17d6c94eb7fb05dc47392acbcd7cdac737ffa4633b"
     },
-    "cp087-player-setup/entry2-status-script-legacy-A.log": {
-      "bytes": 543,
-      "sha256": "e02f45df1f5c9532e5e46a13189d81f2bec072f94bb9343a1a5b4e653da32c4c"
-    },
-    "cp087-player-setup/entry2-status-script-legacy-B.log": {
-      "bytes": 543,
-      "sha256": "5ed50fc8fc5897836aea5cd0192d165a50cb331c33eb8399c1647f8be26756ac"
-    },
-    "cp087-player-setup/entry2-status-script-real-A.log": {
-      "bytes": 535,
-      "sha256": "20c294f7ac2547d730b2f4f1e3a40d3f06784aa663bbf02c60b713bc108401a0"
-    },
-    "cp087-player-setup/entry2-status-script-real-B.log": {
-      "bytes": 535,
-      "sha256": "b092303d8d2282751279d612ca34eb992a93360213758da85bd619f1a0a41489"
-    },
-    "cp087-player-setup/failure-A.log": {
-      "bytes": 251,
-      "sha256": "31b65b9f3e2017c3c658c5f6bfa811da1bebd042c101516d7284d88d9e0c5630"
-    },
-    "cp087-player-setup/failure-B.log": {
-      "bytes": 251,
-      "sha256": "f8d5081be2e230d751a5e464ac611ea3c9fc49c04a1dc43acb5389b1dc3da044"
-    },
-    "cp087-player-setup/finish-release.py": {
-      "bytes": 5473,
-      "sha256": "fb2105be60f1dcc5377296fea6ff69030df9c260a9b4c5f48f33ccc15dcc9ddf"
-    },
-    "cp087-player-setup/plan.json": {
-      "bytes": 1656,
-      "sha256": "d9179569e77ac6d0355bb266e383ca6c7b2754ab17479460b96894e4cadabac5"
-    },
-    "cp087-player-setup/prepare.py": {
-      "bytes": 7713,
-      "sha256": "3d66746a597411012569df51a30d4ea170b90edf3a01d607d8c2d99fc9a59475"
-    },
-    "cp087-player-setup/publish-driver.log": {
-      "bytes": 479,
-      "sha256": "dee63abaad1330cf6a8e06dfe24b7aba188b3c3435f8b084a22080104e3e1cc6"
-    },
-    "cp087-player-setup/publish.py": {
-      "bytes": 5541,
-      "sha256": "de9e3f29d9de89bb2be11c6e4339a61ae878b2d19bb255306d05279f1009547a"
-    },
-    "cp087-player-setup/publish2-driver.log": {
-      "bytes": 771,
-      "sha256": "1305836ef82f0d24e8791302f5ae3db585e7884d77464f05d71c0d289fc78e09"
-    },
-    "cp087-player-setup/publish2.py": {
-      "bytes": 5598,
-      "sha256": "ceb91fc5fdb0a900022e72f3e2fc7ad470797240791e523d4f2bfc7948c9658d"
-    },
-    "cp087-player-setup/result.json": {
-      "bytes": 28995,
-      "sha256": "6e332ed9b784196c82cd05530c0986eda160116c347c7a2491c4f9266294c5eb"
-    },
-    "cp087-player-setup/timed-1-A.log": {
-      "bytes": 2807,
-      "sha256": "e9ff57eb9e0c7660d3373ef4766d837fa8c30487ec3941a04fb6d72945409e4b"
-    },
-    "cp087-player-setup/timed-1-B.log": {
-      "bytes": 169,
-      "sha256": "e87af092ce2c52b054c82e4a395972b97271a99f33fb950c6e289863228b24b0"
-    },
-    "cp087-player-setup/timed-2-A.log": {
-      "bytes": 169,
-      "sha256": "d53920218d4244229becd3a695b12bece982ea7c30e9f4c31435b614ab6d932b"
-    },
-    "cp087-player-setup/timed-2-B.log": {
-      "bytes": 169,
-      "sha256": "17fa42b07f257b72c3951965022345ed5b4cf1621d4963449f9f34c7fa78f2e0"
-    },
-    "cp087-player-setup/timed-3-A.log": {
-      "bytes": 169,
-      "sha256": "9f3011c85139d5a899ccab0efba3f5a0d0020aceb167b42cebb0256c47065f00"
-    },
-    "cp087-player-setup/timed-3-B.log": {
-      "bytes": 169,
-      "sha256": "7ef299903501487324920c4af36bbc1a241f901d81869dd980c90691732112cf"
-    },
-    "cp087-player-setup/trace-A.log": {
-      "bytes": 165,
-      "sha256": "b4782d8b046c3f210b96fc3558a7d91cef11984b2101582df2acbae2bd8926c3"
-    },
-    "cp087-player-setup/trace-B.log": {
-      "bytes": 163,
-      "sha256": "fc2c08af327c82657153f0d41e07b2d8419148a644e056f6886f0c6bd0105782"
-    },
-    "cp087-quest-reach/all-183-and-23.json": {
+    "cp088-client-quest-roundtrip/normal-codex-items.json": {
       "bytes": 857240,
       "sha256": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61"
     },
-    "cp087-quest-reach/bench.py": {
-      "bytes": 2074,
-      "sha256": "381d1bb575f4c1cf6370ba99fb5f4d4b8fd5d889a04a2e18a8498f240870dbde"
-    },
-    "cp087-quest-reach/decision.json": {
-      "bytes": 1837,
-      "sha256": "10347a40b75826e9040397427490c9d46a666700e6db95fa14e7c3d5e87aa5f3"
-    },
-    "cp087-quest-reach/graph-1-A.log": {
-      "bytes": 565,
-      "sha256": "8e3b284cd2a700be4e482684e844188315872953ff5f9cf51f469f07f76c5c8f"
-    },
-    "cp087-quest-reach/graph-1-B.log": {
-      "bytes": 565,
-      "sha256": "f3cae2fb10e330ec5bd9a215cb5cfef5c73fe46cb5b9afc953a6f7b474760ec1"
-    },
-    "cp087-quest-reach/graph-2-A.log": {
-      "bytes": 564,
-      "sha256": "8a2f66b1c97fe9809965c978dc45675f5f5fe5593469c4e0ef74208a7e0fb689"
-    },
-    "cp087-quest-reach/graph-2-B.log": {
-      "bytes": 565,
-      "sha256": "a88f5e4022a98996044705bff54ec1f79165ec200884cb71d791b24cbf791e2f"
-    },
-    "cp087-quest-reach/graph-3-A.log": {
-      "bytes": 565,
-      "sha256": "05b5bd2706edc6f4f51de856a97f9f80821e0873b078a756b774acd1c51ace91"
-    },
-    "cp087-quest-reach/graph-3-B.log": {
-      "bytes": 565,
-      "sha256": "fa2c59ffa30daf8cdd0d5d52206790b05e5772f532974702e16447cf8f6eb174"
-    },
-    "cp087-quest-reach/matrix.json": {
-      "bytes": 5763,
-      "sha256": "93a8ef50e5841d2fae14accdb7dcdd95664db62afa0f7972b8aa2f04b60e9e11"
-    },
-    "cp087-quest-reach/plan.json": {
-      "bytes": 3140,
-      "sha256": "5d94bbf3ab7fe9ecfc90bedaec54c65635779fa564b6fe872697353afa1eea4b"
-    },
-    "cp087-quest-reach/prepare.py": {
-      "bytes": 5656,
-      "sha256": "de052cc7fb10556975525c04293b2e0ae519b2da59651ece7a288fddbc1a8ff9"
-    },
-    "cp087-quest-reach/registered-codex-items.log": {
+    "cp088-client-quest-roundtrip/normal-codex-items.log": {
       "bytes": 1104,
       "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp087-quest-reach/stock_oracle.py": {
-      "bytes": 280,
-      "sha256": "50c0fa62e89d514f4077eae5e7ffc8fc11c5318dbc5b3d24c1bff629bef01f8e"
+    "cp088-client-quest-roundtrip/normal-quest-proof.log": {
+      "bytes": 1155,
+      "sha256": "396af3778c8f3023f48ff33f33556160efcc67d9216b1858bba5399cf5bc5228"
     },
-    "cp087-schema-resume/driver.log": {
-      "bytes": 546,
-      "sha256": "a5978889f167447bd7b954a9ed26a879170e4532be1b1b064b1e98585b273e36"
+    "cp088-client-quest-roundtrip/prepare.py": {
+      "bytes": 6010,
+      "sha256": "71798c71caeaac01b8b67cfeb4b2bbca51d5228a994e3932afb56dfc85113d28"
     },
-    "cp087-schema-resume/run.py": {
-      "bytes": 4637,
-      "sha256": "b96ca7b3a1510e5f1358a003579124b7fbae02644e692ead5ae74301c06d4dd5"
+    "cp088-client-quest-roundtrip/proof-record.json": {
+      "bytes": 1453,
+      "sha256": "f158dd73c169bd324c119ffa9f7c541b16b0dd2c322dc399fd9420ec903d0e55"
     },
-    "cp087-schema-retry/1-small-A.log": {
-      "bytes": 357,
-      "sha256": "3725f8c20e455f8bbdfe1015526e9e3dc4e0b0495f2e031ccf2d0905df59a515"
+    "cp088-freeze-inputs.json": {
+      "bytes": 1143,
+      "sha256": "570bbaa9beb596f486de5b9da11924076bc402d70617d888c0e13c88b2897cb3"
     },
-    "cp087-schema-retry/1-small-B.log": {
-      "bytes": 357,
-      "sha256": "1fa29262191e74896bf0ef9197dc4ed66d2ce846b8089476f2f4b18aaf1e8694"
+    "cp088-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "c30f3f044886d01df34bad55046f3b1ee17f42719c3516be38f7a3d2f36530c8"
     },
-    "cp087-schema-retry/1-small-C.log": {
-      "bytes": 357,
-      "sha256": "4716d0017ad7fc462aea4d08e05da36b35bac6242ddc04f758dcdcc242c49e13"
+    "cp088-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "441e7ebff74722b5d167ce32702fd33c910d11b81a8b7ea90c707adc72c848fb"
     },
-    "cp087-schema-retry/1-world-A.log": {
-      "bytes": 360,
-      "sha256": "1a7fa8ed2dd8dc8c7e654337f0462c1f41f8ba57f0f77430a71e5a05f0e236f9"
+    "cp088-player-suites/CompareMethods.java": {
+      "bytes": 2918,
+      "sha256": "dfb9ea2c4bf28d4b810947024eb53270703eba3a8ed9acc5a552f10f20e0db15"
     },
-    "cp087-schema-retry/1-world-B.log": {
-      "bytes": 359,
-      "sha256": "6edd58f1921f7b3daa97d938760d52c5dc043371a266ec5e83a9ef191483d062"
+    "cp088-player-suites/OwnedTestInventory.java": {
+      "bytes": 2342,
+      "sha256": "3190064d5edeeeff663287a5da8baa6bb4d0a1b891b07ec9f2db128b42f2ebca"
     },
-    "cp087-schema-retry/1-world-C.log": {
-      "bytes": 2987,
-      "sha256": "e04d1036f0d82085f478f2949dab6b0c4bbc8844089417f168845fc3b28f3b09"
+    "cp088-player-suites/ShareChecks.java": {
+      "bytes": 5137,
+      "sha256": "1592df80ec0543cd90203afc388fa2e608bfb26c649216c875e52b0448776f48"
     },
-    "cp087-schema-retry/2-small-A.log": {
-      "bytes": 357,
-      "sha256": "9e4d47cb755acc4b6d7a85c31e8664609c7c6b4bad03113b5d4e6c9cb6a35136"
+    "cp088-player-suites/all-class-instructions.log": {
+      "bytes": 12523,
+      "sha256": "54d34ad141c718ba6875e5edb76ec4fa9c681f852c68e64ffe25e80b73d9f0b2"
     },
-    "cp087-schema-retry/2-small-B.log": {
-      "bytes": 357,
-      "sha256": "147b8c10b1af179ca4cbb7e43ed900702ae3d27fe3c8255c022385cf99af1433"
+    "cp088-player-suites/compile-real-tests-A.log": {
+      "bytes": 635,
+      "sha256": "d0dbee5a97c56a004d4f5cd40a9bf1c981007845c476f404b2430726d45d9d08"
     },
-    "cp087-schema-retry/2-small-C.log": {
-      "bytes": 358,
-      "sha256": "3fa077855c7e2fa2fad94397b13995371c2fa1e5b009c2c44e4abf381156adf2"
+    "cp088-player-suites/compile-real-tests-B.log": {
+      "bytes": 649,
+      "sha256": "66960703b62c6c8ea659331e9a090011692a289da0e3f1954739d290661d7472"
     },
-    "cp087-schema-retry/2-world-A.log": {
-      "bytes": 2988,
-      "sha256": "875e7814cc21f9479445706e3e5ecd01e07cac87921b3ed2dc9ffbff3611f923"
+    "cp088-player-suites/matrix.json": {
+      "bytes": 66196,
+      "sha256": "597586133d27e6c7d58c5d14fedd779794f697af524d3aff9383dd6969c9fd1b"
     },
-    "cp087-schema-retry/2-world-B.log": {
-      "bytes": 359,
-      "sha256": "90b9dd47e73f3b98ceab480cce6c83dd5f26495b96f6ec0658f171f89477a659"
+    "cp088-player-suites/prepare.py": {
+      "bytes": 6689,
+      "sha256": "b24944c355fc2a650c9a49d48e38b006d9ef0b40b06987fbd035f04e0a04382f"
     },
-    "cp087-schema-retry/2-world-C.log": {
-      "bytes": 360,
-      "sha256": "90bebd11d837395b609dfd5feb2eb06549e9f343a9d9e859dc6eb2fbc3711853"
+    "cp088-player-suites/run-GuildCompetitionAndRankRegression-A.log": {
+      "bytes": 4992,
+      "sha256": "c6d53aa4f9e56af30e559a13f5cc8d690ec42262b6c272f456af5c21d04b9f84"
     },
-    "cp087-schema-retry/3-small-A.log": {
-      "bytes": 357,
-      "sha256": "fda2869e82b25ff3308905c0d9e3aba9a27c23b8e5a51839061e3ae97f006f1b"
+    "cp088-player-suites/run-GuildCompetitionAndRankRegression-B.log": {
+      "bytes": 4992,
+      "sha256": "fa948930b11028e6d419dd3dfa5c362a03276a957d4b712952b172eed2f30f54"
     },
-    "cp087-schema-retry/3-small-B.log": {
-      "bytes": 357,
-      "sha256": "b13be7623bfab62c526e961d184e48a3bb3d3c8e4230d3b8c2d6a5300b957435"
+    "cp088-player-suites/run-InventorySerialAllocationRegression-A.log": {
+      "bytes": 3985,
+      "sha256": "cb47a7572e136d346146d6c501e08d862fc7f2cdb6bef4a03264428d23fa0ed8"
     },
-    "cp087-schema-retry/3-small-C.log": {
-      "bytes": 357,
-      "sha256": "a67347ddf865d7db78f43148aab181e379b4d4bd7b786ef9239f1f81b76a689f"
+    "cp088-player-suites/run-InventorySerialAllocationRegression-B.log": {
+      "bytes": 3986,
+      "sha256": "d4c010ece80faf92dd87959faeba8366687e1631f87a180144d2646503a7ea43"
     },
-    "cp087-schema-retry/3-world-A.log": {
-      "bytes": 359,
-      "sha256": "234e83c51abe62106f63e437a3f70b230f6b6258e8afadd5e3bb3627a187eef9"
+    "cp088-player-suites/run-LevelRewardMinLevelRegression-A.log": {
+      "bytes": 319,
+      "sha256": "51621a1527e6e686644b31cb458856c993b3d1ced55856e397f9f158d372ad60"
     },
-    "cp087-schema-retry/3-world-B.log": {
-      "bytes": 358,
-      "sha256": "67ed4992b76d4bdde78eee2d3c5f9c379e085c72aeb152bab57c65dafaf61048"
+    "cp088-player-suites/run-LevelRewardMinLevelRegression-B.log": {
+      "bytes": 320,
+      "sha256": "a94355a3d0702359d0aa7d34ec4c3be1d92c1b20d7d024e478dcd9144f83c7b9"
     },
-    "cp087-schema-retry/3-world-C.log": {
-      "bytes": 359,
-      "sha256": "27092a727727bdf34369f40f81eafa463f44b156fe7255768bc549ffcb23521b"
+    "cp088-player-suites/run-Loop15CombatPowerAndBoundsRegression-A.log": {
+      "bytes": 3380,
+      "sha256": "b4295da96cb420552aa3eb347d88c22e873fe14c97e9def8a8bb1d5045ce167b"
     },
-    "cp087-schema-retry/historical-A.log": {
-      "bytes": 215,
-      "sha256": "fb643914108a5753587cc5497ae53742aa7f5635216c1b76b75f72fcaa7f23aa"
+    "cp088-player-suites/run-Loop15CombatPowerAndBoundsRegression-B.log": {
+      "bytes": 3377,
+      "sha256": "f14e791dee2466084832616429a4e59d7b749e398aef8c1cdee5301f86b40c40"
     },
-    "cp087-schema-retry/historical-B.log": {
-      "bytes": 215,
-      "sha256": "aa04755d680dc1e6e252db3f0bd55ecc03112816e44460a3dd97f94ef802dabb"
+    "cp088-player-suites/run-MonsterDropConditionRegression-A.log": {
+      "bytes": 1255,
+      "sha256": "e95e08d0c9bb9b80a304dc0fae7558931fea631af0db36e0f7c3d38b0ab5ff2a"
     },
-    "cp087-schema-retry/historical-C.log": {
-      "bytes": 215,
-      "sha256": "b2763c8b099a073fb1ad09ad9449e6b0f1e7b77923d7c08b15274ab3c8613b70"
+    "cp088-player-suites/run-MonsterDropConditionRegression-B.log": {
+      "bytes": 1255,
+      "sha256": "3cb0b108056d2a1985aa602a43b3e9a8dfd4a4fcea84bf613cc5ff11ff491122"
     },
-    "cp087-schema-retry/result.json": {
-      "bytes": 23671,
-      "sha256": "86784baf135e702984ba4f0d12c4036d88802a4b838c7596e78190f67fcd6467"
+    "cp088-player-suites/run-MonsterNamedNpcAndSdbGoldRegression-A.log": {
+      "bytes": 1444,
+      "sha256": "f2a36c04055317415ee23f06ec0f5f7584a47a6d743f3c2ee2cb1fe1c5b09328"
     },
-    "cp087-schema-retry/run.py": {
-      "bytes": 4971,
-      "sha256": "b1374b0add4e535d4f604ce18d0e2cad68434965dbbecddbc5d5a674c27ae997"
+    "cp088-player-suites/run-MonsterNamedNpcAndSdbGoldRegression-B.log": {
+      "bytes": 1444,
+      "sha256": "4f2d09ab00b3ec60f567c08ab69d4935dde686542b93b1e0b6ef644e694b18a8"
+    },
+    "cp088-player-suites/run-PromotionQuickSlotAndSkillSyncRegression-A.log": {
+      "bytes": 457,
+      "sha256": "0bf645365739874d8e2cda7c1f70dfb146a1d852b7c479cfe591693284ef780e"
+    },
+    "cp088-player-suites/run-PromotionQuickSlotAndSkillSyncRegression-B.log": {
+      "bytes": 456,
+      "sha256": "bfcd8f2be44b32e50e1b831cf7272b3ce231c26be20044ad3f1b0789c9bcac91"
+    },
+    "cp088-player-suites/run-PromotionRewardDeliveryRegression-A.log": {
+      "bytes": 1101,
+      "sha256": "0d853d72e4e72cf0302fb4672b60a1e2d94ed067183ebfed4efd45086821d4f2"
+    },
+    "cp088-player-suites/run-PromotionRewardDeliveryRegression-B.log": {
+      "bytes": 1101,
+      "sha256": "f9daeb4b86181a73296ab84159c0d1f64b8d9128b2ff6f52f1119246c9f40e11"
+    },
+    "cp088-player-suites/run-QuestAbandonAcceptItemRegression-A.log": {
+      "bytes": 323,
+      "sha256": "52f5e159bc3ad8d6cac1f10a9e190c7ca429e569b9c229ab217d5ef5ef53818d"
+    },
+    "cp088-player-suites/run-QuestAbandonAcceptItemRegression-B.log": {
+      "bytes": 324,
+      "sha256": "46ea167f67f252b10b06020439cd820b723f26f903725ec4a66cd30af8798f2a"
+    },
+    "cp088-player-suites/run-QuestBatchCompleteClassCheckRegression-A.log": {
+      "bytes": 334,
+      "sha256": "b12b40e5a10fd83d9296b38d965caac51eabe17d4dbb714637b36f185bbec3ee"
+    },
+    "cp088-player-suites/run-QuestBatchCompleteClassCheckRegression-B.log": {
+      "bytes": 333,
+      "sha256": "125f355df4edf1bd40fc131e115d4a1252220df00358f3d8b99e361081596310"
+    },
+    "cp088-player-suites/run-QuestBlankApprovedStagesRegression-A.log": {
+      "bytes": 325,
+      "sha256": "ef55f0dfd95b9a3f1fd99a880a056cd04aa2cca3728694a43a87eb7724c8b683"
+    },
+    "cp088-player-suites/run-QuestBlankApprovedStagesRegression-B.log": {
+      "bytes": 325,
+      "sha256": "5c04194115a0938c89bfcd7b8c618bbc01216a1c4d0ce7b37acffaeb8c919bec"
+    },
+    "cp088-player-suites/run-QuestSelectableRewardRegression-A.log": {
+      "bytes": 319,
+      "sha256": "97ae6bca63f053d15ac795d339483a833ba6340540a8356f4c01786bce0d6dda"
+    },
+    "cp088-player-suites/run-QuestSelectableRewardRegression-B.log": {
+      "bytes": 320,
+      "sha256": "6c36827258e73e47a39670f63bbb9bbd3e2899f8092be7c8e69c864db365c77c"
+    },
+    "cp088-player-suites/run-SkillCooldownPersistenceRegression-A.log": {
+      "bytes": 1398,
+      "sha256": "aba9c9d188c877690cc4110f0dcfe94f3ea078fee8dabb5daf39f2662a0e1786"
+    },
+    "cp088-player-suites/run-SkillCooldownPersistenceRegression-B.log": {
+      "bytes": 1398,
+      "sha256": "41e8341bc19e6bdb38868c522d2a832755b74c48e2541e546a71eabf6c14b957"
+    },
+    "cp088-player-suites/run-StageSettlementMultiBossRegression-A.log": {
+      "bytes": 2821,
+      "sha256": "c8b96585e39750103bbf860fd29f406dad09f6f0cd961ba8f641ad16cc051c38"
+    },
+    "cp088-player-suites/run-StageSettlementMultiBossRegression-B.log": {
+      "bytes": 2821,
+      "sha256": "49ec3aca6f93a2337ccd8ca922c24c1fee55ac148aef788c63b936fd58daa390"
+    },
+    "cp088-player-suites/transform.log": {
+      "bytes": 10979,
+      "sha256": "b0fb3287efb740359e769902619cb8de6937ca1450c91971d6dae142b6a6e4d6"
+    },
+    "cp088-quest-spawn-fixture/decision.json": {
+      "bytes": 2535,
+      "sha256": "11717639e786c05f2253466246d1812c7e9f8c60f9e09eca1c207785786a8147"
+    },
+    "cp088-quest-spawn-fixture/normal-1-A.log": {
+      "bytes": 1623,
+      "sha256": "ad628fa67378ffb50363860abc36abe126035defda6c19b23b2523fe2754252c"
+    },
+    "cp088-quest-spawn-fixture/normal-1-B.log": {
+      "bytes": 2606,
+      "sha256": "8381d613900e1fcf89f8966f1a57bb2b8424fa9e1056f9115e74ebae37a987c7"
+    },
+    "cp088-quest-spawn-fixture/normal-2-A.log": {
+      "bytes": 1623,
+      "sha256": "f5637c7363de7bde67cb499ead81f3512e85d9ad5d118787cf22a165ba20ed69"
+    },
+    "cp088-quest-spawn-fixture/normal-2-B.log": {
+      "bytes": 2604,
+      "sha256": "1e59d43fa555c5d92c9c5906e1cec0a4c2f22ef54d48d21b07fea9630765bab2"
+    },
+    "cp088-quest-spawn-fixture/normal-3-A.log": {
+      "bytes": 1622,
+      "sha256": "2539d6d1aaf8a7d3a14057484a75ce558e2df608f8b6121e181c4d40e9ed0863"
+    },
+    "cp088-quest-spawn-fixture/normal-3-B.log": {
+      "bytes": 2606,
+      "sha256": "9ed45c0be429c304452865e4db08c6ac8dbf351a2089d1c1a7cba6ef1187b71e"
+    },
+    "cp088-quest-spawn-fixture/normal-working-tree-resource-root.log": {
+      "bytes": 2654,
+      "sha256": "60ecd053e0e5532966515530e1f45e48185b078b768052ed385501e2a3dff691"
+    },
+    "cp088-quest-spawn-fixture/old-migration-with-fixture-order-fixed.log": {
+      "bytes": 1615,
+      "sha256": "a7ca3c43abd61ca141f9ea5bed51ab893360eaeb2588d7fad99998f70af13777"
+    },
+    "cp088-quest-spawn-fixture/probe.py": {
+      "bytes": 1183,
+      "sha256": "0e0ba4cdfb1f8e38af84955ea7f1ee6e0d2c36bd170a91cf6ac2362b7151965b"
+    },
+    "cp088-quest-spawn-fixture/qualification.json": {
+      "bytes": 1861,
+      "sha256": "281acca205cd7eac7e6a004b0256a4d52ee4d4699430ec831539b1215f8c357a"
+    },
+    "cp088-quest-spawn-fixture/result.json": {
+      "bytes": 191,
+      "sha256": "a5897c6d9d33f277a15736f1816da53c183dbd6c5c9787d2c337831447e7dca5"
+    },
+    "cp088-quest-spawn-fixture/select.py": {
+      "bytes": 4503,
+      "sha256": "d2ca638beeb2e59d01c08a577d388887120b0681115840bc1d3bd60624b11563"
+    },
+    "cp088-whole-player-setup/actual-GuildCompetitionAndRankRegression.log": {
+      "bytes": 5004,
+      "sha256": "1aec2581d35e3172acd5c1cb2cf78b202cb0b9d2f912d8f3af659a68efcc19ad"
+    },
+    "cp088-whole-player-setup/actual-InventorySerialAllocationRegression.log": {
+      "bytes": 4015,
+      "sha256": "0d844c8acb22be0ad92dcbf1adc9580fd906a99c5acfec56735dad0dc64354e8"
+    },
+    "cp088-whole-player-setup/actual-LevelRewardMinLevelRegression.log": {
+      "bytes": 322,
+      "sha256": "65dbbd8c29e308be2e099866243cfb64aa3781971b4032b0129aa4ad164753a1"
+    },
+    "cp088-whole-player-setup/actual-Loop15CombatPowerAndBoundsRegression.log": {
+      "bytes": 3389,
+      "sha256": "fd7183a233e2f8741861f651b8818c2c0b0c0426230abf55488a76aa6351a87e"
+    },
+    "cp088-whole-player-setup/actual-MonsterDropConditionRegression.log": {
+      "bytes": 1267,
+      "sha256": "684fb8065e5eb3021bc0d92c8e0409f0f8b195e54cdadc249e8ae53adac1318e"
+    },
+    "cp088-whole-player-setup/actual-MonsterNamedNpcAndSdbGoldRegression.log": {
+      "bytes": 1460,
+      "sha256": "3a3f59375492f35852d54c72f3714f22421286b8e9c9052ec705bbab17f15dbd"
+    },
+    "cp088-whole-player-setup/actual-PromotionQuickSlotAndSkillSyncRegression.log": {
+      "bytes": 458,
+      "sha256": "23049d028a41b1081029ef8afdd31e473c6dac524a2605ab7e0e9bf5889fd503"
+    },
+    "cp088-whole-player-setup/actual-PromotionRewardDeliveryRegression.log": {
+      "bytes": 1103,
+      "sha256": "2b7ee83e9e40e710a1d07b75a42660d3b168dffc4453fcf937845452658cc61a"
+    },
+    "cp088-whole-player-setup/actual-QuestAbandonAcceptItemRegression.log": {
+      "bytes": 327,
+      "sha256": "3b60497edd3ed161cad15ff158d52bcf11e19802c59b08273042202804456cc3"
+    },
+    "cp088-whole-player-setup/actual-QuestBatchCompleteClassCheckRegression.log": {
+      "bytes": 336,
+      "sha256": "9d5355a95156cb926a346308518506f09142f916c1f1cafa6fc63dfab7c7cc6d"
+    },
+    "cp088-whole-player-setup/actual-QuestBlankApprovedStagesRegression.log": {
+      "bytes": 328,
+      "sha256": "ee21d73e6bc32854da0381ceb6068ce78267467c603e85051e469af27254769b"
+    },
+    "cp088-whole-player-setup/actual-QuestSelectableRewardRegression.log": {
+      "bytes": 322,
+      "sha256": "cddfe458f16e2592d078a575f40118d275226697c3b702aad8a05af4c125d9b5"
+    },
+    "cp088-whole-player-setup/actual-SkillCooldownPersistenceRegression.log": {
+      "bytes": 1401,
+      "sha256": "82cb6497dff88e613b5e2002010b1b7cbeff6318d20bb74617dc84f225cc3cf1"
+    },
+    "cp088-whole-player-setup/actual-StageSettlementMultiBossRegression.log": {
+      "bytes": 2821,
+      "sha256": "ad6b1a65e781f2f27b8ed0258c6fd8881fa3ea637b0a7830f33b3a68a0df66c7"
+    },
+    "cp088-whole-player-setup/actual-cases.json": {
+      "bytes": 2418,
+      "sha256": "572df031d765ad35d0a249d1946ab360cc899358d447f6231aee473d46b0f6eb"
+    },
+    "cp088-whole-player-setup/actual-normalized-bytecode.log": {
+      "bytes": 11874,
+      "sha256": "b0410e21ede60375e662119b91fb28bba5a7ffdc83368060e2d9fe68c6d55529"
+    },
+    "cp088-whole-player-setup/bench.py": {
+      "bytes": 7060,
+      "sha256": "0b37a59563f87ac785f71331b6c00ae7d615eaa6f65fd8280e9e6f5b1135f660"
+    },
+    "cp088-whole-player-setup/canonical-game-regressions-javac.log": {
+      "bytes": 635,
+      "sha256": "986ca9edc4336e2636500d8d027f30d26241ee8f08f8747bd1afde1fb38920a7"
+    },
+    "cp088-whole-player-setup/canonical-jdk21.log": {
+      "bytes": 118,
+      "sha256": "b42714577b468fec6fd1324b09013508c2ca6545709fdad0862ffb050a7c43b5"
+    },
+    "cp088-whole-player-setup/decision.json": {
+      "bytes": 20422,
+      "sha256": "bc221319671a685b06b23a4caf1eb1c0517bf84af4277295207bad8ba06dd70c"
+    },
+    "cp088-whole-player-setup/failure-A.log": {
+      "bytes": 257,
+      "sha256": "dbdc152f589baeb9a09b1d7b21f568bbbee995f568c0ba3a0f12f263d3aa42e3"
+    },
+    "cp088-whole-player-setup/failure-B.log": {
+      "bytes": 257,
+      "sha256": "9db3a3de7aacadb637322d1d6fdba4cbd55f5d7dcf0ecb1e255745a06c59adf7"
+    },
+    "cp088-whole-player-setup/final-real-13-stop-at-9.log": {
+      "bytes": 257,
+      "sha256": "c6f637db57d7391fa72beb0e272486e2f5c4dd58b46336b017fcfa318a1fc89b"
+    },
+    "cp088-whole-player-setup/final-real-13.log": {
+      "bytes": 171,
+      "sha256": "eccbb3d663c9bbc39e47a5ce35a74429b005808eefe28c48b60f39d2ee2ea32e"
+    },
+    "cp088-whole-player-setup/plan.json": {
+      "bytes": 1870,
+      "sha256": "293ab668bc9e43a72be6f75451d259395df4bc0eda6ea6e3b0d4c6f64ca45ada"
+    },
+    "cp088-whole-player-setup/prepare.py": {
+      "bytes": 8272,
+      "sha256": "2bdb335933e5388c147225cbcc7b125c15810b3597943f68a42ec4457ab25ea0"
+    },
+    "cp088-whole-player-setup/publish.py": {
+      "bytes": 6980,
+      "sha256": "03668d67c8629c52d1e69ee7f2883931d59f06916a309415ed7f52a15ebe5b2c"
+    },
+    "cp088-whole-player-setup/result.json": {
+      "bytes": 69717,
+      "sha256": "8b6063ac04d55be26580595d9dc50a8b9f904a3c38e6c724d3453aa710f72203"
+    },
+    "cp088-whole-player-setup/timed-1-A.log": {
+      "bytes": 176,
+      "sha256": "6888f7b0348eb6ac4ec89d9d6724728b6592a89413dfe39d95dcb2970ddf472b"
+    },
+    "cp088-whole-player-setup/timed-1-B.log": {
+      "bytes": 175,
+      "sha256": "c2a45520e35d6daa9ab3ceb49fac7b9b818a1b430692c4da9d652d9e410753f4"
+    },
+    "cp088-whole-player-setup/timed-2-A.log": {
+      "bytes": 175,
+      "sha256": "fecd55fca77136b533b8f0dc7fd2b2a7ed2d30f668e0cdabeb8ca195694cd5e2"
+    },
+    "cp088-whole-player-setup/timed-2-B.log": {
+      "bytes": 175,
+      "sha256": "4c8044dc09918bb3cd8aebb9bf377b8b668fe3f61188221f2eac87cce42308f1"
+    },
+    "cp088-whole-player-setup/timed-3-A.log": {
+      "bytes": 175,
+      "sha256": "fd6be252b27bdc9f7c95cec56e9503718cfbc6152f3f4ea1fc07cb8d0cf312f4"
+    },
+    "cp088-whole-player-setup/timed-3-B.log": {
+      "bytes": 175,
+      "sha256": "7c4276d04fb7a03045be0078c7fc640daa6b149bf9b372cfb69407436c589c9f"
+    },
+    "cp088-whole-player-setup/trace-A.log": {
+      "bytes": 170,
+      "sha256": "54847f6eedc613aef1fc37ebba2234918c3787332239a803d348986079f58f48"
+    },
+    "cp088-whole-player-setup/trace-B.log": {
+      "bytes": 171,
+      "sha256": "7a67dbaf245ad44b550606de2e07b300b14c9be8454c626d12aa97866e77af8c"
     }
   }
 }

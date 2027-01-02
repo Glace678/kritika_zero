@@ -4,6 +4,7 @@
 // 【复核】不打开真实玩家库，不监听网络，不启动原版客户端。
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -23,12 +24,6 @@ public final class OrdinaryNpcVitalPresentationRegression {
   private static final String NPC = "CP344OwnedNpcVitalFixture";
   private static final long MAXIMUM = 1_000_008L;
   private static final long OLD_MAXIMUM = 1_000_017_000_136L;
-
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static void fixture(GameContext context) throws Exception {
     try (Connection connection = context.database().open();

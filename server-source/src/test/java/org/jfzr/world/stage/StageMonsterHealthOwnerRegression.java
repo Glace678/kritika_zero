@@ -6,6 +6,7 @@
 
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -35,20 +36,14 @@ public final class StageMonsterHealthOwnerRegression {
   private static final WaveSpawner.WaveNpc NPC = new WaveSpawner.WaveNpc(
       "AuthoredStageObserver", 1, 2, 0, 0, 1, 1, "", 1, 1, 1, 620);
 
-  private static void need(boolean yes, String message) {
-    if (!yes) {
-      throw new AssertionError(message);
-    }
-  }
-
   private static int emit(Session owner, int expected) {
     var room = owner.stageRoom();
     var combat = room.combat();
     int serial = combat.nextWaveSerial();
-    need(serial == expected, "namespace replay or discontinuity");
+    require(serial == expected, "namespace replay or discontinuity");
     byte[] payload = WaveSpawner.buildCreateNpc(NPC, serial, PLAYER);
     combat.noteFrame(owner, 1, 0x6D54, payload);
-    need(NPC.npcId.equals(owner.questNpcId(serial)), "body did not enter the actual stage registry");
+    require(NPC.npcId.equals(owner.questNpcId(serial)), "body did not enter the actual stage registry");
     combat.noteWaveSerial(serial);
     combat.noteWaveSerial(serial);
     owner.channel().writeAndFlush(new Packet(0x6D54, payload));
@@ -100,38 +95,38 @@ public final class StageMonsterHealthOwnerRegression {
     int first = emit(owner, START + 1);
     int second = emit(owner, START + 2);
     owner.channel().writeAndFlush(StageWaveProtocol.success(HEADER));
-    need(combat.waveSpawnedCount() == 2, "same serial counted twice");
-    need(combat.sectorAliveCount() == 2, "author-defined hostile NPCs were not registered");
-    need(combat.monsterMaxHp(first) == 620 && combat.monsterHp(first) == -1, "spawn baseline changed");
+    require(combat.waveSpawnedCount() == 2, "same serial counted twice");
+    require(combat.sectorAliveCount() == 2, "author-defined hostile NPCs were not registered");
+    require(combat.monsterMaxHp(first) == 620 && combat.monsterHp(first) == -1, "spawn baseline changed");
     owner.combatMonsterHp(first, 513.25);
     owner.combatMonsterHp(second, 111.);
-    need(combat.monsterMaxHp(first) == 620 && combat.monsterHp(first) == 513.25,
+    require(combat.monsterMaxHp(first) == 620 && combat.monsterHp(first) == 513.25,
         "active health contaminated maximum");
     owner.resetQuestActors();
-    need(combat.monsterMaxHp(first) == 620 && combat.monsterHp(first) == -1
+    require(combat.monsterMaxHp(first) == 620 && combat.monsterHp(first) == -1
         && combat.monsterMaxHp(second) == 620 && combat.monsterHp(second) == -1,
         "character actor reset wiped maximum or retained damage");
     owner.questNpc(first, NPC.npcId);
     owner.questNpc(second, NPC.npcId);
     owner.combatMonsterHp(first, 0.);
     owner.combatMonsterHp(second, 0.);
-    need(!combat.onMonsterDeath(owner, first), "sector cleared before second actor died");
-    need(combat.onMonsterDeath(owner, second), "genuine ordinary sector did not clear");
-    need(owner.clearedSectors().contains("AuthoredStage/Sector01"), "sector clear not routed into Session");
-    need(combat.waveSpawnedCount() == 2, "death incorrectly reset cumulative wave serials");
-    need(combat.monsterSerials().containsKey(second), "death removed sibling");
+    require(!combat.onMonsterDeath(owner, first), "sector cleared before second actor died");
+    require(combat.onMonsterDeath(owner, second), "genuine ordinary sector did not clear");
+    require(owner.clearedSectors().contains("AuthoredStage/Sector01"), "sector clear not routed into Session");
+    require(combat.waveSpawnedCount() == 2, "death incorrectly reset cumulative wave serials");
+    require(combat.monsterSerials().containsKey(second), "death removed sibling");
   }
 
   private static void observerRoute(Session owner, Channel observer, boolean guarded) {
     observer.eventLoop().submit(() -> {
-      need(!owner.channel().eventLoop().inEventLoop(), "fake same thread");
+      require(!owner.channel().eventLoop().inEventLoop(), "fake same thread");
       var combat = owner.stageRoom().combat();
-      need(combat.waveSpawnedCount() == 2, "published observer count is stale");
-      need(combat.monsterMaxHp(START + 1) == 620 && combat.monsterHp(START + 1) == 0,
+      require(combat.waveSpawnedCount() == 2, "published observer count is stale");
+      require(combat.monsterMaxHp(START + 1) == 620 && combat.monsterHp(START + 1) == 0,
           "observer did not see authoritative final health");
       if (guarded) {
         if (rejectMutation(owner)) {
-          need(combat.monsterHp(START + 1) == 0, "rejected mutation changed observed health");
+          require(combat.monsterHp(START + 1) == 0, "rejected mutation changed observed health");
         } else {
           throw new AssertionError("off-owner HP mutation was not rejected");
         }
@@ -154,7 +149,7 @@ public final class StageMonsterHealthOwnerRegression {
     owner.questNpc(serial, NPC.npcId);
     byte[] payload = org.jfzr.protocol.StageCombatState.buildCreatePopInfoNpc(7, serial, PLAYER, 300, 880);
     combat.noteFrame(owner, 2, 0xF704, payload);
-    need(combat.monsterMaxHp(serial) == 880 && combat.monsterHp(serial) == -1,
+    require(combat.monsterMaxHp(serial) == 880 && combat.monsterHp(serial) == -1,
         "real base-pop max or absent current changed");
   }
 
@@ -162,16 +157,16 @@ public final class StageMonsterHealthOwnerRegression {
     owner.channel().eventLoop().submit(() -> {
       var old = owner.stageRoom();
       old.combat().setCurrentSector(owner, "Sector02");
-      need(old.combat().waveSpawnedCount() == 0, "same room sector failed to clear its count");
-      need(old.combat().monsterMaxHp(START + 1) == -1 && old.combat().monsterHp(START + 1) == -1,
+      require(old.combat().waveSpawnedCount() == 0, "same room sector failed to clear its count");
+      require(old.combat().monsterMaxHp(START + 1) == -1 && old.combat().monsterHp(START + 1) == -1,
           "sector change leaked health values");
       baseSpawn(owner);
-      need(emit(owner, START + 3) == START + 3, "same room sector rewound namespace");
+      require(emit(owner, START + 3) == START + 3, "same room sector rewound namespace");
       owner.leaveStageRoom();
-      need(owner.stageRoom().combat().waveSpawnedCount() == 0, "new room inherited count");
-      need(owner.stageRoom().combat().monsterMaxHp(START + 500) == -1, "new room inherited base health");
+      require(owner.stageRoom().combat().waveSpawnedCount() == 0, "new room inherited count");
+      require(owner.stageRoom().combat().monsterMaxHp(START + 500) == -1, "new room inherited base health");
       emit(owner, START + 1);
-      need(owner.stageRoom().combat().monsterHp(START + 1) == -1
+      require(owner.stageRoom().combat().monsterHp(START + 1) == -1
           && owner.stageRoom().combat().monsterMaxHp(START + 1) == 620,
           "new occupant inherited prior death");
     }).syncUninterruptibly();
@@ -183,17 +178,17 @@ public final class StageMonsterHealthOwnerRegression {
     var digest = MessageDigest.getInstance("SHA-256");
     for (int i = 0; i < expected.length; i++) {
       var packet = packets.poll(10, TimeUnit.SECONDS);
-      need(packet != null && packet.opcode() == expected[i], "native publication order changed");
+      require(packet != null && packet.opcode() == expected[i], "native publication order changed");
       if (i == 2) {
-        need(java.util.Arrays.equals(packet.body(), StageWaveProtocol.success(HEADER).body()), "ack changed");
+        require(java.util.Arrays.equals(packet.body(), StageWaveProtocol.success(HEADER).body()), "ack changed");
       } else {
         var npc = NpcSpawnCodec.decodeCreateNpc(packet.body()).value();
-        need(npc.serial() == serials[i] && npc.ownerSerial() == PLAYER && npc.npcId().equals(NPC.npcId),
+        require(npc.serial() == serials[i] && npc.ownerSerial() == PLAYER && npc.npcId().equals(NPC.npcId),
             "wire owner or serial changed");
       }
       digest.update(packet.body());
     }
-    need(packets.isEmpty(), "unexpected extra packet");
+    require(packets.isEmpty(), "unexpected extra packet");
     return HexFormat.of().formatHex(digest.digest());
   }
 
@@ -211,8 +206,8 @@ public final class StageMonsterHealthOwnerRegression {
       worker.submit(() -> first.stageRoom().combat().setCurrentSectorQuiet(first, "Sector02"))
           .get(5, TimeUnit.SECONDS);
     }
-    need(first.stageRoom().combat().monsterHp(17) == -1., "detached worker did not clear its room");
-    need(second.stageRoom().combat().monsterHp(17) == 45., "detached worker cleared another room");
+    require(first.stageRoom().combat().monsterHp(17) == -1., "detached worker did not clear its room");
+    require(second.stageRoom().combat().monsterHp(17) == 45., "detached worker cleared another room");
   }
 
   public static void main(String[] args) throws Exception {

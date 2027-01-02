@@ -5,6 +5,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -104,39 +105,39 @@ public final class QuestCinematicDispatcherRegression {
     var dispatcher = new QuestCinematicDispatcher(null, QuestCinematicRecording.INSTANCE, xml, binary);
     Optional<DispatchCue> enterCue = dispatcher.resolve(
         rule, new Event(QUEST_FULL, When.ENTER_SECTOR, STAGE_ID, SECTOR_ENTER, "NORMAL", ""), "F_WARRIOR");
-    need(enterCue.isPresent() && "CD_Ep04_Enter".equals(enterCue.get().scriptId())
+    require(enterCue.isPresent() && "CD_Ep04_Enter".equals(enterCue.get().scriptId())
         && "F_WARRIOR".equals(enterCue.get().profession()), "matched enter cue");
 
     Optional<DispatchCue> clearCue = dispatcher.resolve(
         rule, new Event(QUEST_FULL, When.CLEAR_SECTOR, STAGE_ID, SECTOR_CLEAR, "NORMAL", ""), "F_WARRIOR");
-    need(clearCue.isPresent() && "CD_Ep04_Clear".equals(clearCue.get().scriptId())
+    require(clearCue.isPresent() && "CD_Ep04_Clear".equals(clearCue.get().scriptId())
         && MOVIE_PATH.equals(clearCue.get().moviePath()), "matched clear cue with moviePath");
 
     // Wrong sector, wrong difficulty, wrong NPC -> empty
-    need(dispatcher.resolve(rule, new Event(QUEST_FULL, When.ENTER_SECTOR, STAGE_ID, "Sector99", "NORMAL", ""), "F_WARRIOR").isEmpty(),
+    require(dispatcher.resolve(rule, new Event(QUEST_FULL, When.ENTER_SECTOR, STAGE_ID, "Sector99", "NORMAL", ""), "F_WARRIOR").isEmpty(),
         "wrong sector must not match");
-    need(dispatcher.resolve(rule, new Event(QUEST_FULL, When.ENTER_SECTOR, STAGE_ID, SECTOR_ENTER, "HELL", ""), "F_WARRIOR").isEmpty(),
+    require(dispatcher.resolve(rule, new Event(QUEST_FULL, When.ENTER_SECTOR, STAGE_ID, SECTOR_ENTER, "HELL", ""), "F_WARRIOR").isEmpty(),
         "wrong difficulty must not match");
-    need(dispatcher.resolve(rule, new Event(QUEST_FULL, When.KILL_NPC, "", "", "", "Other_Mob"), "F_WARRIOR").isEmpty(),
+    require(dispatcher.resolve(rule, new Event(QUEST_FULL, When.KILL_NPC, "", "", "", "Other_Mob"), "F_WARRIOR").isEmpty(),
         "wrong NPC must not match");
 
     // Missing script -> empty
     Map<String, List<Line>> missingXml = Map.of();
     Map<String, List<Line>> missingBin = Map.of();
     var missingDisp = new QuestCinematicDispatcher(null, QuestCinematicRecording.INSTANCE, missingXml, missingBin);
-    need(missingDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
+    require(missingDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
         "missing script must be skipped");
 
     // Single-source script -> empty
     var singleDisp = new QuestCinematicDispatcher(null, QuestCinematicRecording.INSTANCE, xml, Map.of());
-    need(singleDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
+    require(singleDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
         "single-source script must be skipped");
 
     // Divergent script -> empty
     var divBin = new LinkedHashMap<>(binary);
     divBin.put("CD_Ep04_Accept", divergentLine);
     var divDisp = new QuestCinematicDispatcher(null, QuestCinematicRecording.INSTANCE, xml, divBin);
-    need(divDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
+    require(divDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
         "divergent script must be skipped");
   }
 
@@ -155,12 +156,12 @@ public final class QuestCinematicDispatcherRegression {
 
       // 1. Accept quest -> ACCEPTED
       sync.accept(session, RoleListBuilder.wstr(QUEST_FULL));
-      need(recorded.size() == 1 && recorded.getLast().phase() == When.ACCEPTED
+      require(recorded.size() == 1 && recorded.getLast().phase() == When.ACCEPTED
           && "CD_Ep04_Accept".equals(recorded.getLast().scriptId()), "expected ACCEPTED cue");
 
       // Duplicate accept -> no duplicate event
       sync.accept(session, RoleListBuilder.wstr(QUEST_FULL));
-      need(recorded.size() == 1, "duplicate accept must not emit");
+      require(recorded.size() == 1, "duplicate accept must not emit");
 
       // 2. Enter sector -> ENTER_SECTOR
       session.villageEntry(false);
@@ -169,61 +170,61 @@ public final class QuestCinematicDispatcherRegression {
       session.dungeonDifficulty(1);
       session.dungeonRunId("run-ep04-1");
       sync.recordEntry(session);
-      need(recorded.size() == 2 && recorded.getLast().phase() == When.ENTER_SECTOR
+      require(recorded.size() == 2 && recorded.getLast().phase() == When.ENTER_SECTOR
           && "CD_Ep04_Enter".equals(recorded.getLast().scriptId()), "expected ENTER_SECTOR cue");
 
       // 3. Kill NPC -> KILL_NPC
       session.questNpc(9001, BOSS_NPC);
       session.noteQuestDeath(9001);
       sync.drainDeaths(session);
-      need(recorded.size() == 3 && recorded.getLast().phase() == When.KILL_NPC
+      require(recorded.size() == 3 && recorded.getLast().phase() == When.KILL_NPC
           && "CD_Ep04_Kill".equals(recorded.getLast().scriptId()), "expected KILL_NPC cue");
 
       // 4. Clear sector + moviePath query -> CLEAR_SECTOR
       session.combatSector(SECTOR_CLEAR);
-      need(MOVIE_PATH.equals(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_CLEAR, 1)),
+      require(MOVIE_PATH.equals(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_CLEAR, 1)),
           "expected sector clear moviePath");
-      need(MOVIE_PATH.equals(QuestSceneSync.sectorClearMoviePath(game, session, true)),
+      require(MOVIE_PATH.equals(QuestSceneSync.sectorClearMoviePath(game, session, true)),
           "freshClear=true must return sector clear moviePath");
-      need(QuestSceneSync.sectorClearMoviePath(game, session, false).isEmpty(),
+      require(QuestSceneSync.sectorClearMoviePath(game, session, false).isEmpty(),
           "freshClear=false must return empty moviePath");
       session.villageEntry(true);
-      need(QuestSceneSync.sectorClearMoviePath(game, session, true).isEmpty(),
+      require(QuestSceneSync.sectorClearMoviePath(game, session, true).isEmpty(),
           "villageEntry=true must return empty moviePath");
       session.villageEntry(false);
-      need(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_ENTER, 1).isEmpty(),
+      require(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_ENTER, 1).isEmpty(),
           "wrong sector must return empty moviePath");
-      need(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_CLEAR, 4).isEmpty(),
+      require(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_CLEAR, 4).isEmpty(),
           "wrong difficulty must return empty moviePath");
 
       // Read-only dispatchSectorCinematic must not write p3_quest_stage_event
       int stageEventsBefore = countStageEvents(game, role.id());
       sync.dispatchSectorCinematic(session, true);
-      need(recorded.size() == 4 && recorded.getLast().phase() == When.CLEAR_SECTOR
+      require(recorded.size() == 4 && recorded.getLast().phase() == When.CLEAR_SECTOR
           && "CD_Ep04_Clear".equals(recorded.getLast().scriptId())
           && MOVIE_PATH.equals(recorded.getLast().moviePath()), "expected read-only CLEAR_SECTOR cue");
-      need(countStageEvents(game, role.id()) == stageEventsBefore,
+      require(countStageEvents(game, role.id()) == stageEventsBefore,
           "dispatchSectorCinematic must not modify p3_quest_stage_event");
 
       sync.stageEvent(session, true, false);
-      need(recorded.size() == 5 && recorded.getLast().phase() == When.CLEAR_SECTOR
+      require(recorded.size() == 5 && recorded.getLast().phase() == When.CLEAR_SECTOR
           && "CD_Ep04_Clear".equals(recorded.getLast().scriptId())
           && MOVIE_PATH.equals(recorded.getLast().moviePath()), "expected CLEAR_SECTOR cue");
 
       // 5. Complete quest -> COMPLETED
       session.villageEntry(true);
       sync.complete(session, RoleListBuilder.wstr(QUEST_FULL));
-      need(recorded.size() == 6 && recorded.getLast().phase() == When.COMPLETED
+      require(recorded.size() == 6 && recorded.getLast().phase() == When.COMPLETED
           && "CD_Ep04_Complete".equals(recorded.getLast().scriptId()), "expected COMPLETED cue");
 
       // Duplicate complete -> no duplicate event
       sync.complete(session, RoleListBuilder.wstr(QUEST_FULL));
-      need(recorded.size() == 6, "duplicate complete must not emit");
+      require(recorded.size() == 6, "duplicate complete must not emit");
 
       // Batch complete -> no cinematic event
       sync.completeBatch(session, RoleListBuilder.wstr(QUEST_BATCH));
-      need(recorded.size() == 6, "batch complete must not emit cinematic");
-      need(game.quests().completedHistory(role.id()).contains(QUEST_BATCH),
+      require(recorded.size() == 6, "batch complete must not emit cinematic");
+      require(game.quests().completedHistory(role.id()).contains(QUEST_BATCH),
           "batch quest should be completed");
     } finally {
       channel.finishAndReleaseAll();
@@ -244,11 +245,11 @@ public final class QuestCinematicDispatcherRegression {
       Session session = bindSession(role, channel);
       var sync = new QuestSync(game);
       sync.accept(session, RoleListBuilder.wstr(QUEST_FAULT));
-      need("COMPLETABLE".equals(game.quests().stateOf(role.id(), QUEST_FAULT)),
+      require("COMPLETABLE".equals(game.quests().stateOf(role.id(), QUEST_FAULT)),
           "throwing sink must not block quest accept");
 
       sync.complete(session, RoleListBuilder.wstr(QUEST_FAULT));
-      need(game.quests().completedHistory(role.id()).contains(QUEST_FAULT),
+      require(game.quests().completedHistory(role.id()).contains(QUEST_FAULT),
           "throwing sink must not roll back quest completion");
       verifyRewardCommitted(game, role.id(), 500L, 120L);
     } finally {
@@ -304,7 +305,7 @@ public final class QuestCinematicDispatcherRegression {
     }
 
     var rows = QuestCinematicRecording.selections(jfrFile);
-    need(rows.size() == 1 && QUEST_JFR.equals(rows.getFirst().quest())
+    require(rows.size() == 1 && QUEST_JFR.equals(rows.getFirst().quest())
         && "CD_Ep04_JfrComplete".equals(rows.getFirst().script())
         && "F_WARRIOR".equals(rows.getFirst().profession()),
         "non-whitelist quest should record JFR cue via QuestCinematicRecording");
@@ -347,7 +348,7 @@ public final class QuestCinematicDispatcherRegression {
       long expectedExp = Math.multiplyExact(baseExp, org.jfzr.launcher.ExperiencePolicy.get(conn));
       ps.setLong(1, charId);
       try (var rs = ps.executeQuery()) {
-        need(rs.next() && rs.getLong(1) == expectedExp && rs.getLong(2) == expectedGold,
+        require(rs.next() && rs.getLong(1) == expectedExp && rs.getLong(2) == expectedGold,
             "reward mismatch after throwing sink");
       }
     }
@@ -555,9 +556,4 @@ public final class QuestCinematicDispatcherRegression {
     }
   }
 
-  private static void need(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
 }

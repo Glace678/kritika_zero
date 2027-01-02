@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】不连接真实服务器、不改数据库、不替代完整结算测试。
  */
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -24,15 +25,9 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class StageRoomOwnerLaneRegression {
-  private static void need(boolean condition, String problem) {
-    if (!condition) {
-      throw new AssertionError(problem);
-    }
-  }
-
   private static void await(CountDownLatch signal) {
     try {
-      need(signal.await(10, TimeUnit.SECONDS), "owner or observer did not run");
+      require(signal.await(10, TimeUnit.SECONDS), "owner or observer did not run");
     } catch (InterruptedException stopped) {
       Thread.currentThread().interrupt();
       throw new AssertionError(stopped);
@@ -95,36 +90,36 @@ public final class StageRoomOwnerLaneRegression {
     var claim = new AtomicLong(-1);
     owner.channel().eventLoop().submit(() -> {
       room.runOnOwner(() -> {
-        need(owner.channel().eventLoop().inEventLoop(), "start not inline on owner");
+        require(owner.channel().eventLoop().inEventLoop(), "start not inline on owner");
         bindOwnerBossSector(owner);
         combat.setBossSerial(505701);
-        need(combat.onMonsterDeath(owner, 505701), "normal boss clear did not publish");
+        require(combat.onMonsterDeath(owner, 505701), "normal boss clear did not publish");
       });
-      need(combat.settlementDone(), "owner start was not inline");
+      require(combat.settlementDone(), "owner start was not inline");
     }).syncUninterruptibly();
     observer.eventLoop().submit(() -> {
-      need(!owner.channel().eventLoop().inEventLoop(), "test observer shares owner lane");
-      need(combat.settlementDone(), "cross-thread normal observer missed boss result");
+      require(!owner.channel().eventLoop().inEventLoop(), "test observer shares owner lane");
+      require(combat.settlementDone(), "cross-thread normal observer missed boss result");
       room.runOnOwner(() -> {
-        need(owner.channel().eventLoop().inEventLoop(), "settlement ran on observer");
+        require(owner.channel().eventLoop().inEventLoop(), "settlement ran on observer");
         long prior = combat.settlementEpoch();
         long first = combat.reserveSettlement(prior);
-        need(first == prior + 1, "first claim changed version");
-        need(combat.reserveSettlement() < 0, "duplicate claim");
+        require(first == prior + 1, "first claim changed version");
+        require(combat.reserveSettlement() < 0, "duplicate claim");
         combat.retrySettlement(first);
-        need(combat.reserveSettlement(prior) < 0, "old claim revived after retry");
+        require(combat.reserveSettlement(prior) < 0, "old claim revived after retry");
         claim.set(combat.reserveSettlement(first));
-        need(claim.get() == first + 1, "same epoch retry did not reserve once");
-        need(combat.reserveSettlement() < 0, "retried claim duplicated");
+        require(claim.get() == first + 1, "same epoch retry did not reserve once");
+        require(combat.reserveSettlement() < 0, "retried claim duplicated");
         settled.countDown();
       });
     }).syncUninterruptibly();
     await(settled);
-    need(claim.get() > 0, "owner did not reserve settlement");
+    require(claim.get() > 0, "owner did not reserve settlement");
     owner.channel().eventLoop().submit(() -> {
       combat.resetSectorClear();
       combat.retrySettlement(claim.get());
-      need(combat.reserveSettlement() < 0, "stale claim revived reset");
+      require(combat.reserveSettlement() < 0, "stale claim revived reset");
     }).syncUninterruptibly();
   }
 
@@ -145,10 +140,10 @@ public final class StageRoomOwnerLaneRegression {
     }).syncUninterruptibly();
     transition.syncUninterruptibly();
     owner.channel().eventLoop().submit(() ->
-        need(stale.get() == 0, "old queued callback touched new room")).syncUninterruptibly();
+        require(stale.get() == 0, "old queued callback touched new room")).syncUninterruptibly();
     observer.eventLoop().submit(() -> {
-      need(owner.stageRoom() != old, "new room not published");
-      need(!owner.stageRoom().combat().settlementDone(), "new room inherited old result");
+      require(owner.stageRoom() != old, "new room not published");
+      require(!owner.stageRoom().combat().settlementDone(), "new room inherited old result");
     }).syncUninterruptibly();
     var fresh = new CountDownLatch(1);
     owner.stageRoom().runOnOwner(fresh::countDown);
@@ -165,14 +160,14 @@ public final class StageRoomOwnerLaneRegression {
     var switchSector = owner.channel().eventLoop().submit(() -> {
       bindOwnerBossSector(owner);
       combat.setBossSerial(505701);
-      need(combat.onMonsterDeath(owner, 505701), "first sector did not complete");
+      require(combat.onMonsterDeath(owner, 505701), "first sector did not complete");
       firstSector.set(combat.settlementEpoch());
       ready.countDown();
       await(queued);
       combat.resetSectorClear();
       bindOwnerBossSector(owner);
       combat.setBossSerial(505702);
-      need(combat.onMonsterDeath(owner, 505702), "second sector did not complete");
+      require(combat.onMonsterDeath(owner, 505702), "second sector did not complete");
     });
     await(ready);
     observer.eventLoop().submit(() -> {
@@ -181,9 +176,9 @@ public final class StageRoomOwnerLaneRegression {
     }).syncUninterruptibly();
     switchSector.syncUninterruptibly();
     owner.channel().eventLoop().submit(() -> {
-      need(stale.get() == -1, "old sector unexpectedly claimed the current settlement");
-      need(combat.reserveSettlement(combat.settlementEpoch()) >= 0, "current sector claim was consumed");
-      need(combat.reserveSettlement() < 0, "current sector claimed twice");
+      require(stale.get() == -1, "old sector unexpectedly claimed the current settlement");
+      require(combat.reserveSettlement(combat.settlementEpoch()) >= 0, "current sector claim was consumed");
+      require(combat.reserveSettlement() < 0, "current sector claimed twice");
     }).syncUninterruptibly();
   }
 
@@ -211,9 +206,9 @@ public final class StageRoomOwnerLaneRegression {
       });
       await(entered);
       requireBlocked(caller);
-      need(reads.get() == -1, "detached read escaped old monitor");
+      require(reads.get() == -1, "detached read escaped old monitor");
     }
-    observer.eventLoop().submit(() -> need(reads.get() == 0, "detached read lost")).syncUninterruptibly();
+    observer.eventLoop().submit(() -> require(reads.get() == 0, "detached read lost")).syncUninterruptibly();
   }
 
   private static void verifyLiveMonitor(Session owner, Channel observer, boolean legacy) {
@@ -234,15 +229,15 @@ public final class StageRoomOwnerLaneRegression {
       } else {
         await(finished);
         var reading = observer.eventLoop().submit(() -> {
-          need(combat.bossSerial() == 505703 && !combat.settlementDone(), "owner snapshot not published");
-          need(combat.settlementEpoch() == 0, "setting boss unexpectedly changed epoch");
+          require(combat.bossSerial() == 505703 && !combat.settlementDone(), "owner snapshot not published");
+          require(combat.settlementEpoch() == 0, "setting boss unexpectedly changed epoch");
         });
-        need(reading.awaitUninterruptibly(3, TimeUnit.SECONDS) && reading.isSuccess(),
+        require(reading.awaitUninterruptibly(3, TimeUnit.SECONDS) && reading.isSuccess(),
             "live observer still waits for the broad monitor or missed snapshot");
       }
     }
     await(finished);
-    observer.eventLoop().submit(() -> need(combat.bossSerial() == 505703, "live read lost")).syncUninterruptibly();
+    observer.eventLoop().submit(() -> require(combat.bossSerial() == 505703, "live read lost")).syncUninterruptibly();
   }
 
   public static void main(String[] args) {

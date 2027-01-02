@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试库，不改动仓库内资产；验证入口为本类 main(dbPath)。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -30,12 +31,6 @@ public final class SkillVillageGateRegression {
   private static final int RESET_TAB = 1;
   private static final int RESET_SLOT = 3;
   private static final int POTION_SLOT = 4;
-
-  private static void require(boolean ok, String why) {
-    if (!ok) {
-      throw new AssertionError(why);
-    }
-  }
 
   private static GameContext openContext(Path dbPath) throws Exception {
     Path cfgPath = dbPath.resolveSibling(dbPath.getFileName() + ".properties");

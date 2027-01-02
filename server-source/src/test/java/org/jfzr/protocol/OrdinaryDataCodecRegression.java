@@ -4,6 +4,7 @@
 // 【复核】原新两套生产类同一测试，普通字段/顺序与错误完全等价。
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.DataOutputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -20,12 +21,6 @@ import org.jfzr.data.Database;
 
 public final class OrdinaryDataCodecRegression {
   private OrdinaryDataCodecRegression() {}
-
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private interface Attempt {
     void run() throws Exception;

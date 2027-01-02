@@ -5,6 +5,7 @@
 
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -26,12 +27,6 @@ import org.jfzr.session.Stage;
 public final class L020GuildIsolationPushTest {
   private L020GuildIsolationPushTest() {}
 
-  private static void expect(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
-
   private static void testWireContractByteAlignment() {
     var infoPayload =
         new L020GuildPushCodec.MyGuildInfoChanged(
@@ -48,10 +43,10 @@ public final class L020GuildIsolationPushTest {
     infoMap.put("BoolValue", infoPayload.boolValue());
     infoMap.put("IntValue", infoPayload.intValue());
     Packet catalogInfo = P12BinaryWireCodec.encodeS2c(0x3C05, infoMap);
-    expect(
+    require(
         Arrays.equals(infoPacket.body(), catalogInfo.body()),
         "0x3C05 bytes diverge from p12_s2c_catalog.tsv");
-    expect(
+    require(
         L020GuildPushCodec.decodeMyGuildInfoChanged(infoPacket).equals(infoPayload),
         "0x3C05 round-trip mismatch");
 
@@ -66,10 +61,10 @@ public final class L020GuildIsolationPushTest {
     memberMap.put("ChangeValue", memberPayload.changeValue());
     memberMap.put("CauseEnum", memberPayload.causeEnum());
     Packet catalogMember = P12BinaryWireCodec.encodeS2c(0x2926, memberMap);
-    expect(
+    require(
         Arrays.equals(memberPacket.body(), catalogMember.body()),
         "0x2926 bytes diverge from p12_s2c_catalog.tsv");
-    expect(
+    require(
         L020GuildPushCodec.decodeMemberInfoChanged(memberPacket).equals(memberPayload),
         "0x2926 round-trip mismatch");
 
@@ -78,10 +73,10 @@ public final class L020GuildIsolationPushTest {
     Packet catalogContrib =
         P12BinaryWireCodec.encodeS2c(
             0xBE91, Map.of("PlayerId", "HeroAlpha", "DeltaPoint", 250L));
-    expect(
+    require(
         Arrays.equals(contribPacket.body(), catalogContrib.body()),
         "0xBE91 bytes diverge from p12_s2c_catalog.tsv");
-    expect(
+    require(
         L020GuildPushCodec.decodeNoticeGuildContribution(contribPacket).equals(contribPayload),
         "0xBE91 round-trip mismatch");
 
@@ -95,16 +90,16 @@ public final class L020GuildIsolationPushTest {
     noticeMap.put("title", noticePayload.title());
     noticeMap.put("content", noticePayload.content());
     Packet catalogNotice = P12BinaryWireCodec.encodeS2c(0xE33B, noticeMap);
-    expect(
+    require(
         Arrays.equals(noticePacket.body(), catalogNotice.body()),
         "0xE33B bytes diverge from p12_s2c_catalog.tsv");
-    expect(
+    require(
         L020GuildPushCodec.decodeGuildNoticeChanged(noticePacket).equals(noticePayload),
         "0xE33B round-trip mismatch");
 
     Map<String, Object> decodedNotice =
         P12BinaryWireCodec.decodeS2c(0xE33B, noticePacket.body());
-    expect("机密公告".equals(decodedNotice.get("title")), "P12 decodeS2c title mismatch");
+    require("机密公告".equals(decodedNotice.get("title")), "P12 decodeS2c title mismatch");
   }
 
   private static void installGuildSchemaAndTriggers(Connection connection) throws Exception {
@@ -188,8 +183,8 @@ public final class L020GuildIsolationPushTest {
               + " VALUES(101,'2026-12-30',12,0)");
     }
     int enqueued = module.observeGuildProgress(10L, 101L, "HeroMaster");
-    expect(enqueued > 0, "Expected trigger-driven progress push to enqueue frames");
-    expect(module.flushDue() == 0, "Frames flushed prematurely before 50ms coalesce window");
+    require(enqueued > 0, "Expected trigger-driven progress push to enqueue frames");
+    require(module.flushDue() == 0, "Frames flushed prematurely before 50ms coalesce window");
 
     module.publishContribution(
         10L, new L020GuildPushCodec.NoticeGuildContribution("HeroMaster", 30L));
@@ -197,20 +192,20 @@ public final class L020GuildIsolationPushTest {
 
     clock.addAndGet(60L);
     int delivered = module.flushDue();
-    expect(delivered == 12, "Expected 3 frames (0x3C05, coalesced 0xBE91, 0xE33B) x 4 members, got " + delivered);
-    expect(inbox.getOrDefault(999, List.of()).isEmpty(), "Outsider 999 must receive 0 frames");
+    require(delivered == 12, "Expected 3 frames (0x3C05, coalesced 0xBE91, 0xE33B) x 4 members, got " + delivered);
+    require(inbox.getOrDefault(999, List.of()).isEmpty(), "Outsider 999 must receive 0 frames");
 
     for (int memberId : List.of(101, 102, 103, 104)) {
       List<Packet> packets = inbox.getOrDefault(memberId, List.of());
-      expect(packets.size() == 3, "Member " + memberId + " expected 3 frames, got " + packets.size());
+      require(packets.size() == 3, "Member " + memberId + " expected 3 frames, got " + packets.size());
       var info = L020GuildPushCodec.decodeMyGuildInfoChanged(packets.get(0));
       var contrib = L020GuildPushCodec.decodeNoticeGuildContribution(packets.get(1));
       var notice = L020GuildPushCodec.decodeGuildNoticeChanged(packets.get(2));
-      expect(info.intValue() == 2L, "Expected guild level 2 from trigger, got " + info.intValue());
-      expect(contrib.deltaPoint() == 150L, "Expected coalesced delta 120+30=150, got " + contrib.deltaPoint());
-      expect("升级祝贺".equals(notice.title()), "Critical 0xE33B notice was not preserved");
+      require(info.intValue() == 2L, "Expected guild level 2 from trigger, got " + info.intValue());
+      require(contrib.deltaPoint() == 150L, "Expected coalesced delta 120+30=150, got " + contrib.deltaPoint());
+      require("升级祝贺".equals(notice.title()), "Critical 0xE33B notice was not preserved");
     }
-    expect(module.stats().coalescedContributions() == 4L, "Expected 4 coalesced 0xBE91 merges");
+    require(module.stats().coalescedContributions() == 4L, "Expected 4 coalesced 0xBE91 merges");
     inbox.values().forEach(List::clear);
   }
 
@@ -235,21 +230,21 @@ public final class L020GuildIsolationPushTest {
       st.execute("DELETE FROM guild_member WHERE character_id=102 AND guild_id=10");
     }
     long epochAfterKick = module.onMemberKicked(10L, 102L);
-    expect(epochAfterKick == epochBeforeKick + 1L, "Kick must increment revocation epoch");
-    expect(module.sessionDirtyMask(102L) == 0, "Kick must immediately clear guild dirty bits");
+    require(epochAfterKick == epochBeforeKick + 1L, "Kick must increment revocation epoch");
+    require(module.sessionDirtyMask(102L) == 0, "Kick must immediately clear guild dirty bits");
 
     clock.addAndGet(60L);
     module.flushDue();
-    expect(inbox.getOrDefault(102, List.of()).isEmpty(), "Kicked member 102 leaked frames in race window A");
-    expect(inbox.getOrDefault(101, List.of()).size() == 3, "Enrolled member 101 must receive all 3 frames");
+    require(inbox.getOrDefault(102, List.of()).isEmpty(), "Kicked member 102 leaked frames in race window A");
+    require(inbox.getOrDefault(101, List.of()).size() == 3, "Enrolled member 101 must receive all 3 frames");
     inbox.values().forEach(List::clear);
 
     // 2. Subsequent pushes after kick must also leak 0 frames to 102.
     module.publishGuildNoticeChanged(10L, "StarGuild", "HeroMaster", "机密B", "踢人后公告");
     clock.addAndGet(60L);
     module.flushDue();
-    expect(inbox.getOrDefault(102, List.of()).isEmpty(), "Kicked member 102 received post-kick notice");
-    expect(inbox.getOrDefault(101, List.of()).size() == 1, "Enrolled member 101 must receive post-kick notice");
+    require(inbox.getOrDefault(102, List.of()).isEmpty(), "Kicked member 102 received post-kick notice");
+    require(inbox.getOrDefault(101, List.of()).size() == 1, "Enrolled member 101 must receive post-kick notice");
     inbox.values().forEach(List::clear);
 
     // 3. Leave guild: 103 leaves, subsequent pushes -> 0 frames to 103.
@@ -262,8 +257,8 @@ public final class L020GuildIsolationPushTest {
         10L, "StarGuild", "HeroMaster", L020GuildPushCodec.MEMBER_CHANGE_MEMO, "秘密备忘", 2L);
     clock.addAndGet(60L);
     module.flushDue();
-    expect(inbox.getOrDefault(103, List.of()).isEmpty(), "Former member 103 leaked frames after leave");
-    expect(inbox.getOrDefault(101, List.of()).size() == 2, "Enrolled member 101 must receive 2 frames");
+    require(inbox.getOrDefault(103, List.of()).isEmpty(), "Former member 103 leaked frames after leave");
+    require(inbox.getOrDefault(101, List.of()).size() == 2, "Enrolled member 101 must receive 2 frames");
     inbox.values().forEach(List::clear);
 
     // 4. Race-window B (worst-case): Enqueue frames while 104 is enrolled, then delete 104
@@ -284,19 +279,19 @@ public final class L020GuildIsolationPushTest {
     }
     clock.addAndGet(60L);
     module.flushDue();
-    expect(
+    require(
         inbox.getOrDefault(104, List.of()).isEmpty(),
         "Barrier 2 failed: member 104 leaked frames in unnotified DB race window");
-    expect(
+    require(
         module.stats().droppedByMembership() == droppedMemBefore + 1L,
         "Barrier 2 must catch first frame via live SQL membership check");
-    expect(
+    require(
         module.stats().droppedByEpoch() == droppedEpochBefore + 2L,
         "Barrier 2 auto-revocation must short-circuit remaining 2 frames via epoch check");
-    expect(
+    require(
         module.sessionRevocationEpoch(104L) == epoch104Before + 1L,
         "Barrier 2 must auto-increment revocation epoch on membership loss");
-    expect(inbox.getOrDefault(101, List.of()).size() == 3, "Enrolled member 101 must still receive 3 frames");
+    require(inbox.getOrDefault(101, List.of()).size() == 3, "Enrolled member 101 must still receive 3 frames");
     inbox.values().forEach(List::clear);
 
     // 5. Disband guild: delete guild + onGuildDisbanded -> 0 frames to former master 101.
@@ -309,7 +304,7 @@ public final class L020GuildIsolationPushTest {
     module.publishGuildNoticeChanged(10L, "StarGuild", "HeroMaster", "解散后公告", "不应送达");
     clock.addAndGet(60L);
     module.flushDue();
-    expect(inbox.getOrDefault(101, List.of()).isEmpty(), "Disbanded guild leaked frames to former master");
+    require(inbox.getOrDefault(101, List.of()).isEmpty(), "Disbanded guild leaked frames to former master");
   }
 
   public static void main(String[] args) throws Exception {

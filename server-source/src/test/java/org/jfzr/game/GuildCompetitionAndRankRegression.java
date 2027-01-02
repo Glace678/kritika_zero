@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更竞赛状态机、容器编码或 GuildSync 投影后运行本回归。
 package org.jfzr.game;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -846,9 +847,4 @@ public final class GuildCompetitionAndRankRegression {
     return members;
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

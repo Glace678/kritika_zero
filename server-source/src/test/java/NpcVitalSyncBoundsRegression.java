@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更 0x6D54/0xF704 偏移或 NpcVitalSync 守卫后须全量重跑本回归。
  */
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
@@ -303,9 +304,4 @@ public final class NpcVitalSyncBoundsRegression {
         + (2 + ("Loc0".length() + 1) * 2);
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

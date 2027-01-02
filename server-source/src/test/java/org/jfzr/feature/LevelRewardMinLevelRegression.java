@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -229,9 +230,4 @@ public final class LevelRewardMinLevelRegression {
     }
   }
 
-  private static void require(boolean condition, String detail) {
-    if (!condition) {
-      throw new AssertionError(detail);
-    }
-  }
 }

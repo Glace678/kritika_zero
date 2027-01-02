@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 RequestGroup 契约或场景策略后必须重跑本专项测试。
 package org.jfzr.zenith;
 
+import static org.jfzr.testing.GameAssertions.require;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -425,9 +426,4 @@ public final class L047RequestGroupCompatTest {
     throw new AssertionError("Expected IllegalStateException for: " + label);
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -4,6 +4,7 @@
 // 【复核】两份候选以同一已验证零玩家种子分别运行，测试辅助私有分支不代表原游戏通关。
 package org.jfzr.protocol;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.OutputStream;
@@ -41,12 +42,6 @@ public final class OrdinaryBusinessPresentationRegression {
   private static final long ROLE = 73151L;
   private static final long ROW = 987654321L;
   private static final long INSTANCE = 73152L;
-
-  private static void require(boolean passed, String reason) {
-    if (!passed) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static byte[] concat(byte[]... chunks) {
     var output = new ByteArrayOutputStream();

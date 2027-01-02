@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试数据，不访问真实存档或静态库。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -55,12 +56,12 @@ public final class MonsterDropConditionRegression {
       for (int i = 1; i <= KILL_TRIALS; i++) {
         List<MonsterLootDao.Ground> drops =
             dao.death(11L, "run-sure", "StTarget", "NORMAL", "sec1", i, "Boss1", 1f, 2f, 3f);
-        check(drops.size() == 1, "第 " + i + " 次必掉应恰有 1 件，实际 " + drops.size());
+        require(drops.size() == 1, "第 " + i + " 次必掉应恰有 1 件，实际 " + drops.size());
         String itemId = drops.get(0).item().id();
-        check("ItemTarget".equals(itemId), "出现非目标关卡物品: " + itemId);
+        require("ItemTarget".equals(itemId), "出现非目标关卡物品: " + itemId);
         targetHits++;
       }
-      check(targetHits == KILL_TRIALS, "5 关卡共池必掉命中不足: " + targetHits + "/" + KILL_TRIALS);
+      require(targetHits == KILL_TRIALS, "5 关卡共池必掉命中不足: " + targetHits + "/" + KILL_TRIALS);
       System.out.println("  [OK] Case 1: 5-stage shared SurelyDropInfo hit 100/100 without dilution");
     }
   }
@@ -87,12 +88,12 @@ public final class MonsterDropConditionRegression {
       for (int i = 1; i <= KILL_TRIALS; i++) {
         List<MonsterLootDao.Ground> drops =
             dao.death(11L, "run-rand", "StTarget", "NORMAL", "sec1", i, "Boss1", 1f, 2f, 3f);
-        check(drops.size() == 1, "第 " + i + " 次随机掉落被无关条目稀释，数量=" + drops.size());
+        require(drops.size() == 1, "第 " + i + " 次随机掉落被无关条目稀释，数量=" + drops.size());
         String itemId = drops.get(0).item().id();
-        check("ItemTarget".equals(itemId), "随机池出现无关关卡或等级段物品: " + itemId);
+        require("ItemTarget".equals(itemId), "随机池出现无关关卡或等级段物品: " + itemId);
         targetHits++;
       }
-      check(targetHits == KILL_TRIALS, "多关卡随机共池命中不足: " + targetHits + "/" + KILL_TRIALS);
+      require(targetHits == KILL_TRIALS, "多关卡随机共池命中不足: " + targetHits + "/" + KILL_TRIALS);
       System.out.println("  [OK] Case 2: shared RandomDropInfo filters unmatched stage/level before roll");
     }
   }
@@ -131,7 +132,7 @@ public final class MonsterDropConditionRegression {
       for (int i = 1; i <= KILL_TRIALS; i++) {
         List<MonsterLootDao.Ground> drops =
             dao.death(11L, "run-trim", "StTarget", "NORMAL", "sec1", i, "Boss1", 1f, 2f, 3f);
-        check(drops.size() == 3, "第 " + i + " 次三路径应共掉 3 件，实际 " + drops.size());
+        require(drops.size() == 3, "第 " + i + " 次三路径应共掉 3 件，实际 " + drops.size());
         for (MonsterLootDao.Ground g : drops) {
           String id = g.item().id();
           if ("ItemSureTrim".equals(id)) {
@@ -145,7 +146,7 @@ public final class MonsterDropConditionRegression {
           }
         }
       }
-      check(sureHits == KILL_TRIALS && randHits == KILL_TRIALS && catHits == KILL_TRIALS,
+      require(sureHits == KILL_TRIALS && randHits == KILL_TRIALS && catHits == KILL_TRIALS,
           "带空格 StageIds 命中异常 sure=" + sureHits + " rand=" + randHits + " cat=" + catHits);
       System.out.println("  [OK] Case 3: trimmed StageIds matched 100/100 in sure/random/category");
     }
@@ -178,12 +179,12 @@ public final class MonsterDropConditionRegression {
       var dao = new MonsterLootDao(db, new Random(202604L));
       List<MonsterLootDao.Ground> drops =
           dao.death(11L, "run-empty", "StTarget", "NORMAL", "sec1", 1, "Boss1", 1f, 2f, 3f);
-      check(drops.size() == 1, "空池边界下同事务必掉金币应保留 1 堆，实际 " + drops.size());
-      check("Gold".equals(drops.get(0).item().id()) && drops.get(0).item().gold() > 0,
+      require(drops.size() == 1, "空池边界下同事务必掉金币应保留 1 堆，实际 " + drops.size());
+      require("Gold".equals(drops.get(0).item().id()) && drops.get(0).item().gold() > 0,
           "空池边界下必掉金币落库异常: " + drops.get(0).item());
-      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE item_id='Gold'") == 1,
+      require(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE item_id='Gold'") == 1,
           "必掉金币未正常写入 monster_ground_loot");
-      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE run_id='run-empty'") == 1,
+      require(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE run_id='run-empty'") == 1,
           "死亡记录未正常提交");
       System.out.println("  [OK] Case 4: all-unmatched empty pool returns safely and persists sure gold");
     }
@@ -265,14 +266,8 @@ public final class MonsterDropConditionRegression {
 
   private static long scalar(Database db, String sql) throws Exception {
     try (var conn = db.open(); var stmt = conn.createStatement(); var rows = stmt.executeQuery(sql)) {
-      check(rows.next(), "missing scalar row for: " + sql);
+      require(rows.next(), "missing scalar row for: " + sql);
       return rows.getLong(1);
-    }
-  }
-
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
     }
   }
 

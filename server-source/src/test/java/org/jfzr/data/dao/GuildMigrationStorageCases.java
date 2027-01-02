@@ -4,6 +4,7 @@
 // 【安全修改指南】不启动游戏，不接触实际玩家存档或改写原始静态配置。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -15,12 +16,6 @@ import org.jfzr.data.GuildMigration;
 public final class GuildMigrationStorageCases {
   private static final List<String> CASES =
       List.of("rule-ignore", "rule-change", "rule-remove", "novice-ignore", "novice-change");
-
-  private static void check(boolean condition, String reason) {
-    if (!condition) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static void sql(Database db, String... statements) throws Exception {
     try (var connection = db.open();
@@ -35,7 +30,7 @@ public final class GuildMigrationStorageCases {
     try (var connection = db.open();
         var stmt = connection.createStatement();
         var rows = stmt.executeQuery(query)) {
-      check(rows.next(), "fixture count");
+      require(rows.next(), "fixture count");
       return rows.getInt(1);
     }
   }
@@ -105,17 +100,17 @@ public final class GuildMigrationStorageCases {
   }
 
   private static void normal(Database db) throws Exception {
-    check(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxPromotion' AND value='23'") == 1,
+    require(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxPromotion' AND value='23'") == 1,
         "authored ordinary promotion rule absent");
-    check(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxNoticeTitle' AND value='14'") == 1,
+    require(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxNoticeTitle' AND value='14'") == 1,
         "authored ordinary title rule absent");
-    check(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxApplicantCount' AND value='121'") == 1,
+    require(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxApplicantCount' AND value='121'") == 1,
         "existing normal custom setting overwritten");
-    check(count(db, "SELECT count(*) FROM game_guild WHERE guild_id='owned_training_guild' AND novice=1") == 1,
+    require(count(db, "SELECT count(*) FROM game_guild WHERE guild_id='owned_training_guild' AND novice=1") == 1,
         "ordinary configured novice guild");
-    check(count(db, "SELECT count(*) FROM guild_member WHERE character_id=10") == 1,
+    require(count(db, "SELECT count(*) FROM guild_member WHERE character_id=10") == 1,
         "ordinary roster");
-    check(count(db, "SELECT count(*) FROM character_novice_guild WHERE character_id=20 AND state='LEAVED'") == 1,
+    require(count(db, "SELECT count(*) FROM character_novice_guild WHERE character_id=20 AND state='LEAVED'") == 1,
         "ordinary past novice state");
   }
 
@@ -131,16 +126,16 @@ public final class GuildMigrationStorageCases {
       } catch (IllegalStateException failure) {
         rejected = failure.getCause() instanceof SQLException;
       }
-      check(rejected, "ordinary incomplete migration reported success: " + mode);
-      check(state(db).equals(before), "ordinary partial repair not rolled back " + mode);
-      check(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxNoticeTitle'") == 0,
+      require(rejected, "ordinary incomplete migration reported success: " + mode);
+      require(state(db).equals(before), "ordinary partial repair not rolled back " + mode);
+      require(count(db, "SELECT count(*) FROM guild_rule WHERE key='MaxNoticeTitle'") == 0,
           "untargeted repair must also roll back");
       sql(db, "DROP TRIGGER fixture_storage_fault");
       GuildMigration.apply(db, config.toString());
       normal(db);
       var repaired = state(db);
       GuildMigration.apply(db, config.toString());
-      check(state(db).equals(repaired), "normal restart not idempotent");
+      require(state(db).equals(repaired), "normal restart not idempotent");
       System.out.println("GUILD_BOOT_STORAGE " + mode + " rollback/retry/idempotency PASS");
     }
   }
@@ -206,28 +201,28 @@ public final class GuildMigrationStorageCases {
     } catch (IllegalStateException failure) {
       rejected = failure.getCause() instanceof SQLException;
     }
-    check(rejected, "ordinary novice reconciliation reported success: " + mode);
-    check(reconciliationSnapshot(db).equals(before), "partial novice reconciliation escaped rollback");
+    require(rejected, "ordinary novice reconciliation reported success: " + mode);
+    require(reconciliationSnapshot(db).equals(before), "partial novice reconciliation escaped rollback");
     sql(db, "DROP TRIGGER fixture_reconcile_fault");
   }
 
   private static void verifyReconciliation(Database db, boolean configuredOnly) throws Exception {
     if (!configuredOnly) {
-      check(count(db, "SELECT count(*) FROM character_novice_guild "
+      require(count(db, "SELECT count(*) FROM character_novice_guild "
           + "WHERE character_id=10 AND state='LEAVED'") == 1,
           "graduated novice state not LEAVED");
-      check(count(db, "SELECT count(*) FROM guild_member WHERE character_id=10") == 0,
+      require(count(db, "SELECT count(*) FROM guild_member WHERE character_id=10") == 0,
           "graduated novice still a member");
     }
-    check(count(db, "SELECT count(*) FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
+    require(count(db, "SELECT count(*) FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
         + " WHERE m.character_id=30 AND m.grade='NORMAL' AND g.guild_id='owned_training_guild'") == 1,
         "new novice did not join configured guild");
-    check(count(db, "SELECT count(*) FROM character_novice_guild WHERE character_id=30 AND state='JOINED'") == 1,
+    require(count(db, "SELECT count(*) FROM character_novice_guild WHERE character_id=30 AND state='JOINED'") == 1,
         "new novice missing joined state");
-    check(count(db, "SELECT count(*) FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
+    require(count(db, "SELECT count(*) FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
         + " WHERE m.character_id=40 AND g.guild_id='ordinary_fixture'") == 1,
         "ordinary member changed");
-    check(count(db, "SELECT count(*) FROM guild_application") == 1
+    require(count(db, "SELECT count(*) FROM guild_application") == 1
         && count(db, "SELECT count(*) FROM guild_invitation") == 1, "wrong pending-request cleanup");
   }
 
@@ -245,7 +240,7 @@ public final class GuildMigrationStorageCases {
       var after = reconciliationSnapshot(db);
       GuildMigration.apply(db, config.toString());
       verifyReconciliation(db, configuredOnly);
-      check(reconciliationSnapshot(db).equals(after), "repeated novice reconciliation changed state");
+      require(reconciliationSnapshot(db).equals(after), "repeated novice reconciliation changed state");
       System.out.println("GUILD_BOOT_NOVICE " + mode + " durable transition/retry PASS");
     }
   }
@@ -258,16 +253,16 @@ public final class GuildMigrationStorageCases {
       } catch (IllegalStateException failure) {
         missing = failure.getCause() instanceof IllegalStateException;
       }
-      check(missing, "missing ordinary table was not refused");
+      require(missing, "missing ordinary table was not refused");
       sql(db, "CREATE TABLE character_dungeon_entry(id INTEGER PRIMARY KEY, origin_x REAL)",
           "INSERT INTO character_dungeon_entry VALUES(9,12.25)");
       for (int attempt = 0; attempt < 3; attempt++) {
         DungeonReturnMigration.apply(db);
       }
-      check(count(db, "SELECT count(*) FROM pragma_table_info('character_dungeon_entry')"
+      require(count(db, "SELECT count(*) FROM pragma_table_info('character_dungeon_entry')"
           + " WHERE name IN ('origin_sector','origin_x','origin_y','origin_z')") == 4,
           "partial ordinary schema not completed");
-      check(count(db, "SELECT count(*) FROM character_dungeon_entry WHERE id=9 AND origin_x=12.25"
+      require(count(db, "SELECT count(*) FROM character_dungeon_entry WHERE id=9 AND origin_x=12.25"
           + " AND origin_sector IS NULL AND origin_y IS NULL AND origin_z IS NULL") == 1,
           "existing authored position changed");
       System.out.println("DUNGEON_RETURN_SCHEMA ordinary partial and repeat PASS");
@@ -292,18 +287,18 @@ public final class GuildMigrationStorageCases {
         GuildMigration.apply(db, config.toString());
         throw new AssertionError("rewritten required guild translation accepted");
       } catch (IllegalStateException failure) {
-        check(failure.getCause() instanceof SQLException, "required translation write not diagnosed");
+        require(failure.getCause() instanceof SQLException, "required translation write not diagnosed");
       }
-      check(count(db, "SELECT count(*) FROM locale_text") == 1, "partial locale repair not rolled back");
+      require(count(db, "SELECT count(*) FROM locale_text") == 1, "partial locale repair not rolled back");
       sql(db, "DROP TRIGGER guild_locale_bad");
       GuildMigration.apply(db, config.toString());
       GuildMigration.apply(db, config.toString());
-      check(count(db, "SELECT count(*) FROM locale_text WHERE key='fixture-name' AND zh='admin-name'") == 1,
+      require(count(db, "SELECT count(*) FROM locale_text WHERE key='fixture-name' AND zh='admin-name'") == 1,
           "administrator translation changed");
-      check(count(db, "SELECT count(*) FROM locale_text WHERE zh IN"
+      require(count(db, "SELECT count(*) FROM locale_text WHERE zh IN"
           + " ('from-source-master','from-source-title','from-source-notice')") == 3,
           "required original translations absent");
-      check(count(db, "SELECT count(*) FROM guild_rule WHERE value IN"
+      require(count(db, "SELECT count(*) FROM guild_rule WHERE value IN"
           + " ('admin-name','from-source-master','from-source-title','from-source-notice')") == 4,
           "guild rules do not match stored original and administrator translations");
     }

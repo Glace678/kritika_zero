@@ -4,6 +4,7 @@
 // 【安全修改指南】不可把合成货币或空卡当作原版掉落分布；本例只验证事务、幂等和角色隔离。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -14,12 +15,6 @@ import org.jfzr.data.Database;
 
 public final class Phase18RewardTransfersParity {
   private Phase18RewardTransfersParity() {}
-
-  private static void check(boolean okay, String reason) {
-    if (!okay) {
-      throw new AssertionError(reason);
-    }
-  }
 
   private static void sql(Database db, String... statements) throws Exception {
     try (var connection = db.open(); var query = connection.createStatement()) {
@@ -33,7 +28,7 @@ public final class Phase18RewardTransfersParity {
     try (var connection = db.open();
         var query = connection.createStatement();
         var rows = query.executeQuery(statement)) {
-      check(rows.next(), "missing fixture row");
+      require(rows.next(), "missing fixture row");
       return rows.getLong(1);
     }
   }
@@ -68,9 +63,9 @@ public final class Phase18RewardTransfersParity {
   private static void ground(Database db) throws Exception {
     var loot = new MonsterLootDao(db, new java.util.Random(42));
     int id = MonsterLootDao.SERIAL_BASE + 1;
-    check(loot.claim(22, "run", "sector", id).result() == 2, "denied other owner");
-    check(loot.claim(11, "other", "sector", id).result() == 2, "denied other run");
-    check(loot.claim(11, "run", "wrong", id).result() == 2, "denied other sector");
+    require(loot.claim(22, "run", "sector", id).result() == 2, "denied other owner");
+    require(loot.claim(11, "other", "sector", id).result() == 2, "denied other run");
+    require(loot.claim(11, "run", "wrong", id).result() == 2, "denied other sector");
     sql(db, "CREATE TRIGGER block_pick BEFORE UPDATE OF state ON monster_ground_loot "
         + "BEGIN SELECT RAISE(ABORT,'fixture late failure'); END");
     boolean failed = false;
@@ -79,14 +74,14 @@ public final class Phase18RewardTransfersParity {
     } catch (IllegalStateException problem) {
       failed = problem.getCause() != null;
     }
-    check(failed && scalar(db, "SELECT gold FROM game_character WHERE id=11") == 10, "early gold committed");
-    check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE state='GROUND'") == 1, "lost pending drop");
+    require(failed && scalar(db, "SELECT gold FROM game_character WHERE id=11") == 10, "early gold committed");
+    require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE state='GROUND'") == 1, "lost pending drop");
     sql(db, "DROP TRIGGER block_pick");
     var first = loot.claim(11, "run", "sector", id);
     var again = loot.claim(11, "run", "sector", id);
-    check(first.result() == 0 && !first.replay() && first.afterGold() == 17, "incorrect first pickup");
-    check(again.replay() && again.beforeGold() == 17 && again.afterGold() == 17, "duplicate payout");
-    check(scalar(db, "SELECT gold FROM game_character WHERE id=22") == 20, "other balance changed");
+    require(first.result() == 0 && !first.replay() && first.afterGold() == 17, "incorrect first pickup");
+    require(again.replay() && again.beforeGold() == 17 && again.afterGold() == 17, "duplicate payout");
+    require(scalar(db, "SELECT gold FROM game_character WHERE id=22") == 20, "other balance changed");
   }
 
   private static void groundWrites(Database db, String mode) throws Exception {
@@ -124,11 +119,11 @@ public final class Phase18RewardTransfersParity {
     }
     String state = groundState(db);
     System.out.printf("GROUND_FAULT %s refused=%s state=%s%n", mode, rejected, state);
-    check(rejected && state.equals("0/" + prior + "/0/0"), "partial ground transfer or lost cause");
+    require(rejected && state.equals("0/" + prior + "/0/0"), "partial ground transfer or lost cause");
     sql(db, "DROP TRIGGER refused_ground");
     var picked = loot.claim(11, "run", "sector", id);
     var replay = loot.claim(11, "run", "sector", id);
-    check(picked.result() == 0 && !picked.replay() && replay.replay()
+    require(picked.result() == 0 && !picked.replay() && replay.replay()
         && groundState(db).equals("1/" + (prior + 1) + "/1/1"), "ground retry or replay incorrect");
   }
 
@@ -144,17 +139,17 @@ public final class Phase18RewardTransfersParity {
   private static void cards(Database db) throws Exception {
     var cards = new StageSettlementDao(db, new java.util.Random(42));
     byte[] first = {3, 1, 4};
-    check(Arrays.equals(first, cards.saveReceipt(11, "run", 0, first)), "original receipt");
-    check(Arrays.equals(first, cards.saveReceipt(11, "run", 0, new byte[]{9})), "first receipt must win");
-    check(cards.receipt(22, "run", 0) == null, "receipt scoped by owner");
+    require(Arrays.equals(first, cards.saveReceipt(11, "run", 0, first)), "original receipt");
+    require(Arrays.equals(first, cards.saveReceipt(11, "run", 0, new byte[]{9})), "first receipt must win");
+    require(cards.receipt(22, "run", 0) == null, "receipt scoped by owner");
     long before = scalar(db, "SELECT gold FROM game_character WHERE id=11");
     var replay = cards.claim(11, "run", 0);
-    check(replay.replay() && replay.run().cards().getFirst().rewards().getFirst().gold() == 9,
+    require(replay.replay() && replay.run().cards().getFirst().rewards().getFirst().gold() == 9,
         "replay must return the real stored card");
-    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == before,
+    require(scalar(db, "SELECT gold FROM game_character WHERE id=11") == before,
         "replayed nonzero reward paid twice");
-    check(cards.claim(11, "run", 1).code().equals("ALREADY_CHOSEN"), "other card after selection");
-    check(cards.claim(22, "run", 0).code().equals("NOT_PREPARED"), "must not borrow a run");
+    require(cards.claim(11, "run", 1).code().equals("ALREADY_CHOSEN"), "other card after selection");
+    require(cards.claim(22, "run", 0).code().equals("NOT_PREPARED"), "must not borrow a run");
   }
 
   public static void cardWrite(Database db, StageSettlementDao cards, String mode) throws Exception {
@@ -191,21 +186,21 @@ public final class Phase18RewardTransfersParity {
       String reason = mode.equals("primary") ? "owned storage failure" : "Missing settlement";
       rejected = cause != null && cause.getMessage().contains(reason);
       if (mode.equals("primary") && rejected) {
-        check(cause.getSuppressed().length == 1, "rollback diagnostic did not retain the secondary error");
+        require(cause.getSuppressed().length == 1, "rollback diagnostic did not retain the secondary error");
       }
     }
     String snapshot = cardStoreFrame(db, row);
     System.out.printf("CARD_FAULT %s rejected=%s choice/items/status/link=%s%n", mode, rejected, snapshot);
-    check(rejected && snapshot.equals("-1/0/0/0"),
+    require(rejected && snapshot.equals("-1/0/0/0"),
         "ordinary claim committed a partial item or hid its cause");
     sql(db, "DROP TRIGGER refused_card_write");
     var granted = cards.claim(1, "run_cat_xml", 0);
     var repeated = cards.claim(1, "run_cat_xml", 0);
-    check(granted.ok() && repeated.ok() && cardStoreFrame(db, row).equals("0/1/1/1"),
+    require(granted.ok() && repeated.ok() && cardStoreFrame(db, row).equals("0/1/1/1"),
         "not exactly one item");
-    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND grade='HIGH'") == 1,
+    require(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND grade='HIGH'") == 1,
         "restored item grade");
-    check(scalar(db, "SELECT count(*) FROM equipment_instance_status s JOIN character_inventory i"
+    require(scalar(db, "SELECT count(*) FROM equipment_instance_status s JOIN character_inventory i"
         + " ON s.instance_id=i.id WHERE i.character_id=1 AND s.status_key='owned-bonus' AND value=2.5") == 1,
         "committed card points at the wrong instance status");
     System.out.println("CARD_RETRY " + mode + " 0/1/1/1 grade=HIGH stat=2.5");
@@ -220,7 +215,7 @@ public final class Phase18RewardTransfersParity {
         "INSERT INTO solo_run_performance VALUES(1,'solo-one','SSS')");
     for (String run : List.of("solo-one", "solo-two")) {
       var board = vanilla.prepare(1, run, "StCatGold", "NORMAL", "SS", 2);
-      check(board.cards().getFirst().rewards().getFirst().gold() == 25, "unaltered stored card");
+      require(board.cards().getFirst().rewards().getFirst().gold() == 25, "unaltered stored card");
     }
     var policy = new org.jfzr.balance.SoloBalance(true, 4, 2, 3, 2, 150, 0);
     try (var db = new Database(stock.file().toString(), policy)) {
@@ -228,17 +223,17 @@ public final class Phase18RewardTransfersParity {
       if (!mode.equals("solo-normal")) {
         refuseSoloWrite(db, claims, mode);
       }
-      check(claims.claim(1, "solo-one", 0).ok(), "first solo claim");
-      check(claims.claim(1, "solo-one", 0).replay(), "first solo replay");
+      require(claims.claim(1, "solo-one", 0).ok(), "first solo claim");
+      require(claims.claim(1, "solo-one", 0).replay(), "first solo replay");
       String first = soloState(db);
-      check(first.equals("155/40/20/1/1/2"), "first clear: " + first);
-      check(claims.claim(1, "solo-two", 0).ok(), "next solo claim");
-      check(claims.claim(1, "solo-two", 0).replay(), "next solo replay");
+      require(first.equals("155/40/20/1/1/2"), "first clear: " + first);
+      require(claims.claim(1, "solo-two", 0).ok(), "next solo claim");
+      require(claims.claim(1, "solo-two", 0).replay(), "next solo replay");
       String total = soloState(db);
-      check(total.equals("192/56/28/2/1/4"), "repeat stage: " + total);
-      check(scalar(db, "SELECT count(*) FROM solo_clear_income WHERE tier='SSS' AND first_clear=1"
+      require(total.equals("192/56/28/2/1/4"), "repeat stage: " + total);
+      require(scalar(db, "SELECT count(*) FROM solo_clear_income WHERE tier='SSS' AND first_clear=1"
           + " AND gold=30 AND cash=40 AND bound=20") == 1, "first observed performance");
-      check(scalar(db, "SELECT count(*) FROM solo_clear_income WHERE tier='SS' AND first_clear=0"
+      require(scalar(db, "SELECT count(*) FROM solo_clear_income WHERE tier='SS' AND first_clear=0"
           + " AND gold=12 AND cash=16 AND bound=8") == 1, "stored rank fallback");
       System.out.println("SOLO_RETRY " + mode + " first=" + first + " repeated-stage=" + total);
     }
@@ -260,8 +255,8 @@ public final class Phase18RewardTransfersParity {
     }
     String state = soloState(db);
     System.out.println("SOLO_FAULT " + mode + " refused=" + refused + " state=" + state);
-    check(refused && state.equals("100/0/0/0/0/0"), "partial or lost solo reward: " + state);
-    check(scalar(db, "SELECT count(*) FROM stage_settlement_run WHERE chosen_index IS NOT NULL") == 0,
+    require(refused && state.equals("100/0/0/0/0/0"), "partial or lost solo reward: " + state);
+    require(scalar(db, "SELECT count(*) FROM stage_settlement_run WHERE chosen_index IS NOT NULL") == 0,
         "a refused solo receipt marked a board as claimed");
     sql(db, "DROP TRIGGER refused_solo");
   }
@@ -301,19 +296,19 @@ public final class Phase18RewardTransfersParity {
     var equipment = new EquipmentDao(db);
     var bag = new org.jfzr.feature.FeatureDb(db).inventory(11);
     int originalTab = bag.stream().filter(item -> item.id() == 5).findFirst().orElseThrow().tab();
-    check(bag.size() == 2049, "large ordinary role inventory fixture");
+    require(bag.size() == 2049, "large ordinary role inventory fixture");
     int item = org.jfzr.protocol.ItemHash.of("fixture");
     var beforeMove = equipment.inventoryMetadata(11, 5, originalTab, item);
-    check(beforeMove != null && "RARE".equals(beforeMove.grade()), "original display metadata");
+    require(beforeMove != null && "RARE".equals(beforeMove.grade()), "original display metadata");
     sql(db, "UPDATE character_inventory SET tab=8 WHERE character_id=11 AND id=5");
-    check(equipment.inventoryMetadata(11, 5, originalTab, item) == null, "old tab must not follow a moved item");
+    require(equipment.inventoryMetadata(11, 5, originalTab, item) == null, "old tab must not follow a moved item");
     var live = equipment.committedRewardMetadata(11, 5, item);
-    check(beforeMove.equals(live), "moved card retains its actual inventory grade");
-    check(equipment.committedRewardMetadata(22, 5, item) == null, "do not borrow another role's instance");
-    check(equipment.committedRewardMetadata(11, 5, org.jfzr.protocol.ItemHash.of("other")) == null,
+    require(beforeMove.equals(live), "moved card retains its actual inventory grade");
+    require(equipment.committedRewardMetadata(22, 5, item) == null, "do not borrow another role's instance");
+    require(equipment.committedRewardMetadata(11, 5, org.jfzr.protocol.ItemHash.of("other")) == null,
         "mismatched item definition");
     sql(db, "UPDATE character_inventory SET equipped=1 WHERE id=5");
-    check(equipment.committedRewardMetadata(11, 5, item) == null, "equipped item still uses definition fallback");
+    require(equipment.committedRewardMetadata(11, 5, item) == null, "equipped item still uses definition fallback");
   }
 
   private static void separatedStatusRows() throws Exception {
@@ -339,7 +334,7 @@ public final class Phase18RewardTransfersParity {
       } finally {
         reader.close();
       }
-      check(values.equals(java.util.Map.of("A", 11f, "B", 7f)), "status values crossed item rows: " + values);
+      require(values.equals(java.util.Map.of("A", 11f, "B", 7f)), "status values crossed item rows: " + values);
     }
   }
 
@@ -348,9 +343,9 @@ public final class Phase18RewardTransfersParity {
     var choose = MonsterLootDao.class.getDeclaredMethod("choose", List.class);
     range.setAccessible(true);
     choose.setAccessible(true);
-    check(Arrays.equals((int[]) range.invoke(null, "(2,4)"), new int[]{2, 4}), "drop bounds");
+    require(Arrays.equals((int[]) range.invoke(null, "(2,4)"), new int[]{2, 4}), "drop bounds");
     var source = new MonsterLootDao(null, new java.util.Random(42));
-    check((int) choose.invoke(source, List.of(0.0, 1.0)) == 1, "zero-weight choice");
+    require((int) choose.invoke(source, List.of(0.0, 1.0)) == 1, "zero-weight choice");
   }
 
   private static void dyeWallet(Database db) throws Exception {
@@ -364,10 +359,10 @@ public final class Phase18RewardTransfersParity {
         "INSERT INTO direct_purchase_product VALUES(41,6,10,1,1),(42,0,99,1,1),(43,0,1,1,1),(44,0,1,0,1)");
     var store = new SessionValuesDao(db);
     for (long rejected : new long[] {42, 43, 44, 999}) {
-      check(store.buyDye(11, rejected).equals(new SessionValuesDao.DyePurchase(false, 0, 0, 0, 30)),
+      require(store.buyDye(11, rejected).equals(new SessionValuesDao.DyePurchase(false, 0, 0, 0, 30)),
           "unknown, disabled or unaffordable product changed the wallet");
     }
-    check(!store.buyDye(22, 41).success(), "purchase borrowed another player's funds");
+    require(!store.buyDye(22, 41).success(), "purchase borrowed another player's funds");
     sql(db, "CREATE TRIGGER reject_dye_ledger BEFORE INSERT ON dye_point_purchase "
         + "BEGIN SELECT RAISE(ROLLBACK,'fixture dye receipt unavailable'); END");
     try {
@@ -375,17 +370,17 @@ public final class Phase18RewardTransfersParity {
       throw new AssertionError("missing dye ledger accepted");
     } catch (IllegalStateException failure) {
       var cause = failure.getCause();
-      check(cause != null && cause.getMessage().contains("fixture dye receipt unavailable"),
+      require(cause != null && cause.getMessage().contains("fixture dye receipt unavailable"),
           "the original dye receipt failure was replaced");
     }
-    check(store.dyePoints(11) == 0 && scalar(db, "SELECT cash_point FROM account WHERE id=11") == 30,
+    require(store.dyePoints(11) == 0 && scalar(db, "SELECT cash_point FROM account WHERE id=11") == 30,
         "half-written dye purchase");
     sql(db, "DROP TRIGGER reject_dye_ledger");
-    check(store.buyDye(11, 41).equals(new SessionValuesDao.DyePurchase(true, 0, 7, 6, 24)),
+    require(store.buyDye(11, 41).equals(new SessionValuesDao.DyePurchase(true, 0, 7, 6, 24)),
         "authored discounted price or dye credit changed");
-    check(scalar(db, "SELECT COUNT(*) FROM dye_point_purchase WHERE account_id=11 AND old_points=0 "
+    require(scalar(db, "SELECT COUNT(*) FROM dye_point_purchase WHERE account_id=11 AND old_points=0 "
         + "AND new_points=7 AND cash_cost=6 AND points_added=7") == 1, "wrong dye receipt");
-    check(store.dyePoints(22) == 0 && scalar(db, "SELECT cash_point FROM account WHERE id=22") == 5,
+    require(store.dyePoints(22) == 0 && scalar(db, "SELECT cash_point FROM account WHERE id=22") == 5,
         "unrelated wallet changed");
   }
 
@@ -399,18 +394,18 @@ public final class Phase18RewardTransfersParity {
     var day = java.time.LocalDate.of(2020, 6, 1);
     var regular = new VipEffectsDao.Active(2, "A", false, java.util.Map.of());
     var vip = new VipEffectsDao.Active(2, "A", true, java.util.Map.of());
-    check(store.fatigue(11, regular, day).equals(new SessionValuesDao.Fatigue(90, -1, 90, -1, 0)),
+    require(store.fatigue(11, regular, day).equals(new SessionValuesDao.Fatigue(90, -1, 90, -1, 0)),
         "regular daily allowance changed");
     sql(db, "UPDATE character_fatigue SET base_spent=9,membership_spent=4 WHERE character_id=11");
-    check(store.fatigue(11, vip, day).equals(new SessionValuesDao.Fatigue(81, 11, 90, 15, 13)),
+    require(store.fatigue(11, vip, day).equals(new SessionValuesDao.Fatigue(81, 11, 90, 15, 13)),
         "same day reset spent fatigue");
-    check(store.fatigue(11, vip, day.plusDays(1)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
+    require(store.fatigue(11, vip, day.plusDays(1)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
         "next business day did not reset spending");
     sql(db, "UPDATE character_fatigue SET base_spent=17,membership_spent=3 WHERE character_id=11");
     var afterMidnight = new SessionValuesDao.Fatigue(73, 12, 90, 15, 20);
-    check(store.fatigue(11, vip, day).equals(afterMidnight), "late prior-day read erased new-day spending");
-    check(store.fatigue(11, vip, day.plusDays(1)).equals(afterMidnight), "current-day retry reset twice");
-    check(store.fatigue(11, vip, day.plusDays(2)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
+    require(store.fatigue(11, vip, day).equals(afterMidnight), "late prior-day read erased new-day spending");
+    require(store.fatigue(11, vip, day.plusDays(1)).equals(afterMidnight), "current-day retry reset twice");
+    require(store.fatigue(11, vip, day.plusDays(2)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
         "following rollover no longer replenishes the daily allowance");
   }
 
@@ -432,24 +427,24 @@ public final class Phase18RewardTransfersParity {
       generateOwnedGear(db);
       throw new AssertionError("False successful generated ground status");
     } catch (java.sql.SQLException failure) {
-      check(failure.getMessage().contains("Ground loot status was not persisted"), "wrong SQL cause");
+      require(failure.getMessage().contains("Ground loot status was not persisted"), "wrong SQL cause");
     }
-    check(scalar(db, "SELECT count(*) FROM monster_loot_death") == 0, "partial death receipt");
-    check(scalar(db, "SELECT count(*) FROM monster_ground_loot") == 0, "partial ground item");
-    check(scalar(db, "SELECT count(*) FROM monster_ground_status") == 1, "partial rolled attributes");
+    require(scalar(db, "SELECT count(*) FROM monster_loot_death") == 0, "partial death receipt");
+    require(scalar(db, "SELECT count(*) FROM monster_ground_loot") == 0, "partial ground item");
+    require(scalar(db, "SELECT count(*) FROM monster_ground_status") == 1, "partial rolled attributes");
     sql(db, "DROP TRIGGER owned_status_fault");
     long ground = generateOwnedGear(db);
-    check(scalar(db, "SELECT count(*) FROM monster_loot_death") == 1, "normal receipt");
-    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground) == 3,
+    require(scalar(db, "SELECT count(*) FROM monster_loot_death") == 1, "normal receipt");
+    require(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground) == 3,
         "normal status count");
-    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground
+    require(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground
         + " AND status_key='owned-bonus' AND value=7.25") == 1, "normal exact bonus");
-    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground
+    require(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=" + ground
         + " AND status_key='owned-zero' AND value=0") == 1, "normal zero bonus");
-    check(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=99 AND value=7") == 1,
+    require(scalar(db, "SELECT count(*) FROM monster_ground_status WHERE loot_id=99 AND value=7") == 1,
         "unrelated status changed");
     try (var connection = db.open()) {
-      check(GroundLootPersistence.alreadyDropped(connection, 11, "run", "sec", 43), "replay receipt absent");
+      require(GroundLootPersistence.alreadyDropped(connection, 11, "run", "sec", 43), "replay receipt absent");
     }
     System.out.printf("GENERATED_STATUS %s one receipt/one item/three precise statuses%n", mode);
   }
@@ -461,7 +456,7 @@ public final class Phase18RewardTransfersParity {
       GroundLootPersistence.recordDeath(connection, 11, "run", "sec", 43, "OwnedNpc");
       var drops = GroundLootPersistence.persistGroundDrops(connection, 11, "run", "sec", 43,
           1, 2, 3, 0, List.of(item));
-      check(drops.size() == 1, "normal generated item count");
+      require(drops.size() == 1, "normal generated item count");
       long id = scalarGroundId(connection);
       txn.commit();
       return id;
@@ -470,7 +465,7 @@ public final class Phase18RewardTransfersParity {
 
   private static long scalarGroundId(java.sql.Connection connection) throws Exception {
     try (var query = connection.createStatement(); var rows = query.executeQuery("SELECT id FROM monster_ground_loot")) {
-      check(rows.next(), "missing generated ground identity");
+      require(rows.next(), "missing generated ground identity");
       return rows.getLong(1);
     }
   }
@@ -490,38 +485,38 @@ public final class Phase18RewardTransfersParity {
       var loot = new MonsterLootDao(db, new java.util.Random(42));
       int overSerial = MonsterLootDao.SERIAL_BASE + 10;
       var over = loot.claim(11, "run", "sector", overSerial);
-      check(over.result() == 3 && !over.replay()
+      require(over.result() == 3 && !over.replay()
           && over.beforeGold() == 2147483640L && over.afterGold() == 2147483640L,
           "over-cap gold pickup must return result 3 without changing gold");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483640L,
+      require(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483640L,
           "over-cap gold pickup mutated db balance");
-      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=10 AND state='GROUND'") == 1,
+      require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=10 AND state='GROUND'") == 1,
           "over-cap gold pickup did not preserve GROUND state");
 
       sql(db, "UPDATE game_character SET gold=2147483630 WHERE id=11");
       var retried = loot.claim(11, "run", "sector", overSerial);
-      check(retried.result() == 0 && !retried.replay()
+      require(retried.result() == 0 && !retried.replay()
           && retried.beforeGold() == 2147483630L && retried.afterGold() == 2147483640L,
           "retry after spending gold must succeed");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483640L,
+      require(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483640L,
           "retry db balance mismatch");
-      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=10 AND state='PICKED'") == 1,
+      require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=10 AND state='PICKED'") == 1,
           "retry did not mark drop PICKED");
 
       var boundary = loot.claim(11, "run", "sector", MonsterLootDao.SERIAL_BASE + 11);
-      check(boundary.result() == 0 && !boundary.replay()
+      require(boundary.result() == 0 && !boundary.replay()
           && boundary.beforeGold() == 2147483640L && boundary.afterGold() == Integer.MAX_VALUE,
           "exact Integer.MAX_VALUE boundary pickup must succeed");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == Integer.MAX_VALUE,
+      require(scalar(db, "SELECT gold FROM game_character WHERE id=11") == Integer.MAX_VALUE,
           "boundary db balance mismatch");
-      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=11 AND state='PICKED'") == 1,
+      require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=11 AND state='PICKED'") == 1,
           "boundary drop not marked PICKED");
 
       var overflow = loot.claim(11, "run", "sector", MonsterLootDao.SERIAL_BASE + 12);
-      check(overflow.result() == 3 && !overflow.replay()
+      require(overflow.result() == 3 && !overflow.replay()
           && overflow.beforeGold() == Integer.MAX_VALUE && overflow.afterGold() == Integer.MAX_VALUE,
           "64-bit overflow drop must return result 3");
-      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=12 AND state='GROUND'") == 1,
+      require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=12 AND state='GROUND'") == 1,
           "64-bit overflow drop did not remain GROUND");
 
       boolean negativeRejected = false;
@@ -530,8 +525,8 @@ public final class Phase18RewardTransfersParity {
       } catch (IllegalStateException expected) {
         negativeRejected = true;
       }
-      check(negativeRejected, "negative drop gold must throw IllegalStateException");
-      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=13 AND state='GROUND'") == 1,
+      require(negativeRejected, "negative drop gold must throw IllegalStateException");
+      require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=13 AND state='GROUND'") == 1,
           "negative drop did not remain GROUND");
     }
   }
@@ -599,12 +594,12 @@ public final class Phase18RewardTransfersParity {
           buf.release();
         }
       }
-      check(opcodes.equals(List.of(51373)), "expected only 51373 fallback packet, got: " + opcodes);
-      check(Arrays.equals(pickupBody, org.jfzr.protocol.GroundLootCodec.result(serial, 2)),
+      require(opcodes.equals(List.of(51373)), "expected only 51373 fallback packet, got: " + opcodes);
+      require(Arrays.equals(pickupBody, org.jfzr.protocol.GroundLootCodec.result(serial, 2)),
           "fallback 51373 payload must report result 2");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+      require(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
           "failed pickup mutated gold");
-      check(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=1 AND state='GROUND'") == 1,
+      require(scalar(db, "SELECT COUNT(*) FROM monster_ground_loot WHERE id=1 AND state='GROUND'") == 1,
           "failed pickup removed ground state");
     } finally {
       channel.finishAndReleaseAll();

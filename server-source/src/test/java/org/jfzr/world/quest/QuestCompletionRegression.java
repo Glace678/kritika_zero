@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -51,8 +52,8 @@ public final class QuestCompletionRegression {
     Path root = Path.of(args[0]).toRealPath();
     Path seed = Path.of(args[1]).toRealPath();
     Path scratch = Path.of(args[2]).toRealPath();
-    check(seed.getFileName().toString().equals("static-only.db"), "Only the static seed is allowed");
-    check(!scratch.startsWith(root), "Scratch must be outside the resource tree");
+    require(seed.getFileName().toString().equals("static-only.db"), "Only the static seed is allowed");
+    require(!scratch.startsWith(root), "Scratch must be outside the resource tree");
     verifyEmpty(seed);
     Path privateDir = Files.createTempDirectory(scratch, "quest-business-");
     Path file = privateDir.resolve("quest-business.db");
@@ -77,7 +78,7 @@ public final class QuestCompletionRegression {
       for (var table : List.of("account", "game_character", "character_quest", "character_inventory",
           "character_quest_history", "character_quest_reward_event", "character_exp_event")) {
         try (var rows = sql.executeQuery("SELECT 1 FROM " + table + " LIMIT 1")) {
-          check(!rows.next(), "Nonempty fixture " + table);
+          require(!rows.next(), "Nonempty fixture " + table);
         }
       }
     }
@@ -88,12 +89,12 @@ public final class QuestCompletionRegression {
     System.setProperty("jfzr.resource.root", root.toString());
     System.setProperty("jfzr.resourceRoot", root.toString());
     ServerConfig config = ServerConfig.load();
-    check(Path.of(config.databasePath()).toRealPath().equals(file), "Incorrect test database");
+    require(Path.of(config.databasePath()).toRealPath().equals(file), "Incorrect test database");
     System.out.printf("test=QuestSync.complete opcode=0x0138 pid=%d synthetic=true tcp=false%n",
         ProcessHandle.current().pid());
     try (var game = GameContext.create(config)) {
       var rule = new QuestRulesDao(game.database()).find(QUEST);
-      check(rule.level() == 3, "Starter level");
+      require(rule.level() == 3, "Starter level");
       verifySelection(game, rule);
       runCase(game, rule, 1, rollback);
       if (!rollback) {
@@ -102,7 +103,7 @@ public final class QuestCompletionRegression {
       }
       try (var db = game.database().open(); var sql = db.createStatement()) {
         try (var rows = sql.executeQuery("PRAGMA foreign_key_check")) {
-          check(!rows.next(), "Foreign key violations");
+          require(!rows.next(), "Foreign key violations");
         }
       }
     }
@@ -116,8 +117,8 @@ public final class QuestCompletionRegression {
   private static void verifySelection(GameContext game, QuestRulesDao.Rule rule) throws Exception {
     var reward = rule.reward("COMPLETE");
     var choices = reward.child("SelectableItems").pairs();
-    check(choices.size() == 3 && "1".equals(choices.get(ARMOR)), "Expected armor choice");
-    check(reward.child("ItemsToGive").pairs().equals(Map.of(POTION, "3")), "Fixed quest reward");
+    require(choices.size() == 3 && "1".equals(choices.get(ARMOR)), "Expected armor choice");
+    require(reward.child("ItemsToGive").pairs().equals(Map.of(POTION, "3")), "Fixed quest reward");
     String query = "SELECT DISTINCT i.EquipInfo_EquipCategory FROM ItemInfo i"
         + " JOIN class_equip_category c ON c.category=i.EquipInfo_EquipCategory"
         + " JOIN ClassInfo a ON CAST(a.ClassType AS INTEGER)=c.class_type"
@@ -127,10 +128,10 @@ public final class QuestCompletionRegression {
       match.setInt(2, CLASS_ID);
       match.setString(3, QUEST);
       try (var rows = match.executeQuery()) {
-        check(rows.next() && "HEAVYARMOR".equals(rows.getString(1)) && !rows.next(), "Invalid class reward");
+        require(rows.next() && "HEAVYARMOR".equals(rows.getString(1)) && !rows.next(), "Invalid class reward");
       }
     }
-    check(!choices.containsKey(POTION), "Negative control must not be selectable");
+    require(!choices.containsKey(POTION), "Negative control must not be selectable");
   }
 
   // Distinguish the 64-bit wire ID from the two columns named item_serial[_hi].
@@ -139,7 +140,7 @@ public final class QuestCompletionRegression {
     try (var db = game.database().open(); var update = db.prepareStatement(query)) {
       update.setLong(1, HIGH_BASE);
       update.setLong(2, HIGH_BASE);
-      check(update.executeUpdate() == 1, "Expected a fresh equipment sequence");
+      require(update.executeUpdate() == 1, "Expected a fresh equipment sequence");
     }
   }
 
@@ -152,11 +153,11 @@ public final class QuestCompletionRegression {
       int owner = session.characterId();
       var service = new QuestSync(game);
       Snapshot before = snapshot(game, owner, "before");
-      check(before.inventory().isEmpty() && before.archive().isEmpty() && before.events().isEmpty(), "New role");
-      check("COMPLETABLE".equals(before.state()), "Starter must be ready before submission");
+      require(before.inventory().isEmpty() && before.archive().isEmpty() && before.events().isEmpty(), "New role");
+      require("COMPLETABLE".equals(before.state()), "Starter must be ready before submission");
       var wrong = submit(service, session, channel, POTION, "wrong");
-      check(wrong.failures().equals(List.of(5)) && wrong.items().isEmpty(), "Wrong selection reply");
-      check(before.equals(snapshot(game, owner, "wrong")), "Rejected selection changed the database");
+      require(wrong.failures().equals(List.of(5)) && wrong.items().isEmpty(), "Wrong selection reply");
+      require(before.equals(snapshot(game, owner, "wrong")), "Rejected selection changed the database");
       if (rollback) {
         abortAfterArchive(game, service, session, channel, before);
       }
@@ -168,8 +169,8 @@ public final class QuestCompletionRegression {
           owner, after.archive(), after.events(), before.role(), after.role(),
           before.licenses(), after.licenses());
       var repeat = submit(service, session, channel, ARMOR, "repeat");
-      check(repeat.failures().equals(List.of(3)) && repeat.items().isEmpty(), "Duplicate submission reply");
-      check(after.equals(snapshot(game, owner, "repeat")), "Already committed receipt changed on retry");
+      require(repeat.failures().equals(List.of(3)) && repeat.items().isEmpty(), "Duplicate submission reply");
+      require(after.equals(snapshot(game, owner, "repeat")), "Already committed receipt changed on retry");
       System.out.printf("owner=%d inventoryDelta=2 historyDelta=1 eventDelta=1 wrongDelta=0 retryDelta=0%n",
           owner);
     } finally {
@@ -194,8 +195,8 @@ public final class QuestCompletionRegression {
       sql.execute(fault);
       try {
         var failed = submit(service, session, channel, ARMOR, "rollback");
-        check(failed.failures().equals(List.of(3)) && failed.items().isEmpty(), "Rollback reply");
-        check(before.equals(snapshot(game, session.characterId(), "rollback")), "Partial reward after abort");
+        require(failed.failures().equals(List.of(3)) && failed.items().isEmpty(), "Rollback reply");
+        require(before.equals(snapshot(game, session.characterId(), "rollback")), "Partial reward after abort");
       } finally {
         sql.execute("DROP TRIGGER quest_regression_abort");
       }
@@ -206,22 +207,22 @@ public final class QuestCompletionRegression {
     String login = "QuestProof" + index;
     var account = game.accounts().findOrCreate(login, UUID.randomUUID().toString());
     var role = game.characters().create(login, 0, "QProof" + index, CLASS_ID, rule.level(), null, null);
-    check(role != null && role.accountId() == account.id() && role.classId() == CLASS_ID, "Owner");
+    require(role != null && role.accountId() == account.id() && role.classId() == CLASS_ID, "Owner");
     session.account(login);
     session.accountId(account.id());
     session.characterId(Math.toIntExact(role.id()));
     session.questNpc(1, game.quests().definition(QUEST).completeNpc());
     var runtime = new QuestRuntimeDao(game.database());
-    check(runtime.registerAvailable(role.id(), List.of(QUEST)) == 1, "Starter registration");
+    require(runtime.registerAvailable(role.id(), List.of(QUEST)) == 1, "Starter registration");
     var accepted = runtime.accept(role.id(), QUEST);
-    check(accepted.ok() && accepted.changed(), "Starter acceptance " + accepted.code());
-    check("ACCEPTED".equals(game.quests().stateOf(role.id(), QUEST)), "Not ready yet");
+    require(accepted.ok() && accepted.changed(), "Starter acceptance " + accepted.code());
+    require("ACCEPTED".equals(game.quests().stateOf(role.id(), QUEST)), "Not ready yet");
     var objectives = rule.complete().child("NpcConditions").children();
-    check(objectives.size() == 2, "Expected both tutorial goals");
+    require(objectives.size() == 2, "Expected both tutorial goals");
     for (var objective : objectives) {
       var stages = objective.child("ApprovedStages").strings();
-      check(stages.size() == 1 && objective.number("Value", -1) == 1, "Tutorial condition");
-      check(game.quests().recordKill(role.id(), QUEST, stages.getFirst(), objective.value("Key")), "Goal");
+      require(stages.size() == 1 && objective.number("Value", -1) == 1, "Tutorial condition");
+      require(game.quests().recordKill(role.id(), QUEST, stages.getFirst(), objective.value("Key")), "Goal");
     }
     System.out.printf("owner=%d level=%d class=%d quest=%s state=%s syntheticGoalInputs=%d%n",
         role.id(), role.level(), role.classId(), QUEST,
@@ -234,7 +235,7 @@ public final class QuestCompletionRegression {
         .bytes(RoleListBuilder.wstr(selected)).u8(0).toByteArray();
     var packet = new Packet(0x0138, request);
     String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(packet.body()));
-    check(channel.outboundMessages().isEmpty(), "Leaked outbound frames between submissions");
+    require(channel.outboundMessages().isEmpty(), "Leaked outbound frames between submissions");
     service.complete(session, packet.body());
     channel.runPendingTasks();
     Delivery delivered = new Delivery(new ArrayList<>(), new ArrayList<>());
@@ -259,19 +260,19 @@ public final class QuestCompletionRegression {
   }
 
   private static void inspectFrame(ByteBuf buffer, Delivery delivered) {
-    check(buffer.readUnsignedShortLE() == buffer.readableBytes() + 2, "Unexpected frame size");
-    check(buffer.readUnsignedShortLE() == 21984, "Frame stream");
+    require(buffer.readUnsignedShortLE() == buffer.readableBytes() + 2, "Unexpected frame size");
+    require(buffer.readUnsignedShortLE() == 21984, "Frame stream");
     int opcode = buffer.readUnsignedShortLE();
     byte[] body = new byte[buffer.readableBytes()];
     buffer.readBytes(body);
     if (opcode == 46427) {
       var response = new PacketReader(body);
       delivered.failures().add(Math.toIntExact(response.u32()));
-      check(QUEST.equals(QuestCodec.readString(response)), "Failure for wrong quest");
+      require(QUEST.equals(QuestCodec.readString(response)), "Failure for wrong quest");
     } else if (opcode == 0xED8C) {
       var fields = ActorInventoryNativeCodec.decode(opcode, body).values();
       var item = (Map<?, ?>) fields.get("ItemInfo");
-      check(number(fields, "ChangeReason") == 1, "Expected acquired item");
+      require(number(fields, "ChangeReason") == 1, "Expected acquired item");
       delivered.items().add(new WireItem(number(item, "Serial"), number(item, "ItemHash"),
           number(item, "StackCount"), number(fields, "DeltaStackCount"), number(fields, "TabIndex"),
           number(fields, "SlotIndex")));
@@ -283,28 +284,28 @@ public final class QuestCompletionRegression {
   }
 
   private static void verifyCommit(int owner, int index, Delivery result, Snapshot after) {
-    check(result.failures().isEmpty() && result.items().size() == 2, "Two item deliveries");
-    check(after.archive().equals(List.of("COMPLETED:" + ARMOR + ":quest-submit-0x0138")), "Archive");
-    check(after.events().equals(List.of(ARMOR)), "One COMPLETE event");
-    check(!"COMPLETABLE".equals(after.state()), "Cannot remain ready after archive");
-    check(after.inventory().size() == 2, "Two persisted items");
+    require(result.failures().isEmpty() && result.items().size() == 2, "Two item deliveries");
+    require(after.archive().equals(List.of("COMPLETED:" + ARMOR + ":quest-submit-0x0138")), "Archive");
+    require(after.events().equals(List.of(ARMOR)), "One COMPLETE event");
+    require(!"COMPLETABLE".equals(after.state()), "Cannot remain ready after archive");
+    require(after.inventory().size() == 2, "Two persisted items");
     var actual = new TreeMap<String, Integer>();
     var identities = new ArrayList<Long>();
     for (var item : after.inventory()) {
-      check(item.id() > 0 && item.serial() > 0 && item.high() == 0, "Issued serial");
-      check(!identities.contains(item.serial()), "Duplicate serial");
+      require(item.id() > 0 && item.serial() > 0 && item.high() == 0, "Issued serial");
+      require(!identities.contains(item.serial()), "Duplicate serial");
       identities.add(item.serial());
       if (index == 2) {
-        check(item.id() > HIGH_BASE && item.id() != item.serial(), "Negative alias control");
+        require(item.id() > HIGH_BASE && item.id() != item.serial(), "Negative alias control");
       }
       var expected = new WireItem(item.id(), Integer.toUnsignedLong(ItemHash.of(item.name())),
           item.count(), item.count(), item.tab(), item.slot());
-      check(result.items().contains(expected), "Frame identity differs from inventory " + item.name());
+      require(result.items().contains(expected), "Frame identity differs from inventory " + item.name());
       actual.put(item.name(), item.count());
       System.out.printf("owner=%d item=%s id=%d item_serial=%d item_serial_hi=%d count=%d wireSerial=%d%n",
           owner, item.name(), item.id(), item.serial(), item.high(), item.count(), expected.serial());
     }
-    check(actual.equals(Map.of(POTION, 3, ARMOR, 1)), "Reward mismatch");
+    require(actual.equals(Map.of(POTION, 3, ARMOR, 1)), "Reward mismatch");
   }
 
   private static Snapshot snapshot(GameContext game, int owner, String phase) throws Exception {
@@ -314,7 +315,7 @@ public final class QuestCompletionRegression {
       var history = entries(db, owner, "SELECT state||':'||reward||':'||source FROM character_quest_history");
       var events = entries(db, owner, "SELECT selected_item FROM character_quest_reward_event", "COMPLETE");
       var states = entries(db, owner, "SELECT state FROM character_quest");
-      check(states.size() <= 1, "Duplicate active quest state");
+      require(states.size() <= 1, "Duplicate active quest state");
       var snapshot = new Snapshot(inventory, history, events, states.isEmpty() ? null : states.getFirst(),
           role(db, owner), licenses(db, owner), credit(db, owner));
       emitState(owner, phase, snapshot);
@@ -354,7 +355,7 @@ public final class QuestCompletionRegression {
     try (var read = db.prepareStatement(sql)) {
       read.setInt(1, owner);
       try (var rows = read.executeQuery()) {
-        check(rows.next(), "Missing experience summary");
+        require(rows.next(), "Missing experience summary");
         return new Credit(rows.getInt(1), rows.getLong(2), rows.getInt(3), rows.getLong(4));
       }
     }
@@ -365,7 +366,7 @@ public final class QuestCompletionRegression {
     try (var read = db.prepareStatement(sql)) {
       read.setInt(1, owner);
       try (var rows = read.executeQuery()) {
-        check(rows.next(), "Missing role");
+        require(rows.next(), "Missing role");
         return new Progress(rows.getInt(1), rows.getLong(2), rows.getLong(3), rows.getLong(4));
       }
     }
@@ -417,12 +418,6 @@ public final class QuestCompletionRegression {
       }
     }
     return List.copyOf(values);
-  }
-
-  private static void check(boolean passed, String detail) {
-    if (!passed) {
-      throw new AssertionError(detail);
-    }
   }
 
   private record Item(long id, long serial, long high, String name, int count, int tab, int slot) {}

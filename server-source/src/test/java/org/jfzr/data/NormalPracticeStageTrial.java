@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】这是本地应用而非 TCP 或 Windows 真机，不代替真实玩家档或资源。
 package org.jfzr.data;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
@@ -30,9 +31,9 @@ public final class NormalPracticeStageTrial {
     Path output = Path.of(args[1]).toRealPath();
     Path original = Path.of(args[2]).toRealPath();
     String h = org.jfzr.world.quest.QuestXmlCorpus.digest(source);
-    need(h.equals("46f543883b09ebea2d2de9dfe7cb9350d66c265a71ecd413ccb2831642be865e"),
+    require(h.equals("46f543883b09ebea2d2de9dfe7cb9350d66c265a71ecd413ccb2831642be865e"),
         "unapproved static projection");
-    need(!output.startsWith(original) && output.getFileName().toString().startsWith("owned-loop-"),
+    require(!output.startsWith(original) && output.getFileName().toString().startsWith("owned-loop-"),
         "not a private scratch directory");
     Path dbFile = output.resolve("test-only.db");
     Files.copy(source, dbFile);
@@ -62,7 +63,7 @@ public final class NormalPracticeStageTrial {
     try (var connection = database.open(); var statement = connection.createStatement()) {
       statement.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
       if (Boolean.getBoolean("fixture.drift")) {
-        need(statement.executeUpdate("UPDATE StageInfo SET StartingDirection='(0.00,0.00,1.00)' "
+        require(statement.executeUpdate("UPDATE StageInfo SET StartingDirection='(0.00,0.00,1.00)' "
             + "WHERE Id='RgEvent_Training02'") == 1, "test-only mismatched pose projection");
       }
       for (String resource : List.of("/gameplay_defaults.sql", "/quest_runtime_defaults.sql",
@@ -112,7 +113,7 @@ public final class NormalPracticeStageTrial {
         var write = db.prepareStatement("UPDATE game_character SET level=? WHERE id=?")) {
       write.setInt(1, Integer.getInteger("fixture.level", 3));
       write.setLong(2, role.id());
-      need(write.executeUpdate() == 1, "anonymous saved eligible-level fixture");
+      require(write.executeUpdate() == 1, "anonymous saved eligible-level fixture");
     }
     role = game.characters().findById(role.id());
     var session = new Session("owned-restart-test", channel, Stage.GAME);
@@ -136,52 +137,52 @@ public final class NormalPracticeStageTrial {
     int level = Integer.getInteger("fixture.level", 3);
     int reason = level >= 3 ? 15 : 9;
     boolean canEnter = game.stageLicenses().allowed(session.characterId(), TARGET, "NORMAL");
-    need(canEnter == (level >= 3), "origin level-license boundary");
+    require(canEnter == (level >= 3), "origin level-license boundary");
     var oldRoom = session.stageRoom();
     var oldRun = session.dungeonRunId();
     handler.onPacket(session, start(false));
     var frames = outbound(channel);
     boolean shouldOpen = level >= 3 && Boolean.getBoolean("fixture.success");
     if (shouldOpen) {
-      need(frames.stream().anyMatch(packet -> packet.opcode() == 0x8D99), "no real entry frame");
-      need(TARGET.equals(session.currentStage()) && !session.villageEntry()
+      require(frames.stream().anyMatch(packet -> packet.opcode() == 0x8D99), "no real entry frame");
+      require(TARGET.equals(session.currentStage()) && !session.villageEntry()
           && !java.util.Objects.equals(oldRun, session.dungeonRunId()), "room binding");
       if (Boolean.getBoolean("fixture.closeFlagAfterAdmission")) {
         System.clearProperty("jfzr.p14.verifiedPracticeEntry");
       }
-      need(VerifiedPracticeEntry.currentPose(session) != null, "accepted room lost immutable pose");
+      require(VerifiedPracticeEntry.currentPose(session) != null, "accepted room lost immutable pose");
       handler.onPacket(session, new Packet(0xFE97, new PacketWriter().u32(0x4ACF6D32).toByteArray()));
       frames = outbound(channel);
       var pose = session.scenePosition();
-      need(frames.stream().anyMatch(packet -> packet.opcode() == 0x1DD9)
+      require(frames.stream().anyMatch(packet -> packet.opcode() == 0x1DD9)
           && frames.stream().anyMatch(packet -> packet.opcode() == 0x9F65), "identity/load-end missing");
-      need(frames.stream().noneMatch(packet -> packet.opcode() == 0x6D54 || packet.opcode() == 0xF704)
+      require(frames.stream().noneMatch(packet -> packet.opcode() == 0x6D54 || packet.opcode() == 0xF704)
           && session.stageRoom().combat().aliveSerials().length == 0, "invented actors");
-      need(pose != null && Math.abs(pose[0] - 15.776660) < 1e-5
+      require(pose != null && Math.abs(pose[0] - 15.776660) < 1e-5
           && Math.abs(pose[1]) < 1e-5 && Math.abs(pose[2] - 43.204510) < 1e-5,
           "not authored spawn");
       var dir = session.sceneDirection();
-      need(dir != null && java.util.Arrays.equals(dir, new float[] {1f, 0f, .02f}), "not authored direction");
+      require(dir != null && java.util.Arrays.equals(dir, new float[] {1f, 0f, .02f}), "not authored direction");
       System.out.printf("pid=%d normal=0xD20F/0x8D99/0xFE97/0x1DD9/0x9F65 pose=%s live=0%n",
           ProcessHandle.current().pid(), java.util.Arrays.toString(pose));
       var practiceRoom = session.stageRoom();
       var entrance = practiceRoom.initialRoster();
-      need(entrance != null && entrance.actors().isEmpty()
+      require(entrance != null && entrance.actors().isEmpty()
           && entrance.generation() == practiceRoom.combat().sectorEntryGeneration(),
           "normal actor-load did not commit authoritative empty entry roster");
       handler.onDisconnect(session);
-      need(session.stageRoom() != practiceRoom && VerifiedPracticeEntry.currentPose(session) == null,
+      require(session.stageRoom() != practiceRoom && VerifiedPracticeEntry.currentPose(session) == null,
           "owner room must detach with its verified pose");
       channel.advanceTimeBy(2500, java.util.concurrent.TimeUnit.MILLISECONDS);
       channel.runScheduledPendingTasks();
-      need(outbound(channel).isEmpty(), "disconnected owner received delayed frames");
+      require(outbound(channel).isEmpty(), "disconnected owner received delayed frames");
       return;
     }
     var failure = frames.stream().filter(p -> p.opcode() == 0x050D).findFirst().orElseThrow();
     var expected = org.jfzr.protocol.StageLicenseCodec.failure("RestartProof", reason);
-    need(java.util.Arrays.equals(failure.body(), expected), "ordinary entry refusal reason");
-    need(frames.stream().noneMatch(p -> p.opcode() == 0x8D99), "unexpected practice binding");
-    need(session.villageEntry() && "Ep01Village01".equals(session.currentStage())
+    require(java.util.Arrays.equals(failure.body(), expected), "ordinary entry refusal reason");
+    require(frames.stream().noneMatch(p -> p.opcode() == 0x8D99), "unexpected practice binding");
+    require(session.villageEntry() && "Ep01Village01".equals(session.currentStage())
         && session.stageRoom() == oldRoom && java.util.Objects.equals(session.dungeonRunId(), oldRun),
         "refusal changed room/run/scene");
     System.out.printf("pid=%d level=%d license=%s failure=0x050D/%d noRoomMutation=true%n",
@@ -195,7 +196,7 @@ public final class NormalPracticeStageTrial {
         int bytes = buffer.readUnsignedShortLE();
         buffer.readUnsignedShortLE();
         int opcode = buffer.readUnsignedShortLE();
-        need(buffer.readableBytes() == bytes - 6, "unexpected frame bytes");
+        require(buffer.readableBytes() == bytes - 6, "unexpected frame bytes");
         byte[] body = new byte[buffer.readableBytes()];
         buffer.readBytes(body);
         entries.add(new Packet(opcode, body));
@@ -206,9 +207,4 @@ public final class NormalPracticeStageTrial {
     return entries;
   }
 
-  private static void need(boolean yes, String reason) {
-    if (!yes) {
-      throw new AssertionError(reason);
-    }
-  }
 }

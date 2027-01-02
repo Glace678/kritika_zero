@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -39,20 +40,20 @@ public final class QuestXmlSemanticRegression {
   }
 
   public static void main(String[] args) throws Exception {
-    check(args.length == CASES.size() + 1, "Expected twelve XML cases");
+    require(args.length == CASES.size() + 1, "Expected twelve XML cases");
     var visited = new HashSet<String>();
     Path root = Path.of(args[0]).toRealPath();
     for (int index = 1; index < args.length; index++) {
       String[] pair = args[index].split("=", -1);
-      check(pair.length == 2 && CASES.contains(pair[0]) && visited.add(pair[0]), "Unexpected source");
+      require(pair.length == 2 && CASES.contains(pair[0]) && visited.add(pair[0]), "Unexpected source");
       Path path = root.resolve(pair[0]);
-      check(path.toRealPath().equals(path) && !Files.isWritable(path), "Not a direct read-only file");
+      require(path.toRealPath().equals(path) && !Files.isWritable(path), "Not a direct read-only file");
       byte[] input = Files.readAllBytes(path);
       byte[] hash = MessageDigest.getInstance("SHA-256").digest(input);
-      check(pair[1].equals(HexFormat.of().formatHex(hash)), "Changed source");
+      require(pair[1].equals(HexFormat.of().formatHex(hash)), "Changed source");
       inspect(pair[0], decode(input));
     }
-    check(visited.equals(CASES), "Incomplete candidate set");
+    require(visited.equals(CASES), "Incomplete candidate set");
   }
 
   private static String decode(byte[] input) throws Exception {
@@ -60,7 +61,7 @@ public final class QuestXmlSemanticRegression {
     if (input.length >= 2 && data.getShort(0) == (short) 0xfffe) {
       return StandardCharsets.UTF_16.newDecoder().decode(data).toString();
     }
-    check(input.length >= 3 && data.getShort(0) == (short) 0xefbb && data.get(2) == (byte) 0xbf,
+    require(input.length >= 3 && data.getShort(0) == (short) 0xefbb && data.get(2) == (byte) 0xbf,
         "Expected BOM");
     data.position(3);
     return StandardCharsets.UTF_8.newDecoder().decode(data).toString();
@@ -69,7 +70,7 @@ public final class QuestXmlSemanticRegression {
   private static void inspect(String name, String input) throws Exception {
     if (name.equals("Item/EnchantInfo.xml")) {
       int close = input.indexOf("</allm>");
-      check(close > 0 && close == input.lastIndexOf("</allm>"), "Unexpected root boundary");
+      require(close > 0 && close == input.lastIndexOf("</allm>"), "Unexpected root boundary");
       int split = close + "</allm>".length();
       run(name + "#closedRoot", input.substring(0, split), false);
       String trailing = "<isolatedFragment>" + input.substring(split) + "</isolatedFragment>";
@@ -83,7 +84,7 @@ public final class QuestXmlSemanticRegression {
       case "ItemDisassemblyInfo_CN.xml" -> moveHeader(input);
       default -> input;
     };
-    check(lines(input) == lines(output), "Unexpected line loss");
+    require(lines(input) == lines(output), "Unexpected line loss");
     run(name, output, false);
   }
 
@@ -94,9 +95,9 @@ public final class QuestXmlSemanticRegression {
   private static String moveHeader(String text) {
     int offset = text.indexOf("<?xml");
     int end = text.indexOf("?>", offset);
-    check(offset > 0 && end > offset && offset == text.lastIndexOf("<?xml"), "Bad declaration");
+    require(offset > 0 && end > offset && offset == text.lastIndexOf("<?xml"), "Bad declaration");
     String prefix = text.substring(0, offset);
-    check(prefix.replaceAll("(?s)<!--.*?-->", "").isBlank(), "Non-comment text before declaration");
+    require(prefix.replaceAll("(?s)<!--.*?-->", "").isBlank(), "Non-comment text before declaration");
     return text.substring(offset, end + 2) + prefix + text.substring(end + 2);
   }
 
@@ -114,7 +115,7 @@ public final class QuestXmlSemanticRegression {
     } finally {
       reader.close();
     }
-    check(record.depth == 0 && record.roots > 0, "Incomplete stream");
+    require(record.depth == 0 && record.roots > 0, "Incomplete stream");
     System.out.printf("semantic=%s roots=%d elements=%d attributes=%d comments=%d items=%d typed=%d sha256=%s%n",
         label, record.roots, record.elements, record.attributes, record.comments, record.items,
         record.typed, HexFormat.of().formatHex(record.digest.digest()));
@@ -125,7 +126,7 @@ public final class QuestXmlSemanticRegression {
       case XMLStreamConstants.START_ELEMENT -> {
         depth++;
         if (fragment && depth == 1) {
-          check(reader.getLocalName().equals("isolatedFragment"), "Unexpected wrapper");
+          require(reader.getLocalName().equals("isolatedFragment"), "Unexpected wrapper");
         } else {
           if (depth == (fragment ? 2 : 1)) {
             roots++;
@@ -144,22 +145,22 @@ public final class QuestXmlSemanticRegression {
         emit("comment", reader.getText());
       }
       case XMLStreamConstants.CHARACTERS, XMLStreamConstants.SPACE ->
-          check(reader.getText().isBlank(), "Unexpected free text");
-      case XMLStreamConstants.END_DOCUMENT -> check(depth == 0, "Unclosed element");
+          require(reader.getText().isBlank(), "Unexpected free text");
+      case XMLStreamConstants.END_DOCUMENT -> require(depth == 0, "Unclosed element");
       default -> throw new IllegalArgumentException("Unsupported event " + event);
     }
   }
 
   private void start(XMLStreamReader reader) {
     String name = reader.getLocalName();
-    check(reader.getNamespaceCount() == 0 && reader.getPrefix().isEmpty(), "Unexpected namespace");
+    require(reader.getNamespaceCount() == 0 && reader.getPrefix().isEmpty(), "Unexpected namespace");
     emit("start", name);
     elements++;
     attributes += reader.getAttributeCount();
     var fields = new TreeMap<String, String>();
     for (int i = 0; i < reader.getAttributeCount(); i++) {
       String key = reader.getAttributeLocalName(i);
-      check(fields.put(key, reader.getAttributeValue(i)) == null, "Repeated key");
+      require(fields.put(key, reader.getAttributeValue(i)) == null, "Repeated key");
     }
     for (var field : fields.entrySet()) {
       emit("attr", field.getKey(), field.getValue());
@@ -180,9 +181,4 @@ public final class QuestXmlSemanticRegression {
     }
   }
 
-  private static void check(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }

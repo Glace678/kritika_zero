@@ -6,6 +6,7 @@
 
 package org.jfzr.handler;
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.OutputStream;
@@ -406,9 +407,4 @@ public final class BankDepositPityRegression {
     }
   }
 
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改槽位读写逻辑后运行本测试与 PromotionOptionalActionRegression。
  */
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -17,12 +18,6 @@ import org.jfzr.data.dao.ClassSkillDao;
 import org.jfzr.data.dao.QuickSlotDao;
 
 public final class ClassSkillSlotsRegression {
-  private static void check(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
-
   private static void initSchema(Statement sql) throws Exception {
     String ddl = """
         CREATE TABLE character_skill(
@@ -66,7 +61,7 @@ public final class ClassSkillSlotsRegression {
       ps.setLong(1, characterId);
       ps.setString(2, skillId);
       try (ResultSet rs = ps.executeQuery()) {
-        check(rs.next(), "缺少预期技能行: " + characterId + "/" + skillId);
+        require(rs.next(), "缺少预期技能行: " + characterId + "/" + skillId);
         return (Integer) rs.getObject(1);
       }
     }
@@ -74,15 +69,15 @@ public final class ClassSkillSlotsRegression {
 
   private static void verifyReadLevelFilter(ClassSkillDao skills, QuickSlotDao quickSlots) {
     Map<Integer, String> map = skills.slotOrderMap(101);
-    check(map.equals(Map.of(1, "LearnedA", 2, "LearnedB")),
+    require(map.equals(Map.of(1, "LearnedA", 2, "LearnedB")),
         "slotOrderMap 必须过滤 level <= 0 残留行，实际: " + map);
 
     List<String> list = skills.slotOrderSkills(101);
-    check(list.equals(List.of("LearnedA", "LearnedB")),
+    require(list.equals(List.of("LearnedA", "LearnedB")),
         "slotOrderSkills 必须过滤 level <= 0 残留行，实际: " + list);
 
     Map<Integer, QuickSlotDao.Entry> entries = quickSlots.entries(101);
-    check(entries.size() == 2
+    require(entries.size() == 2
             && "LearnedA".equals(entries.get(1).command())
             && "LearnedB".equals(entries.get(2).command()),
         "QuickSlotDao.entries 不得泄露 level <= 0 残留技能，实际: " + entries);
@@ -91,70 +86,70 @@ public final class ClassSkillSlotsRegression {
   private static void verifyRejectUnlearnedWrite(ClassSkillDao skills, Connection conn)
       throws Exception {
     skills.setSlotOrder(101, "NeverLearnedSkill", 1);
-    check(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
         "传入未学技能不得清空原占位已学技能槽位");
 
     skills.setSlotOrder(101, "ZeroUnbound", 1);
-    check(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
         "传入 level=0 技能不得清空原占位已学技能槽位");
-    check(querySlot(conn, 101, "ZeroUnbound") == null,
+    require(querySlot(conn, 101, "ZeroUnbound") == null,
         "level=0 技能不得被写入槽位");
 
     skills.setSlotOrder(101, "ZeroResidual", 2);
-    check(Integer.valueOf(2).equals(querySlot(conn, 101, "LearnedB")),
+    require(Integer.valueOf(2).equals(querySlot(conn, 101, "LearnedB")),
         "已有残留槽位的 level=0 技能不得置换已学技能槽位");
-    check(Integer.valueOf(3).equals(querySlot(conn, 101, "ZeroResidual")),
+    require(Integer.valueOf(3).equals(querySlot(conn, 101, "ZeroResidual")),
         "未通过已学校验的 level=0 技能行不应被改写");
 
     skills.setSlotOrder(101, "NegativeResidual", 1);
-    check(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
         "level<0 技能不得清空原占位已学技能槽位");
   }
 
   private static void verifyRejectInvalidBounds(ClassSkillDao skills, Connection conn)
       throws Exception {
     skills.setSlotOrder(101, "LearnedA", -1);
-    check(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
         "负数槽位必须被忽略而不得误清槽");
 
     skills.setSlotOrder(101, "LearnedA", 33);
-    check(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
         "超过 32 的槽位必须被忽略");
 
     skills.setSlotOrder(0, "LearnedA", 5);
     skills.setSlotOrder(-5, "LearnedA", 5);
     skills.setSlotOrder(101, null, 1);
     skills.setSlotOrder(101, "   ", 1);
-    check(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedA")),
         "非法 characterId 或空白 skillId 不得产生副作用");
   }
 
   private static void verifyNormalLearnedOperations(ClassSkillDao skills, Connection conn)
       throws Exception {
     skills.setSlotOrder(101, "LearnedA", 2);
-    check(Integer.valueOf(2).equals(querySlot(conn, 101, "LearnedA"))
+    require(Integer.valueOf(2).equals(querySlot(conn, 101, "LearnedA"))
             && Integer.valueOf(1).equals(querySlot(conn, 101, "LearnedB")),
         "已学技能互换槽位应保持原有行为");
 
     skills.setSlotOrder(101, "LearnedUnbound", 32);
-    check(Integer.valueOf(32).equals(querySlot(conn, 101, "LearnedUnbound")),
+    require(Integer.valueOf(32).equals(querySlot(conn, 101, "LearnedUnbound")),
         "边界槽位 32 应允许已学技能写入");
 
     skills.setSlotOrder(101, "LearnedUnbound", 3);
-    check(Integer.valueOf(3).equals(querySlot(conn, 101, "LearnedUnbound")),
+    require(Integer.valueOf(3).equals(querySlot(conn, 101, "LearnedUnbound")),
         "目标槽位仅有 level=0 残留行时已学技能应正常写入");
-    check(Integer.valueOf(3).equals(querySlot(conn, 101, "ZeroResidual")),
+    require(Integer.valueOf(3).equals(querySlot(conn, 101, "ZeroResidual")),
         "level=0 残留行不应被当作已学占位技能换到旧槽位 32");
-    check(skills.slotOrderMap(101).equals(
+    require(skills.slotOrderMap(101).equals(
             Map.of(1, "LearnedB", 2, "LearnedA", 3, "LearnedUnbound")),
         "同槽存在 level=0 残留行时 slotOrderMap 仍仅返回已学技能");
 
     skills.setSlotOrder(101, "LearnedA", 0);
-    check(querySlot(conn, 101, "LearnedA") == null,
+    require(querySlot(conn, 101, "LearnedA") == null,
         "slot=0 应保留解绑清槽语义");
-    check(skills.slotOrderSkills(101).equals(List.of("LearnedB", "LearnedUnbound")),
+    require(skills.slotOrderSkills(101).equals(List.of("LearnedB", "LearnedUnbound")),
         "解绑后 slotOrderSkills 应只剩其余已学技能");
-    check(Integer.valueOf(1).equals(querySlot(conn, 102, "OtherCharSkill")),
+    require(Integer.valueOf(1).equals(querySlot(conn, 102, "OtherCharSkill")),
         "其他角色的技能槽位不得受影响");
   }
 

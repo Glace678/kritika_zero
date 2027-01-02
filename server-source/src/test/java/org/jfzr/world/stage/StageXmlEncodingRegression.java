@@ -3,6 +3,7 @@
  * 【不变量】不猜测无声明的无 BOM UTF-32，验证失败不污染同一读取器的下一项。 */
 package org.jfzr.world.stage;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -148,9 +149,4 @@ final class StageXmlEncodingRegression {
     }
   }
 
-  private static void require(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
 }

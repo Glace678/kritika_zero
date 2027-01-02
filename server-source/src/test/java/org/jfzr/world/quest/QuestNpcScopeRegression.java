@@ -6,6 +6,7 @@
 
 package org.jfzr.world.quest;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
@@ -43,13 +44,13 @@ public final class QuestNpcScopeRegression {
       statementReuse();
       return;
     }
-    check(args.length == 2, "Expected fixture and phase");
+    require(args.length == 2, "Expected fixture and phase");
     Path file = Path.of(args[0]).toRealPath();
     Path home = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
-    check(file.getParent().getParent().equals(home) && file.getFileName().toString().equals("goals.db"),
+    require(file.getParent().getParent().equals(home) && file.getFileName().toString().equals("goals.db"),
         "Outside projection");
-    check(file.getParent().getFileName().toString().startsWith("only-goals-"), "Unexpected test directory");
-    check(Files.size(file) < 3 * 1024 * 1024, "Unexpected projection size");
+    require(file.getParent().getFileName().toString().startsWith("only-goals-"), "Unexpected test directory");
+    require(Files.size(file) < 3 * 1024 * 1024, "Unexpected projection size");
     try (var db = new Database(file.toString())) {
       fixture(db, args[1]);
       new QuestNpcScopeRegression(db).run(file, args[1]);
@@ -101,7 +102,7 @@ public final class QuestNpcScopeRegression {
       throws SQLException {
     counts[0] = 0;
     boolean actual = QuestNpcScope.hasBlankLegacyStage(db, 1, rule);
-    check(actual == expected, name + ": incorrect result");
+    require(actual == expected, name + ": incorrect result");
     System.out.printf("OWNED_SCOPE %s %s %d%n", name, actual, counts[0]);
   }
 
@@ -111,7 +112,7 @@ public final class QuestNpcScopeRegression {
       QuestNpcScope.hasBlankLegacyStage(db, 1, rule);
       throw new AssertionError("Failed query was swallowed");
     } catch (SQLException failure) {
-      check(failure.getMessage().contains("no such table"), "Changed primary database failure");
+      require(failure.getMessage().contains("no such table"), "Changed primary database failure");
     }
     System.out.printf("OWNED_SCOPE missing-table preserved %d%n", counts[0]);
   }
@@ -139,26 +140,26 @@ public final class QuestNpcScopeRegression {
     try (var connection = db.open(); var query = connection.createStatement()) {
       query.execute("PRAGMA query_only=ON");
       try (var rows = query.executeQuery("SELECT login FROM account")) {
-        check(rows.next() && "QuestSummonFixture".equals(rows.getString(1)) && !rows.next(), "Wrong QA source");
+        require(rows.next() && "QuestSummonFixture".equals(rows.getString(1)) && !rows.next(), "Wrong QA source");
       }
       try (var rows = query.executeQuery("SELECT id,account_id,level,class_id,exp,gold FROM game_character")) {
-        check(rows.next() && rows.getInt(1) == 1 && rows.getInt(2) == 1, "Expected one QA owner");
-        check(rows.getInt(3) == 1 && rows.getInt(4) == 27, "Unexpected starting role");
-        check(rows.getLong(5) == 0 && rows.getLong(6) == 0 && !rows.next(), "Unexpected balance");
+        require(rows.next() && rows.getInt(1) == 1 && rows.getInt(2) == 1, "Expected one QA owner");
+        require(rows.getInt(3) == 1 && rows.getInt(4) == 27, "Unexpected starting role");
+        require(rows.getLong(5) == 0 && rows.getLong(6) == 0 && !rows.next(), "Unexpected balance");
       }
       try (var rows = query.executeQuery("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) {
         if (phase.equals("probe")) {
-          check(rows.next() && rows.getString(1).equals("qa_before") && rows.getString(2).contains(DENY),
+          require(rows.next() && rows.getString(1).equals("qa_before") && rows.getString(2).contains(DENY),
               "No witness on projected objectives");
         }
-        check(!rows.next(), "Unexpected trigger");
+        require(!rows.next(), "Unexpected trigger");
       }
     }
   }
 
   private void run(Path file, String phase) throws Exception {
     List<String> ids = rules.ids().stream().sorted().toList();
-    check(!ids.isEmpty(), "No fixture");
+    require(!ids.isEmpty(), "No fixture");
     if (phase.equals("available")) {
       available(ids);
       return;
@@ -172,13 +173,13 @@ public final class QuestNpcScopeRegression {
       case "inspect" -> inspect(file, ids);
       case "legacy" -> legacy(ids);
       case "runtime" -> {
-        check(runtime.refresh(1).isEmpty(), "Unexpected state transition");
-        check(runtime.refresh(1).isEmpty(), "Repeat changed state");
+        require(runtime.refresh(1).isEmpty(), "Unexpected state transition");
+        require(runtime.refresh(1).isEmpty(), "Repeat changed state");
       }
       case "probe" -> probe(ids);
       case "reopen" -> {
         for (String id : ids) {
-          check(old.definition(id) != null && rules.find(id) != null, "Lost definition");
+          require(old.definition(id) != null && rules.find(id) != null, "Lost definition");
         }
       }
       default -> throw new IllegalArgumentException("Invalid phase");
@@ -190,7 +191,7 @@ public final class QuestNpcScopeRegression {
 
   private void pending(List<String> ids) {
     for (String id : ids) {
-      check("ACCEPTED".equals(old.stateOf(1, id)), "Not an unfinished role");
+      require("ACCEPTED".equals(old.stateOf(1, id)), "Not an unfinished role");
     }
   }
 
@@ -199,13 +200,13 @@ public final class QuestNpcScopeRegression {
       var rule = rules.find(id);
       var goals = old.killConditions(old.definition(id));
       var xml = rule.complete().child("NpcConditions").children();
-      check(goals.size() == xml.size(), "Different legacy target count");
+      require(goals.size() == xml.size(), "Different legacy target count");
       boolean noStage = goals.stream().anyMatch(value -> value.approvedStages() == null);
       if (noStage) {
-        check(xml.size() == 1 && xml.getFirst().child("ApprovedStages").type().equals("array"),
+        require(xml.size() == 1 && xml.getFirst().child("ApprovedStages").type().equals("array"),
             "Unexpected null shape");
-        check(xml.getFirst().child("ApprovedStages").children().isEmpty(), "Not an explicit empty array");
-        check(rule.root().child("StageIds").strings().isEmpty(), "Stage fallback present");
+        require(xml.getFirst().child("ApprovedStages").children().isEmpty(), "Not an explicit empty array");
+        require(rule.root().child("StageIds").strings().isEmpty(), "Stage fallback present");
       }
       for (int attempt = 1; attempt <= 2; attempt++) {
         oldInit(id, attempt, noStage);
@@ -226,7 +227,7 @@ public final class QuestNpcScopeRegression {
           .filter(frame -> frame.getClassName().equals(QuestDao.class.getName()))
           .filter(frame -> frame.getMethodName().equals("insertObjectives"))
           .findFirst().orElseThrow().getLineNumber();
-      check(line > 0, "No insert stack frame");
+      require(line > 0, "No insert stack frame");
       System.out.printf("failure=%s attempt=%d sql=%d insert=%d%n", id, attempt, cause.getErrorCode(), line);
       failure.printStackTrace(System.out);
     }
@@ -234,25 +235,25 @@ public final class QuestNpcScopeRegression {
 
   private void reject(String id, String state, String field) {
     var definition = old.definition(id);
-    check(definition != null && state.equals(old.stateOf(1, id)), "Wrong initial state");
-    check(!old.accept(1, definition) && !old.submit(1, id), "Legacy mutation");
+    require(definition != null && state.equals(old.stateOf(1, id)), "Wrong initial state");
+    require(!old.accept(1, definition) && !old.submit(1, id), "Legacy mutation");
     refused(runtime.accept(1, id), "ACCEPT_CONDITION_UNSUPPORTED|" + field);
     refused(runtime.complete(1, id, "", false), "NOT_COMPLETABLE");
     refused(runtime.complete(1, id, "", true), "NOT_COMPLETABLE");
-    check(state.equals(old.stateOf(1, id)), "Stored state changed");
+    require(state.equals(old.stateOf(1, id)), "Stored state changed");
     System.out.printf("rejected=%s state=%s field=%s decisions=5%n", id, state, field);
   }
 
   private static void refused(QuestRuntimeDao.Outcome result, String code) {
-    check(!result.ok() && !result.changed() && code.equals(result.code()), "Wrong refusal");
-    check(result.items().isEmpty() && result.removed().isEmpty(), "Inventory changed");
-    check(result.progression() == null && result.promotion() == null, "Progression changed");
-    check(result.oldGold() == result.gold(), "Balance changed");
+    require(!result.ok() && !result.changed() && code.equals(result.code()), "Wrong refusal");
+    require(result.items().isEmpty() && result.removed().isEmpty(), "Inventory changed");
+    require(result.progression() == null && result.promotion() == null, "Progression changed");
+    require(result.oldGold() == result.gold(), "Balance changed");
   }
 
   private void available(List<String> ids) {
     for (String id : ids) {
-      check("AVAILABLE".equals(old.stateOf(1, id)), "Unexpected available state");
+      require("AVAILABLE".equals(old.stateOf(1, id)), "Unexpected available state");
       for (var entry : old.killConditions(old.definition(id))) {
         if ("ID".equals(entry.type()) && entry.approvedStages() == null) {
           reject(id, "AVAILABLE", "ApprovedStages");
@@ -263,36 +264,36 @@ public final class QuestNpcScopeRegression {
   }
 
   private void conflict(Path file, List<String> ids) throws Exception {
-    check(ids.size() == 1, "Expected an isolated alias");
+    require(ids.size() == 1, "Expected an isolated alias");
     String id = ids.getFirst();
     var goals = rules.find(id).complete().child("NpcConditions").children();
-    check(goals.stream().filter(goal -> "Id".equals(goal.value("Type"))).count() == 1,
+    require(goals.stream().filter(goal -> "Id".equals(goal.value("Type"))).count() == 1,
         "Expected one XML alias");
     String state = old.stateOf(1, id);
-    check(state.equals("AVAILABLE") || state.equals("ACCEPTED"), "Unexpected conflict state");
+    require(state.equals("AVAILABLE") || state.equals("ACCEPTED"), "Unexpected conflict state");
     reject(id, state, "NpcConditionType");
     if (state.equals("ACCEPTED")) {
       old.initializeObjectives(1, id);
-      check(runtime.refresh(1).isEmpty(), "Activated unresolved alias");
+      require(runtime.refresh(1).isEmpty(), "Activated unresolved alias");
       old.initializeObjectives(1, id);
       var report = QuestDeadlockDoctor.inspect(file, 1, 1);
-      check(report.inProgress() == 1 && report.history() == 0, "Unexpected alias state");
+      require(report.inProgress() == 1 && report.history() == 0, "Unexpected alias state");
       long warnings = report.findings().stream()
           .filter(row -> id.equals(row.quest()) && "UNVERIFIED_NPC_TYPE".equals(row.code().name()))
           .filter(row -> "NpcConditionType".equals(row.requirement())).count();
-      check(warnings == 1, "Missing alias diagnosis");
+      require(warnings == 1, "Missing alias diagnosis");
     }
     System.out.printf("conflict=%s state=%s%n", id, state);
   }
 
   private void inspect(Path file, List<String> ids) throws Exception {
     var report = QuestDeadlockDoctor.inspect(file, 1, 1);
-    check(report.inProgress() == ids.size() && report.history() == 0, "Unexpected active state");
+    require(report.inProgress() == ids.size() && report.history() == 0, "Unexpected active state");
     for (var row : report.findings()) {
       String code = row.code().name();
       switch (code) {
         case "UNSUPPORTED_NPC_STAGE", "UNVERIFIED_NPC_TYPE" -> reject(row.quest(), "ACCEPTED", row.requirement());
-        case "LEGACY_EMPTY_NPC_STAGE" -> check(!row.requirement().isBlank(), "Missing inherited root");
+        case "LEGACY_EMPTY_NPC_STAGE" -> require(!row.requirement().isBlank(), "Missing inherited root");
         default -> {
           continue;
         }
@@ -303,7 +304,7 @@ public final class QuestNpcScopeRegression {
       QuestDeadlockDoctor.inspect(file, 2, 1);
       throw new AssertionError("Foreign owner not rejected");
     } catch (IllegalArgumentException denied) {
-      check(denied.getMessage().contains("ownership"), "Different owner error");
+      require(denied.getMessage().contains("ownership"), "Different owner error");
       System.out.println("foreign=refused");
     }
   }
@@ -320,17 +321,17 @@ public final class QuestNpcScopeRegression {
     List<String> choices = stages.stream().distinct().sorted().toList();
     for (String id : ids) {
       int wire = minimum(id);
-      check(runtime.allowsDifficulty(id, wire), "Original difficulty rejected");
-      check(!runtime.allowsDifficulty(id, wire - 1), "Below difficulty accepted");
+      require(runtime.allowsDifficulty(id, wire), "Original difficulty rejected");
+      require(!runtime.allowsDifficulty(id, wire - 1), "Below difficulty accepted");
       int index = 0;
       for (var goal : old.killConditions(old.definition(id))) {
         String stage = goal.approvedStages() == null ? choices.getFirst() : goal.approvedStages();
         String different = choices.stream().filter(value -> !value.equals(stage)).findFirst().orElseThrow();
-        check(!stage.contains("|") && !goal.key().isEmpty(), "Scope changed");
+        require(!stage.contains("|") && !goal.key().isEmpty(), "Scope changed");
         boolean primary = match(id, stage, goal.key());
         boolean other = match(id, different, goal.key());
         boolean wrong = match(id, stage, goal.key() + "_OUTSIDE");
-        check(!wrong, "Unexpected NPC matched");
+        require(!wrong, "Unexpected NPC matched");
         System.out.printf("probe=%s ordinal=%d wire=%d primary=%b other=%b wrong=%b%n",
             id, index++, wire, primary, other, wrong);
       }
@@ -343,9 +344,9 @@ public final class QuestNpcScopeRegression {
         var query = connection.prepareStatement("SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
       query.setString(1, difficulty);
       try (var rows = query.executeQuery()) {
-        check(rows.next(), "No corresponding difficulty");
+        require(rows.next(), "No corresponding difficulty");
         int value = rows.getInt(1);
-        check(value > 0 && !rows.next(), "Expected one positive enum");
+        require(value > 0 && !rows.next(), "Expected one positive enum");
         return value;
       }
     }
@@ -353,7 +354,7 @@ public final class QuestNpcScopeRegression {
 
   private boolean match(String id, String stage, String key) {
     try {
-      check(!old.recordKill(1, id, stage, key), "No test decrement may commit");
+      require(!old.recordKill(1, id, stage, key), "No test decrement may commit");
       return false;
     } catch (IllegalStateException failure) {
       if (!"Record quest kill failed".equals(failure.getMessage())
@@ -365,9 +366,4 @@ public final class QuestNpcScopeRegression {
     }
   }
 
-  private static void check(boolean valid, String message) {
-    if (!valid) {
-      throw new AssertionError(message);
-    }
-  }
 }

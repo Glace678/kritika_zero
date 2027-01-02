@@ -4,6 +4,7 @@
 // 【复核】在相同运行时以旧单项和新整扇区比较全部字段和真实线程CPU/墙时。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -22,12 +23,6 @@ public final class QuestSceneryBatchRegression {
   private interface Lookup {
     Map<Integer, QuestSceneDao.Scenery> find(long owner, String stage, String sector,
         int difficulty, int count);
-  }
-
-  private static void require(boolean actual, String message) {
-    if (!actual) {
-      throw new AssertionError(message);
-    }
   }
 
   private static void schema(Statement sql) throws Exception {

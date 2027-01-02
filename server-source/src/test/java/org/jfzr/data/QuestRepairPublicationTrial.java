@@ -7,6 +7,7 @@
 package org.jfzr.data;
 
 
+import static org.jfzr.testing.GameAssertions.require;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.List;
 import org.jfzr.data.dao.QuestRulesDao;
@@ -92,12 +93,12 @@ public final class QuestRepairPublicationTrial {
         var goal = db.prepareStatement("INSERT INTO character_quest_objective VALUES(?,?,'Id',?,1,?,'Ep04Stage0D')")) {
       quest.setLong(1, owner);
       quest.setString(2, ALIAS_QUEST);
-      need(quest.executeUpdate() == 1, "test-only historical acceptance");
+      require(quest.executeUpdate() == 1, "test-only historical acceptance");
       goal.setLong(1, owner);
       goal.setString(2, ALIAS_QUEST);
       goal.setString(3, ALIAS_NPC);
       goal.setInt(4, remaining);
-      need(goal.executeUpdate() == 1, "test-only historical objective metadata");
+      require(goal.executeUpdate() == 1, "test-only historical objective metadata");
     }
   }
 
@@ -109,23 +110,23 @@ public final class QuestRepairPublicationTrial {
       var handler = new GameHandler(game);
       handler.onPacket(role, new Packet(0x8D5C, new byte[16]));
       List<Packet> frames = drain(channel);
-      need(frames.stream().anyMatch(p -> p.opcode() == 4227), "no ordinary post-load quest state");
+      require(frames.stream().anyMatch(p -> p.opcode() == 4227), "no ordinary post-load quest state");
       var accepted = frames.stream().filter(p -> p.opcode() == 0x0B2E).toList();
       int expected = correction ? 1 : 0;
-      need(accepted.size() == expected, "unexpected accepted-quest corrections=" + accepted.size()
+      require(accepted.size() == expected, "unexpected accepted-quest corrections=" + accepted.size()
           + " expected=" + expected + " for owner=" + owner);
       if (correction) {
         var snapshot = game.quests().snapshot(owner);
         String id = alias ? ALIAS_QUEST : TIRI;
         var target = snapshot.active().stream().filter(a -> id.equals(a.questId())).findFirst().orElseThrow();
-        need("ACCEPTED".equals(target.state()), "recovery did not remain ACCEPTED");
+        require("ACCEPTED".equals(target.state()), "recovery did not remain ACCEPTED");
         String stage = alias ? "Ep04Stage0D" : "Rg08_Ed20";
-        need(target.objectives().stream().anyMatch(goal -> "ID".equals(goal.type())
+        require(target.objectives().stream().anyMatch(goal -> "ID".equals(goal.type())
               && goal.approvedStages().equals(stage) && goal.remaining() == 1),
             "expected authoritative corrected objective");
         byte[] canonical = org.jfzr.protocol.QuestCodec.loginAccepted(role.account(),
             game.characters().findById(owner).name(), snapshot);
-        need(java.util.Arrays.equals(accepted.getFirst().body(), canonical), "not canonical own-account snapshot");
+        require(java.util.Arrays.equals(accepted.getFirst().body(), canonical), "not canonical own-account snapshot");
       }
       System.out.printf("normalActorsLoaded owner=%d mechanism=%s correction0B2E=%d state1043=true%n",
           owner, alias ? "type" : "stage", accepted.size());
@@ -137,14 +138,14 @@ public final class QuestRepairPublicationTrial {
   private static void verifyStorage(GameContext game, long stageOwner, long aliasOwner, long untouched)
       throws Exception {
     try (var db = game.database().open()) {
-      need(objectives(db, stageOwner).equals(java.util.Map.of(
+      require(objectives(db, stageOwner).equals(java.util.Map.of(
           TIRI, "ID:Rg08_Ed20:1", RACHEL, "ID::1", DAILY, "ID::0")), "stage source or progress changed");
-      need(objectives(db, aliasOwner).get(ALIAS_QUEST).equals("ID:Ep04Stage0D:1"), "type not corrected");
-      need(objectives(db, untouched).get(ALIAS_QUEST).equals("Id:Ep04Stage0D:0"), "ambiguous progress changed");
-      need(count(db, "SELECT COUNT(*) FROM character_quest_reward_event") == 0, "improper grant");
-      need(count(db, "SELECT COUNT(*) FROM character_quest_history") == 2, "improper completion");
-      need(count(db, "SELECT COUNT(*) FROM character_inventory") == 0, "improper item grant");
-      need(count(db, "SELECT COUNT(*) FROM game_character WHERE gold <> 0 OR exp <> 0") == 0,
+      require(objectives(db, aliasOwner).get(ALIAS_QUEST).equals("ID:Ep04Stage0D:1"), "type not corrected");
+      require(objectives(db, untouched).get(ALIAS_QUEST).equals("Id:Ep04Stage0D:0"), "ambiguous progress changed");
+      require(count(db, "SELECT COUNT(*) FROM character_quest_reward_event") == 0, "improper grant");
+      require(count(db, "SELECT COUNT(*) FROM character_quest_history") == 2, "improper completion");
+      require(count(db, "SELECT COUNT(*) FROM character_inventory") == 0, "improper item grant");
+      require(count(db, "SELECT COUNT(*) FROM game_character WHERE gold <> 0 OR exp <> 0") == 0,
           "unexpected wallet or experience");
     }
   }
@@ -169,7 +170,7 @@ public final class QuestRepairPublicationTrial {
         var select = db.prepareStatement("SELECT ClassType FROM ClassInfo WHERE Id=?")) {
       select.setString(1, job);
       try (var rows = select.executeQuery()) {
-        need(rows.next(), "missing source class");
+        require(rows.next(), "missing source class");
         type = rows.getInt(1);
       }
     }
@@ -178,7 +179,7 @@ public final class QuestRepairPublicationTrial {
     try (var db = game.database().open();
         var stmt = db.prepareStatement("UPDATE game_character SET level=70 WHERE id=?")) {
       stmt.setLong(1, role.id());
-      need(stmt.executeUpdate() == 1, "saved isolate-only character level");
+      require(stmt.executeUpdate() == 1, "saved isolate-only character level");
     }
     return role.id();
   }
@@ -201,7 +202,7 @@ public final class QuestRepairPublicationTrial {
 
   private static long count(java.sql.Connection db, String query) throws Exception {
     try (var sql = db.createStatement(); var rows = sql.executeQuery(query)) {
-      need(rows.next(), "missing isolated scalar");
+      require(rows.next(), "missing isolated scalar");
       return rows.getLong(1);
     }
   }
@@ -213,11 +214,11 @@ public final class QuestRepairPublicationTrial {
     var input = java.nio.file.Path.of(args[0]).toRealPath();
     var scratch = java.nio.file.Path.of(args[1]).toRealPath();
     resources = java.nio.file.Path.of(args[2]).toRealPath();
-    need(!scratch.startsWith(resources) && !resources.startsWith(scratch)
+    require(!scratch.startsWith(resources) && !resources.startsWith(scratch)
         && !input.startsWith(scratch) && scratch.getFileName().toString().startsWith("guide-trial-"),
         "isolated test directory overlaps approved input");
     try (var entries = java.nio.file.Files.list(scratch)) {
-      need(entries.findAny().isEmpty(), "isolated test directory must be new");
+      require(entries.findAny().isEmpty(), "isolated test directory must be new");
     }
     testFile = scratch.resolve("owned-guide.db");
     var digest = java.security.MessageDigest.getInstance("SHA-256");
@@ -225,7 +226,7 @@ public final class QuestRepairPublicationTrial {
       stream.transferTo(java.io.OutputStream.nullOutputStream());
     }
     String pin = java.util.HexFormat.of().formatHex(digest.digest());
-    need(pin.equals("e51204a49bc960257e6a6b2357eff4d3434699cd42feaab0937b4450908ff5fa"),
+    require(pin.equals("e51204a49bc960257e6a6b2357eff4d3434699cd42feaab0937b4450908ff5fa"),
         "not the independently reconstructed empty static projection");
     java.nio.file.Files.copy(input, testFile);
     System.setProperty("jfzr.db.path", testFile.toString());
@@ -316,7 +317,7 @@ public final class QuestRepairPublicationTrial {
         int length = row.readUnsignedShortLE();
         row.readUnsignedShortLE();
         int opcode = row.readUnsignedShortLE();
-        need(length == row.readableBytes() + org.jfzr.protocol.FrameCodec.HEADER_LEN, "frame length");
+        require(length == row.readableBytes() + org.jfzr.protocol.FrameCodec.HEADER_LEN, "frame length");
         byte[] body = new byte[row.readableBytes()];
         row.readBytes(body);
         frames.add(new Packet(opcode, body));
@@ -327,9 +328,4 @@ public final class QuestRepairPublicationTrial {
     return frames;
   }
 
-  private static void need(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError(label);
-    }
-  }
 }

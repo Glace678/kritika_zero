@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变动周常任务周期或查重逻辑时重跑本回归及 QuestClearAllSectorAndRepeatLimitRegression。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.GameAssertions.require;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -116,7 +117,7 @@ public final class QuestWeeklyBusinessWeekRegression {
 
   private static void recordComplete(Connection conn, String questId, String cycle) throws Exception {
     int inserted = QuestRewardGrantor.registerRewardEvent(conn, OWNER, questId, "COMPLETE", cycle, "");
-    assertTrue(inserted == 1, "expected COMPLETE reward event inserted for " + questId + "/" + cycle);
+    require(inserted == 1, "expected COMPLETE reward event inserted for " + questId + "/" + cycle);
   }
 
   private static QuestAvailabilityIndex.AcceptRule acceptRule(QuestRulesDao.Rule rule) {
@@ -143,7 +144,7 @@ public final class QuestWeeklyBusinessWeekRegression {
           QuestEligibilityRules.completionHistoryFailure(conn, OWNER, rule, monCycle, MON_WEEK_1),
           "Monday completion must be blocked by QUEST_CYCLE_COMPLETED");
       var monState = new QuestAvailabilityIndex.AvailabilityState(conn, OWNER, MON_WEEK_1);
-      assertTrue(!monState.eligible(indexed), "Monday index availability must be false");
+      require(!monState.eligible(indexed), "Monday index availability must be false");
     }
   }
 
@@ -167,7 +168,7 @@ public final class QuestWeeklyBusinessWeekRegression {
           QuestEligibilityRules.completionHistoryFailure(conn, OWNER, rule, nextThuCycle, THU_WEEK_2),
           "Next Thursday completion history must allow new cycle");
       var thu2State = new QuestAvailabilityIndex.AvailabilityState(conn, OWNER, THU_WEEK_2);
-      assertTrue(thu2State.eligible(indexed), "Next Thursday index availability must be true");
+      require(thu2State.eligible(indexed), "Next Thursday index availability must be true");
 
       recordComplete(conn, rule.id(), nextThuCycle);
       assertEquals("QUEST_CYCLE_COMPLETED",
@@ -192,7 +193,7 @@ public final class QuestWeeklyBusinessWeekRegression {
             QuestEligibilityRules.completionHistoryFailure(conn, OWNER, rule, cycle, day),
             "Legacy Monday record must block complete on " + day);
         var state = new QuestAvailabilityIndex.AvailabilityState(conn, OWNER, day);
-        assertTrue(!state.eligible(indexed), "Legacy Monday record must hide quest in index on " + day);
+        require(!state.eligible(indexed), "Legacy Monday record must hide quest in index on " + day);
       }
 
       String nextThuCycle = QuestEligibilityRules.cycle(conn, OWNER, rule, THU_WEEK_2);
@@ -203,7 +204,7 @@ public final class QuestWeeklyBusinessWeekRegression {
           QuestEligibilityRules.completionHistoryFailure(conn, OWNER, rule, nextThuCycle, THU_WEEK_2),
           "Legacy Monday record must release completion on next Thursday");
       var thu2State = new QuestAvailabilityIndex.AvailabilityState(conn, OWNER, THU_WEEK_2);
-      assertTrue(thu2State.eligible(indexed), "Next Thursday index availability must be restored");
+      require(thu2State.eligible(indexed), "Next Thursday index availability must be restored");
     }
   }
 
@@ -219,7 +220,7 @@ public final class QuestWeeklyBusinessWeekRegression {
         assertEquals("", QuestEligibilityRules.eligibilityFailure(conn, OWNER, rule, false, day),
             "Previous week Monday record must not block Thu-Sun on " + day);
         var state = new QuestAvailabilityIndex.AvailabilityState(conn, OWNER, day);
-        assertTrue(state.eligible(indexed), "Previous week Monday record must not hide quest on " + day);
+        require(state.eligible(indexed), "Previous week Monday record must not hide quest on " + day);
       }
     }
   }
@@ -255,10 +256,10 @@ public final class QuestWeeklyBusinessWeekRegression {
     var dao = new QuestRuntimeDao(db);
     var accepted = dao.accept(OWNER, "Q_WEEKLY_LIVE");
     assertEquals("OK", accepted.code(), "Live WEEKLY accept should succeed");
-    assertTrue(accepted.changed(), "Live WEEKLY accept should change state");
+    require(accepted.changed(), "Live WEEKLY accept should change state");
     var completed = dao.complete(OWNER, "Q_WEEKLY_LIVE", "", false);
     assertEquals("OK", completed.code(), "Live WEEKLY complete should succeed");
-    assertTrue(completed.changed(), "Live WEEKLY complete should change state");
+    require(completed.changed(), "Live WEEKLY complete should change state");
     var reaccept = dao.accept(OWNER, "Q_WEEKLY_LIVE");
     assertEquals("QUEST_CYCLE_COMPLETED", reaccept.code(),
         "Live WEEKLY re-accept in same official week must return QUEST_CYCLE_COMPLETED");
@@ -270,7 +271,7 @@ public final class QuestWeeklyBusinessWeekRegression {
       ps.setLong(1, OWNER);
       ps.setString(2, "Q_WEEKLY_LIVE");
       try (var rs = ps.executeQuery()) {
-        assertTrue(rs.next(), "Expected persisted COMPLETE cycle row");
+        require(rs.next(), "Expected persisted COMPLETE cycle row");
         assertEquals(expectedCycle, rs.getString(1), "Persisted WEEKLY cycle must match DailyGrants.businessWeek");
       }
     }
@@ -282,9 +283,4 @@ public final class QuestWeeklyBusinessWeekRegression {
     }
   }
 
-  private static void assertTrue(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
 }
