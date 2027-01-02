@@ -4,11 +4,17 @@
 // 【验证入口】编译后直接运行 org.jfzr.zenith.L032ClockedSparringLifecycleTest。
 package org.jfzr.zenith;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.StringReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.DigestInputStream;
@@ -18,9 +24,15 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.admin.AdminSupport;
 import org.jfzr.feature.dojo.ClockedSparring;
+import org.jfzr.feature.dojo.SparringConsole;
 import org.jfzr.feature.dojo.SparringRoom;
 import org.jfzr.feature.dojo.StockNpcDecisionBook;
 
@@ -39,6 +51,10 @@ public final class L032ClockedSparringLifecycleTest {
         verifyIdlePollingAndControlResume(book);
         verifyPulseOverflowProtection(book);
         verifyReplayAbortOnLessonSwitchAndClose(book, tempDir, compressor);
+        verifyReadOnlyCommandArgumentValidation(book);
+        verifyPulseExceptionReschedules(book);
+        verifyNullMessageErrorSerialization();
+        verifySparringConsoleInterruptPropagation(book);
       }
       System.out.println("PASS L032ClockedSparringLifecycleTest");
     } finally {
@@ -160,6 +176,135 @@ public final class L032ClockedSparringLifecycleTest {
     }
     require(!isRecording(secondRoom), "close() 必须中止当前房间录制器");
     require(owner.isTerminated(), "close() 后调度器应已终止");
+  }
+
+  private static void verifyReadOnlyCommandArgumentValidation(StockNpcDecisionBook book)
+      throws Exception {
+    try (var host = newClockedSparring(book)) {
+      requireIllegalArgument(host, "info extra");
+      requireIllegalArgument(host, "perf extra");
+      requireIllegalArgument(host, "view extra");
+      dispatch(host, "lesson 10 authored-practice solo");
+      requireIllegalArgument(host, "info extra");
+      requireIllegalArgument(host, "perf extra");
+      requireIllegalArgument(host, "view extra");
+      requireIllegalArgument(host, "state extra");
+    }
+  }
+
+  private static void verifyPulseExceptionReschedules(StockNpcDecisionBook book) throws Exception {
+    var host = newClockedSparring(book);
+    var owner = ownerOf(host);
+    Method pulse = ClockedSparring.class.getDeclaredMethod("pulse");
+    pulse.setAccessible(true);
+    Field studioField = ClockedSparring.class.getDeclaredField("studio");
+    studioField.setAccessible(true);
+    try {
+      dispatch(host, "lesson 10 authored-practice solo");
+      Object originalStudio =
+          owner.submit(() -> studioField.get(host)).get(3, TimeUnit.SECONDS);
+      SparringConsole brokenStudio = newSparringConsole(book);
+      long tickBefore = currentTick(host);
+      owner
+          .submit(
+              () -> {
+                studioField.set(host, brokenStudio);
+                long nextBefore = getLongField(host, "next");
+                invokeUnchecked(pulse, host);
+                require(getLongField(host, "next") > nextBefore, "异常脉冲后 next 仍需前移");
+                require(!owner.getQueue().isEmpty(), "异常脉冲后调度队列仍需保留续调任务");
+                studioField.set(host, originalStudio);
+                return null;
+              })
+          .get(3, TimeUnit.SECONDS);
+      waitForTickAdvance(host, tickBefore);
+    } finally {
+      host.close();
+    }
+    invokeUnchecked(pulse, host);
+    require(owner.getQueue().isEmpty(), "close() 后 pulse() 不应再提交新任务");
+  }
+
+  private static void verifyNullMessageErrorSerialization() throws Exception {
+    Method errorMessage =
+        SparringConsole.class.getDeclaredMethod("errorMessage", Throwable.class);
+    errorMessage.setAccessible(true);
+    String nullIae = (String) errorMessage.invoke(null, new IllegalArgumentException());
+    String nullTimeout = (String) errorMessage.invoke(null, new TimeoutException());
+    String explicit = (String) errorMessage.invoke(null, new IllegalStateException("explicit"));
+    require("IllegalArgumentException".equals(nullIae), "空消息异常应回退类名: " + nullIae);
+    require("TimeoutException".equals(nullTimeout), "空消息超时应回退类名: " + nullTimeout);
+    require("explicit".equals(explicit), "非空消息应原样保留: " + explicit);
+    String json = AdminSupport.json(Map.of("ok", false, "error", nullIae));
+    require(json.contains("IllegalArgumentException"), "空消息错误 JSON 序列化失败: " + json);
+  }
+
+  private static void verifySparringConsoleInterruptPropagation(StockNpcDecisionBook book)
+      throws Exception {
+    SparringConsole console = newSparringConsole(book);
+    Method serve = SparringConsole.class.getDeclaredMethod("serve", BufferedReader.class);
+    serve.setAccessible(true);
+    var runStarted = new CountDownLatch(1);
+    var interruptedAfterServe = new AtomicBoolean(false);
+    var failure = new AtomicReference<Throwable>();
+    var captured = new ByteArrayOutputStream();
+    PrintStream originalOut = System.out;
+    System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      BufferedReader reader =
+          new BufferedReader(new StringReader("open 10 authored-practice\nrun 60\nstate\n")) {
+            @Override
+            public String readLine() throws IOException {
+              String line = super.readLine();
+              if ("run 60".equals(line)) {
+                runStarted.countDown();
+              }
+              return line;
+            }
+          };
+      Thread worker =
+          new Thread(
+              () -> {
+                try {
+                  serve.invoke(console, reader);
+                  interruptedAfterServe.set(Thread.currentThread().isInterrupted());
+                } catch (Throwable t) {
+                  failure.set(t);
+                }
+              },
+              "l032-console-interrupt");
+      worker.start();
+      require(runStarted.await(3, TimeUnit.SECONDS), "SparringConsole 未进入 run 命令");
+      Thread.sleep(60);
+      worker.interrupt();
+      worker.join(3000);
+      require(!worker.isAlive(), "收到外部中断后 SparringConsole.serve 必须立即退出");
+      require(failure.get() == null, "中断退出不应抛出未捕获异常: " + failure.get());
+      require(interruptedAfterServe.get(), "退出 serve() 后必须保留线程中断标志");
+    } finally {
+      System.setOut(originalOut);
+    }
+    String output = captured.toString(StandardCharsets.UTF_8);
+    require(output.contains("practice owner was interrupted"), "中断后应输出错误回执: " + output);
+    require(!output.contains("\"player\""), "中断退出后不得继续执行后续 state 命令");
+  }
+
+  private static void requireIllegalArgument(ClockedSparring host, String line) throws Exception {
+    try {
+      dispatch(host, line);
+      throw new AssertionError("命令带多余参数时应抛出 IllegalArgumentException: " + line);
+    } catch (InvocationTargetException expected) {
+      require(
+          expected.getCause() instanceof IllegalArgumentException,
+          "命令 " + line + " 应抛出 IllegalArgumentException，实际=" + expected.getCause());
+    }
+  }
+
+  private static SparringConsole newSparringConsole(StockNpcDecisionBook book) throws Exception {
+    Constructor<SparringConsole> ctor =
+        SparringConsole.class.getDeclaredConstructor(StockNpcDecisionBook.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(book);
   }
 
   private static void waitUntilIdle(ClockedSparring host, ScheduledThreadPoolExecutor owner)
