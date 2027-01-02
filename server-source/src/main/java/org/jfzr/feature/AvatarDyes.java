@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.economy.TradeModels;
 
 /**
@@ -250,8 +251,10 @@ public final class AvatarDyes {
   private record DyeAccount(long id, int points) {}
 
   private static DyeAccount walletOwner(Connection connection, long character) throws SQLException {
-    String query = "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
-        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=? AND ch.delete_at IS NULL";
+    String query =
+        "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
+            + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=?"
+            + EconomyTransaction.activeCharacterClause(connection, "ch");
     try (var owner = connection.prepareStatement(query)) {
       owner.setLong(1, character);
       try (var row = owner.executeQuery()) {

@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.DyePointCodec;
 import org.jfzr.protocol.Packet;
@@ -45,11 +46,12 @@ public final class DyePointService {
     if (db == null || characterId <= 0) {
       throw new IllegalArgumentException("Invalid dye balance character");
     }
-    String query =
-        "SELECT coalesce(a.points,0) FROM game_character ch LEFT JOIN account_dye_point a ON"
-            + " a.account_id=ch.account_id WHERE ch.id=? AND ch.delete_at IS NULL";
     try (var connection = db.open();
-        var statement = connection.prepareStatement(query)) {
+        var statement =
+            connection.prepareStatement(
+                "SELECT coalesce(a.points,0) FROM game_character ch LEFT JOIN account_dye_point a"
+                    + " ON a.account_id=ch.account_id WHERE ch.id=?"
+                    + EconomyTransaction.activeCharacterClause(connection, "ch"))) {
       statement.setLong(1, characterId);
       try (var rows = statement.executeQuery()) {
         if (!rows.next()) {
