@@ -113,6 +113,10 @@ MASK_STRINGS_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\]
 
 BRACE_RE = re.compile(r"[{}]")
 PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.MULTILINE)
+STATIC_IMPORT_RE = re.compile(
+    r"^\s*import\s+static\s+([\w.]+)\.([A-Za-z_]\w*)\.(\*|[A-Za-z_]\w*)\s*;",
+    re.MULTILINE,
+)
 TYPE_DECL_RE = re.compile(
     r"\b(?:class|interface|enum|record)\s+([A-Za-z_]\w*)\b[^{;]*\{"
 )
@@ -178,6 +182,7 @@ IMMEDIATE_TX_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "EconomyTransaction.write": re.compile(r"\bEconomyTransaction\.(?:write|begin)\s*\("),
     "TradeModels.runImmediate": re.compile(r"\bTradeModels\.runImmediate\s*\("),
+    "P12WaveStateDao.runAtomic": re.compile(r"\.(?:runAtomic)\s*\("),
     "SqliteWriteBatchEngine": re.compile(
         r"\bSqliteWriteBatchEngine\b|\b(?:[A-Za-z_]\w*Batch\w*|batch\w*|[A-Za-z_]\w*\.sql\(\))\.(?:submit|write)\s*\("
     ),
@@ -189,6 +194,7 @@ IMMEDIATE_TX_HINTS: dict[str, tuple[str, ...]] = {
     "WriteTxn": ("WriteTxn",),
     "EconomyTransaction.write": ("EconomyTransaction",),
     "TradeModels.runImmediate": ("runImmediate",),
+    "P12WaveStateDao.runAtomic": ("runAtomic",),
     "SqliteWriteBatchEngine": ("SqliteWriteBatchEngine", ".write(", ".submit("),
     "BEGIN_IMMEDIATE": ("BEGIN", "begin"),
 }
@@ -221,9 +227,8 @@ RETURN_RE = re.compile(r"\breturn\b")
 CONN_OPEN_RE = re.compile(
     r"(?:\b\w+(?:\(\))?\.open\s*\(\s*\)|\bDriverManager\.getConnection\s*\()"
 )
-TRY_RESOURCE_OPEN_RE = re.compile(
-    r"\btry\s*\((?:[^(){}]|\([^()]*\))*?(?:\.open\s*\(\s*\)|DriverManager\.getConnection\s*\()"
-)
+TRY_HEADER_START_RE = re.compile(r"\btry\s*\(")
+PAREN_RE = re.compile(r"[()]")
 CONN_CLOSE_RE = re.compile(r"\.close\s*\(\s*\)")
 
 LEASE_PRIMITIVES_RE: dict[str, re.Pattern[str]] = {
@@ -295,6 +300,8 @@ class MethodInfo:
     post_deferred_writes: int = 0
     has_early_return_in_manual_tx: bool = False
     # 调用图信息
+    static_import_methods: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    static_import_wildcard_classes: tuple[str, ...] = ()
     direct_calls: list[tuple[str | None, str, bool]] = field(default_factory=list)
     post_deferred_calls: list[tuple[str | None, str, bool]] = field(default_factory=list)
     normal_path_tx_starts: int = 0
@@ -505,11 +512,13 @@ def strip_catch_blocks_pair(raw_body: str, masked_body: str) -> tuple[str, str]:
     return "".join(raw_parts), "".join(masked_parts)
 
 
-def count_normal_tx_starts(raw_body: str, masked_body: str) -> int:
+def count_normal_tx_starts(raw_body: str, masked_body: str, class_name: str = "") -> int:
     """统计正常执行路径（不含 catch 块）上的独立事务起点数量。"""
     normal_raw, normal_masked = strip_catch_blocks_pair(raw_body, masked_body)
     count = 0
     for key, pat in IMMEDIATE_TX_PATTERNS.items():
+        if key == "P12WaveStateDao.runAtomic" and class_name == "P12WaveStateDao":
+            continue
         if key == "SqliteWriteBatchEngine":
             if ".write(" in normal_masked or ".submit(" in normal_masked:
                 count += len(BATCH_CALL_RE.findall(normal_masked))
@@ -574,14 +583,36 @@ def check_early_return_in_manual_tx(post_masked: str, has_rollback: bool) -> boo
     return False
 
 
+def count_try_resource_conn_opens(masked_body: str) -> int:
+    """使用平衡括号扫描每个 try (...) 资源声明头，统计其中的连接打开次数。"""
+    if "try" not in masked_body:
+        return 0
+    count = 0
+    for match in TRY_HEADER_START_RE.finditer(masked_body):
+        open_paren = match.end() - 1
+        depth = 1
+        close_paren = -1
+        for pm in PAREN_RE.finditer(masked_body, open_paren + 1):
+            if pm.group(0) == "(":
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    close_paren = pm.start()
+                    break
+        if close_paren != -1:
+            header_slice = masked_body[open_paren + 1 : close_paren]
+            count += len(CONN_OPEN_RE.findall(header_slice))
+    return count
+
+
 def check_unclosed_connection(masked_body: str, return_type_is_conn: bool) -> bool:
     if return_type_is_conn:
         return False
     opens = list(CONN_OPEN_RE.finditer(masked_body))
     if not opens:
         return False
-    try_res_opens = list(TRY_RESOURCE_OPEN_RE.finditer(masked_body))
-    if len(try_res_opens) >= len(opens):
+    if count_try_resource_conn_opens(masked_body) >= len(opens):
         return False
     # 非 try-with-resources 打开的连接必须在 finally/方法内显式 close
     if CONN_CLOSE_RE.search(masked_body) and "finally" in masked_body:
@@ -608,6 +639,23 @@ def parse_java_file(
 
     pkg_match = PACKAGE_RE.search(masked)
     package = pkg_match.group(1) if pkg_match else ""
+
+    # 解析文件级 import static <pkg>.<Class>.<member|*> 声明
+    static_methods_acc: dict[str, list[str]] = defaultdict(list)
+    static_wildcards_acc: list[str] = []
+    if "import" in masked and "static" in masked:
+        for sm in STATIC_IMPORT_RE.finditer(masked):
+            cls_name = sm.group(2)
+            member = sm.group(3)
+            if member == "*":
+                if cls_name not in static_wildcards_acc:
+                    static_wildcards_acc.append(cls_name)
+            elif cls_name not in static_methods_acc[member]:
+                static_methods_acc[member].append(cls_name)
+    static_import_methods: dict[str, tuple[str, ...]] = {
+        k: tuple(v) for k, v in static_methods_acc.items()
+    }
+    static_import_wildcard_classes = tuple(static_wildcards_acc)
 
     # 统计原语出现次数（先做 O(N) C 级子串预筛，避免无效正则回溯）
     for name, pat in IMMEDIATE_TX_PATTERNS.items():
@@ -685,6 +733,8 @@ def parse_java_file(
             takes_conn=takes_conn,
             conn_param_name=conn_param_name,
             return_type_is_conn=return_type_is_conn,
+            static_import_methods=static_import_methods,
+            static_import_wildcard_classes=static_import_wildcard_classes,
         )
         methods.append(info)
 
@@ -707,11 +757,23 @@ def build_method_info(
     takes_conn: bool,
     conn_param_name: str,
     return_type_is_conn: bool,
+    static_import_methods: dict[str, tuple[str, ...]] | None = None,
+    static_import_wildcard_classes: tuple[str, ...] = (),
 ) -> MethodInfo:
+    sim_map = static_import_methods if static_import_methods is not None else {}
     has_jdbc_activity = bool(JDBC_ACTIVITY_RE.search(masked_body))
     if not has_jdbc_activity and not takes_conn:
-        # 快速通道：无任何 JDBC/事务原语的纯逻辑方法仅提取基本调用（保留拆单调用检测）
+        # 快速通道：无直接 JDBC 活动的方法仅提取基本调用，并补充识别 P12WaveStateDao.runAtomic 原语
         direct_calls = extract_calls_in_slice(masked_body, method_name, set())
+        fast_imm_prims: list[str] = []
+        fast_tx_starts = 0
+        if (
+            class_name != "P12WaveStateDao"
+            and has_any_hint(masked_body, IMMEDIATE_TX_HINTS["P12WaveStateDao.runAtomic"])
+            and IMMEDIATE_TX_PATTERNS["P12WaveStateDao.runAtomic"].search(masked_body)
+        ):
+            fast_imm_prims.append("P12WaveStateDao.runAtomic")
+            fast_tx_starts = count_normal_tx_starts(raw_body, masked_body, class_name=class_name)
         return MethodInfo(
             file_path=file_path,
             rel_path=rel_path,
@@ -726,11 +788,17 @@ def build_method_info(
             redline=redline,
             takes_connection=False,
             conn_param_name="",
+            immediate_primitives=fast_imm_prims,
+            static_import_methods=sim_map,
+            static_import_wildcard_classes=static_import_wildcard_classes,
             direct_calls=direct_calls,
+            normal_path_tx_starts=fast_tx_starts,
         )
 
     imm_prims: list[str] = []
     for pname, pat in IMMEDIATE_TX_PATTERNS.items():
+        if pname == "P12WaveStateDao.runAtomic" and class_name == "P12WaveStateDao":
+            continue
         target = raw_body if pname == "BEGIN_IMMEDIATE" else masked_body
         if has_any_hint(target, IMMEDIATE_TX_HINTS[pname]) and pat.search(target):
             imm_prims.append(pname)
@@ -779,7 +847,7 @@ def build_method_info(
         post_def_calls = extract_calls_in_slice(post_def_masked, method_name, conn_vars)
         early_return = check_early_return_in_manual_tx(post_def_masked, has_rollback)
 
-    normal_tx_starts = count_normal_tx_starts(raw_body, masked_body)
+    normal_tx_starts = count_normal_tx_starts(raw_body, masked_body, class_name=class_name)
 
     return MethodInfo(
         file_path=file_path,
@@ -812,6 +880,8 @@ def build_method_info(
         post_deferred_masked=post_def_masked,
         post_deferred_writes=post_def_writes,
         has_early_return_in_manual_tx=early_return,
+        static_import_methods=sim_map,
+        static_import_wildcard_classes=static_import_wildcard_classes,
         direct_calls=direct_calls,
         post_deferred_calls=post_def_calls,
         normal_path_tx_starts=normal_tx_starts,
@@ -827,7 +897,6 @@ def resolve_callees(
     caller: MethodInfo,
     call_list: list[tuple[str | None, str, bool]],
     by_class_method: dict[tuple[str, str], list[MethodInfo]],
-    by_method_name: dict[str, list[MethodInfo]],
 ) -> list[tuple[MethodInfo, bool]]:
     resolved: list[tuple[MethodInfo, bool]] = []
     seen_uids: set[str] = set()
@@ -838,13 +907,14 @@ def resolve_callees(
         if not candidates and recv is not None:
             candidates = by_class_method.get((recv, callee_name), [])
         if not candidates and recv is None:
-            # 同包或静态导入方法回退查找
-            same_pkg = [
-                m
-                for m in by_method_name.get(callee_name, [])
-                if m.package == caller.package and m.uid != caller.uid
-            ]
-            candidates = same_pkg[:3]
+            # 仅允许匹配当前文件显式 import static Class.member 或通配 import static Class.* 的目标类方法
+            imported_cands: list[MethodInfo] = []
+            for cls_name in caller.static_import_methods.get(callee_name, ()):
+                imported_cands.extend(by_class_method.get((cls_name, callee_name), ()))
+            if not imported_cands and caller.static_import_wildcard_classes:
+                for cls_name in caller.static_import_wildcard_classes:
+                    imported_cands.extend(by_class_method.get((cls_name, callee_name), ()))
+            candidates = imported_cands
         for cand in candidates:
             if cand.uid == caller.uid or cand.uid in seen_uids:
                 continue
@@ -866,20 +936,16 @@ def ordered_unique(items: list[str]) -> list[str]:
 def propagate_call_graph(methods: list[MethodInfo]) -> None:
     """构建文件内及跨文件 1-2 跳调用图，完成自顶向下事务保护传播与自底向上写表聚合。"""
     by_class_method: dict[tuple[str, str], list[MethodInfo]] = defaultdict(list)
-    by_method_name: dict[str, list[MethodInfo]] = defaultdict(list)
     for m in methods:
         by_class_method[(m.class_name, m.method_name)].append(m)
-        by_method_name[m.method_name].append(m)
 
     # 预先解析每个方法的 1 跳被调列表
     call_edges: dict[str, list[tuple[MethodInfo, bool]]] = {}
     post_def_edges: dict[str, list[tuple[MethodInfo, bool]]] = {}
     for m in methods:
-        call_edges[m.uid] = resolve_callees(m, m.direct_calls, by_class_method, by_method_name)
+        call_edges[m.uid] = resolve_callees(m, m.direct_calls, by_class_method)
         if m.post_deferred_calls:
-            post_def_edges[m.uid] = resolve_callees(
-                m, m.post_deferred_calls, by_class_method, by_method_name
-            )
+            post_def_edges[m.uid] = resolve_callees(m, m.post_deferred_calls, by_class_method)
         else:
             post_def_edges[m.uid] = []
 
@@ -938,7 +1004,11 @@ def propagate_call_graph(methods: list[MethodInfo]) -> None:
                 tables.extend(hop1_tables[callee.uid])
                 writes += hop1_writes[callee.uid]
                 reads += hop1_reads[callee.uid]
-            elif callee.normal_path_tx_starts > 0 and hop1_writes[callee.uid] > 0:
+            elif (
+                callee.class_name not in TX_PRIMITIVE_IMPL_CLASSES
+                and callee.normal_path_tx_starts > 0
+                and hop1_writes[callee.uid] > 0
+            ):
                 tx_child_count += 1
         m.effective_write_tables = ordered_unique(tables)
         m.effective_write_count = writes
