@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -322,19 +323,7 @@ public final class TownShopSync {
   private static void updateSoldInventory(
       Connection connection, long id, int n, long instance, int count) throws SQLException {
     if (count == n) {
-      try (var clean =
-          connection.prepareStatement(
-              "DELETE FROM equipment_instance_status WHERE instance_id=?")) {
-        clean.setLong(1, instance);
-        clean.executeUpdate();
-      }
-      try (var clean =
-          connection.prepareStatement(
-              "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND" + " character_id=?")) {
-        clean.setLong(1, instance);
-        clean.setLong(2, id);
-        clean.executeUpdate();
-      }
+      InventoryActionDao.deleteItemAuxRowsInTx(connection, id, instance);
     }
     try (var deleteCharacterInventory =
         connection.prepareStatement(
