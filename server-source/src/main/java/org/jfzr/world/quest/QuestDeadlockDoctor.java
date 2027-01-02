@@ -73,6 +73,7 @@ public final class QuestDeadlockDoctor {
   /** Derived metadata only, called in the owner transaction; the offline inspector stays read-only. */
   public static int repairVerifiedObjectiveType(Connection db, long owner, Rule rule) throws SQLException {
     int correctedTypes = QuestNpcScope.repairUntouchedAliases(db, owner, rule);
+    correctedTypes += QuestNpcScope.repairMixedCaseAttributeObjectives(db, owner, rule);
     return correctedTypes + QuestNpcScope.repairUntouchedStages(db, owner, rule);
   }
 
@@ -87,7 +88,12 @@ public final class QuestDeadlockDoctor {
       if (!obstacle.isEmpty()) {
         Code code = obstacle.equals(QuestNpcScope.STAGE) ? Code.UNSUPPORTED_NPC_STAGE : Code.UNVERIFIED_NPC_TYPE;
         findings.add(new Finding(code, id, obstacle, 0));
-      } else if (QuestNpcScope.hasBlankLegacyStage(db, owner, node.rule())) {
+        continue;
+      }
+      if (QuestNpcScope.hasMixedCaseAttributeObjective(db, owner, node.rule())) {
+        findings.add(new Finding(Code.UNVERIFIED_NPC_TYPE, id, QuestNpcScope.TYPE, 0));
+      }
+      if (QuestNpcScope.hasBlankLegacyStage(db, owner, node.rule())) {
         String root = node.rule().root().child("StageIds").strings().getFirst();
         findings.add(new Finding(Code.LEGACY_EMPTY_NPC_STAGE, id, root, 0));
       }

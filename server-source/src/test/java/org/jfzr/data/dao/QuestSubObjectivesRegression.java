@@ -35,6 +35,9 @@ public final class QuestSubObjectivesRegression {
     try (var db = new Database(file.toString())) {
       seedSchema(db);
       verifyNonIdKills(db);
+      verifyMixedCaseAttributeObjectives(db);
+      verifyNonePlaceholderObjectives(db);
+      verifyLegacyMixedCaseGhostRepairAndReadOnlyInspect(db, file);
       verifyGeneralizedEnhance(db);
       verifyUnsupportedGatingAndDoctor(db, file);
     }
@@ -70,6 +73,165 @@ public final class QuestSubObjectivesRegression {
     check(runtime.accept(OWNER, "Q_KILL_ID").ok(), "ID quest accept failed");
     check(questDao.recordKill(OWNER, "Q_KILL_ID", STAGE, "NPC_NORMAL_1"), "ID kill parity failed");
     check(runtime.complete(OWNER, "Q_KILL_ID", "", false).ok(), "ID complete failed");
+  }
+
+  private static void verifyMixedCaseAttributeObjectives(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db);
+    var questDao = new QuestDao(db);
+
+    check(runtime.accept(OWNER, "Q_MIXED_RANK").ok(), "Mixed-case Rank accept failed");
+    questDao.initializeObjectives(OWNER, "Q_MIXED_RANK");
+    questDao.initializeObjectives(OWNER, "Q_MIXED_RANK");
+    check(objectiveRowCount(db, OWNER, "Q_MIXED_RANK") == 1,
+        "Mixed-case Rank must keep strictly 1 objective row after repeated initializeObjectives");
+    check(remainingObjective(db, "Q_MIXED_RANK", "RANK", "BOSS") == 1,
+        "Mixed-case Rank must be stored with uppercase RANK");
+    check(questDao.recordKill(OWNER, "Q_MIXED_RANK", STAGE, "NPC_BOSS_1"), "BOSS kill must match Rank");
+    check(remainingObjective(db, "Q_MIXED_RANK", "RANK", "BOSS") == 0, "RANK remaining_count must be 0");
+    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_MIXED_RANK")),
+        "Mixed-case Rank must transition to COMPLETABLE");
+    check(runtime.complete(OWNER, "Q_MIXED_RANK", "", false).ok(), "Mixed-case Rank complete failed");
+
+    check(runtime.accept(OWNER, "Q_MIXED_GROUP").ok(), "Mixed-case Group accept failed");
+    questDao.initializeObjectives(OWNER, "Q_MIXED_GROUP");
+    check(objectiveRowCount(db, OWNER, "Q_MIXED_GROUP") == 1,
+        "Mixed-case Group must keep strictly 1 row");
+    check(remainingObjective(db, "Q_MIXED_GROUP", "GROUP", "BanditSquad") == 1,
+        "Mixed-case Group must be stored with uppercase GROUP");
+    check(questDao.recordKill(OWNER, "Q_MIXED_GROUP", OTHER_STAGE, "NPC_GROUP_1"),
+        "Mixed-case Group kill must match");
+    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_MIXED_GROUP")),
+        "Mixed-case Group must transition to COMPLETABLE");
+    check(runtime.complete(OWNER, "Q_MIXED_GROUP", "", false).ok(), "Mixed-case Group complete failed");
+  }
+
+  private static void verifyNonePlaceholderObjectives(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db);
+    var questDao = new QuestDao(db);
+
+    var noneDef = questDao.definition("Q_NONE_ONLY");
+    check(noneDef != null, "Missing Q_NONE_ONLY definition");
+    check(questDao.killConditions(noneDef).isEmpty(), "Trivial NONE placeholder must be skipped");
+    check(runtime.accept(OWNER, "Q_NONE_ONLY").ok(), "Trivial NONE quest accept failed");
+    questDao.initializeObjectives(OWNER, "Q_NONE_ONLY");
+    check(objectiveRowCount(db, OWNER, "Q_NONE_ONLY") == 0,
+        "Trivial NONE placeholder must not write character_quest_objective");
+
+    var mixedDef = questDao.definition("Q_NONE_AND_ID");
+    check(mixedDef != null, "Missing Q_NONE_AND_ID definition");
+    check(questDao.killConditions(mixedDef).size() == 1,
+        "Mixed NONE+ID must yield only the valid ID objective");
+    check(runtime.accept(OWNER, "Q_NONE_AND_ID").ok(), "Mixed NONE+ID accept failed");
+    questDao.initializeObjectives(OWNER, "Q_NONE_AND_ID");
+    check(objectiveRowCount(db, OWNER, "Q_NONE_AND_ID") == 1,
+        "Mixed NONE+ID must persist only 1 ID row");
+    check(questDao.recordKill(OWNER, "Q_NONE_AND_ID", STAGE, "NPC_NORMAL_1"),
+        "Mixed NONE+ID kill must decrement ID objective");
+    check("COMPLETABLE".equals(questDao.stateOf(OWNER, "Q_NONE_AND_ID")),
+        "Mixed NONE+ID must become COMPLETABLE");
+    check(runtime.complete(OWNER, "Q_NONE_AND_ID", "", false).ok(), "Mixed NONE+ID complete failed");
+
+    for (String badQuest : List.of("Q_NONE_BAD_VAL", "Q_NONE_BAD_KEY", "Q_LOWER_ID")) {
+      var badDef = questDao.definition(badQuest);
+      check(badDef != null, "Missing negative control definition: " + badQuest);
+      check(!questDao.accept(OWNER, badDef), "Legacy QuestDao.accept must fail-closed for " + badQuest);
+      questDao.initializeObjectives(OWNER, badQuest);
+      check(objectiveRowCount(db, OWNER, badQuest) == 0,
+          "Fail-closed quest must not write objectives: " + badQuest);
+    }
+  }
+
+  private static void verifyLegacyMixedCaseGhostRepairAndReadOnlyInspect(Database db, Path file)
+      throws Exception {
+    long dualGhostChar = 102L;
+    long singleMixedChar = 103L;
+    long conflictChar = 104L;
+    long historyChar = 105L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      for (long cid : List.of(dualGhostChar, singleMixedChar, conflictChar, historyChar)) {
+        sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,gold)"
+            + " VALUES(" + cid + ",1," + (cid - 100) + ",'Legacy" + cid + "',20,1,0)");
+        sql.execute("INSERT INTO character_progression(character_id,skill_points) VALUES(" + cid + ",0)");
+      }
+      // 1) Dual-row ghost: canonical RANK (remaining=0) + untouched Rank (remaining=1)
+      sql.execute("INSERT INTO character_quest(character_id,quest_id,state,state_num,source,on_notice,quest_type)"
+          + " VALUES(102,'Q_MIXED_RANK','ACCEPTED',3,'legacy',0,'支线')");
+      sql.execute("INSERT INTO character_quest_objective VALUES"
+          + "(102,'Q_MIXED_RANK','RANK','BOSS',1,0,'" + STAGE + "'),"
+          + "(102,'Q_MIXED_RANK','Rank','BOSS',1,1,'" + STAGE + "')");
+
+      // 2) Single-row legacy mixed-case: Race (required=2, remaining=1)
+      sql.execute("INSERT INTO character_quest(character_id,quest_id,state,state_num,source,on_notice,quest_type)"
+          + " VALUES(103,'Q_MIXED_RACE_2','ACCEPTED',3,'legacy',0,'支线')");
+      sql.execute("INSERT INTO character_quest_objective VALUES"
+          + "(103,'Q_MIXED_RACE_2','Race','Goblin',2,1,'" + STAGE + "')");
+
+      // 3) Conflict negative control: both RANK (remaining=0) and Rank (remaining=0) progressed
+      sql.execute("INSERT INTO character_quest(character_id,quest_id,state,state_num,source,on_notice,quest_type)"
+          + " VALUES(104,'Q_MIXED_RANK','ACCEPTED',3,'legacy',0,'支线')");
+      sql.execute("INSERT INTO character_quest_objective VALUES"
+          + "(104,'Q_MIXED_RANK','RANK','BOSS',1,0,'" + STAGE + "'),"
+          + "(104,'Q_MIXED_RANK','Rank','BOSS',1,0,'" + STAGE + "')");
+
+      // 4) Completed-history negative control: COMPLETED state + history exists
+      sql.execute("INSERT INTO character_quest(character_id,quest_id,state,state_num,source,on_notice,quest_type)"
+          + " VALUES(105,'Q_MIXED_RANK','COMPLETED',4,'legacy',0,'支线')");
+      sql.execute("INSERT INTO character_quest_history(character_id,quest_id,state,source,quest_type)"
+          + " VALUES(105,'Q_MIXED_RANK','COMPLETED','legacy','支线')");
+      sql.execute("INSERT INTO character_quest_objective VALUES"
+          + "(105,'Q_MIXED_RANK','Rank','BOSS',1,1,'" + STAGE + "')");
+    }
+
+    try (var watcher = db.open()) {
+      long versionBefore = pragmaDataVersion(watcher);
+      var report102 = QuestDeadlockDoctor.inspect(file, ACCOUNT, dualGhostChar);
+      var report103 = QuestDeadlockDoctor.inspect(file, ACCOUNT, singleMixedChar);
+      long versionAfter = pragmaDataVersion(watcher);
+      check(versionBefore == versionAfter, "QuestDeadlockDoctor.inspect must be strictly read-only");
+      check(report102.findings().stream().anyMatch(f ->
+          f.code() == QuestDeadlockDoctor.Code.UNVERIFIED_NPC_TYPE && "Q_MIXED_RANK".equals(f.quest())),
+          "Doctor must diagnose dual-row mixed-case ghost");
+      check(report103.findings().stream().anyMatch(f ->
+          f.code() == QuestDeadlockDoctor.Code.UNVERIFIED_NPC_TYPE && "Q_MIXED_RACE_2".equals(f.quest())),
+          "Doctor must diagnose single-row mixed-case objective");
+    }
+
+    var runtime = new QuestRuntimeDao(db);
+    var questDao = new QuestDao(db);
+    runtime.refresh(dualGhostChar);
+    check(objectiveRowCount(db, dualGhostChar, "Q_MIXED_RANK") == 1,
+        "Dual-row ghost must be deleted on refresh");
+    check(remainingObjective(db, dualGhostChar, "Q_MIXED_RANK", "RANK", "BOSS") == 0,
+        "Canonical RANK row must remain with remaining=0");
+    check("COMPLETABLE".equals(questDao.stateOf(dualGhostChar, "Q_MIXED_RANK")),
+        "Dual-row ghost role must become COMPLETABLE after refresh");
+
+    runtime.refresh(singleMixedChar);
+    check(objectiveRowCount(db, singleMixedChar, "Q_MIXED_RACE_2") == 1,
+        "Single-row mixed-case must stay 1 row after refresh");
+    check(remainingObjective(db, singleMixedChar, "Q_MIXED_RACE_2", "RACE", "Goblin") == 1,
+        "Single-row mixed-case must normalize to RACE preserving remaining=1");
+    check("ACCEPTED".equals(questDao.stateOf(singleMixedChar, "Q_MIXED_RACE_2")),
+        "Single-row mixed-case with remaining=1 must stay ACCEPTED");
+
+    runtime.refresh(conflictChar);
+    check(objectiveRowCount(db, conflictChar, "Q_MIXED_RANK") == 2,
+        "Dual-progressed conflict rows must be preserved untouched");
+
+    runtime.refresh(historyChar);
+    check(objectiveRowCount(db, historyChar, "Q_MIXED_RANK") == 1,
+        "History negative control row count must not change");
+    check(remainingObjective(db, historyChar, "Q_MIXED_RANK", "Rank", "BOSS") == 1,
+        "History negative control mixed-case row must not be mutated");
+
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("UPDATE character_quest SET state='ACCEPTED',state_num=3 WHERE character_id=105 AND quest_id='Q_MIXED_RANK'");
+      var rule = QuestRulesDao.find(conn, "Q_MIXED_RANK");
+      check(QuestDeadlockDoctor.repairVerifiedObjectiveType(conn, historyChar, rule) == 0,
+          "Repair guard must skip rows when character_quest_history exists");
+      check(remainingObjective(db, historyChar, "Q_MIXED_RANK", "Rank", "BOSS") == 1,
+          "History guard must preserve original mixed-case row");
+    }
   }
 
   private static void verifyGeneralizedEnhance(Database db) throws Exception {
@@ -153,17 +315,41 @@ public final class QuestSubObjectivesRegression {
   }
 
   private static int remainingObjective(Database db, String quest, String type, String key) throws Exception {
+    return remainingObjective(db, OWNER, quest, type, key);
+  }
+
+  private static int remainingObjective(
+      Database db, long characterId, String quest, String type, String key) throws Exception {
     String sql = "SELECT remaining_count FROM character_quest_objective "
         + "WHERE character_id=? AND quest_id=? AND condition_type=? AND condition_key=?";
     try (var conn = db.open(); var query = conn.prepareStatement(sql)) {
-      query.setLong(1, OWNER);
+      query.setLong(1, characterId);
       query.setString(2, quest);
       query.setString(3, type);
       query.setString(4, key);
       try (var rows = query.executeQuery()) {
-        check(rows.next(), "Missing objective row: " + quest + "/" + type + "/" + key);
+        check(rows.next(), "Missing objective row: " + characterId + "/" + quest + "/" + type + "/" + key);
         return rows.getInt(1);
       }
+    }
+  }
+
+  private static int objectiveRowCount(Database db, long characterId, String quest) throws Exception {
+    String sql = "SELECT COUNT(*) FROM character_quest_objective WHERE character_id=? AND quest_id=?";
+    try (var conn = db.open(); var query = conn.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, quest);
+      try (var rows = query.executeQuery()) {
+        check(rows.next(), "Missing count row");
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static long pragmaDataVersion(Connection conn) throws Exception {
+    try (var st = conn.createStatement(); var rows = st.executeQuery("PRAGMA data_version")) {
+      check(rows.next(), "Missing PRAGMA data_version");
+      return rows.getLong(1);
     }
   }
 
@@ -219,9 +405,11 @@ public final class QuestSubObjectivesRegression {
 
   private static void createStaticTables(Statement sql) throws Exception {
     sql.execute("CREATE TABLE ClassInfo(ClassType TEXT,Id TEXT,EquipCategories TEXT)");
-    sql.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,StageIds TEXT)");
+    sql.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id TEXT,AcceptNpc TEXT,"
+        + "CompleteNpc TEXT,Category TEXT,StageIds TEXT,CompleteCondition_MinimumDifficulty TEXT,"
+        + "AcceptCondition_Classes TEXT,src_file TEXT)");
     sql.execute("CREATE TABLE NpcCondition(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,"
-        + "_ordinal TEXT,Type TEXT,Key TEXT,Value TEXT,ApprovedStages TEXT,src_file TEXT)");
+        + "_ordinal TEXT,Type TEXT,Key TEXT,Value TEXT,ApprovedStages TEXT,SummonNpcHuntingCount TEXT,src_file TEXT)");
     sql.execute("CREATE TABLE Npc(row_id INTEGER PRIMARY KEY,Id TEXT,Rank TEXT,RaceId TEXT,GroupId TEXT)");
     sql.execute("CREATE TABLE NamedNpc(row_id INTEGER PRIMARY KEY,Id TEXT,BaseNpcId TEXT,Rank TEXT)");
     sql.execute("CREATE TABLE quest_category_zh(category TEXT PRIMARY KEY,zh TEXT)");
@@ -265,7 +453,8 @@ public final class QuestSubObjectivesRegression {
     sql.execute("INSERT INTO Npc VALUES(1,'NPC_NORMAL_1','NORMAL','Human','TownGuard'),"
         + "(2,'NPC_ELITE_1','ELITE','Undead','CryptGuard'),"
         + "(3,'NPC_GOBLIN_BASE','NORMAL','Goblin','GoblinClan'),"
-        + "(4,'NPC_GROUP_1','NORMAL','Human','BanditSquad')");
+        + "(4,'NPC_GROUP_1','NORMAL','Human','BanditSquad'),"
+        + "(5,'NPC_BOSS_1','BOSS','Demon','BossSquad')");
     sql.execute("INSERT INTO NamedNpc VALUES(1,'NAMED_GOBLIN_CHIEF','NPC_GOBLIN_BASE','NAMED')");
 
     sql.execute("INSERT INTO ItemInfo VALUES(1,'EQUIP_SWORD_01','EQUIP_TAB',1,0,'RARE',100,'SWORD'),"
@@ -288,6 +477,39 @@ public final class QuestSubObjectivesRegression {
     insertRule(conn, "Q_KILL_RACE", "SUB", npcXml("RACE", "Goblin", 1, STAGE));
     insertRule(conn, "Q_KILL_GROUP", "SUB", npcXml("GROUP", "BanditSquad", 1, ""));
     insertRule(conn, "Q_KILL_ID", "SUB", npcXml("ID", "NPC_NORMAL_1", 1, STAGE));
+    insertRuleWithNpcRows(conn, "Q_MIXED_RANK", "SUB", npcXml("Rank", "BOSS", 1, STAGE),
+        List.<String[]>of(new String[] {"Rank", "BOSS", "1", STAGE}));
+    insertRuleWithNpcRows(conn, "Q_MIXED_RACE_2", "SUB", npcXml("Race", "Goblin", 2, STAGE),
+        List.<String[]>of(new String[] {"Race", "Goblin", "2", STAGE}));
+    insertRuleWithNpcRows(conn, "Q_MIXED_GROUP", "SUB", npcXml("Group", "BanditSquad", 1, ""),
+        List.<String[]>of(new String[] {"Group", "BanditSquad", "1", null}));
+    insertRuleWithNpcRows(conn, "Q_NONE_ONLY", "SUB",
+        "<Quest><AcceptCondition/><CompleteCondition><NpcConditions type=\"array\">"
+            + "<item type=\"Apple::StaticDatabase::Quest::Condition::NpcCondition\">"
+            + "<Type type=\"NpcConditionType\" value=\"NONE\"/></item>"
+            + "</NpcConditions></CompleteCondition></Quest>",
+        List.of(new String[] {"NONE", null, null, null}, new String[] {null, null, null, null}));
+    insertRuleWithNpcRows(conn, "Q_NONE_AND_ID", "SUB",
+        "<Quest><AcceptCondition/><CompleteCondition><NpcConditions type=\"array\">"
+            + "<item type=\"Apple::StaticDatabase::Quest::Condition::NpcCondition\">"
+            + "<Type type=\"NpcConditionType\" value=\"NONE\"/></item>"
+            + "<item type=\"Apple::StaticDatabase::Quest::Condition::NpcCondition\">"
+            + "<Type type=\"NpcConditionType\" value=\"ID\"/><Key type=\"wstring\" value=\"NPC_NORMAL_1\"/>"
+            + "<Value type=\"uint32\" value=\"1\"/><ApprovedStages type=\"array\">"
+            + "<item type=\"wstring\" value=\"" + STAGE + "\"/></ApprovedStages></item>"
+            + "</NpcConditions></CompleteCondition></Quest>",
+        List.of(new String[] {"NONE", null, null, null}, new String[] {"ID", "NPC_NORMAL_1", "1", STAGE}));
+    insertRuleWithNpcRows(conn, "Q_NONE_BAD_VAL", "SUB", npcXml("NONE", "", 2, ""),
+        List.<String[]>of(new String[] {"NONE", null, "2", null}));
+    insertRuleWithNpcRows(conn, "Q_NONE_BAD_KEY", "SUB",
+        "<Quest><AcceptCondition/><CompleteCondition><NpcConditions type=\"array\">"
+            + "<item type=\"Apple::StaticDatabase::Quest::Condition::NpcCondition\">"
+            + "<Type type=\"NpcConditionType\" value=\"NONE\"/>"
+            + "<Key type=\"wstring\" value=\"NPC_NORMAL_1\"/></item>"
+            + "</NpcConditions></CompleteCondition></Quest>",
+        List.<String[]>of(new String[] {"NONE", "NPC_NORMAL_1", null, null}));
+    insertRuleWithNpcRows(conn, "Q_LOWER_ID", "SUB", npcXml("id", "NPC_NORMAL_1", 1, STAGE),
+        List.<String[]>of(new String[] {"id", "NPC_NORMAL_1", "1", STAGE}));
     insertRule(conn, "Q_ENH_MAIN_ID", "MAIN", enhanceXml(
         enhanceItem("EQUIP_SWORD_01", "RARE", "EPIC", 3)));
     insertRule(conn, "Q_ENH_SUB_ALL", "SUB", enhanceXml(
@@ -315,6 +537,33 @@ public final class QuestSubObjectivesRegression {
       rule.executeUpdate();
       listed.setString(1, id);
       listed.executeUpdate();
+    }
+  }
+
+  private static void insertRuleWithNpcRows(
+      Connection conn, String id, String category, String xml, List<String[]> npcRows) throws Exception {
+    insertRule(conn, id, category, xml);
+    long questRowId;
+    try (var query = conn.prepareStatement("SELECT row_id FROM Quest WHERE Id=? ORDER BY row_id DESC LIMIT 1")) {
+      query.setString(1, id);
+      try (var rows = query.executeQuery()) {
+        check(rows.next(), "Missing inserted Quest row for " + id);
+        questRowId = rows.getLong(1);
+      }
+    }
+    try (var insert = conn.prepareStatement(
+        "INSERT INTO NpcCondition(_parent_table,_parent_row_id,_ordinal,Type,Key,Value,ApprovedStages,src_file)"
+            + " VALUES('Quest',?,?,?,?,?,?,'test')")) {
+      for (int i = 0; i < npcRows.size(); i++) {
+        String[] row = npcRows.get(i);
+        insert.setString(1, Long.toString(questRowId));
+        insert.setString(2, Integer.toString(i));
+        insert.setString(3, row[0]);
+        insert.setString(4, row[1]);
+        insert.setString(5, row[2]);
+        insert.setString(6, row[3]);
+        insert.executeUpdate();
+      }
     }
   }
 

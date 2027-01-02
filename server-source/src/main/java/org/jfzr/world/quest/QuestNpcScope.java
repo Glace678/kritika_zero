@@ -51,7 +51,7 @@ public final class QuestNpcScope {
   public static String problem(Connection db, long owner, Rule rule) throws SQLException {
     for (Value goal : rule.complete().child("NpcConditions").children()) {
       String type = goal.value("Type");
-      if (type.isBlank() || type.equals("NONE")) {
+      if (type.isBlank() || type.equalsIgnoreCase("NONE")) {
         continue;
       }
       if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
@@ -161,6 +161,116 @@ public final class QuestNpcScope {
       }
     }
     return repaired;
+  }
+
+  static int repairMixedCaseAttributeObjectives(Connection db, long owner, Rule rule)
+      throws SQLException {
+    if (rule == null || !problem(db, owner, rule).isEmpty()
+        || !QuestCompletionSupport.unsupportedField(rule).isEmpty()) {
+      return 0;
+    }
+    int repaired = 0;
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      String type = goal.value("Type");
+      String key = goal.value("Key");
+      int required = parsePositiveInt(goal.value("Value"));
+      if (!isNpcAttributeType(type) || key.isBlank() || required <= 0) {
+        continue;
+      }
+      String upperType = type.toUpperCase(java.util.Locale.ROOT);
+      repaired += deleteDuplicateMixedCaseGhost(db, owner, rule.id(), upperType, key, required);
+      repaired += normalizeSingleMixedCaseAttribute(db, owner, rule.id(), upperType, key, required);
+    }
+    return repaired;
+  }
+
+  private static int deleteDuplicateMixedCaseGhost(Connection db, long owner, String quest,
+      String upperType, String key, int required) throws SQLException {
+    String sql = """
+        DELETE FROM character_quest_objective
+        WHERE character_id=? AND quest_id=?
+          AND upper(condition_type)=? AND condition_type<>upper(condition_type)
+          AND condition_key=? AND required_count=? AND remaining_count=required_count
+          AND EXISTS(SELECT 1 FROM character_quest q
+                     WHERE q.character_id=character_quest_objective.character_id
+                       AND q.quest_id=character_quest_objective.quest_id AND q.state='ACCEPTED')
+          AND NOT EXISTS(SELECT 1 FROM character_quest_history h
+                         WHERE h.character_id=character_quest_objective.character_id
+                           AND h.quest_id=character_quest_objective.quest_id)
+          AND NOT EXISTS(SELECT 1 FROM character_quest_reward_event e
+                         WHERE e.character_id=character_quest_objective.character_id
+                           AND e.quest_id=character_quest_objective.quest_id AND e.event='COMPLETE')
+          AND EXISTS(SELECT 1 FROM character_quest_objective canonical
+                     WHERE canonical.character_id=character_quest_objective.character_id
+                       AND canonical.quest_id=character_quest_objective.quest_id
+                       AND canonical.condition_type=?
+                       AND canonical.condition_key=character_quest_objective.condition_key)
+        """;
+    try (var delete = db.prepareStatement(sql)) {
+      delete.setLong(1, owner);
+      delete.setString(2, quest);
+      delete.setString(3, upperType);
+      delete.setString(4, key);
+      delete.setInt(5, required);
+      delete.setString(6, upperType);
+      return delete.executeUpdate();
+    }
+  }
+
+  private static int normalizeSingleMixedCaseAttribute(Connection db, long owner, String quest,
+      String upperType, String key, int required) throws SQLException {
+    String sql = """
+        UPDATE character_quest_objective AS o
+        SET condition_type=UPPER(o.condition_type)
+        WHERE o.character_id=? AND o.quest_id=?
+          AND upper(o.condition_type)=? AND o.condition_type<>upper(o.condition_type)
+          AND o.condition_key=? AND o.required_count=?
+          AND EXISTS(SELECT 1 FROM character_quest q
+                     WHERE q.character_id=o.character_id
+                       AND q.quest_id=o.quest_id AND q.state='ACCEPTED')
+          AND NOT EXISTS(SELECT 1 FROM character_quest_history h
+                         WHERE h.character_id=o.character_id AND h.quest_id=o.quest_id)
+          AND NOT EXISTS(SELECT 1 FROM character_quest_reward_event e
+                         WHERE e.character_id=o.character_id
+                           AND e.quest_id=o.quest_id AND e.event='COMPLETE')
+          AND NOT EXISTS(SELECT 1 FROM character_quest_objective canonical
+                         WHERE canonical.character_id=o.character_id
+                           AND canonical.quest_id=o.quest_id
+                           AND canonical.condition_type=?
+                           AND canonical.condition_key=o.condition_key)
+          AND (SELECT COUNT(*) FROM character_quest_objective dup
+               WHERE dup.character_id=o.character_id AND dup.quest_id=o.quest_id
+                 AND upper(dup.condition_type)=? AND dup.condition_key=o.condition_key)=1
+        """;
+    try (var update = db.prepareStatement(sql)) {
+      update.setLong(1, owner);
+      update.setString(2, quest);
+      update.setString(3, upperType);
+      update.setString(4, key);
+      update.setInt(5, required);
+      update.setString(6, upperType);
+      update.setString(7, upperType);
+      return update.executeUpdate();
+    }
+  }
+
+  static boolean hasMixedCaseAttributeObjective(Connection db, long owner, Rule rule)
+      throws SQLException {
+    if (rule == null) {
+      return false;
+    }
+    String sql = """
+        SELECT 1 FROM character_quest_objective
+        WHERE character_id=? AND quest_id=?
+          AND upper(condition_type) IN ('RANK','RACE','GROUP')
+          AND condition_type<>upper(condition_type)
+        LIMIT 1
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, rule.id());
+      return hasRow(query);
+    }
   }
 
   private static int repairUntouchedAlias(Connection db, long owner, String quest, Value goal)
