@@ -12,6 +12,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,8 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.OpcodeHash;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class L012CardDrawStateMachine {
   public static final int MAX_DRAW_COUNT = 50;
@@ -34,9 +37,13 @@ public final class L012CardDrawStateMachine {
       List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH");
   private static final Set<String> VALID_GRADES = Set.copyOf(ORDERED_GRADES);
 
+  private static final Logger LOG = LoggerFactory.getLogger(L012CardDrawStateMachine.class);
+
   public record PendingCard(long oidCard, int cardHash, String expirationTime, int redrawCount) {}
 
   public record OwnedCard(String cardId, int count, int level) {}
+
+  private record CardHashIndex(Map<Long, String> uniqueCards, Set<Long> ambiguousHashes) {}
 
   @FunctionalInterface
   private interface SqlWork<T> {
@@ -98,8 +105,14 @@ public final class L012CardDrawStateMachine {
       long accountId = resolveAccountId(connection, characterId);
       PendingCard pending = findActivePending(connection, accountId, oidCard, now, nowIso);
       require(pending != null);
-      Map<Long, String> knownCards = loadCardHashMap(connection, null);
-      String cardId = knownCards.get(Integer.toUnsignedLong(pending.cardHash()));
+      CardHashIndex knownCards = loadCardHashMap(connection, null);
+      long targetHash = Integer.toUnsignedLong(pending.cardHash());
+      if (knownCards.ambiguousHashes().contains(targetHash)) {
+        LOG.warn("Rejected L012 decisionCard due to ambiguous card_hash={} accountId={} oidCard={}",
+            targetHash, accountId, oidCard);
+        require(false);
+      }
+      String cardId = knownCards.uniqueCards().get(targetHash);
       require(cardId != null);
       deletePending(connection, accountId, oidCard);
       mintOwnedCard(connection, accountId, cardId, 1);
@@ -117,7 +130,7 @@ public final class L012CardDrawStateMachine {
 
     return runWrite(db, lane, connection -> {
       long accountId = resolveAccountId(connection, characterId);
-      Map<Long, String> knownCards = loadCardHashMap(connection, grade);
+      CardHashIndex knownCards = loadCardHashMap(connection, grade);
       Map<Long, String> matched =
           collectMatchingPending(connection, accountId, now, nowIso, knownCards);
       require(!matched.isEmpty());
@@ -262,23 +275,41 @@ public final class L012CardDrawStateMachine {
     return pool;
   }
 
-  private static Map<Long, String> loadCardHashMap(Connection connection, String grade)
+  private static CardHashIndex loadCardHashMap(Connection connection, String grade)
       throws SQLException {
-    String sql = "SELECT DISTINCT Id FROM RandomCardInfo WHERE ? IS NULL OR Grade=?";
-    Map<Long, String> map = new HashMap<>();
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setString(1, grade);
-      ps.setString(2, grade);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String id = rs.getString(1);
-          if (id != null && !id.isBlank()) {
-            require(map.put(OpcodeHash.hash(id), id) == null);
-          }
-        }
+    String sql = "SELECT DISTINCT Id, Grade FROM RandomCardInfo";
+    Map<Long, String> allUnique = new HashMap<>();
+    Map<Long, String> filteredUnique = new HashMap<>();
+    Set<Long> ambiguous = new HashSet<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        indexCardRow(rs.getString(1), rs.getString(2), grade, allUnique, filteredUnique, ambiguous);
       }
     }
-    return map;
+    return new CardHashIndex(filteredUnique, ambiguous);
+  }
+
+  private static void indexCardRow(
+      String id, String rowGrade, String gradeFilter, Map<Long, String> allUnique,
+      Map<Long, String> filteredUnique, Set<Long> ambiguous) {
+    if (id == null || id.isBlank()) {
+      return;
+    }
+    long hash = OpcodeHash.hash(id);
+    if (ambiguous.contains(hash)) {
+      return;
+    }
+    String existing = allUnique.putIfAbsent(hash, id);
+    if (existing != null && !existing.equals(id)) {
+      allUnique.remove(hash);
+      filteredUnique.remove(hash);
+      ambiguous.add(hash);
+      return;
+    }
+    if (gradeFilter == null || gradeFilter.equals(rowGrade)) {
+      filteredUnique.put(hash, id);
+    }
   }
 
   private static void deductPoints(Connection connection, long characterId, int cost)
@@ -352,7 +383,7 @@ public final class L012CardDrawStateMachine {
 
   private static Map<Long, String> collectMatchingPending(
       Connection connection, long accountId, Instant now, String nowIso,
-      Map<Long, String> knownCards) throws SQLException {
+      CardHashIndex knownCards) throws SQLException {
     String sql =
         "SELECT oid_card,card_hash,expiration_time FROM account_login_redraw_card"
             + " WHERE account_id=? AND "
@@ -364,14 +395,30 @@ public final class L012CardDrawStateMachine {
       ps.setString(2, nowIso);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          String cardId = knownCards.get(Integer.toUnsignedLong(rs.getInt(2)));
-          if (cardId != null && L012CardExpirationCodec.isActive(rs.getString(3), now)) {
-            matched.put(rs.getLong(1), cardId);
-          }
+          collectIfResolvable(rs, accountId, now, knownCards, matched);
         }
       }
     }
     return matched;
+  }
+
+  private static void collectIfResolvable(
+      ResultSet rs, long accountId, Instant now, CardHashIndex knownCards,
+      Map<Long, String> matched) throws SQLException {
+    if (!L012CardExpirationCodec.isActive(rs.getString(3), now)) {
+      return;
+    }
+    long oidCard = rs.getLong(1);
+    long cardHash = Integer.toUnsignedLong(rs.getInt(2));
+    if (knownCards.ambiguousHashes().contains(cardHash)) {
+      LOG.warn("Skipped L012 decisionAllCard pending row due to ambiguous card_hash={} accountId={} oidCard={}",
+          cardHash, accountId, oidCard);
+      return;
+    }
+    String cardId = knownCards.uniqueCards().get(cardHash);
+    if (cardId != null) {
+      matched.put(oidCard, cardId);
+    }
   }
 
   private static void updatePendingHash(

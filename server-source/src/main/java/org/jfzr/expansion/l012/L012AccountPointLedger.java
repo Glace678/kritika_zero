@@ -35,6 +35,7 @@ public final class L012AccountPointLedger {
   public static final int RESP_MAKE_CARD = 0x1DF1;
   public static final int RESP_MAKE_RANDOM_CARD = 0x9888;
   public static final int RESP_REDRAW_CARD = 0xC5C5;
+  public static final int MAX_REPLY_BYTES = 65520;
 
   public enum PointTrack {
     NORMAL("card_collection_point"),
@@ -213,14 +214,38 @@ public final class L012AccountPointLedger {
     writer.u32(status);
     if (requestOpcode == OPCODE_REDRAW_CARD) {
       writeRedrawArray(connection, accountId, writer, "Cards", status == 0);
-      return new Packet(responseOpcode, writer.toByteArray());
+      return finishReply(responseOpcode, writer);
     }
     writeCardsMap(connection, accountId, writer, status == 0);
     if (requestOpcode == OPCODE_MAKE_CARD || requestOpcode == OPCODE_MAKE_RANDOM_CARD) {
       writeRedrawArray(connection, accountId, writer, "RedrawCardCollectionCards", status == 0);
     }
-    PointBalance balance = readBalanceInTxn(connection, accountId);
+    PointBalance balance = readEffectiveBalanceReadOnly(connection, accountId);
     writePointTriplet(writer, balance);
+    return finishReply(responseOpcode, writer);
+  }
+
+  private static PointBalance readEffectiveBalanceReadOnly(Connection connection, long accountId)
+      throws SQLException {
+    PointBalance stored = readBalanceInTxn(connection, accountId);
+    if (!tableExists(connection, "p9_traits") || !tableExists(connection, "game_character")) {
+      return stored;
+    }
+    long legacySum = queryLegacyPointSum(connection, accountId);
+    if (legacySum <= 0) {
+      return stored;
+    }
+    long room = (long) Integer.MAX_VALUE - stored.normalPoint();
+    int effectiveNormal =
+        legacySum >= room ? Integer.MAX_VALUE : (int) (stored.normalPoint() + legacySum);
+    return new PointBalance(effectiveNormal, stored.goldPoint(), stored.mythPoint());
+  }
+
+  private static Packet finishReply(int responseOpcode, PacketWriter writer) {
+    if (writer.size() >= MAX_REPLY_BYTES) {
+      throw new IllegalStateException(
+          "L012 card point reply exceeds packet frame limit: " + writer.size());
+    }
     return new Packet(responseOpcode, writer.toByteArray());
   }
 

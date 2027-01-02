@@ -52,6 +52,7 @@ public final class L012PendingDrawClosureTest {
         testInv02IsoExpirationAndNullCompat(db);
         testAppleDateTimeByteParityWithLobbyAccountViews(db);
         testAntiCheatEmptyPoolForgedSeqCrossAccountAndBounds(db);
+        testHashCollisionIsolation(db);
       }
       System.out.println("PASS L012PendingDrawClosureTest assertions=" + assertions);
     } finally {
@@ -294,6 +295,67 @@ public final class L012PendingDrawClosureTest {
     check(
         scalar(db, "SELECT count(*) FROM account_login_redraw_card WHERE account_id=2") == 0,
         "rejected draws write zero pending rows");
+  }
+
+  private static void testHashCollisionIsolation(Database db) throws Exception {
+    execSql(db, "DELETE FROM account_login_redraw_card WHERE account_id=1");
+    execSql(db, "DELETE FROM account_login_card WHERE account_id=1");
+    // 'B' (66 % 31 == 4) and 'a' (97 % 31 == 4) produce identical OpcodeHash.hash
+    String collideA = "Card_Collide_B";
+    String collideB = "Card_Collide_a";
+    long collideHash = OpcodeHash.hash(collideA);
+    check(
+        collideHash == OpcodeHash.hash(collideB),
+        "test fixture Card_Collide_B and Card_Collide_a must collide under OpcodeHash.hash");
+    execSql(
+        db,
+        "INSERT INTO RandomCardInfo(Id,Grade) VALUES ('" + collideA + "','LOW'),('" + collideB + "','LOW')");
+
+    int safeRareHash = Math.toIntExact(OpcodeHash.hash("Card_Rare_01"));
+    int safeLowHash = Math.toIntExact(OpcodeHash.hash("Card_Low_01"));
+    int ambiguousHash = Math.toIntExact(collideHash);
+    insertPending(db, 1L, 9101L, safeRareHash, "2026-12-31T07:00:00", 0);
+    insertPending(db, 1L, 9102L, ambiguousHash, "2026-12-31T07:00:00", 0);
+    insertPending(db, 1L, 9103L, safeLowHash, "2026-12-31T07:00:00", 0);
+
+    // 1) Non-colliding card still confirms via 0x9077 despite unrelated collision in RandomCardInfo
+    Packet okRare = L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x9077, 9101L), FIXED_CLOCK);
+    check(readStatus(okRare) == 0, "0x9077 succeeds for non-colliding card when unrelated cards collide");
+    check(
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Rare_01'") == 1,
+        "non-colliding Card_Rare_01 minted into account_login_card");
+
+    // 2) Pending card hitting the colliding hash is rejected on 0x9077 with zero mint
+    Packet rejectCollide = L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x9077, 9102L), FIXED_CLOCK);
+    check(readStatus(rejectCollide) == 1, "0x9077 rejects pending card with ambiguous colliding card_hash");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM account_login_card WHERE account_id=1 AND card_id IN ('"
+                    + collideA + "','" + collideB + "')")
+            == 0,
+        "ambiguous colliding card never mints into account_login_card");
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_redraw_card WHERE account_id=1 AND oid_card=9102") == 1,
+        "rejected ambiguous pending row remains untouched");
+
+    // 3) 0x1CDC confirms safe LOW card while skipping colliding LOW pending row
+    Packet okLowAll = L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x1CDC, 0), FIXED_CLOCK);
+    check(readStatus(okLowAll) == 0, "0x1CDC confirms non-colliding LOW card despite colliding sibling");
+    check(
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Low_01'") == 1,
+        "0x1CDC minted safe Card_Low_01");
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_redraw_card WHERE account_id=1 AND oid_card=9102") == 1,
+        "0x1CDC skipped ambiguous colliding pending row");
+
+    // 4) With only the colliding LOW pending card remaining, 0x1CDC rejects with status=1
+    Packet rejectLowAll = L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x1CDC, 0), FIXED_CLOCK);
+    check(readStatus(rejectLowAll) == 1, "0x1CDC rejects when only ambiguous colliding pending row remains");
+
+    execSql(db, "DELETE FROM RandomCardInfo WHERE Id IN ('" + collideA + "','" + collideB + "')");
+    execSql(db, "DELETE FROM account_login_redraw_card WHERE account_id=1");
+    execSql(db, "DELETE FROM account_login_card WHERE account_id=1");
   }
 
   private static void seedSchema(Database db) throws Exception {
