@@ -134,14 +134,66 @@ public final class L038BoundsSlabOverflowTest {
     }
 
     private static void testSubnormalSpeedWithOverflow() {
-        Bounds3 wall = new Bounds3(new Vec3(9e307, -1, -1), new Vec3(1e308, 1, 1));
-        // 次正规速度下 scaledSpeed 下溢为 0.0，必须返回 +Infinity 而非 NaN
+        Bounds3 wallPosX = new Bounds3(new Vec3(9e307, -1, -1), new Vec3(1e308, 1, 1));
+        // PROBE 5 等价用例：远距 [0.9e308, 1e308] 盒，次正规正向速度下溢不可误判为 t=0 假命中
+        Sweep probe5 = new Sweep(new Vec3(-9e307, 0, 0), new Vec3(Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallPosX, probe5, "PROBE 5 次正规正向速度 X 轴远盒");
+
         Sweep slowPos = new Sweep(new Vec3(-1e308, 0, 0), new Vec3(Double.MIN_VALUE, 0, 0), Vec3.ZERO, 2.0);
-        double entry = wall.entryTime(slowPos, 2.0);
-        if (Double.isNaN(entry) || !Double.isInfinite(entry)) {
-            throw new AssertionError("次正规正向速度跨零应返回 +Infinity，实际=" + entry);
+        assertSubnormalMiss(wallPosX, slowPos, "次正规速度跨零未命中");
+
+        // 负向次正规速度：朝向远盒与远离远盒均应返回 +Infinity
+        Bounds3 wallNegX = new Bounds3(new Vec3(-1e308, -1, -1), new Vec3(-9e307, 1, 1));
+        Sweep negToward = new Sweep(new Vec3(9e307, 0, 0), new Vec3(-Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallNegX, negToward, "次正规负向速度朝向 X 轴负向远盒");
+
+        Sweep negAway = new Sweep(new Vec3(-9e307, 0, 0), new Vec3(-Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallPosX, negAway, "次正规负向速度远离 X 轴正向远盒");
+
+        Sweep posAway = new Sweep(new Vec3(9e307, 0, 0), new Vec3(Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallNegX, posAway, "次正规正向速度远离 X 轴负向远盒");
+
+        testSubnormalSpeedYAndZAxes();
+        testSubnormalSpeedTouchingAndInside();
+    }
+
+    private static void testSubnormalSpeedYAndZAxes() {
+        Bounds3 wallPosY = new Bounds3(new Vec3(-1, 9e307, -1), new Vec3(1, 1e308, 1));
+        Sweep posY = new Sweep(new Vec3(0, -9e307, 0), new Vec3(0, Double.MIN_VALUE, 0), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallPosY, posY, "次正规正向速度 Y 轴远盒");
+
+        Bounds3 wallNegY = new Bounds3(new Vec3(-1, -1e308, -1), new Vec3(1, -9e307, 1));
+        Sweep negY = new Sweep(new Vec3(0, 9e307, 0), new Vec3(0, -Double.MIN_VALUE, 0), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallNegY, negY, "次正规负向速度 Y 轴远盒");
+
+        Bounds3 wallPosZ = new Bounds3(new Vec3(-1, -1, 9e307), new Vec3(1, 1, 1e308));
+        Sweep posZ = new Sweep(new Vec3(0, 0, -9e307), new Vec3(0, 0, Double.MIN_VALUE), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallPosZ, posZ, "次正规正向速度 Z 轴远盒");
+
+        Bounds3 wallNegZ = new Bounds3(new Vec3(-1, -1, -1e308), new Vec3(1, 1, -9e307));
+        Sweep negZ = new Sweep(new Vec3(0, 0, 9e307), new Vec3(0, 0, -Double.MIN_VALUE), Vec3.ZERO, 1.0);
+        assertSubnormalMiss(wallNegZ, negZ, "次正规负向速度 Z 轴远盒");
+    }
+
+    private static void testSubnormalSpeedTouchingAndInside() {
+        // 起点恰好贴边（diff == 0.0）且另一端溢出，正负次正规速度均应返回 0.0
+        Bounds3 wideBox = new Bounds3(new Vec3(-1e308, -1, -1), new Vec3(1e308, 1, 1));
+        Sweep touchMin = new Sweep(new Vec3(-1e308, 0, 0), new Vec3(Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertHit(List.of(wideBox), touchMin, 0, 0.0, "次正规正向速度大盒左边界贴边");
+
+        Sweep touchMax = new Sweep(new Vec3(1e308, 0, 0), new Vec3(-Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertHit(List.of(wideBox), touchMax, 0, 0.0, "次正规负向速度大盒右边界贴边");
+
+        Sweep insideHuge = new Sweep(new Vec3(9e307, 0, 0), new Vec3(-Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        assertHit(List.of(wideBox), insideHuge, 0, 0.0, "次正规负向速度大盒内部起点");
+    }
+
+    private static void assertSubnormalMiss(Bounds3 box, Sweep sweep, String label) {
+        double entry = box.entryTime(sweep, sweep.duration());
+        if (entry != Double.POSITIVE_INFINITY) {
+            throw new AssertionError(label + " Bounds3.entryTime 应返回 +Infinity，实际=" + entry);
         }
-        assertMiss(List.of(wall), slowPos, "次正规速度跨零未命中");
+        assertMiss(List.of(box), sweep, label);
     }
 
     private static void testRegularCoordinatesAndParity() {
