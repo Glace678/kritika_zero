@@ -83,6 +83,21 @@ public final class InventoryDao {
     }
   }
 
+  private static final List<String> CHARACTER_ID_PURGE_TABLES =
+      List.of(
+          "p8_imprinting_slot",
+          "character_equipment",
+          "character_item_enchants",
+          "p12_item_jewel_sockets",
+          "p12_item_star_engrave",
+          "p12_item_star_engrave_pieces",
+          "p12_base_status_state",
+          "p12_dice_reforge_state",
+          "p12_equipment_given_name",
+          "pending_reidentify_options",
+          "p12_avatar_quickslot",
+          "p19_pet_inventory_link");
+
   public static int purgeCharacterAssetsInTx(Connection connection, long characterId)
       throws SQLException {
     if (connection == null) {
@@ -102,19 +117,12 @@ public final class InventoryDao {
                   + " (SELECT id FROM character_inventory WHERE character_id = ?)",
               characterId);
     }
-    if (StockIdentity.table(connection, "p8_imprinting_slot")) {
-      deleted +=
-          deleteByCharacterId(
-              connection,
-              "DELETE FROM p8_imprinting_slot WHERE character_id = ?",
-              characterId);
-    }
-    if (StockIdentity.table(connection, "character_equipment")) {
-      deleted +=
-          deleteByCharacterId(
-              connection,
-              "DELETE FROM character_equipment WHERE character_id = ?",
-              characterId);
+    for (String table : CHARACTER_ID_PURGE_TABLES) {
+      if (StockIdentity.table(connection, table)) {
+        deleted +=
+            deleteByCharacterId(
+                connection, "DELETE FROM " + table + " WHERE character_id = ?", characterId);
+      }
     }
     if (hasInventory) {
       deleted +=
