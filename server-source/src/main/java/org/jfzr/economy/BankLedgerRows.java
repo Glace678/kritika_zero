@@ -18,9 +18,12 @@ import java.util.Map;
 import java.util.TreeMap;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.BankState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.economy.BankService.DEFAULT_CAPACITY;
 
 final class BankLedgerRows {
+  private static final Logger log = LoggerFactory.getLogger(BankLedgerRows.class);
   private static final String T_DYE = "p3_dye";
   private static final String T_ENCHANTS = "character_item_enchants";
   private static final String T_JEWEL = "p12_item_jewel_sockets";
@@ -32,8 +35,18 @@ final class BankLedgerRows {
 
   record ExtAttrRow(String attrTable, int rowSeq, String payloadJson) {}
 
-  record BankItemStatusPreview(Map<String, Float> status, Map<String, Float> enhanceFactors) {
-    static final BankItemStatusPreview EMPTY = new BankItemStatusPreview(Map.of(), Map.of());
+  record BankItemStatusPreview(
+      Map<String, Float> status,
+      Map<String, Float> enhanceFactors,
+      List<Map<String, Object>> enchants) {
+    static final BankItemStatusPreview EMPTY =
+        new BankItemStatusPreview(Map.of(), Map.of(), List.of());
+
+    BankItemStatusPreview {
+      status = status == null ? Map.of() : status;
+      enhanceFactors = enhanceFactors == null ? Map.of() : enhanceFactors;
+      enchants = enchants == null ? List.of() : List.copyOf(enchants);
+    }
   }
 
   private BankLedgerRows() {}
@@ -235,9 +248,46 @@ final class BankLedgerRows {
 
   static Map<Long, BankItemStatusPreview> readBankStatusMap(
       Connection connection, Collection<Long> bankItemIds) throws SQLException {
+    if (bankItemIds == null || bankItemIds.isEmpty()) {
+      return Map.of();
+    }
+    List<Long> uniqueIds = collectPositiveIds(bankItemIds);
+    if (uniqueIds.isEmpty()) {
+      return Map.of();
+    }
+    boolean hasStatusTable = TradeModels.tableExists(connection, "p8_bank_item_status");
+    boolean hasExtTable = TradeModels.tableExists(connection, "p8_bank_item_ext_attr");
+    if (!hasStatusTable && !hasExtTable) {
+      return Map.of();
+    }
+    var statusByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+    var enhanceByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+    if (hasStatusTable) {
+      String placeholders = String.join(",", Collections.nCopies(uniqueIds.size(), "?"));
+      String sql =
+          "SELECT bank_item_id,kind,status_key,value FROM p8_bank_item_status "
+              + "WHERE bank_item_id IN ("
+              + placeholders
+              + ") AND kind IN ('STATUS','ENHANCE') ORDER BY bank_item_id,status_key";
+      try (var query = connection.prepareStatement(sql)) {
+        for (int i = 0; i < uniqueIds.size(); i++) {
+          query.setLong(i + 1, uniqueIds.get(i));
+        }
+        try (var rows = query.executeQuery()) {
+          collectStatusRows(rows, statusByItem, enhanceByItem);
+        }
+      }
+    }
+    Map<Long, List<Map<String, Object>>> enchantsByItem =
+        hasExtTable ? readBankEnchantsMap(connection, uniqueIds) : Map.of();
+    return buildStatusPreviews(uniqueIds, statusByItem, enhanceByItem, enchantsByItem);
+  }
+
+  static Map<Long, List<Map<String, Object>>> readBankEnchantsMap(
+      Connection connection, Collection<Long> bankItemIds) throws SQLException {
     if (bankItemIds == null
         || bankItemIds.isEmpty()
-        || !TradeModels.tableExists(connection, "p8_bank_item_status")) {
+        || !TradeModels.tableExists(connection, "p8_bank_item_ext_attr")) {
       return Map.of();
     }
     List<Long> uniqueIds = collectPositiveIds(bankItemIds);
@@ -246,21 +296,62 @@ final class BankLedgerRows {
     }
     String placeholders = String.join(",", Collections.nCopies(uniqueIds.size(), "?"));
     String sql =
-        "SELECT bank_item_id,kind,status_key,value FROM p8_bank_item_status "
-            + "WHERE bank_item_id IN ("
+        "SELECT bank_item_id,payload_json FROM p8_bank_item_ext_attr "
+            + "WHERE attr_table=? AND bank_item_id IN ("
             + placeholders
-            + ") AND kind IN ('STATUS','ENHANCE') ORDER BY bank_item_id,status_key";
-    var statusByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
-    var enhanceByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+            + ") ORDER BY bank_item_id,row_seq";
+    var grouped = new LinkedHashMap<Long, List<EnchantService.EnchantEntry>>();
     try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, T_ENCHANTS);
       for (int i = 0; i < uniqueIds.size(); i++) {
-        query.setLong(i + 1, uniqueIds.get(i));
+        query.setLong(i + 2, uniqueIds.get(i));
       }
       try (var rows = query.executeQuery()) {
-        collectStatusRows(rows, statusByItem, enhanceByItem);
+        collectEnchantRows(rows, grouped);
       }
     }
-    return buildStatusPreviews(uniqueIds, statusByItem, enhanceByItem);
+    var wireByItem = new LinkedHashMap<Long, List<Map<String, Object>>>(grouped.size());
+    for (var entry : grouped.entrySet()) {
+      wireByItem.put(entry.getKey(), EnchantWireQueries.toWireEnchants(entry.getValue()));
+    }
+    return Collections.unmodifiableMap(wireByItem);
+  }
+
+  private static void collectEnchantRows(
+      ResultSet rows, Map<Long, List<EnchantService.EnchantEntry>> grouped) throws SQLException {
+    while (rows.next()) {
+      long bankItemId = rows.getLong(1);
+      EnchantService.EnchantEntry entry = parseBankEnchantRow(bankItemId, rows.getString(2));
+      if (entry != null) {
+        grouped.computeIfAbsent(bankItemId, k -> new ArrayList<>()).add(entry);
+      }
+    }
+  }
+
+  private static EnchantService.EnchantEntry parseBankEnchantRow(
+      long bankItemId, String payloadJson) {
+    try {
+      List<String> v = decodeJsonArray(payloadJson);
+      if (v.size() != 10) {
+        log.warn("Skipping bank enchant row with unexpected field count {}: bankItemId={}",
+            v.size(), bankItemId);
+        return null;
+      }
+      int slotIndex = Integer.parseInt(v.get(0));
+      float statValue = (float) Double.parseDouble(v.get(6));
+      float relativeRate = (float) Double.parseDouble(v.get(7));
+      long appliedAt = Long.parseLong(v.get(9));
+      if (!Float.isFinite(statValue) || !Float.isFinite(relativeRate)) {
+        log.warn("Skipping bank enchant row with non-finite float: bankItemId={}", bankItemId);
+        return null;
+      }
+      return new EnchantService.EnchantEntry(
+          bankItemId, slotIndex, v.get(1), v.get(2), v.get(3),
+          v.get(4), v.get(5), statValue, relativeRate, appliedAt);
+    } catch (SQLException | NumberFormatException ex) {
+      log.warn("Skipping malformed bank enchant JSON row: bankItemId={}", bankItemId, ex);
+      return null;
+    }
   }
 
   private static List<Long> collectPositiveIds(Collection<Long> ids) {
@@ -295,17 +386,20 @@ final class BankLedgerRows {
   private static Map<Long, BankItemStatusPreview> buildStatusPreviews(
       List<Long> uniqueIds,
       Map<Long, TreeMap<String, Float>> statusByItem,
-      Map<Long, TreeMap<String, Float>> enhanceByItem) {
+      Map<Long, TreeMap<String, Float>> enhanceByItem,
+      Map<Long, List<Map<String, Object>>> enchantsByItem) {
     var previews = new LinkedHashMap<Long, BankItemStatusPreview>();
     for (Long id : uniqueIds) {
       TreeMap<String, Float> status = statusByItem.get(id);
       TreeMap<String, Float> enhance = enhanceByItem.get(id);
-      if (status != null || enhance != null) {
+      List<Map<String, Object>> enchants = enchantsByItem.get(id);
+      if (status != null || enhance != null || (enchants != null && !enchants.isEmpty())) {
         Map<String, Float> statusMap =
             status == null ? Map.of() : Collections.unmodifiableMap(status);
         Map<String, Float> enhanceMap =
             enhance == null ? Map.of() : Collections.unmodifiableMap(enhance);
-        previews.put(id, new BankItemStatusPreview(statusMap, enhanceMap));
+        List<Map<String, Object>> enchantList = enchants == null ? List.of() : enchants;
+        previews.put(id, new BankItemStatusPreview(statusMap, enhanceMap, enchantList));
       }
     }
     return Collections.unmodifiableMap(previews);

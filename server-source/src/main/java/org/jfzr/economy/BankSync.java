@@ -522,6 +522,7 @@ public final class BankSync {
 
     float currentDurability = (float) it.durability();
     Map<String, Float> status = preview == null ? Map.of() : preview.status();
+    List<Map<String, Object>> enchants = preview == null ? List.of() : preview.enchants();
     var map =
         NativeItemCodec.basic(
             ItemHash.of(it.itemId()),
@@ -532,7 +533,8 @@ public final class BankSync {
             currentDurability,
             status,
             NO_LOCK,
-            NEVER);
+            NEVER,
+            enchants);
     // The bank row has no catalog maximum; retain the existing preview fallback.
     map.put("EnhanceLevel", (long) it.enhanceLevel());
     if (preview != null && !preview.enhanceFactors().isEmpty()) {
