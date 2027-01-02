@@ -9,6 +9,7 @@ package org.jfzr.forensics;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -36,6 +37,9 @@ final class L116EscrowHopFolder {
   private static final String PREFIX_GUILD = "guild:";
   private static final String PREFIX_SYSTEM = "system:";
   private static final String STAGE_CLEAR_SOURCE = "system:stage_clear";
+  private static final Comparator<AccountTransferEdge> BY_TIME_ASC =
+      Comparator.comparingLong(AccountTransferEdge::timestampMs)
+          .thenComparingLong(AccountTransferEdge::txId);
 
   private record MailOrigin(
       String originChar, Channel channel, long auctionRefId, long amount, long timestampMs, long txId) {}
@@ -76,15 +80,7 @@ final class L116EscrowHopFolder {
     var result = new ArrayList<AccountTransferEdge>(transfers.size());
     var guildIn = new LinkedHashMap<String, List<AccountTransferEdge>>();
     var guildOut = new LinkedHashMap<String, List<AccountTransferEdge>>();
-    for (AccountTransferEdge edge : transfers) {
-      if (edge.channel() != Channel.GUILD) {
-        result.add(edge);
-      } else if (edge.toNode().startsWith(PREFIX_GUILD)) {
-        guildIn.computeIfAbsent(edge.toNode() + "|" + edge.assetType(), k -> new ArrayList<>()).add(edge);
-      } else if (edge.fromNode().startsWith(PREFIX_GUILD)) {
-        guildOut.computeIfAbsent(edge.fromNode() + "|" + edge.assetType(), k -> new ArrayList<>()).add(edge);
-      }
-    }
+    partitionGuildEdges(transfers, guildIn, guildOut, result);
     projectGuildRelays(guildIn, guildOut, result);
     return List.copyOf(result);
   }
@@ -298,24 +294,31 @@ final class L116EscrowHopFolder {
     return null;
   }
 
-  private static List<GuildRelayAlert> detectGuildRelays(List<AccountTransferEdge> transfers) {
-    var inflowByGuildAsset = new LinkedHashMap<String, Map<String, Long>>();
-    var outflowByGuildAsset = new LinkedHashMap<String, Map<String, Long>>();
+  private static void partitionGuildEdges(
+      List<AccountTransferEdge> transfers,
+      Map<String, List<AccountTransferEdge>> guildIn,
+      Map<String, List<AccountTransferEdge>> guildOut,
+      List<AccountTransferEdge> nonGuildOut) {
     for (AccountTransferEdge edge : transfers) {
       if (edge.channel() != Channel.GUILD) {
-        continue;
-      }
-      if (edge.toNode().startsWith(PREFIX_GUILD)) {
-        inflowByGuildAsset.computeIfAbsent(edge.toNode() + "|" + edge.assetType(), k -> new LinkedHashMap<>())
-            .merge(edge.fromNode(), edge.amount(), Long::sum);
+        if (nonGuildOut != null) {
+          nonGuildOut.add(edge);
+        }
+      } else if (edge.toNode().startsWith(PREFIX_GUILD)) {
+        guildIn.computeIfAbsent(edge.toNode() + "|" + edge.assetType(), k -> new ArrayList<>()).add(edge);
       } else if (edge.fromNode().startsWith(PREFIX_GUILD)) {
-        outflowByGuildAsset.computeIfAbsent(edge.fromNode() + "|" + edge.assetType(), k -> new LinkedHashMap<>())
-            .merge(edge.toNode(), edge.amount(), Long::sum);
+        guildOut.computeIfAbsent(edge.fromNode() + "|" + edge.assetType(), k -> new ArrayList<>()).add(edge);
       }
     }
+  }
+
+  private static List<GuildRelayAlert> detectGuildRelays(List<AccountTransferEdge> transfers) {
+    var guildIn = new LinkedHashMap<String, List<AccountTransferEdge>>();
+    var guildOut = new LinkedHashMap<String, List<AccountTransferEdge>>();
+    partitionGuildEdges(transfers, guildIn, guildOut, null);
     var alerts = new ArrayList<GuildRelayAlert>();
-    for (var entry : outflowByGuildAsset.entrySet()) {
-      Map<String, Long> inflows = inflowByGuildAsset.getOrDefault(entry.getKey(), Map.of());
+    for (var entry : guildOut.entrySet()) {
+      List<AccountTransferEdge> inflows = guildIn.getOrDefault(entry.getKey(), List.of());
       if (inflows.size() >= 2) {
         appendGuildRelayAlerts(entry.getKey(), inflows, entry.getValue(), alerts);
       }
@@ -323,24 +326,55 @@ final class L116EscrowHopFolder {
     return alerts;
   }
 
+  private record TargetRelay(long out, int inCount, long priorIn) {}
+
   private static void appendGuildRelayAlerts(
-      String guildAssetKey, Map<String, Long> inflows, Map<String, Long> outflows, List<GuildRelayAlert> alerts) {
-    long totalIn = inflows.values().stream().mapToLong(Long::longValue).sum();
-    long totalOut = outflows.values().stream().mapToLong(Long::longValue).sum();
-    if (totalIn <= 0L || totalOut <= 0L) {
+      String guildAssetKey, List<AccountTransferEdge> inflows,
+      List<AccountTransferEdge> outflows, List<GuildRelayAlert> alerts) {
+    inflows.sort(BY_TIME_ASC);
+    outflows.sort(BY_TIME_ASC);
+    var priorInByAcc = new LinkedHashMap<String, Long>();
+    var byTarget = new LinkedHashMap<String, TargetRelay>();
+    long priorTotalIn = 0L;
+    long causalTotalOut = 0L;
+    int inIdx = 0;
+    for (AccountTransferEdge outflow : outflows) {
+      while (inIdx < inflows.size() && inflows.get(inIdx).timestampMs() <= outflow.timestampMs()) {
+        AccountTransferEdge in = inflows.get(inIdx++);
+        priorInByAcc.merge(in.fromNode(), in.amount(), Long::sum);
+        priorTotalIn += in.amount();
+      }
+      String target = outflow.toNode();
+      long nonSelfIn = priorTotalIn - priorInByAcc.getOrDefault(target, 0L);
+      if (nonSelfIn <= 0L) {
+        continue;
+      }
+      causalTotalOut += outflow.amount();
+      TargetRelay prev = byTarget.get(target);
+      long prevOut = prev == null ? 0L : prev.out();
+      byTarget.put(target, new TargetRelay(prevOut + outflow.amount(), inIdx, nonSelfIn));
+    }
+    if (causalTotalOut <= 0L) {
       return;
     }
     String[] parts = guildAssetKey.split("\\|", 2);
-    for (var outEntry : outflows.entrySet()) {
-      double ratio = (double) outEntry.getValue() / (double) totalOut;
+    for (var outEntry : byTarget.entrySet()) {
+      String target = outEntry.getKey();
+      TargetRelay stat = outEntry.getValue();
+      double ratio = (double) stat.out() / (double) causalTotalOut;
       if (ratio < RELAY_CONCENTRATION_MIN) {
         continue;
       }
-      var contributors = new LinkedHashSet<String>(inflows.keySet());
-      contributors.remove(outEntry.getKey());
+      var contributors = new LinkedHashSet<String>();
+      for (int i = 0; i < stat.inCount(); i++) {
+        String from = inflows.get(i).fromNode();
+        if (!from.equals(target)) {
+          contributors.add(from);
+        }
+      }
       if (contributors.size() >= 2) {
-        alerts.add(new GuildRelayAlert(parts[0], outEntry.getKey(), parts[1],
-            Collections.unmodifiableSet(contributors), totalIn, outEntry.getValue(), ratio));
+        alerts.add(new GuildRelayAlert(parts[0], target, parts[1],
+            Collections.unmodifiableSet(contributors), stat.priorIn(), stat.out(), ratio));
       }
     }
   }
@@ -355,23 +389,38 @@ final class L116EscrowHopFolder {
         out.addAll(entry.getValue());
         continue;
       }
-      long totalIn = inflows.stream().mapToLong(AccountTransferEdge::amount).sum();
-      for (AccountTransferEdge outflow : entry.getValue()) {
-        appendProjectedGuildOutflow(inflows, outflow, totalIn, out);
+      inflows.sort(BY_TIME_ASC);
+      List<AccountTransferEdge> outflows = entry.getValue();
+      outflows.sort(BY_TIME_ASC);
+      int inIdx = 0;
+      for (AccountTransferEdge outflow : outflows) {
+        while (inIdx < inflows.size() && inflows.get(inIdx).timestampMs() <= outflow.timestampMs()) {
+          inIdx++;
+        }
+        appendProjectedGuildOutflow(inflows, inIdx, outflow, out);
       }
     }
   }
 
   private static void appendProjectedGuildOutflow(
-      List<AccountTransferEdge> inflows, AccountTransferEdge outflow, long totalIn, List<AccountTransferEdge> out) {
-    for (AccountTransferEdge inflow : inflows) {
-      if (inflow.fromNode().equals(outflow.toNode())) {
-        continue;
+      List<AccountTransferEdge> inflows, int priorCount, AccountTransferEdge outflow, List<AccountTransferEdge> out) {
+    var eligible = new ArrayList<AccountTransferEdge>(priorCount);
+    long eligibleTotalIn = 0L;
+    for (int i = 0; i < priorCount; i++) {
+      AccountTransferEdge inflow = inflows.get(i);
+      if (!inflow.fromNode().equals(outflow.toNode())) {
+        eligible.add(inflow);
+        eligibleTotalIn += inflow.amount();
       }
-      long share = Math.max(1L, Math.round((double) outflow.amount() * inflow.amount() / totalIn));
-      long ts = Math.max(inflow.timestampMs(), outflow.timestampMs());
+    }
+    if (eligibleTotalIn <= 0L) {
+      out.add(outflow);
+      return;
+    }
+    for (AccountTransferEdge inflow : eligible) {
+      long share = Math.max(1L, Math.round((double) outflow.amount() * inflow.amount() / eligibleTotalIn));
       out.add(new AccountTransferEdge(inflow.fromNode(), outflow.toNode(), Channel.GUILD,
-          outflow.assetType(), outflow.itemUid(), share, ts, outflow.txId(), false, null));
+          outflow.assetType(), outflow.itemUid(), share, outflow.timestampMs(), outflow.txId(), false, null));
     }
   }
 
