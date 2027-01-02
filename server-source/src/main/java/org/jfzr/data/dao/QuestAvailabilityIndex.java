@@ -226,7 +226,7 @@ final class QuestAvailabilityIndex {
       try (var rows = query.executeQuery(sql)) {
         while (rows.next()) {
           String id = rows.getString(1);
-          var root = QuestRulesDao.parse(rows.getString(3));
+          var root = QuestRulesDao.parseForAvailability(rows.getString(3));
           listed.set(rules.size(), rows.getBoolean(4));
           rules.add(AcceptRule.from(id, rows.getString(2), root));
         }

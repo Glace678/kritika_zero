@@ -21,8 +21,8 @@ final class QuestValueReader extends DefaultHandler {
   // Most rules repeat a small vocabulary of immutable, short, childless fields.
   private final QuestRulesDao.Value[] leaves = new QuestRulesDao.Value[1024];
   private QuestRulesDao.Value root;
-  private String selectedChild;
-  private int depth;
+  private boolean availabilityOnly;
+  private int skippedDepth;
   // Consecutive siblings can reuse the just-closed frame; published Values stay immutable.
   private Branch closedFrame;
 
@@ -31,12 +31,11 @@ final class QuestValueReader extends DefaultHandler {
   }
 
   QuestRulesDao.Value parse(String xml) throws Exception {
-    return parse(xml, null);
+    return parse(xml, false);
   }
 
-  QuestRulesDao.Value parse(String xml, String child) throws Exception {
-    selectedChild = child;
-    root = child == null ? null : QuestRulesDao.EMPTY;
+  QuestRulesDao.Value parse(String xml, boolean forAvailability) throws Exception {
+    availabilityOnly = forAvailability;
     try {
       parser.parse(new InputSource(new StringReader(xml)), this);
       return root;
@@ -47,18 +46,21 @@ final class QuestValueReader extends DefaultHandler {
       parents.clear();
       root = null;
       closedFrame = null;
-      selectedChild = null;
-      depth = 0;
+      availabilityOnly = false;
+      skippedDepth = 0;
     }
   }
 
   @Override
   public void startElement(String uri, String local, String name, Attributes attributes) {
-    depth++;
-    // The parser still visits and validates every element. Only the requested first direct subtree
-    // is retained when building the startup eligibility projection.
-    if (selectedChild != null && parents.isEmpty()
-        && (depth != 2 || root != QuestRulesDao.EMPTY || !selectedChild.equals(name))) {
+    if (skippedDepth > 0) {
+      skippedDepth++;
+      return;
+    }
+    // SAX still validates skipped elements, including malformed trailing rewards.
+    if (availabilityOnly && parents.size() == 1
+        && !name.equals("AcceptCondition") && !name.equals("CompleteCondition")) {
+      skippedDepth = 1;
       return;
     }
     var frame = closedFrame == null ? new Branch() : closedFrame;
@@ -69,8 +71,8 @@ final class QuestValueReader extends DefaultHandler {
 
   @Override
   public void endElement(String uri, String local, String name) {
-    depth--;
-    if (selectedChild != null && parents.isEmpty()) {
+    if (skippedDepth > 0) {
+      skippedDepth--;
       return;
     }
     var branch = parents.pop();

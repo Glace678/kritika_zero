@@ -164,13 +164,14 @@ public final class QuestRulesDao {
     }
   }
 
-  // Index construction needs admission fields, not the complete reward/goal tree.
-  static QuestRulesDao.Value parseAcceptance(String xml) throws Exception {
+  // The index needs admission and completion constraints, not reward trees for every quest.
+  static Value parseForAvailability(String xml) throws Exception {
     var cached = PARSED_VALUES.get(xml);
-    if (cached != null) {
-      return cached.child("AcceptCondition");
-    }
-    return VALUE_READERS.get().parse(xml, "AcceptCondition");
+    return cached != null ? cached : VALUE_READERS.get().parse(xml, true);
+  }
+
+  static Value parseAcceptance(String xml) throws Exception {
+    return parseForAvailability(xml).child("AcceptCondition");
   }
 
   /** One writer per serial catalog import; each row still gets its own output buffer. */
