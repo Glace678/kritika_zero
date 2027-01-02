@@ -26,6 +26,8 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L070_KriPetOwnershipGuard;
+import org.jfzr.redteam.guards.L070_KriPetOwnershipGuard.ResolvedPet;
 
 /** Per-PetIndex growth and evolution state machine for EventSystem 0xF695 and 0xA5C1. */
 public final class P12KriPetEventService {
@@ -212,9 +214,19 @@ public final class P12KriPetEventService {
       AtomicInteger rejectCode,
       AtomicReference<GrowthState> snapshot)
       throws SQLException {
+    ResolvedPet resolvedPet =
+        L070_KriPetOwnershipGuard.resolveOwnedPetForIndex(
+                connection, characterId, request.petIndex())
+            .orElseThrow(
+                () -> {
+                  rejectCode.set(RESULT_INVALID_REQUEST);
+                  return new BusinessRejectionException(
+                      "character does not own kripet at index=" + request.petIndex());
+                });
     GrowthState current = loadGrowthInTx(connection, characterId, request.petIndex());
     snapshot.set(current);
-    if (isPetInExpedition(connection, characterId, request.petIndex())) {
+    if (L070_KriPetOwnershipGuard.isResolvedPetInExpedition(
+        connection, characterId, resolvedPet)) {
       rejectCode.set(RESULT_PET_ON_EXPEDITION);
       throw new BusinessRejectionException("kripet is currently on expedition");
     }
@@ -238,8 +250,17 @@ public final class P12KriPetEventService {
   private static List<InventorySlotSync> applyEvolveInTx(
       Connection connection, int characterId, int petIndex, AtomicInteger rejectCode)
       throws SQLException {
+    ResolvedPet resolvedPet =
+        L070_KriPetOwnershipGuard.resolveOwnedPetForIndex(connection, characterId, petIndex)
+            .orElseThrow(
+                () -> {
+                  rejectCode.set(RESULT_INVALID_REQUEST);
+                  return new BusinessRejectionException(
+                      "character does not own kripet at index=" + petIndex);
+                });
     GrowthState current = loadGrowthInTx(connection, characterId, petIndex);
-    if (isPetInExpedition(connection, characterId, petIndex)) {
+    if (L070_KriPetOwnershipGuard.isResolvedPetInExpedition(
+        connection, characterId, resolvedPet)) {
       rejectCode.set(RESULT_PET_ON_EXPEDITION);
       throw new BusinessRejectionException("kripet is currently on expedition");
     }
@@ -254,7 +275,7 @@ public final class P12KriPetEventService {
     int nextStage = current.stage() + 1;
     GrowthState next = new GrowthState(nextStage, 0, maxExpForStage(nextStage));
     upsertGrowthInTx(connection, characterId, petIndex, next);
-    return recordEvolutionRewardInTx(connection, characterId, petIndex, nextStage, rejectCode);
+    return recordEvolutionRewardInTx(connection, characterId, resolvedPet, nextStage, rejectCode);
   }
 
   private static GrowthState loadGrowthInTx(
@@ -299,13 +320,13 @@ public final class P12KriPetEventService {
   private static List<InventorySlotSync> recordEvolutionRewardInTx(
       Connection connection,
       int characterId,
-      int petIndex,
+      ResolvedPet resolvedPet,
       int newStage,
       AtomicInteger rejectCode)
       throws SQLException {
     boolean shouldGrantItem = true;
     if (TradeModels.tableExists(connection, "p12_event_progress")) {
-      String key = "kripet_evolve_reward:pet_" + petIndex + ":stage_" + newStage;
+      String key = L070_KriPetOwnershipGuard.buildCanonicalRewardKey(resolvedPet, newStage);
       String sql =
           "INSERT INTO p12_event_progress (character_id, event_key, progress_value, updated_at) "
               + "VALUES (?, ?, 1, ?) ON CONFLICT(character_id, event_key) DO NOTHING";
@@ -477,34 +498,6 @@ public final class P12KriPetEventService {
     }
     int petIndex = P12WireDecoders.readIntAt(body, 0);
     return isValidPetIndex(petIndex) ? petIndex : null;
-  }
-
-  private static boolean isPetInExpedition(
-      Connection connection, int characterId, int petIndex) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p9_explore_pet_binding")) {
-      return false;
-    }
-    String ownerCol = null;
-    if (TradeModels.columnExists(connection, "p9_explore_pet_binding", "owner")) {
-      ownerCol = "owner";
-    } else if (TradeModels.columnExists(connection, "p9_explore_pet_binding", "character_id")) {
-      ownerCol = "character_id";
-    }
-    String sql =
-        ownerCol != null
-            ? "SELECT 1 FROM p9_explore_pet_binding WHERE " + ownerCol + " = ? AND pet_serial = ? LIMIT 1"
-            : "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial = ? LIMIT 1";
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      if (ownerCol != null) {
-        statement.setInt(1, characterId);
-        statement.setInt(2, petIndex);
-      } else {
-        statement.setInt(1, petIndex);
-      }
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
-    }
   }
 
   private static boolean isValidPetIndex(int petIndex) {
