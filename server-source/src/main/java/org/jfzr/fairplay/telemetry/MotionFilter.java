@@ -19,6 +19,9 @@ import org.jfzr.physics.Vec;
  */
 public final class MotionFilter {
   public static final long MAX_SEQUENCE_GAP = 65_536L;
+  public static final long MAX_ACCEPTABLE_SEQUENCE_SKIP = 64L;
+  public static final long MAX_FUTURE_EVENT_SKEW_NANOS = 60_000_000_000L;
+  public static final long MAX_RECEIPT_STEP_NANOS = 60_000_000_000L;
   private static final double MAX_POSTERIOR_SPEED = 1e6;
   private static final double MAX_CONTINUOUS_STEP_SECONDS = 10.0;
 
@@ -148,6 +151,22 @@ public final class MotionFilter {
     sequence = seq;
   }
 
+  boolean isStaleOrDuplicate(Frame frame) {
+    return frame.sequence() <= sequence
+        || frame.eventNanos() <= previousNanos
+        || frame.receiptNanos() < receiptNanos;
+  }
+
+  private boolean exceedsForwardClockGuard(Frame frame) {
+    if (frame.eventNanos() - previousNanos > MAX_FUTURE_EVENT_SKEW_NANOS) {
+      return true;
+    }
+    if (frame.receiptNanos() - frame.eventNanos() > MAX_FUTURE_EVENT_SKEW_NANOS) {
+      return true;
+    }
+    return receiptNanos >= 0 && frame.receiptNanos() - receiptNanos > MAX_RECEIPT_STEP_NANOS;
+  }
+
   /**
    * One monotone stream. Late/duplicate deliveries are not independent evidence. Pauses beyond the
    * continuous step limit re-anchor filter kinematics without discarding monitor evidence.
@@ -156,9 +175,7 @@ public final class MotionFilter {
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
-    if (frame.sequence() <= sequence
-        || frame.eventNanos() <= previousNanos
-        || frame.receiptNanos() < receiptNanos) {
+    if (isStaleOrDuplicate(frame)) {
       return Optional.empty();
     }
     if (frame.acceleration().length() > dynamics.accelerationBound()) {
@@ -167,6 +184,9 @@ public final class MotionFilter {
     long skipped = sequence < 0 ? 0L : frame.sequence() - sequence - 1;
     if (frame.sequence() >= Long.MAX_VALUE - MAX_SEQUENCE_GAP || skipped > MAX_SEQUENCE_GAP) {
       throw new IllegalArgumentException("Requires new motion epoch or valid sequence step");
+    }
+    if (skipped > MAX_ACCEPTABLE_SEQUENCE_SKIP || exceedsForwardClockGuard(frame)) {
+      return Optional.empty();
     }
     double dt = (frame.eventNanos() - previousNanos) * 1e-9;
     if (dt > MAX_CONTINUOUS_STEP_SECONDS) {

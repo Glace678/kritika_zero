@@ -1756,7 +1756,7 @@ public final class FairPlayReportBridge {
     resetTelemetryClock(state, safeNowNanos);
   }
 
-  private static SplitCalibration defaultCalibration() {
+  static SplitCalibration defaultCalibration() {
     SplitCalibration cached = defaultTelemetryCalibration;
     if (cached != null) {
       return cached;
@@ -1764,12 +1764,13 @@ public final class FairPlayReportBridge {
     synchronized (FairPlayReportBridge.class) {
       if (defaultTelemetryCalibration == null) {
         SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
-        int innerSpan = SplitCalibration.SIZE - 2 * SplitCalibration.TAIL_RANK + 1;
         for (int i = 0; i < SplitCalibration.SIZE; i++) {
-          double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
           trainer.add(
               new SplitCalibration.Reading(
-                  calibratedMotion(i), calibratedInterval(i), u * 5000.0, u * 1000.0));
+                  calibratedMotion(i),
+                  calibratedInterval(i),
+                  calibratedDps(i),
+                  calibratedYield(i)));
         }
         defaultTelemetryCalibration = trainer.freeze();
       }
@@ -1784,6 +1785,24 @@ public final class FairPlayReportBridge {
       return 0.0;
     }
     return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 10.0;
+  }
+
+  private static double calibratedDps(int index) {
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    if (index <= lowIndex) {
+      return 0.0;
+    }
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 5000.0;
+  }
+
+  private static double calibratedYield(int index) {
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    if (index <= lowIndex) {
+      return 0.0;
+    }
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 1000.0;
   }
 
   private static double calibratedInterval(int index) {
