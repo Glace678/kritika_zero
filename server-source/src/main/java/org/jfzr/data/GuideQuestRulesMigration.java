@@ -16,8 +16,6 @@ import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 public final class GuideQuestRulesMigration {
-  private static final String IMPORT = "guide-enabled-rules-v1";
-
   private GuideQuestRulesMigration() {}
 
   public static void apply(Database inputDatabase, String applyKey) {
