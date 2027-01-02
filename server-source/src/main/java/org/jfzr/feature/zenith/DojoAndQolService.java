@@ -30,6 +30,7 @@ public final class DojoAndQolService {
   public static final int MAX_PRESET_SKILLS = 64;
 
   private static final String PRESET_TABLE = "p14_dojo_loadout_preset";
+  private static final AtomicLong SAVEPOINT_SEQ = new AtomicLong();
   private static final Set<String> PROTECTED_AFFIXES =
       Set.of("BOSS_DAMAGE", "CRIT_DAMAGE_MAX", "COOLDOWN_REDUCTION", "ELEMENTAL_PENETRATION");
 
@@ -47,6 +48,7 @@ public final class DojoAndQolService {
       long totalDamage, int hitCount, int superArmorBreaks, double durationSec, double dps) {}
 
   private final Object presetLock = new Object();
+  private long cacheEpoch;
   private final Map<Long, Map<Integer, LoadoutPreset>> presets =
       new LinkedHashMap<>(64, 0.75f, true) {
         @Override
@@ -119,26 +121,12 @@ public final class DojoAndQolService {
     }
     LoadoutPreset preset = buildValidatedPreset(characterId, slotIndex, name, items, skills);
     ensureSchema(conn);
-    try (var txn = WriteTxn.withFiveSecondWait(conn);
-        var ps = conn.prepareStatement(
-            "INSERT INTO " + PRESET_TABLE
-                + "(character_id, slot_index, name, equipped_item_uids, skill_ids, updated_at_ms) "
-                + "VALUES (?, ?, ?, ?, ?, ?) "
-                + "ON CONFLICT(character_id, slot_index) DO UPDATE SET "
-                + "name = excluded.name, "
-                + "equipped_item_uids = excluded.equipped_item_uids, "
-                + "skill_ids = excluded.skill_ids, "
-                + "updated_at_ms = excluded.updated_at_ms")) {
-      ps.setLong(1, characterId);
-      ps.setInt(2, slotIndex);
-      ps.setString(3, preset.name());
-      ps.setString(4, encodeLongs(preset.equippedItemUids()));
-      ps.setString(5, encodeInts(preset.skillIds()));
-      ps.setLong(6, nowMs);
-      ps.executeUpdate();
-      txn.commit();
+    boolean committedLocally = persistPresetInTxn(conn, characterId, preset, nowMs);
+    if (committedLocally) {
+      cachePreset(characterId, preset);
+    } else {
+      evictCharacter(characterId);
     }
-    cachePreset(characterId, preset);
     return preset;
   }
 
@@ -158,27 +146,16 @@ public final class DojoAndQolService {
       throws SQLException {
     requireConnection(conn);
     requireCharacterAndSlot(characterId, slotIndex);
+    long observedEpoch = currentCacheEpoch();
     if (!presetTableExists(conn)) {
       throw new IllegalArgumentException("Preset slot empty: " + slotIndex);
     }
-    try (var ps = conn.prepareStatement(
-        "SELECT name, equipped_item_uids, skill_ids FROM " + PRESET_TABLE
-            + " WHERE character_id = ? AND slot_index = ?")) {
-      ps.setLong(1, characterId);
-      ps.setInt(2, slotIndex);
-      try (var rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          throw new IllegalArgumentException("Preset slot empty: " + slotIndex);
-        }
-        LoadoutPreset preset = new LoadoutPreset(
-            slotIndex,
-            rs.getString(1),
-            decodeLongs(rs.getString(2)),
-            decodeInts(rs.getString(3)));
-        cachePreset(characterId, preset);
-        return preset;
-      }
+    LoadoutPreset preset = loadValidatedPreset(conn, characterId, slotIndex);
+    if (conn.getAutoCommit()) {
+      cachePresetIfUnchanged(characterId, preset, observedEpoch);
+      WriteTxn.onRollback(c -> evictCharacter(characterId));
     }
+    return preset;
   }
 
   public List<LoadoutPreset> listPresets(Connection conn, long characterId) throws SQLException {
@@ -196,7 +173,8 @@ public final class DojoAndQolService {
       ps.setLong(1, characterId);
       try (var rs = ps.executeQuery()) {
         while (rs.next()) {
-          out.add(new LoadoutPreset(
+          out.add(buildValidatedPreset(
+              characterId,
               rs.getInt(1),
               rs.getString(2),
               decodeLongs(rs.getString(3)),
@@ -210,6 +188,7 @@ public final class DojoAndQolService {
   public void evictCharacter(long characterId) {
     synchronized (presetLock) {
       presets.remove(characterId);
+      cacheEpoch++;
     }
   }
 
@@ -257,14 +236,145 @@ public final class DojoAndQolService {
     return new DojoTelemetry(total, hitCount, superArmorBreaks, safeSec, total / safeSec);
   }
 
+  private long currentCacheEpoch() {
+    synchronized (presetLock) {
+      return cacheEpoch;
+    }
+  }
+
   private void cachePreset(long characterId, LoadoutPreset preset) {
     synchronized (presetLock) {
-      Map<Integer, LoadoutPreset> bySlot = presets.get(characterId);
-      if (bySlot == null) {
-        bySlot = new HashMap<>();
-        presets.put(characterId, bySlot);
+      putPresetLocked(characterId, preset);
+      cacheEpoch++;
+    }
+  }
+
+  private void cachePresetIfUnchanged(long characterId, LoadoutPreset preset, long expectedEpoch) {
+    synchronized (presetLock) {
+      if (cacheEpoch != expectedEpoch) {
+        return;
       }
-      bySlot.put(preset.slotIndex(), preset);
+      putPresetLocked(characterId, preset);
+    }
+  }
+
+  private void putPresetLocked(long characterId, LoadoutPreset preset) {
+    Map<Integer, LoadoutPreset> bySlot = presets.get(characterId);
+    if (bySlot == null) {
+      bySlot = new HashMap<>();
+      presets.put(characterId, bySlot);
+    }
+    bySlot.put(preset.slotIndex(), preset);
+  }
+
+  private LoadoutPreset loadValidatedPreset(Connection conn, long characterId, int slotIndex)
+      throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT name, equipped_item_uids, skill_ids FROM " + PRESET_TABLE
+            + " WHERE character_id = ? AND slot_index = ?")) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, slotIndex);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException("Preset slot empty: " + slotIndex);
+        }
+        return buildValidatedPreset(
+            characterId,
+            slotIndex,
+            rs.getString(1),
+            decodeLongs(rs.getString(2)),
+            decodeInts(rs.getString(3)));
+      }
+    }
+  }
+
+  private boolean persistPresetInTxn(
+      Connection conn, long characterId, LoadoutPreset preset, long nowMs) throws SQLException {
+    if (!conn.getAutoCommit()) {
+      upsertPreset(conn, characterId, preset, nowMs);
+      return false;
+    }
+    WriteTxn tx = tryBeginWriteTxn(conn);
+    if (tx == null) {
+      runUpsertInSavepoint(conn, characterId, preset, nowMs);
+      return false;
+    }
+    try (tx) {
+      upsertPreset(conn, characterId, preset, nowMs);
+      tx.commit();
+      return true;
+    }
+  }
+
+  private static WriteTxn tryBeginWriteTxn(Connection conn) throws SQLException {
+    try {
+      return WriteTxn.withFiveSecondWait(conn);
+    } catch (SQLException e) {
+      if (isAlreadyInTransaction(e)) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  private static boolean isAlreadyInTransaction(SQLException e) {
+    String message = e.getMessage();
+    return message != null
+        && message.toLowerCase(Locale.ROOT)
+            .contains("cannot start a transaction within a transaction");
+  }
+
+  private static void runUpsertInSavepoint(
+      Connection conn, long characterId, LoadoutPreset preset, long nowMs) throws SQLException {
+    String savepoint = "dojo_sp_" + SAVEPOINT_SEQ.incrementAndGet();
+    execSql(conn, "SAVEPOINT " + savepoint);
+    boolean committed = false;
+    try {
+      upsertPreset(conn, characterId, preset, nowMs);
+      execSql(conn, "RELEASE SAVEPOINT " + savepoint);
+      committed = true;
+    } catch (Throwable t) {
+      if (!committed) {
+        rollbackAndReleaseSavepoint(conn, savepoint, t);
+      }
+      throw t;
+    }
+  }
+
+  private static void rollbackAndReleaseSavepoint(
+      Connection conn, String savepoint, Throwable primary) {
+    try {
+      execSql(conn, "ROLLBACK TO SAVEPOINT " + savepoint);
+      execSql(conn, "RELEASE SAVEPOINT " + savepoint);
+    } catch (SQLException rollbackError) {
+      primary.addSuppressed(rollbackError);
+    }
+  }
+
+  private static void execSql(Connection conn, String sql) throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void upsertPreset(
+      Connection conn, long characterId, LoadoutPreset preset, long nowMs) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "INSERT INTO " + PRESET_TABLE
+            + "(character_id, slot_index, name, equipped_item_uids, skill_ids, updated_at_ms) "
+            + "VALUES (?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, slot_index) DO UPDATE SET "
+            + "name = excluded.name, "
+            + "equipped_item_uids = excluded.equipped_item_uids, "
+            + "skill_ids = excluded.skill_ids, "
+            + "updated_at_ms = excluded.updated_at_ms")) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, preset.slotIndex());
+      ps.setString(3, preset.name());
+      ps.setString(4, encodeCsv(preset.equippedItemUids()));
+      ps.setString(5, encodeCsv(preset.skillIds()));
+      ps.setLong(6, nowMs);
+      ps.executeUpdate();
     }
   }
 
@@ -278,36 +388,19 @@ public final class DojoAndQolService {
     if (normalizedName.length() > MAX_PRESET_NAME_LENGTH) {
       throw new IllegalArgumentException("Preset name length exceeds " + MAX_PRESET_NAME_LENGTH);
     }
-    List<Long> validatedItems = validatePositiveUniqueLongs(items, MAX_PRESET_ITEMS, "items");
-    List<Integer> validatedSkills = validatePositiveUniqueInts(skills, MAX_PRESET_SKILLS, "skills");
+    List<Long> validatedItems = validatePositiveUnique(items, MAX_PRESET_ITEMS, "items");
+    List<Integer> validatedSkills = validatePositiveUnique(skills, MAX_PRESET_SKILLS, "skills");
     return new LoadoutPreset(slotIndex, normalizedName, validatedItems, validatedSkills);
   }
 
-  private static List<Long> validatePositiveUniqueLongs(
-      List<Long> values, int maxSize, String fieldName) {
+  private static <T extends Number> List<T> validatePositiveUnique(
+      List<T> values, int maxSize, String fieldName) {
     if (values.size() > maxSize) {
       throw new IllegalArgumentException(fieldName + " count exceeds " + maxSize);
     }
-    Set<Long> seen = new HashSet<>(values.size());
-    for (Long value : values) {
-      if (value == null || value <= 0L) {
-        throw new IllegalArgumentException("Positive non-null element required in " + fieldName);
-      }
-      if (!seen.add(value)) {
-        throw new IllegalArgumentException("Duplicate element not allowed in " + fieldName);
-      }
-    }
-    return List.copyOf(values);
-  }
-
-  private static List<Integer> validatePositiveUniqueInts(
-      List<Integer> values, int maxSize, String fieldName) {
-    if (values.size() > maxSize) {
-      throw new IllegalArgumentException(fieldName + " count exceeds " + maxSize);
-    }
-    Set<Integer> seen = new HashSet<>(values.size());
-    for (Integer value : values) {
-      if (value == null || value <= 0) {
+    Set<T> seen = new HashSet<>(values.size());
+    for (T value : values) {
+      if (value == null || value.longValue() <= 0L) {
         throw new IllegalArgumentException("Positive non-null element required in " + fieldName);
       }
       if (!seen.add(value)) {
@@ -353,21 +446,7 @@ public final class DojoAndQolService {
     return null;
   }
 
-  private static String encodeLongs(List<Long> values) {
-    if (values.isEmpty()) {
-      return "";
-    }
-    StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < values.size(); i++) {
-      if (i > 0) {
-        sb.append(',');
-      }
-      sb.append(values.get(i));
-    }
-    return sb.toString();
-  }
-
-  private static String encodeInts(List<Integer> values) {
+  private static String encodeCsv(List<? extends Number> values) {
     if (values.isEmpty()) {
       return "";
     }

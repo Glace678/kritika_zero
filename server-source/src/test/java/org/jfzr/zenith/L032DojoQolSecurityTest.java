@@ -6,6 +6,7 @@
 
 package org.jfzr.zenith;
 
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,6 +14,8 @@ import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.feature.zenith.DojoAndQolService;
 
 public final class L032DojoQolSecurityTest {
@@ -22,6 +25,9 @@ public final class L032DojoQolSecurityTest {
     verifyRestartClockWindowAndStageIdBounds();
     verifyAggregateDojoBoundsAndPositiveDuration();
     verifyPresetValidationAndSqliteRoundTrip();
+    verifyOuterTransactionCommitAndRollback();
+    verifyDirtyRowReadBackRejectedWithoutCachePollution();
+    verifyConcurrentEvictAndSaveNotClobberedBySwap();
     System.out.println("L032_DOJO_QOL_SECURITY_TEST_PASSED");
   }
 
@@ -176,6 +182,176 @@ public final class L032DojoQolSecurityTest {
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyOuterTransactionCommitAndRollback() throws Exception {
+    Path tempDir = Files.createTempDirectory("l032-dojo-outer-txn-");
+    Path dbPath = tempDir.resolve("dojo_outer_txn.db");
+    String url = "jdbc:sqlite:" + dbPath.toAbsolutePath();
+    try {
+      var dojo = new DojoAndQolService();
+      try (Connection conn = DriverManager.getConnection(url)) {
+        dojo.ensureSchema(conn);
+        try (var outer = WriteTxn.withFiveSecondWait(conn)) {
+          dojo.savePreset(conn, 3001L, 0, "WriteTxnCommitted", List.of(11L, 12L), List.of(1, 2), 1000L);
+          outer.commit();
+        }
+        try (var outerRollback = WriteTxn.withFiveSecondWait(conn)) {
+          dojo.savePreset(conn, 3001L, 1, "WriteTxnRolledBack", List.of(21L), List.of(3), 1100L);
+          outerRollback.rollback();
+        }
+        checkThrows(IllegalArgumentException.class,
+            () -> dojo.swapPreset(3001L, 1),
+            "外层 WriteTxn 回滚后未提交预设不得残留于内存缓存");
+
+        conn.setAutoCommit(false);
+        dojo.savePreset(conn, 3002L, 0, "JdbcCommitted", List.of(31L), List.of(4), 1200L);
+        conn.commit();
+        dojo.savePreset(conn, 3002L, 1, "JdbcRolledBack", List.of(41L), List.of(5), 1300L);
+        conn.rollback();
+        conn.setAutoCommit(true);
+        checkThrows(IllegalArgumentException.class,
+            () -> dojo.swapPreset(3002L, 1),
+            "外层 JDBC autoCommit=false 回滚后未提交预设不得残留于内存缓存");
+      }
+
+      var verifier = new DojoAndQolService();
+      try (Connection reopened = DriverManager.getConnection(url)) {
+        var committedWriteTxn = verifier.swapPreset(reopened, 3001L, 0);
+        check("WriteTxnCommitted".equals(committedWriteTxn.name())
+                && committedWriteTxn.equippedItemUids().equals(List.of(11L, 12L)),
+            "外层 WriteTxn 提交的预设应持久化");
+        checkThrows(IllegalArgumentException.class,
+            () -> swapChecked(verifier, reopened, 3001L, 1),
+            "外层 WriteTxn 回滚的预设不得落库");
+
+        var committedJdbc = verifier.swapPreset(reopened, 3002L, 0);
+        check("JdbcCommitted".equals(committedJdbc.name())
+                && committedJdbc.equippedItemUids().equals(List.of(31L)),
+            "外层 JDBC 事务提交的预设应持久化");
+        checkThrows(IllegalArgumentException.class,
+            () -> swapChecked(verifier, reopened, 3002L, 1),
+            "外层 JDBC 事务回滚的预设不得落库");
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyDirtyRowReadBackRejectedWithoutCachePollution() throws Exception {
+    Path tempDir = Files.createTempDirectory("l032-dojo-dirty-row-");
+    Path dbPath = tempDir.resolve("dojo_dirty.db");
+    String url = "jdbc:sqlite:" + dbPath.toAbsolutePath();
+    try {
+      var dojo = new DojoAndQolService();
+      try (Connection conn = DriverManager.getConnection(url);
+          var st = conn.createStatement()) {
+        dojo.ensureSchema(conn);
+        String oversizedItems = String.join(",",
+            buildLongRange(1L, DojoAndQolService.MAX_PRESET_ITEMS + 1).stream().map(String::valueOf).toList());
+        st.execute("INSERT INTO p14_dojo_loadout_preset VALUES "
+            + "(4001, 0, '   ', '1,2', '1', 1000),"
+            + "(4001, 1, 'DupItem', '10,10', '1', 1000),"
+            + "(4001, 2, 'ZeroItem', '0', '1', 1000),"
+            + "(4001, 3, 'NegSkill', '1', '-3', 1000),"
+            + "(4001, 4, 'DupSkill', '1', '7,7', 1000),"
+            + "(4001, 5, 'TooManyItems', '" + oversizedItems + "', '1', 1000)");
+
+        for (int slot = 0; slot <= 5; slot++) {
+          int currentSlot = slot;
+          checkThrows(IllegalArgumentException.class,
+              () -> swapChecked(dojo, conn, 4001L, currentSlot),
+              "脏行 slot=" + currentSlot + " 必须在 swapPreset(conn) 读回边界被拒绝");
+          checkThrows(IllegalArgumentException.class,
+              () -> dojo.swapPreset(4001L, currentSlot),
+              "被拒绝的脏行 slot=" + currentSlot + " 绝不得污染内存缓存");
+        }
+        checkThrows(IllegalArgumentException.class,
+            () -> listChecked(dojo, conn, 4001L),
+            "包含脏行的 listPresets(conn) 必须抛出 IllegalArgumentException");
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyConcurrentEvictAndSaveNotClobberedBySwap() throws Exception {
+    Path tempDir = Files.createTempDirectory("l032-dojo-race-");
+    Path dbPath = tempDir.resolve("dojo_race.db");
+    String url = "jdbc:sqlite:" + dbPath.toAbsolutePath();
+    try {
+      var dojo = new DojoAndQolService();
+      try (Connection conn = DriverManager.getConnection(url)) {
+        dojo.savePreset(conn, 5001L, 0, "OldPreset", List.of(101L), List.of(11), 1000L);
+
+        AtomicBoolean evictedDuringRead = new AtomicBoolean(false);
+        Connection evictOnSelect = interceptPresetSelect(conn, () -> {
+          if (evictedDuringRead.compareAndSet(false, true)) {
+            dojo.evictCharacter(5001L);
+          }
+        });
+        var loaded = dojo.swapPreset(evictOnSelect, 5001L, 0);
+        check("OldPreset".equals(loaded.name()) && evictedDuringRead.get(),
+            "拦截代理应触发并发驱逐并返回读回结果");
+        checkThrows(IllegalArgumentException.class,
+            () -> dojo.swapPreset(5001L, 0),
+            "并发 evictCharacter 后旧 swapPreset(conn) 绝不得将角色复活回内存缓存");
+
+        AtomicBoolean savedDuringRead = new AtomicBoolean(false);
+        Connection saveOnSelect = interceptPresetSelect(conn, () -> {
+          if (savedDuringRead.compareAndSet(false, true)) {
+            dojo.savePreset(5001L, 0, "FreshPreset", List.of(999L), List.of(99));
+          }
+        });
+        var staleRead = dojo.swapPreset(saveOnSelect, 5001L, 0);
+        check("OldPreset".equals(staleRead.name()) && savedDuringRead.get(),
+            "拦截代理应触发并发 savePreset");
+        var cached = dojo.swapPreset(5001L, 0);
+        check("FreshPreset".equals(cached.name()) && cached.equippedItemUids().equals(List.of(999L)),
+            "并发 savePreset 写入的新缓存绝不得被旧 swapPreset(conn) 回填覆盖");
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static Connection interceptPresetSelect(Connection delegate, Runnable onPresetSelect) {
+    return (Connection) Proxy.newProxyInstance(
+        Connection.class.getClassLoader(),
+        new Class<?>[] {Connection.class},
+        (proxy, method, args) -> {
+          if ("prepareStatement".equals(method.getName())
+              && args != null
+              && args.length > 0
+              && args[0] instanceof String sql
+              && sql.contains("SELECT name, equipped_item_uids, skill_ids")) {
+            onPresetSelect.run();
+          }
+          return method.invoke(delegate, args);
+        });
+  }
+
+  private static void swapChecked(DojoAndQolService dojo, Connection conn, long charId, int slot) {
+    try {
+      dojo.swapPreset(conn, charId, slot);
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private static void listChecked(DojoAndQolService dojo, Connection conn, long charId) {
+    try {
+      dojo.listPresets(conn, charId);
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new RuntimeException(e);
     }
   }
 
