@@ -383,6 +383,31 @@ public final class P12BingoEventRegression {
                     + "WHERE event_id='EVT_LINES' AND reward_key LIKE 'stack:%'")
             == 2,
         "stack rewards granted once per threshold");
+    check(
+        queryInt(
+                db,
+                "SELECT quantity FROM p12_bingo_reward_ledger "
+                    + "WHERE event_id='EVT_LINES' AND reward_key='stack:1' "
+                    + "AND reward_item_id='" + P12BingoEventService.DEFAULT_REWARD_ITEM_ID + "'")
+            == 1,
+        "stack:1 ledger records real Event_Bind_EnhanceStone qty=1");
+    check(
+        queryInt(
+                db,
+                "SELECT quantity FROM p12_bingo_reward_ledger "
+                    + "WHERE event_id='EVT_LINES' AND reward_key='stack:4' "
+                    + "AND reward_item_id='" + P12BingoEventService.DEFAULT_REWARD_ITEM_ID + "'")
+            == 4,
+        "stack:4 ledger records real Event_Bind_EnhanceStone qty=4");
+    check(
+        queryInt(
+                db,
+                "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                    + "WHERE character_id=7001 AND item_id='"
+                    + P12BingoEventService.DEFAULT_REWARD_ITEM_ID
+                    + "'")
+            == 9,
+        "inventory received 4 line + 1 stack:1 + 4 stack:4 real Event_Bind_EnhanceStone");
   }
 
   private static void verifyReloginAndReset(Path dbPath, Session session) throws Exception {
@@ -471,7 +496,9 @@ public final class P12BingoEventRegression {
             queryInt(
                     db,
                     "SELECT count(*) FROM character_inventory "
-                        + "WHERE character_id=7001 AND item_id='P12_Bingo_Line_Reward_0'")
+                        + "WHERE character_id=7001 AND item_id='"
+                        + P12BingoEventService.DEFAULT_REWARD_ITEM_ID
+                        + "'")
                 == 0,
             "rollback prevented orphan reward item");
 
@@ -490,7 +517,9 @@ public final class P12BingoEventRegression {
             queryInt(
                     db,
                     "SELECT count(*) FROM character_inventory "
-                        + "WHERE character_id=7001 AND item_id='P12_Bingo_Line_Reward_0'")
+                        + "WHERE character_id=7001 AND item_id='"
+                        + P12BingoEventService.DEFAULT_REWARD_ITEM_ID
+                        + "'")
                 == 1,
             "committed line granted real reward item in character_inventory");
         verifyStockSyncMarkers(db, session, eventId);
@@ -853,14 +882,10 @@ public final class P12BingoEventRegression {
               + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
               + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
               + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
-      for (int threshold = 1; threshold <= P12BingoEventService.LINE_COUNT; threshold++) {
-        statement.execute(
-            "INSERT OR IGNORE INTO ItemInfo VALUES ("
-                + (2000 + threshold)
-                + ", 'P12_Bingo_Stack_Reward_"
-                + threshold
-                + "', 'MATERIAL', 99, 99, 'RARE', 100.0)");
-      }
+      statement.execute(
+          "INSERT OR IGNORE INTO ItemInfo VALUES "
+              + "(101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, 99, 'RARE', 100.0), "
+              + "(102, 'Event_OnTime_Box', 'MATERIAL', 99, 99, 'RARE', 100.0)");
       try (PreparedStatement insertChar =
           connection.prepareStatement(
               "INSERT OR IGNORE INTO game_character(id, account_id, name) VALUES (?, 1001, 'BingoHero')")) {
@@ -1085,6 +1110,159 @@ public final class P12BingoEventRegression {
     }
   }
 
+  private static void verifyStackRewardConfigOverrideAndFailClosed(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedStockInventory(db, 7006);
+        registerActiveEvents(db, "EVT_CFG_STACK");
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        P12BingoEventService.ensureSchema(db);
+        // Seed board with 4 completed lines (mask 0x0F -> 4 bits)
+        try (Connection connection = db.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "INSERT INTO p12_bingo_board "
+                  + "(character_id, event_id, board_number, opened_mask, claimed_line_mask, "
+                  + "stack_reward_mask, reset_count, updated_at) "
+                  + "VALUES (7006, 'EVT_CFG_STACK', 1, 31, 15, 0, 0, 1000)");
+        }
+        // 1. Configure override for threshold 2 -> Event_OnTime_Box x3
+        P12BingoEventService.configureStackReward(dao, "EVT_CFG_STACK", 2, "Event_OnTime_Box", 3);
+        Map<String, Object> overrideOut = new HashMap<>();
+        P12BingoEventService.handle(
+            dao,
+            7006,
+            P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+            encodeStackRewardReq("EVT_CFG_STACK", 2),
+            overrideOut);
+        check(
+            queryInt(
+                    db,
+                    "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                        + "WHERE character_id=7006 AND item_id='Event_OnTime_Box'")
+                == 3,
+            "configured stack:2 override granted Event_OnTime_Box x3");
+        check(
+            queryInt(
+                    db,
+                    "SELECT quantity FROM p12_bingo_reward_ledger "
+                        + "WHERE character_id=7006 AND event_id='EVT_CFG_STACK' "
+                        + "AND reward_key='stack:2' AND reward_item_id='Event_OnTime_Box'")
+                == 3,
+            "configured stack:2 override recorded in ledger");
+
+        // 2. Unconfigured threshold 1 falls back to default Event_Bind_EnhanceStone x1
+        P12BingoEventService.handle(
+            dao,
+            7006,
+            P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+            encodeStackRewardReq("EVT_CFG_STACK", 1),
+            new HashMap<>());
+        check(
+            queryInt(
+                    db,
+                    "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                        + "WHERE character_id=7006 AND item_id='Event_Bind_EnhanceStone'")
+                == 1,
+            "default stack:1 granted Event_Bind_EnhanceStone x1");
+
+        // 3. Configured missing catalog item fails closed and rolls back mask & ledger
+        P12BingoEventService.configureStackReward(dao, "EVT_CFG_STACK", 3, "Missing_Catalog_Item", 2);
+        int maskBeforeMissing =
+            queryInt(db, "SELECT stack_reward_mask FROM p12_bingo_board WHERE event_id='EVT_CFG_STACK'");
+        boolean missingCfgRejected = false;
+        try {
+          P12BingoEventService.handle(
+              dao,
+              7006,
+              P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+              encodeStackRewardReq("EVT_CFG_STACK", 3),
+              new HashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          missingCfgRejected = true;
+        }
+        check(missingCfgRejected, "missing catalog override item rejects 0x20C3");
+        check(
+            queryInt(db, "SELECT stack_reward_mask FROM p12_bingo_board WHERE event_id='EVT_CFG_STACK'")
+                == maskBeforeMissing,
+            "missing catalog override rolls back stack_reward_mask");
+        check(
+            queryInt(
+                    db,
+                    "SELECT count(*) FROM p12_bingo_reward_ledger "
+                        + "WHERE event_id='EVT_CFG_STACK' AND reward_key='stack:3'")
+                == 0,
+            "missing catalog override rolls back ledger");
+
+        // 4. Removing default Event_Bind_EnhanceStone from ItemInfo fails closed on threshold 4
+        try (Connection connection = db.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute("DELETE FROM ItemInfo WHERE Id = 'Event_Bind_EnhanceStone'");
+        }
+        boolean missingDefaultRejected = false;
+        try {
+          P12BingoEventService.handle(
+              dao,
+              7006,
+              P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+              encodeStackRewardReq("EVT_CFG_STACK", 4),
+              new HashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          missingDefaultRejected = true;
+        }
+        check(missingDefaultRejected, "missing Event_Bind_EnhanceStone in ItemInfo rejects 0x20C3");
+        check(
+            queryInt(db, "SELECT stack_reward_mask FROM p12_bingo_board WHERE event_id='EVT_CFG_STACK'")
+                == maskBeforeMissing,
+            "missing default ItemInfo rolls back stack_reward_mask");
+        check(
+            queryInt(
+                    db,
+                    "SELECT count(*) FROM p12_bingo_reward_ledger "
+                        + "WHERE event_id='EVT_CFG_STACK' AND reward_key='stack:4'")
+                == 0,
+            "missing default ItemInfo rolls back ledger");
+
+        // 5. Full inventory fails closed and rolls back mask & ledger
+        try (Connection connection = db.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "INSERT INTO ItemInfo VALUES "
+                  + "(101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, 99, 'RARE', 100.0)");
+          statement.execute("UPDATE InventoryExtendLevelInfo SET SlotSize = 1");
+          statement.execute(
+              "UPDATE character_inventory SET stack_count = 99 "
+                  + "WHERE character_id = 7006 AND item_id = 'Event_Bind_EnhanceStone'");
+        }
+        boolean fullRejected = false;
+        try {
+          P12BingoEventService.handle(
+              dao,
+              7006,
+              P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+              encodeStackRewardReq("EVT_CFG_STACK", 4),
+              new HashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          fullRejected = true;
+        }
+        check(fullRejected, "full inventory rejects 0x20C3");
+        check(
+            queryInt(db, "SELECT stack_reward_mask FROM p12_bingo_board WHERE event_id='EVT_CFG_STACK'")
+                == maskBeforeMissing,
+            "full inventory rolls back stack_reward_mask");
+        check(
+            queryInt(
+                    db,
+                    "SELECT count(*) FROM p12_bingo_reward_ledger "
+                        + "WHERE event_id='EVT_CFG_STACK' AND reward_key='stack:4'")
+                == 0,
+            "full inventory rolls back ledger");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-bingo-reg-");
     Path minimalDbPath = tempDir.resolve("bingo-minimal.db");
@@ -1094,6 +1272,7 @@ public final class P12BingoEventRegression {
     Path clockDbPath = tempDir.resolve("bingo-clock.db");
     Path missingInvDbPath = tempDir.resolve("bingo-noinv.db");
     Path expiryDbPath = tempDir.resolve("bingo-expiry.db");
+    Path stackCfgDbPath = tempDir.resolve("bingo-stack-cfg.db");
     Session session = makeSession(7001);
     try {
       try (Database db = new Database(minimalDbPath.toString())) {
@@ -1135,6 +1314,7 @@ public final class P12BingoEventRegression {
       verifyWindowSwitchAndClockRollback(clockDbPath);
       verifyMissingInventoryTableFailClosed(missingInvDbPath);
       verifyExpiredTicketAndConfigHardening(expiryDbPath);
+      verifyStackRewardConfigOverrideAndFailClosed(stackCfgDbPath);
       System.out.println("{\"p12BingoAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       for (Path path :
@@ -1145,7 +1325,8 @@ public final class P12BingoEventRegression {
               concurrentDbPath,
               clockDbPath,
               missingInvDbPath,
-              expiryDbPath)) {
+              expiryDbPath,
+              stackCfgDbPath)) {
         Files.deleteIfExists(path);
         Files.deleteIfExists(Path.of(path + "-wal"));
         Files.deleteIfExists(Path.of(path + "-shm"));

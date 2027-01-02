@@ -33,6 +33,7 @@ public final class P12BingoEventService {
   public static final String EVENT_CONFIG_KEY_PREFIX = P12BingoBoardStore.EVENT_CONFIG_KEY_PREFIX;
   public static final String NORMAL_TICKET_ITEM_ID = P12BingoBoardStore.NORMAL_TICKET_ITEM_ID;
   public static final String SELECT_TICKET_ITEM_ID = P12BingoBoardStore.SELECT_TICKET_ITEM_ID;
+  public static final String DEFAULT_REWARD_ITEM_ID = P12EventRewardSupport.DEFAULT_REWARD_ITEM;
   public static final int AUTO_SELECT = -1;
   public static final int CELL_COUNT = 25;
   public static final int LINE_COUNT = 12;
@@ -52,13 +53,10 @@ public final class P12BingoEventService {
   private P12BingoEventService() {}
 
   public record BoardState(
-      int characterId,
-      String eventId,
-      int boardNumber,
-      int openedMask,
-      int claimedLineMask,
-      int stackRewardMask,
-      int resetCount) {}
+      int characterId, String eventId, int boardNumber, int openedMask,
+      int claimedLineMask, int stackRewardMask, int resetCount) {}
+
+  public record RewardGrant(String itemId, int quantity) {}
 
   private record ItemUseRequest(
       String eventId, int boardNumber, int tabIndex, int slotIndex, int selectedNumber) {}
@@ -78,12 +76,20 @@ public final class P12BingoEventService {
 
   /** Controlled registration entry for enabling/configuring a bingo event window. */
   public static void registerEventWindow(
-      P12WaveStateDao stateDao,
-      String eventId,
-      boolean enabled,
-      long startAtMillis,
-      long endAtMillis) {
+      P12WaveStateDao stateDao, String eventId, boolean enabled,
+      long startAtMillis, long endAtMillis) {
     P12BingoBoardStore.registerEventWindow(stateDao, eventId, enabled, startAtMillis, endAtMillis);
+  }
+
+  /** Resolves the default real ItemInfo reward and ascending quantity for a stack threshold. */
+  public static RewardGrant resolveStackReward(int threshold) {
+    return P12BingoBoardStore.defaultStackReward(threshold);
+  }
+
+  /** Configures a per-event/per-threshold override for 0x20C3 bingo stack rewards. */
+  public static void configureStackReward(
+      P12WaveStateDao stateDao, String eventId, int threshold, String itemId, int quantity) {
+    P12BingoBoardStore.configureStackReward(stateDao, eventId, threshold, itemId, quantity);
   }
 
   static void setClockForTesting(LongSupplier clock) {
@@ -102,11 +108,7 @@ public final class P12BingoEventService {
   }
 
   public static boolean handle(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      byte[] body,
-      Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, int opcode, byte[] body, Map<String, Object> overrides) {
     ensureSchema(stateDao.database());
     if (opcode == P12EventSessionService.OP_BINGO_DATA) {
       handleBingoData(stateDao, characterId, body, overrides);
@@ -240,11 +242,13 @@ public final class P12BingoEventService {
         throw new BusinessRejectionException("Concurrent stack reward claim rejected");
       }
     }
-    String itemId = "P12_Bingo_Stack_Reward_" + threshold;
+    RewardGrant reward = P12BingoBoardStore.resolveStackRewardInTx(connection, eventId, threshold);
     P12BingoBoardStore.recordRewardLedgerInTx(
-        connection, characterId, eventId, board.boardNumber(), "stack:" + threshold, itemId, 1, nowMillis);
+        connection, characterId, eventId, board.boardNumber(),
+        "stack:" + threshold, reward.itemId(), reward.quantity(), nowMillis);
     return P12EventRewardBridge.grantRewardItemInTx(
-        connection, characterId, itemId, 1, null, "Inventory full for bingo stack reward");
+        connection, characterId, reward.itemId(), reward.quantity(),
+        null, "Inventory full for bingo stack reward");
   }
 
   private static void handleResetBoard(
@@ -357,11 +361,13 @@ public final class P12BingoEventService {
       if ((newLinesMask & (1 << line)) == 0) {
         continue;
       }
-      String itemId = "P12_Bingo_Line_Reward_" + line;
+      RewardGrant reward = P12BingoBoardStore.resolveLineRewardInTx(connection, eventId, line);
       P12BingoBoardStore.recordRewardLedgerInTx(
-          connection, characterId, eventId, boardNumber, "line:" + line, itemId, 1, nowMillis);
+          connection, characterId, eventId, boardNumber,
+          "line:" + line, reward.itemId(), reward.quantity(), nowMillis);
       synced.addAll(
-          P12BingoBoardStore.grantRewardItemInTx(connection, characterId, itemId, 1000L + line));
+          P12BingoBoardStore.grantRewardItemInTx(
+              connection, characterId, reward.itemId(), reward.quantity(), 1000L + line));
     }
   }
 

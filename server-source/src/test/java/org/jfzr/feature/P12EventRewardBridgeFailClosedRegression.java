@@ -107,8 +107,7 @@ public final class P12EventRewardBridgeFailClosedRegression {
         st.execute(
             "INSERT INTO ItemInfo VALUES "
                 + "(101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, 99, 'RARE', 100.0), "
-                + "(102, 'Event_OnTime_Box', 'MATERIAL', 99, 99, 'RARE', 100.0), "
-                + "(103, 'P12_Bingo_Stack_Reward_1', 'MATERIAL', 99, 99, 'RARE', 100.0)");
+                + "(102, 'Event_OnTime_Box', 'MATERIAL', 99, 99, 'RARE', 100.0)");
       }
     }
   }
