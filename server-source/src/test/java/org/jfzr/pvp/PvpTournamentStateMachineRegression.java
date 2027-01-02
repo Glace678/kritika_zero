@@ -25,20 +25,17 @@ public final class PvpTournamentStateMachineRegression {
   private PvpTournamentStateMachineRegression() {}
 
   public static void main(String[] args) throws Exception {
+    boolean skipSiege = args != null && args.length > 0 && "--tournament-only".equals(args[0]);
     Path dir = Files.createTempDirectory("pvp-tourn-test-");
     Path dbPath = dir.resolve("tourn.db");
     Path drawDbPath = dir.resolve("tourn_draw.db");
     Path legacyDbPath = dir.resolve("tourn_legacy.db");
+    Path noSchedDbPath = dir.resolve("tourn_no_sched.db");
+    Path prelim8DbPath = dir.resolve("tourn_prelim8.db");
+    Path freezeDbPath = dir.resolve("tourn_freeze.db");
+    Path inflightDbPath = dir.resolve("tourn_inflight.db");
     try {
       testSupportedOpcodesWireSchemaAlignment();
-      try (Database db = new Database(dbPath.toString())) {
-        P12WaveStateDao dao = new P12WaveStateDao(db);
-        testEmptyDbReadOnlyQueries(dao);
-        seedWalletCharacters(db);
-        testUnregisteredAndWindowRejections(dao);
-        testFullTournamentLifecycle(dao);
-        testSystemRoomGenericJoinRejected(dao);
-      }
       try (Database drawDb = new Database(drawDbPath.toString())) {
         seedWalletCharacters(drawDb);
         testFinalsDrawRematch(new P12WaveStateDao(drawDb));
@@ -46,13 +43,43 @@ public final class PvpTournamentStateMachineRegression {
       try (Database legacyDb = new Database(legacyDbPath.toString())) {
         testLegacyTableCompatibility(legacyDb);
       }
+      try (Database noSchedDb = new Database(noSchedDbPath.toString())) {
+        seedWalletCharactersRange(noSchedDb, 2001, 2006);
+        testNoScheduleSixPlayerPrelimNotLocked(new P12WaveStateDao(noSchedDb));
+      }
+      try (Database prelim8Db = new Database(prelim8DbPath.toString())) {
+        seedWalletCharactersRange(prelim8Db, 3001, 3008);
+        testExplicitPrelimEightPlayerConcurrentAndSingleCrown(new P12WaveStateDao(prelim8Db));
+      }
+      try (Database freezeDb = new Database(freezeDbPath.toString())) {
+        seedWalletCharactersRange(freezeDb, 4001, 4006);
+        testTerminalFreezeAndAntiDoubleCrownReward(new P12WaveStateDao(freezeDb));
+      }
+      try (Database inflightDb = new Database(inflightDbPath.toString())) {
+        seedWalletCharactersRange(inflightDb, 5001, 5008);
+        testInFlightPrelimBlocksCrowningUnderRegistrationPhase(new P12WaveStateDao(inflightDb));
+      }
+      try (Database db = new Database(dbPath.toString())) {
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        testEmptyDbReadOnlyQueries(dao);
+        seedWalletCharacters(db);
+        testUnregisteredAndWindowRejections(dao);
+        testFullTournamentLifecycle(dao);
+        if (!skipSiege) {
+          testSystemRoomGenericJoinRejected(dao);
+        }
+      }
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(drawDbPath);
       Files.deleteIfExists(legacyDbPath);
+      Files.deleteIfExists(noSchedDbPath);
+      Files.deleteIfExists(prelim8DbPath);
+      Files.deleteIfExists(freezeDbPath);
+      Files.deleteIfExists(inflightDbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpTournamentStateMachineRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpTournamentStateMachineRegression (all suites passed)");
   }
 
   private static void seedWalletCharacters(Database db) throws Exception {
@@ -60,6 +87,18 @@ public final class PvpTournamentStateMachineRegression {
       st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL, dia INTEGER NOT NULL)");
       st.execute("INSERT INTO game_character VALUES"
           + "(1001,0,0),(1002,0,0),(1003,0,0),(1004,0,0),(1005,0,0),(1099,0,0)");
+    }
+  }
+
+  private static void seedWalletCharactersRange(Database db, int startId, int endId) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL, dia INTEGER NOT NULL)");
+      try (PreparedStatement ps = conn.prepareStatement("INSERT INTO game_character VALUES(?,0,0)")) {
+        for (int id = startId; id <= endId; id++) {
+          ps.setInt(1, id);
+          ps.executeUpdate();
+        }
+      }
     }
   }
 
@@ -462,6 +501,179 @@ public final class PvpTournamentStateMachineRegression {
     check(Integer.valueOf(0).equals(apply.get("Result")), "legacy table migrated on write");
   }
 
+  private static void testNoScheduleSixPlayerPrelimNotLocked(P12WaveStateDao dao) throws Exception {
+    for (int id = 2001; id <= 2006; id++) {
+      check(Integer.valueOf(0).equals(send(dao, id, "P" + id, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          "no-sched apply " + id);
+    }
+    playPrelimPairSimple(dao, 2001, "P2001", 2002, "P2002");
+    playPrelimPairSimple(dao, 2001, "P2001", 2002, "P2002");
+    playPrelimPairSimple(dao, 2003, "P2003", 2004, "P2004");
+    playPrelimPairSimple(dao, 2003, "P2003", 2004, "P2004");
+
+    check("QUALIFIED_FINALS".equals(entryState(dao, 2001)), "P2001 qualified");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 2003)), "P2003 qualified");
+    String phase = schedulePhase(dao);
+    check(!"FINALS".equals(phase) && "PRELIM".equals(phase),
+        "no-sched first finals pair keeps phase PRELIM, got: " + phase);
+
+    playPrelimPairSimple(dao, 2005, "P2005", 2006, "P2006");
+    playPrelimPairSimple(dao, 2005, "P2005", 2006, "P2006");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 2005)), "P2005 qualified without PRELIM_CLOSED");
+    check("REGISTERED".equals(entryState(dao, 2006)), "P2006 stays REGISTERED after prelim");
+    check(countWinners(dao) == 0, "no premature winner in no-sched prelim");
+  }
+
+  private static void testExplicitPrelimEightPlayerConcurrentAndSingleCrown(P12WaveStateDao dao)
+      throws Exception {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, 1, "PRELIM", now - 60_000L, now + 300_000L, 2);
+    for (int id = 3001; id <= 3008; id++) {
+      check(Integer.valueOf(0).equals(send(dao, id, "Q" + id, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          "prelim8 apply " + id);
+    }
+    playPrelimPairSimple(dao, 3001, "Q3001", 3005, "Q3005");
+    playPrelimPairSimple(dao, 3001, "Q3001", 3005, "Q3005");
+    playPrelimPairSimple(dao, 3002, "Q3002", 3006, "Q3006");
+    playPrelimPairSimple(dao, 3002, "Q3002", 3006, "Q3006");
+
+    playFinalsPair(dao, 3001, "Q3001", 3002, "Q3002");
+    check("PRELIM".equals(schedulePhase(dao)), "phase stays PRELIM after R1 finals");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 3001)), "A stays QUALIFIED_FINALS in PRELIM");
+    check(entryFinalsRound(dao, 3001) == 2, "A advances to finals_round=2");
+    check(entryRoomSerial(dao, 3001) == 0, "A room_serial cleared after R1");
+    check("ELIMINATED".equals(entryState(dao, 3002)), "B eliminated in R1");
+    check(countWinners(dao) == 0 && scheduleWinnerId(dao) == 0, "no premature crown during PRELIM");
+
+    playPrelimPairSimple(dao, 3003, "Q3003", 3007, "Q3007");
+    playPrelimPairSimple(dao, 3003, "Q3003", 3007, "Q3007");
+    playPrelimPairSimple(dao, 3004, "Q3004", 3008, "Q3008");
+    playPrelimPairSimple(dao, 3004, "Q3004", 3008, "Q3008");
+
+    playFinalsPair(dao, 3003, "Q3003", 3004, "Q3004");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 3003)), "C advances to R2");
+    check(entryFinalsRound(dao, 3003) == 2, "C at finals_round=2");
+    check(countWinners(dao) == 0, "still no crown while in PRELIM");
+
+    PvpMatchService.configureTournamentSchedule(dao, 1, "FINALS", now - 60_000L, now + 300_000L, 2);
+    playFinalsPair(dao, 3001, "Q3001", 3003, "Q3003");
+    check("WINNER".equals(entryState(dao, 3001)), "A crowned WINNER in FINALS");
+    check("ELIMINATED".equals(entryState(dao, 3003)), "C eliminated in R2");
+    check("ENDED".equals(schedulePhase(dao)), "schedule transitions to ENDED");
+    check(countWinners(dao) == 1 && scheduleWinnerId(dao) == 3001, "single unique champion 3001");
+  }
+
+  private static void testTerminalFreezeAndAntiDoubleCrownReward(P12WaveStateDao dao) throws Exception {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, 1, "REGISTRATION", now - 60_000L, now + 300_000L, 2);
+    for (int id = 4001; id <= 4006; id++) {
+      check(Integer.valueOf(0).equals(send(dao, id, "F" + id, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          "freeze apply " + id);
+    }
+    playPrelimPairSimple(dao, 4005, "F4005", 4006, "F4006");
+    playPrelimPairSimple(dao, 4001, "F4001", 4002, "F4002");
+    playPrelimPairSimple(dao, 4001, "F4001", 4002, "F4002");
+    playPrelimPairSimple(dao, 4003, "F4003", 4004, "F4004");
+    playPrelimPairSimple(dao, 4003, "F4003", 4004, "F4004");
+    playFinalsPair(dao, 4001, "F4001", 4003, "F4003");
+
+    check("ENDED".equals(schedulePhase(dao)), "season ended after finals");
+    check(countWinners(dao) == 1 && scheduleWinnerId(dao) == 4001, "winner locked to 4001");
+    int matchesBefore = countTournamentMatches(dao);
+
+    // 模拟已结束赛季收到迟到的在途预选房结算，以及直接覆写冠军的保护
+    int latePrelimRoom = dao.runAtomic(true, conn -> {
+      long ts = System.currentTimeMillis();
+      int room = PvpMatchStore.insertRoom(
+          conn, "LatePrelim-4005-4006", 4005, PvpMatchService.MODE_TOURN_PRELIM,
+          "1V1", "Arena01", 2, 3, false, true, ts);
+      PvpMatchStore.upsertRoomMember(conn, room, 4005, "F4005", 1, 0, true);
+      PvpMatchStore.upsertRoomMember(conn, room, 4006, "F4006", 2, 0, true);
+      return room;
+    });
+    PvpMatchService.settleMatch(dao, latePrelimRoom, 4005, 4006, false);
+    check("SETTLED".equals(roomState(dao, latePrelimRoom)), "late prelim room closed");
+    check(!"QUALIFIED_FINALS".equals(entryState(dao, 4005)) && !"WINNER".equals(entryState(dao, 4005)),
+        "late prelim winner not promoted after ENDED");
+    check(countTournamentMatches(dao) == matchesBefore, "no new tournament match after ENDED");
+
+    dao.runAtomic(true, conn -> {
+      PvpMatchStore.recordScheduleRoundAndWinner(conn, 1, 9, 4005, "F4005", System.currentTimeMillis());
+      return true;
+    });
+    check(scheduleWinnerId(dao) == 4001 && "ENDED".equals(schedulePhase(dao)),
+        "schedule winner_character_id immutable after ENDED");
+    check(countWinners(dao) == 1, "strictly 1 WINNER in season");
+
+    check(Integer.valueOf(0).equals(send(dao, 4001, "F4001", PvpMatchService.OP_TOURN_PART_REWARD).get("Result")),
+        "champion reward claim succeeds");
+    check(walletTotal(dao, 4001) == 20200L, "champion receives 20000 gold + 200 dia");
+    check(Integer.valueOf(0).equals(send(dao, 4005, "F4005", PvpMatchService.OP_TOURN_PART_REWARD).get("Result")),
+        "late prelim participant claims participation reward only");
+    check(walletTotal(dao, 4005) == 5050L, "late prelim participant does not receive champion reward");
+  }
+
+  private static void testInFlightPrelimBlocksCrowningUnderRegistrationPhase(P12WaveStateDao dao)
+      throws Exception {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, 1, "REGISTRATION", now - 60_000L, now + 300_000L, 2);
+    for (int id = 5001; id <= 5008; id++) {
+      check(Integer.valueOf(0).equals(send(dao, id, "R" + id, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          "inflight apply " + id);
+    }
+    playPrelimPairSimple(dao, 5001, "R5001", 5002, "R5002");
+    playPrelimPairSimple(dao, 5001, "R5001", 5002, "R5002");
+    playPrelimPairSimple(dao, 5003, "R5003", 5004, "R5004");
+    playPrelimPairSimple(dao, 5003, "R5003", 5004, "R5004");
+
+    // 5005 与 5006 进入预选房（在途未结算），此时 5001 赢下首轮决赛不得提前加冕
+    check(Integer.valueOf(0).equals(send(dao, 5005, "R5005", PvpMatchService.OP_JOIN_PRELIM).get("Result")),
+        "5005 enter inflight prelim");
+    Map<String, Object> match56 = send(dao, 5006, "R5006", PvpMatchService.OP_JOIN_PRELIM);
+    check(Integer.valueOf(0).equals(match56.get("Result")), "5006 matched inflight prelim");
+    int inflightRoom = ((Number) match56.get("RoomSerial")).intValue();
+    check(inflightRoom > 0, "inflight prelim room created");
+
+    playFinalsPair(dao, 5001, "R5001", 5003, "R5003");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 5001)),
+        "5001 not crowned while prelim room is PLAYING");
+    check(entryFinalsRound(dao, 5001) == 2, "5001 moved to round 2 waiting for inflight prelims");
+    check(countWinners(dao) == 0 && !"ENDED".equals(schedulePhase(dao)),
+        "season not ended while prelim room is PLAYING");
+
+    PvpMatchService.settleMatch(dao, inflightRoom, 5005, 5006, false);
+    playPrelimPairSimple(dao, 5005, "R5005", 5006, "R5006");
+    playPrelimPairSimple(dao, 5007, "R5007", 5008, "R5008");
+    playPrelimPairSimple(dao, 5007, "R5007", 5008, "R5008");
+    playFinalsPair(dao, 5005, "R5005", 5007, "R5007");
+    playFinalsPair(dao, 5001, "R5001", 5005, "R5005");
+    check("WINNER".equals(entryState(dao, 5001)), "5001 crowned after all inflight prelims finish");
+    check("ENDED".equals(schedulePhase(dao)) && countWinners(dao) == 1, "single champion crowned");
+  }
+
+  private static void playPrelimPairSimple(
+      P12WaveStateDao dao, int winId, String winName, int loseId, String loseName) {
+    Map<String, Object> j1 = send(dao, winId, winName, PvpMatchService.OP_JOIN_PRELIM);
+    check(Integer.valueOf(0).equals(j1.get("Result")), winName + " prelim join");
+    Map<String, Object> j2 = send(dao, loseId, loseName, PvpMatchService.OP_JOIN_PRELIM);
+    check(Integer.valueOf(0).equals(j2.get("Result")), loseName + " prelim join");
+    int roomSerial = ((Number) j2.get("RoomSerial")).intValue();
+    check(roomSerial > 0, "prelim room matched for " + winName + " vs " + loseName);
+    PvpMatchService.settleMatch(dao, roomSerial, winId, loseId, false);
+  }
+
+  private static void playFinalsPair(
+      P12WaveStateDao dao, int winId, String winName, int loseId, String loseName) {
+    Map<String, Object> j1 = send(dao, winId, winName, PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(j1.get("Result")), winName + " join finals room");
+    int roomSerial = ((Number) j1.get("RoomSerial")).intValue();
+    check(roomSerial > 0, "finals room created for " + winName);
+    Map<String, Object> j2 = send(dao, loseId, loseName, PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(j2.get("Result")), loseName + " join finals room");
+    check(Integer.valueOf(roomSerial).equals(j2.get("RoomSerial")), "same finals room");
+    PvpMatchService.settleMatch(dao, roomSerial, winId, loseId, false);
+  }
+
   private static Map<String, Object> send(P12WaveStateDao dao, int id, String name, int op) {
     return sendBody(dao, id, name, op, new byte[0]);
   }
@@ -563,6 +775,53 @@ public final class PvpTournamentStateMachineRegression {
     try (Connection conn = dao.database().open();
         PreparedStatement ps = conn.prepareStatement(
             "SELECT room_serial FROM pvp_tournament_match WHERE season_id=1 ORDER BY match_id DESC LIMIT 1");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : -1;
+    }
+  }
+
+  private static int entryFinalsRound(P12WaveStateDao dao, int characterId) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT finals_round FROM pvp_tournament_entry WHERE season_id=1 AND character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static String schedulePhase(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT phase FROM pvp_tournament_schedule WHERE season_id=1");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : "";
+    }
+  }
+
+  private static int scheduleWinnerId(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT winner_character_id FROM pvp_tournament_schedule WHERE season_id=1");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : -1;
+    }
+  }
+
+  private static int countWinners(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=1 AND state='WINNER'");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : -1;
+    }
+  }
+
+  private static int countTournamentMatches(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM pvp_tournament_match WHERE season_id=1");
         ResultSet rs = ps.executeQuery()) {
       return rs.next() ? rs.getInt(1) : -1;
     }

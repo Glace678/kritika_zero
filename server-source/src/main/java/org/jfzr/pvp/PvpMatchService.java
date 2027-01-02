@@ -1635,10 +1635,39 @@ public final class PvpMatchService {
     };
   }
 
+  private static boolean isTournamentTerminal(
+      Connection conn, int seasonId, PvpMatchStore.TournamentSchedule schedule) throws SQLException {
+    if (schedule != null && ("ENDED".equals(schedule.phase())
+        || "CANCELLED".equals(schedule.phase()) || schedule.winnerCharacterId() > 0)) {
+      return true;
+    }
+    return PvpMatchStore.hasTournamentWinner(conn, seasonId);
+  }
+
+  private static boolean canCrownWinner(
+      Connection conn, int seasonId, PvpMatchStore.TournamentSchedule schedule,
+      int remainingFinalists, long now) throws SQLException {
+    if (isTournamentTerminal(conn, seasonId, schedule)) {
+      return false;
+    }
+    if (schedule != null && ("PRELIM".equals(schedule.phase())
+        || (schedule.prelimEndAt() > 0L && now < schedule.prelimEndAt()))) {
+      return false;
+    }
+    if (PvpMatchStore.hasActivePrelimPlayers(conn, seasonId)
+        || PvpMatchStore.hasActivePrelimRooms(conn)) {
+      return false;
+    }
+    return remainingFinalists <= 1 && !PvpMatchStore.hasUnsettledFinalsMatches(conn, seasonId);
+  }
+
   private static void applyPrelimSettlement(
       Connection conn, int seasonId, int winnerId, int loserId, boolean draw, long now)
       throws SQLException {
     PvpMatchStore.TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
+    if (isTournamentTerminal(conn, seasonId, schedule)) {
+      return;
+    }
     int threshold = schedule != null && schedule.qualifyWinThreshold() > 0
         ? schedule.qualifyWinThreshold() : DEFAULT_QUALIFY_WIN_THRESHOLD;
     updatePrelimParticipant(conn, seasonId, winnerId, draw ? 0 : 1, 0, threshold, now);
@@ -1674,6 +1703,10 @@ public final class PvpMatchService {
 
   private static void pairUnpairedFinalists(Connection conn, int seasonId, int round, long now)
       throws SQLException {
+    PvpMatchStore.TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
+    if (isTournamentTerminal(conn, seasonId, schedule)) {
+      return;
+    }
     List<PvpMatchStore.TournamentEntry> unpaired =
         PvpMatchStore.findUnpairedFinalists(conn, seasonId, round);
     int slot = PvpMatchStore.nextTournamentSlotIndex(conn, seasonId, round);
@@ -1754,17 +1787,23 @@ public final class PvpMatchService {
   private static void advanceOrCrownWinner(
       Connection conn, int seasonId, int round, int winnerId, String winnerName, long now)
       throws SQLException {
+    PvpMatchStore.TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
     int remaining = countQualifiedFinalists(conn, seasonId);
-    if (remaining <= 1) {
+    if (canCrownWinner(conn, seasonId, schedule, remaining, now)) {
+      int updated;
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE pvp_tournament_entry SET state='WINNER', finals_rank=1, room_serial=0, "
-              + "updated_at=? WHERE season_id=? AND character_id=?")) {
+              + "updated_at=? WHERE season_id=? AND character_id=? "
+              + "AND NOT EXISTS (SELECT 1 FROM pvp_tournament_entry WHERE season_id=? AND state='WINNER')")) {
         ps.setLong(1, now);
         ps.setInt(2, seasonId);
         ps.setInt(3, winnerId);
-        ps.executeUpdate();
+        ps.setInt(4, seasonId);
+        updated = ps.executeUpdate();
       }
-      PvpMatchStore.recordScheduleRoundAndWinner(conn, seasonId, round, winnerId, winnerName, now);
+      if (updated > 0) {
+        PvpMatchStore.recordScheduleRoundAndWinner(conn, seasonId, round, winnerId, winnerName, now);
+      }
       return;
     }
     int nextRound = round + 1;
