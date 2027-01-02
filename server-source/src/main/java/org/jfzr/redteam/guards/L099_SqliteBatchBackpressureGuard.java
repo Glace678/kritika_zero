@@ -41,8 +41,18 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
       LoggerFactory.getLogger(L099_SqliteBatchBackpressureGuard.class);
   private static final long BACKPRESSURE_SLICE_MS = 20L;
   private static final int SPLIT_TRIGGER_ATTEMPTS = 3;
-  private static final ConcurrentHashMap<Path, SqliteWriteBatchEngine> SHARED_ENGINES =
+  private static final ConcurrentHashMap<Path, SharedEntry> SHARED_ENGINES =
       new ConcurrentHashMap<>();
+
+  private static final class SharedEntry {
+    final SqliteWriteBatchEngine engine;
+    int refCount;
+
+    SharedEntry(SqliteWriteBatchEngine engine) {
+      this.engine = engine;
+      this.refCount = 1;
+    }
+  }
 
   public record Config(
       int queueCapacity,
@@ -230,26 +240,27 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
   public static SqliteWriteBatchEngine sharedEngineFor(
       Database db, int windowMs, int readerCount) throws SQLException {
     Path key = normalizeKey(db);
-    SqliteWriteBatchEngine existing = SHARED_ENGINES.get(key);
-    if (existing != null) {
-      return existing;
-    }
     synchronized (SHARED_ENGINES) {
-      existing = SHARED_ENGINES.get(key);
+      SharedEntry existing = SHARED_ENGINES.get(key);
       if (existing != null) {
-        return existing;
+        existing.refCount++;
+        return existing.engine;
       }
       SqliteWriteBatchEngine created = createEngineOffLoop(db, windowMs, readerCount);
-      SHARED_ENGINES.put(key, created);
+      SHARED_ENGINES.put(key, new SharedEntry(created));
       return created;
     }
   }
 
   public static void releaseSharedEngine(Database db) throws SQLException {
     Path key = normalizeKey(db);
-    SqliteWriteBatchEngine removed;
+    SqliteWriteBatchEngine removed = null;
     synchronized (SHARED_ENGINES) {
-      removed = SHARED_ENGINES.remove(key);
+      SharedEntry entry = SHARED_ENGINES.get(key);
+      if (entry != null && --entry.refCount <= 0) {
+        SHARED_ENGINES.remove(key);
+        removed = entry.engine;
+      }
     }
     if (removed != null) {
       removed.close();
@@ -272,23 +283,64 @@ public final class L099_SqliteBatchBackpressureGuard implements AutoCloseable {
     }
     AtomicReference<SqliteWriteBatchEngine> holder = new AtomicReference<>();
     AtomicReference<Throwable> error = new AtomicReference<>();
-    Thread init = Thread.ofPlatform().name("l099-wal-init").daemon(true).start(() -> {
-      try {
-        holder.set(new SqliteWriteBatchEngine(db, windowMs, readerCount));
-      } catch (Throwable failure) {
-        error.set(failure);
-      }
-    });
-    joinQuietly(init, error);
+    AtomicBoolean abandoned = new AtomicBoolean(false);
+    Thread init =
+        Thread.ofPlatform()
+            .name("l099-wal-init")
+            .daemon(true)
+            .start(() -> runOffLoopInit(db, windowMs, readerCount, holder, error, abandoned));
+    joinQuietly(init, holder, error, abandoned);
     return unwrapInitResult(holder.get(), error.get());
   }
 
-  private static void joinQuietly(Thread init, AtomicReference<Throwable> error) {
+  private static void runOffLoopInit(
+      Database db,
+      int windowMs,
+      int readerCount,
+      AtomicReference<SqliteWriteBatchEngine> holder,
+      AtomicReference<Throwable> error,
+      AtomicBoolean abandoned) {
+    try {
+      if (abandoned.get()) {
+        return;
+      }
+      SqliteWriteBatchEngine created = new SqliteWriteBatchEngine(db, windowMs, readerCount);
+      if (abandoned.get()) {
+        closeEngineQuietly(created);
+        return;
+      }
+      holder.set(created);
+      if (abandoned.get()) {
+        closeEngineQuietly(holder.getAndSet(null));
+      }
+    } catch (Throwable failure) {
+      error.set(failure);
+    }
+  }
+
+  private static void joinQuietly(
+      Thread init,
+      AtomicReference<SqliteWriteBatchEngine> holder,
+      AtomicReference<Throwable> error,
+      AtomicBoolean abandoned) {
     try {
       init.join();
     } catch (InterruptedException interrupted) {
+      abandoned.set(true);
+      closeEngineQuietly(holder.getAndSet(null));
       Thread.currentThread().interrupt();
       error.compareAndSet(null, interrupted);
+    }
+  }
+
+  private static void closeEngineQuietly(SqliteWriteBatchEngine engine) {
+    if (engine == null) {
+      return;
+    }
+    try {
+      engine.close();
+    } catch (Throwable failure) {
+      log.warn("Failed to close abandoned shared SqliteWriteBatchEngine", failure);
     }
   }
 
