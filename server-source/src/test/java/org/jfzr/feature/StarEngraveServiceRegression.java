@@ -734,13 +734,13 @@ public final class StarEngraveServiceRegression {
       check(queryGold(db, CHAR_A) == 20000L, "expired piece mat gold unchanged");
       check(queryRowStack(db, 61001L) == 5, "expired piece mat stack untouched");
 
-      // Add unexpired piece material stack alongside expired stack -> consumes only unexpired stack.
+      // Add permanent piece material stack alongside expired stack -> consumes only permanent stack.
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
-                + "(61003, 1001, 2, 2, 'TEST_STAR_PIECE_MAT', 4, 0, datetime('now', '+1 day'))");
+                + "(61003, 1001, 2, 2, 'TEST_STAR_PIECE_MAT', 4, 0, NULL)");
       }
       for (int slot = 0; slot < 2; slot++) {
         Map<String, Object> ok = new LinkedHashMap<>();
@@ -766,13 +766,13 @@ public final class StarEngraveServiceRegression {
       check(queryGold(db, CHAR_A) == goldBeforeUp, "expired levelUp mat gold unchanged");
       check(queryRowStack(db, 61002L) == 5, "expired levelUp mat stack untouched");
 
-      // Add unexpired levelUp mat alongside expired stack -> succeeds and leaves expired untouched.
+      // Add permanent levelUp mat alongside expired stack -> succeeds and leaves expired untouched.
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(
             "INSERT INTO character_inventory "
                 + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
-                + "(61004, 1001, 2, 3, 'TEST_STAR_UP_MAT', 4, 0, datetime('now', '+1 day'))");
+                + "(61004, 1001, 2, 3, 'TEST_STAR_UP_MAT', 4, 0, NULL)");
       }
       Map<String, Object> validUp = new LinkedHashMap<>();
       StarEngraveService.levelUp(

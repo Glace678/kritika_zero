@@ -429,12 +429,12 @@ public final class ReforgeDiceRegression {
         check(readRowStack(db, 2001L) == 10, "expired reforge stone stack unchanged");
         check(readReforgeCount(db, 101, 1001L) == 0, "expired reforge stone writes 0 reforge rows");
 
-        // 2. Add unexpired stone stack alongside expired stack -> skips expired and consumes unexpired.
+        // 2. Add permanent stone stack alongside expired stack -> skips expired and consumes permanent.
         try (Connection conn = db.open();
             Statement st = conn.createStatement()) {
           st.execute(
               "INSERT INTO character_inventory VALUES "
-                  + "(2002, 101, 1, 1, 'Mat_Dice_Stone', 5, 0, datetime('now', '+1 day'))");
+                  + "(2002, 101, 1, 1, 'Mat_Dice_Stone', 5, 0, NULL)");
         }
         DecodedReforgeReply mixedOk =
             sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 19, 1001L);
