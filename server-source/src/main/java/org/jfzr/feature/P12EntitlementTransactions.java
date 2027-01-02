@@ -514,7 +514,8 @@ final class P12EntitlementTransactions {
         "entitlement_2184",
         offer);
     List<CashCatalogQueries.IntrusionCandidate> candidates =
-        CashCatalogQueries.listIntrusionCandidates(connection, INTRUSION_CANDIDATE_POOL_LIMIT);
+        CashCatalogQueries.listIntrusionCandidates(
+            connection, buyer.accountId(), buyer.classId(), INTRUSION_CANDIDATE_POOL_LIMIT);
     if (candidates.isEmpty()) {
       throw new BusinessRejectionException("No intrusion shop candidates available");
     }
