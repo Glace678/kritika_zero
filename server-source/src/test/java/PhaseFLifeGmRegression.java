@@ -72,7 +72,7 @@ public final class PhaseFLifeGmRegression {
     Files.writeString(
         sdb.resolve("PlantInfo_CN.xml"),
         """
-        <allm><Objects>
+        <allm><FreeSlotMaxCount value="3"/><Objects>
           <item><Id value="Plant_Low_Herb"/><Grade value="LOW"/></item>
           <item><Id value="Plant_Rare_Orchid"/><Grade value="RARE"/></item>
           <item><Id value="Plant_Drogon_Egg"/></item>

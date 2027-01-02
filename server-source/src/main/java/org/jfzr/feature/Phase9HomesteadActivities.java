@@ -470,12 +470,15 @@ final class Phase9HomesteadActivities {
     }
   }
 
-  private static void validateSlotUnlocked(Connection connection, long owner, int slot)
-      throws SQLException {
+  private static int defaultFreeSlots(Phase9Endgame ctx) {
+    return Math.min(MAX_GARDEN_SLOTS, Math.max(1, Phase9Plants.slotLimits(ctx.root).freeSlots()));
+  }
+
+  private static void validateSlotUnlocked(
+      Connection connection, long owner, int slot, int defaultUnlocked) throws SQLException {
     Integer explicit = queryExplicitUnlockedSlots(connection, owner);
-    if (explicit != null) {
-      Phase9Endgame.require(explicit >= 1 && explicit <= MAX_GARDEN_SLOTS && slot < explicit);
-    }
+    int effective = explicit == null ? defaultUnlocked : explicit;
+    Phase9Endgame.require(effective >= 1 && effective <= MAX_GARDEN_SLOTS && slot < effective);
   }
 
   static boolean isPlantFoodItem(String foodItemId) {
@@ -488,10 +491,11 @@ final class Phase9HomesteadActivities {
   }
 
   static int unlockedSlots(Phase9Endgame ctx) throws Exception {
+    int defaultUnlocked = defaultFreeSlots(ctx);
     return ctx.read(
         connection -> {
           Integer explicit = queryExplicitUnlockedSlots(connection, ctx.who);
-          return explicit == null ? MAX_GARDEN_SLOTS : explicit;
+          return explicit == null ? defaultUnlocked : explicit;
         });
   }
 
@@ -526,8 +530,7 @@ final class Phase9HomesteadActivities {
 
   static int unlockGardenSlot(Phase9Endgame ctx, int slotIndex) throws Exception {
     Phase9Endgame.require(slotIndex >= 0 && slotIndex < MAX_GARDEN_SLOTS);
-    Phase9Plants.GardenSlotLimits limits = Phase9Plants.slotLimits(ctx.root);
-    int defaultBaseline = Math.min(MAX_GARDEN_SLOTS, Math.max(1, limits.freeSlots()));
+    int defaultBaseline = defaultFreeSlots(ctx);
     synchronized (ownerLock(ctx.who)) {
       return ctx.write(
           connection -> {
@@ -555,10 +558,11 @@ final class Phase9HomesteadActivities {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
     Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, id);
     Phase9Endgame.require(spec != null);
+    int defaultUnlocked = defaultFreeSlots(ctx);
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
-            validateSlotUnlocked(connection, ctx.who, slot);
+            validateSlotUnlocked(connection, ctx.who, slot, defaultUnlocked);
             Phase9Endgame.require(
                 exec(
                         connection,
@@ -582,10 +586,11 @@ final class Phase9HomesteadActivities {
     Phase9Endgame.require(
         seedItemId != null
             && (seedItemId.equals(spec.seedItem()) || seedItemId.equals(spec.id())));
+    int defaultUnlocked = defaultFreeSlots(ctx);
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
-            validateSlotUnlocked(connection, ctx.who, slot);
+            validateSlotUnlocked(connection, ctx.who, slot, defaultUnlocked);
             Phase9Endgame.require(
                 HomesteadInventoryBridge.consumeItemById(connection, ctx.who, seedItemId, 1));
             Phase9Endgame.require(
