@@ -67,9 +67,11 @@ public final class RewardInventory {
       throw new IllegalArgumentException("Negative enhance level");
     }
     var reward = readRewardDefinition(connection, item);
-    if (reward.maxPossession() > 0
-        && Math.addExact(totalCount(connection, owner, item), quantity) > reward.maxPossession()) {
-      throw new Full();
+    if (reward.maxPossession() > 0) {
+      long currentTotal = totalCount(connection, owner, item);
+      if (Math.addExact(currentTotal, quantity) > reward.maxPossession()) {
+        throw new PossessionLimitExceeded(item, currentTotal, quantity, reward.maxPossession());
+      }
     }
     int capacity = InventoryCapacityDao.capacity(connection, owner, reward.tab());
     var target = new RewardStackTarget(
@@ -183,39 +185,124 @@ public final class RewardInventory {
   }
 
   public static long totalCount(Connection connection, long owner, String item) throws Exception {
-    long bagTotal = bagTotalCount(connection, owner, item);
-    if (!tableExists(connection, "p8_bank_item")) {
-      return bagTotal;
-    }
-    return Math.addExact(bagTotal, personalBankCount(connection, owner, item));
+    long total = bagTotalCount(connection, owner, item);
+    total = Math.addExact(total, personalBankCount(connection, owner, item));
+    total = Math.addExact(total, accountBankCount(connection, owner, item));
+    total = Math.addExact(total, heldMailAttachmentCount(connection, owner, item));
+    total = Math.addExact(total, activeAuctionListingCount(connection, owner, item));
+    total = Math.addExact(total, heldTradeEscrowCount(connection, owner, item));
+    return total;
   }
 
   private static long bagTotalCount(Connection connection, long owner, String item)
       throws Exception {
-    try (PreparedStatement findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?")) {
-      findCharacterInventory.setLong(1, owner);
-      findCharacterInventory.setString(2, item);
-      try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
-        currentRows.next();
-        return currentRows.getLong(1);
-      }
-    }
+    return sumCount(
+        connection,
+        "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?",
+        owner,
+        item);
   }
 
   private static long personalBankCount(Connection connection, long owner, String item)
       throws Exception {
-    try (PreparedStatement findPersonalBank =
-        connection.prepareStatement(
-            "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE owner_id=? AND category=0 AND item_id=?")) {
-      findPersonalBank.setLong(1, owner);
-      findPersonalBank.setString(2, item);
-      try (ResultSet currentRows = findPersonalBank.executeQuery()) {
-        currentRows.next();
-        return currentRows.getLong(1);
+    if (!hasTableAndColumns(
+        connection, "p8_bank_item", "owner_id", "category", "item_id", "stack_count")) {
+      return 0L;
+    }
+    return sumCount(
+        connection,
+        "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE owner_id=? AND category=0 AND item_id=?",
+        owner,
+        item);
+  }
+
+  private static long accountBankCount(Connection connection, long owner, String item)
+      throws Exception {
+    if (!hasTableAndColumns(
+            connection, "p8_bank_item", "owner_id", "category", "item_id", "stack_count")
+        || !hasTableAndColumns(connection, "game_character", "id", "account_id")) {
+      return 0L;
+    }
+    return sumCount(
+        connection,
+        "SELECT COALESCE(SUM(b.stack_count),0) FROM p8_bank_item b"
+            + " JOIN game_character c ON c.id=? AND b.owner_id=c.account_id"
+            + " WHERE b.category=1 AND b.item_id=?",
+        owner,
+        item);
+  }
+
+  private static long heldMailAttachmentCount(Connection connection, long owner, String item)
+      throws Exception {
+    if (!hasTableAndColumns(
+            connection, "mail_attachments", "mail_id", "item_id", "stack_count", "state")
+        || !hasTableAndColumns(connection, "track2_mail", "id", "owner")) {
+      return 0L;
+    }
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT COALESCE(SUM(a.stack_count),0) FROM mail_attachments a"
+                + " JOIN track2_mail t ON t.id=a.mail_id"
+                + " WHERE t.owner=? AND a.item_id=? AND a.state='HELD'");
+    if (TradeModels.columnExists(connection, "track2_mail", "deleted")) {
+      sql.append(" AND t.deleted=0");
+    }
+    if (TradeModels.columnExists(connection, "track2_mail", "claimed")) {
+      sql.append(" AND t.claimed=0");
+    }
+    return sumCount(connection, sql.toString(), owner, item);
+  }
+
+  private static long activeAuctionListingCount(Connection connection, long owner, String item)
+      throws Exception {
+    if (!hasTableAndColumns(
+        connection, "auction_listings", "seller_id", "item_id", "stack_count", "status")) {
+      return 0L;
+    }
+    return sumCount(
+        connection,
+        "SELECT COALESCE(SUM(stack_count),0) FROM auction_listings"
+            + " WHERE seller_id=? AND item_id=? AND status='ACTIVE'",
+        owner,
+        item);
+  }
+
+  private static long heldTradeEscrowCount(Connection connection, long owner, String item)
+      throws Exception {
+    if (!hasTableAndColumns(
+        connection, "trade_escrow_items", "owner_id", "item_id", "stack_count", "state")) {
+      return 0L;
+    }
+    return sumCount(
+        connection,
+        "SELECT COALESCE(SUM(stack_count),0) FROM trade_escrow_items"
+            + " WHERE owner_id=? AND item_id=? AND state='HELD'",
+        owner,
+        item);
+  }
+
+  private static long sumCount(Connection connection, String sql, long owner, String item)
+      throws Exception {
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      stmt.setString(2, item);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
       }
     }
+  }
+
+  private static boolean hasTableAndColumns(
+      Connection connection, String tableName, String... columns) throws Exception {
+    if (!tableExists(connection, tableName)) {
+      return false;
+    }
+    for (String column : columns) {
+      if (!TradeModels.columnExists(connection, tableName, column)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws Exception {
@@ -274,6 +361,25 @@ public final class RewardInventory {
   public static final class Full extends Exception {
     public Full() {
       super("INVENTORY_SLOTCOUNT_DEFICIENCY");
+    }
+  }
+
+  public static final class PossessionLimitExceeded extends IllegalStateException {
+    public PossessionLimitExceeded() {
+      super("INVENTORY_POSSESSION_LIMIT_EXCEEDED");
+    }
+
+    public PossessionLimitExceeded(
+        String itemId, long currentCount, int quantity, int maxPossession) {
+      super(
+          "INVENTORY_POSSESSION_LIMIT_EXCEEDED: item="
+              + itemId
+              + ", current="
+              + currentCount
+              + ", add="
+              + quantity
+              + ", max="
+              + maxPossession);
     }
   }
 
