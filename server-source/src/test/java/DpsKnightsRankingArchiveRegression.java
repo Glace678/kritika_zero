@@ -211,6 +211,7 @@ public final class DpsKnightsRankingArchiveRegression {
         "archive into CURRENT rejected");
     int archived = RankingPersistenceService.archiveCurrentSeason(dao, "2026-W52");
     check(archived == 45, "archived all 45 CURRENT rows (15+14+3+13), got " + archived);
+    check(countCurrentRows(dao) == 0, "CURRENT rows cleared to 0 after archive");
     int idempotent = RankingPersistenceService.archiveCurrentSeason(dao, "2026-W52");
     check(idempotent == 0, "repeat archiveCurrentSeason is idempotent");
     List<String> seasons = RankingPersistenceService.listArchivedSeasons(dao);
@@ -445,6 +446,17 @@ public final class DpsKnightsRankingArchiveRegression {
 
   private static int elemType16(Object value) {
     return value instanceof ContainerPayload payload ? payload.elemType16() : -1;
+  }
+
+  private static int countCurrentRows(P12WaveStateDao dao) {
+    try (Connection conn = dao.database().open();
+        Statement stmt = conn.createStatement();
+        java.sql.ResultSet rs = stmt.executeQuery(
+            "SELECT COUNT(*) FROM rank_dps_record WHERE season_key='CURRENT'")) {
+      return rs.next() ? rs.getInt(1) : -1;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Failed to count CURRENT rows", failure);
+    }
   }
 
   private static void check(boolean condition, String label) {
