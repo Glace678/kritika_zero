@@ -11,6 +11,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.expansion.l009.L009FriendQuotaAndFrameGuard;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -24,6 +25,9 @@ public final class SocialBody {
   public static final int MAX_ID_UTF8_BYTES = 256;
   public static final int MAX_MEMO_CODE_POINTS = 120;
   public static final int MAX_MEMO_RAW_UNITS = 480;
+  public static final int MAX_ESCAPED_MEMO_CODE_UNITS = 240;
+  public static final int MAX_ESCAPED_MEMO_UTF16_BYTES =
+      2 + (MAX_ESCAPED_MEMO_CODE_UNITS + 1) * 2;
   public static final int MAX_STORED_MEMO_CODE_POINTS = MAX_MEMO_CODE_POINTS * 5;
 
   private final PacketReader reader;
@@ -110,7 +114,9 @@ public final class SocialBody {
     require(raw.length() <= MAX_MEMO_RAW_UNITS, "memo too long");
     require(raw.codePointCount(0, raw.length()) <= MAX_MEMO_CODE_POINTS, "memo too long");
     require(!TextSanitizer.hasDisallowedCodePoint(raw), "invalid memo characters");
-    return escapeMarkup(raw);
+    String escaped = escapeMarkup(raw);
+    return L009FriendQuotaAndFrameGuard.validateMemoByteBudget(
+        escaped, MAX_ESCAPED_MEMO_UTF16_BYTES);
   }
 
   static void validateStoredMemo(String value) {
@@ -119,6 +125,7 @@ public final class SocialBody {
         value.codePointCount(0, value.length()) <= MAX_STORED_MEMO_CODE_POINTS, "memo too long");
     require(!TextSanitizer.hasDisallowedCodePoint(value), "invalid memo characters");
     require(value.indexOf('<') < 0 && value.indexOf('>') < 0, "unescaped memo markup");
+    L009FriendQuotaAndFrameGuard.validateMemoByteBudget(value, MAX_ESCAPED_MEMO_UTF16_BYTES);
   }
 
   private String readText(int maxCodeUnits) {
