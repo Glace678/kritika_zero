@@ -1221,6 +1221,91 @@ public final class PvpMatchService {
     });
   }
 
+  private record ForfeitOutcome(boolean accepted, Set<Integer> countdownRecipients) {}
+
+  static boolean forfeitActiveMatch(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return false;
+    }
+    ForfeitOutcome outcome = dao.runAtomic(true, conn -> forfeitActiveMatchAtomic(conn, characterId));
+    if (!outcome.countdownRecipients().isEmpty()) {
+      broadcastPacketToRecipients(
+          outcome.countdownRecipients(), characterId, PvpWirePayloads.encodeAllCountdownEnd());
+    }
+    return outcome.accepted();
+  }
+
+  private static ForfeitOutcome forfeitActiveMatchAtomic(Connection conn, int characterId)
+      throws SQLException {
+    ensureSchema(conn);
+    int roomSerial = PvpMatchStore.findActiveRoom(conn, characterId);
+    if (roomSerial <= 0) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
+    if (meta == null || !"PLAYING".equals(meta.state())) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    if (PvpMatchStore.findMemberListType(conn, roomSerial, characterId) != 0) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    long now = System.currentTimeMillis();
+    int remainingTeams = PvpMatchStore.countRemainingTeamsExcluding(conn, roomSerial, characterId);
+    if (remainingTeams >= 2) {
+      PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
+      int nextHost = PvpMatchStore.findNextHostInRoom(conn, roomSerial);
+      if (meta.hostId() == characterId && nextHost > 0) {
+        PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
+      }
+      boolean newlyCompleted =
+          PvpMatchStore.recomputeCountdownAfterMemberLeave(conn, roomSerial, characterId, now);
+      Set<Integer> recipients =
+          newlyCompleted ? PvpMatchStore.listRoomRecipientIds(conn, roomSerial) : Set.of();
+      return new ForfeitOutcome(true, recipients);
+    }
+    boolean settled = settleForfeitTeam(conn, roomSerial, meta, characterId, now);
+    return new ForfeitOutcome(settled, Set.of());
+  }
+
+  private static boolean settleForfeitTeam(
+      Connection conn, int roomSerial, PvpMatchStore.RoomMeta meta, int characterId, long now)
+      throws SQLException {
+    int loseTeam = findMemberTeam(conn, roomSerial, characterId);
+    if (loseTeam != 1 && loseTeam != 2) {
+      return false;
+    }
+    int winTeam = loseTeam == 1 ? 2 : 1;
+    List<Integer> winners = PvpMatchStore.listTeamMemberIds(conn, roomSerial, winTeam);
+    if (winners.isEmpty()) {
+      return false;
+    }
+    List<Integer> losers = PvpMatchStore.listTeamMemberIds(conn, roomSerial, loseTeam);
+    boolean tournamentMode = MODE_TOURN_PRELIM.equals(meta.mode())
+        || MODE_TOURN_FINALS.equals(meta.mode());
+    if ((winners.size() > 1 || losers.size() > 1) && !tournamentMode) {
+      recordTeamResult(
+          conn, roomSerial, meta.ranked() && !meta.trial(), winners, losers,
+          winners.getFirst(), characterId, false, now);
+    } else {
+      recordResult(
+          conn, roomSerial, meta.ranked(), winners.getFirst(), characterId, false, now);
+    }
+    return true;
+  }
+
+  private static int findMemberTeam(Connection conn, int roomSerial, int characterId)
+      throws SQLException {
+    String sql = "SELECT team FROM pvp_room_member "
+        + "WHERE room_serial=? AND character_id=? AND list_type=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   public static void leaveRoom(P12WaveStateDao dao, int characterId) {
     if (dao == null || characterId <= 0) {
       return;
