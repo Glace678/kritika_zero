@@ -9,15 +9,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleListBuilder;
-import org.jfzr.protocol.RoleProtocolDefaults;
 
 /**
  * Byte-exact wire codec for L006 tournament and auto-battle channel protocols.
@@ -177,22 +176,59 @@ public final class L006WireCodec {
   // ==================== 0x3D6C PartialListPlayersDynamicInfo ====================
 
   public static Packet encodePartialDynamicAwaiting(
-      P12WaveStateDao stateDao,
-      int characterId,
       String accountId,
       String playerId,
+      Map<String, Object> dynamicInfo,
       boolean isPvpAwaiting) {
-    Map<String, Object> dynamicInfo =
-        stateDao == null
-            ? RoleProtocolDefaults.dynamic()
-            : RoleProtocolDefaults.dynamic(stateDao, characterId);
-    dynamicInfo.put("IsPvpAwaiting", isPvpAwaiting ? 1L : 0L);
+    if (dynamicInfo == null || dynamicInfo.isEmpty()) {
+      throw new IllegalArgumentException("Missing authoritative DynamicInfo snapshot for 0x3D6C");
+    }
+    Map<String, Object> mergedDynamic = new LinkedHashMap<>(dynamicInfo);
+    mergedDynamic.put("IsPvpAwaiting", isPvpAwaiting ? 1L : 0L);
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("AccountId", sanitizeWideString(accountId));
     payload.put("PlayerId", sanitizeWideString(playerId));
-    payload.put("DynamicInfo", dynamicInfo);
+    payload.put("DynamicInfo", mergedDynamic);
     byte[] body = RoleDynamicNativeCodec.encode(payload);
     return new Packet(L006Opcodes.S2C_PARTIAL_LIST_PLAYERS_DYNAMIC_INFO, body);
+  }
+
+  public static Packet encodePartialDynamicAwaiting(
+      RoleBusinessFrames.Snapshot snapshot, boolean isPvpAwaiting) {
+    if (snapshot == null || snapshot.character() == null) {
+      throw new IllegalArgumentException("Missing RoleBusinessFrames.Snapshot for 0x3D6C");
+    }
+    return encodePartialDynamicAwaiting(
+        snapshot.account(), snapshot.character().name(), snapshot.dynamicInfo(), isPvpAwaiting);
+  }
+
+  public static Packet encodePartialDynamicAwaiting(
+      RoleBusinessFrames frames, RoleBusinessFrames.Snapshot snapshot, boolean isPvpAwaiting) {
+    if (frames == null || snapshot == null) {
+      throw new IllegalArgumentException("Missing RoleBusinessFrames or Snapshot for 0x3D6C");
+    }
+    Packet basePacket =
+        frames.byOpcode(snapshot, L006Opcodes.S2C_PARTIAL_LIST_PLAYERS_DYNAMIC_INFO);
+    return encodePartialDynamicAwaiting(basePacket, isPvpAwaiting);
+  }
+
+  @SuppressWarnings("unchecked")
+  public static Packet encodePartialDynamicAwaiting(
+      Packet baseDynamicPacket, boolean isPvpAwaiting) {
+    if (baseDynamicPacket == null
+        || baseDynamicPacket.opcode() != L006Opcodes.S2C_PARTIAL_LIST_PLAYERS_DYNAMIC_INFO) {
+      throw new IllegalArgumentException("Expected 0x3D6C base packet for DynamicInfo overlay");
+    }
+    NativeWireCodec.Decoded decoded = RoleDynamicNativeCodec.decode(requireBody(baseDynamicPacket.body()));
+    Map<String, Object> values = decoded.values();
+    Object dynamicObj = values.get("DynamicInfo");
+    if (!(dynamicObj instanceof Map<?, ?> rawDynamic) || rawDynamic.isEmpty()) {
+      throw new IllegalArgumentException("Missing DynamicInfo struct in base 0x3D6C packet");
+    }
+    String accountId = String.valueOf(values.getOrDefault("AccountId", ""));
+    String playerId = String.valueOf(values.getOrDefault("PlayerId", ""));
+    return encodePartialDynamicAwaiting(
+        accountId, playerId, (Map<String, Object>) rawDynamic, isPvpAwaiting);
   }
 
   @SuppressWarnings("unchecked")

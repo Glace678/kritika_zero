@@ -21,6 +21,7 @@ import org.jfzr.expansion.l006.L006WireCodec.SetPvpAwaitingRequest;
 import org.jfzr.expansion.l006.L006WireCodec.TournamentCancelRequest;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -49,10 +50,22 @@ public final class L006PacketDispatcher {
       return false;
     }
     return dispatch(
-        context.database(),
+        context,
         clientSession,
         packet,
         reply -> context.sendPacket(clientSession, reply));
+  }
+
+  public static boolean dispatch(
+      GameContext context, Session clientSession, Packet packet, Consumer<Packet> replySink) {
+    if (context == null || clientSession == null || packet == null) {
+      return false;
+    }
+    if (!supports(packet.opcode())) {
+      return false;
+    }
+    return dispatchInternal(
+        context, new P12WaveStateDao(context.database()), clientSession, packet, replySink);
   }
 
   public static boolean dispatch(
@@ -63,10 +76,19 @@ public final class L006PacketDispatcher {
     if (!supports(packet.opcode())) {
       return false;
     }
-    return dispatch(new P12WaveStateDao(database), clientSession, packet, replySink);
+    return dispatchInternal(null, new P12WaveStateDao(database), clientSession, packet, replySink);
   }
 
   public static boolean dispatch(
+      P12WaveStateDao stateDao,
+      Session clientSession,
+      Packet packet,
+      Consumer<Packet> replySink) {
+    return dispatchInternal(null, stateDao, clientSession, packet, replySink);
+  }
+
+  private static boolean dispatchInternal(
+      GameContext context,
       P12WaveStateDao stateDao,
       Session clientSession,
       Packet packet,
@@ -83,15 +105,22 @@ public final class L006PacketDispatcher {
       log.debug("[l006] rejected malformed opcode={} reason={}", packet.opcodeHex(), decoded.error());
       return false;
     }
-    Packet reply = routeDecoded(stateDao, clientSession, packet, decoded.value());
-    if (reply != null && replySink != null) {
+    Packet reply = routeDecoded(context, stateDao, clientSession, packet, decoded.value());
+    if (reply == null) {
+      return false;
+    }
+    if (replySink != null) {
       replySink.accept(reply);
     }
     return true;
   }
 
   private static Packet routeDecoded(
-      P12WaveStateDao stateDao, Session clientSession, Packet packet, Object decodedRequest) {
+      GameContext context,
+      P12WaveStateDao stateDao,
+      Session clientSession,
+      Packet packet,
+      Object decodedRequest) {
     return switch (packet.opcode()) {
       case L006Opcodes.C2S_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS ->
           handleTournamentFinalPlayerIds(stateDao, clientSession, packet);
@@ -101,7 +130,7 @@ public final class L006PacketDispatcher {
           handleTournamentCancel(stateDao, clientSession, (TournamentCancelRequest) decodedRequest);
       case L006Opcodes.C2S_REQUEST_SET_PVP_AWAITING ->
           handleSetPvpAwaiting(
-              stateDao, clientSession, packet, (SetPvpAwaitingRequest) decodedRequest);
+              context, stateDao, clientSession, packet, (SetPvpAwaitingRequest) decodedRequest);
       case L006Opcodes.C2S_GET_AUTO_BATTLE_CHANNEL_LIST ->
           handleAutoBattleChannelList(stateDao);
       default -> null;
@@ -143,20 +172,50 @@ public final class L006PacketDispatcher {
   }
 
   private static Packet handleSetPvpAwaiting(
+      GameContext context,
       P12WaveStateDao stateDao,
       Session clientSession,
       Packet packet,
       SetPvpAwaitingRequest request) {
-    int characterId = Math.max(0, clientSession.characterId());
-    if (characterId > 0) {
-      stateDao.putPreference(characterId, PREF_PVP_AWAITING, request.awaiting() ? "1" : "0");
-      PvpMatchService.handlePacket(
-          stateDao, characterId, clientSession, packet, new LinkedHashMap<>());
+    int characterId = clientSession.characterId();
+    String accountId = clientSession.account();
+    if (context == null || characterId <= 0 || accountId == null || accountId.isBlank()) {
+      log.warn(
+          "[l006] refused 0x6DB9 -> 0x3D6C without authoritative role context: charId={}",
+          characterId);
+      return null;
     }
-    String accountId = clientSession.account() == null ? "" : clientSession.account();
-    String playerId = resolvePlayerName(stateDao, characterId, accountId);
-    return L006WireCodec.encodePartialDynamicAwaiting(
-        stateDao, characterId, accountId, playerId, request.awaiting());
+    CharacterDao.Character character = context.characters().findById(characterId);
+    if (character == null) {
+      log.warn("[l006] refused 0x6DB9 -> 0x3D6C because character is not loaded: charId={}", characterId);
+      return null;
+    }
+    RoleBusinessFrames frames = new RoleBusinessFrames(context);
+    RoleBusinessFrames.Snapshot snapshot = loadAuthoritativeSnapshot(frames, accountId, character, clientSession);
+    if (snapshot == null || snapshot.dynamicInfo() == null || snapshot.dynamicInfo().isEmpty()) {
+      log.warn("[l006] refused 0x6DB9 -> 0x3D6C because real dynamic snapshot is unavailable: charId={}", characterId);
+      return null;
+    }
+    stateDao.putPreference(characterId, PREF_PVP_AWAITING, request.awaiting() ? "1" : "0");
+    PvpMatchService.handlePacket(
+        stateDao, characterId, clientSession, packet, new LinkedHashMap<>());
+    return L006WireCodec.encodePartialDynamicAwaiting(frames, snapshot, request.awaiting());
+  }
+
+  private static RoleBusinessFrames.Snapshot loadAuthoritativeSnapshot(
+      RoleBusinessFrames frames,
+      String accountId,
+      CharacterDao.Character character,
+      Session clientSession) {
+    try {
+      return frames.listSnapshot(accountId, character, clientSession.villageEntry());
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[l006] failed to assemble authoritative RoleBusinessFrames snapshot for charId={}",
+          character.id(),
+          failure);
+      return null;
+    }
   }
 
   private static Packet handleAutoBattleChannelList(P12WaveStateDao stateDao) {
@@ -205,26 +264,6 @@ public final class L006PacketDispatcher {
     } catch (SQLException failure) {
       log.warn("[l006] failed to query tournament cancel phase", failure);
       return false;
-    }
-  }
-
-  private static String resolvePlayerName(
-      P12WaveStateDao stateDao, int characterId, String fallback) {
-    if (characterId <= 0) {
-      return fallback;
-    }
-    try (Connection conn = stateDao.database().open()) {
-      if (!tableExists(conn, "game_character")) {
-        return fallback;
-      }
-      CharacterDao.Character found = new CharacterDao(stateDao.database()).findById(characterId);
-      if (found != null && found.name() != null && !found.name().isBlank()) {
-        return found.name();
-      }
-      return fallback;
-    } catch (SQLException | RuntimeException failure) {
-      log.debug("[l006] character lookup fell back to session account for id={}", characterId);
-      return fallback;
     }
   }
 

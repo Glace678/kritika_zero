@@ -94,12 +94,21 @@ if (L006TournamentArchiveService.queryDisplayChampion(dao.database(), seasonId, 
      - 将 `res.toReplyOverrides()` 写入 `overrides`（含 `Result`、`IsPvpAwaiting`、`SeasonId`）。
      - **仅当 `res.broadcastRequired()` 为 `true` 时**，向同村/相关在线会话下发 `PartialListPlayersDynamicInfo`（携带 `res.toDynamicSyncPayload()` 中的 `IsPvpAwaiting`），彻底消除同态重放与高频刷包广播洪泛。
 
-### 2.2 角色动态态 `IsPvpAwaiting` 登录/进村同步
+### 2.2 角色动态态 `IsPvpAwaiting` 登录/进村与断线重连同步（`RoleSaveProjection` 次日 1 行挂载）
 - **目标文件**：
-  - `server-source/src/main/java/org/jfzr/protocol/RoleDynamicNativeCodec.java`（L189 `IsPvpAwaiting` 字段编码位）
-  - `server-source/src/main/java/org/jfzr/protocol/RoleProtocolDefaults.java`（L148 默认位）
-- **次日接线方式**：
-  - 在角色动态信息装配处（发送 `PartialListPlayersDynamicInfo`，`p12_s2c_catalog.tsv` L11）调用 `L006PvpAwaitingService.isPvpAwaiting(dao, characterId)` 填充 `IsPvpAwaiting`，确保断线重连或服务端重启后客户端显示与持久化状态一致。
+  - `server-source/src/main/java/org/jfzr/protocol/RoleSaveProjection.java`（`dynamicValues` 方法 L147-220，在 L219 `return lookup2;` 之前）
+  - 参考只读对照：`server-source/src/main/java/org/jfzr/protocol/RoleDynamicNativeCodec.java`（L189 `IsPvpAwaiting` 字段编码位）与 `server-source/src/main/java/org/jfzr/protocol/RoleProtocolDefaults.java`（L157 默认位 `0L`）
+- **200 路零冲突写锁说明**：
+  - 本批次**严禁直接修改** `RoleSaveProjection.java`、`RoleProtocolDefaults.java` 等存量共享文件；在线 `0x6DB9` 路径已在 `L006WireCodec` / `L006PacketDispatcher` 独占包内通过 `RoleBusinessFrames` 真实快照叠加 `IsPvpAwaiting`（`1L`/`0L`），彻底消除默认值清屏。
+  - 断线重连 / 切图常规 `0x3D6C` 同步由以下次日 1 行挂载补齐。
+- **次日 1 行挂载方式**（在 `RoleSaveProjection.dynamicValues` L219 `return lookup2;` 之前插入 1 行）：
+  ```java
+  lookup2.put("IsPvpAwaiting", org.jfzr.expansion.l006.L006PvpAwaitingService.isPvpAwaiting(new org.jfzr.data.dao.P12WaveStateDao(this.ctx.database()), (int) inputCharacter.id()) ? 1L : 0L);
+  ```
+- **契约约束**：
+  - **线协议类型严格为 `Long`（`1L` / `0L`）**：严禁写入 `Boolean`，确保与 `RoleDynamicNativeCodec` 的 `bool8` 编码布局 100% 兼容。
+  - **严格只读零副作用**：`L006PvpAwaitingService.isPvpAwaiting(...)` 仅走 `dao.runRead(...)` 只读查询，冷库绝不建表或写入。
+  - **前后端一致**：挂载后，已开启备战态的角色在断线重连或切图触发常规 `0x3D6C` 下发时，`IsPvpAwaiting` 保持持久化值 `1L`，不再被默认表覆写为 `0L`。
 
 ### 2.3 副本进入互斥守卫
 - **目标文件**：`server-source/src/main/java/org/jfzr/handler/StageLifecycleRouter.java`（`onStageEnterMid` L179 / `prepareStageEntry` L431）
@@ -373,6 +382,16 @@ java -Xmx256m \
 ```
 
 > 说明：L006 5 条 C2S 均不在红线表内；前置挂载后，`L006PacketDispatcher` 会在 `P12BinaryWireCodec.supportsC2s` 之前直接完成零异常载荷校验、权威业务处理与逐字节 S2C 回包，未知 opcode 返回 `false` 并保持原链路零副作用。
+
+### 挂载点 3：`server-source/src/main/java/org/jfzr/protocol/RoleSaveProjection.java`（L147-220，`dynamicValues(...)` 末尾 `return lookup2;` 之前）
+
+在 `lookup2.put("MaxVillageDps", identifier);`（L218）之后、`return lookup2;`（L219）之前追加（**重连投影 1 行**）：
+
+```java
+    lookup2.put("IsPvpAwaiting", org.jfzr.expansion.l006.L006PvpAwaitingService.isPvpAwaiting(new org.jfzr.data.dao.P12WaveStateDao(this.ctx.database()), (int) inputCharacter.id()) ? 1L : 0L);
+```
+
+> 说明：严格遵守 200 路零冲突写锁，本批次不直接修改 `RoleSaveProjection.java`；`L006PvpAwaitingService.isPvpAwaiting` 为纯只读查询（零建表、零写盘），写入值必须为 `Long`（`1L`/`0L`），禁止写入 `Boolean`。
 
 ## 3. 协议表补录清单
 
