@@ -49,6 +49,12 @@ public final class SoulInventorySlotSupport {
 
   static void syncMissingSlotsInTxn(Connection connection, long owner) throws SQLException {
     ensureSlotSchema(connection);
+    exec(
+        connection,
+        "DELETE FROM p9_soul_slot WHERE owner=? AND NOT EXISTS ("
+            + "SELECT 1 FROM p9_souls s"
+            + " WHERE s.oid=p9_soul_slot.oid AND s.owner=p9_soul_slot.owner)",
+        owner);
     List<Long> missing = findUntrackedSoulOids(connection, owner);
     if (missing.isEmpty()) {
       return;
@@ -266,10 +272,11 @@ public final class SoulInventorySlotSupport {
     try (Connection connection = db.open()) {
       Map<Integer, Long> out = new TreeMap<>();
       Set<Long> trackedOids = new HashSet<>();
-      if (CardDeckSupport.tableExists(connection, "p9_soul_slot")) {
+      boolean hasSouls = CardDeckSupport.tableExists(connection, "p9_souls");
+      if (hasSouls && CardDeckSupport.tableExists(connection, "p9_soul_slot")) {
         loadTrackedSlots(connection, owner, out, trackedOids);
       }
-      if (CardDeckSupport.tableExists(connection, "p9_souls")) {
+      if (hasSouls) {
         projectUntrackedSouls(connection, owner, out, trackedOids);
       }
       return Collections.unmodifiableMap(out);
@@ -281,7 +288,9 @@ public final class SoulInventorySlotSupport {
       throws SQLException {
     try (PreparedStatement ps =
         connection.prepareStatement(
-            "SELECT slot_index, oid FROM p9_soul_slot WHERE owner=? ORDER BY slot_index")) {
+            "SELECT sl.slot_index, sl.oid FROM p9_soul_slot sl"
+                + " JOIN p9_souls s ON s.oid=sl.oid AND s.owner=sl.owner"
+                + " WHERE sl.owner=? ORDER BY sl.slot_index")) {
       ps.setLong(1, owner);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
