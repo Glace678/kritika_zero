@@ -22,6 +22,8 @@ public final class MatchReplayArchiveService implements AutoCloseable {
 
   private static final int INDEX_TRAILER_HEADER_BYTES = 4;
   private static final int INDEX_ENTRY_BYTES = 24;
+  private static final int PUBLISH_LOCK_STRIPES = 64;
+  private static final Object[] PUBLISH_LOCKS = createPublishLocks();
   private static final String ARCHIVE_SUFFIX = ".kd2";
   private static final Pattern REPLAY_ID_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,96}");
 
@@ -266,17 +268,46 @@ public final class MatchReplayArchiveService implements AutoCloseable {
   }
 
   private Path publishStage() throws IOException {
+    ensurePublishTargetAvailable();
+    try {
+      Files.createLink(destination, stage);
+      Files.deleteIfExists(stage);
+      return destination;
+    } catch (FileAlreadyExistsException e) {
+      throw new IOException("new replay target required", e);
+    } catch (UnsupportedOperationException unsupported) {
+      return publishStageWithLockFallback();
+    }
+  }
+
+  private Path publishStageWithLockFallback() throws IOException {
+    synchronized (publishLockFor(destination)) {
+      ensurePublishTargetAvailable();
+      try {
+        return Files.move(stage, destination);
+      } catch (FileAlreadyExistsException e) {
+        throw new IOException("new replay target required", e);
+      }
+    }
+  }
+
+  private void ensurePublishTargetAvailable() throws IOException {
     if (Files.isSymbolicLink(destination.getParent()) || targetExistsOrSymlink(destination)) {
       throw new IOException("new replay target required");
     }
-    try {
-      return Files.move(stage, destination, StandardCopyOption.ATOMIC_MOVE);
-    } catch (AtomicMoveNotSupportedException e) {
-      if (Files.isSymbolicLink(destination.getParent()) || targetExistsOrSymlink(destination)) {
-        throw new IOException("new replay target required", e);
-      }
-      return Files.move(stage, destination);
+  }
+
+  private static Object[] createPublishLocks() {
+    Object[] locks = new Object[PUBLISH_LOCK_STRIPES];
+    for (int i = 0; i < locks.length; i++) {
+      locks[i] = new Object();
     }
+    return locks;
+  }
+
+  private static Object publishLockFor(Path target) {
+    int stripe = Math.floorMod(target.toAbsolutePath().normalize().hashCode(), PUBLISH_LOCKS.length);
+    return PUBLISH_LOCKS[stripe];
   }
 
   private void abortAfterFailure(Throwable primary) {
