@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.crypto.SboxCryptor;
 import org.jfzr.crypto.SboxCryptorGenerator;
@@ -108,6 +109,8 @@ public final class GameContext implements AutoCloseable {
   private final Set<Integer> unhandledOpcodes = ConcurrentHashMap.newKeySet();
   private static final Set<Integer> OTHER_ACTOR_OPCODES = Set.of(1477);
   private static final String OFFICIAL_ROLE = "\u6d6e\u751f\u5982\u68a6\u5f61";
+  private static final AtomicReference<GameContext> BOUND_CREATE_REPLY_CONTEXT =
+      new AtomicReference<>();
 
   private GameContext(ServerConfig serverConfig, Database inputDatabase) {
     this(serverConfig, inputDatabase, WaveSpawner.prepareResourceRoot(serverConfig.effectiveResourceRoot()));
@@ -152,6 +155,7 @@ public final class GameContext implements AutoCloseable {
       this.features = new FeatureHandler(this);
       players.beginReturneeTracking(serverConfig, inputDatabase);
       log.info("角色资料使用独立编码器与持久化业务数据");
+      BOUND_CREATE_REPLY_CONTEXT.set(this);
       CreateReplyBuilder.bind(this);
     } catch (RuntimeException | Error failure) {
       closeOwnedResources(failure);
@@ -443,6 +447,14 @@ public final class GameContext implements AutoCloseable {
   }
 
   private void closeOwnedResources(Throwable primaryFailure) {
+    runCleanupStep(() -> GuildSync.unregisterContext(this), primaryFailure);
+    runCleanupStep(
+        () -> {
+          if (BOUND_CREATE_REPLY_CONTEXT.compareAndSet(this, null)) {
+            CreateReplyBuilder.bind(null);
+          }
+        },
+        primaryFailure);
     runCleanupStep(() -> this.features.close(), primaryFailure);
     runCleanupStep(() -> players.guides.close(), primaryFailure);
     runCleanupStep(() -> players.closeReturneeTracking(), primaryFailure);
