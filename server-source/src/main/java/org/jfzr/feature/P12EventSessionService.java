@@ -26,6 +26,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L054_CaptchaGateGuard;
 import org.jfzr.session.Session;
 import org.jfzr.progression.social.EventRequests;
 import org.jfzr.social.community.SocialBody;
@@ -314,6 +315,7 @@ public final class P12EventSessionService {
             : new P12WaveStateDao(
                 context.database(), P12WaveRouter.batchEngineFor(context.database()));
     Packet issuePacket = issueCaptchaChallenge(stateDao, characterId);
+    L054_CaptchaGateGuard.onCaptchaIssued(clientSession);
     if (clientSession.channel() != null && clientSession.channel().isActive()) {
       context.sendPacket(clientSession, issuePacket);
     }
@@ -443,12 +445,20 @@ public final class P12EventSessionService {
     if (opcode == OP_LOGOFF && clientSession != null) {
       clientSession.secondPasswordAuthenticated(false);
       clearSecurityKeyboardSeed(clientSession);
+      clearCaptchaState(clientSession.characterId());
     }
     if (characterId <= 0) {
       return;
     }
     if (opcode == OP_VALIDATE_CAPTCHA) {
-      P12SessionCaptchaStore.validate(stateDao, characterId, clientSession, packet, overrides);
+      P12SessionCaptchaStore.ValidationOutcome outcome =
+          P12SessionCaptchaStore.validate(stateDao, characterId, clientSession, packet, overrides);
+      if (outcome == P12SessionCaptchaStore.ValidationOutcome.PASSED) {
+        L054_CaptchaGateGuard.onCaptchaValidated(clientSession);
+      } else if (outcome == P12SessionCaptchaStore.ValidationOutcome.FAILED_MISMATCH) {
+        L054_CaptchaGateGuard.onCaptchaFailed(
+            stateDao == null ? null : stateDao.database(), clientSession);
+      }
       return;
     }
     handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet);

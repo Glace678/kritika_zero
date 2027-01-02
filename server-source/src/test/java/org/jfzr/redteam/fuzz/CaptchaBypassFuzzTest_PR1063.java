@@ -1,7 +1,7 @@
-/* 【模块职责】灰盒实弹靶场与模糊回归测试，复现 L054 基线绕过链并验证 L054_CaptchaGateGuard 100% 阻断与零误杀。
- * 【上游入口与下游输出】构建独立 SQLite + GameContext + GameHandler + Netty EmbeddedChannel，校验业务包走私、切角逃逸、TTL 逃逸与 3 次答错风控。
- * 【线程模型与不变量】所有状态隔离于临时目录与测试时钟；不修改存量主干文件，结束后回收批处理引擎并释放 EmbeddedChannel。
- * 【安全修改指南（供人类与轻量 AI 阅读）】在 L054_CaptchaGateGuard 变更或次日单行接线前后运行本类 main。
+/* 【模块职责】灰盒实弹靶场与模糊回归测试，验证 L054_CaptchaGateGuard 接线至 GameHandler/P12WaveRouter/P12EventSessionService 后的全链路防绕过与零误杀。
+ * 【上游入口与下游输出】构建独立 SQLite + GameContext + GameHandler + Netty EmbeddedChannel，校验业务包走私、切角逃逸、TTL 过期续锁重发、3 次答错风控与登出清理。
+ * 【线程模型与不变量】所有状态隔离于临时目录与测试时钟；结束后回收批处理引擎并释放 EmbeddedChannel。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】在 L054_CaptchaGateGuard、GameHandler 或 P12EventSessionService 变更后运行本类 main。
  */
 
 package org.jfzr.redteam.fuzz;
@@ -35,7 +35,6 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.redteam.guards.L054_CaptchaGateGuard;
 import org.jfzr.redteam.guards.L054_CaptchaGateGuard.Action;
-import org.jfzr.redteam.guards.L054_CaptchaGateGuard.FailureOutcome;
 import org.jfzr.redteam.guards.L054_CaptchaGateGuard.GateDecision;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -172,36 +171,62 @@ public final class CaptchaBypassFuzzTest_PR1063 {
           live.characterId(ch1);
           check(ctx.sessions().claimAccountOwnership(live) == null, "live claims ownership");
 
-          // === Phase 1: Baseline exposure verification on unpatched trunk ===
+          // === Phase 1: FairPlay risk trigger auto-registers L054 account-level pending state ===
           FairPlayReportBridge.recordGeometryViolation(ctx.database(), live);
-          check(FairPlayReportBridge.isHighRisk(live), "baseline: FairPlay marks highRisk");
-          check(P12EventSessionService.hasPendingCaptcha(ch1), "baseline: ch1 pending captcha");
+          check(FairPlayReportBridge.isHighRisk(live), "wired: FairPlay marks highRisk");
+          check(P12EventSessionService.hasPendingCaptcha(ch1), "wired: ch1 pending captcha");
+          check(L054_CaptchaGateGuard.isPending(live), "wired: L054 guard pending auto-registered");
+          check(
+              L054_CaptchaGateGuard.isPendingAccount(accId),
+              "wired: L054 guard tracks accountId pending state");
           Packet pushed = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
           check(
               pushed.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA,
-              "baseline: server pushes S2C 0x8A67");
+              "wired: server pushes S2C 0x8A67");
           String pushedKey =
               String.valueOf(
                   P12BinaryWireCodec.decodeS2c(
                           P12EventSessionService.OP_ISSUE_CAPTCHA, pushed.body())
                       .get("Key"));
-          check(!pushedKey.isEmpty(), "baseline: pushed captcha key non-empty");
+          check(!pushedKey.isEmpty(), "wired: pushed captcha key non-empty");
 
-          // Baseline smuggle proof: unguarded GameHandler still processes business packet 0x841D.
+          // === Phase 2: Live GameHandler & P12WaveRouter.tryHandle block business smuggling ===
           handler.onPacket(
               live,
               new Packet(
                   OP_SMUGGLE_SEC_KB, wrapNativeEnvelope(OP_SMUGGLE_SEC_KB, new byte[0])));
-          Packet smuggledSecKb = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
-          check(smuggledSecKb != null, "baseline exposure: unguarded 0x841D smuggled reply");
-
-          // Baseline character-switch escape proof: ch2 hasPendingCaptcha == false.
           check(
-              !P12EventSessionService.hasPendingCaptcha(ch2),
-              "baseline exposure: ch2 escapes character-keyed pending state");
+              channel.readOutbound() == null,
+              "wired GameHandler blocks 0x841D (SecurityKeyboard) smuggling");
 
-          // === Phase 2: Capsule-protected 100% business packet smuggling block ===
-          L054_CaptchaGateGuard.onCaptchaIssued(live);
+          handler.onPacket(
+              live,
+              new Packet(
+                  OP_SMUGGLE_RAID_LIST, wrapNativeEnvelope(OP_SMUGGLE_RAID_LIST, new byte[0])));
+          check(
+              channel.readOutbound() == null,
+              "wired GameHandler blocks 0xA177 (RaidList) smuggling");
+
+          handler.onPacket(
+              live,
+              new Packet(
+                  OP_SMUGGLE_HUD,
+                  wrapNativeEnvelope(OP_SMUGGLE_HUD, new byte[] {1, 2, 3, 4})));
+          check(
+              channel.readOutbound() == null,
+              "wired GameHandler blocks 0xDEDD (HUD) smuggling");
+
+          boolean waveBlocked =
+              P12WaveRouter.tryHandle(
+                  ctx,
+                  live,
+                  new Packet(
+                      OP_SMUGGLE_SEC_KB, wrapNativeEnvelope(OP_SMUGGLE_SEC_KB, new byte[0])));
+          check(waveBlocked, "wired P12WaveRouter.tryHandle intercepts 0x841D while pending");
+          check(
+              channel.readOutbound() == null,
+              "wired P12WaveRouter.tryHandle emits no reply when blocking 0x841D");
+
           List<Packet> guardedSink = new ArrayList<>();
           int raidReplies =
               guardedDispatch(db, live, OP_SMUGGLE_RAID_LIST, new byte[0], guardedSink);
@@ -246,41 +271,65 @@ public final class CaptchaBypassFuzzTest_PR1063 {
           check(
               !L054_CaptchaGateGuard.blockIfPending(live, L054_CaptchaGateGuard.OP_SHUTDOWN),
               "whitelist allows 0xE349 ShutDown");
+          handler.onPacket(
+              live,
+              new Packet(
+                  L054_CaptchaGateGuard.OP_REQUEST_SERVER_TIME, new byte[0]));
+          Packet clockReply = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
+          check(clockReply != null, "live GameHandler allows whitelisted 0xAA5B RequestServerTime");
 
-          // === Phase 3: Same-account character-switch escape blocked ===
+          // === Phase 3: Same-account character-switch escape blocked live ===
           live.characterId(ch2);
-          check(L054_CaptchaGateGuard.isPending(live), "capsule keeps ch2 pending on same account");
+          check(L054_CaptchaGateGuard.isPending(live), "wired: ch2 inherits account pending state");
+          handler.onPacket(
+              live,
+              new Packet(
+                  OP_SMUGGLE_SEC_KB, wrapNativeEnvelope(OP_SMUGGLE_SEC_KB, new byte[0])));
+          check(
+              channel.readOutbound() == null,
+              "wired GameHandler blocks ch2 0x841D after character switch");
+          check(
+              P12WaveRouter.tryHandle(
+                  ctx,
+                  live,
+                  new Packet(
+                      OP_SMUGGLE_SEC_KB, wrapNativeEnvelope(OP_SMUGGLE_SEC_KB, new byte[0]))),
+              "wired P12WaveRouter.tryHandle intercepts ch2 0x841D");
+          check(
+              channel.readOutbound() == null,
+              "wired P12WaveRouter.tryHandle emits no reply for ch2 0x841D");
           check(
               L054_CaptchaGateGuard.blockIfPending(live, OP_SMUGGLE_RAID_LIST),
               "ch2 blocked for 0xA177");
-          check(
-              L054_CaptchaGateGuard.blockIfPending(live, OP_SMUGGLE_SEC_KB),
-              "ch2 blocked for 0x841D");
           check(
               L054_CaptchaGateGuard.blockIfPending(live, OP_SMUGGLE_ECONOMY),
               "ch2 blocked for 0xD247");
           live.characterId(ch1);
 
-          // === Phase 4: 5-minute TTL escape blocked ===
+          // === Phase 4: 5-minute TTL expiry blocked live & auto-reissues S2C 0x8A67 ===
           fakeNow.addAndGet(L054_CaptchaGateGuard.DEFAULT_CHALLENGE_TTL_MS + 1_000L);
           check(
               !P12EventSessionService.hasPendingCaptcha(ch1),
-              "baseline exposure: P12SessionCaptchaStore TTL auto-clears pending");
-          GateDecision ttlDecision = L054_CaptchaGateGuard.evaluate(live, OP_SMUGGLE_ECONOMY);
-          check(!ttlDecision.allowed(), "capsule blocks 0xD247 after 5m TTL");
-          check(
-              ttlDecision.action() == Action.BLOCK_EXPIRED_REISSUE_REQUIRED,
-              "capsule marks expired high-risk session as BLOCK_EXPIRED_REISSUE_REQUIRED");
-          check(ttlDecision.reissueChallenge(), "capsule requests challenge reissue on TTL expiry");
-
-          // Re-issue challenge in P12 store for Phase 5 & 6.
-          P12EventSessionService.issueCaptchaChallenge(ctx, live);
+              "P12 local challenge expired after 5m TTL");
+          handler.onPacket(
+              live,
+              new Packet(
+                  OP_SMUGGLE_SEC_KB, wrapNativeEnvelope(OP_SMUGGLE_SEC_KB, new byte[0])));
           Packet reissued = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
           check(
               reissued.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA,
-              "reissued challenge emits S2C 0x8A67");
+              "wired GameHandler blocks expired 0x841D and auto-reissues S2C 0x8A67");
+          check(
+              channel.readOutbound() == null,
+              "wired GameHandler emits only 0x8A67 reissue, no 0x841D reply");
+          check(
+              L054_CaptchaGateGuard.reissueCount(live) == 1,
+              "L054 reissueCount incremented to 1 on live TTL expiry");
+          check(
+              P12EventSessionService.hasPendingCaptcha(ch1),
+              "auto-reissue restores P12 local pending challenge");
 
-          // === Phase 5: 3 consecutive wrong answers trigger cooldown + FairPlay observation ===
+          // === Phase 5: 3 consecutive wrong 0xABA7 answers auto-trigger cooldown + FairPlay ===
           long obsBefore = SessionObservations.revision(db);
           byte[] wrongBody =
               wrapNativeEnvelope(
@@ -300,24 +349,29 @@ public final class CaptchaBypassFuzzTest_PR1063 {
                     P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
                     valReply.body());
             latestKey = String.valueOf(fields.get("NewCaptchaKey"));
-            if (attempt == 3) {
+            check(
+                L054_CaptchaGateGuard.failCount(live) == attempt,
+                "wired 0xABA7 failure increments L054 failCount to " + attempt);
+            if (attempt < 3) {
+              check(
+                  SessionObservations.revision(db) == obsBefore,
+                  "FairPlay observation not reported before 3rd failure");
+            } else {
               check(
                   ((Number) fields.get("Result")).intValue() == 2,
                   "3rd wrong 0xABA7 enters cooldown Result=2");
-              check(
-                  SessionObservations.revision(db) == obsBefore,
-                  "baseline exposure: P12SessionCaptchaStore 3 fails do not report FairPlay");
-            }
-            FailureOutcome failOut = L054_CaptchaGateGuard.onCaptchaFailed(db, live);
-            if (attempt == 3) {
-              check(failOut.cooldownTriggered(), "capsule triggers cooldown on 3rd failure");
-              check(failOut.riskReported(), "capsule reports FairPlay risk on 3rd failure");
             }
           }
           long obsAfter = SessionObservations.revision(db);
           check(
               obsAfter == obsBefore + 1L,
-              "capsule increments FairPlay SessionObservations on 3rd failure");
+              "wired 3rd failure auto-increments FairPlay SessionObservations");
+          GateDecision cooldownDecision =
+              L054_CaptchaGateGuard.evaluate(live, OP_SMUGGLE_HUD);
+          check(
+              !cooldownDecision.allowed()
+                  && cooldownDecision.action() == Action.BLOCK_COOLDOWN_ACTIVE,
+              "3rd failure activates L054 cooldown gate");
 
           // === Phase 6: Normal player single-shot solve -> immediate full recovery ===
           fakeNow.addAndGet(L054_CaptchaGateGuard.COOLDOWN_MS + 1_000L);
@@ -333,22 +387,40 @@ public final class CaptchaBypassFuzzTest_PR1063 {
                   P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
                   okReply.body());
           check(((Number) okFields.get("Result")).intValue() == 0, "valid captcha passes Result=0");
-          L054_CaptchaGateGuard.onCaptchaValidated(live);
 
-          check(!L054_CaptchaGateGuard.isPending(live), "normal player pending cleared");
+          check(!L054_CaptchaGateGuard.isPending(live), "wired 0xABA7 pass auto-clears pending");
+          check(
+              !L054_CaptchaGateGuard.isPendingAccount(accId),
+              "wired 0xABA7 pass auto-clears account pending");
           check(!FairPlayReportBridge.isHighRisk(live), "normal player highRisk cleared");
+          handler.onPacket(
+              live,
+              new Packet(
+                  OP_SMUGGLE_SEC_KB, wrapNativeEnvelope(OP_SMUGGLE_SEC_KB, new byte[0])));
+          Packet recoveredLiveReply = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
           check(
-              !L054_CaptchaGateGuard.blockIfPending(live, OP_SMUGGLE_RAID_LIST),
-              "normal player 0xA177 restored");
+              recoveredLiveReply != null,
+              "live GameHandler restores 0x841D business reply immediately after solve");
+
+          // === Phase 7: 0x7B9C LogOff clears local cache but preserves account high-risk lock ===
+          FairPlayReportBridge.recordGeometryViolation(ctx.database(), live);
+          Packet secondCaptcha = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
           check(
-              !L054_CaptchaGateGuard.blockIfPending(live, OP_SMUGGLE_SEC_KB),
-              "normal player 0x841D restored");
+              secondCaptcha.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA,
+              "second FairPlay trigger emits S2C 0x8A67");
+          check(P12EventSessionService.hasPendingCaptcha(ch1), "local captcha cache present");
+          check(L054_CaptchaGateGuard.isPendingAccount(accId), "account lock present before LogOff");
+
+          handler.onPacket(live, new Packet(L054_CaptchaGateGuard.OP_LOGOFF, new byte[0]));
+          channel.runPendingTasks();
+          Packet logoffReply = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
+          check(logoffReply.opcode() == 0xD925, "whitelisted 0x7B9C LogOff emits S2C 0xD925");
           check(
-              !L054_CaptchaGateGuard.blockIfPending(live, OP_SMUGGLE_ECONOMY),
-              "normal player 0xD247 restored");
-          int recoveredSecKb =
-              guardedDispatch(db, live, OP_SMUGGLE_SEC_KB, new byte[0], guardedSink);
-          check(recoveredSecKb == 1, "normal player 0x841D emits live reply after solve");
+              !P12EventSessionService.hasPendingCaptcha(ch1),
+              "0x7B9C LogOff & disconnect clear local character captcha cache");
+          check(
+              L054_CaptchaGateGuard.isPendingAccount(accId),
+              "0x7B9C LogOff & disconnect preserve account-level high-risk pending state");
         } finally {
           for (Session s : ctx.sessions().byStage(Stage.GAME)) {
             FairPlayReportBridge.clear(s);
