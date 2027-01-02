@@ -1114,7 +1114,9 @@ public final class LoopG12StageRankingEventRegression {
     dispatchAndDecode(db, host, P12CombatStageService.OP_SELECT_CHAOS_DIFFICULTY, new PacketWriter().u32(4).toByteArray());
     check(dao.loadProgressionLevel(501, "chaos_tower_difficulty", 0) == 4, "valid chaos difficulty persisted");
 
-    // Dice roll range & anti-reroll per round
+    // Dice roll range & anti-reroll per round (requires active combat dungeon)
+    host.currentStage("Ep02Stage01");
+    StageLobbyStateStore.observeSession(host);
     Map<String, Object> roll1 = dispatchAndDecode(
         db, host, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(900).toByteArray());
     int rolledVal = asInt(roll1, "RandomNumber");
@@ -1123,6 +1125,7 @@ public final class LoopG12StageRankingEventRegression {
         db, host, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(900).toByteArray());
     check(asInt(rollDup, "Result") == 1 && asInt(rollDup, "RandomNumber") == rolledVal,
         "duplicate round dice roll rejected with original value");
+    host.currentStage(null);
 
     // Village DPS monotonic persistence & boundary guards
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u32(123).toByteArray());
@@ -1363,7 +1366,9 @@ public final class LoopG12StageRankingEventRegression {
     check("".equals(dao.getPreference(601, "last_dice_roll", "")),
         "rejected roundId<=0 does not write last_dice_roll");
 
-    // Valid roundId > 0 succeeds once, then duplicate returns original roll with Result=1
+    // Valid roundId > 0 in combat dungeon succeeds once, then duplicate returns original roll with Result=1
+    diceHero.currentStage("Ep02Stage01");
+    StageLobbyStateStore.observeSession(diceHero);
     Map<String, Object> validRoll = dispatchAndDecode(
         db, diceHero, P12CombatStageService.OP_ROLL_DICE, new PacketWriter().u32(1001).toByteArray());
     int rolled = asInt(validRoll, "RandomNumber");
@@ -1548,11 +1553,11 @@ public final class LoopG12StageRankingEventRegression {
         && dao.loadProgressionLevel(601, "selected_role_type", 0) == 0,
         "0x749E rejects empty and roleType <= 0");
 
-    Map<String, Object> okRole2 = dispatchAndDecode(
+    Map<String, Object> noStageRole2 = dispatchAndDecode(
         db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(2).toByteArray());
-    check(asInt(okRole2, "Result") == 0 && asInt(okRole2, "RoleType") == 2
-        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 2,
-        "0x749E accepts valid roleType=2");
+    check(asInt(noStageRole2, "Result") == 1 && asInt(noStageRole2, "RoleType") == 0
+        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 0,
+        "0x749E rejected without selected combat stage");
 
     // 0x23BE uses independent teleport_guide_popups; 0xBDD4 rejected without stage context
     Map<String, Object> guidePopup =
@@ -1568,10 +1573,16 @@ public final class LoopG12StageRankingEventRegression {
         && dao.loadProgressionLevel(601, "stage_rechallenges", 0) == 0,
         "0xBDD4 rejected without stage context");
 
-    // Select stage -> 0x1825, 0x2A96, 0x1B9D lock/unlock, 0x749E lock guard, 0xBDD4
+    // Select stage -> 0x749E, 0x1825, 0x2A96, 0x1B9D lock/unlock, 0x749E lock guard, 0xBDD4
     byte[] stageSel = new PacketWriter().bytes(RoleListBuilder.wstr("Ep03Stage02")).u32(4).toByteArray();
     check(asInt(dispatchAndDecode(db, hero, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel), "Result") == 0,
         "select Ep03Stage02");
+
+    Map<String, Object> okRole2 = dispatchAndDecode(
+        db, hero, P12CombatStageService.OP_REQUEST_ROLE_SELECT, new PacketWriter().u32(2).toByteArray());
+    check(asInt(okRole2, "Result") == 0 && asInt(okRole2, "RoleType") == 2
+        && dao.loadProgressionLevel(601, "selected_role_type", 0) == 2,
+        "0x749E accepts valid roleType=2 after stage select");
 
     Map<String, Object> okStart =
         dispatchAndDecode(db, hero, P12CombatStageService.OP_AVAILABLE_START_STAGE, new byte[0]);
