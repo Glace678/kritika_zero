@@ -48,6 +48,8 @@ public final class L099_SqliteRetryTxGuardTest {
       verifyConcurrentBurstZeroDrops(workDir);
       verifyFailFastOnNonLockErrors(workDir);
       verifySchemaOnceAndIdempotentSemantics(workDir);
+      testSchemaCacheNotVisibleBeforeCommit(workDir);
+      testExternalWriteTxnRollbackDoesNotPoisonCache(workDir);
       long[] bench = verify2000LedgerWriteLatency(workDir);
       double improvementPct = (bench[0] - bench[1]) * 100.0 / Math.max(1L, bench[0]);
       System.out.printf(
@@ -329,6 +331,155 @@ public final class L099_SqliteRetryTxGuardTest {
       constraintFailed = L099_SqliteRetryTxGuard.isConstraintViolation(ex);
     }
     check(constraintFailed, "单边不平衡分录必须在提交时被双录外键约束拒绝");
+  }
+
+  private static void testSchemaCacheNotVisibleBeforeCommit(Path workDir) throws Exception {
+    Path dbFile = workDir.resolve("schema-before-commit.db");
+    try (Database db = new Database(dbFile.toString())) {
+      L099_SqliteRetryTxGuard.invalidateLedgerSchemaCache(db);
+      CountDownLatch ddlInstalled = new CountDownLatch(1);
+      CountDownLatch allowCommit = new CountDownLatch(1);
+      ExecutorService pool = Executors.newFixedThreadPool(2);
+      try {
+        Future<Long> firstFuture = pool.submit(
+            () -> runDeferredCommitInstallTx(db, ddlInstalled, allowCommit));
+        check(ddlInstalled.await(5, TimeUnit.SECONDS), "线程 1 未按预期完成建表并挂起提交");
+        check(!L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+            "事务尚未 COMMIT 前不得提前将路径写入 INSTALLED_LEDGER_DBS");
+
+        Future<Long> secondFuture = pool.submit(() -> runConcurrentLedgerInsertTx(db));
+        Thread.sleep(60L);
+        check(!L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+            "线程 1 提交前并发线程不应命中假阳性缓存");
+
+        allowCommit.countDown();
+        long tx1 = firstFuture.get(10, TimeUnit.SECONDS);
+        long tx2 = secondFuture.get(10, TimeUnit.SECONDS);
+        check(tx1 > 0L && tx2 > 0L, "并发建表与写入的两笔事务均应成功提交");
+        check(L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+            "线程 1 COMMIT 后应晋升 INSTALLED_LEDGER_DBS 缓存");
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx") == 2L,
+            "两笔并发账本流水应全部持久化");
+      } finally {
+        allowCommit.countDown();
+        pool.shutdownNow();
+      }
+    }
+  }
+
+  private static long runDeferredCommitInstallTx(
+      Database db, CountDownLatch ddlInstalled, CountDownLatch allowCommit) throws SQLException {
+    return L099_SqliteRetryTxGuard.runWriteWithRetry(
+        db,
+        conn -> {
+          L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db, conn);
+          ddlInstalled.countDown();
+          awaitLatchOrThrow(allowCommit, "等待放行提交时被中断");
+          long now = System.currentTimeMillis();
+          long txId = L099_SqliteRetryTxGuard.insertLedgerTxIdempotent(conn, now, 0x1011, "req-c1");
+          insertBalancedPair(conn, txId, now, 0x1011, 50L, 950L, 1050L);
+          return txId;
+        });
+  }
+
+  private static long runConcurrentLedgerInsertTx(Database db) throws SQLException {
+    RetryPolicy policy = RetryPolicy.bounded(16, 10L, 80L, 8_000L).withPerAttemptBusyTimeoutMs(40);
+    return L099_SqliteRetryTxGuard.runWriteWithRetry(
+        db,
+        conn -> {
+          L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db, conn);
+          long now = System.currentTimeMillis();
+          long txId = L099_SqliteRetryTxGuard.insertLedgerTxIdempotent(conn, now, 0x1012, "req-c2");
+          insertBalancedPair(conn, txId, now, 0x1012, 30L, 920L, 1080L);
+          return txId;
+        },
+        policy);
+  }
+
+  private static void testExternalWriteTxnRollbackDoesNotPoisonCache(Path workDir)
+      throws Exception {
+    Path dbFile = workDir.resolve("external-rollback.db");
+    try (Database db = new Database(dbFile.toString())) {
+      L099_SqliteRetryTxGuard.invalidateLedgerSchemaCache(db);
+      verifyExternalWriteTxnRollbackLeavesCacheUncached(db);
+      verifyJdbcManualTxnRollbackLeavesCacheUncached(db);
+      verifySubsequentManagedWriteRecoversAndCaches(db);
+    }
+    verifyPrewarmAndAutoCommitCachePromotion(workDir);
+  }
+
+  private static void verifyExternalWriteTxnRollbackLeavesCacheUncached(Database db)
+      throws SQLException {
+    try (Connection conn = db.open();
+        WriteTxn tx = new WriteTxn(conn)) {
+      L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db, conn);
+      check(!L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+          "外部 WriteTxn 未提交时不得写入全局 Schema 缓存");
+      tx.rollback();
+    }
+    check(!L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+        "外部 WriteTxn 回滚后全局 Schema 缓存必须保持未命中");
+  }
+
+  private static void verifyJdbcManualTxnRollbackLeavesCacheUncached(Database db)
+      throws SQLException {
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db, conn);
+      check(!L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+          "JDBC setAutoCommit(false) 外部事务未提交时不得写入缓存");
+      conn.rollback();
+    }
+    check(!L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+        "JDBC setAutoCommit(false) 回滚后全局 Schema 缓存必须保持未命中");
+  }
+
+  private static void verifySubsequentManagedWriteRecoversAndCaches(Database db)
+      throws SQLException {
+    AtomicInteger attempts = new AtomicInteger();
+    long txId = L099_SqliteRetryTxGuard.runWriteWithRetry(
+        db,
+        conn -> {
+          attempts.incrementAndGet();
+          L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db, conn);
+          long now = System.currentTimeMillis();
+          long id = L099_SqliteRetryTxGuard.insertLedgerTxIdempotent(conn, now, 0x1013, "req-ext-1");
+          insertBalancedPair(conn, id, now, 0x1013, 25L, 975L, 1025L);
+          return id;
+        });
+    check(txId > 0L, "外部事务回滚后的后续 runWriteWithRetry 应成功落盘");
+    check(attempts.get() == 1, "后续首次托管写入应一次成功，实际尝试次数=" + attempts.get());
+    check(L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+        "后续托管事务提交后应晋升全局 Schema 缓存");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx") == 1L,
+        "后续托管写入流水应持久化 1 条记录");
+  }
+
+  private static void verifyPrewarmAndAutoCommitCachePromotion(Path workDir) throws Exception {
+    Path prewarmDbFile = workDir.resolve("schema-prewarm.db");
+    try (Database db = new Database(prewarmDbFile.toString())) {
+      L099_SqliteRetryTxGuard.invalidateLedgerSchemaCache(db);
+      L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db);
+      check(L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+          "ensureLedgerSchemaOnce(Database) 预热提交后应写入缓存");
+    }
+    Path autoCommitDbFile = workDir.resolve("schema-autocommit.db");
+    try (Database db = new Database(autoCommitDbFile.toString());
+        Connection conn = db.open()) {
+      L099_SqliteRetryTxGuard.invalidateLedgerSchemaCache(db);
+      L099_SqliteRetryTxGuard.ensureLedgerSchemaOnce(db, conn);
+      check(L099_SqliteRetryTxGuard.isLedgerSchemaCached(db),
+          "真实自动提交连接执行 ensureLedgerSchemaOnce 后应立即写入缓存");
+    }
+  }
+
+  private static void awaitLatchOrThrow(CountDownLatch latch, String message) throws SQLException {
+    try {
+      check(latch.await(5, TimeUnit.SECONDS), message);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new SQLException(message, interrupted);
+    }
   }
 
   private static long[] verify2000LedgerWriteLatency(Path workDir) throws Exception {
