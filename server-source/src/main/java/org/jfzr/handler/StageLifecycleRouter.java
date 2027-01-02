@@ -423,8 +423,13 @@ final class StageLifecycleRouter {
     log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
   }
 
-  private static void resetEntryFlags(
-      Session clientSession, StageLicenseDao.Stage currentStage, boolean targetVillage) {
+  private static void resetSessionForStageEntry(
+      Session clientSession,
+      StageLicenseDao.Stage currentStage,
+      StartStagePacket.Result request,
+      boolean tutorialASent,
+      boolean previousVillage,
+      String previousStage) {
     if ("STAGE".equals(currentStage.type())) {
       clientSession.pendingVillageReturn(null);
     }
@@ -435,11 +440,15 @@ final class StageLifecycleRouter {
     clientSession.round1TailSent(false);
     clientSession.postEnterSent(false);
     clientSession.currentStage(currentStage.id());
+    boolean targetVillage = "VILLAGE".equals(currentStage.type());
     clientSession.villageEntry(targetVillage);
     if (targetVillage) {
       clientSession.villageASent(false);
       clientSession.villageCSent(false);
     }
+    clientSession.dungeonDifficulty(request.difficulty());
+    clientSession.nextStageEntry(
+        tutorialASent && !previousVillage && !Objects.equals(previousStage, currentStage.id()));
   }
 
   static boolean prepareStageEntry(
@@ -460,11 +469,8 @@ final class StageLifecycleRouter {
     StageLicenseDao.ReturnPoint returnPoint =
         leavingVillage ? VillageReturnSync.departure(clientSession) : null;
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
-    resetEntryFlags(clientSession, currentStage, targetVillage);
-
-    clientSession.dungeonDifficulty(request.difficulty());
-    clientSession.nextStageEntry(
-        tutorialASent && !previousVillage && !Objects.equals(previousStage, currentStage.id()));
+    resetSessionForStageEntry(
+        clientSession, currentStage, request, tutorialASent, previousVillage, previousStage);
     boolean dungeonReentry =
         !targetVillage && (wasInDungeon || previousDifficulty != request.difficulty());
     if (!entryRecorded
