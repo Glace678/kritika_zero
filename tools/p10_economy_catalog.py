@@ -165,17 +165,27 @@ def read_lua_quotes(executable, root, gear):
 
 
 def recipe_outputs(connection, key):
+    # Identical registered definitions describe one recipe, not a second pile of materials.
+    by_parent = {}
     rows = connection.execute(
         """
-        SELECT o.ItemId,o.QuantityRange FROM ItemDisassemblyInfo i JOIN DisassemblyOutput o
-          ON CAST(o._parent_row_id AS INTEGER)=i.row_id AND o._parent_table='ItemDisassemblyInfo'
-        WHERE i.Id=? ORDER BY CAST(o._ordinal AS INTEGER),o.row_id
-    """,
-        (key,),
-    ).fetchall()
-    if not rows:
+        SELECT i.row_id,o.row_id,o.ItemId,o.QuantityRange
+        FROM ItemDisassemblyInfo i LEFT JOIN DisassemblyOutput o
+          ON i.row_id=o._parent_row_id AND o._parent_row_id=CAST(i.row_id AS TEXT)
+         AND o.src_file=i.src_file AND o._parent_table='ItemDisassemblyInfo'
+        WHERE i.Id=? AND i._parent_table IS NULL
+        ORDER BY i.row_id,CAST(o._ordinal AS INTEGER),o.row_id
+        """, (key,))
+    for parent, row, item, quantity in rows:
+        outputs = by_parent.setdefault(parent, [])
+        if row is not None:
+            outputs.append((item, *int_pair(quantity)))
+    alternatives = {tuple(values) for values in by_parent.values()}
+    if len(alternatives) > 1:
+        raise ValueError(f"Conflicting static salvage recipe definitions for {key}")
+    if not alternatives or () in alternatives:
         raise ValueError(f"No static salvage recipe mapped for {key}")
-    return [(name, *int_pair(quantity)) for name, quantity in rows]
+    return list(alternatives.pop())
 
 
 def assign_salvage(connection, level, quote):

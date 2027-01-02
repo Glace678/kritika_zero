@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP108",
+  "checkpoint": "CP109",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T18:57:37.865011+00:00",
+  "utc": "2027-01-02T19:17:37.921368+00:00",
   "parents": {
-    "kritika_zero": "16b28cfcfc551dd24bda5ebb17dd7bdc4a45fada",
-    "kritika123": "194ae2854ed98d2029eceed5f06e802f592bbb04"
+    "kritika_zero": "c0f5bccd0600dd245b2fb096b56316dba2850e5e",
+    "kritika123": "ee728ed1a940360b0f90708210611f0d3bf837a6"
   },
   "previous_index": {
-    "server_commit": "16b28cfcfc551dd24bda5ebb17dd7bdc4a45fada",
+    "server_commit": "c0f5bccd0600dd245b2fb096b56316dba2850e5e",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "fdd782470a3f87fe274567230740d6cadb753fe12858ef41e4072a653e57ee81"
+    "sha256": "9ac384e37a7e378702044e60e262cda665ce5731d139b9298f548a175a3c13d9"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,12 +19,12 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Check when a normally restored HUD receipt or unrelated source offer must not be replaced or credited. Keep new game-domain tests, real-process RSS, and unverified proposals distinct.",
+  "scope": "Keep recipe outputs tied to their declared parent/source, inspect actual issued formulas separately, and track natural empty and ten-session RSS per arm.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP108 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP109 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "16b28cfcfc551dd24bda5ebb17dd7bdc4a45fada",
+      "source_tree": "c0f5bccd0600dd245b2fb096b56316dba2850e5e",
       "groups": {
         "main": {
           "files": 1997,
@@ -42,11 +42,427 @@
         }
       }
     },
-    "change_since_frozen_CP107": {
+    "change_since_frozen_CP108": {
       "main": 0,
       "test": 0
     },
-    "HUD_output_ownership": {
+    "Static_recipe_and_drop_evidence": {
+      "status": "recorded",
+      "requested": "2027-01-02T18:54:00.508188+00:00",
+      "pairs": [
+        {
+          "side": "A",
+          "round": 1,
+          "result": {
+            "owned_recipe": {
+              "A": [
+                [
+                  "ValidA",
+                  1,
+                  3
+                ],
+                [
+                  "OtherSource",
+                  50,
+                  70
+                ],
+                [
+                  "NotExact",
+                  7,
+                  8
+                ],
+                [
+                  "Nested",
+                  9,
+                  10
+                ]
+              ],
+              "Same": [
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ],
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ]
+              ],
+              "Conflict": [
+                [
+                  "Good",
+                  1,
+                  1
+                ],
+                [
+                  "Other",
+                  2,
+                  2
+                ]
+              ],
+              "Missing": "No static salvage recipe mapped for Missing",
+              "Empty": "No static salvage recipe mapped for Empty",
+              "Valid": [
+                [
+                  "First",
+                  1,
+                  2
+                ],
+                [
+                  "Second",
+                  4,
+                  5
+                ]
+              ]
+            },
+            "owned_rates": {
+              "rules": 15,
+              "missing_amount": 0,
+              "positive_explicit_components": 1
+            },
+            "original_rates": {
+              "rules": 12149,
+              "missing_amount": 11999,
+              "positive_explicit_components": 8
+            },
+            "three_real_sourced_recipes": 3,
+            "complete_ordered_materials_checked": 3
+          }
+        },
+        {
+          "side": "B",
+          "round": 1,
+          "result": {
+            "owned_recipe": {
+              "A": [
+                [
+                  "ValidA",
+                  1,
+                  3
+                ]
+              ],
+              "Same": [
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ]
+              ],
+              "Conflict": "Conflicting static salvage recipe definitions for Conflict",
+              "Missing": "No static salvage recipe mapped for Missing",
+              "Empty": "No static salvage recipe mapped for Empty",
+              "Valid": [
+                [
+                  "First",
+                  1,
+                  2
+                ],
+                [
+                  "Second",
+                  4,
+                  5
+                ]
+              ]
+            },
+            "owned_rates": {
+              "rules": 15,
+              "missing_amount": 0,
+              "positive_explicit_components": 7
+            },
+            "original_rates": {
+              "rules": 12149,
+              "missing_amount": 11999,
+              "positive_explicit_components": 8
+            },
+            "three_real_sourced_recipes": 3,
+            "complete_ordered_materials_checked": 3
+          }
+        },
+        {
+          "side": "B",
+          "round": 2,
+          "result": {
+            "owned_recipe": {
+              "A": [
+                [
+                  "ValidA",
+                  1,
+                  3
+                ]
+              ],
+              "Same": [
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ]
+              ],
+              "Conflict": "Conflicting static salvage recipe definitions for Conflict",
+              "Missing": "No static salvage recipe mapped for Missing",
+              "Empty": "No static salvage recipe mapped for Empty",
+              "Valid": [
+                [
+                  "First",
+                  1,
+                  2
+                ],
+                [
+                  "Second",
+                  4,
+                  5
+                ]
+              ]
+            },
+            "owned_rates": {
+              "rules": 15,
+              "missing_amount": 0,
+              "positive_explicit_components": 7
+            },
+            "original_rates": {
+              "rules": 12149,
+              "missing_amount": 11999,
+              "positive_explicit_components": 8
+            },
+            "three_real_sourced_recipes": 3,
+            "complete_ordered_materials_checked": 3
+          }
+        },
+        {
+          "side": "A",
+          "round": 2,
+          "result": {
+            "owned_recipe": {
+              "A": [
+                [
+                  "ValidA",
+                  1,
+                  3
+                ],
+                [
+                  "OtherSource",
+                  50,
+                  70
+                ],
+                [
+                  "NotExact",
+                  7,
+                  8
+                ],
+                [
+                  "Nested",
+                  9,
+                  10
+                ]
+              ],
+              "Same": [
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ],
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ]
+              ],
+              "Conflict": [
+                [
+                  "Good",
+                  1,
+                  1
+                ],
+                [
+                  "Other",
+                  2,
+                  2
+                ]
+              ],
+              "Missing": "No static salvage recipe mapped for Missing",
+              "Empty": "No static salvage recipe mapped for Empty",
+              "Valid": [
+                [
+                  "First",
+                  1,
+                  2
+                ],
+                [
+                  "Second",
+                  4,
+                  5
+                ]
+              ]
+            },
+            "owned_rates": {
+              "rules": 15,
+              "missing_amount": 0,
+              "positive_explicit_components": 1
+            },
+            "original_rates": {
+              "rules": 12149,
+              "missing_amount": 11999,
+              "positive_explicit_components": 8
+            },
+            "three_real_sourced_recipes": 3,
+            "complete_ordered_materials_checked": 3
+          }
+        },
+        {
+          "side": "A",
+          "round": 3,
+          "result": {
+            "owned_recipe": {
+              "A": [
+                [
+                  "ValidA",
+                  1,
+                  3
+                ],
+                [
+                  "OtherSource",
+                  50,
+                  70
+                ],
+                [
+                  "NotExact",
+                  7,
+                  8
+                ],
+                [
+                  "Nested",
+                  9,
+                  10
+                ]
+              ],
+              "Same": [
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ],
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ]
+              ],
+              "Conflict": [
+                [
+                  "Good",
+                  1,
+                  1
+                ],
+                [
+                  "Other",
+                  2,
+                  2
+                ]
+              ],
+              "Missing": "No static salvage recipe mapped for Missing",
+              "Empty": "No static salvage recipe mapped for Empty",
+              "Valid": [
+                [
+                  "First",
+                  1,
+                  2
+                ],
+                [
+                  "Second",
+                  4,
+                  5
+                ]
+              ]
+            },
+            "owned_rates": {
+              "rules": 15,
+              "missing_amount": 0,
+              "positive_explicit_components": 1
+            },
+            "original_rates": {
+              "rules": 12149,
+              "missing_amount": 11999,
+              "positive_explicit_components": 8
+            },
+            "three_real_sourced_recipes": 3,
+            "complete_ordered_materials_checked": 3
+          }
+        },
+        {
+          "side": "B",
+          "round": 3,
+          "result": {
+            "owned_recipe": {
+              "A": [
+                [
+                  "ValidA",
+                  1,
+                  3
+                ]
+              ],
+              "Same": [
+                [
+                  "SameMaterial",
+                  1,
+                  2
+                ]
+              ],
+              "Conflict": "Conflicting static salvage recipe definitions for Conflict",
+              "Missing": "No static salvage recipe mapped for Missing",
+              "Empty": "No static salvage recipe mapped for Empty",
+              "Valid": [
+                [
+                  "First",
+                  1,
+                  2
+                ],
+                [
+                  "Second",
+                  4,
+                  5
+                ]
+              ]
+            },
+            "owned_rates": {
+              "rules": 15,
+              "missing_amount": 0,
+              "positive_explicit_components": 7
+            },
+            "original_rates": {
+              "rules": 12149,
+              "missing_amount": 11999,
+              "positive_explicit_components": 8
+            },
+            "three_real_sourced_recipes": 3,
+            "complete_ordered_materials_checked": 3
+          }
+        }
+      ],
+      "accepted": true,
+      "scope": "Same exact small SQLite fixture plus installed public client CLI. Three ordered original recipes independently matched to original XML; broader aggregate of static gold fields is not economic CPI, live trades or all 365/730-day simulation.",
+      "began": "2027-01-02T19:09:07.495771+00:00",
+      "files": {
+        "server": {
+          "tools/p10_economy_catalog.py": "17ff2df1b3ecca4a6c42d897ecee507985548d0d162bd76b6eee3b82a2a43ef1"
+        },
+        "client": {
+          "tools/common/p20_economy_sources.py": "efc73973f3e3c99f99a3176f7116bd97222a88bb07b4a8eed9e9139a01e83822"
+        }
+      },
+      "original_xml_sha": "c1678348b50a7ad53faf1cfd69f0945a8fddc08bebd87eb615ddde6a34bd48bc",
+      "actual_counted_source_A": {
+        "rules": 12149,
+        "missing_amount": 11999,
+        "positive_explicit_components": 8
+      },
+      "actual_counted_source_B": {
+        "rules": 12149,
+        "missing_amount": 11999,
+        "positive_explicit_components": 8
+      },
+      "ended": "2027-01-02T19:09:10.390487+00:00"
+    },
+    "CP108_HUD_output_ownership": {
       "scope": "Real Win11 NTFS publication during controlled local restore; downloaded/screenshot data are authored producer doubles, not an Edge screenshot or G54 result. Existing five folder cases and normal output bytes remain required.",
       "began": "2027-01-02T18:31:44.990093+00:00",
       "rounds": [
@@ -683,7 +1099,7 @@
       },
       "ended": "2027-01-02T18:42:00.089039+00:00"
     },
-    "Economic_quotation_substantiation": {
+    "CP108_Economic_quotation_substantiation": {
       "scope": "Competing product rows in an explicitly authored SQLite/XML corpus, and a separately registered actual gold-only original source/SQLite row. No original CPI, Lua import or complete matching of the full quotation matrix claimed.",
       "requested": "2027-01-02T18:37:27.172471+00:00",
       "commands": [
@@ -927,6 +1343,16 @@
         "private_result": null,
         "status": "not in production or in committed test suite until A/B and live build verified"
       },
+      "cp108-stage-map-lifetime": {
+        "plan_sha": "5c78f4fb279270951990abb5be7cd93504362c2448b7489690f64f5020faf757",
+        "private_result": null,
+        "status": "not in production or in committed test suite until A/B and live build verified"
+      },
+      "cp109-title-localization": {
+        "plan_sha": "378e28ce2ef58b37cb4466a0b956ca1f50e433090de9828aa986ca573ae31911",
+        "private_result": null,
+        "status": "not in production or in committed test suite until A/B and live build verified"
+      },
       "cp107-pvp-score-flow": {
         "plan_sha": "eeb300730ce9c2703df7837cffe06363d3294f008aa9325437a713d580cf1e05",
         "private_result": null,
@@ -945,55 +1371,33 @@
     },
     "Fresh_M12_separate_cohort": {
       "latest_small_event": {
-        "number": 174,
-        "utc": "2027-01-02T18:56:55.666463+00:00",
+        "number": 225,
+        "utc": "2027-01-02T19:17:21.381391+00:00",
         "status": "measuring",
-        "trial_count": 2,
-        "pair": 1,
+        "trial_count": 3,
+        "pair": 2,
         "side": "B",
-        "selected": 10,
+        "selected": 9,
         "recorded": {
           "natural_empty": 34,
-          "natural_ten": 34,
-          "retained_samples": 1
+          "natural_ten": 0,
+          "retained_samples": 0
         },
         "ordinary_stop": null,
         "persisted": null,
         "natural_empty": {
           "seconds": 330.0,
           "verified_clock": [],
-          "utc": "2027-01-02T18:40:42.025748+00:00",
-          "rss_bytes": 120823808,
-          "private_bytes": 154664960,
+          "utc": "2027-01-02T19:07:52.616511+00:00",
+          "rss_bytes": 146796544,
+          "private_bytes": 158523392,
           "cpu_s": [
-            9.5,
-            1.703125
+            9.609375,
+            2.171875
           ]
-        },
-        "natural_ten": {
-          "seconds": 330.01499999998487,
-          "verified_clock": [
-            19786359412176602,
-            19786359412178836,
-            10
-          ],
-          "utc": "2027-01-02T18:56:52.183204+00:00",
-          "rss_bytes": 133447680,
-          "private_bytes": 174948352,
-          "cpu_s": [
-            25.765625,
-            3.484375
-          ]
-        },
-        "retained_samples": {
-          "elapsed_s": 2.485000000015134,
-          "live_objects": 852498,
-          "live_bytes": 50769784,
-          "old_generation_KiB_if_supported": null,
-          "heap_summary_sha": "dd47e845e00df3c5ba6fe0f17eca2842e15d3a04bc3fc859109b9deb9627197e"
         }
       },
-      "events_indexed": 174,
+      "events_indexed": 225,
       "actual_ten_roles_frozen": {
         "complete": true,
         "scope": "Only fresh synthetic actors through official registration, sign-in, ticket and real create-role entry, separated naturally on loopback. No actual player passwords or edits to rate limits.",
@@ -1016,30 +1420,30 @@
         "updated": "2027-01-02T18:06:05.454512+00:00",
         "end": "2027-01-02T18:07:43.797450+00:00"
       },
-      "last_stable_full_snapshot_file": "cp105-verified-m12/events/arm-00174.json",
+      "last_stable_full_snapshot_file": "cp105-verified-m12/events/arm-00225.json",
       "complete": false
     },
     "Evidence_actual_location_and_sample": {
-      "observed_at": "2027-01-02T18:57:31.559792+00:00",
+      "observed_at": "2027-01-02T19:17:31.088365+00:00",
       "volume_root": "D:/",
       "validation_root": "D:\\KritikaWork\\p23-validation",
-      "available_bytes": 99480834048,
-      "previous_recovery_sha256": "8883df6aca479f21a53c801a38de43a48d53923955864de19edbb9f8bfe27fc0",
+      "available_bytes": 98509205504,
+      "previous_recovery_sha256": "5dfadc2ed6916a792c1b42f6061f012f781e81e8866e35b20344ff22bbf0c92e",
       "targeted_artifact_check_only": {
-        "cp107-economy-publication-selection/decision.json": {
+        "cp108-hud-receipt-ownership/decision.json": {
           "exists": true,
-          "expected": "184e958696f1ccb94d1372df8f8281e66492664c1bb2c855aa0648e0c3c046e4",
-          "observed_sha256": "184e958696f1ccb94d1372df8f8281e66492664c1bb2c855aa0648e0c3c046e4"
+          "expected": "3c2df4de5de79a6122eab0689228bcffeda84c011efc46db9553c1f5b36e62a4",
+          "observed_sha256": "3c2df4de5de79a6122eab0689228bcffeda84c011efc46db9553c1f5b36e62a4"
         },
-        "cp107-economy-safe-publication/decision.json": {
+        "cp108-shop-quote-source/decision.json": {
           "exists": true,
-          "expected": "f8e3f7a3b8cad44a108e8456c55aa1cc52507d4b21b92ea069206f03b767a76f",
-          "observed_sha256": "f8e3f7a3b8cad44a108e8456c55aa1cc52507d4b21b92ea069206f03b767a76f"
+          "expected": "465ab10e7736836569c4823d3d242a8bac22013e713d7777b174478e1e2d08e2",
+          "observed_sha256": "465ab10e7736836569c4823d3d242a8bac22013e713d7777b174478e1e2d08e2"
         },
-        "cp107-enchant-domains/plan.json": {
+        "cp108-owned-fixture-lifetime/plan.json": {
           "exists": true,
-          "expected": "77ce4ecaeece3d01175a5b2c735993c321d9e31bfa74bb92701a180c6290bd97",
-          "observed_sha256": "77ce4ecaeece3d01175a5b2c735993c321d9e31bfa74bb92701a180c6290bd97"
+          "expected": "5fbd69801d18b7a2f6d92e07d3534c62b5ab9f83814cc2715f3befe8e02f0a4c",
+          "observed_sha256": "5fbd69801d18b7a2f6d92e07d3534c62b5ab9f83814cc2715f3befe8e02f0a4c"
         },
         "cp107-pvp-domain-design/plan.json": {
           "exists": true,
@@ -1051,15 +1455,15 @@
           "expected": "9ba108e5f84402fc95d24a6b6f57f22ef294f0d41f959ccc66cba99b45abbd56",
           "observed_sha256": "9ba108e5f84402fc95d24a6b6f57f22ef294f0d41f959ccc66cba99b45abbd56"
         },
-        "D:\\KritikaWork\\p23-validation\\checkpoints\\CP107\\kritika_zero-CP107.bundle": {
+        "D:\\KritikaWork\\p23-validation\\checkpoints\\CP108\\kritika_zero-CP108.bundle": {
           "exists": true,
-          "expected": "75fd3544a25ac24bbd0ef1d693bd650b163fc856c83893e610885fea90eb404a",
-          "observed_sha256": "75fd3544a25ac24bbd0ef1d693bd650b163fc856c83893e610885fea90eb404a"
+          "expected": "551265c2f4758fb7f15d21cdfaf0d1d1ea16d2827cc01786d1d7ef9b02b301d2",
+          "observed_sha256": "551265c2f4758fb7f15d21cdfaf0d1d1ea16d2827cc01786d1d7ef9b02b301d2"
         },
-        "D:\\KritikaWork\\p23-validation\\checkpoints\\CP107\\kritika123-CP107.bundle": {
+        "D:\\KritikaWork\\p23-validation\\checkpoints\\CP108\\kritika123-CP108.bundle": {
           "exists": true,
-          "expected": "8c5f8790c57535be5c524f19f52f24a8dff53305b73aec8c06f07bebde4299cb",
-          "observed_sha256": "8c5f8790c57535be5c524f19f52f24a8dff53305b73aec8c06f07bebde4299cb"
+          "expected": "4fda12a78f7caa3dd8a409b332ff692e15cd432afc148a3cb04ae9ceb210d81d",
+          "observed_sha256": "4fda12a78f7caa3dd8a409b332ff692e15cd432afc148a3cb04ae9ceb210d81d"
         }
       },
       "historical_missing_originals_not_recounted": true,
@@ -1337,25 +1741,25 @@
     },
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
-    "limitations": "Actual file publication and source-offer proof are separate from original G24, M20 and whole-process M12. Natural 331s/10 sessions and separate post-GC are not interchangeable. Private domains and held-file tests are explicitly not deployed until verified.",
+    "limitations": "Recent restore protection, normal recipe parent matching and static drop ratios do not establish original player CPI, M20 or whole-process M12. Natural 331s/10 sessions and separate post-GC are not interchangeable. Private domains and held-file tests are explicitly not deployed until verified.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "16b28cfcfc551dd24bda5ebb17dd7bdc4a45fada",
+          "sha": "c0f5bccd0600dd245b2fb096b56316dba2850e5e",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP107.bundle",
-          "bundle_sha256": "75fd3544a25ac24bbd0ef1d693bd650b163fc856c83893e610885fea90eb404a",
-          "remote_readback_at": "2027-01-02T18:37:50.749448+00:00"
+          "bundle": "kritika_zero-CP108.bundle",
+          "bundle_sha256": "551265c2f4758fb7f15d21cdfaf0d1d1ea16d2827cc01786d1d7ef9b02b301d2",
+          "remote_readback_at": "2027-01-02T18:57:51.653648+00:00"
         },
         "kritika123": {
-          "sha": "194ae2854ed98d2029eceed5f06e802f592bbb04",
+          "sha": "ee728ed1a940360b0f90708210611f0d3bf837a6",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP107.bundle",
-          "bundle_sha256": "8c5f8790c57535be5c524f19f52f24a8dff53305b73aec8c06f07bebde4299cb",
-          "remote_readback_at": "2027-01-02T18:37:57.888113+00:00"
+          "bundle": "kritika123-CP108.bundle",
+          "bundle_sha256": "4fda12a78f7caa3dd8a409b332ff692e15cd432afc148a3cb04ae9ceb210d81d",
+          "remote_readback_at": "2027-01-02T18:57:50.775978+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP108\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP109\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -1431,17 +1835,17 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP107"
+      "last_fully_verified_parent_checkpoint": "CP108"
     }
   },
   "receipts": {
-    "checkpoints/CP107/kritika123-exact-status.json": {
+    "checkpoints/CP108/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "cafdbb4dd13538f01d54c840240f7005a6ddd33d815e4f7968e704fbcd42a9d9"
+      "sha256": "20c2d48e084077bd925cc0d240340adb52f40d0d2594625571d5f6a7d331d4b4"
     },
-    "checkpoints/CP107/kritika_zero-exact-status.json": {
+    "checkpoints/CP108/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "2b7887995af078dede873a85d4e1aec7bef3bedcca8521c7295567fccdc4b39a"
+      "sha256": "3c4f826752470ce163529759539e0a023736a67852ce1331bf08382e90667f3e"
     },
     "cp105-verified-m12/authorization.json": {
       "bytes": 2803,
@@ -2147,9 +2551,213 @@
       "bytes": 1090,
       "sha256": "74df2e6de139b57e2a7ab9a43aba5638033f145fded4e4ea31a7cac244e6dfd3"
     },
-    "cp105-verified-m12/events/arm-00174.json": {
-      "bytes": 25698,
-      "sha256": "6085352e62b8d6471021417c55bf73545abdfe4ca7da4ce90386fa1b6559e014"
+    "cp105-verified-m12/events/00175.json": {
+      "bytes": 1091,
+      "sha256": "7c3683596f467eb4b09808701a1d9de4ed732fa1f36945e2b33b4d2c7ac66356"
+    },
+    "cp105-verified-m12/events/00176.json": {
+      "bytes": 1080,
+      "sha256": "890894f3595db9a1fe068804fe58f508e504e6845a6ffa5dcb427b7da4c84db3"
+    },
+    "cp105-verified-m12/events/00177.json": {
+      "bytes": 1080,
+      "sha256": "66dabb6e79b03dddf65198331c48418503ae927102fa225dc7882d136114012b"
+    },
+    "cp105-verified-m12/events/00178.json": {
+      "bytes": 1077,
+      "sha256": "76cca5fd4f02567c07399d9bb9be071b1ef47ce9eba013ba3242d05694344fd7"
+    },
+    "cp105-verified-m12/events/00179.json": {
+      "bytes": 1075,
+      "sha256": "5c12ab83639599730c2ede9f69b0d230a69050808d4e865a92491c27c549e176"
+    },
+    "cp105-verified-m12/events/00180.json": {
+      "bytes": 293,
+      "sha256": "675435cadf0df99469504c0f737c26b92ecbb53645fb2736171cd87df729ff22"
+    },
+    "cp105-verified-m12/events/00181.json": {
+      "bytes": 293,
+      "sha256": "4a41852223ea242697bb9932c0945d0a2d3ed1698635a7610a2f57d764883a3c"
+    },
+    "cp105-verified-m12/events/00182.json": {
+      "bytes": 521,
+      "sha256": "cb553ab50a64ceb109ff30f1ee7be30a8e49c62dc4f8aa9dc1eae54d6106ca86"
+    },
+    "cp105-verified-m12/events/00183.json": {
+      "bytes": 525,
+      "sha256": "9952f828828cdf565f6671d1b47eb14428039ca1973b1b2152017c6ffb4c259a"
+    },
+    "cp105-verified-m12/events/00184.json": {
+      "bytes": 525,
+      "sha256": "7458b46c6d4a43469eeb26d09e10906945dfd8406c58389bd41a53cd2aace8bd"
+    },
+    "cp105-verified-m12/events/00185.json": {
+      "bytes": 525,
+      "sha256": "b6525526e773eac7dddd3c68f9d038c7ce3ef13c3089c8568e36e00f24a321ad"
+    },
+    "cp105-verified-m12/events/00186.json": {
+      "bytes": 525,
+      "sha256": "fcabb844da39440d582fc833a6cae9b7d14c72f808473d218c689a4f282f7033"
+    },
+    "cp105-verified-m12/events/00187.json": {
+      "bytes": 524,
+      "sha256": "1c54964cfd36af3b3475d0a4d6420304831d05d783e292b40adeec7212e072dd"
+    },
+    "cp105-verified-m12/events/00188.json": {
+      "bytes": 524,
+      "sha256": "69baeb13ab998a82472a0f07e93f0f0fdab30e0d9529d95b3b743bc1f573f2cc"
+    },
+    "cp105-verified-m12/events/00189.json": {
+      "bytes": 524,
+      "sha256": "726f2cd1fef4f317ab08306670282f530666987980cf089afa908164bd63ddd4"
+    },
+    "cp105-verified-m12/events/00190.json": {
+      "bytes": 524,
+      "sha256": "8bd801b84d97116e91f70fe171a523381a72ea9b4709c546c0a3db16d9f26666"
+    },
+    "cp105-verified-m12/events/00191.json": {
+      "bytes": 536,
+      "sha256": "f587383b1b8bf525680a4415b58d228aadc2d97a263d83f517ad5a40c8a1636d"
+    },
+    "cp105-verified-m12/events/00192.json": {
+      "bytes": 524,
+      "sha256": "c624fc7be86a995b6ba87ba44397c7edc575a111d11c63ae32a072663d0115ec"
+    },
+    "cp105-verified-m12/events/00193.json": {
+      "bytes": 525,
+      "sha256": "40659fd8cbc6ed9bf16d8a14705a9249bd1abb97d27121500fcf89c931f08a6f"
+    },
+    "cp105-verified-m12/events/00194.json": {
+      "bytes": 525,
+      "sha256": "d69e2ee8c61582a59febd2c08c5f276adde04e9181e19c3b823d48bf8e4f60cd"
+    },
+    "cp105-verified-m12/events/00195.json": {
+      "bytes": 525,
+      "sha256": "2b5b461498617870021370865104ca0e5677a30acec292bc7d1e414959a165f2"
+    },
+    "cp105-verified-m12/events/00196.json": {
+      "bytes": 525,
+      "sha256": "4d4f3428f53d98be873cb62285620163c40939f0cf41fa3f623ee4a18144166a"
+    },
+    "cp105-verified-m12/events/00197.json": {
+      "bytes": 525,
+      "sha256": "ba99112a379895170d9a4264abfe6929c837646568f86e3a99fa157411a0d8b9"
+    },
+    "cp105-verified-m12/events/00198.json": {
+      "bytes": 523,
+      "sha256": "609ad8d9bbbd1c7516761a7d6be12b3bbfc5077dd70433935d40d2d370a4852b"
+    },
+    "cp105-verified-m12/events/00199.json": {
+      "bytes": 523,
+      "sha256": "f3d5d2276301d0f3c00061454222a77fc8a161a9f381c8e06b96d8558f7b88f9"
+    },
+    "cp105-verified-m12/events/00200.json": {
+      "bytes": 526,
+      "sha256": "62164fba2dae6876aed8d03a0415f394a5672aba4de74e303b5da3282a5a5bce"
+    },
+    "cp105-verified-m12/events/00201.json": {
+      "bytes": 526,
+      "sha256": "c8fb1891c95b82d3d848ac74b3a9a18faddd0c1dd6bef0d6c49b7ec9b11edd65"
+    },
+    "cp105-verified-m12/events/00202.json": {
+      "bytes": 526,
+      "sha256": "24454cd25d79a04b43e7ad95d61c53167c019210bd7ebe0a97c302fbd1c6b389"
+    },
+    "cp105-verified-m12/events/00203.json": {
+      "bytes": 523,
+      "sha256": "99ab0e8401f10a736265fc69d4636f3ebc2cf2983d2894c32e91725121d28c43"
+    },
+    "cp105-verified-m12/events/00204.json": {
+      "bytes": 523,
+      "sha256": "8c9b5ddf5d2a22f2db811d2eaa75627ad3ef810b9332dd50d4d805b6cacbd72b"
+    },
+    "cp105-verified-m12/events/00205.json": {
+      "bytes": 523,
+      "sha256": "226fc5c5f9ae8732bd37deac299b55f01822b0b02d2fa92eea5b5332046d019f"
+    },
+    "cp105-verified-m12/events/00206.json": {
+      "bytes": 526,
+      "sha256": "4e5db2c7062aff78c06d97f3f9dfb3e9579d7d53fce545531620faa7b1c1206f"
+    },
+    "cp105-verified-m12/events/00207.json": {
+      "bytes": 526,
+      "sha256": "2d91d7e24eb0bc29f9517ed246f531162a306c4448373d1cea38c8e663df3c62"
+    },
+    "cp105-verified-m12/events/00208.json": {
+      "bytes": 526,
+      "sha256": "52220046d749fdaba9e6d0c2e647d5f379db144bb5249550ad3d2e4b0259c934"
+    },
+    "cp105-verified-m12/events/00209.json": {
+      "bytes": 525,
+      "sha256": "db8d44b3dc85a53a3578e424c3d2df70015612238a2eb70a9baf830f8277d135"
+    },
+    "cp105-verified-m12/events/00210.json": {
+      "bytes": 525,
+      "sha256": "241b3485b2ff8d770c4a562761e2f7bc03dcceb6702c738c9fade2742171d421"
+    },
+    "cp105-verified-m12/events/00211.json": {
+      "bytes": 525,
+      "sha256": "613751857ca028a20d62be95c38d1aba5a0d0af88dcd99683d3e1aeed327d05e"
+    },
+    "cp105-verified-m12/events/00212.json": {
+      "bytes": 526,
+      "sha256": "4103cba3a508c8159f6cb486d3fb37f2318b293c52c0b5dee79677b1298f730b"
+    },
+    "cp105-verified-m12/events/00213.json": {
+      "bytes": 526,
+      "sha256": "dfff456123cbc6d50b8ca2435959c36032a5721e7ef68ae72ea7b6d37d07c953"
+    },
+    "cp105-verified-m12/events/00214.json": {
+      "bytes": 526,
+      "sha256": "eb862aa2d1520c6ab268d93a05fb03989d57a4db7dda3e40cc090d81a231e9c2"
+    },
+    "cp105-verified-m12/events/00215.json": {
+      "bytes": 527,
+      "sha256": "88ad3daba8b2e26ae489636670110551b241137cbd992a555e002eac7ae6c5f9"
+    },
+    "cp105-verified-m12/events/00216.json": {
+      "bytes": 527,
+      "sha256": "269e0087d3b5ef38061496ff8a1438edc5214f06df60dd7c63a18ef95a143694"
+    },
+    "cp105-verified-m12/events/00217.json": {
+      "bytes": 527,
+      "sha256": "58f96048a659b65c416796c4aa7e2502bdfa382b67d77cb2d387b19d13d6f22a"
+    },
+    "cp105-verified-m12/events/00218.json": {
+      "bytes": 527,
+      "sha256": "b5591aefec10169176b16b104242525221a2e7f964438dab8fcb2f6d0577512f"
+    },
+    "cp105-verified-m12/events/00219.json": {
+      "bytes": 527,
+      "sha256": "7ce19aee29d233fa49da4c9d426f5d13b8f45f6597c3bb73a0dbf3bffccfb3e3"
+    },
+    "cp105-verified-m12/events/00220.json": {
+      "bytes": 527,
+      "sha256": "5fbe45f1e27bd88a5ed42ab59624390a25c89589419f36f1d05e08d95fdd67cc"
+    },
+    "cp105-verified-m12/events/00221.json": {
+      "bytes": 527,
+      "sha256": "5692b480d0b55acefb0cff779c3e0eff289557648c2020a8b881c7f8696a692e"
+    },
+    "cp105-verified-m12/events/00222.json": {
+      "bytes": 527,
+      "sha256": "75cf7311346c963ba32a81780dc1f5f8e5a96957a3decbbf6529d1b1a34770bd"
+    },
+    "cp105-verified-m12/events/00223.json": {
+      "bytes": 527,
+      "sha256": "f98f42179143843210eef79e3e6de9570705935e48daf9963e46053aa4376d47"
+    },
+    "cp105-verified-m12/events/00224.json": {
+      "bytes": 527,
+      "sha256": "f7f2dd60790f7ea73363dfd1a024cfb601a57226dc9caeaa473c33609cc38852"
+    },
+    "cp105-verified-m12/events/00225.json": {
+      "bytes": 527,
+      "sha256": "87fae9de96b2b501aea63c5940e02a59e2d02dc146cb7a3b28e7fffaade8f166"
+    },
+    "cp105-verified-m12/events/arm-00225.json": {
+      "bytes": 13387,
+      "sha256": "fc03f0fa5b396c0640231668600e75cd04c14c66c2d275f6e520a982f37ee0cc"
     },
     "cp107-enchant-domains/plan.json": {
       "bytes": 3672,
@@ -2162,110 +2770,6 @@
     "cp107-pvp-score-flow/plan.json": {
       "bytes": 1760,
       "sha256": "eeb300730ce9c2703df7837cffe06363d3294f008aa9325437a713d580cf1e05"
-    },
-    "cp108-freeze-inputs.json": {
-      "bytes": 48054,
-      "sha256": "b54196bff3ccad62274cb863c37060da62e3fa4a1667db115e6c848be76c0ae2"
-    },
-    "cp108-hud-receipt-ownership/1A.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/1A.stdout": {
-      "bytes": 1581,
-      "sha256": "d6c3253b224be6dad6d39428b1fe46264006ca96a026db9fce6018a64973f97f"
-    },
-    "cp108-hud-receipt-ownership/1B.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/1B.stdout": {
-      "bytes": 1605,
-      "sha256": "8707b89e1c03be00243332b835ec6cb03bcd1a1e24f03665e9f43d3d7f8475c9"
-    },
-    "cp108-hud-receipt-ownership/2A.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/2A.stdout": {
-      "bytes": 1581,
-      "sha256": "d6c3253b224be6dad6d39428b1fe46264006ca96a026db9fce6018a64973f97f"
-    },
-    "cp108-hud-receipt-ownership/2B.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/2B.stdout": {
-      "bytes": 1605,
-      "sha256": "8707b89e1c03be00243332b835ec6cb03bcd1a1e24f03665e9f43d3d7f8475c9"
-    },
-    "cp108-hud-receipt-ownership/3A.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/3A.stdout": {
-      "bytes": 1581,
-      "sha256": "d6c3253b224be6dad6d39428b1fe46264006ca96a026db9fce6018a64973f97f"
-    },
-    "cp108-hud-receipt-ownership/3B.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/3B.stdout": {
-      "bytes": 1605,
-      "sha256": "8707b89e1c03be00243332b835ec6cb03bcd1a1e24f03665e9f43d3d7f8475c9"
-    },
-    "cp108-hud-receipt-ownership/A/tools/common/new_output.py": {
-      "bytes": 883,
-      "sha256": "439761072f096a9a7b1b525489bef0186582724fb38878d7e38c1dc6e2fee469"
-    },
-    "cp108-hud-receipt-ownership/A/tools/p18_perf_browser.py": {
-      "bytes": 11499,
-      "sha256": "232c8215b4814f6780011e0946ab8f90e16879ff859a901b42a1e032717aec23"
-    },
-    "cp108-hud-receipt-ownership/A/tools/tests_p19/telemetry_fixture.py": {
-      "bytes": 13918,
-      "sha256": "456dcfb9a4b10abd2411646f519e3fe1464bc45c0646bebac99ffc5405465483"
-    },
-    "cp108-hud-receipt-ownership/B/tools/common/new_output.py": {
-      "bytes": 1086,
-      "sha256": "e3e72e8793154c84cf70d5c9a4e311976edb03498ddc06094a82831bb923302d"
-    },
-    "cp108-hud-receipt-ownership/B/tools/p18_perf_browser.py": {
-      "bytes": 12034,
-      "sha256": "60ae52bd0d636650af1687551b627120ea878bbde8ef359528f15ea3b1c71621"
-    },
-    "cp108-hud-receipt-ownership/B/tools/tests_p19/telemetry_fixture.py": {
-      "bytes": 13918,
-      "sha256": "456dcfb9a4b10abd2411646f519e3fe1464bc45c0646bebac99ffc5405465483"
-    },
-    "cp108-hud-receipt-ownership/contract.py": {
-      "bytes": 3277,
-      "sha256": "6e332c62b6d9046d2036a62dd0deef3c121e48634f70e553d18af81e62dc3e5e"
-    },
-    "cp108-hud-receipt-ownership/decision.json": {
-      "bytes": 21275,
-      "sha256": "3c2df4de5de79a6122eab0689228bcffeda84c011efc46db9553c1f5b36e62a4"
-    },
-    "cp108-hud-receipt-ownership/live.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp108-hud-receipt-ownership/live.stdout": {
-      "bytes": 1605,
-      "sha256": "8707b89e1c03be00243332b835ec6cb03bcd1a1e24f03665e9f43d3d7f8475c9"
-    },
-    "cp108-hud-receipt-ownership/plan.json": {
-      "bytes": 1056,
-      "sha256": "0f0c5c0c238a22d8d5267dbb9511555ef0db675285db45c96ff508a5d5013240"
-    },
-    "cp108-hud-receipt-ownership/prepare.py": {
-      "bytes": 4004,
-      "sha256": "e746dc745e2cfb18c4fde60d1059f0e0253642283c5df0217029001ec83f74f4"
-    },
-    "cp108-hud-receipt-ownership/verify.py": {
-      "bytes": 3540,
-      "sha256": "8b48955b44bb5480a60ff2835ef55d5eb992d118cd11d40dc2f51d31b343ef05"
     },
     "cp108-owned-fixture-lifetime/A/server-source/src/test/java/org/jfzr/data/dao/MonsterDropConditionRegression.java": {
       "bytes": 16730,
@@ -2331,125 +2835,181 @@
       "bytes": 2883,
       "sha256": "f4a12bfe70c79f7467f0e421ec3df80b758c03935e6a83089bcb24aba72bebce"
     },
-    "cp108-owned-sloc/current.json": {
+    "cp108-stage-map-lifetime/A/server-source/src/main/java/org/jfzr/world/stage/StageGraph.java": {
+      "bytes": 7059,
+      "sha256": "7084444828e163978dc60f7ca83d691d949a80e8fc234415ac8743a030e5b9ac"
+    },
+    "cp108-stage-map-lifetime/B/server-source/src/main/java/org/jfzr/world/stage/StageGraph.java": {
+      "bytes": 7570,
+      "sha256": "8aa947cf3196051c23532028680f5c71f520dbe833bdc6e9da6b6bcdb0b76bc0"
+    },
+    "cp108-stage-map-lifetime/StageMapFootprint.java": {
+      "bytes": 3788,
+      "sha256": "3a4063bca7c90258fe9b42821559c78b6d6135319e3f38e54b0d194db635857d"
+    },
+    "cp108-stage-map-lifetime/plan.json": {
+      "bytes": 851,
+      "sha256": "5c78f4fb279270951990abb5be7cd93504362c2448b7489690f64f5020faf757"
+    },
+    "cp108-stage-map-lifetime/prepare.py": {
+      "bytes": 1923,
+      "sha256": "7c548191f40d680156229ac88b7fe375db7cec467e1532e53a40b85d8bf85124"
+    },
+    "cp108-stage-map-lifetime/verify.py": {
+      "bytes": 4359,
+      "sha256": "cafd907fa380f91f5c9e8725339e80b7348161685e4fcca8c172e013f1254bec"
+    },
+    "cp109-freeze-inputs.json": {
+      "bytes": 30798,
+      "sha256": "d3537434c4b3a0f93816d9e09a4a548fd8182368bef6fe0f0ec97b695102113a"
+    },
+    "cp109-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "8e3303934e5b98e8f6f0c5a1c271ec404bd9c0e3573e8816fad4c2f23690d73c"
+      "sha256": "612690c5b030dfb73d92099389bd911cb9404376568c4a7df40d308005b652df"
     },
-    "cp108-owned-sloc/run.py": {
+    "cp109-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "4fd06cb427683f5c04e74c27984be3d9ce585d3f4c71d01251de556e54c8f2ec"
+      "sha256": "4f8f716e3fd36b8d1a4dd3e5648bf3bb17a89dbed80a1cc068331e75020a4d1b"
     },
-    "cp108-shop-quote-source/1A.stderr": {
+    "cp109-recipe-and-gold/1A.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/1A.stdout": {
-      "bytes": 361,
-      "sha256": "6a8f66feba06184b0aa4660ab3a81215e2d86fad27cadf5c8aa53c453058a79f"
+    "cp109-recipe-and-gold/1A.stdout": {
+      "bytes": 628,
+      "sha256": "a6d734797aae907d6f7cf4e79bb3ce766780e9a9b5bd3bd84651cb52357654ab"
     },
-    "cp108-shop-quote-source/1B.stderr": {
+    "cp109-recipe-and-gold/1B.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/1B.stdout": {
-      "bytes": 358,
-      "sha256": "09f63880cfa955867d70c61788953d79a8b456eb7da0e1785efc2b2e8425817f"
+    "cp109-recipe-and-gold/1B.stdout": {
+      "bytes": 567,
+      "sha256": "c5865b4da19954e3bd8a8c83f86a9c6b51b04cb4ef69bb9443e314e5679dc492"
     },
-    "cp108-shop-quote-source/2A.stderr": {
+    "cp109-recipe-and-gold/2A.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/2A.stdout": {
-      "bytes": 361,
-      "sha256": "6a8f66feba06184b0aa4660ab3a81215e2d86fad27cadf5c8aa53c453058a79f"
+    "cp109-recipe-and-gold/2A.stdout": {
+      "bytes": 628,
+      "sha256": "a6d734797aae907d6f7cf4e79bb3ce766780e9a9b5bd3bd84651cb52357654ab"
     },
-    "cp108-shop-quote-source/2B.stderr": {
+    "cp109-recipe-and-gold/2B.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/2B.stdout": {
-      "bytes": 358,
-      "sha256": "09f63880cfa955867d70c61788953d79a8b456eb7da0e1785efc2b2e8425817f"
+    "cp109-recipe-and-gold/2B.stdout": {
+      "bytes": 567,
+      "sha256": "c5865b4da19954e3bd8a8c83f86a9c6b51b04cb4ef69bb9443e314e5679dc492"
     },
-    "cp108-shop-quote-source/3A.stderr": {
+    "cp109-recipe-and-gold/3A.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/3A.stdout": {
-      "bytes": 361,
-      "sha256": "6a8f66feba06184b0aa4660ab3a81215e2d86fad27cadf5c8aa53c453058a79f"
+    "cp109-recipe-and-gold/3A.stdout": {
+      "bytes": 628,
+      "sha256": "a6d734797aae907d6f7cf4e79bb3ce766780e9a9b5bd3bd84651cb52357654ab"
     },
-    "cp108-shop-quote-source/3B.stderr": {
+    "cp109-recipe-and-gold/3B.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/3B.stdout": {
-      "bytes": 358,
-      "sha256": "09f63880cfa955867d70c61788953d79a8b456eb7da0e1785efc2b2e8425817f"
+    "cp109-recipe-and-gold/3B.stdout": {
+      "bytes": 567,
+      "sha256": "c5865b4da19954e3bd8a8c83f86a9c6b51b04cb4ef69bb9443e314e5679dc492"
     },
-    "cp108-shop-quote-source/A/tools/win22_market_inputs.py": {
-      "bytes": 12571,
-      "sha256": "81efc540aa665187c7b7b88bba995df379cdcb4cf36fb5a7cf76ac744d690bf1"
+    "cp109-recipe-and-gold/A/kritika123/tools/common/p20_economy_sources.py": {
+      "bytes": 8324,
+      "sha256": "3735a797427e9a035824f5a4985ddc8c90bd57864e0aab24b7bf520ce6224a17"
     },
-    "cp108-shop-quote-source/B/tools/win22_market_inputs.py": {
-      "bytes": 13402,
-      "sha256": "476c36ef19b3571804a9f58c50c3c94c5efdd0555409a76b75258f99cbde0512"
+    "cp109-recipe-and-gold/A/kritika_zero/tools/p10_economy_catalog.py": {
+      "bytes": 13028,
+      "sha256": "c9e19ceaa0599b0e0e60e4877d9775277f0daf930579e29a8149df1e5ec42386"
     },
-    "cp108-shop-quote-source/actual-A.stderr": {
+    "cp109-recipe-and-gold/B/kritika123/tools/common/p20_economy_sources.py": {
+      "bytes": 8758,
+      "sha256": "efc73973f3e3c99f99a3176f7116bd97222a88bb07b4a8eed9e9139a01e83822"
+    },
+    "cp109-recipe-and-gold/B/kritika_zero/tools/p10_economy_catalog.py": {
+      "bytes": 13627,
+      "sha256": "17ff2df1b3ecca4a6c42d897ecee507985548d0d162bd76b6eee3b82a2a43ef1"
+    },
+    "cp109-recipe-and-gold/contract.py": {
+      "bytes": 4663,
+      "sha256": "e3d7588fe1d7d4242963d2f6f5bc20f30dea73eec066d6731b8dba0f8a00fa39"
+    },
+    "cp109-recipe-and-gold/decision.json": {
+      "bytes": 9764,
+      "sha256": "ed3d295292c0208fbcc67db084baea438e9c7a21f0d8d441fac657cc7a74de02"
+    },
+    "cp109-recipe-and-gold/live.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/actual-A.stdout": {
-      "bytes": 283,
-      "sha256": "d45b4c1e0a87310764a2ac9437a389d19b1c48dedfe722d9ade301452a88351b"
+    "cp109-recipe-and-gold/live.stdout": {
+      "bytes": 567,
+      "sha256": "c5865b4da19954e3bd8a8c83f86a9c6b51b04cb4ef69bb9443e314e5679dc492"
     },
-    "cp108-shop-quote-source/actual-B.stderr": {
+    "cp109-recipe-and-gold/normal-cli-A.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/actual-B.stdout": {
-      "bytes": 283,
-      "sha256": "d45b4c1e0a87310764a2ac9437a389d19b1c48dedfe722d9ade301452a88351b"
+    "cp109-recipe-and-gold/normal-cli-A.stdout": {
+      "bytes": 980,
+      "sha256": "f1062b369236399cf50c593b0bfe12bcb5525a2887aeacff3e86daf6cf988cd5"
     },
-    "cp108-shop-quote-source/actual-live.stderr": {
+    "cp109-recipe-and-gold/normal-cli-B.stderr": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp108-shop-quote-source/actual-live.stdout": {
-      "bytes": 283,
-      "sha256": "d45b4c1e0a87310764a2ac9437a389d19b1c48dedfe722d9ade301452a88351b"
+    "cp109-recipe-and-gold/normal-cli-B.stdout": {
+      "bytes": 980,
+      "sha256": "65267018723b067cbfdb675a96c6235f5a21c560ca06e6d96fa8c83f57614704"
     },
-    "cp108-shop-quote-source/actual_quote.py": {
-      "bytes": 2129,
-      "sha256": "63d52850d9a81d5dbc35f6c3fcd1bffdc23f2bb89af2809af3beee504871d08f"
+    "cp109-recipe-and-gold/plan.json": {
+      "bytes": 839,
+      "sha256": "735b2200981a5624edc2172b27ddafe999cfe14178468eba2f7f13733f85f7fc"
     },
-    "cp108-shop-quote-source/decision.json": {
-      "bytes": 6391,
-      "sha256": "465ab10e7736836569c4823d3d242a8bac22013e713d7777b174478e1e2d08e2"
+    "cp109-recipe-and-gold/prepare.py": {
+      "bytes": 3353,
+      "sha256": "a67988480af7bfa40297377916d5601b73e2c1f9a8b08586f26c68fdfee12dc6"
     },
-    "cp108-shop-quote-source/fixture-live.stderr": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "cp109-recipe-and-gold/verify.py": {
+      "bytes": 3931,
+      "sha256": "ae7e691e35f8eb8c6aff1606c52a912984a68a2e24224e3edbf8c554120233ee"
     },
-    "cp108-shop-quote-source/fixture-live.stdout": {
-      "bytes": 358,
-      "sha256": "09f63880cfa955867d70c61788953d79a8b456eb7da0e1785efc2b2e8425817f"
+    "cp109-title-localization/A/server-source/src/main/java/org/jfzr/expansion/l014/L014HiddenAchievementCatalog.java": {
+      "bytes": 15085,
+      "sha256": "54228f1c8873ddc8a7e0e7ba321dad7ab5100b6adaa6e604cab6202ad0b91753"
     },
-    "cp108-shop-quote-source/plan.json": {
-      "bytes": 490,
-      "sha256": "2a296260ba626b9da90e214cef2da26e959479be6e0420a648fc159af74f6614"
+    "cp109-title-localization/B/server-source/src/main/java/org/jfzr/expansion/l014/L014HiddenAchievementCatalog.java": {
+      "bytes": 13910,
+      "sha256": "03eb5189f56de966a912970eec9d2e7214e9cc651a9574de3c8906349c6fb98f"
     },
-    "cp108-shop-quote-source/prepare.py": {
-      "bytes": 2041,
-      "sha256": "6d863c27cac078caa612844526dd1479ce73ff5d77c336064250bacb2ef96679"
+    "cp109-title-localization/B/server-source/src/main/java/org/jfzr/expansion/l014/TitleLocaleEntries.java": {
+      "bytes": 3519,
+      "sha256": "8bcfd5d5c9bd283cafe1dfdc1669fd747667f2af5c30673e26bb7e82b9d879ff"
     },
-    "cp108-shop-quote-source/quote_contract.py": {
-      "bytes": 2998,
-      "sha256": "94db9f48a1b3635cbe8eaacb0675ea9979c8d7ccfaab137fca98e48aee0e2e21"
+    "cp109-title-localization/TitleLocaleEntries.java": {
+      "bytes": 3519,
+      "sha256": "8bcfd5d5c9bd283cafe1dfdc1669fd747667f2af5c30673e26bb7e82b9d879ff"
     },
-    "cp108-shop-quote-source/verify.py": {
-      "bytes": 3293,
-      "sha256": "e06151c02a5a16afb2b2ada55c029c8336651eac45321dcb25e5f472121ce0a1"
+    "cp109-title-localization/TitleLookup.java": {
+      "bytes": 2267,
+      "sha256": "eeac8643c329a2cf1a9f22850707464e9631591bedba0292c1e6d5fcbecec89c"
+    },
+    "cp109-title-localization/plan.json": {
+      "bytes": 997,
+      "sha256": "378e28ce2ef58b37cb4466a0b956ca1f50e433090de9828aa986ca573ae31911"
+    },
+    "cp109-title-localization/prepare.py": {
+      "bytes": 1800,
+      "sha256": "3bef4a6a73ec14b9e342f8242898732b8e85039278a4b8f16a7c93acc14c3793"
+    },
+    "cp109-title-localization/verify.py": {
+      "bytes": 5033,
+      "sha256": "be018717e5a8b4d25e5ce93db3bf384469025896623e3e3a1d09267f181639d2"
     }
   }
 }
