@@ -6,12 +6,14 @@
 
 package org.jfzr.feature;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.TownTravelSync;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
@@ -19,8 +21,12 @@ import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class P12StockSyncSender {
+  private static final Logger log = LoggerFactory.getLogger(P12StockSyncSender.class);
+
   private P12StockSyncSender() {}
 
   static final class PostCommitSync {
@@ -31,6 +37,7 @@ final class P12StockSyncSender {
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
     private long equipStatusRefreshTargetId;
+    private String rebuyVendor;
 
     void collect(Map<String, Object> overrides) {
       if (overrides == null) {
@@ -66,6 +73,10 @@ final class P12StockSyncSender {
         villageTravel = travel;
       }
       collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
+      if (overrides.get(P12StockSaveBridge.STOCK_REBUY_VENDOR_SYNC_KEY) instanceof String vendor
+          && !vendor.isBlank()) {
+        rebuyVendor = vendor;
+      }
     }
 
     private void collectEquipStatusRefresh(Object refreshFlag) {
@@ -78,6 +89,20 @@ final class P12StockSyncSender {
 
     void flush(GameContext context, Session clientSession) {
       syncAfterCommit(context, clientSession, walletDirty, cashDirty, syncedSlots);
+      if (rebuyVendor != null
+          && context != null
+          && clientSession != null
+          && context.database().solo().enabled()) {
+        try {
+          RebuyWire.publish(context, clientSession, rebuyVendor);
+        } catch (SQLException | IllegalArgumentException failure) {
+          log.warn(
+              "Failed to publish rebuy list after commit for character {} vendor {}",
+              clientSession.characterId(),
+              rebuyVendor,
+              failure);
+        }
+      }
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }

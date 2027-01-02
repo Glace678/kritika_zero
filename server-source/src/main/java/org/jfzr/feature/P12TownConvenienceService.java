@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -253,12 +254,15 @@ public final class P12TownConvenienceService {
         || !P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
+    boolean soloEnabled =
+        stateDao.database() != null && stateDao.database().solo().enabled();
     long nowMillis = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(
           true,
           connection ->
-              executeBatchSaleInTx(connection, characterId, items, visibleNpcId, online, nowMillis));
+              executeBatchSaleInTx(
+                  connection, characterId, items, visibleNpcId, online, soloEnabled, nowMillis));
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
@@ -270,6 +274,7 @@ public final class P12TownConvenienceService {
       List<SellItemRequest> items,
       String visibleNpcId,
       boolean online,
+      boolean soloEnabled,
       long nowMillis)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "game_character")) {
@@ -287,11 +292,14 @@ public final class P12TownConvenienceService {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
     boolean hasItemRowId = StockLedgerRows.hasColumn(connection, "character_inventory", "item_row_id");
     boolean canBuyBack = canRememberBuyBackInTx(connection, visibleNpcId);
+    boolean captureRebuyPreview = canBuyBack && soloEnabled;
     boolean trackBuyBackJournal =
         canBuyBack
             && UnifiedGameLedgerRepository.enabled()
             && StockIdentity.hasIdentityColumns(connection);
-    SlotContext slot = new SlotContext(characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack);
+    SlotContext slot =
+        new SlotContext(
+            characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack, captureRebuyPreview);
     Set<Long> touched = new HashSet<>();
     List<InventorySlotSync> syncedSlots = new ArrayList<>(items.size());
     long totalGold;
@@ -362,8 +370,7 @@ public final class P12TownConvenienceService {
       throw new BusinessRejectionException("Missing merchant sale journal capture");
     }
     long ticket =
-        rememberBuyBackOrReject(
-            connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+        rememberBuyBackOrReject(connection, ctx, slotRow.rowId(), sellCount, unitPrice);
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
     long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), slotGold, 0L);
@@ -394,7 +401,12 @@ public final class P12TownConvenienceService {
   }
 
   private record SlotContext(
-      int characterId, String visibleNpcId, boolean hasTab, boolean hasItemRowId, boolean canBuyBack) {}
+      int characterId,
+      String visibleNpcId,
+      boolean hasTab,
+      boolean hasItemRowId,
+      boolean canBuyBack,
+      boolean captureRebuyPreview) {}
 
   private record SlotRow(
       long rowId, String itemId, int stackCount, int resolvedTab, long itemRowId) {}
@@ -460,8 +472,7 @@ public final class P12TownConvenienceService {
     long slotGold = multiplyExactOrReject(unitPrice, sellCount);
     long uid = StockIdentity.owned(connection, ctx.characterId(), slotRow.rowId());
     if (ctx.canBuyBack()) {
-      rememberBuyBackOrReject(
-          connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+      rememberBuyBackOrReject(connection, ctx, slotRow.rowId(), sellCount, unitPrice);
     }
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
@@ -622,16 +633,16 @@ public final class P12TownConvenienceService {
   }
 
   private static long rememberBuyBackOrReject(
-      Connection connection,
-      int characterId,
-      String visibleNpcId,
-      long rowId,
-      int sellCount,
-      long unitPrice)
+      Connection connection, SlotContext ctx, long rowId, int sellCount, long unitPrice)
       throws SQLException {
     try {
-      return BuyBackService.remember(
-          connection, characterId, visibleNpcId, rowId, sellCount, unitPrice);
+      long ticket =
+          BuyBackService.remember(
+              connection, ctx.characterId(), ctx.visibleNpcId(), rowId, sellCount, unitPrice);
+      if (ctx.captureRebuyPreview()) {
+        RebuyWire.capture(connection, ticket, ctx.characterId(), rowId, sellCount);
+      }
+      return ticket;
     } catch (IllegalArgumentException rejected) {
       throw new BusinessRejectionException("BuyBack snapshot rejected: " + rejected.getMessage());
     }
