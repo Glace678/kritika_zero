@@ -31,6 +31,8 @@ final class L006TournamentStore {
       int blueCharacterId, String bluePlayerName,
       int roomSerial, String state) {}
 
+  record ExistingChampion(int winnerOid, String winnerName) {}
+
   private L006TournamentStore() {}
 
   static void ensureCrownLockTable(Connection conn) throws SQLException {
@@ -200,24 +202,29 @@ final class L006TournamentStore {
   }
 
   static int countQualifiedFinalists(Connection conn, int seasonId) throws SQLException {
-    if (!hasTable(conn, "pvp_tournament_entry")) {
-      return 0;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=? AND state='QUALIFIED_FINALS'")) {
-      ps.setInt(1, seasonId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
+    return countBySeason(conn, "pvp_tournament_entry",
+        "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=? AND state='QUALIFIED_FINALS'",
+        seasonId);
   }
 
   static int countUnsettledMatches(Connection conn, int seasonId) throws SQLException {
-    if (!hasTable(conn, "pvp_tournament_match")) {
+    return countBySeason(conn, "pvp_tournament_match",
+        "SELECT COUNT(*) FROM pvp_tournament_match WHERE season_id=? AND state<>'SETTLED'",
+        seasonId);
+  }
+
+  static int countSettledMatches(Connection conn, int seasonId) throws SQLException {
+    return countBySeason(conn, "pvp_tournament_match",
+        "SELECT COUNT(*) FROM pvp_tournament_match WHERE season_id=? AND state='SETTLED'",
+        seasonId);
+  }
+
+  private static int countBySeason(Connection conn, String table, String sql, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, table)) {
       return 0;
     }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT COUNT(*) FROM pvp_tournament_match WHERE season_id=? AND state<>'SETTLED'")) {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
@@ -384,9 +391,66 @@ final class L006TournamentStore {
     }
   }
 
+  static ExistingChampion loadExistingChampion(Connection conn, int seasonId) throws SQLException {
+    ExistingChampion entryWinner = loadWinnerEntry(conn, seasonId);
+    if (entryWinner != null) {
+      return entryWinner;
+    }
+    return loadEndedScheduleWinner(conn, seasonId);
+  }
+
+  private static ExistingChampion loadWinnerEntry(Connection conn, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, "pvp_tournament_entry")) {
+      return null;
+    }
+    String sql = "SELECT character_id, player_name FROM pvp_tournament_entry "
+        + "WHERE season_id=? AND state='WINNER' ORDER BY updated_at ASC, character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next() || rs.getInt(1) <= 0) {
+          return null;
+        }
+        String raw = rs.getString(2);
+        return new ExistingChampion(rs.getInt(1), raw == null ? "" : raw.trim());
+      }
+    }
+  }
+
+  private static ExistingChampion loadEndedScheduleWinner(Connection conn, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, "pvp_tournament_schedule")) {
+      return null;
+    }
+    String sql = "SELECT winner_character_id, winner_player_name FROM pvp_tournament_schedule "
+        + "WHERE season_id=? AND phase='ENDED' AND winner_character_id > 0";
+    int winnerId = 0;
+    String name = "";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        winnerId = rs.getInt(1);
+        String raw = rs.getString(2);
+        name = raw == null ? "" : raw.trim();
+      }
+    }
+    if (name.isEmpty()) {
+      EntryRow entry = loadEntry(conn, seasonId, winnerId);
+      name = (entry != null && entry.playerName() != null) ? entry.playerName().trim() : "";
+    }
+    return new ExistingChampion(winnerId, name);
+  }
+
   static void recordScheduleWinnerEnded(
       Connection conn, int seasonId, int round, int winnerId, String winnerName, long nowMs)
       throws SQLException {
+    if (round <= 0 || winnerId <= 0) {
+      throw new IllegalArgumentException("Invalid schedule winner round or winnerId");
+    }
     if (!hasTable(conn, "pvp_tournament_schedule")) {
       return;
     }
@@ -396,10 +460,12 @@ final class L006TournamentStore {
         + "phase='ENDED', current_round=MAX(current_round, excluded.current_round), "
         + "winner_character_id=excluded.winner_character_id, "
         + "winner_player_name=excluded.winner_player_name, "
-        + "updated_at=excluded.updated_at";
+        + "updated_at=excluded.updated_at "
+        + "WHERE pvp_tournament_schedule.winner_character_id <= 0 "
+        + "OR pvp_tournament_schedule.winner_character_id = excluded.winner_character_id";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
-      ps.setInt(2, Math.max(1, round));
+      ps.setInt(2, round);
       ps.setInt(3, winnerId);
       ps.setString(4, winnerName);
       ps.setLong(5, nowMs);

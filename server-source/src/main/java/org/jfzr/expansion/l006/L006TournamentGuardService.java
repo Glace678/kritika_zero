@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l006.L006TournamentStore.EntryRow;
+import org.jfzr.expansion.l006.L006TournamentStore.ExistingChampion;
 import org.jfzr.expansion.l006.L006TournamentStore.MatchRow;
 import org.jfzr.expansion.l006.L006TournamentStore.RoomRow;
 import org.jfzr.protocol.Packet;
@@ -65,7 +66,7 @@ public final class L006TournamentGuardService {
 
   public static ForfeitAdvanceResult handleFinalsForfeitAndAdvance(
       P12WaveStateDao dao, int seasonId, int roomSerial, int leaverCharacterId, long nowMs) {
-    if (dao == null || roomSerial <= 0 || leaverCharacterId <= 0) {
+    if (dao == null || seasonId <= 0 || roomSerial <= 0 || leaverCharacterId <= 0) {
       return rejectForfeit(seasonId, roomSerial, leaverCharacterId, "INVALID_ARGUMENT");
     }
     long ts = normalizeNow(nowMs);
@@ -78,6 +79,9 @@ public final class L006TournamentGuardService {
       int winnerId, String winnerName, long nowMs) {
     if (dao == null || seasonId <= 0 || winnerId <= 0 || isBlank(winnerName)) {
       return new CrownResult(false, false, seasonId, 0, "", "INVALID_WINNER");
+    }
+    if (roundNumber <= 0) {
+      return new CrownResult(false, false, seasonId, 0, "", "INVALID_ROUND");
     }
     long ts = normalizeNow(nowMs);
     String cleanName = winnerName.trim();
@@ -138,7 +142,7 @@ public final class L006TournamentGuardService {
     if (match == null || STATE_SETTLED.equals(match.state())) {
       return rejectForfeit(seasonId, roomSerial, leaverId, "MATCH_NOT_ACTIVE");
     }
-    if (seasonId > 0 && match.seasonId() != seasonId) {
+    if (match.seasonId() != seasonId) {
       return rejectForfeit(seasonId, roomSerial, leaverId, "SEASON_MISMATCH");
     }
     return settleForfeitMatch(conn, match, roomSerial, leaverId, nowMs);
@@ -199,8 +203,23 @@ public final class L006TournamentGuardService {
       return new CrownResult(
           false, true, seasonId, existing.winnerOid(), existing.winnerName(), "ALREADY_CROWNED");
     }
+    ExistingChampion legacy = L006TournamentStore.loadExistingChampion(conn, seasonId);
+    if (legacy != null) {
+      if (legacy.winnerOid() > 0 && !isBlank(legacy.winnerName())) {
+        L006TournamentStore.tryInsertCrownLock(
+            conn, seasonId, legacy.winnerOid(), legacy.winnerName(), nowMs);
+      }
+      return new CrownResult(
+          false, true, seasonId, legacy.winnerOid(), legacy.winnerName(), "ALREADY_CROWNED");
+    }
+    if (roundNumber <= 0) {
+      return new CrownResult(false, false, seasonId, 0, "", "INVALID_ROUND");
+    }
     if (L006TournamentStore.countUnsettledMatches(conn, seasonId) > 0) {
       return new CrownResult(false, false, seasonId, 0, "", "UNSETTLED_MATCHES_REMAIN");
+    }
+    if (L006TournamentStore.countSettledMatches(conn, seasonId) <= 0) {
+      return new CrownResult(false, false, seasonId, 0, "", "NO_SETTLED_FINALS_MATCH");
     }
     EntryRow entry = L006TournamentStore.loadEntry(conn, seasonId, winnerId);
     if (entry == null || !isCrownEligibleState(entry.state())) {

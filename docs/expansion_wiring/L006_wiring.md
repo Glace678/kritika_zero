@@ -305,7 +305,7 @@ L006TournamentGuardService.handleFinalsForfeitAndAdvance(
     dao, seasonId, roomSerial, characterId, System.currentTimeMillis());
 ```
 
-无论对手是否已进入决赛房（即使 `WAITING` 态房内仅 1 人），均依据 `pvp_tournament_match` 原子判离房者 `ELIMINATED`、将房间与对局置为 `SETTLED`、推进对手进入下一轮并自动配对（或若为最终场且无未结算对局则直接原子加冕）。
+无论对手是否已进入决赛房（即使 `WAITING` 态房内仅 1 人），均强制要求 `seasonId > 0` 并核验 `match.seasonId() == seasonId`（跨赛季或 `seasonId <= 0` 直接拒绝且零写入），再依据 `pvp_tournament_match` 原子判离房者 `ELIMINATED`、将房间与对局置为 `SETTLED`、推进对手进入下一轮并自动配对（或若为最终场且无未结算对局则直接原子加冕）。
 
 ### 3.3 `PvpMatchService.java` & `PvpMatchViews.java` — 唯一冠军原子加冕与 `0x658E` 查询
 
@@ -316,7 +316,10 @@ L006TournamentGuardService.crownWinnerAtomic(
     dao, seasonId, round, winnerId, winnerName, now);
 ```
 
-该方法在单一 `BEGIN IMMEDIATE` 写事务内核验无未结算对局、以 `INSERT OR IGNORE` 抢占 `l006_tourn_crown_lock(season_id)` 主键，严格阻断双冠军与空冠军脏写。
+该方法在单一 `BEGIN IMMEDIATE` 写事务内完成：
+- 检测 `l006_tourn_crown_lock` 及存量 `pvp_tournament_entry(state='WINNER')` / `pvp_tournament_schedule(phase='ENDED', winner_character_id > 0)`，若已存在冠军则回填锁语义并返回既有冠军与 `ALREADY_CROWNED`，绝不覆写原冠军。
+- 校验 `roundNumber > 0`、无未结算对局且至少存在 1 场 `state='SETTLED'` 的决赛对局。
+- 以 `INSERT OR IGNORE` 抢占 `l006_tourn_crown_lock(season_id)` 主键，并以条件式 `ON CONFLICT(season_id) DO UPDATE ... WHERE winner_character_id <= 0 OR winner_character_id = excluded.winner_character_id` 更新赛程表，严格阻断双冠军、零决赛加冕与空冠军脏写。
 
 2. 定位 `PvpMatchViews` 的 `OP_TOURN_WINNER (0x658E)` 查询路径：优先读取 `L006TournamentGuardService.loadCrownedWinner(dao, seasonId)` 作为权威冠军来源。
 
@@ -327,10 +330,14 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 javac --release 21 -encoding UTF-8 \
   -cp "server-source/build/server.jar:app/lib/*" \
   -d server-source/build/test-classes \
-  server-source/src/test/java/L006TournamentAntiCheatTest.java
+  server-source/src/test/java/L006TournamentAntiCheatTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L006TournamentGuardHardeningTest.java
 java -Xmx256m \
   -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
   L006TournamentAntiCheatTest
+java -Xmx256m \
+  -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L006TournamentGuardHardeningTest
 ```
 
 ---
