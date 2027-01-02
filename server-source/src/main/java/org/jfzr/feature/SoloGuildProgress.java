@@ -14,6 +14,9 @@ import org.jfzr.data.Database;
 public final class SoloGuildProgress {
   private SoloGuildProgress() {}
 
+  private static final long MAX_SAFE_APPLE_EPOCH_MS = 253_402_300_799_999L;
+  private static final long MAX_EXTEND_CYCLES = 3L;
+
   private static final Map<Database, AppearanceCatalog> CATALOGS =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -54,10 +57,15 @@ public final class SoloGuildProgress {
           "CREATE TABLE IF NOT EXISTS p3_guild_attendance(cid INTEGER NOT NULL REFERENCES"
               + " game_character(id) ON DELETE CASCADE, day TEXT NOT NULL,PRIMARY KEY(cid,day))");
       String body =
-          " INSERT INTO p3_guild_xp(gid,xp) SELECT g.id, (@DELTA@)*r.fatigue FROM guild_member m"
-              + " JOIN game_guild g ON g.id=m.guild_id CROSS JOIN p3_guild_rule r WHERE"
-              + " m.character_id=NEW.character_id AND g.novice=0 AND (@DELTA@)>0 ON CONFLICT(gid)"
+          " INSERT INTO p3_guild_xp(gid,xp) SELECT g.id,"
+              + " CASE WHEN (@DELTA@) > 2147483647 / r.fatigue THEN 2147483647"
+              + " ELSE (@DELTA@) * r.fatigue END"
+              + " FROM guild_member m JOIN game_guild g ON g.id=m.guild_id"
+              + " CROSS JOIN p3_guild_rule r WHERE m.character_id=NEW.character_id"
+              + " AND g.novice=0 AND r.fatigue>0 AND (@DELTA@)>0 ON CONFLICT(gid)"
               + " DO UPDATE SET xp=min(2147483647,xp+excluded.xp); END";
+      statement.execute("DROP TRIGGER IF EXISTS p3_guild_fatigue_i");
+      statement.execute("DROP TRIGGER IF EXISTS p3_guild_fatigue_u");
       statement.execute(
           "CREATE TRIGGER IF NOT EXISTS p3_guild_fatigue_i AFTER INSERT ON character_fatigue BEGIN"
               + body.replace("@DELTA@", "NEW.base_spent+NEW.membership_spent"));
@@ -166,6 +174,9 @@ public final class SoloGuildProgress {
   }
 
   private static void addAttendanceXp(Connection connection, long character, int xp) throws SQLException {
+    if (xp <= 0) {
+      return;
+    }
     try (var insert = connection.prepareStatement(
         "INSERT INTO p3_guild_xp SELECT guild_id,? FROM guild_member WHERE character_id=?"
             + " ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp)")) {
@@ -203,15 +214,13 @@ public final class SoloGuildProgress {
           return new Progress(0, "", 0, 0);
         }
         int cost = rs.getInt(6);
-        int rank =
-            cost > 0
-                ? Math.max(
-                    0,
-                    Math.min(
-                        rs.getInt(5),
-                        Math.multiplyExact(Math.max(0, rs.getInt(3) - 1), rs.getInt(4)) / cost))
-                : 0;
-        return new Progress(rs.getInt(1), rs.getString(2), rank, Math.multiplyExact(rank, cost));
+        long totalSp = Math.min(
+            (long) Integer.MAX_VALUE,
+            (long) Math.max(0, rs.getInt(3) - 1) * (long) Math.max(0, rs.getInt(4)));
+        int rank = cost > 0
+            ? (int) Math.max(0L, Math.min((long) rs.getInt(5), totalSp / cost))
+            : 0;
+        return new Progress(rs.getInt(1), rs.getString(2), rank, saturatingMulInt(rank, cost));
       }
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Guild progress", sqlFailure);
@@ -448,7 +457,7 @@ public final class SoloGuildProgress {
         continue;
       }
       skills.add(Map.of("Value", Map.of("Id", row.skillId(), "Level", row.level())));
-      usedSp += Math.max(0, row.spCost());
+      usedSp = saturatingAddInt(usedSp, Math.max(0, row.spCost()));
       if (row.buffActive() && row.expirationTimeMs() > nowMs) {
         maxExpMs = Math.max(maxExpMs, row.expirationTimeMs());
         long appleMicros = toAppleMicros(row.expirationTimeMs());
@@ -464,8 +473,9 @@ public final class SoloGuildProgress {
     if (epochMs <= 0L) {
       return 0L;
     }
+    long safeEpochMs = clampEpochMs(epochMs);
     var utc = java.time.LocalDateTime.ofInstant(
-        java.time.Instant.ofEpochMilli(epochMs), java.time.ZoneOffset.UTC);
+        java.time.Instant.ofEpochMilli(safeEpochMs), java.time.ZoneOffset.UTC);
     return org.jfzr.protocol.LoginProtocolCodec.appleMicroseconds(utc);
   }
 
@@ -481,19 +491,26 @@ public final class SoloGuildProgress {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(2, actor.id(), actor.playerName(), 0L);
     }
     var current = loadSingleSkill(conn, actor.oid(), skillId);
-    int nextLevel = (current == null ? 0 : current.level()) + 1;
-    int reqGuildLv = Math.max(1, spec.minGuildLevel()) + (nextLevel - 1) * Math.max(0, spec.learnInterval());
-    if (nextLevel > spec.maxLevel() || actor.level() < reqGuildLv) {
+    int currentLevel = current == null ? 0 : Math.max(0, current.level());
+    long nextLevelLong = (long) currentLevel + 1L;
+    long reqGuildLv = saturatingAddLong(
+        Math.max(1, spec.minGuildLevel()),
+        saturatingMulPositiveLong(nextLevelLong - 1L, Math.max(0, spec.learnInterval())));
+    if (nextLevelLong > spec.maxLevel() || (long) actor.level() < reqGuildLv) {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(3, actor.id(), actor.playerName(), 0L);
     }
     int stepCost = Math.max(1, spec.spToLearn());
-    if (Math.addExact(sumUsedSp(conn, actor.oid()), stepCost) > totalGuildSp(conn, actor.level())) {
+    if ((long) sumUsedSp(conn, actor.oid()) + (long) stepCost > (long) totalGuildSp(conn, actor.level())) {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(4, actor.id(), actor.playerName(), 0L);
     }
+    long extendMs = org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
     long baseExp = current == null ? 0L : current.expirationTimeMs();
-    long nextExp = baseExp > nowMs ? baseExp : nowMs + org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
-    int nextSpCost = Math.addExact(current == null ? 0 : current.spCost(), stepCost);
-    upsertSkillState(conn, actor.oid(), skillId, nextLevel, nextSpCost, nextExp, 1, nowMs);
+    long nextExp = baseExp > nowMs
+        ? clampEpochMs(baseExp)
+        : clampEpochMs(saturatingAddLong(nowMs, extendMs));
+    int currentSpCost = current == null ? 0 : Math.max(0, current.spCost());
+    int nextSpCost = saturatingAddInt(currentSpCost, stepCost);
+    upsertSkillState(conn, actor.oid(), skillId, (int) nextLevelLong, nextSpCost, nextExp, 1, nowMs);
     return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), nextExp);
   }
 
@@ -510,23 +527,37 @@ public final class SoloGuildProgress {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
           2, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
     }
+    long extendMs = org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
+    long capMs = clampEpochMs(
+        saturatingAddLong(nowMs, saturatingMulPositiveLong(MAX_EXTEND_CYCLES, extendMs)));
+    List<org.jfzr.data.dao.GuildDao.SkillStateRow> extendable = new ArrayList<>();
+    for (var row : targets) {
+      if (row.expirationTimeMs() < capMs) {
+        extendable.add(row);
+      }
+    }
+    if (extendable.isEmpty()) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+          3, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
+    }
     long unitCost = org.jfzr.data.dao.GuildDao.skillExtendGoldCost(conn);
     if (unitCost > 0L) {
-      long totalCost = unitCost > Long.MAX_VALUE / targets.size()
-          ? Long.MAX_VALUE : unitCost * targets.size();
+      long totalCost = saturatingMulPositiveLong(unitCost, extendable.size());
       if (!org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, totalCost)) {
         return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
             5, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
       }
     }
-    long extendMs = org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
     long maxNewExp = 0L;
-    for (var row : targets) {
-      long newExp = Math.max(nowMs, row.expirationTimeMs()) + extendMs;
+    for (var row : extendable) {
+      long baseExp = Math.max(nowMs, row.expirationTimeMs());
+      long newExp = Math.min(capMs, clampEpochMs(saturatingAddLong(baseExp, extendMs)));
       upsertSkillState(conn, actor.oid(), row.skillId(), row.level(), row.spCost(), newExp, 1, nowMs);
       maxNewExp = Math.max(maxNewExp, newExp);
     }
-    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), maxNewExp);
+    long effectiveMax = Math.max(maxNewExp, maxActiveExpiration(conn, actor.oid(), nowMs));
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+        0, actor.id(), actor.playerName(), effectiveMax);
   }
 
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult expireGuildSkills(
@@ -567,9 +598,9 @@ public final class SoloGuildProgress {
 
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult resetGuildSkills(
       Connection conn, long characterId, String requestedGuildId, long nowMs) throws SQLException {
-    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
-    if (actor == null) {
-      return failLifecycle(null);
+    var actor = org.jfzr.data.dao.GuildDao.loadActorGuild(conn, characterId);
+    if (!isTrueGuildMaster(actor, characterId, requestedGuildId)) {
+      return failLifecycle(actor);
     }
     long resetCost = org.jfzr.data.dao.GuildDao.skillResetGoldCost(conn);
     if (resetCost > 0L && !org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, resetCost)) {
@@ -584,6 +615,18 @@ public final class SoloGuildProgress {
       ps.executeUpdate();
     }
     return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), 0L);
+  }
+
+  private static boolean isTrueGuildMaster(
+      org.jfzr.data.dao.GuildDao.ActorGuild actor, long characterId, String requestedGuildId) {
+    if (actor == null || actor.novice()) {
+      return false;
+    }
+    if (requestedGuildId != null && !requestedGuildId.isBlank()
+        && !requestedGuildId.equals(actor.id())) {
+      return false;
+    }
+    return actor.master() == characterId && "MASTER".equalsIgnoreCase(actor.grade());
   }
 
   private static org.jfzr.data.dao.GuildDao.SkillLifecycleResult failLifecycle(
@@ -669,11 +712,12 @@ public final class SoloGuildProgress {
   }
 
   private static int sumUsedSp(Connection conn, long guildId) throws SQLException {
-    String sql = "SELECT COALESCE(SUM(sp_cost),0) FROM guild_skill_state WHERE guild_id=? AND level>0";
+    String sql = "SELECT COALESCE(SUM(CASE WHEN sp_cost>0 THEN sp_cost ELSE 0 END),0)"
+        + " FROM guild_skill_state WHERE guild_id=? AND level>0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, guildId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
+        return rs.next() ? clampToInt(rs.getLong(1)) : 0;
       }
     }
   }
@@ -688,7 +732,50 @@ public final class SoloGuildProgress {
         }
       }
     }
-    return Math.multiplyExact(Math.max(0, guildLevel - 1), spPerLevel);
+    return saturatingMulInt(Math.max(0, guildLevel - 1), spPerLevel);
+  }
+
+  private static long clampEpochMs(long epochMs) {
+    if (epochMs <= 0L) {
+      return 0L;
+    }
+    return Math.min(epochMs, MAX_SAFE_APPLE_EPOCH_MS);
+  }
+
+  private static long saturatingAddLong(long a, long b) {
+    long sum = a + b;
+    if (((a ^ sum) & (b ^ sum)) < 0L) {
+      return a >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
+    }
+    return sum;
+  }
+
+  private static long saturatingMulPositiveLong(long a, long b) {
+    if (a <= 0L || b <= 0L) {
+      return 0L;
+    }
+    if (a > Long.MAX_VALUE / b) {
+      return Long.MAX_VALUE;
+    }
+    return a * b;
+  }
+
+  private static int clampToInt(long value) {
+    if (value <= 0L) {
+      return 0;
+    }
+    return value >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) value;
+  }
+
+  private static int saturatingAddInt(int a, int b) {
+    return clampToInt((long) a + (long) b);
+  }
+
+  private static int saturatingMulInt(int a, int b) {
+    if (a <= 0 || b <= 0) {
+      return 0;
+    }
+    return clampToInt((long) a * (long) b);
   }
 
   private static void upsertSkillState(
