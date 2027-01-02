@@ -30,6 +30,10 @@ public final class StageCombatPowerCalculator {
   private static final int FALLBACK_CRIT_MAX_LEVEL = 150;
   private static final double FALLBACK_CRIT_MIN_RATING = 1000.0;
   private static final double FALLBACK_CRIT_MAX_RATING = 3000.0;
+  private static final String VALID_CRITICAL_RATING_PREDICATE =
+      "typeof(required_rating) IN ('integer', 'real')"
+          + " AND required_rating > 0"
+          + " AND required_rating < 9e999";
 
   private static final Map<String, Double> NATIVE_DEFAULTS =
       Map.of(
@@ -240,7 +244,9 @@ public final class StageCombatPowerCalculator {
     }
     try (PreparedStatement exact =
         connection.prepareStatement(
-            "SELECT required_rating FROM stage_combat_power_critical_requirement WHERE level=?")) {
+            "SELECT required_rating FROM stage_combat_power_critical_requirement"
+                + " WHERE level=? AND "
+                + VALID_CRITICAL_RATING_PREDICATE)) {
       exact.setInt(1, characterLevel);
       try (ResultSet rows = exact.executeQuery()) {
         if (rows.next()) {
@@ -254,7 +260,9 @@ public final class StageCombatPowerCalculator {
     try (PreparedStatement nearest =
         connection.prepareStatement(
             "SELECT required_rating FROM stage_combat_power_critical_requirement"
-                + " WHERE required_rating > 0 ORDER BY ABS(level - ?), level LIMIT 1")) {
+                + " WHERE "
+                + VALID_CRITICAL_RATING_PREDICATE
+                + " ORDER BY ABS(level - ?), level LIMIT 1")) {
       nearest.setInt(1, characterLevel);
       try (ResultSet rows = nearest.executeQuery()) {
         if (rows.next()) {
