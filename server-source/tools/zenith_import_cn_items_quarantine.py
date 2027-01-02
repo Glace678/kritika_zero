@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
-import sys
 from xml.etree import ElementTree as ET
 
 from zenith_import_reviewed_cn import (

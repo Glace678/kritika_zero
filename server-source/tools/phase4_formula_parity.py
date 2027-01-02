@@ -9,7 +9,6 @@
 
 import argparse
 import json
-import math
 from hashlib import file_digest
 import os
 import shutil
