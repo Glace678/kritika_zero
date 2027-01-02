@@ -44,18 +44,21 @@ final class StageLoadRouter {
         || (entrySector != null && !entrySector.isBlank());
   }
 
-  private static boolean recordDungeonLoadIfNew(Session clientSession, int opcode) {
+  private static LoadedMark buildLoadedMark(Session clientSession) {
     long generation =
         clientSession.stageRoom() != null && clientSession.stageRoom().combat() != null
             ? clientSession.stageRoom().combat().sectorEntryGeneration()
             : 0L;
-    LoadedMark currentMark =
-        new LoadedMark(
-            clientSession.characterId(),
-            clientSession.dungeonRunId(),
-            clientSession.currentStage(),
-            clientSession.combatSector(),
-            generation);
+    return new LoadedMark(
+        clientSession.characterId(),
+        clientSession.dungeonRunId(),
+        clientSession.currentStage(),
+        clientSession.combatSector(),
+        generation);
+  }
+
+  private static boolean isDungeonLoadDuplicate(
+      Session clientSession, LoadedMark currentMark, int opcode) {
     if (currentMark.equals(LOADED_MARKS.get(clientSession))) {
       log.info(
           "[Game]   忽略重复 StageLoaded(0x{})：同扇区代次已完成加载 stage={} sector={} gen={}",
@@ -63,10 +66,15 @@ final class StageLoadRouter {
           currentMark.stage(),
           currentMark.sector(),
           currentMark.sectorEntryGeneration());
-      return false;
+      return true;
     }
-    LOADED_MARKS.put(clientSession, currentMark);
-    return true;
+    return false;
+  }
+
+  private static void recordDungeonLoadMark(Session clientSession, LoadedMark currentMark) {
+    if (clientSession != null && currentMark != null) {
+      LOADED_MARKS.put(clientSession, currentMark);
+    }
   }
 
   static void onStageLoadRequest(GameHandler game, Session clientSession, Packet packet) {
@@ -80,33 +88,36 @@ final class StageLoadRouter {
           clientSession.loadRound());
       return;
     }
-    clientSession
-        .gate()
-        .close(
-            clientSession,
-            (targetSession, opcode, payload) ->
-                game.ctx.sendRaw(targetSession, new Packet(opcode, payload)),
-            "0xFE97 LoadEnd");
-    boolean sentTail = flushPendingSector(game, clientSession);
-    schedulePendingLoadEnd(game, clientSession);
-    if (clientSession.villageEntry()) {
-      StageLifecycleRouter.clearEntryInProgress(clientSession);
-      publishVillageEntryIfNeeded(game, clientSession);
-      return;
-    }
+    try {
+      clientSession
+          .gate()
+          .close(
+              clientSession,
+              (targetSession, opcode, payload) ->
+                  game.ctx.sendRaw(targetSession, new Packet(opcode, payload)),
+              "0xFE97 LoadEnd");
+      boolean sentTail = flushPendingSector(game, clientSession);
+      schedulePendingLoadEnd(game, clientSession);
+      if (clientSession.villageEntry()) {
+        publishVillageEntryIfNeeded(game, clientSession);
+        return;
+      }
 
-    int nextLoadRound = clientSession.nextLoadRound();
-    if (nextLoadRound == 1) {
+      int nextLoadRound = clientSession.nextLoadRound();
+      if (nextLoadRound == 1) {
+        String actorName = RoleSelection.currentName(game, clientSession);
+        boolean currentSendTutorialASegment =
+            StageLifecycleRouter.sendTutorialASegment(game, clientSession, actorName);
+        log.info("[Game]   ★轮1（首个 0xFE97=92%）⇒ 教程关进图段下发={}", currentSendTutorialASegment);
+      } else if (sentTail) {
+        log.info("[Game] ChangeSector completed the pending tail once (round={})", nextLoadRound);
+      } else if (nextLoadRound == 2) {
+        log.info("[Game] repeated LoadEnd without a pending target (round={})", nextLoadRound);
+      } else {
+        log.warn("[Game]   ★轮{}：客户端重复 0xFE97（异常重爬），本端不再下发任何段", nextLoadRound);
+      }
+    } finally {
       StageLifecycleRouter.clearEntryInProgress(clientSession);
-      String actorName = RoleSelection.currentName(game, clientSession);
-      boolean currentSendTutorialASegment = StageLifecycleRouter.sendTutorialASegment(game, clientSession, actorName);
-      log.info("[Game]   ★轮1（首个 0xFE97=92%）⇒ 教程关进图段下发={}", currentSendTutorialASegment);
-    } else if (sentTail) {
-      log.info("[Game] ChangeSector completed the pending tail once (round={})", nextLoadRound);
-    } else if (nextLoadRound == 2) {
-      log.info("[Game] repeated LoadEnd without a pending target (round={})", nextLoadRound);
-    } else {
-      log.warn("[Game]   ★轮{}：客户端重复 0xFE97（异常重爬），本端不再下发任何段", nextLoadRound);
     }
   }
 
@@ -260,39 +271,47 @@ final class StageLoadRouter {
           .setCurrentSector(
               clientSession, game.ctx.stageInfos().startingSector(clientSession.currentStage()));
     }
-    if (!clientSession.villageEntry() && !recordDungeonLoadIfNew(clientSession, packet.opcode())) {
-      return;
+    LoadedMark currentMark = null;
+    if (!clientSession.villageEntry()) {
+      currentMark = buildLoadedMark(clientSession);
+      if (isDungeonLoadDuplicate(clientSession, currentMark, packet.opcode())) {
+        return;
+      }
     }
-    if (!clientSession.availableAllScanned()) {
-      clientSession.availableAllScanned(true);
-      FeatureCommandRouter.registerAvailableQuests(game, clientSession, true);
-      FeatureCommandRouter.acceptFirstMainQuestIfNeeded(game, clientSession);
-    } else {
-      FeatureCommandRouter.registerAvailableQuests(game, clientSession, false);
-    }
+    try {
+      if (!clientSession.availableAllScanned()) {
+        clientSession.availableAllScanned(true);
+        FeatureCommandRouter.registerAvailableQuests(game, clientSession, true);
+        FeatureCommandRouter.acceptFirstMainQuestIfNeeded(game, clientSession);
+      } else {
+        FeatureCommandRouter.registerAvailableQuests(game, clientSession, false);
+      }
 
-    clientSession
-        .gate()
-        .close(
-            clientSession,
-            (inputClientSession, onStageLoadedIndex, payload) ->
-                game.ctx.sendRaw(inputClientSession, new Packet(onStageLoadedIndex, payload)),
-            "0x9033 ActorsLoaded");
-    boolean changedSector = clientSession.pendingSectorName() != null;
-    if (changedSector) {
-      StagePresentationFrames.sendSectorFrames(game, clientSession, "post");
-      clientSession.pendingSectorName(null);
-      clientSession.stageRoom().transfers().actorsLoaded(clientSession);
+      clientSession
+          .gate()
+          .close(
+              clientSession,
+              (inputClientSession, onStageLoadedIndex, payload) ->
+                  game.ctx.sendRaw(inputClientSession, new Packet(onStageLoadedIndex, payload)),
+              "0x9033 ActorsLoaded");
+      boolean changedSector = clientSession.pendingSectorName() != null;
+      if (changedSector) {
+        StagePresentationFrames.sendSectorFrames(game, clientSession, "post");
+        clientSession.pendingSectorName(null);
+        clientSession.stageRoom().transfers().actorsLoaded(clientSession);
+      }
+      schedulePendingLoadEnd(game, clientSession);
+      if (clientSession.villageEntry()) {
+        TownServiceRouter.publishVillageTail(game, clientSession);
+      } else {
+        completeDungeonLoad(game, clientSession, changedSector);
+        recordDungeonLoadMark(clientSession, currentMark);
+        clientSession.stageRoom().waves().serverLanding(game.ctx, clientSession);
+      }
+      game.questSync.restore(clientSession);
+    } finally {
+      StageLifecycleRouter.clearEntryInProgress(clientSession);
     }
-    schedulePendingLoadEnd(game, clientSession);
-    StageLifecycleRouter.clearEntryInProgress(clientSession);
-    if (clientSession.villageEntry()) {
-      TownServiceRouter.publishVillageTail(game, clientSession);
-    } else {
-      completeDungeonLoad(game, clientSession, changedSector);
-      clientSession.stageRoom().waves().serverLanding(game.ctx, clientSession);
-    }
-    game.questSync.restore(clientSession);
   }
 
   static void completeDungeonLoad(GameHandler game, Session clientSession, boolean changedSector) {
