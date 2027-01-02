@@ -32,11 +32,14 @@ public final class PvpLeaveRoomRegression {
       testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
       testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
       testSpectatorDoesNotBlockCountdownOrForfeit(dao);
+      testMultiPlayerHostSwitchToSpectatorTransfersHostAndAllowsStartOrChangeLeader(dao);
+      testSoloOrSpectatorOnlyHostSwitchToSpectatorRejected(dao);
+      testLegacySpectatorHostLeaveTransfersOrSettlesWaitingRoom(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 11 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -331,6 +334,120 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void testMultiPlayerHostSwitchToSpectatorTransfersHostAndAllowsStartOrChangeLeader(
+      P12WaveStateDao dao) throws Exception {
+    int host = 1001;
+    int memberB = 1002;
+    int memberC = 1003;
+    int room = PvpMatchService.createRoom(dao, host, "Host1001", "SpecTransfer", "PARTY", "Arena01", 4, 3, false);
+    check(room > 0, "multi-player waiting room created");
+    check(PvpMatchService.joinRoom(dao, room, memberB, "Member1002", 2), "1002 joined team 2");
+    check(PvpMatchService.joinRoom(dao, room, memberC, "Member1003", 2), "1003 joined team 2");
+
+    byte[] toSpectator = new PacketWriter().u32(1).u32(0).toByteArray();
+    Object switchRes = send(dao, host, "Host1001", PvpMatchService.OP_CHANGE_LIST_TYPE, toSpectator);
+    check(Integer.valueOf(0).equals(switchRes), "multi-player host switch to spectator returns Result=0");
+    check(queryInt(dao, "SELECT list_type FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + host) == 1, "old host 1001 became spectator");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == memberB,
+        "host_id auto-transferred to lowest combatant 1002");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + memberB) == 1, "new host 1002 promoted to team 1");
+
+    // Old host leaves / disconnects as spectator -> room stays WAITING with 1002 as host.
+    PvpMatchService.onDisconnect(dao, host);
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + host) == 0, "old host 1001 removed on disconnect");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room stays WAITING after old spectator host disconnect");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == memberB,
+        "host_id remains 1002 after old host disconnect");
+
+    // 1002 can change leader to 1003 and 1003 can transfer back, then 1002 starts the match.
+    Object chgToC = send(dao, memberB, "Member1002", PvpMatchService.OP_CHANGE_LEADER, writeWstr("Member1003"));
+    check(Integer.valueOf(0).equals(chgToC), "1002 can OP_CHANGE_LEADER to 1003");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == memberC,
+        "host_id updated to 1003");
+    Object chgBack = send(dao, memberC, "Member1003", PvpMatchService.OP_CHANGE_LEADER, writeWstr("Member1002"));
+    check(Integer.valueOf(0).equals(chgBack), "1003 can OP_CHANGE_LEADER back to 1002");
+
+    check(Integer.valueOf(0).equals(send(dao, memberC, "Member1003", PvpMatchService.OP_READY, new byte[0])),
+        "1003 ready");
+    check(Integer.valueOf(0).equals(send(dao, memberB, "Member1002", PvpMatchService.OP_START_PVP, new byte[0])),
+        "1002 can OP_START_PVP after old host switched to spectator and disconnected");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room transitioned to PLAYING");
+  }
+
+  private static void testSoloOrSpectatorOnlyHostSwitchToSpectatorRejected(P12WaveStateDao dao)
+      throws Exception {
+    int soloHost = 2001;
+    int room = PvpMatchService.createRoom(dao, soloHost, "Solo2001", "SoloSpecReject", "1V1", "Arena01", 2, 3, false);
+    check(room > 0, "solo waiting room created");
+
+    byte[] toSpectator = new PacketWriter().u32(1).u32(0).toByteArray();
+    Object res = send(dao, soloHost, "Solo2001", PvpMatchService.OP_CHANGE_LIST_TYPE, toSpectator);
+    check(Integer.valueOf(1).equals(res), "solo host switch to spectator rejected with Result=1");
+    check(queryInt(dao, "SELECT list_type FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + soloHost) == 0, "solo host remains combatant list_type=0");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == soloHost,
+        "solo host remains room host");
+
+    // Even with a spectator joined, host still has no other combatant and must be rejected.
+    int spectator = 2002;
+    byte[] watchBody = new PacketWriter().u32(room).u16(0).u8(1).toByteArray();
+    check("OK".equals(send(dao, spectator, "Watch2002", PvpMatchService.OP_JOIN_ROOM, watchBody)),
+        "spectator joined solo host room");
+    Object resWithWatcher = send(dao, soloHost, "Solo2001", PvpMatchService.OP_CHANGE_LIST_TYPE, toSpectator);
+    check(Integer.valueOf(1).equals(resWithWatcher),
+        "host with only spectators switch to spectator rejected with Result=1");
+    check(queryInt(dao, "SELECT list_type FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + soloHost) == 0, "host remains combatant when only spectators exist");
+  }
+
+  private static void testLegacySpectatorHostLeaveTransfersOrSettlesWaitingRoom(P12WaveStateDao dao)
+      throws Exception {
+    // 1. Legacy corrupted multi-player room: host row already has list_type=1.
+    int multiHost = 3001;
+    int combatant = 3002;
+    int multiRoom = PvpMatchService.createRoom(
+        dao, multiHost, "LegacyH3001", "LegacyMulti", "1V1", "Arena01", 2, 3, false);
+    check(multiRoom > 0 && PvpMatchService.joinRoom(dao, multiRoom, combatant, "LegacyC3002", 2),
+        "legacy multi room created");
+    execSql(dao, "UPDATE pvp_room_member SET list_type=1, team=0, slot_index=-1 WHERE room_serial="
+        + multiRoom + " AND character_id=" + multiHost);
+
+    check(Integer.valueOf(0).equals(send(dao, multiHost, "LegacyH3001", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "legacy spectator host leave returns Result=0");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + multiRoom)),
+        "legacy multi room stays WAITING after spectator host leaves");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + multiRoom) == combatant,
+        "legacy multi room transferred host_id to combatant 3002");
+    check(queryInt(dao, "SELECT team FROM pvp_room_member WHERE room_serial=" + multiRoom
+        + " AND character_id=" + combatant) == 1, "new host 3002 promoted to team 1");
+
+    // 2. Legacy corrupted solo room: solo host row already has list_type=1, then disconnects.
+    int soloHost = 3011;
+    int soloRoom = PvpMatchService.createRoom(
+        dao, soloHost, "LegacyS3011", "LegacySolo", "1V1", "Arena01", 2, 3, false);
+    check(soloRoom > 0, "legacy solo room created");
+    execSql(dao, "UPDATE pvp_room_member SET list_type=1, team=0, slot_index=-1 WHERE room_serial="
+        + soloRoom + " AND character_id=" + soloHost);
+
+    PvpMatchService.onDisconnect(dao, soloHost);
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + soloRoom) == 0,
+        "legacy solo spectator host removed on disconnect");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + soloRoom)),
+        "legacy empty solo room settled to SETTLED without zombie WAITING leak");
+  }
+
+  private static void execSql(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.executeUpdate();
+    }
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
