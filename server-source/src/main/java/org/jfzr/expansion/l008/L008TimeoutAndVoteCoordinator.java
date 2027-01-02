@@ -94,7 +94,14 @@ public final class L008TimeoutAndVoteCoordinator {
     }
     RaidEventType type = event.type();
     if (type == RaidEventType.DISBANDED || type == RaidEventType.FAILED || type == RaidEventType.CLEARED) {
-      clearKickVote(dao, event.raidSerial());
+      clearRaidVoteAndCooldowns(dao, event.raidSerial());
+      return;
+    }
+    if (type == RaidEventType.LEADER_CHANGED) {
+      int newLeaderId = event.targetId();
+      if (newLeaderId > 0) {
+        onLeaderChanged(dao, event.raidSerial(), newLeaderId);
+      }
       return;
     }
     if (type == RaidEventType.LEFT || type == RaidEventType.KICKED) {
@@ -103,6 +110,22 @@ public final class L008TimeoutAndVoteCoordinator {
         onMemberRemoved(dao, event.raidSerial(), memberId);
       }
     }
+  }
+
+  public static void onLeaderChanged(P12WaveStateDao dao, int raidSerial, int newLeaderId) {
+    if (dao == null || raidSerial <= 0 || newLeaderId <= 0) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      if (!L008RaidGuardStore.hasTable(conn, "raid_kick_vote")) {
+        return null;
+      }
+      VoteRow vote = loadVoteRowInTx(conn, raidSerial);
+      if (vote != null && vote.targetId() == newLeaderId) {
+        deleteKickVoteInTx(conn, raidSerial);
+      }
+      return null;
+    });
   }
 
   public static void onMemberRemoved(P12WaveStateDao dao, int raidSerial, int memberId) {
@@ -157,6 +180,17 @@ public final class L008TimeoutAndVoteCoordinator {
     });
   }
 
+  public static void clearRaidVoteAndCooldowns(P12WaveStateDao dao, int raidSerial) {
+    if (dao == null || raidSerial <= 0) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      deleteKickVoteInTx(conn, raidSerial);
+      L008RaidGuardStore.clearRaidKickCooldownsInTx(conn, raidSerial);
+      return null;
+    });
+  }
+
   public static int countOnlineMembersInTx(Connection conn, int raidSerial) throws SQLException {
     String sql = "SELECT COUNT(*) FROM raid_member WHERE raid_serial=? AND is_delayed=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -178,6 +212,23 @@ public final class L008TimeoutAndVoteCoordinator {
         return rs.next() ? rs.getInt(1) : 0;
       }
     }
+  }
+
+  static Set<Integer> loadOnlineEligibleVoterIdsInTx(Connection conn, int raidSerial, int targetId)
+      throws SQLException {
+    String sql = "SELECT character_id FROM raid_member "
+        + "WHERE raid_serial=? AND is_delayed=0 AND character_id<>?";
+    Set<Integer> ids = new LinkedHashSet<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, targetId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getInt(1));
+        }
+      }
+    }
+    return ids;
   }
 
   static Set<Integer> parseVoterIds(String raw) {
