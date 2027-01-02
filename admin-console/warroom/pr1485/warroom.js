@@ -41,17 +41,49 @@ function formatEpoch(sec) {
   return new Date(Number(sec) * 1000).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
-function riskLevelForCount(count, highRiskCount) {
-  if (highRiskCount >= 3 || count >= 30) {
+export function riskLevelForCount(count, stageHighRiskCount = 0) {
+  if (stageHighRiskCount >= 3 || count >= 30) {
     return 'suspend';
   }
-  if (highRiskCount >= 2 || count >= 22) {
+  if (stageHighRiskCount >= 2 || count >= 22) {
     return 'quarantine';
   }
-  if (highRiskCount >= 1 || count >= 15) {
+  if (stageHighRiskCount >= 1 || count >= 15) {
     return 'correct';
   }
   return count >= 8 ? 'observe' : 'pass';
+}
+
+export function buildHeatmapStages(worldRows, fairplayRows = []) {
+  const grouped = new Map();
+  const ownerToStage = new Map();
+  for (const row of Array.isArray(worldRows) ? worldRows : []) {
+    if (!row) {
+      continue;
+    }
+    const stage = String(row.stage || '未知场景');
+    const cur = grouped.get(stage) || { stage, count: 0, frames: 0, highRisk: 0 };
+    cur.count += 1;
+    cur.frames += Number(row.frames) || 0;
+    grouped.set(stage, cur);
+    if (row.id !== undefined && row.id !== null) {
+      ownerToStage.set(String(row.id), stage);
+    }
+  }
+  for (const alert of Array.isArray(fairplayRows) ? fairplayRows : []) {
+    if (!alert || (alert.verdict !== 'QUARANTINE' && alert.verdict !== 'AUTO_SUSPEND')) {
+      continue;
+    }
+    const explicitStage = alert.stage !== undefined && alert.stage !== null ? String(alert.stage).trim() : '';
+    const targetStage = explicitStage || (alert.owner != null ? ownerToStage.get(String(alert.owner)) : '');
+    const target = targetStage ? grouped.get(targetStage) : null;
+    if (target) {
+      target.highRisk += 1;
+    }
+  }
+  return Array.from(grouped.values())
+    .sort((a, b) => b.count - a.count)
+    .map(item => ({ ...item, level: riskLevelForCount(item.count, item.highRisk) }));
 }
 
 function renderStatusBar(state) {
@@ -73,19 +105,9 @@ function renderStatusBar(state) {
 }
 
 function renderHeatmap(state) {
-  const grouped = new Map();
-  for (const row of state.world) {
-    const stage = String(row.stage || '未知场景');
-    const cur = grouped.get(stage) || { stage, count: 0, frames: 0 };
-    cur.count += 1;
-    cur.frames += Number(row.frames || 0);
-    grouped.set(stage, cur);
-  }
-
-  const highRisk = state.fairplay.filter(a => a.verdict === 'QUARANTINE' || a.verdict === 'AUTO_SUSPEND').length;
   const heatRoot = $('heatmap-grid');
   clearNode(heatRoot);
-  const stages = Array.from(grouped.values()).sort((a, b) => b.count - a.count);
+  const stages = buildHeatmapStages(state.world, state.fairplay);
   if (stages.length === 0) {
     heatRoot.appendChild(createEl('div', 'metric-note', '暂无在线场景分布数据'));
     return;
@@ -94,7 +116,7 @@ function renderHeatmap(state) {
   const maxCount = Math.max(1, stages[0].count);
   for (const item of stages) {
     const cell = createEl('div', 'heat-cell');
-    setAttrs(cell, { 'data-level': riskLevelForCount(item.count, highRisk) });
+    setAttrs(cell, { 'data-level': item.level });
     const head = createEl('div', 'heat-head');
     head.appendChild(createEl('span', 'heat-name', item.stage));
     head.appendChild(createEl('span', 'heat-score', `${item.count} 人`));

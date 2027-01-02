@@ -255,3 +255,63 @@ test('主控三态集成：mock 与离线取证包 JSON 解析流程验证', asy
   assert.equal(offlineResult.report.status, VERIFY_STATUS.VERIFIED);
   assert.equal(offlineResult.healthState.reviewFamily.metrics.reviewStreams, 2);
 });
+
+test('策略阈值刻度：兼容 ServerTuning observe 键、历史 watch 键与非法数值兜底', () => {
+  const observeState = computeHealthPanelState({
+    tuningRows: [
+      { key: 'observe', default: 45 },
+      { key: 'correct', default: 65 },
+      { key: 'quarantine', default: 88 },
+      { key: 'suspend', default: 110 },
+    ],
+  });
+  assert.equal(observeState.policyScale.watch, 45);
+  assert.equal(observeState.policyScale.correct, 65);
+  assert.equal(observeState.policyScale.quarantine, 88);
+  assert.equal(observeState.policyScale.suspend, 110);
+
+  const legacyWatchState = computeHealthPanelState({
+    tuningRows: [
+      { key: 'watch', default: 35 },
+      { key: 'correct', default: 62 },
+      { key: 'quarantine', default: 86 },
+      { key: 'suspend', default: 105 },
+    ],
+  });
+  assert.equal(legacyWatchState.policyScale.watch, 35);
+  assert.equal(legacyWatchState.policyScale.correct, 62);
+  assert.equal(legacyWatchState.policyScale.quarantine, 86);
+  assert.equal(legacyWatchState.policyScale.suspend, 105);
+
+  const mixedOrderState = computeHealthPanelState({
+    tuningRows: [
+      { key: 'observe', default: 45 },
+      { key: 'watch', default: 35 },
+    ],
+  });
+  assert.equal(mixedOrderState.policyScale.watch, 45);
+
+  const invalidDefaultsState = computeHealthPanelState({
+    tuningRows: [
+      { key: 'observe', default: null },
+      { key: 'correct', default: Number.NaN },
+      { key: 'quarantine', default: Number.POSITIVE_INFINITY },
+      { key: 'suspend', default: '' },
+    ],
+  });
+  assert.equal(invalidDefaultsState.policyScale.watch, 30);
+  assert.equal(invalidDefaultsState.policyScale.correct, 60);
+  assert.equal(invalidDefaultsState.policyScale.quarantine, 85);
+  assert.equal(invalidDefaultsState.policyScale.suspend, 100);
+
+  const snapshotObserveState = computeHealthPanelState({
+    policySnapshot: { observe: 42, correct: 64 },
+  });
+  assert.equal(snapshotObserveState.policyScale.watch, 42);
+  assert.equal(snapshotObserveState.policyScale.correct, 64);
+
+  const snapshotExplicitWatchState = computeHealthPanelState({
+    policySnapshot: { observe: 42, watch: 36 },
+  });
+  assert.equal(snapshotExplicitWatchState.policyScale.watch, 36);
+});

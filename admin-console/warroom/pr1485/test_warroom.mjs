@@ -18,6 +18,7 @@ import {
 } from './l121_live_adapter.js';
 import { MockFeedController } from './mock_feed.js';
 import { mountTopology } from './topology.js';
+import { buildHeatmapStages, riskLevelForCount } from './warroom.js';
 
 const WARROOM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SCAN_EXTS = new Set(['.html', '.js', '.mjs', '.css']);
@@ -366,12 +367,69 @@ function runMockAndTopologySmokeTest() {
   return { mockAlerts: snap.fairplay.length, topoNodes: snap.topology.nodes.length };
 }
 
+function runHeatmapAttributionTest() {
+  const feed = new MockFeedController({ seed: 20261230 });
+  const snap = feed.snapshot();
+  const globalHighRisk = snap.fairplay.filter(
+    a => a.verdict === 'QUARANTINE' || a.verdict === 'AUTO_SUSPEND',
+  ).length;
+  assert.ok(globalHighRisk >= 3, `默认种子初始帧应包含至少 3 条高危告警，实际=${globalHighRisk}`);
+
+  const defaultStages = buildHeatmapStages(snap.world, snap.fairplay);
+  assert.equal(defaultStages.length, 6, '默认种子应输出 6 个场景');
+  assert.ok(
+    defaultStages.every(item => item.highRisk === 0),
+    '未绑定场景或角色的高危告警不应污染各场景 highRisk',
+  );
+  assert.ok(
+    defaultStages.some(item => item.level !== 'suspend'),
+    '存在全服高危告警时，6 个场景不应全部标红为 suspend',
+  );
+  assert.ok(
+    defaultStages.every(item => item.level === riskLevelForCount(item.count, 0)),
+    '无归因高危告警时各场景色阶应严格按单场景人数负载判定',
+  );
+
+  const syntheticWorld = [
+    { id: 30001, stage: '低负载城镇', frames: 120 },
+    { id: 30002, stage: '低负载城镇', frames: 150 },
+    { id: 30003, stage: '高危副本', frames: 400 },
+    { id: 30004, stage: '高危副本', frames: 420 },
+    { id: 30005, stage: '角色归因竞技场', frames: 300 },
+  ];
+  const syntheticAlerts = [
+    { id: 1, owner: 99901, stage: '高危副本', verdict: 'AUTO_SUSPEND' },
+    { id: 2, owner: 99902, stage: '高危副本', verdict: 'QUARANTINE' },
+    { id: 3, owner: 99903, stage: '高危副本', verdict: 'AUTO_SUSPEND' },
+    { id: 4, owner: 30005, verdict: 'QUARANTINE' },
+    { id: 5, owner: 30005, verdict: 'AUTO_SUSPEND' },
+    { id: 6, owner: 88888, verdict: 'AUTO_SUSPEND' },
+  ];
+  const attributed = buildHeatmapStages(syntheticWorld, syntheticAlerts);
+  const byStage = new Map(attributed.map(item => [item.stage, item]));
+  assert.equal(byStage.get('高危副本').highRisk, 3);
+  assert.equal(byStage.get('高危副本').level, 'suspend', '定向 stage 命中 3 条高危告警应独立升红');
+  assert.equal(byStage.get('角色归因竞技场').highRisk, 2);
+  assert.equal(byStage.get('角色归因竞技场').level, 'quarantine', 'owner 命中场景角色集合应计入该场景风险');
+  assert.equal(byStage.get('低负载城镇').highRisk, 0);
+  assert.equal(byStage.get('低负载城镇').level, 'pass', '低负载无告警场景应保持 pass 不受污染');
+  assert.deepEqual(buildHeatmapStages([], syntheticAlerts), [], '空 world 应返回空数组');
+
+  return {
+    defaultGlobalHighRisk: globalHighRisk,
+    defaultStageLevels: defaultStages.map(item => `${item.stage}:${item.level}`),
+    attributedHighRiskStageLevel: byStage.get('高危副本').level,
+    lowLoadStageLevel: byStage.get('低负载城镇').level,
+  };
+}
+
 async function main() {
   const security = runStaticSecurityGate();
   const dom = runIncrementalDomTest();
   const dualShape = await runFairPlayDualShapeTest();
   const adapter = await runAdapterDegradationAndTelemetryTest();
   const smoke = runMockAndTopologySmokeTest();
+  const heatmap = runHeatmapAttributionTest();
 
   const summary = {
     status: 'PASS',
@@ -380,6 +438,7 @@ async function main() {
     dualShape,
     adapter,
     smoke,
+    heatmap,
   };
   console.log(JSON.stringify(summary, null, 2));
 }
