@@ -26,6 +26,11 @@ from l113_arbitrage_fixtures import (
     fixture_clean_control,
     fixture_large_scale_benchmark,
 )
+from l113_enhance_markov import (
+    cumulative_chain_expectation,
+    solo_enhance_chance_bps,
+    step_expectation,
+)
 from l113_formula_extractor_pr1503 import (
     extract_economy_rules,
     load_optional_sqlite,
@@ -61,6 +66,45 @@ class TestL113FormulaExtractor(unittest.TestCase):
         attempts, gold = rules.solo_enhance_expected_cost(70, 3, pity=11)
         self.assertGreater(attempts, 3.0)
         self.assertGreater(gold, 450.0)
+
+    def test_solo_high_tier_prd_and_vanilla_downgrade_parity_with_pr1508(self) -> None:
+        rules = extract_economy_rules(_REPO_ROOT)
+        self.assertEqual(rules.solo_high_tier_targets, (0.065, 0.055, 0.045, 0.035, 0.025))
+        self.assertEqual(rules.solo_high_tier_limits, (22, 26, 32, 41, 58))
+        self.assertEqual(rules.solo_enhance_chance_bp(15, 0), 51)
+        for lvl in range(15, 20):
+            cap = rules.solo_high_tier_limits[lvl - 15]
+            self.assertEqual(rules.solo_enhance_chance_bp(lvl, 0), solo_enhance_chance_bps(lvl, 0))
+            self.assertLess(rules.solo_enhance_chance_bp(lvl, cap - 2), 10000)
+            self.assertEqual(rules.solo_enhance_chance_bp(lvl, cap - 1), 10000)
+
+        # Solo +0..+20 parity between PR1503 and PR1508
+        for target in (10, 15, 16, 20):
+            att_1503, gold_1503 = rules.solo_enhance_expected_cost(70, target)
+            att_1508, gold_1508, _ = cumulative_chain_expectation(70, target, solo_mode=True)
+            self.assertLess(abs(att_1503 - att_1508), 1e-9)
+            self.assertLess(abs(gold_1503 - gold_1508), 1e-9)
+
+        # Vanilla +10..+15 downgrade absorbing chain parity between PR1503 and PR1508
+        for lvl in range(10, 15):
+            att_1503, gold_1503 = rules.vanilla_enhance_step_cost(70, lvl, grade="RARE")
+            step_1508 = step_expectation(70, lvl, grade="RARE", solo_mode=False)
+            self.assertLess(abs(att_1503 - step_1508.expected_attempts), 1e-9)
+            self.assertLess(abs(gold_1503 - step_1508.expected_gold), 1e-9)
+
+        att_1503, gold_1503 = rules.vanilla_enhance_expected_cost(70, 15, grade="RARE")
+        att_1508, gold_1508, _ = cumulative_chain_expectation(70, 15, grade="RARE", solo_mode=False)
+        self.assertLess(abs(att_1503 - att_1508), 1e-9)
+        self.assertLess(abs(gold_1503 - gold_1508), 1e-9)
+
+        prot_att_1503, prot_gold_1503 = rules.vanilla_enhance_expected_cost(
+            70, 15, grade="RARE", has_protection=True
+        )
+        prot_att_1508, prot_gold_1508, _ = cumulative_chain_expectation(
+            70, 15, grade="RARE", solo_mode=False, has_protection=True
+        )
+        self.assertLess(abs(prot_att_1503 - prot_att_1508), 1e-9)
+        self.assertLess(abs(prot_gold_1503 - prot_gold_1508), 1e-9)
 
     def test_optional_sqlite_and_xml_loaders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

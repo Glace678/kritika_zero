@@ -11,7 +11,25 @@ from pathlib import Path
 import math
 import re
 import sqlite3
+import sys
 import xml.etree.ElementTree as ET
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from l113_enhance_markov import (
+    BASIS_POINTS,
+    HIGH_TIER_LIMITS,
+    HIGH_TIER_MIN_LEVEL,
+    HIGH_TIER_TARGETS,
+    MAX_ENHANCE_LEVEL,
+    VANILLA_CHANCE_BPS,
+    VANILLA_DOWNGRADE_MIN_LEVEL,
+    high_tier_prd_profile,
+    solo_enhance_chance_bps,
+    solo_level_expected_attempts,
+)
 
 
 REQUIRED_SOURCE_SPECS = (
@@ -89,6 +107,8 @@ class ExtractedEconomyRules:
     light_enhance_rate_bonus: float
     sources: list[SourceExtractionRecord]
     auxiliary_sources: list[SourceExtractionRecord]
+    solo_high_tier_targets: tuple[float, ...] = HIGH_TIER_TARGETS
+    solo_high_tier_limits: tuple[int, ...] = HIGH_TIER_LIMITS
 
     def get_sell_price(self, item_level: int, item_grade: str, price_category: str) -> int:
         if price_category == "EQUIPMENT":
@@ -174,30 +194,80 @@ class ExtractedEconomyRules:
 
     @staticmethod
     def solo_enhance_chance_bp(enhance_level: int, misses: int) -> int:
-        e = max(0, min(20, enhance_level))
-        m = max(0, min(10, misses))
-        return max(1800, min(10000, 10000 - 420 * e + 1000 * m))
+        return solo_enhance_chance_bps(enhance_level, misses)
 
     @classmethod
     def solo_enhance_expected_cost(
         cls, item_level: int, target_level: int, pity: int = 11
     ) -> tuple[float, float]:
-        """Exact absorbing Markov chain expected attempts and gold matching EnhancementChain.java."""
+        """Exact absorbing Markov chain expected attempts and gold matching SoloEconomy/EnhancementChain."""
+        if item_level < 1 or item_level > 150:
+            raise ValueError(f"Unsupported item_level: {item_level}")
+        if target_level < 1 or target_level > MAX_ENHANCE_LEVEL:
+            raise ValueError(f"Unsupported target_level: {target_level}")
         total_attempts = 0.0
         total_gold = 0.0
         for level in range(target_level):
             fee = cls.solo_enhance_fee(item_level, level)
-            expected_attempts = 0.0
-            survival = 1.0
-            for misses in range(pity):
-                expected_attempts += survival
-                chance_bp = 10000 if misses + 1 == pity else cls.solo_enhance_chance_bp(level, misses)
-                if chance_bp >= 10000:
-                    break
-                survival *= 1.0 - (chance_bp / 10000.0)
+            expected_attempts = solo_level_expected_attempts(level, pity=pity)
             total_attempts += expected_attempts
             total_gold += expected_attempts * fee
         return total_attempts, total_gold
+
+    def _vanilla_enhance_steps(
+        self,
+        item_level: int,
+        max_level: int,
+        grade: str,
+        has_protection: bool,
+    ) -> list[tuple[float, float]]:
+        steps: list[tuple[float, float]] = []
+        prev_att = 0.0
+        prev_gold = 0.0
+        for level in range(max_level):
+            fee = max(1, math.floor(self.get_enhance_fee(item_level, level, grade)))
+            prob = VANILLA_CHANCE_BPS[level] / float(BASIS_POINTS)
+            if prob <= 0.0:
+                raise ValueError(f"Non-positive enhance probability at level {level}: {prob}")
+            if not has_protection and level >= VANILLA_DOWNGRADE_MIN_LEVEL:
+                fail = 1.0 - prob
+                att = (1.0 + fail * prev_att) / prob
+                gold = (float(fee) + fail * prev_gold) / prob
+            else:
+                att = 1.0 / prob
+                gold = float(fee) / prob
+            steps.append((att, gold))
+            prev_att, prev_gold = att, gold
+        return steps
+
+    def vanilla_enhance_step_cost(
+        self,
+        item_level: int,
+        from_level: int,
+        grade: str = "HIGH",
+        has_protection: bool = False,
+    ) -> tuple[float, float]:
+        """Exact vanilla +k -> +(k+1) expected (attempts, gold) with curEnh >= 10 downgrade chain."""
+        if item_level < 1 or item_level > 150:
+            raise ValueError(f"Unsupported item_level: {item_level}")
+        if from_level < 0 or from_level >= MAX_ENHANCE_LEVEL:
+            raise ValueError(f"Unsupported enhancement level: {from_level}")
+        return self._vanilla_enhance_steps(item_level, from_level + 1, grade, has_protection)[-1]
+
+    def vanilla_enhance_expected_cost(
+        self,
+        item_level: int,
+        target_level: int,
+        grade: str = "HIGH",
+        has_protection: bool = False,
+    ) -> tuple[float, float]:
+        """Exact cumulative vanilla +0 -> +target expected (attempts, gold) with curEnh >= 10 downgrade."""
+        if item_level < 1 or item_level > 150:
+            raise ValueError(f"Unsupported item_level: {item_level}")
+        if target_level < 1 or target_level > MAX_ENHANCE_LEVEL:
+            raise ValueError(f"Unsupported target_level: {target_level}")
+        steps = self._vanilla_enhance_steps(item_level, target_level, grade, has_protection)
+        return sum(a for a, _ in steps), sum(g for _, g in steps)
 
 
 def read_text_auto(path: Path) -> tuple[str, str]:
@@ -299,6 +369,18 @@ def _parse_disassemble_fee_lua(text: str) -> dict[str, float]:
     return {k: float(v) for k, v in re.findall(pattern, text, re.S)}
 
 
+def _parse_solo_high_tier_prd(text: str) -> tuple[tuple[float, ...], tuple[int, ...]]:
+    targets_m = re.search(r"HIGH_TIER_TARGETS\s*=\s*\{([^}]+)\}", text)
+    limits_m = re.search(r"HIGH_TIER_LIMITS\s*=\s*\{([^}]+)\}", text)
+    if not targets_m or not limits_m:
+        return HIGH_TIER_TARGETS, HIGH_TIER_LIMITS
+    targets = tuple(float(tok.strip()) for tok in targets_m.group(1).split(",") if tok.strip())
+    limits = tuple(int(tok.strip()) for tok in limits_m.group(1).split(",") if tok.strip())
+    if len(targets) != len(limits) or not targets:
+        return HIGH_TIER_TARGETS, HIGH_TIER_LIMITS
+    return targets, limits
+
+
 def _extract_source_record(repo_root: Path, name: str, rel_path: str) -> tuple[SourceExtractionRecord, str]:
     full_path = repo_root / rel_path
     if not full_path.is_file():
@@ -340,7 +422,14 @@ def _summarize_source(name: str, text: str) -> dict[str, object]:
     if name == "P12CashExchange.java":
         return {"default_hours": _int_const(text, "DEFAULT_ORDER_HOURS", 24), "has_exchange_rate": "exchange_rate" in text}
     if name == "SoloEconomy.java":
-        return {"has_sell": "sell(" in text, "has_enhance_chance": "enhanceChance(" in text}
+        targets, limits = _parse_solo_high_tier_prd(text)
+        return {
+            "has_sell": "sell(" in text,
+            "has_enhance_chance": "enhanceChance(" in text,
+            "high_tier_targets": list(targets),
+            "high_tier_limits": list(limits),
+            "high_tier_plus15_first_bps": high_tier_prd_profile(HIGH_TIER_MIN_LEVEL).chance_bps(0),
+        }
     if name == "EnhancementChain.java":
         return {"basis_points": _int_const(text, "BASIS_POINTS", 10000), "pity": _int_const(text, "UNFORCED_PITY", 11)}
     return {"stone_id": "Event_Bind_EnhanceStone" in text}
@@ -371,6 +460,7 @@ def extract_economy_rules(repo_root: str | Path) -> ExtractedEconomyRules:
     jackpot_m = re.search(r"rand\s*<\s*([0-9.]+)", texts.get("GetDisassembleOutputId.lua", ""))
     jackpot_rate = float(jackpot_m.group(1)) if jackpot_m else 0.05
     buyback_limit = _int_const(texts.get("BuyBackService.java", ""), "LIMIT", 16)
+    solo_targets, solo_limits = _parse_solo_high_tier_prd(texts.get("SoloEconomy.java", ""))
 
     return ExtractedEconomyRules(
         grade_rates=rates or dict(DEFAULT_GRADE_RATES),
@@ -389,6 +479,8 @@ def extract_economy_rules(repo_root: str | Path) -> ExtractedEconomyRules:
         light_enhance_rate_bonus=light_rate,
         sources=records,
         auxiliary_sources=aux_records,
+        solo_high_tier_targets=solo_targets,
+        solo_high_tier_limits=solo_limits,
     )
 
 

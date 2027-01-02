@@ -40,15 +40,20 @@ from l113_channel_models import (
     NpcShopOffer,
 )
 from l113_enhance_markov import (
+    HIGH_TIER_LIMITS,
     cumulative_chain_expectation,
+    high_tier_prd_profile,
     solo_enhance_chance_bps,
     solo_enhance_fee,
     solo_level_expected_attempts,
+    step_expectation,
+    vanilla_enhance_chance_bps,
+    vanilla_enhance_fee,
 )
 
 
 class TestEnhanceMarkovFormulas(unittest.TestCase):
-    """Verify faithful parity with SoloEconomy.java and EnhancementChain.java."""
+    """Verify faithful parity with SoloEconomy.java, EnhanceService.java, and EnhancementChain.java."""
 
     def test_solo_fee_chance_and_absorbing_attempts(self) -> None:
         self.assertEqual(solo_enhance_fee(50, 0), 110)
@@ -65,6 +70,88 @@ class TestEnhanceMarkovFormulas(unittest.TestCase):
         self.assertAlmostEqual(attempts, expected_attempts, places=10)
         self.assertAlmostEqual(gold, expected_gold, places=10)
         self.assertAlmostEqual(stones, expected_attempts, places=10)
+
+    def test_vanilla_downgrade_absorbing_chain_plus10_to_plus15(self) -> None:
+        # Exact rational recurrence for Lv70 RARE without protection (curEnh >= 10 downgrades to curEnh - 1)
+        expected_steps = {
+            10: (55.0 / 3.0, 1870.0 / 3.0),
+            11: (995.0 / 9.0, 35090.0 / 9.0),
+            12: (1005.0, 35810.0),
+            13: (11570.0, 412952.5),
+            14: (219850.0, 7848357.5),
+        }
+        for lvl, (exp_att, exp_gold) in expected_steps.items():
+            step = step_expectation(
+                item_level=70, from_level=lvl, grade="RARE", solo_mode=False, stones_per_attempt=2.0
+            )
+            self.assertLess(abs(step.expected_attempts - exp_att), 1e-9)
+            self.assertLess(abs(step.expected_gold - exp_gold), 1e-9)
+            self.assertLess(abs(step.expected_stones - 2.0 * exp_att), 1e-9)
+
+        # Protected vanilla mode falls back to geometric 1/p_k with no downgrade coupling
+        prot_step = step_expectation(
+            item_level=70, from_level=10, grade="RARE", solo_mode=False, has_protection=True
+        )
+        p10 = vanilla_enhance_chance_bps(10) / 10000.0
+        self.assertAlmostEqual(prot_step.expected_attempts, 1.0 / p10, places=12)
+        self.assertAlmostEqual(
+            prot_step.expected_gold, vanilla_enhance_fee(70, "RARE", 10) / p10, places=12
+        )
+
+        # Cumulative 0->15 equals sum of exact steps
+        cum_att, cum_gold, cum_stones = cumulative_chain_expectation(
+            item_level=70, target_level=15, grade="RARE", solo_mode=False, stones_per_attempt=1.5
+        )
+        sum_att = sum(
+            step_expectation(70, k, grade="RARE", solo_mode=False).expected_attempts for k in range(15)
+        )
+        sum_gold = sum(
+            step_expectation(70, k, grade="RARE", solo_mode=False).expected_gold for k in range(15)
+        )
+        self.assertLess(abs(cum_att - sum_att), 1e-9)
+        self.assertLess(abs(cum_gold - sum_gold), 1e-9)
+        self.assertLess(abs(cum_stones - 1.5 * sum_att), 1e-9)
+
+    def test_vanilla_plus11_no_false_positive_arbitrage(self) -> None:
+        # Lv70 RARE: buy 1000g, true vanilla +0->+11 gold cost ~853.19g (total ~1853.19g), sell 1647g (ROI ~ -11.13%)
+        # Previously misreported as +14.35% arbitrage when +10->+11 downgrade was ignored.
+        offers = (
+            NpcShopOffer("G_70", "Rare_Gear_70", buy_gold=1000.0, unit_sell_price=1.0),
+        )
+        plan = EnhancePlan(
+            "Rare_Gear_70",
+            item_level=70,
+            max_level=11,
+            grade="RARE",
+            solo_mode=False,
+            stones_per_attempt=0.0,
+            enhanced_sell_prices={11: 1647.0},
+        )
+        report = audit_economy(EconomySnapshot(solo_mode=False, npc_offers=offers, enhance_plans=(plan,)))
+        self.assertFalse(report.has_arbitrage)
+
+    def test_solo_high_tier_prd_plus15_to_plus19(self) -> None:
+        self.assertEqual(solo_enhance_chance_bps(15, 0), 51)
+        expected_caps = (22, 26, 32, 41, 58)
+        self.assertEqual(HIGH_TIER_LIMITS, expected_caps)
+        for offset, cap in enumerate(expected_caps):
+            lvl = 15 + offset
+            profile = high_tier_prd_profile(lvl)
+            self.assertEqual(profile.cap, cap)
+            self.assertLess(solo_enhance_chance_bps(lvl, cap - 2), 10000)
+            self.assertEqual(solo_enhance_chance_bps(lvl, cap - 1), 10000)
+            expected_att = solo_level_expected_attempts(lvl)
+            self.assertAlmostEqual(expected_att, 1.0 / profile.target, delta=0.01)
+
+        att_20, gold_20, stones_20 = cumulative_chain_expectation(
+            item_level=70, target_level=20, solo_mode=True
+        )
+        att_15, gold_15, _ = cumulative_chain_expectation(
+            item_level=70, target_level=15, solo_mode=True
+        )
+        self.assertGreater(att_20, att_15 + 100.0)
+        self.assertGreater(gold_20, gold_15)
+        self.assertAlmostEqual(stones_20, att_20, places=9)
 
 
 class TestSevenChannelsIndividual(unittest.TestCase):
