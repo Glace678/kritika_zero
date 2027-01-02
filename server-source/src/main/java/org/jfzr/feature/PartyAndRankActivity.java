@@ -238,6 +238,10 @@ public final class PartyAndRankActivity {
     }
     if ("PartyMiniGameSystem".equals(systemName)
         && org.jfzr.pvp.PartyMiniGameService.supports(opcode)) {
+      if (characterId <= 0) {
+        overrides.put("Result", 1);
+        return;
+      }
       org.jfzr.pvp.PartyMiniGameService.handlePacket(
           stateDao, characterId, clientSession, packet, overrides);
       return;

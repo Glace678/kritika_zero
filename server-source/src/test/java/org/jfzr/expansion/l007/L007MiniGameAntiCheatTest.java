@@ -11,9 +11,11 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -21,11 +23,13 @@ import org.jfzr.expansion.l007.L007ActionAntiCheatShield.RejectReason;
 import org.jfzr.expansion.l007.L007ActionAntiCheatShield.ShieldDecision;
 import org.jfzr.expansion.l007.L007TileRewardEscrow.SettlementOutcome;
 import org.jfzr.expansion.l007.L007TileRewardEscrow.StageResult;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.PartyMiniGameBroadcaster;
 import org.jfzr.pvp.PartyMiniGameService;
+import org.jfzr.session.Session;
 
 public final class L007MiniGameAntiCheatTest {
   private static final long UTC_DAY_BASE = 1_735_689_600_000L; // 2025-01-01T00:00:00Z
@@ -53,6 +57,10 @@ public final class L007MiniGameAntiCheatTest {
       testCase3ShieldBlocksMalformedRapidAndNoRoomWithZeroWrites(dao, engine);
       testCase4StartedAtZeroOrNegativeStrictlyRejectsReward(dao);
       testCase5SecureRandomDistributionAndDeterminism();
+      testCase6EndToEndNoRoomAndMalformedPacketsZeroWrites(dao, engine);
+      testCase7EndToEndInRoomRateLimitAndSingleWriteTxn(dao, engine);
+      testCase8HandlePacketDiceDecoupledFromPredictableFormula(dao);
+      testCase9ActiveMatchIndexLifecycleAndSelfHealing(dao, engine);
 
       check(engine.errors() == 0L, "WAL batch engine must report 0 errors");
       System.out.println(
@@ -339,6 +347,418 @@ public final class L007MiniGameAntiCheatTest {
     }
   }
 
+  // Case 6: 端到端无房角色与畸形包（经 PartyAndRankActivity 与 PartyMiniGameService.handlePacket）严格 0 写
+  private static void testCase6EndToEndNoRoomAndMalformedPacketsZeroWrites(
+      P12WaveStateDao dao, SqliteWriteBatchEngine engine) {
+    int noRoomChar = 599;
+    PartyMiniGameService.resetAntiCheatState(noRoomChar);
+    Session noRoomSession = makeSession(noRoomChar, 5099L, "acc5099");
+    Session invalidSession = makeSession(0, 0L, "guest");
+    AtomicLong clock = new AtomicLong(UTC_DAY_BASE + 20_000_000L);
+    PartyMiniGameService.setClock(clock::get);
+    try {
+      long commitsBefore = engine.commits();
+
+      int[] nonMatchOps = {
+          PartyMiniGameService.OP_START,
+          PartyMiniGameService.OP_READY,
+          PartyMiniGameService.OP_SELECT_MODE,
+          PartyMiniGameService.OP_ACTION,
+          PartyMiniGameService.OP_GOAL_EVENT_STAGE,
+          PartyMiniGameService.OP_END_EVENT_STAGE
+      };
+
+      // 6a. characterId <= 0 rejected immediately at PartyAndRankActivity route
+      for (int badCharId : new int[] {0, -1}) {
+        for (int op : nonMatchOps) {
+          Map<String, Object> ov = new LinkedHashMap<>();
+          P12SocialService.handleWave3(
+              dao, badCharId, invalidSession, "PartyMiniGameSystem", new Packet(op, new byte[0]), ov);
+          check(Integer.valueOf(1).equals(ov.get("Result")),
+              "Case6: badCharId=" + badCharId + " op=0x" + Integer.toHexString(op) + " must return Result=1");
+        }
+        Map<String, Object> ovAuto = new LinkedHashMap<>();
+        P12SocialService.handleWave3(
+            dao, badCharId, invalidSession, "PartyMiniGameSystem",
+            new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ovAuto);
+        check(Integer.valueOf(1).equals(ovAuto.get("Result")),
+            "Case6: badCharId=" + badCharId + " OP_AUTO_MATCHING must return Result=1");
+      }
+
+      // 6b. Malformed payloads across all 6 non-matching opcodes
+      Object[][] malformedCases = {
+          {PartyMiniGameService.OP_START, new byte[] {1, 2}},
+          {PartyMiniGameService.OP_START, new PacketWriter().u32(-1).toByteArray()},
+          {PartyMiniGameService.OP_READY, new byte[] {1, 2}},
+          {PartyMiniGameService.OP_READY, new byte[] {2}},
+          {PartyMiniGameService.OP_SELECT_MODE, new byte[] {1, 2}},
+          {PartyMiniGameService.OP_SELECT_MODE, new PacketWriter().u32(0).toByteArray()},
+          {PartyMiniGameService.OP_SELECT_MODE, new PacketWriter().u32(1001).toByteArray()},
+          {PartyMiniGameService.OP_ACTION, new byte[] {1, 2}},
+          {PartyMiniGameService.OP_ACTION, new PacketWriter().u32(-1).toByteArray()},
+          {PartyMiniGameService.OP_ACTION, new PacketWriter().u32(2).toByteArray()},
+          {PartyMiniGameService.OP_ACTION, new PacketWriter().u32(999).toByteArray()},
+          {PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[] {1, 2}},
+          {PartyMiniGameService.OP_GOAL_EVENT_STAGE,
+              new PacketWriter().u32(Float.floatToRawIntBits(-1.5f)).toByteArray()},
+          {PartyMiniGameService.OP_GOAL_EVENT_STAGE,
+              new PacketWriter().u32(Float.floatToRawIntBits(Float.NaN)).toByteArray()},
+          {PartyMiniGameService.OP_END_EVENT_STAGE, new byte[] {1, 2}},
+          {PartyMiniGameService.OP_END_EVENT_STAGE, new byte[] {2}}
+      };
+      for (Object[] mc : malformedCases) {
+        int op = (Integer) mc[0];
+        byte[] body = (byte[]) mc[1];
+        clock.addAndGet(500L);
+        Map<String, Object> ov = new LinkedHashMap<>();
+        PartyMiniGameService.handlePacket(dao, noRoomChar, noRoomSession, new Packet(op, body), ov);
+        check(Integer.valueOf(1).equals(ov.get("Result")),
+            "Case6: malformed op=0x" + Integer.toHexString(op) + " must return Result=1");
+        if (op == PartyMiniGameService.OP_GOAL_EVENT_STAGE
+            || op == PartyMiniGameService.OP_END_EVENT_STAGE) {
+          check(Boolean.TRUE.equals(ov.get("zenith.suppressUnresolvedReply")),
+              "Case6: malformed op=0x" + Integer.toHexString(op) + " preserves suppressUnresolvedReply");
+        }
+      }
+
+      // 6c. Valid empty payloads for all 6 non-matching opcodes from no-room character
+      for (int op : nonMatchOps) {
+        clock.addAndGet(500L);
+        Map<String, Object> ov = new LinkedHashMap<>();
+        P12SocialService.handleWave3(
+            dao, noRoomChar, noRoomSession, "PartyMiniGameSystem", new Packet(op, new byte[0]), ov);
+        check(Integer.valueOf(1).equals(ov.get("Result")),
+            "Case6: no-room valid empty op=0x" + Integer.toHexString(op) + " must return Result=1");
+        if (op == PartyMiniGameService.OP_GOAL_EVENT_STAGE
+            || op == PartyMiniGameService.OP_END_EVENT_STAGE) {
+          check(Boolean.TRUE.equals(ov.get("zenith.suppressUnresolvedReply")),
+              "Case6: no-room op=0x" + Integer.toHexString(op) + " preserves suppressUnresolvedReply");
+        }
+      }
+
+      long commitsAfter = engine.commits();
+      check(commitsAfter == commitsBefore,
+          "Case6: all no-room/malformed/invalid-char packets must trigger strictly 0 SQLite writes"
+              + " (before=" + commitsBefore + ", after=" + commitsAfter + ")");
+    } finally {
+      PartyMiniGameService.resetClock();
+      PartyMiniGameService.resetAntiCheatState(noRoomChar);
+    }
+  }
+
+  // Case 7: 房内冷却/频控拦截 0 写，合法 SelectMode/Action/Goal/End 每包最多 1 次写事务
+  private static void testCase7EndToEndInRoomRateLimitAndSingleWriteTxn(
+      P12WaveStateDao dao, SqliteWriteBatchEngine engine) {
+    int c1 = 701;
+    int c2 = 702;
+    PartyMiniGameService.resetAntiCheatState(c1);
+    PartyMiniGameService.resetAntiCheatState(c2);
+    Session s1 = makeSession(c1, 7001L, "acc7001");
+    Session s2 = makeSession(c2, 7002L, "acc7002");
+    AtomicLong clock = new AtomicLong(UTC_DAY_BASE + 30_000_000L);
+    PartyMiniGameService.setClock(clock::get);
+    try {
+      long matchId = PartyMiniGameService.autoMatch(dao, c1, "P701", 7);
+      check(PartyMiniGameService.autoMatch(dao, c2, "P702", 7) == matchId,
+          "Case7: 701 and 702 matched into same lobby");
+
+      // SelectMode <= 1 write commit
+      long cBefore = engine.commits();
+      Map<String, Object> ovSel = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1,
+          new Packet(PartyMiniGameService.OP_SELECT_MODE, new PacketWriter().u32(2).toByteArray()),
+          ovSel);
+      check(Integer.valueOf(0).equals(ovSel.get("Result")), "Case7: OP_SELECT_MODE succeeded");
+      check(engine.commits() - cBefore <= 1L,
+          "Case7: OP_SELECT_MODE must trigger <= 1 write commit, got=" + (engine.commits() - cBefore));
+
+      // Ready & Start <= 1 write commit each
+      for (Session s : new Session[] {s1, s2}) {
+        long rb = engine.commits();
+        Map<String, Object> ovR = new LinkedHashMap<>();
+        PartyMiniGameService.handlePacket(
+            dao, s.characterId(), s,
+            new Packet(PartyMiniGameService.OP_READY, new byte[] {1}), ovR);
+        check(Integer.valueOf(0).equals(ovR.get("Result")), "Case7: OP_READY succeeded");
+        check(engine.commits() - rb <= 1L, "Case7: OP_READY <= 1 write commit");
+      }
+      long sb = engine.commits();
+      Map<String, Object> ovStart = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1, new Packet(PartyMiniGameService.OP_START, new byte[0]), ovStart);
+      check(Integer.valueOf(0).equals(ovStart.get("Result")), "Case7: OP_START succeeded");
+      check(engine.commits() - sb <= 1L, "Case7: OP_START <= 1 write commit");
+
+      // Valid OP_ACTION <= 1 write commit (even with publishChangedEventPoints -> loadMatchScores)
+      clock.addAndGet(500L);
+      long ab = engine.commits();
+      Map<String, Object> ovAct = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1,
+          new Packet(PartyMiniGameService.OP_ACTION, new PacketWriter().u32(0).toByteArray()),
+          ovAct);
+      check(Integer.valueOf(0).equals(ovAct.get("Result")), "Case7: first OP_ACTION succeeded");
+      check(engine.commits() - ab <= 1L,
+          "Case7: OP_ACTION must trigger <= 1 write commit, got=" + (engine.commits() - ab));
+
+      // Rapid-fire OP_ACTION within 400ms -> blocked with Result=1 and 0 writes
+      clock.addAndGet(100L);
+      long rapidBefore = engine.commits();
+      Map<String, Object> ovRapid = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1,
+          new Packet(PartyMiniGameService.OP_ACTION, new PacketWriter().u32(0).toByteArray()),
+          ovRapid);
+      check(Integer.valueOf(1).equals(ovRapid.get("Result")),
+          "Case7: rapid OP_ACTION within 400ms rejected with Result=1");
+      check(engine.commits() == rapidBefore,
+          "Case7: rapid OP_ACTION blocked with strictly 0 write commits");
+
+      // Sliding-window burst (>10 guarded requests in 10s window) -> 11th blocked with 0 writes
+      // c1 already used 1 slot in the 10s window (the first OP_ACTION above); send 9 more spaced 500ms apart
+      for (int i = 0; i < 9; i++) {
+        clock.addAndGet(500L);
+        Map<String, Object> ovFill = new LinkedHashMap<>();
+        PartyMiniGameService.handlePacket(
+            dao, c1, s1, new Packet(PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[0]), ovFill);
+      }
+      clock.addAndGet(500L);
+      long burstBefore = engine.commits();
+      Map<String, Object> ovBurst = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1,
+          new Packet(PartyMiniGameService.OP_ACTION, new PacketWriter().u32(0).toByteArray()),
+          ovBurst);
+      check(Integer.valueOf(1).equals(ovBurst.get("Result")),
+          "Case7: 11th guarded packet in 10s window rejected with Result=1");
+      check(engine.commits() == burstBefore,
+          "Case7: rate-limited burst packet blocked with strictly 0 write commits");
+
+      // Reset bucket and advance to lap completion, then test OP_GOAL_EVENT_STAGE and OP_END_EVENT_STAGE <= 1 write
+      PartyMiniGameService.resetAntiCheatState(c1);
+      PartyMiniGameService.resetAntiCheatState(c2);
+      // After c1's first action, it is c2's turn; alternate deterministic moves until c1 completes a lap
+      PartyMiniGameService.performAction(dao, matchId, c2, 6, clock.addAndGet(100L));
+      for (int i = 0; i < 4; i++) {
+        PartyMiniGameService.performAction(dao, matchId, c1, 6, clock.addAndGet(100L));
+        PartyMiniGameService.performAction(dao, matchId, c2, 6, clock.addAndGet(100L));
+      }
+
+      long gb = engine.commits();
+      Map<String, Object> ovGoal = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1, new Packet(PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[0]), ovGoal);
+      check(Integer.valueOf(0).equals(ovGoal.get("Result")), "Case7: OP_GOAL_EVENT_STAGE succeeded");
+      check(engine.commits() - gb <= 1L,
+          "Case7: OP_GOAL_EVENT_STAGE must trigger <= 1 write commit, got=" + (engine.commits() - gb));
+
+      // Short match (<10s from start) settles with 0 reward gold -> strictly 1 write commit
+      long eb = engine.commits();
+      Map<String, Object> ovEnd = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1, new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ovEnd);
+      check(Integer.valueOf(0).equals(ovEnd.get("Result")), "Case7: OP_END_EVENT_STAGE succeeded");
+      check(engine.commits() - eb <= 1L,
+          "Case7: OP_END_EVENT_STAGE must trigger <= 1 write commit, got=" + (engine.commits() - eb));
+
+      // Subsequent OP_END_EVENT_STAGE after settlement rejected at read-only layer with 0 writes
+      long dupBefore = engine.commits();
+      Map<String, Object> ovDup = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1, new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ovDup);
+      check(Integer.valueOf(1).equals(ovDup.get("Result"))
+          && Boolean.TRUE.equals(ovDup.get("zenith.suppressUnresolvedReply")),
+          "Case7: post-settlement OP_END_EVENT_STAGE rejected with Result=1 + suppressUnresolvedReply");
+      check(engine.commits() == dupBefore,
+          "Case7: post-settlement OP_END_EVENT_STAGE triggers strictly 0 write commits");
+    } finally {
+      PartyMiniGameService.resetClock();
+      PartyMiniGameService.resetAntiCheatState(c1);
+      PartyMiniGameService.resetAntiCheatState(c2);
+    }
+  }
+
+  // Case 8: handlePacket OP_ACTION 掷骰来自 SecureRandom，与时间戳异或公式解耦；直接单测仍保留 1..6 确定性
+  private static void testCase8HandlePacketDiceDecoupledFromPredictableFormula(P12WaveStateDao dao) {
+    int c1 = 703;
+    int c2 = 704;
+    Session s1 = makeSession(c1, 7003L, "acc7003");
+    Session s2 = makeSession(c2, 7004L, "acc7004");
+    long fixedNow = UTC_DAY_BASE + 40_000_000L;
+    PartyMiniGameService.setClock(() -> fixedNow);
+    try {
+      int predictableC1 = 1 + (int) (Math.abs((fixedNow ^ (c1 * 31L)) % 6L));
+      int predictableC2 = 1 + (int) (Math.abs((fixedNow ^ (c2 * 31L)) % 6L));
+      int deviations = 0;
+      int samples = 0;
+
+      for (int m = 0; m < 4; m++) {
+        PartyMiniGameService.resetAntiCheatState(c1);
+        PartyMiniGameService.resetAntiCheatState(c2);
+        long matchId = PartyMiniGameService.autoMatch(dao, c1, "P703", 3);
+        check(PartyMiniGameService.autoMatch(dao, c2, "P704", 3) == matchId, "Case8: pair matched");
+        check(PartyMiniGameService.setReady(dao, matchId, c1, true), "Case8: c1 ready");
+        check(PartyMiniGameService.setReady(dao, matchId, c2, true), "Case8: c2 ready");
+        check(PartyMiniGameService.startMatch(dao, matchId, c1, fixedNow), "Case8: started");
+
+        for (int turn = 0; turn < 4; turn++) {
+          PartyMiniGameService.resetAntiCheatState(c1);
+          Map<String, Object> ov1 = new LinkedHashMap<>();
+          PartyMiniGameService.handlePacket(
+              dao, c1, s1, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov1);
+          check(Integer.valueOf(0).equals(ov1.get("Result")), "Case8: c1 action ok");
+          int roll1 = ((Number) ov1.get("DiceNumber")).intValue();
+          check(roll1 >= 1 && roll1 <= 6, "Case8: c1 roll in [1,6]");
+          if (roll1 != predictableC1) {
+            deviations++;
+          }
+          samples++;
+
+          PartyMiniGameService.resetAntiCheatState(c2);
+          Map<String, Object> ov2 = new LinkedHashMap<>();
+          PartyMiniGameService.handlePacket(
+              dao, c2, s2, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov2);
+          check(Integer.valueOf(0).equals(ov2.get("Result")), "Case8: c2 action ok");
+          int roll2 = ((Number) ov2.get("DiceNumber")).intValue();
+          check(roll2 >= 1 && roll2 <= 6, "Case8: c2 roll in [1,6]");
+          if (roll2 != predictableC2) {
+            deviations++;
+          }
+          samples++;
+        }
+
+        // Verify direct performAction with explicit 1..6 preserves deterministic test roll
+        var det = PartyMiniGameService.performAction(dao, matchId, c1, 4, fixedNow);
+        check(det.diceRoll() == 4, "Case8: explicit requestedRoll=4 stays deterministic");
+        PartyMiniGameService.onDisconnect(dao, c1);
+        PartyMiniGameService.onDisconnect(dao, c2);
+      }
+
+      check(samples == 32 && deviations > 0,
+          "Case8: SecureRandom handlePacket rolls must decouple from predictable formula (deviations="
+              + deviations + "/" + samples + ")");
+    } finally {
+      PartyMiniGameService.resetClock();
+      PartyMiniGameService.resetAntiCheatState(c1);
+      PartyMiniGameService.resetAntiCheatState(c2);
+    }
+  }
+
+  // Case 9: activeMatchIndex 在断线、踢人、结算、超时清理、启动清理与外部改库陈旧缓存下保持一致
+  private static void testCase9ActiveMatchIndexLifecycleAndSelfHealing(
+      P12WaveStateDao dao, SqliteWriteBatchEngine engine) {
+    int c1 = 705;
+    int c2 = 706;
+    Session s1 = makeSession(c1, 7005L, "acc7005");
+    L007ActionAntiCheatShield shield = L007ActionAntiCheatShield.shared();
+    long t0 = UTC_DAY_BASE + 50_000_000L;
+    PartyMiniGameService.setClock(() -> t0);
+    try {
+      PartyMiniGameService.resetAntiCheatState(c1);
+      PartyMiniGameService.resetAntiCheatState(c2);
+
+      // 9a. Disconnect (partial then early close)
+      long mDc = PartyMiniGameService.autoMatch(dao, c1, "P705", 4);
+      check(PartyMiniGameService.autoMatch(dao, c2, "P706", 4) == mDc, "Case9a: matched");
+      check(shield.resolveActiveMatchReadOnly(null, c1) == mDc
+          && shield.resolveActiveMatchReadOnly(null, c2) == mDc,
+          "Case9a: autoMatch populates activeMatchIndex");
+      PartyMiniGameService.onDisconnect(dao, c1);
+      check(shield.resolveActiveMatchReadOnly(null, c1) == 0L
+          && shield.resolveActiveMatchReadOnly(null, c2) == mDc,
+          "Case9a: non-closing disconnect clears only departed player");
+      PartyMiniGameService.onDisconnect(dao, c2);
+      check(shield.resolveActiveMatchReadOnly(null, c2) == 0L,
+          "Case9a: closing disconnect clears match index");
+
+      // 9b. Kick player (closing playing match clears both players)
+      long mKick = PartyMiniGameService.autoMatch(dao, c1, "P705", 4);
+      check(PartyMiniGameService.autoMatch(dao, c2, "P706", 4) == mKick, "Case9b: matched");
+      check(PartyMiniGameService.setReady(dao, mKick, c1, true), "Case9b: c1 ready");
+      check(PartyMiniGameService.setReady(dao, mKick, c2, true), "Case9b: c2 ready");
+      check(PartyMiniGameService.startMatch(dao, mKick, c1, t0), "Case9b: started");
+      check(PartyMiniGameService.kickPlayer(dao, mKick, c2), "Case9b: kicked c2");
+      check(shield.resolveActiveMatchReadOnly(null, c1) == 0L
+          && shield.resolveActiveMatchReadOnly(null, c2) == 0L,
+          "Case9b: early-close kick clears all players in match");
+
+      // 9c. Timeout cleanup (lobby unready kick + playing match timeout settlement)
+      long mLobbyTo = PartyMiniGameService.autoMatch(dao, c1, "P705", 4);
+      check(PartyMiniGameService.autoMatch(dao, c2, "P706", 4) == mLobbyTo, "Case9c: lobby matched");
+      check(PartyMiniGameService.setReady(dao, mLobbyTo, c1, true), "Case9c: c1 ready only");
+      PartyMiniGameService.processTimeouts(dao, t0 + 70_000L);
+      check(shield.resolveActiveMatchReadOnly(null, c2) == 0L
+          && shield.resolveActiveMatchReadOnly(null, c1) == mLobbyTo,
+          "Case9c: lobby timeout unregisters kicked unready member c2, keeps ready c1");
+      PartyMiniGameService.onDisconnect(dao, c1);
+      check(shield.resolveActiveMatchReadOnly(null, c1) == 0L, "Case9c: c1 cleaned");
+
+      long mPlayTo = PartyMiniGameService.autoMatch(dao, c1, "P705", 4);
+      check(PartyMiniGameService.autoMatch(dao, c2, "P706", 4) == mPlayTo, "Case9c: play matched");
+      check(PartyMiniGameService.setReady(dao, mPlayTo, c1, true), "Case9c: c1 ready");
+      check(PartyMiniGameService.setReady(dao, mPlayTo, c2, true), "Case9c: c2 ready");
+      check(PartyMiniGameService.startMatch(dao, mPlayTo, c1, t0), "Case9c: play started");
+      PartyMiniGameService.processTimeouts(dao, t0 + 200_000L);
+      check(shield.resolveActiveMatchReadOnly(null, c1) == 0L
+          && shield.resolveActiveMatchReadOnly(null, c2) == 0L,
+          "Case9c: playing timeout settlement clears match index");
+
+      // 9d. Startup stale match cleanup + immediate rematch
+      long mStartup = PartyMiniGameService.autoMatch(dao, c1, "P705", 4);
+      check(shield.resolveActiveMatchReadOnly(null, c1) == mStartup, "Case9d: indexed before startup");
+      check(PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, t0 + 210_000L) >= 1,
+          "Case9d: startup cleaned stale match");
+      check(shield.resolveActiveMatchReadOnly(null, c1) == 0L,
+          "Case9d: startup cleanup clears activeMatchIndex");
+      long mRematch = PartyMiniGameService.autoMatch(dao, c1, "P705", 4);
+      check(mRematch > mStartup && shield.resolveActiveMatchReadOnly(null, c1) == mRematch,
+          "Case9d: seamless rematch updates activeMatchIndex to new matchId");
+
+      // 9e. Stale-cache self-healing when DB is externally marked ENDED
+      dao.runAtomic(true, conn -> {
+        try (PreparedStatement up = conn.prepareStatement(
+            "UPDATE minigame_match SET state='ENDED', reward_granted=1 WHERE match_id=?")) {
+          up.setLong(1, mRematch);
+          up.executeUpdate();
+        }
+        return null;
+      });
+      check(shield.resolveActiveMatchReadOnly(null, c1) == mRematch,
+          "Case9e: simulated stale cache still points to externally ended match");
+      Map<String, Object> ovStale = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ovStale);
+      check(Integer.valueOf(1).equals(ovStale.get("Result")),
+          "Case9e: stale-cache OP_ACTION rejected with Result=1");
+      check(shield.resolveActiveMatchReadOnly(null, c1) == 0L,
+          "Case9e: write-txn rejection self-heals stale activeMatchIndex");
+
+      PartyMiniGameService.setClock(() -> t0 + 1_000L);
+      long commitsBefore = engine.commits();
+      Map<String, Object> ovAfterHeal = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, c1, s1, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ovAfterHeal);
+      check(Integer.valueOf(1).equals(ovAfterHeal.get("Result")),
+          "Case9e: subsequent OP_ACTION rejected at read-only layer");
+      check(engine.commits() == commitsBefore,
+          "Case9e: after self-healing, subsequent OP_ACTION triggers 0 writes");
+    } finally {
+      PartyMiniGameService.resetClock();
+      PartyMiniGameService.resetAntiCheatState(c1);
+      PartyMiniGameService.resetAntiCheatState(c2);
+    }
+  }
+
+  private static Session makeSession(int charId, long accountId, String accountName) {
+    Session session = new Session("l007-mg-" + charId, null, null);
+    session.characterId(charId);
+    session.accountId(accountId);
+    session.playerSerial(charId);
+    session.account(accountName);
+    return session;
+  }
+
   private static void initStockAndCharacterSchema(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE game_character ("
@@ -349,7 +769,9 @@ public final class L007MiniGameAntiCheatTest {
           + "(201, 2001, 0, 0), (202, 2002, 0, 0), "
           + "(301, 3001, 0, 0), (302, 3002, 0, 0), "
           + "(401, 4001, 0, 0), (402, 4001, 0, 0), "
-          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (599, 5099, 0, 0)");
+          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (599, 5099, 0, 0), "
+          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), "
+          + "(704, 7004, 0, 0), (705, 7005, 0, 0), (706, 7006, 0, 0)");
 
       st.execute("CREATE TABLE inventory_tab_map ("
           + "tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'CHAR')");
