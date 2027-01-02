@@ -32,6 +32,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
     testSpecializedCategoryAndNonAddPools(tmp.resolve("pools.db"), res);
     testRouterSkipsExpiredCatalystStack(tmp.resolve("router.db"), res);
     testModifierReidentifyPoolsAndSegmentedLimits(tmp.resolve("modifiers.db"), res);
+    testModifierReidentifyUnifiedLedgerAndRollback(tmp.resolve("ledger-agg.db"), res);
     System.out.println("ALL CATALYST SDB RULES & OPTION POOLS REGRESSION CHECKS PASSED!");
   }
 
@@ -213,6 +214,165 @@ public final class CatalystRulesAndOptionPoolsRegression {
     System.out.println("PASS [4/4]: 修饰重鉴定真实池模式、无保护石直落、分段保护石与 0xD73C 记账");
   }
 
+  private static void testModifierReidentifyUnifiedLedgerAndRollback(Path dbPath, Path res)
+      throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedUnifiedLedgerRows(db);
+      var svc = new RepairAndOptionService(db, res);
+      verifyAggregatedMultiConsumableLedger(db, svc);
+      verifyInvalidConsumableRollbacks(db, svc);
+      verifyLegacyFallbackSkipsLedger(db, svc);
+    }
+    System.out.println("PASS [5/5]: 修饰重鉴定单 tx_id 多 pair_no 聚合双录、异常回滚与 legacyFallback 降级");
+  }
+
+  private static void seedUnifiedLedgerRows(Database db) throws Exception {
+    createSchema(db);
+    seedBaseLimitRows(db);
+    exec(db, "UPDATE ItemInfo SET EquipInfo_SpecificIdentifyTableId='SpecTable_LockMulti' WHERE row_id=1");
+    exec(db, "INSERT INTO equipment_level_status VALUES(60,'OptA',1.0),(60,'OptB',1.0)");
+    exec(db, "INSERT INTO equipment_instance_status VALUES"
+        + "(101,'STATUS','OptA',10.0,'p3:SDB-identify'),"
+        + "(101,'STATUS','OptB',20.0,'p3:SDB-identify'),"
+        + "(101,'STATUS','NormalOpt',12.0,'p3:SDB-identify')");
+    exec(db, "INSERT INTO ItemInfo VALUES"
+        + "(13,'Cat_NormalSingle','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+        + "(15,'Prot_Limited','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+        + "(16,'Lock_Limited','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+        + "(17,'Prot_ZeroSerial','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+        + "(18,'Lock_ZeroSerial','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+        + "(19,'Prot_Escrow','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+        + "(20,'Lock_Escrow','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+        + "(204,1,3,3,2004,1,'Cat_NormalSingle',13,'RARE',0.0,4,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(206,1,5,5,2006,1,'Prot_Limited',15,'RARE',0.0,4,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(207,1,6,6,2007,1,'Lock_Limited',16,'RARE',0.0,4,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(208,1,7,7,0,0,'Prot_ZeroSerial',17,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(209,1,8,8,0,0,'Lock_ZeroSerial',18,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(210,1,9,9,2010,1,'Prot_Escrow',19,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(211,1,10,10,2011,1,'Lock_Escrow',20,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00')");
+  }
+
+  private static void verifyAggregatedMultiConsumableLedger(Database db, RepairAndOptionService svc)
+      throws Exception {
+    var lockTwo = new java.util.LinkedHashMap<Integer, String>();
+    lockTwo.put(0, "Lock_Limited");
+    lockTwo.put(1, "Lock_Limited");
+    var staged = svc.reidentifyWithModifiers(
+        1L, 0, 0, "Cat_NormalSingle",
+        new RepairAndOptionService.ReidentifyModifiers("Prot_Limited", "", lockTwo), 41L, 0xD73C);
+    req(staged.pending() && staged.lockedIndices().equals(List.of(0, 1)),
+        "multi-consumable reidentify must stage pending with two locked indices");
+    req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == 1
+        && queryLong(db, "SELECT reason_opcode FROM economy_ledger_tx") == 0xD73C,
+        "single reidentify must create exactly 1 economy_ledger_tx with reason_opcode=0xD73C");
+    long txId = queryLong(db, "SELECT tx_id FROM economy_ledger_tx");
+    req(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal WHERE tx_id=" + txId) == 8,
+        "1 catalyst + 2 lock stones + 1 protector must write exactly 8 journal rows");
+    req(queryLong(db, "SELECT coalesce(sum(delta_amount), -1) FROM economy_double_entry_journal WHERE tx_id=" + txId) == 0,
+        "double-entry journal debit/credit sum must be 0");
+    var pairs = queryDebitPairs(db, txId);
+    req(pairs.equals(List.of(
+        "1:ITEM:Cat_NormalSingle:3",
+        "2:ITEM:Lock_Limited:3",
+        "3:ITEM:Lock_Limited:2",
+        "4:ITEM:Prot_Limited:3")),
+        "pair_no 1..4 must record catalyst, two sequential lock stones, and protector: " + pairs);
+  }
+
+  private static void verifyInvalidConsumableRollbacks(Database db, RepairAndOptionService svc)
+      throws Exception {
+    exec(db, "DELETE FROM pending_reidentify_options WHERE character_id=1");
+    long protEscrowUid = (1L << 32) | 2010L;
+    long lockEscrowUid = (1L << 32) | 2011L;
+    exec(db, "INSERT INTO economy_auction_escrow VALUES(1,1," + protEscrowUid
+        + ",'Prot_Escrow',1,100,999999999,19,'RARE',0.0," + protEscrowUid + ",1,2)");
+    exec(db, "INSERT INTO economy_auction_escrow VALUES(2,1," + lockEscrowUid
+        + ",'Lock_Escrow',1,100,999999999,20,'RARE',0.0," + lockEscrowUid + ",1,2)");
+
+    assertModifierRollback(db, svc, "Prot_ZeroSerial", java.util.Map.of(0, "Lock_Limited"),
+        208L, "zero-serial protector");
+    assertModifierRollback(db, svc, "Prot_Limited", java.util.Map.of(0, "Lock_ZeroSerial"),
+        209L, "zero-serial lock stone");
+    assertModifierRollback(db, svc, "Prot_Escrow", java.util.Map.of(0, "Lock_Limited"),
+        210L, "auction-escrow protector");
+    assertModifierRollback(db, svc, "Prot_Limited", java.util.Map.of(0, "Lock_Escrow"),
+        211L, "auction-escrow lock stone");
+  }
+
+  private static void assertModifierRollback(
+      Database db, RepairAndOptionService svc, String protectorId,
+      java.util.Map<Integer, String> changeOptions, long badRowId, String label) throws Exception {
+    long catBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=204");
+    long protBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206");
+    long lockBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=207");
+    long badBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + badRowId);
+    long txBefore = queryLong(db, "SELECT count(*) FROM economy_ledger_tx");
+    long journalBefore = queryLong(db, "SELECT count(*) FROM economy_double_entry_journal");
+    long pendingBefore = queryLong(db, "SELECT count(*) FROM pending_reidentify_options");
+    String statsBefore = queryStats(db, 101L);
+
+    expectReject(() -> svc.reidentifyWithModifiers(
+        1L, 0, 0, "Cat_NormalSingle",
+        new RepairAndOptionService.ReidentifyModifiers(protectorId, "", changeOptions), 42L, 0xDAFF),
+        label + " must reject");
+
+    req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=204") == catBefore
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206") == protBefore
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=207") == lockBefore
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=" + badRowId) == badBefore
+        && queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBefore
+        && queryLong(db, "SELECT count(*) FROM economy_double_entry_journal") == journalBefore
+        && queryLong(db, "SELECT count(*) FROM pending_reidentify_options") == pendingBefore
+        && statsBefore.equals(queryStats(db, 101L)),
+        label + " must atomically roll back stock, stats, pending, and ledger");
+  }
+
+  private static void verifyLegacyFallbackSkipsLedger(Database db, RepairAndOptionService svc)
+      throws Exception {
+    String prevFallback = System.getProperty("jfzr.ledger.legacyFallback");
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      long catBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=204");
+      long protBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206");
+      long lockBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=207");
+      long txBefore = queryLong(db, "SELECT count(*) FROM economy_ledger_tx");
+      long journalBefore = queryLong(db, "SELECT count(*) FROM economy_double_entry_journal");
+
+      var fallbackRes = svc.reidentifyWithModifiers(
+          1L, 0, 0, "Cat_NormalSingle",
+          new RepairAndOptionService.ReidentifyModifiers("Prot_Limited", "", java.util.Map.of(0, "Lock_Limited")),
+          43L, 0xDAFF);
+      req(fallbackRes.pending(), "legacyFallback modifier reidentify must still succeed");
+      req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=204") == catBefore - 1
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206") == protBefore - 1
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=207") == lockBefore - 1,
+          "legacyFallback must still deduct catalyst, lock stone, and protector");
+      req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBefore
+          && queryLong(db, "SELECT count(*) FROM economy_double_entry_journal") == journalBefore,
+          "legacyFallback must not write economy_ledger_tx or economy_double_entry_journal");
+    } finally {
+      restoreProperty("jfzr.ledger.legacyFallback", prevFallback);
+    }
+  }
+
+  private static List<String> queryDebitPairs(Database db, long txId) throws Exception {
+    var out = new ArrayList<String>();
+    try (var c = db.open();
+        var ps = c.prepareStatement(
+            "SELECT pair_no, asset_type, balance_after FROM economy_double_entry_journal "
+                + "WHERE tx_id=? AND side=-1 ORDER BY pair_no")) {
+      ps.setLong(1, txId);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(rs.getInt(1) + ":" + rs.getString(2) + ":" + rs.getLong(3));
+        }
+      }
+    }
+    return out;
+  }
+
   private static void seedBaseLimitRows(Database db) throws Exception {
     exec(db, "INSERT INTO game_character VALUES(1, 50000, 65)");
     exec(db, "INSERT INTO equipment_level_status VALUES(60,'AttackPower',1.0),(60,'GoodOpt',1.0),(60,'NormalOpt',1.0)");
@@ -348,6 +508,13 @@ public final class CatalystRulesAndOptionPoolsRegression {
             + "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/><EquipCategory value=\"KATANA\"/><Id value=\"\"/>"
             + "<OptionDetails/><GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
             + "<Statuses><item><IncreaseType value=\"MULTIPLY\"/><Id value=\"AttackPower\"/><ValueRange value=\"(1.5, 1.5)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
+            + "<item><EquipPart value=\"\"/><Grade value=\"\"/><EquipCategory value=\"\"/><Id value=\"SpecTable_LockMulti\"/>"
+            + "<OptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(3, 3)\"/>"
+            + "<Statuses>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"OptA\"/><ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"OptB\"/><ValueRange value=\"(20, 20)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"NormalOpt\"/><ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails><GoodOptionDetails/></item>"
             + "</item></root>");
     Files.writeString(itemDir.resolve("IdentifyUnsealCostInfo.xml"),
         "<root><item><IdentifyCost><item><CostType value=\"IDENTIFY\"/><Grade value=\"RARE\"/>"

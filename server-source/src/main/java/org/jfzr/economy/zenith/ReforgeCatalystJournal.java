@@ -1,7 +1,7 @@
-// 【模块职责】核对原生普通重铸实际消耗的一枚指定催化剂，并记入统一库存双录。
-// 【上游入口与下游输出】接常规 0xCA0C 与 0xDAFF 重铸的本地库存事务；按来源操作码取得分录及真实库存余量。
-// 【线程模型与不变量】真实非零物品序列、同一所属角色、数量精确减少一件；错误整笔回滚。
-// 【安全修改指南】不得用数据库行号充作序列；不记通用变体、锁词条或饰品选项。
+// 【模块职责】核对重铸与重鉴定实际消耗的催化剂、锁词条石及保护券，并记入统一库存双录。
+// 【上游入口与下游输出】接 0xCA0C、0xDAFF 与 0xD73C 本地库存事务；支持单事务共享账本聚合多笔分录与真实库存余量。
+// 【线程模型与不变量】真实非零物品序列、同一所属角色、单次扣减数量精确减少一件；错误整笔回滚。
+// 【安全修改指南】不得用数据库行号充作序列；不记通用变体或饰品选项，改动后复测 CatalystRulesAndOptionPoolsRegression 与 PhaseDProgressionRegression。
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
@@ -58,15 +58,40 @@ public final class ReforgeCatalystJournal {
         : "";
   }
 
+  public static UnifiedGameLedgerRepository openLedger(Connection db, int opcode)
+      throws SQLException {
+    validateOpcode(opcode);
+    return new UnifiedGameLedgerRepository(db, opcode, null);
+  }
+
   public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row) throws SQLException {
     return begin(db, owner, row, REASSIGN);
   }
 
   public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row, int opcode)
       throws SQLException {
+    validateOpcode(opcode);
+    return beginVerified(db, null, opcode, owner, row);
+  }
+
+  public static ReforgeCatalystJournal begin(
+      Connection db, UnifiedGameLedgerRepository ledger, long owner, InvRow row)
+      throws SQLException {
+    if (ledger == null) {
+      throw new IllegalArgumentException("Missing reforge ledger");
+    }
+    return beginVerified(db, ledger, 0, owner, row);
+  }
+
+  private static void validateOpcode(int opcode) {
     if (opcode != REASSIGN && opcode != REIDENTIFY && opcode != REIDENTIFY_ALL_IN_ONE) {
       throw new IllegalArgumentException("Unsupported reforge catalyst opcode: " + opcode);
     }
+  }
+
+  private static ReforgeCatalystJournal beginVerified(
+      Connection db, UnifiedGameLedgerRepository sharedLedger, int opcode, long owner, InvRow row)
+      throws SQLException {
     if (!StockIdentity.hasIdentityColumns(db)) {
       throw new IllegalArgumentException("Missing assigned reforge catalyst identity");
     }
@@ -75,7 +100,7 @@ public final class ReforgeCatalystJournal {
     if (uid == 0) {
       throw new IllegalArgumentException("Missing assigned reforge catalyst serial");
     }
-    var ledger = new UnifiedGameLedgerRepository(db, opcode, null);
+    var ledger = sharedLedger != null ? sharedLedger : new UnifiedGameLedgerRepository(db, opcode, null);
     if (StockIdentity.owned(db, owner, row.id()) != uid) {
       throw new SQLException("Reforge catalyst identity diverged");
     }
