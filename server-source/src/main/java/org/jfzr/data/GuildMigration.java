@@ -119,9 +119,15 @@ public final class GuildMigration {
             + " INTEGER NOT NULL,memo TEXT NOT NULL DEFAULT '',created_at INTEGER NOT"
             + " NULL,PRIMARY KEY(guild_id,character_id))");
     statement.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_application_character ON"
+            + " guild_application(character_id)");
+    statement.execute(
         "CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER NOT NULL,character_id"
             + " INTEGER NOT NULL,inviter_id INTEGER NOT NULL,created_at INTEGER NOT"
             + " NULL,PRIMARY KEY(guild_id,character_id))");
+    statement.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_invitation_character ON"
+            + " guild_invitation(character_id)");
     statement.execute(
         "CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY"
             + " KEY,state TEXT NOT NULL CHECK(state IN ('JOINED','LEAVED')),updated_at INTEGER"
