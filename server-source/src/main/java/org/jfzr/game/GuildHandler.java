@@ -9,6 +9,7 @@ import static org.jfzr.game.GuildSync.number;
 import static org.jfzr.game.GuildSync.text;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -16,12 +17,19 @@ import org.jfzr.protocol.GuildCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.redteam.guards.L072_GuildSearchGuard;
 import org.jfzr.session.Session;
 
 public final class GuildHandler {
+  private static final int OPCODE_SEARCH_GUILDS = 65315;
+  private static final long SEARCH_COOLDOWN_NS = 500_000_000L;
+  private static final int SEARCH_COOLDOWN_MAX_ENTRIES = 4096;
+  private static final int SEARCH_RESPONSE_HEADER_BYTES = 12;
+  private static final int PUBLIC_SUMMARY_FIXED_WIRE_BYTES = 36;
   private final GameContext ctx;
   private final GuildDao dao;
   private final GuildApplications applications;
+  private final ConcurrentHashMap<Long, Long> lastSearchNsByCharacter = new ConcurrentHashMap<>();
 
   public GuildHandler(GameContext inputCtx) {
     this.ctx = inputCtx;
@@ -38,12 +46,18 @@ public final class GuildHandler {
     if (characterId <= 0) {
       return true;
     }
+    if (handleIndex == OPCODE_SEARCH_GUILDS && isSearchThrottled(characterId)) {
+      sendEmptySearchResult(clientSession);
+      return true;
+    }
     var request = GuildCodec.request(handleIndex, payload);
     var actor = ctx.characters().findById(characterId);
     if (actor == null) {
       return true;
     }
-    dao.reconcile(characterId);
+    if (handleIndex != OPCODE_SEARCH_GUILDS) {
+      dao.reconcile(characterId);
+    }
     dispatchGuildRequest(clientSession, handleIndex, request, characterId, actor);
     return true;
   }
@@ -73,7 +87,7 @@ public final class GuildHandler {
       case 49769 -> queryGuildAvailability(clientSession, characterId, lookup);
       case 54617 -> applications.cancelGuildApplication(clientSession, characterId, lookup);
       case 58391 -> leaveGuild(clientSession, characterId, lookup, actor);
-      case 65315 -> searchGuilds(clientSession, lookup);
+      case 65315 -> searchGuilds(clientSession, characterId, lookup);
       default -> throw new IllegalStateException("Unowned guild request");
     }
   }
@@ -354,27 +368,82 @@ public final class GuildHandler {
     }
   }
 
-  private void searchGuilds(Session clientSession, Map<String, Object> lookup) {
+  private void searchGuilds(Session clientSession, long characterId, Map<String, Object> lookup) {
+    if (!tryAcquireSearchSlot(characterId)) {
+      sendEmptySearchResult(clientSession);
+      return;
+    }
+    String sanitizedWord = L072_GuildSearchGuard.sanitizeSearchTerm(text(lookup, "SearchWord"));
     var matches =
-        this.dao.search(
-            text(lookup, "SearchWord"),
+        this.dao.searchPublicSummaries(
+            sanitizedWord,
             (int) number(lookup, "SearchType"),
             (int) number(lookup, "MinimumLevel"),
             (int) number(lookup, "MaximumLevel"),
-            (int) number(lookup, "AlignType"));
-    GuildSync.send(ctx,
+            (int) number(lookup, "AlignType"),
+            L072_GuildSearchGuard.DEFAULT_SEARCH_LIMIT);
+    int rowBudget = L072_GuildSearchGuard.SAFE_FRAME_BODY_BUDGET - SEARCH_RESPONSE_HEADER_BYTES;
+    var capped =
+        L072_GuildSearchGuard.capGuildRowsForFrame(
+            matches, GuildHandler::estimatePublicSummaryWireBytes, rowBudget);
+    GuildSync.send(
+        ctx,
         clientSession,
         24556,
         GuildSync.m(
             "Result",
             0L,
             "GuildList",
-            matches.stream()
-                .map(
-                    value ->
-                        GuildSync.m(
-                            "Value", GuildSync.publicData(ctx, value)))
+            capped.stream()
+                .map(summary -> GuildSync.m("Value", GuildSync.publicData(summary)))
                 .toList()));
+  }
+
+  private boolean isSearchThrottled(long characterId) {
+    Long previousNs = this.lastSearchNsByCharacter.get(characterId);
+    return previousNs != null && (System.nanoTime() - previousNs) < SEARCH_COOLDOWN_NS;
+  }
+
+  private boolean tryAcquireSearchSlot(long characterId) {
+    long nowNs = System.nanoTime();
+    pruneSearchCooldowns(nowNs);
+    boolean[] allowed = new boolean[1];
+    this.lastSearchNsByCharacter.compute(
+        characterId,
+        (key, previousNs) -> {
+          if (previousNs == null || (nowNs - previousNs) >= SEARCH_COOLDOWN_NS) {
+            allowed[0] = true;
+            return nowNs;
+          }
+          return previousNs;
+        });
+    return allowed[0];
+  }
+
+  private void pruneSearchCooldowns(long nowNs) {
+    if (this.lastSearchNsByCharacter.size() < SEARCH_COOLDOWN_MAX_ENTRIES) {
+      return;
+    }
+    this.lastSearchNsByCharacter
+        .entrySet()
+        .removeIf(entry -> (nowNs - entry.getValue()) >= SEARCH_COOLDOWN_NS);
+    if (this.lastSearchNsByCharacter.size() >= SEARCH_COOLDOWN_MAX_ENTRIES) {
+      this.lastSearchNsByCharacter.clear();
+    }
+  }
+
+  private void sendEmptySearchResult(Session clientSession) {
+    GuildSync.send(ctx, clientSession, 24556, GuildSync.m("Result", 0L, "GuildList", List.of()));
+  }
+
+  private static int estimatePublicSummaryWireBytes(GuildDao.PublicSummary summary) {
+    if (summary == null) {
+      return PUBLIC_SUMMARY_FIXED_WIRE_BYTES;
+    }
+    int guildIdChars = summary.id() == null ? 0 : summary.id().length();
+    int promotionChars = summary.promotion() == null ? 0 : summary.promotion().length();
+    int masterChars = summary.masterName() == null ? 0 : summary.masterName().length();
+    return PUBLIC_SUMMARY_FIXED_WIRE_BYTES + 2 * (guildIdChars + promotionChars + masterChars);
   }
 
   public GuildExpeditionService.ExpeditionActionResult enterExpeditionStage(
