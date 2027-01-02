@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion;
 
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -15,6 +16,11 @@ import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
@@ -48,7 +54,8 @@ public final class L009PrivacyPresenceFilterTest {
       testAccountWideFriendlyPurgeOnBlock(db);
       testVisibilityFiltersAndCacheInvalidation(db);
       testAntiEnumerationRateLimitAndSanitization(db);
-      testSafeDegradationAndFeatureToggle(db);
+      testFailClosedAndFeatureToggle(db);
+      testConcurrentEpochPreventsToctouBackfill(db);
       System.out.println("L009PrivacyPresenceFilterTest PASS (" + checks.get() + " checks)");
     } finally {
       L009PrivacyPresenceFilter.setEnabled(true);
@@ -82,6 +89,34 @@ public final class L009PrivacyPresenceFilterTest {
             PRIMARY KEY (character_id, target_login)
           )
           """);
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS p12_mentor_binding (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            regist_id INTEGER NOT NULL DEFAULT 0,
+            mentor_id INTEGER NOT NULL,
+            apprentice_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            milestone_points INTEGER NOT NULL DEFAULT 0,
+            graduation_claimed INTEGER NOT NULL DEFAULT 0,
+            break_requester_id INTEGER NOT NULL DEFAULT 0,
+            break_requested_at INTEGER NOT NULL DEFAULT 0,
+            break_expires_at INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            time_type INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+          )
+          """);
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS l009_mentor_break_deny_cooldown (
+            binding_id INTEGER NOT NULL,
+            requester_id INTEGER NOT NULL,
+            deny_count INTEGER NOT NULL DEFAULT 0,
+            cooldown_until INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (binding_id, requester_id)
+          )
+          """);
       st.execute("INSERT INTO account(id, login, banned) VALUES "
           + "(9001, 'AcctA', 0), (9002, 'AcctB', 0), (9003, 'AcctC', 0)");
       st.execute("INSERT INTO game_character(id, account_id, slot_index, name, class_id, level) VALUES "
@@ -107,6 +142,18 @@ public final class L009PrivacyPresenceFilterTest {
       st.execute("INSERT INTO p12_best_friend_relation(character_id, target_login, memo, updated_at) VALUES "
           + "(301, 'AcctB', '', " + now + "),"
           + "(303, 'AcctA', '', " + now + ")");
+      // Active mentor binding with pending break request between A1 and B2, pending apply B1->A2,
+      // and unrelated active mentor binding A1->C1.
+      long nowSec = now / 1_000L;
+      st.execute("INSERT INTO p12_mentor_binding("
+          + "id, mentor_id, apprentice_id, status, break_requester_id, break_requested_at, break_expires_at, updated_at) VALUES "
+          + "(11, 301, 304, 'ACTIVE', 301, " + nowSec + ", " + (nowSec + 3600) + ", " + nowSec + "),"
+          + "(12, 303, 302, 'PENDING', 0, 0, 0, " + nowSec + "),"
+          + "(13, 301, 305, 'ACTIVE', 0, 0, 0, " + nowSec + ")");
+      st.execute("INSERT INTO l009_mentor_break_deny_cooldown("
+          + "binding_id, requester_id, deny_count, cooldown_until, updated_at) VALUES "
+          + "(11, 301, 1, " + (nowSec + 600) + ", " + nowSec + "),"
+          + "(13, 301, 1, " + (nowSec + 600) + ", " + nowSec + ")");
       // A2 blocks B2.
       st.execute("INSERT INTO p12_friend_relation(character_id, target_name, relation_type, memo, updated_at) VALUES "
           + "(302, 'BobAlt', 'BLOCKED', '', " + now + ")");
@@ -127,6 +174,23 @@ public final class L009PrivacyPresenceFilterTest {
               + "WHERE (character_id IN (301, 302) AND target_login='AcctB') "
               + "   OR (character_id IN (303, 304) AND target_login='AcctA')");
       check(remainingAbBest == 0, "expected 0 remaining BEST_FRIEND rows between A and B, got " + remainingAbBest);
+
+      int remainingAbMentorActiveOrPending = countRows(conn,
+          "SELECT COUNT(*) FROM p12_mentor_binding WHERE id IN (11, 12) "
+              + "AND (status IN ('ACTIVE', 'PENDING') OR break_requester_id <> 0 OR break_expires_at <> 0)");
+      check(remainingAbMentorActiveOrPending == 0,
+          "active/pending mentor bindings and pending break requests between A and B must be cleared");
+
+      int remainingAbDenyCooldown = countRows(conn,
+          "SELECT COUNT(*) FROM l009_mentor_break_deny_cooldown WHERE binding_id = 11");
+      check(remainingAbDenyCooldown == 0, "mentor break deny cooldown for A<->B binding must be purged");
+
+      int unrelatedAcMentor = countRows(conn,
+          "SELECT COUNT(*) FROM p12_mentor_binding WHERE id = 13 AND status = 'ACTIVE'");
+      check(unrelatedAcMentor == 1, "unrelated A<->C mentor binding must remain ACTIVE");
+      int unrelatedAcCooldown = countRows(conn,
+          "SELECT COUNT(*) FROM l009_mentor_break_deny_cooldown WHERE binding_id = 13");
+      check(unrelatedAcCooldown == 1, "unrelated A<->C mentor cooldown must remain intact");
 
       int remainingAcFriends = countRows(conn,
           "SELECT COUNT(*) FROM p12_friend_relation WHERE relation_type='FRIEND' "
@@ -204,6 +268,24 @@ public final class L009PrivacyPresenceFilterTest {
       check(!blockedSearch.allowed() && blockedSearch.rejectResultCode() == 1,
           "blocked search must be rejected with Result=1");
 
+      // Red-team: OP_ADD_BEST_FRIEND and social reply opcodes must also be blocked uniformly.
+      int[] guardedSocialOpcodes = {
+        P12FriendMentorService.OP_ADD_BEST_FRIEND,
+        P12FriendMentorService.OP_RESPONSE_ADD_FRIEND,
+        P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND,
+        P12FriendMentorService.OP_APPLY_MENTOR,
+        P12FriendMentorService.OP_REPLY_MENTOR
+      };
+      for (int op : guardedSocialOpcodes) {
+        GuardDecision blockedOp = filter.evaluateSocialActionGuard(conn, ACCT_B, ACCT_A, op);
+        check(!blockedOp.allowed()
+                && blockedOp.rejectResultCode() == blockedSearch.rejectResultCode()
+                && blockedOp.reason().equals(blockedSearch.reason()),
+            "blocked opcode " + op + " must be uniformly rejected");
+        check(filter.evaluateSocialActionGuard(conn, ACCT_B, ACCT_C, op).allowed(),
+            "non-blocked opcode " + op + " must remain allowed");
+      }
+
       // Consume remaining OP_SEARCH_ACCOUNT quota for ACCT_B (1 used above, limit=3).
       check(filter.evaluateSocialActionGuard(
           conn, ACCT_B, ACCT_C, P12FriendMentorService.OP_SEARCH_ACCOUNT).allowed(),
@@ -264,14 +346,30 @@ public final class L009PrivacyPresenceFilterTest {
     }
   }
 
-  private void testSafeDegradationAndFeatureToggle(Database db) throws Exception {
-    // Closed connection must degrade safely in AOI hot path without throwing.
+  private void testFailClosedAndFeatureToggle(Database db) throws Exception {
+    // Red-team Fail-Closed: null db, null connection, and closed connection must hide target.
     Connection closedConn = db.open();
     closedConn.close();
     L009PrivacyPresenceFilter fresh = new L009PrivacyPresenceFilter(
         System::currentTimeMillis, 3_000L, 60_000L, 5, 5, 5);
-    check(fresh.checkTownAoiVisible(closedConn, ACCT_A, ACCT_B),
-        "closed connection must degrade safely to visible without throwing");
+    check(!fresh.checkTownAoiVisible((Database) null, ACCT_A, ACCT_C),
+        "null Database must fail-closed to hidden in town AOI");
+    check(!fresh.checkTownAoiVisible((Connection) null, ACCT_A, ACCT_C),
+        "null Connection must fail-closed to hidden in town AOI");
+    check(!fresh.checkTownAoiVisible(closedConn, ACCT_A, ACCT_C),
+        "closed connection must fail-closed to hidden without throwing");
+    check(fresh.isBlockedInDb(null, ACCT_A, ACCT_C),
+        "isBlockedInDb with null connection must fail-closed to true");
+    check(fresh.isBlockedInDb(closedConn, ACCT_A, ACCT_C),
+        "isBlockedInDb with closed connection must fail-closed to true");
+
+    // Transient DB error must NOT poison cache for healthy non-blocked pair (A, C).
+    try (Connection healthyConn = db.open()) {
+      check(fresh.checkTownAoiVisible(healthyConn, ACCT_A, ACCT_C),
+          "healthy connection must immediately recover visibility for non-blocked pair A<->C");
+      check(!fresh.isBlockedInDb(healthyConn, ACCT_A, ACCT_C),
+          "isBlockedInDb on healthy connection must return false for non-blocked pair A<->C");
+    }
 
     // Feature toggle rollback disables filtering.
     try (Connection conn = db.open()) {
@@ -282,6 +380,75 @@ public final class L009PrivacyPresenceFilterTest {
           "disabling feature toggle must bypass detail filter");
     } finally {
       L009PrivacyPresenceFilter.setEnabled(true);
+    }
+  }
+
+  private void testConcurrentEpochPreventsToctouBackfill(Database db) throws Exception {
+    AtomicLong fakeNow = new AtomicLong(500_000L);
+    L009PrivacyPresenceFilter filter = new L009PrivacyPresenceFilter(
+        fakeNow::get, 3_000L, 60_000L, 10, 10, 10);
+
+    // Ensure A and C start unblocked.
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_friend_relation WHERE character_id = 301 AND target_name = 'CaseyMain' "
+          + "AND relation_type = 'BLOCKED'");
+    }
+
+    CountDownLatch readerEnteredDb = new CountDownLatch(1);
+    CountDownLatch writerPurged = new CountDownLatch(1);
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (Connection readerRawConn = db.open(); Connection writerConn = db.open()) {
+      Connection delayedReaderConn = (Connection) Proxy.newProxyInstance(
+          Connection.class.getClassLoader(),
+          new Class<?>[] {Connection.class},
+          (proxy, method, args) -> {
+            if ("prepareStatement".equals(method.getName())) {
+              readerEnteredDb.countDown();
+              if (!writerPurged.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("timed out waiting for writer purge");
+              }
+            }
+            return method.invoke(readerRawConn, args);
+          });
+
+      long epochBefore = filter.currentPairEpoch(ACCT_A, ACCT_C);
+      Future<Boolean> staleReadFuture = pool.submit(
+          () -> filter.isMutuallyBlockedCached(delayedReaderConn, ACCT_A, ACCT_C));
+
+      check(readerEnteredDb.await(5, TimeUnit.SECONDS), "reader thread must enter DB lookup");
+      // Writer executes purgeFriendlyRelations inside uncommitted block flow -> bumps epoch.
+      filter.purgeFriendlyRelations(writerConn, ACCT_A, ACCT_C);
+      long epochAfterPurge = filter.currentPairEpoch(ACCT_A, ACCT_C);
+      check(epochAfterPurge > epochBefore, "purgeFriendlyRelations must advance pair epoch");
+
+      // Release reader before DB block row is committed -> reader observes stale false.
+      writerPurged.countDown();
+      boolean staleResult = staleReadFuture.get(5, TimeUnit.SECONDS);
+      check(!staleResult, "in-flight stale read before commit observes old unblocked state");
+
+      // Now commit the block row in DB and call invalidatePairAfterCommit.
+      try (Statement st = writerConn.createStatement()) {
+        st.execute("INSERT OR REPLACE INTO p12_friend_relation("
+            + "character_id, target_name, relation_type, memo, updated_at) "
+            + "VALUES (301, 'CaseyMain', 'BLOCKED', '', 500000)");
+      }
+      // Even BEFORE invalidatePairAfterCommit, stale false must NOT have been cached because epoch changed!
+      check(!filter.checkTownAoiVisible(writerConn, ACCT_C, ACCT_A),
+          "stale pre-purge read must NOT poison cache; fresh read must see newly committed block");
+
+      // Verify invalidatePairAfterCommit advances epoch and invalidates cache after unblock commit.
+      long epochBeforeCommitHook = filter.currentPairEpoch(ACCT_A, ACCT_C);
+      try (Statement st = writerConn.createStatement()) {
+        st.execute("DELETE FROM p12_friend_relation WHERE character_id = 301 AND target_name = 'CaseyMain' "
+            + "AND relation_type = 'BLOCKED'");
+      }
+      filter.invalidatePairAfterCommit(ACCT_A, ACCT_C);
+      check(filter.currentPairEpoch(ACCT_A, ACCT_C) > epochBeforeCommitHook,
+          "invalidatePairAfterCommit must advance pair epoch");
+      check(filter.checkTownAoiVisible(writerConn, ACCT_C, ACCT_A),
+          "invalidatePairAfterCommit must immediately reflect committed unblock");
+    } finally {
+      pool.shutdownNow();
     }
   }
 

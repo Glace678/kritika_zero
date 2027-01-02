@@ -174,7 +174,7 @@ if (!L009MentorBreakGuardStore.tryClaimPairMilestone(
 List<Integer> affectedPeerChars = L009PrivacyPresenceFilter.purgeAccountWideFriendlyRelationsOnBlock(
     connection, actor.accountId(), target.accountId());
 ```
-- **缓存失效钩子**：`purgeAccountWideFriendlyRelationsOnBlock` 内部已自动调用 `L009PrivacyPresenceFilter.invalidateAccountPair(actor.accountId(), target.accountId())`。
+- **缓存失效钩子**：`purgeAccountWideFriendlyRelationsOnBlock` 内部会在清理前先递增代际版本号（`epoch`）阻断事务内并发陈旧回填，并同步清理双方活跃/待审师徒绑定与待审解约记录；事务 `COMMIT` 后务必在 `postCommitPushes` 中调用 `L009PrivacyPresenceFilter.invalidateAccountPairAfterCommit(actor.accountId(), target.accountId())`。
 
 ---
 
@@ -255,9 +255,9 @@ if (!L009PrivacyPresenceFilter.isTownAoiVisible(
   continue;
 }
 ```
-- **热路径性能与降级说明**：
-  - `isTownAoiVisible(Database, long, long)` 优先命中 3 秒 TTL 内存缓存（键为 `(minAccountId, maxAccountId)`），缓存命中时不打开数据库连接；
-  - 数据库异常时自动记录 warning 日志并安全降级返回 `true`，避免阻塞城镇广播主线程；
+- **热路径性能与 Fail-Closed 说明**：
+  - `isTownAoiVisible(Database, long, long)` 优先命中 3 秒 TTL 内存缓存（键为 `(minAccountId, maxAccountId)`，带单调递增代际 `epoch` 防 TOCTOU 陈旧回填），缓存命中时不打开数据库连接；
+  - `db == null`、空连接或数据库异常时严格执行 **Fail-Closed**（`isBlockedInDb` 返回 `true`、`checkTownAoiVisible` 返回 `false`），且瞬时异常不污染缓存，库恢复后立即自愈；
   - 如需紧急回滚，调用 `L009PrivacyPresenceFilter.setEnabled(false)` 即可即时绕过。
 
 ---
@@ -269,7 +269,7 @@ if (!L009PrivacyPresenceFilter.isTownAoiVisible(
   - `accountFields`（L136-L144）与 `playerRequest`（L440-L448）直接回传内部 `TargetOidAccount` / `OidAccount`；
   - `OP_ADD_BLOCKING`（L478-L482）未向被清理的同账号小号好友推送静默移除，且 `OP_ADD_BLOCKING` / `OP_DELETE_BLOCKING`（L489）未触发黑名单缓存失效。
 - **2 行挂载点**：
-  - 在 `bestIdentity`（L115 后，针对 `OP_SEARCH_ACCOUNT`）与 `applyPlayer`（L457 `OP_ADD_FRIEND`、L478 `OP_ADD_BLOCKING` 入口）：
+  - 在 `bestIdentity`（L115 后，针对 `OP_SEARCH_ACCOUNT`、`OP_ADD_BEST_FRIEND` 及社交回复 opcode）与 `applyPlayer`（L457 `OP_ADD_FRIEND`、L478 `OP_ADD_BLOCKING` 入口）：
     ```java
     L009PrivacyPresenceFilter.GuardDecision decision = L009PrivacyPresenceFilter.checkSocialActionGuard(
         connection, actor.accountId(), targetAccountId, opcode);
@@ -279,9 +279,9 @@ if (!L009PrivacyPresenceFilter.isTownAoiVisible(
     ```java
     L009PrivacyPresenceFilter.sanitizeLookupReply(fields, true);
     ```
-  - 在 `OP_ADD_BLOCKING`（L480）接入全账号清理并对返回的 `affectedPeerChars` 追加静默 `Delete` 推送；在 `OP_DELETE_BLOCKING`（L489 成功后）触发缓存失效钩子：
+  - 在 `OP_ADD_BLOCKING`（L480）接入全账号清理（含好友、挚友、师徒绑定及待审解约记录）并对返回的 `affectedPeerChars` 追加静默 `Delete` 推送；在 `OP_ADD_BLOCKING` 与 `OP_DELETE_BLOCKING`（L489）事务 `COMMIT` 后的 `postCommitPushes` 中触发代际失效钩子：
     ```java
-    postCommitPushes.add(() -> L009PrivacyPresenceFilter.invalidateAccountPair(actor.accountId(), target.accountId()));
+    postCommitPushes.add(() -> L009PrivacyPresenceFilter.invalidateAccountPairAfterCommit(actor.accountId(), target.accountId()));
     ```
 
 ---
@@ -305,6 +305,16 @@ if (!L009PrivacyPresenceFilter.isTownAoiVisible(
 - **回滚与紧急关闭**：
   - **运行时零数据损耗关闭**：JVM 启动参数添加 `-Djfzr.l009.silentGate.enabled=false`（当调用方使用 `L009BlacklistSilentGate.fromSystemProperties()` 时生效）；审计表写入可通过 `-Djfzr.l009.silentGate.audit=false` 独立关闭。
   - **代码级回滚**：直接移除下列 7 处 2 行挂载调用即可完全恢复基线路由，不影响任何存量表结构；独立审计表 `l009_silent_gate_audit` 可留存或按需 `DROP TABLE IF EXISTS l009_silent_gate_audit`。
+
+- **存在性侧信道消除与 `c2s_direct_reply` 伪回执契约**：
+  - `evaluatePartyInvite`、`evaluateTradeRequest` 与 `evaluateSocialApplyByCharName` 对**不存在角色名 / 软删角色 / 未知账号**统一返回与被拉黑 100% 一致的 `GateDecision`（`isCharBlockedWithAccount` 在账号未知时亦 Fail-Closed），消除存在性侧信道。
+  - `GateDecision` 显式携带 `directReplyMode`（`DirectReplyMode.PSEUDO_OK_NO_LEAK` / `NONE`）与 `directReplyOpcode`：
+    - `PARTY_INVITE` -> `57821`（`PartySystem::Invite`，`c2s_direct_reply`）
+    - `PARTY_JOIN` -> `7209`（`PartySystem::JoinPartyResult`，`c2s_direct_reply`）
+    - `TRADE_REQUEST` -> `26749`（`TradeSystem::BeginResult`，`c2s_direct_reply`）
+    - `SOCIAL_APPLY` -> `31748`（`FriendSystem::AddFriend`，`c2s_direct_reply`）
+    - 调用方检测到 `gate.isSilentIntercept() && gate.requiresDirectReply()` 时，按 `gate.directReplyOpcode()` 返回 `Result=0` 的无信息泄露标准伪回执，防止客户端因直回复丢包挂起且不暴露拉黑/在线状态。
+  - `recordAuditBestEffort` 的建表 DDL 已改为按 `Database` 实例一次性惰性初始化（支持启动期调用 `L009BlacklistSilentGate.ensureAuditTableInitialized(db)` 预热），热路径仅执行纯 `INSERT`，零 DDL 开销。
 
 ---
 
