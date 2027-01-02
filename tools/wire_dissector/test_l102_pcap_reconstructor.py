@@ -296,6 +296,118 @@ class L102PcapReconstructorTests(unittest.TestCase):
         self.assertEqual(anom["stream_offset"], trunc_offset)
         self.assertEqual(anom["wire_len"], 10)
 
+    def test_delayed_duplicate_syn_preserves_encrypted_session(self) -> None:
+        c_ip, s_ip = "10.1.0.1", "10.1.0.2"
+        c_port, s_port = 55100, rec.PORT_GATEWAY
+        enc_key, dec_key = 0x11223344, 0x55667788
+
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        c_frame1 = fix.build_wire_frame(0xE3BC, b"C2S_BEFORE_DUP_SYN", cipher=c2s_enc)
+        s_frame1 = fix.build_wire_frame(0x32C0, b"S2C_AFTER_DUP_SYN", cipher=s2c_enc)
+        c_frame2 = fix.build_wire_frame(0xE3BC, b"C2S_AFTER_DUP_SYN", cipher=c2s_enc)
+
+        # Use 0xFFFFFFFF as C2S ISN to also verify 32-bit wraparound boundary
+        c_isn = 0xFFFFFFFF
+        s_isn = 2000
+        pkts: list[tuple[int, bytes]] = []
+
+        def add(ts: int, src: str, dst: str, sp: int, dp: int, seq: int, flags: int, data: bytes = b"") -> None:
+            pkts.append((ts, fix.wrap_link_layer(fix.build_ipv4_packet(src, dst, fix.build_tcp_segment(sp, dp, seq, 0, flags, data)))))
+
+        add(100, c_ip, s_ip, c_port, s_port, c_isn, rec.TCP_SYN)
+        add(101, s_ip, c_ip, s_port, c_port, s_isn, rec.TCP_SYN | rec.TCP_ACK)
+        c_seq = (c_isn + 1) & 0xFFFFFFFF
+        s_seq = (s_isn + 1) & 0xFFFFFFFF
+
+        add(105, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_ACK, way)
+        s_seq = (s_seq + len(way)) & 0xFFFFFFFF
+
+        add(110, c_ip, s_ip, c_port, s_port, c_seq, rec.TCP_ACK, c_frame1)
+        c_seq = (c_seq + len(c_frame1)) & 0xFFFFFFFF
+
+        # Delayed duplicate pure SYN with the exact same ISN after C2S data
+        add(115, c_ip, s_ip, c_port, s_port, c_isn, rec.TCP_SYN)
+
+        # Subsequent encrypted S2C and C2S frames must decrypt cleanly in the same session
+        add(120, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_ACK, s_frame1)
+        s_seq = (s_seq + len(s_frame1)) & 0xFFFFFFFF
+        add(125, c_ip, s_ip, c_port, s_port, c_seq, rec.TCP_ACK, c_frame2)
+        c_seq = (c_seq + len(c_frame2)) & 0xFFFFFFFF
+
+        add(130, c_ip, s_ip, c_port, s_port, c_seq, rec.TCP_FIN | rec.TCP_ACK)
+        add(131, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_FIN | rec.TCP_ACK)
+
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.sessions_total, 1)
+        self.assertEqual(stats.retransmits_dropped, 1)
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 4)
+        self.assertTrue(all(r["session_id"].endswith("#1") for r in records))
+        self.assertEqual(records[0]["opcode_hex"], "0x945D")
+        self.assertEqual(records[1]["opcode_hex"], "0xE3BC")
+        self.assertEqual(bytes.fromhex(records[1]["payload_hex"]), b"C2S_BEFORE_DUP_SYN")
+        self.assertEqual(records[2]["opcode_hex"], "0x32C0")
+        self.assertEqual(bytes.fromhex(records[2]["payload_hex"]), b"S2C_AFTER_DUP_SYN")
+        self.assertEqual(records[3]["opcode_hex"], "0xE3BC")
+        self.assertEqual(bytes.fromhex(records[3]["payload_hex"]), b"C2S_AFTER_DUP_SYN")
+
+    def test_syn_retransmits_and_different_isn_split_without_fin_rst(self) -> None:
+        c_ip, s_ip = "10.1.0.3", "10.1.0.4"
+        c_port, s_port = 55200, rec.PORT_GATEWAY
+        enc_key1, dec_key1 = 0x10203040, 0x50607080
+        enc_key2, dec_key2 = 0xA1B2C3D4, 0xD4C3B2A1
+
+        c2s_enc1 = rec.SboxStreamCipher(self.encode_table, enc_key1)
+        c2s_enc2 = rec.SboxStreamCipher(self.encode_table, enc_key2)
+
+        way1 = fix.build_who_are_you_frame(gst=1, enc_key=enc_key1, dec_key=dec_key1)
+        c1_msg = fix.build_wire_frame(0xE3BC, b"GEN1_MSG", cipher=c2s_enc1)
+        way2 = fix.build_who_are_you_frame(gst=1, enc_key=enc_key2, dec_key=dec_key2)
+        c2_msg = fix.build_wire_frame(0xE3BC, b"GEN2_MSG", cipher=c2s_enc2)
+
+        c1_isn, s1_isn = 10000, 20000
+        c2_isn, s2_isn = 90000, 80000
+        pkts: list[tuple[int, bytes]] = []
+
+        def add(ts: int, src: str, dst: str, sp: int, dp: int, seq: int, flags: int, data: bytes = b"") -> None:
+            pkts.append((ts, fix.wrap_link_layer(fix.build_ipv4_packet(src, dst, fix.build_tcp_segment(sp, dp, seq, 0, flags, data)))))
+
+        # Session #1 with pre-data C2S SYN retransmit and duplicate S2C SYN+ACK
+        add(100, c_ip, s_ip, c_port, s_port, c1_isn, rec.TCP_SYN)
+        add(101, c_ip, s_ip, c_port, s_port, c1_isn, rec.TCP_SYN)
+        add(102, s_ip, c_ip, s_port, c_port, s1_isn, rec.TCP_SYN | rec.TCP_ACK)
+        add(103, s_ip, c_ip, s_port, c_port, s1_isn, rec.TCP_SYN | rec.TCP_ACK)
+        add(105, s_ip, c_ip, s_port, c_port, s1_isn + 1, rec.TCP_ACK, way1)
+        add(110, c_ip, s_ip, c_port, s_port, c1_isn + 1, rec.TCP_ACK, c1_msg)
+        # Late duplicate S2C SYN+ACK after S2C WhoAreYou must also be dropped without tearing down session
+        add(112, s_ip, c_ip, s_port, c_port, s1_isn, rec.TCP_SYN | rec.TCP_ACK)
+
+        # Active Session #1 receives a pure SYN with a DIFFERENT ISN (no FIN/RST): must split into #2
+        add(200, c_ip, s_ip, c_port, s_port, c2_isn, rec.TCP_SYN)
+        add(201, s_ip, c_ip, s_port, c_port, s2_isn, rec.TCP_SYN | rec.TCP_ACK)
+        add(205, s_ip, c_ip, s_port, c_port, s2_isn + 1, rec.TCP_ACK, way2)
+        add(210, c_ip, s_ip, c_port, s_port, c2_isn + 1, rec.TCP_ACK, c2_msg)
+
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.sessions_total, 2)
+        self.assertEqual(stats.retransmits_dropped, 3)
+        self.assertEqual(stats.anomalies, 0)
+        sess1 = [r for r in records if r["session_id"].endswith("#1")]
+        sess2 = [r for r in records if r["session_id"].endswith("#2")]
+        self.assertEqual(len(sess1), 2)
+        self.assertEqual(len(sess2), 2)
+        self.assertEqual(bytes.fromhex(sess1[1]["payload_hex"]), b"GEN1_MSG")
+        self.assertEqual(bytes.fromhex(sess2[1]["payload_hex"]), b"GEN2_MSG")
+
     def test_heartbeat_additional_header_and_header_anomalies(self) -> None:
         enc_key, dec_key = rec.DEFAULT_SBOX_KEY, rec.DEFAULT_SBOX_KEY
         c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
