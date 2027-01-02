@@ -356,8 +356,7 @@ public final class PvpMatchService {
     String safeMap = mapId == null || mapId.isBlank() ? "Arena01" : mapId;
     int cap = Math.max(2, Math.min(8, maxPlayers));
     int targetScore = Math.max(1, fightEndScore);
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       if (PvpRoomJoinStore.hasActiveRoomOtherThan(conn, hostId, 0)
           || PvpRoomJoinStore.isQueued(conn, hostId)) {
         return 0;
@@ -376,8 +375,7 @@ public final class PvpMatchService {
     if (dao == null || roomSerial <= 0 || characterId <= 0) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpRoomJoinStore.joinRoomAutoBalance(conn, roomSerial, characterId, playerName);
     });
   }
@@ -388,8 +386,7 @@ public final class PvpMatchService {
       return false;
     }
     int safeTeam = team == 2 ? 2 : 1;
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpRoomJoinStore.joinRoom(conn, roomSerial, characterId, playerName, safeTeam);
     });
   }
@@ -560,8 +557,7 @@ public final class PvpMatchService {
     if (dao == null || roomSerial <= 0 || killerId <= 0 || victimId <= 0 || killerId == victimId) {
       return CombatEventResult.rejected();
     }
-    CombatBroadcast outcome = dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    CombatBroadcast outcome = dao.runPvpAtomic(conn -> {
       long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
       var mutation = PvpCombatLedger.recordKill(conn, roomSerial, killerId, victimId, assistIds, ts);
       return finalizeCombatMutation(conn, roomSerial, mutation, true, ts);
@@ -582,8 +578,7 @@ public final class PvpMatchService {
         || attackerId == defenderId || damageAmount <= 0L) {
       return CombatEventResult.rejected();
     }
-    CombatBroadcast outcome = dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    CombatBroadcast outcome = dao.runPvpAtomic(conn -> {
       long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
       var mutation = PvpCombatLedger.recordDamage(conn, roomSerial, attackerId, defenderId, damageAmount, ts);
       return finalizeCombatMutation(conn, roomSerial, mutation, false, ts);
@@ -601,8 +596,7 @@ public final class PvpMatchService {
     if (dao == null || roomSerial <= 0 || winnerId <= 0) {
       return CombatEventResult.rejected();
     }
-    CombatBroadcast outcome = dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    CombatBroadcast outcome = dao.runPvpAtomic(conn -> {
       long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
       var mutation = PvpCombatLedger.recordSubstageWin(conn, roomSerial, winnerId, ts);
       return finalizeCombatMutation(conn, roomSerial, mutation, true, ts);
@@ -615,8 +609,7 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return PvpCombatLedger.ReviveOutcome.rejected();
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpCombatLedger.attemptRevive(
           conn, characterId, fallbackName, nowMs, DEFAULT_REVIVE_COOLDOWN_MS);
     });
@@ -883,8 +876,7 @@ public final class PvpMatchService {
     if (dao == null) {
       return new SeasonRotationResult(false, DEFAULT_SEASON_ID, DEFAULT_SEASON_ID, 0);
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpSeasonStore.rotateSeason(conn, nowMs);
     });
   }
@@ -902,8 +894,7 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return new DailyPvpRewardResult(false, day, 0, 0, false, false, 0L, 0, 0L, 0);
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpMatchStore.claimDailyPvpReward(conn, day, characterId, nowMs);
     });
   }
@@ -921,8 +912,7 @@ public final class PvpMatchService {
     if (dao == null || seasonId <= 0) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       String sql = "INSERT INTO pvp_season_state(season_id,is_ended,ended_at,is_active,started_at) "
           + "VALUES(?,1,?,0,0) ON CONFLICT(season_id) DO UPDATE SET "
           + "is_ended=1, ended_at=excluded.ended_at";
@@ -939,8 +929,7 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return new SeasonRewardResult(false, "UNRANKED", 0L, 0L);
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       String tier = "UNRANKED";
       int claimed = 1;
       int totalMatches = 0;
@@ -1003,8 +992,7 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       try (PreparedStatement ps = conn.prepareStatement("DELETE FROM pvp_match_queue WHERE character_id=?")) {
         ps.setInt(1, characterId);
         return ps.executeUpdate() > 0;
@@ -1016,8 +1004,7 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return;
     }
-    Set<Integer> countdownRecipients = dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    Set<Integer> countdownRecipients = dao.runPvpAtomic(conn -> {
       return leaveActiveRoomAtomic(conn, characterId);
     });
     if (!countdownRecipients.isEmpty()) {
@@ -1116,8 +1103,7 @@ public final class PvpMatchService {
     if (dao == null || zoneIndex < 0 || guildId <= 0L) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       PvpSiegeStore.upsertSiegeResult(
           conn, zoneIndex, guildId, score, winner, state, 1, System.currentTimeMillis());
       return true;
@@ -1129,8 +1115,7 @@ public final class PvpMatchService {
     if (dao == null || zoneIndex < 0 || guildId <= 0L) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpSiegeStore.applySiegeSettlementDelta(
           conn, zoneIndex, guildId, scoreDelta, stepOverride, System.currentTimeMillis());
     });
@@ -1141,8 +1126,7 @@ public final class PvpMatchService {
     if (dao == null || roomSerial <= 0 || characterId <= 0) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       return PvpRoomControlStore.joinWatchRoom(
           conn, roomSerial, characterId, playerName, System.currentTimeMillis());
     });

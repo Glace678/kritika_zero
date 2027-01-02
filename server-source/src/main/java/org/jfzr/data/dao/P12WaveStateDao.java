@@ -89,16 +89,31 @@ public final class P12WaveStateDao {
     }
   }
 
-  private record RaidWrite<T>(T result, long schemaVersion) {}
+  private record LayoutWrite<T>(T result, long version) {}
 
-  /** 第一次建表与业务写同进同退；只有真实提交后才让下一次写跳过查列。 */
-  public <T> T runRaidAtomic(SqlWriteWork<T> work) {
-    RaidWrite<T> committed = runAtomic(true, connection -> {
-      long version = RaidTables.ensureCurrent(connection, schema.committedRaidVersion);
-      return new RaidWrite<>(work.execute(connection), version);
+  @FunctionalInterface
+  private interface PrepareLayout {
+    long check(Connection connection, long previous) throws SQLException;
+  }
+
+  /** A failed transaction publishes neither the new tables nor their SQLite schema version. */
+  private <T> T runLayoutAtomic(WaveStateSchema.CommittedVersion layout,
+      PrepareLayout prepare, SqlWriteWork<T> work) {
+    LayoutWrite<T> committed = runAtomic(true, connection -> {
+      long latest = prepare.check(connection, layout.cookie);
+      return new LayoutWrite<>(work.execute(connection), latest);
     });
-    schema.committedRaidVersion = committed.schemaVersion();
+    layout.cookie = committed.version();
     return committed.result();
+  }
+
+  public <T> T runRaidAtomic(SqlWriteWork<T> work) {
+    return runLayoutAtomic(schema.raidLayout, RaidTables::ensureCurrent, work);
+  }
+
+  public <T> T runPvpAtomic(SqlWriteWork<T> work) {
+    return runLayoutAtomic(schema.pvpLayout,
+        org.jfzr.pvp.PvpSchemaStore::ensureCurrent, work);
   }
 
   private <T> T runBatchAtomic(boolean immediate, SqlWriteWork<T> work) {

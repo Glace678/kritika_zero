@@ -19,6 +19,17 @@ public final class DatabaseSchema {
 
   private DatabaseSchema() {}
 
+  /** SQLite changes this cookie for ordinary committed DDL. It identifies a schema, not row data. */
+  public static long version(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery("PRAGMA main.schema_version")) {
+      if (!result.next()) {
+        throw new SQLException("SQLite did not return its schema version");
+      }
+      return result.getLong(1);
+    }
+  }
+
   /** Look up a main-catalog table by its exact stored name; views and indexes do not count. */
   public static boolean tableExists(Connection connection, String tableName) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";

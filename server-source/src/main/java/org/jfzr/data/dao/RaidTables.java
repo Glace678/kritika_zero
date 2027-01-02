@@ -71,22 +71,12 @@ public final class RaidTables {
   };
 
   static long ensureCurrent(Connection connection, long committedVersion) throws SQLException {
-    long version = schemaVersion(connection);
+    long version = org.jfzr.data.DatabaseSchema.version(connection);
     if (version == committedVersion) {
       return version;
     }
     install(connection);
-    return schemaVersion(connection);
-  }
-
-  private static long schemaVersion(Connection connection) throws SQLException {
-    try (Statement sql = connection.createStatement();
-        ResultSet rows = sql.executeQuery("PRAGMA main.schema_version")) {
-      if (!rows.next()) {
-        throw new SQLException("SQLite did not return its schema version");
-      }
-      return rows.getLong(1);
-    }
+    return org.jfzr.data.DatabaseSchema.version(connection);
   }
 
   public static void install(Connection connection) throws SQLException {

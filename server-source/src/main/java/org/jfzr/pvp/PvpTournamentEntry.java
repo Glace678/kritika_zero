@@ -34,8 +34,7 @@ final class PvpTournamentEntry {
       return false;
     }
     String safePhase = phase == null || phase.isBlank() ? "REGISTRATION" : phase;
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       PvpTournamentStore.upsertTournamentSchedule(
           conn, seasonId, safePhase, regStartAt, regEndAt, qualifyWinThreshold,
           System.currentTimeMillis());
@@ -88,8 +87,7 @@ final class PvpTournamentEntry {
     if (dao == null || seasonId <= 0 || characterId <= 0) {
       return new TournamentOpResult(false, 1, TOURN_NONE, 0, "INVALID_PLAYER");
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       long now = System.currentTimeMillis();
       boolean updated = PvpTournamentStore.updateTournamentState(
           conn, seasonId, characterId, TOURN_REGISTERED, TOURN_CANCELLED, 0, now);
@@ -153,8 +151,7 @@ final class PvpTournamentEntry {
     if (dao == null || seasonId <= 0 || characterId <= 0) {
       return new TournamentOpResult(false, 1, TOURN_NONE, 0, "INVALID_PLAYER");
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
+    return dao.runPvpAtomic(conn -> {
       PvpMatchStore.TournamentEntry entry = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
       if (entry == null || !TOURN_PRELIM_MATCHING.equals(entry.state()) || entry.roomSerial() > 0) {
         String state = entry == null ? TOURN_NONE : entry.state();

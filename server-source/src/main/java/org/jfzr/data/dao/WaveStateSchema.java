@@ -16,7 +16,12 @@ import org.jfzr.feature.WriteTxn;
 
 final class WaveStateSchema {
   private static final WeakHashMap<Database, WaveStateSchema> DATABASES = new WeakHashMap<>();
-  volatile long committedRaidVersion = Long.MIN_VALUE;
+  final CommittedVersion raidLayout = new CommittedVersion();
+  final CommittedVersion pvpLayout = new CommittedVersion();
+
+  static final class CommittedVersion {
+    volatile long cookie = Long.MIN_VALUE;
+  }
   private final CommittedTables playerTables = new CommittedTables();
   private final CommittedTables mentorProgressTables = new CommittedTables();
 

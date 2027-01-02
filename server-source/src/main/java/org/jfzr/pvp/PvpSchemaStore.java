@@ -13,7 +13,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 
-final class PvpSchemaStore {
+public final class PvpSchemaStore {
   private PvpSchemaStore() {}
 
   static final String[] SCHEMA_DDL = {
@@ -165,6 +165,17 @@ final class PvpSchemaStore {
     migrateRoomSchema(conn);
   }
 
+  public static long ensureCurrent(Connection connection, long committed) throws SQLException {
+    long version = org.jfzr.data.DatabaseSchema.version(connection);
+    if (version != committed) {
+      ensureSchema(connection);
+      return org.jfzr.data.DatabaseSchema.version(connection);
+    }
+    // Active-season selection is persisted data, not schema. Restore it even when the cookie is unchanged.
+    ensureActiveSeason(connection);
+    return version;
+  }
+
   private static void migratePlayerRatingPrimaryKeyIfNeeded(Connection conn) throws SQLException {
     int pkCount = 0;
     boolean hasSeasonPk = false;
@@ -248,6 +259,10 @@ final class PvpSchemaStore {
         stmt.execute("ALTER TABLE pvp_season_state ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0");
       }
     }
+    ensureActiveSeason(conn);
+  }
+
+  private static void ensureActiveSeason(Connection conn) throws SQLException {
     if (querySingleInt(conn, "SELECT COUNT(*) FROM pvp_season_state WHERE is_active=1") > 0) {
       return;
     }
