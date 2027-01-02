@@ -48,6 +48,7 @@ class SkillSpec:
     hit_type: str
     is_basic: bool = False
     priority: int = 10
+    max_level: int = 20
 
 
 def load_baseline_json(path: Path) -> Dict[str, Any]:
@@ -101,6 +102,16 @@ def load_skills_from_resource_root(
     return by_class, meta
 
 
+def _parse_max_level(raw: str, default: int = 20) -> int:
+    text = raw.strip()
+    if not text:
+        return default
+    try:
+        return max(1, int(text))
+    except ValueError:
+        return default
+
+
 def _parse_skill_node(node: ElementTree.Element, p6_tags: Mapping[str, str]) -> Optional[SkillSpec]:
     if _xml_val(node, "SkillType") != "ACTIVE":
         return None
@@ -108,21 +119,23 @@ def _parse_skill_node(node: ElementTree.Element, p6_tags: Mapping[str, str]) -> 
     if not sid:
         return None
     try:
-        rate = float(_xml_val(node, "SkillDetailInfo/AttackPowerRate"))
-        growth = float(_xml_val(node, "SkillDetailInfo/AttackPowerRatePerLevel") or "0")
+        rate = float(_xml_val(node, "SkillDetailInfo/AttackPowerRate")) / 100.0
+        growth = float(_xml_val(node, "SkillDetailInfo/AttackPowerRatePerLevel") or "0") / 100.0
         hits = int(_xml_val(node, "SkillDetailInfo/AttackNum") or "1")
         cooldown = float(_xml_val(node, "SkillDetailInfo/Cooldown") or "0")
     except ValueError:
         return None
     if not math.isfinite(rate) or rate <= 0.0 or hits < 1 or hits > 256:
         return None
+    norm_growth = max(0.0, growth) if math.isfinite(growth) else 0.0
+    max_level = _parse_max_level(_xml_val(node, "SkillDetailInfo/MaxLevel"))
     hit_type = p6_tags.get(sid, "SKILL")
     cast_sec = max(0.35, min(1.8, 0.30 + 0.06 * hits))
     priority = _skill_priority(hit_type)
     return SkillSpec(
         skill_id=sid,
         attack_power_rate=rate,
-        attack_power_rate_per_level=max(0.0, growth),
+        attack_power_rate_per_level=norm_growth,
         attack_num=hits,
         cooldown_sec=max(0.0, cooldown),
         cast_duration_sec=cast_sec,
@@ -131,6 +144,7 @@ def _parse_skill_node(node: ElementTree.Element, p6_tags: Mapping[str, str]) -> 
         hit_type=hit_type,
         is_basic=False,
         priority=priority,
+        max_level=max_level,
     )
 
 
@@ -175,7 +189,7 @@ def build_target_actor(baseline: Mapping[str, Any], level: int, rank: str) -> Tu
 
 
 def _effective_skill_rate(skill: SkillSpec, level: int) -> float:
-    skill_lv = max(1, min(20, (level - 10) // 3))
+    skill_lv = max(1, min(max(1, skill.max_level), (level - 10) // 3))
     return skill.attack_power_rate + skill.attack_power_rate_per_level * (skill_lv - 1)
 
 
