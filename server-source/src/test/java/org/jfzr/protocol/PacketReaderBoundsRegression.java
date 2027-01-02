@@ -17,6 +17,7 @@ public final class PacketReaderBoundsRegression {
     verifyScalarBounds();
     verifyBytesBounds();
     verifyLenPrefixedUtf8Bounds();
+    verifyLenPrefixedUtf8StrictDecoding();
     verifyWriterBoundsAndOverflow();
     verifyTruncatedCodecRegressions();
     verifyValidReadsAndBoundaries();
@@ -163,6 +164,70 @@ public final class PacketReaderBoundsRegression {
     expectIllegalArg("lenPrefixedUtf8 on 1-byte buffer", oneByte::lenPrefixedUtf8);
     assertEquals(0, oneByte.position(), "position unchanged on 1-byte lenPrefixedUtf8");
     assertEquals(1, oneByte.remaining(), "remaining unchanged on 1-byte lenPrefixedUtf8");
+  }
+
+  private static void verifyLenPrefixedUtf8StrictDecoding() {
+    verifyLenPrefixedUtf8MalformedRejected();
+    verifyLenPrefixedUtf8ValidUnicodeRoundTrip();
+  }
+
+  private static void verifyLenPrefixedUtf8MalformedRejected() {
+    PacketReader overlongNul =
+        new PacketReader(new byte[] {0x02, 0x00, (byte) 0xC0, (byte) 0x80});
+    expectIllegalArg("lenPrefixedUtf8 overlong NUL rejected", overlongNul::lenPrefixedUtf8);
+    assertEquals(0, overlongNul.position(), "position unchanged after overlong NUL");
+    assertEquals(4, overlongNul.remaining(), "remaining unchanged after overlong NUL");
+
+    PacketReader surrogate =
+        new PacketReader(new byte[] {0x03, 0x00, (byte) 0xED, (byte) 0xA0, (byte) 0x80});
+    expectIllegalArg("lenPrefixedUtf8 UTF-8 surrogate rejected", surrogate::lenPrefixedUtf8);
+    assertEquals(0, surrogate.position(), "position unchanged after UTF-8 surrogate");
+    assertEquals(5, surrogate.remaining(), "remaining unchanged after UTF-8 surrogate");
+
+    PacketReader truncatedMultiByte =
+        new PacketReader(new byte[] {0x02, 0x00, (byte) 0xE4, (byte) 0xB8});
+    expectIllegalArg(
+        "lenPrefixedUtf8 truncated multi-byte rejected", truncatedMultiByte::lenPrefixedUtf8);
+    assertEquals(0, truncatedMultiByte.position(), "position unchanged after truncated multi-byte");
+    assertEquals(
+        4, truncatedMultiByte.remaining(), "remaining unchanged after truncated multi-byte");
+
+    PacketReader loneInvalidByte = new PacketReader(new byte[] {0x01, 0x00, (byte) 0xFF});
+    expectIllegalArg("lenPrefixedUtf8 lone 0xFF rejected", loneInvalidByte::lenPrefixedUtf8);
+    assertEquals(0, loneInvalidByte.position(), "position unchanged after lone 0xFF");
+    assertEquals(3, loneInvalidByte.remaining(), "remaining unchanged after lone 0xFF");
+
+    PacketReader midCursorMalformed =
+        new PacketReader(new byte[] {0x5A, 0x02, 0x00, (byte) 0xC0, (byte) 0x80});
+    assertEquals(0x5A, midCursorMalformed.u8(), "advance midCursorMalformed to 1");
+    expectIllegalArg(
+        "lenPrefixedUtf8 malformed at mid cursor", midCursorMalformed::lenPrefixedUtf8);
+    assertEquals(1, midCursorMalformed.position(), "mid-cursor position unchanged after malformed");
+    assertEquals(
+        4, midCursorMalformed.remaining(), "mid-cursor remaining unchanged after malformed");
+  }
+
+  private static void verifyLenPrefixedUtf8ValidUnicodeRoundTrip() {
+    String chinese = "中文测试";
+    String emoji = "\uD83D\uDE00\uD83D\uDD25";
+    String maxMultiByte = "中".repeat(21845);
+    assertEquals(65535, maxMultiByte.getBytes(StandardCharsets.UTF_8).length, "65535B UTF-8 size");
+    byte[] validEncoded =
+        new PacketWriter()
+            .lenPrefixedUtf8(chinese)
+            .lenPrefixedUtf8(emoji)
+            .lenPrefixedUtf8(maxMultiByte)
+            .toByteArray();
+    PacketReader validReader = new PacketReader(validEncoded);
+    if (!chinese.equals(validReader.lenPrefixedUtf8())) {
+      throw new AssertionError("Chinese lenPrefixedUtf8 round-trip mismatch");
+    }
+    if (!emoji.equals(validReader.lenPrefixedUtf8())) {
+      throw new AssertionError("Emoji surrogate pair lenPrefixedUtf8 round-trip mismatch");
+    }
+    if (!maxMultiByte.equals(validReader.lenPrefixedUtf8()) || validReader.remaining() != 0) {
+      throw new AssertionError("65535B multi-byte lenPrefixedUtf8 round-trip mismatch");
+    }
   }
 
   private static void verifyWriterBoundsAndOverflow() {
