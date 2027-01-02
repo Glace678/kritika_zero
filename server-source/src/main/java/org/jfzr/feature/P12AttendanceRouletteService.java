@@ -21,7 +21,6 @@ import java.util.Objects;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
@@ -32,7 +31,7 @@ import org.jfzr.social.community.SocialBody;
 public final class P12AttendanceRouletteService {
   public static final String EVENT_KEY_PREFIX = "attendance_roulette:";
   public static final String DEFAULT_EVENT_ID = "DEFAULT";
-  public static final String REGULAR_EVENT_ID = "REGULAR_ATTENDANCE";
+  public static final String REGULAR_EVENT_ID = DEFAULT_EVENT_ID;
   public static final int ROULETTE_SLOTS = 12;
   public static final int RESULT_OK = 0;
   public static final int RESULT_REJECTED = 1;
@@ -128,8 +127,6 @@ public final class P12AttendanceRouletteService {
         throws SQLException;
   }
 
-  private record ItemDelivery(String deliveryMode, List<InventorySlotSync> syncedSlots) {}
-
   private record SpinOutcome(
       boolean duplicate,
       int roulettePosition,
@@ -185,9 +182,12 @@ public final class P12AttendanceRouletteService {
     }
   }
 
+  private static String normalizeEventId(String eventId) {
+    return eventId == null || eventId.isBlank() ? DEFAULT_EVENT_ID : eventId.trim();
+  }
+
   public static String eventKey(String eventId) {
-    String normalized = eventId == null || eventId.isBlank() ? DEFAULT_EVENT_ID : eventId.trim();
-    return EVENT_KEY_PREFIX + normalized;
+    return EVENT_KEY_PREFIX + normalizeEventId(eventId);
   }
 
   public static void configureEventWindow(
@@ -233,9 +233,13 @@ public final class P12AttendanceRouletteService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     SocialBody.require(stateDao != null && characterId > 0 && packet != null, "invalid attendance request");
     String eventId = parseAttendanceEventId(packet);
+    Instant now = clock.instant();
+    long nowMillis = now.toEpochMilli();
+    if (!P12EventConfigStore.isEventActive(stateDao, eventKey(eventId), nowMillis)) {
+      throw new BusinessRejectionException("attendance event is not active: " + eventId);
+    }
     ensureSchema(stateDao);
-    LocalDate today = DailyGrants.businessDay(clock.instant());
-    long nowMillis = clock.millis();
+    LocalDate today = DailyGrants.businessDay(now);
     SpinOutcome outcome = stateDao.runAtomic(true, connection ->
         executeSpinInTx(connection, characterId, eventId, today, nowMillis));
     if (outcome.duplicate()) {
@@ -250,12 +254,12 @@ public final class P12AttendanceRouletteService {
 
   private static String parseAttendanceEventId(Packet packet) {
     if (packet.bodyLength() == 0) {
-      return REGULAR_EVENT_ID;
+      return DEFAULT_EVENT_ID;
     }
     SocialBody body = new SocialBody(packet);
     String eventId = body.id();
     body.done();
-    return eventId;
+    return normalizeEventId(eventId);
   }
 
   public void playRoulette(
@@ -290,9 +294,16 @@ public final class P12AttendanceRouletteService {
   public void queryContinuousAttendInfo(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     validateRequest(stateDao, characterId, packet);
+    Instant now = clock.instant();
+    if (!P12EventConfigStore.isEventActive(
+        stateDao, eventKey(DEFAULT_EVENT_ID), now.toEpochMilli())) {
+      overrides.put("Result", RESULT_OK);
+      overrides.put("ContinuousAttendCount", 0);
+      overrides.put("AttendRoulettePosition", 0);
+      return;
+    }
     AttendanceState state = loadStateReadOnly(stateDao, characterId, DEFAULT_EVENT_ID);
-    int effectiveContinuous =
-        computeEffectiveContinuousDays(state, DailyGrants.businessDay(clock.instant()));
+    int effectiveContinuous = computeEffectiveContinuousDays(state, DailyGrants.businessDay(now));
     overrides.put("Result", RESULT_OK);
     overrides.put("ContinuousAttendCount", effectiveContinuous);
     overrides.put("AttendRoulettePosition", state == null ? 0 : state.roulettePosition());
@@ -301,6 +312,11 @@ public final class P12AttendanceRouletteService {
   public void queryAttendCount(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     validateRequest(stateDao, characterId, packet);
+    if (!P12EventConfigStore.isEventActive(
+        stateDao, eventKey(DEFAULT_EVENT_ID), clock.millis())) {
+      overrides.put("AttendCount", 0);
+      return;
+    }
     AttendanceState state = loadStateReadOnly(stateDao, characterId, DEFAULT_EVENT_ID);
     overrides.put("AttendCount", state == null ? 0 : state.totalDays());
   }
@@ -465,71 +481,18 @@ public final class P12AttendanceRouletteService {
       RouletteReward reward,
       long nowMillis)
       throws SQLException {
-    boolean stockGoldUpdated = false;
-    String deliveryMode = "LEDGER_ONLY";
-    List<InventorySlotSync> syncedSlots = List.of();
-    if (hasStockCharacter(connection, characterId)) {
-      if (reward.gold() > 0L) {
-        StockLedgerRows.adjustCharacterWallet(connection, characterId, reward.gold(), 0L);
-        stockGoldUpdated = true;
-      }
-      ItemDelivery delivery = deliverStockItemIfAvailable(connection, characterId, reward);
-      deliveryMode = delivery.deliveryMode();
-      syncedSlots = delivery.syncedSlots();
-    }
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            connection,
+            characterId,
+            reward.gold(),
+            reward.itemId(),
+            reward.count(),
+            "inventory full for attendance reward");
+    String deliveryMode = "STOCK_INVENTORY_AND_WALLET";
     insertRewardLedger(
         connection, characterId, eventId, attendDate, roulettePosition, reward, deliveryMode, nowMillis);
-    return new GrantOutcome(deliveryMode, stockGoldUpdated, syncedSlots);
-  }
-
-  private static boolean hasStockCharacter(Connection connection, int characterId) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(connection, "game_character")
-        && TradeModels.columnExists(connection, "game_character", "gold")
-        && StockLedgerRows.hasStockCharacter(connection, characterId);
-  }
-
-  private static ItemDelivery deliverStockItemIfAvailable(
-      Connection connection, int characterId, RouletteReward reward) throws SQLException {
-    if (!canGrantStockItem(connection, reward.itemId())) {
-      return new ItemDelivery("STOCK_WALLET", List.of());
-    }
-    try {
-      List<InventorySlotSync> syncedSlots =
-          P12EventRewardBridge.toAcquiredSlots(
-              RewardInventory.give(connection, characterId, reward.itemId(), reward.count()));
-      return new ItemDelivery("STOCK_INVENTORY_AND_WALLET", syncedSlots);
-    } catch (RewardInventory.Full full) {
-      throw new BusinessRejectionException("inventory full for attendance reward");
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception failure) {
-      throw new BusinessRejectionException("attendance reward grant failed: " + failure.getMessage());
-    }
-  }
-
-  private static boolean canGrantStockItem(Connection connection, String itemId) throws SQLException {
-    if (itemId == null || itemId.isBlank()) {
-      return false;
-    }
-    if (!TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "character_inventory_expansion")
-        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "inventory_tab_map")) {
-      return false;
-    }
-    String sql = """
-        SELECT 1 FROM ItemInfo i
-        JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING'
-        WHERE i.Id = ? LIMIT 1
-        """;
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, itemId);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return new GrantOutcome(deliveryMode, granted.goldUpdated(), granted.syncedSlots());
   }
 
   private static void insertRewardLedger(
