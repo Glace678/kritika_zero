@@ -72,8 +72,8 @@ def _synthesize_wire_packets(frames: list[runner.SessionFrame], enc_table: bytes
         wire = cipher.transform_frame(raw) if cipher is not None else raw
         if frame.direction == "S2C" and frame.opcode == runner.OP_WHO_ARE_YOU:
             _, enc_key, dec_key, _ = runner.parse_who_are_you(frame.body)
-            ciphers[(frame.role, "S2C")] = runner.SboxCryptor(enc_table, enc_key)
-            ciphers[(frame.role, "C2S")] = runner.SboxCryptor(enc_table, dec_key)
+            ciphers[(frame.role, "S2C")] = runner.SboxCryptor(enc_table, dec_key)
+            ciphers[(frame.role, "C2S")] = runner.SboxCryptor(enc_table, enc_key)
         base_seq = seqs.get((frame.role, frame.direction), 1000)
         seqs[(frame.role, frame.direction)] = base_seq + len(wire)
         if fragment_out_of_order and len(wire) > 10 and frame.opcode == 0x57B6:
@@ -345,3 +345,243 @@ def test_sandbox_tempdir_isolation_and_cleanup(tmp_path: Path) -> None:
             pass
     assert seed_db.read_bytes() == before_bytes
     assert srv.tmp_ctx is not None and not Path(srv.tmp_ctx.name).exists()
+
+
+def _ipv4_tcp_eth_packet_with_flags(
+    src_port: int,
+    dst_port: int,
+    seq: int,
+    payload: bytes,
+    flags: int = 0x18,
+    src_ip: bytes = b"\x7f\x00\x00\x01",
+    dst_ip: bytes = b"\x7f\x00\x00\x01",
+) -> bytes:
+    eth = b"\x00" * 12 + struct.pack("!H", 0x0800)
+    tcp = struct.pack("!HHIIBBHHH", src_port, dst_port, seq & 0xFFFFFFFF, 0, 5 << 4, flags, 65535, 0, 0) + payload
+    ip_total = 20 + len(tcp)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, ip_total, 1, 0, 64, 6, 0, src_ip, dst_ip)
+    return eth + ip + tcp
+
+
+def _ipv6_tcp_eth_packet(
+    src_port: int,
+    dst_port: int,
+    seq: int,
+    payload: bytes,
+    eth_padding: bytes = b"",
+    src_ip: bytes = b"\x00" * 15 + b"\x01",
+    dst_ip: bytes = b"\x00" * 15 + b"\x01",
+) -> bytes:
+    eth = b"\x00" * 12 + struct.pack("!H", 0x86DD)
+    tcp = struct.pack("!HHIIBBHHH", src_port, dst_port, seq & 0xFFFFFFFF, 0, 5 << 4, 0x18, 65535, 0, 0) + payload
+    ip6 = struct.pack("!IHBB16s16s", 0x60000000, len(tcp), 6, 64, src_ip, dst_ip)
+    return eth + ip6 + tcp + eth_padding
+
+
+def _build_asymmetric_gateway_frames(enc_key: int = 0x11223344, dec_key: int = 0x55667788) -> list[runner.SessionFrame]:
+    who_body = runner.build_who_are_you(1, enc_key=enc_key, dec_key=dec_key)[runner.HEADER_LEN :]
+    c2s_body = runner.attach_trailer(0xF707, runner.wstr("asymmetric_user"), seq=1)
+    s2c_body = struct.pack("<II", 0, 0x2026) + runner.wstr("asymmetric_ok")
+    return [
+        runner.SessionFrame(
+            index=1,
+            role="gateway",
+            direction="S2C",
+            opcode=runner.OP_WHO_ARE_YOU,
+            body=who_body,
+            encrypted=False,
+            mask_ranges=[[14, 22]],
+        ),
+        runner.SessionFrame(
+            index=2,
+            role="gateway",
+            direction="C2S",
+            opcode=0xF707,
+            body=c2s_body,
+            has_trailer=True,
+            encrypted=True,
+        ),
+        runner.SessionFrame(
+            index=3,
+            role="gateway",
+            direction="S2C",
+            opcode=0x57B6,
+            body=s2c_body,
+            encrypted=True,
+        ),
+    ]
+
+
+def test_asymmetric_sbox_keys_pcap_and_mock_loopback(tmp_path: Path) -> None:
+    enc_table, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+    frames = _build_asymmetric_gateway_frames(enc_key=0x11223344, dec_key=0x55667788)
+
+    # 严格按 Session.java 契约合成线缆包：C2S 用 enc_key、S2C 用 dec_key
+    packets = _synthesize_wire_packets(frames, enc_table, fragment_out_of_order=False)
+    pcap_path = tmp_path / "asymmetric_keys.pcap"
+    pcap_path.write_bytes(_build_pcap_bytes(packets))
+
+    parsed = runner.load_fixture(pcap_path, opcodes, dec_table)
+    assert len(parsed) == 3
+    assert [f.direction for f in parsed] == ["S2C", "C2S", "S2C"]
+    assert [f.opcode for f in parsed] == [runner.OP_WHO_ARE_YOU, 0xF707, 0x57B6]
+    assert [f.body for f in parsed] == [f.body for f in frames]
+
+    # MockLoopbackServer + WirePeer 双向非对称密钥回环校验
+    with runner.MockLoopbackServer(parsed, enc_table, dec_table) as srv:
+        actual_s2c = runner.replay_session(parsed, srv.ports, enc_table, dec_table, opcodes)
+        assert srv.errors == []
+    expected_s2c = [f for f in parsed if f.direction == "S2C"]
+    assert [f.opcode for f in actual_s2c] == [runner.OP_WHO_ARE_YOU, 0x57B6]
+    assert runner.compare_s2c_streams(expected_s2c, actual_s2c, opcodes) == []
+
+
+def test_first_packet_out_of_order_without_syn_and_wraparound(tmp_path: Path) -> None:
+    enc_table, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+    frames = _build_asymmetric_gateway_frames()
+    who_raw = struct.pack("<HHH", 6 + len(frames[0].body), runner.HASH_NETSTREAM, frames[0].opcode) + frames[0].body
+    c2s_raw = struct.pack("<HHH", 6 + len(frames[1].body), runner.HASH_NETSTREAM, frames[1].opcode) + frames[1].body
+    s2c_raw = struct.pack("<HHH", 6 + len(frames[2].body), runner.HASH_NETSTREAM, frames[2].opcode) + frames[2].body
+    c2s_wire = runner.SboxCryptor(enc_table, 0x11223344).transform_frame(c2s_raw)
+    s2c_wire = runner.SboxCryptor(enc_table, 0x55667788).transform_frame(s2c_raw)
+
+    # 无 SYN，首帧拆成两段且后段先到，同时覆盖 32 位序列号回绕 (0xFFFFFFF0 -> 0x00000000)
+    base_seq = 0xFFFFFFF0
+    split_at = 16
+    packets = [
+        _ipv4_tcp_eth_packet(39036, 52001, (base_seq + split_at) & 0xFFFFFFFF, who_raw[split_at:]),
+        _ipv4_tcp_eth_packet(39036, 52001, base_seq, who_raw[:split_at]),
+        _ipv4_tcp_eth_packet(52001, 39036, 2000, c2s_wire),
+        _ipv4_tcp_eth_packet(39036, 52001, (base_seq + len(who_raw)) & 0xFFFFFFFF, s2c_wire),
+    ]
+    pcap_path = tmp_path / "first_ooo_wrap.pcap"
+    pcap_path.write_bytes(_build_pcap_bytes(packets))
+
+    parsed = runner.load_fixture(pcap_path, opcodes, dec_table)
+    assert len(parsed) == 3
+    assert [f.opcode for f in parsed] == [runner.OP_WHO_ARE_YOU, 0xF707, 0x57B6]
+    assert [f.body for f in parsed] == [f.body for f in frames]
+
+
+def test_first_packet_out_of_order_with_syn_isn(tmp_path: Path) -> None:
+    enc_table, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+    frames = _build_asymmetric_gateway_frames()
+    who_raw = struct.pack("<HHH", 6 + len(frames[0].body), runner.HASH_NETSTREAM, frames[0].opcode) + frames[0].body
+    c2s_raw = struct.pack("<HHH", 6 + len(frames[1].body), runner.HASH_NETSTREAM, frames[1].opcode) + frames[1].body
+    s2c_raw = struct.pack("<HHH", 6 + len(frames[2].body), runner.HASH_NETSTREAM, frames[2].opcode) + frames[2].body
+    c2s_wire = runner.SboxCryptor(enc_table, 0x11223344).transform_frame(c2s_raw)
+    s2c_wire = runner.SboxCryptor(enc_table, 0x55667788).transform_frame(s2c_raw)
+
+    # 带 SYN 握手（无载荷）且首帧后段先于前段到达
+    syn_seq = 0xFFFFFFFF
+    isn = (syn_seq + 1) & 0xFFFFFFFF
+    mid = len(who_raw) // 2
+    packets = [
+        _ipv4_tcp_eth_packet_with_flags(39036, 52002, syn_seq, b"", flags=0x12),
+        _ipv4_tcp_eth_packet_with_flags(52002, 39036, 4999, b"", flags=0x02),
+        _ipv4_tcp_eth_packet(39036, 52002, isn + mid, who_raw[mid:]),
+        _ipv4_tcp_eth_packet(39036, 52002, isn, who_raw[:mid]),
+        _ipv4_tcp_eth_packet(52002, 39036, 5000, c2s_wire),
+        _ipv4_tcp_eth_packet(39036, 52002, isn + len(who_raw), s2c_wire),
+    ]
+    pcap_path = tmp_path / "first_ooo_syn.pcap"
+    pcap_path.write_bytes(_build_pcap_bytes(packets))
+
+    parsed = runner.load_fixture(pcap_path, opcodes, dec_table)
+    assert len(parsed) == 3
+    assert [f.opcode for f in parsed] == [runner.OP_WHO_ARE_YOU, 0xF707, 0x57B6]
+    assert [f.body for f in parsed] == [f.body for f in frames]
+
+
+def test_ipv6_ethernet_padding_truncated_by_payload_length(tmp_path: Path) -> None:
+    enc_table, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+    frames = _build_asymmetric_gateway_frames()
+    who_raw = struct.pack("<HHH", 6 + len(frames[0].body), runner.HASH_NETSTREAM, frames[0].opcode) + frames[0].body
+    c2s_raw = struct.pack("<HHH", 6 + len(frames[1].body), runner.HASH_NETSTREAM, frames[1].opcode) + frames[1].body
+    s2c_raw = struct.pack("<HHH", 6 + len(frames[2].body), runner.HASH_NETSTREAM, frames[2].opcode) + frames[2].body
+    c2s_wire = runner.SboxCryptor(enc_table, 0x11223344).transform_frame(c2s_raw)
+    s2c_wire = runner.SboxCryptor(enc_table, 0x55667788).transform_frame(s2c_raw)
+
+    eth_pad = b"\xde\xad\xbe\xef\x00\x00"
+    packets = [
+        _ipv6_tcp_eth_packet(39036, 53001, 1000, who_raw, eth_padding=eth_pad),
+        _ipv6_tcp_eth_packet(53001, 39036, 2000, c2s_wire, eth_padding=eth_pad),
+        _ipv6_tcp_eth_packet(39036, 53001, 1000 + len(who_raw), s2c_wire, eth_padding=eth_pad),
+    ]
+    pcap_path = tmp_path / "ipv6_padding.pcap"
+    pcap_path.write_bytes(_build_pcap_bytes(packets))
+
+    parsed = runner.load_fixture(pcap_path, opcodes, dec_table)
+    assert len(parsed) == 3
+    assert [f.opcode for f in parsed] == [runner.OP_WHO_ARE_YOU, 0xF707, 0x57B6]
+    assert [f.body for f in parsed] == [f.body for f in frames]
+
+
+def test_malformed_wire_frame_header_raises_value_error(tmp_path: Path) -> None:
+    _, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+
+    # 1) size < HEADER_LEN
+    bad_size_pkt = _ipv4_tcp_eth_packet(39036, 54001, 1000, struct.pack("<HHH", 2, runner.HASH_NETSTREAM, 0x0001))
+    bad_size_pcap = tmp_path / "bad_size.pcap"
+    bad_size_pcap.write_bytes(_build_pcap_bytes([bad_size_pkt]))
+    with pytest.raises(ValueError, match="Malformed wire frame header"):
+        runner.load_fixture(bad_size_pcap, opcodes, dec_table)
+
+    # 2) unknown stream_hash
+    bad_stream_pkt = _ipv4_tcp_eth_packet(39036, 54002, 1000, struct.pack("<HHH", 10, 0x1234, 0x0001) + b"\x00\x00\x00\x00")
+    bad_stream_pcap = tmp_path / "bad_stream.pcap"
+    bad_stream_pcap.write_bytes(_build_pcap_bytes([bad_stream_pkt]))
+    with pytest.raises(ValueError, match="Malformed wire frame header"):
+        runner.load_fixture(bad_stream_pcap, opcodes, dec_table)
+
+
+def test_custom_role_ports_and_empty_session_gate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    enc_table, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+    frames = _build_asymmetric_gateway_frames()
+    who_raw = struct.pack("<HHH", 6 + len(frames[0].body), runner.HASH_NETSTREAM, frames[0].opcode) + frames[0].body
+    c2s_raw = struct.pack("<HHH", 6 + len(frames[1].body), runner.HASH_NETSTREAM, frames[1].opcode) + frames[1].body
+    s2c_raw = struct.pack("<HHH", 6 + len(frames[2].body), runner.HASH_NETSTREAM, frames[2].opcode) + frames[2].body
+    c2s_wire = runner.SboxCryptor(enc_table, 0x11223344).transform_frame(c2s_raw)
+    s2c_wire = runner.SboxCryptor(enc_table, 0x55667788).transform_frame(s2c_raw)
+
+    custom_port = 45555
+    packets = [
+        _ipv4_tcp_eth_packet(custom_port, 55001, 1000, who_raw),
+        _ipv4_tcp_eth_packet(55001, custom_port, 2000, c2s_wire),
+        _ipv4_tcp_eth_packet(custom_port, 55001, 1000 + len(who_raw), s2c_wire),
+    ]
+    pcap_path = tmp_path / "custom_port_45555.pcap"
+    pcap_path.write_bytes(_build_pcap_bytes(packets))
+
+    # 默认端口未包含 45555，必须显式报错而不是返回 0 帧
+    with pytest.raises(ValueError, match="yielded 0 frames"):
+        runner.load_fixture(pcap_path, opcodes, dec_table)
+
+    # verify_or_update_golden 对空列表必须显式拒绿，且不得写入空黄金清单
+    ok_verify, report_verify = runner.verify_or_update_golden(pcap_path, [], [], opcodes, update_golden=False)
+    assert ok_verify is False
+    assert report_verify["status"] == "FAIL"
+    assert report_verify["reason"] == "empty_session"
+    ok_update, report_update = runner.verify_or_update_golden(pcap_path, [], [], opcodes, update_golden=True)
+    assert ok_update is False
+    assert report_update["reason"] == "empty_session"
+    assert not runner.golden_manifest_path(pcap_path).exists()
+
+    # 透传自定义 role_ports 后完整提取并校验通过
+    parsed = runner.load_fixture(pcap_path, opcodes, dec_table, role_ports={custom_port: "gateway"})
+    assert len(parsed) == 3
+    assert [f.opcode for f in parsed] == [runner.OP_WHO_ARE_YOU, 0xF707, 0x57B6]
+
+    # CLI 通过 --pcap-gateway-port 45555 完整回放并返回 PASS
+    rc = runner.run_cli(["--fixture", str(pcap_path), "--pcap-gateway-port", str(custom_port), "--mock-server"])
+    cli_report = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert cli_report["status"] == "PASS"
+    assert cli_report["s2c_frames"] == 2
+
