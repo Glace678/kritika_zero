@@ -177,34 +177,78 @@ bool containsOriginStrictly(Vec anchor, Vec second, Vec third, Vec fourth) {
             && orient3(anchor, second, third, {}) == sign;
 }
 
+static double maxComponentAbs(Vec value) {
+    return std::max(std::abs(value.x), std::max(std::abs(value.y), std::abs(value.z)));
+}
+
+static int scaleShift(double value) {
+    int exp = 0;
+    std::frexp(value, &exp);
+    return 1 - exp;
+}
+
+static Vec scaleVec(Vec value, int shift) {
+    return {std::ldexp(value.x, shift), std::ldexp(value.y, shift), std::ldexp(value.z, shift)};
+}
+
+struct ScaledNorm {
+    double length;
+    Vec unit;
+};
+
+static ScaledNorm scaledLengthAndUnit(Vec value) {
+    double maxAbs = maxComponentAbs(value);
+    if (maxAbs == 0.0) {
+        return {0.0, {}};
+    }
+    int shift = scaleShift(maxAbs);
+    Vec scaled = scaleVec(value, shift);
+    double scaledLen = scaled.norm();
+    return {std::ldexp(scaledLen, -shift), scaled * (1.0 / scaledLen)};
+}
+
 double interiorMargin(Vec anchor, Vec second, Vec third, Vec fourth) {
+    double scale = std::max(std::max(maxComponentAbs(anchor), maxComponentAbs(second)),
+                            std::max(maxComponentAbs(third), maxComponentAbs(fourth)));
+    if (scale == 0.0) {
+        return -infinity;
+    }
+    if (scale < 1e-70 || scale > 1e70) {
+        int shift = scaleShift(scale);
+        anchor = scaleVec(anchor, shift);
+        second = scaleVec(second, shift);
+        third = scaleVec(third, shift);
+        fourth = scaleVec(fourth, shift);
+    }
     Vec edgeOne = second - anchor;
     Vec edgeTwo = third - anchor;
     Vec edgeThree = fourth - anchor;
     Vec toZero = anchor * -1;
     Vec twoCrossThree = edgeTwo.cross(edgeThree);
     double determinant = edgeOne.dot(twoCrossThree);
-    if (determinant == 0) {
+    if (determinant == 0 || !std::isfinite(determinant)) {
         return -infinity;
     }
     double weightOne = toZero.dot(twoCrossThree) / determinant;
     double weightTwo = edgeOne.dot(toZero.cross(edgeThree)) / determinant;
     double weightThree = edgeOne.dot(edgeTwo.cross(toZero)) / determinant;
     double anchorWeight = ((1 - weightOne) - weightTwo) - weightThree;
-    return std::min(std::min(anchorWeight, weightOne), std::min(weightTwo, weightThree));
+    double result = std::min(std::min(anchorWeight, weightOne), std::min(weightTwo, weightThree));
+    return std::isfinite(result) && std::isfinite(anchorWeight) ? result : -infinity;
 }
 
 static std::optional<Vec> projectLine(Vec anchor, Vec other) {
     Vec edge = other - anchor;
     double squared = edge.squared();
-    if (!(squared > 0)) {
+    if (!(squared > 0) || !std::isfinite(squared)) {
         return {};
     }
     double weight = -anchor.dot(edge) / squared;
-    if (weight <= 0 || weight >= 1) {
+    if (!(weight > 0 && weight < 1)) {
         return {};
     }
-    return edge.cross(anchor.cross(edge)) * (1 / squared);
+    Vec projected = edge.cross(anchor.cross(edge)) * (1 / squared);
+    return isFinite(projected) ? std::optional<Vec>{projected} : std::nullopt;
 }
 
 static std::optional<Vec> projectPlane(Vec anchor, Vec second, Vec third) {
@@ -212,16 +256,17 @@ static std::optional<Vec> projectPlane(Vec anchor, Vec second, Vec third) {
     Vec edgeTwo = third - anchor;
     Vec normal = edgeOne.cross(edgeTwo);
     double squared = normal.squared();
-    if (!(squared > 0)) {
+    if (!(squared > 0) || !std::isfinite(squared)) {
         return {};
     }
     Vec toZero = anchor * -1;
     double weightOne = toZero.cross(edgeTwo).dot(normal) / squared;
     double weightTwo = edgeOne.cross(toZero).dot(normal) / squared;
-    if (weightOne <= 0 || weightTwo <= 0 || weightOne + weightTwo >= 1) {
+    if (!(weightOne > 0 && weightTwo > 0 && weightOne + weightTwo < 1)) {
         return {};
     }
-    return normal * (anchor.dot(normal) / squared);
+    Vec projected = normal * (anchor.dot(normal) / squared);
+    return isFinite(projected) ? std::optional<Vec>{projected} : std::nullopt;
 }
 
 static std::optional<Vec> projectFeature(const std::vector<Vec>& feature) {
@@ -258,21 +303,56 @@ static std::vector<Vec> selectFeature(const std::vector<Vec>& vertices, unsigned
     return result;
 }
 
-static Projection projectSimplex(const std::vector<Vec>& vertices) {
-    double bestSquared = infinity;
-    Projection result{};
-    for (unsigned mask = 1; mask < (1u << vertices.size()); mask++) {
-        std::vector<Vec> feature = selectFeature(vertices, mask);
-        std::optional<Vec> candidate = projectFeature(feature);
-        if (candidate && candidate->squared() < bestSquared) {
-            bestSquared = candidate->squared();
-            result = {*candidate, std::move(feature)};
+static Projection unscaleProjection(Vec closestPoint, int shift,
+                                    const std::vector<Vec>& vertices, unsigned mask) {
+    std::vector<Vec> selected = selectFeature(vertices, mask);
+    if (shift == 0) {
+        return {closestPoint, std::move(selected)};
+    }
+    Vec unscaled = scaleVec(closestPoint, -shift);
+    if (isFinite(unscaled)) {
+        return {unscaled, std::move(selected)};
+    }
+    Vec nearest = selected.front();
+    double bestNorm = scaledLengthAndUnit(nearest).length;
+    for (std::size_t idx = 1; idx < selected.size(); idx++) {
+        double candidateNorm = scaledLengthAndUnit(selected[idx]).length;
+        if (candidateNorm < bestNorm) {
+            nearest = selected[idx];
+            bestNorm = candidateNorm;
         }
     }
-    if (result.feature.empty()) {
+    return {nearest, {nearest}};
+}
+
+static Projection projectSimplex(const std::vector<Vec>& vertices) {
+    double maxAbs = 0.0;
+    for (Vec vertex : vertices) {
+        maxAbs = std::max(maxAbs, maxComponentAbs(vertex));
+    }
+    int shift = maxAbs > 0.0 ? scaleShift(maxAbs) : 0;
+    std::vector<Vec> working;
+    working.reserve(vertices.size());
+    for (Vec vertex : vertices) {
+        working.push_back(shift == 0 ? vertex : scaleVec(vertex, shift));
+    }
+    double bestNorm = infinity;
+    Vec closestPoint{};
+    unsigned closestMask = 0;
+    for (unsigned mask = 1; mask < (1u << working.size()); mask++) {
+        if (std::optional<Vec> candidate = projectFeature(selectFeature(working, mask))) {
+            double dist = candidate->norm();
+            if (std::isfinite(dist) && dist < bestNorm) {
+                bestNorm = dist;
+                closestPoint = *candidate;
+                closestMask = mask;
+            }
+        }
+    }
+    if (closestMask == 0) {
         throw std::runtime_error("no finite simplex projection");
     }
-    return result;
+    return unscaleProjection(closestPoint, shift, vertices, closestMask);
 }
 
 static bool contains(const std::vector<Vec>& vertices, Vec point) {
@@ -311,11 +391,15 @@ GjkResult distance(const Support& support, double tolerance) {
     Vec bestNormal{};
     for (int iteration = 1; iteration <= maxIterations; iteration++) {
         Projection projected = projectSimplex(candidates);
-        double upper = projected.point.norm();
+        ScaledNorm measured = scaledLengthAndUnit(projected.point);
+        double upper = measured.length;
+        if (!std::isfinite(upper)) {
+            return {GjkState::unresolved, upper, bestLower, bestNormal, std::move(projected.feature), iteration};
+        }
         if (upper <= tolerance) {
             return {GjkState::nearOrIntersecting, upper, 0, {}, std::move(projected.feature), iteration};
         }
-        Vec normal = projected.point * (1 / upper);
+        Vec normal = measured.unit;
         Vec next = sampleSupport(support, normal * -1);
         double gap = normal.dot(next);
         if (gap > bestLower) {
@@ -323,7 +407,8 @@ GjkResult distance(const Support& support, double tolerance) {
             bestNormal = normal;
         }
         double lower = std::min(bestLower, upper);
-        if (lower > 0 && upper - lower <= tolerance) {
+        double effectiveTolerance = std::max(tolerance, std::max(1.0, upper) * 0x1p-48);
+        if (lower > 0 && upper - lower <= effectiveTolerance) {
             return {GjkState::separated, upper, lower, bestNormal, std::move(projected.feature), iteration};
         }
         if (upper >= previousDistance || contains(visited, next) || iteration == maxIterations) {

@@ -110,14 +110,37 @@ bool contains(const std::vector<Vec>& vertices, Vec point) {
     });
 }
 
+std::optional<Vec> scaledUnit(Vec value) {
+    double maxAbs = std::max(std::abs(value.x), std::max(std::abs(value.y), std::abs(value.z)));
+    if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) {
+        return {};
+    }
+    int exp = 0;
+    std::frexp(maxAbs, &exp);
+    int shift = 1 - exp;
+    Vec scaled{std::ldexp(value.x, shift), std::ldexp(value.y, shift), std::ldexp(value.z, shift)};
+    double len = scaled.norm();
+    if (!(len > 0.0) || !std::isfinite(len)) {
+        return {};
+    }
+    return scaled * (1.0 / len);
+}
+
+std::optional<Vec> scaledCrossUnit(Vec anchor, Vec second, Vec third) {
+    std::optional<Vec> edge1 = scaledUnit(second - anchor);
+    std::optional<Vec> edge2 = scaledUnit(third - anchor);
+    if (!edge1 || !edge2) {
+        return {};
+    }
+    return scaledUnit(edge1->cross(*edge2));
+}
+
 std::vector<Vec> seedDirections(const std::vector<Vec>& simplex) {
     std::vector<Vec> directions;
     if (simplex.size() >= 3) {
-        Vec anchor = simplex.front();
-        Vec normal = (simplex[1] - anchor).cross(simplex[2] - anchor);
-        if (normal.squared() > 0) {
-            directions.push_back(normal);
-            directions.push_back(normal * -1);
+        if (std::optional<Vec> normal = scaledCrossUnit(simplex.front(), simplex[1], simplex[2])) {
+            directions.push_back(*normal);
+            directions.push_back(*normal * -1);
         }
     }
     for (int x = -1; x <= 1; x++) {
@@ -197,7 +220,7 @@ public:
         };
         hull.faces_.reserve(4);
         for (const std::optional<Face>& candidate : initial) {
-            if (!candidate || !(candidate->distance > 0)) {
+            if (!candidate || !std::isfinite(candidate->distance) || !(candidate->distance > 0)) {
                 return {};
             }
             hull.faces_.push_back(*candidate);
@@ -218,8 +241,13 @@ public:
             };
             Face nearest = *std::min_element(faces_.begin(), faces_.end(), lessDistance);
             Vec point = sampleSupport(support, nearest.normal);
-            double upper = std::max(nearest.distance, point.dot(nearest.normal));
-            if (upper - nearest.distance <= tolerance) {
+            double supportProjection = point.dot(nearest.normal);
+            if (!std::isfinite(supportProjection)) {
+                return result(EpaState::unresolved, nearest, infinity);
+            }
+            double upper = std::max(nearest.distance, supportProjection);
+            double effectiveTolerance = std::max(tolerance, std::max(1.0, upper) * 0x1p-44);
+            if (upper - nearest.distance <= effectiveTolerance) {
                 return result(EpaState::converged, nearest, upper);
             }
             if (iteration == maxExpansions || contains(vertices_, point) || !expand(point)) {
@@ -267,7 +295,7 @@ private:
     bool completeExpansion(const std::vector<Edge>& horizon, std::vector<Face>& kept, int tip) {
         for (Edge edge : horizon) {
             std::optional<Face> added = face(edge.from, edge.to, tip);
-            if (!added || added->distance <= 0) {
+            if (!added || !std::isfinite(added->distance) || added->distance <= 0) {
                 return false;
             }
             kept.push_back(*added);
@@ -294,12 +322,15 @@ private:
 
     std::optional<Face> face(int first, int second, int third) const {
         Vec anchor = vertices_[first];
-        Vec normal = (vertices_[second] - anchor).cross(vertices_[third] - anchor);
-        if (!(normal.squared() > 0)) {
+        std::optional<Vec> unit = scaledCrossUnit(anchor, vertices_[second], vertices_[third]);
+        if (!unit) {
             return {};
         }
-        Vec unit = normal.unit();
-        return Face{first, second, third, unit, unit.dot(anchor)};
+        double dist = unit->dot(anchor);
+        if (!std::isfinite(dist)) {
+            return {};
+        }
+        return Face{first, second, third, *unit, dist};
     }
 
     EpaResult result(EpaState state, Face face, double upper) const {

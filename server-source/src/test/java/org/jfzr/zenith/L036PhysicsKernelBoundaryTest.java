@@ -6,6 +6,7 @@
 package org.jfzr.zenith;
 
 import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +14,10 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.physics.geometry.Bounds3;
 import org.jfzr.physics.geometry.Bounds3.Sweep;
+import org.jfzr.physics.geometry.Convex;
+import org.jfzr.physics.geometry.Convex.Motion;
+import org.jfzr.physics.geometry.Epa;
+import org.jfzr.physics.geometry.Gjk;
 import org.jfzr.physics.geometry.SahBvh;
 import org.jfzr.physics.geometry.Vec3;
 
@@ -23,6 +28,7 @@ public final class L036PhysicsKernelBoundaryTest {
     public static void main(String[] args) throws Exception {
         verifyJavaInvalidInputs();
         verifyJavaValidEdgeCases();
+        verifyJavaExtremeScaleContracts();
         verifyNativeBoundaryContract();
         System.out.println("L036_PHYSICS_KERNEL_BOUNDARY_OK");
     }
@@ -63,24 +69,64 @@ public final class L036PhysicsKernelBoundaryTest {
         require(linear.id() == hit.id() && linear.time() == hit.time(), "degenerate linear equivalence failed");
     }
 
+    private static void verifyJavaExtremeScaleContracts() {
+        Convex sepBoxLarge = new Convex.Box(new Vec3(1e155, 1e155, 1e155));
+        Gjk.Result sepLarge = Gjk.distance(Gjk.difference(
+                Motion.fixed(sepBoxLarge, Vec3.ZERO), Motion.fixed(sepBoxLarge, new Vec3(1e160, 0, 0)), 0), 4e-13);
+        require(sepLarge.state() == Gjk.State.SEPARATED
+                && Math.abs(sepLarge.distance() - 9.9998e159) <= 1e147, "Java GJK 1e160 separated mismatch");
+
+        Convex hugeBox = new Convex.Box(new Vec3(1e160, 1e160, 1e160));
+        Gjk.Result ovLarge = Gjk.distance(Gjk.difference(
+                Motion.fixed(hugeBox, Vec3.ZERO), Motion.fixed(hugeBox, new Vec3(0.5e160, 0, 0)), 0), 4e-13);
+        require(ovLarge.state() == Gjk.State.NEAR_OR_INTERSECTING, "Java GJK 1e160 overlap mismatch");
+
+        Convex tinyBox = new Convex.Box(new Vec3(1e-175, 1e-175, 1e-175));
+        Gjk.Result sepTiny = Gjk.distance(Gjk.difference(
+                Motion.fixed(tinyBox, Vec3.ZERO), Motion.fixed(tinyBox, new Vec3(1e-170, 0, 0)), 0), 1e-180);
+        require(sepTiny.state() == Gjk.State.SEPARATED
+                && Math.abs(sepTiny.distance() - 9.9998e-171) <= 1e-182, "Java GJK 1e-170 separated mismatch");
+
+        Convex box120 = new Convex.Box(new Vec3(1e120, 1e120, 1e120));
+        Gjk.Support sup120 = Gjk.difference(
+                Motion.fixed(box120, Vec3.ZERO), Motion.fixed(box120, new Vec3(0.5e120, 0, 0)), 0);
+        Gjk.Result gjk120 = Gjk.distance(sup120, 4e-13);
+        Epa.Result epa120 = Epa.penetration(sup120, gjk120, 5e-8);
+        require(epa120.state() == Epa.State.CONVERGED
+                && Math.abs(epa120.lowerDepth() - 1.5e120) <= 1e108
+                && Math.abs(epa120.normal().x() - 1.0) < 1e-9, "Java EPA 1e120 overlap mismatch");
+    }
+
     private static void verifyNativeBoundaryContract() throws Exception {
         Path repoRoot = resolveRepoRoot();
         Path geometryDir = repoRoot.resolve("physics_kernel/geometry");
         Path tempDir = Files.createTempDirectory("l036-bvh-boundary-");
         try {
             Path binary = tempDir.resolve("boundary-test");
-            List<String> compileCmd = buildCompileCommand(geometryDir, binary);
-            String compileOut = runProcess(compileCmd, repoRoot);
+            String compileOut = runProcess(buildCompileCommand(geometryDir, binary, "boundary_test.cpp"), repoRoot, null);
             require(Files.isExecutable(binary), "native binary not created: " + compileOut);
 
-            String runOut = runProcess(List.of(binary.toString()), repoRoot);
+            String runOut = runProcess(List.of(binary.toString()), repoRoot, null);
             require(runOut.contains("BVH_BOUNDARY_OK"), "unexpected native output: " + runOut);
+
+            Path casesBin = tempDir.resolve("geometry-cases");
+            String casesOut = runProcess(buildCompileCommand(geometryDir, casesBin, "cases.cpp"), repoRoot, null);
+            require(Files.isExecutable(casesBin), "cases binary not created: " + casesOut);
+
+            String orientInput = "0 0 0 1e120 0 0 0 1e120 0 0 0 1e120\n"
+                    + "0 0 0 1e-120 0 0 0 1e-120 0 0 0 1e-120\n"
+                    + "0 0 0 1e160 0 0 0 1e160 0 0 0 1e160\n"
+                    + "0 0 0 1e150 0 0 0 1e-150 0 0 0 1e-150\n"
+                    + "0 0 0 1e120 0 0 0 1e120 0 0.5e120 0.5e120 0\n";
+            String orientOut = runProcess(List.of(casesBin.toString(), "--orient"), repoRoot, orientInput).trim();
+            require("1\n1\n1\n1\n0".equals(orientOut.replace("\r\n", "\n")),
+                    "native --orient extreme-scale parity mismatch: " + orientOut);
         } finally {
             deleteRecursively(tempDir);
         }
     }
 
-    private static List<String> buildCompileCommand(Path geometryDir, Path binary) {
+    private static List<String> buildCompileCommand(Path geometryDir, Path binary, String entryFile) {
         String cxx = System.getenv("CXX");
         String compiler = (cxx == null || cxx.isBlank()) ? "g++" : cxx;
         List<String> cmd = new ArrayList<>();
@@ -94,7 +140,8 @@ public final class L036PhysicsKernelBoundaryTest {
         cmd.add(geometryDir.resolve("geometry.cpp").toString());
         cmd.add(geometryDir.resolve("bvh.cpp").toString());
         cmd.add(geometryDir.resolve("orient3.cpp").toString());
-        cmd.add(geometryDir.resolve("boundary_test.cpp").toString());
+        cmd.add(geometryDir.resolve("epa.cpp").toString());
+        cmd.add(geometryDir.resolve(entryFile).toString());
         cmd.add("-o");
         cmd.add(binary.toString());
         return cmd;
@@ -112,11 +159,17 @@ public final class L036PhysicsKernelBoundaryTest {
         throw new AssertionError("Cannot locate physics_kernel/geometry/boundary_test.cpp from " + cwd);
     }
 
-    private static String runProcess(List<String> command, Path workDir) throws IOException, InterruptedException {
+    private static String runProcess(List<String> command, Path workDir, String stdin)
+            throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(workDir.toFile());
         pb.redirectErrorStream(true);
         Process process = pb.start();
+        if (stdin != null) {
+            try (OutputStreamWriter writer = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)) {
+                writer.write(stdin);
+            }
+        }
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int code = process.waitFor();
         if (code != 0) {
