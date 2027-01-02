@@ -26,6 +26,7 @@ import org.jfzr.util.InventoryTabIndex;
 /** Persistent enchant service backed by SQLite character_item_enchants. */
 public final class EnchantService {
   public static final int MAX_ENCHANT_SLOTS = 4;
+  public static final String P3_WORN_SLOT_PREFIX = "P3_WORN:";
   private static final int ALLOWED_EQUIP_ENCHANT_SLOTS = 1;
 
   private static final Set<String> AVATAR_ONLY_PARTS =
@@ -218,6 +219,10 @@ public final class EnchantService {
     }
   }
 
+  public static boolean isP3WornSlot(String wornSlot) {
+    return wornSlot != null && wornSlot.startsWith(P3_WORN_SLOT_PREFIX);
+  }
+
   private static TargetRef resolveTargetRef(
       Connection conn, long characterId, int targetTab, int targetSlot, boolean worn)
       throws SQLException {
@@ -225,10 +230,26 @@ public final class EnchantService {
       return new TargetRef(
           resolveBagInventoryId(conn, characterId, targetTab, targetSlot, "Enchant target"), null);
     }
-    if (!TradeModels.tableExists(conn, "character_equipment")
-        || !TradeModels.tableExists(conn, "equipment_slot_map")) {
+    boolean hasEquipTables =
+        TradeModels.tableExists(conn, "character_equipment")
+            && TradeModels.tableExists(conn, "equipment_slot_map");
+    boolean hasP3Worn = TradeModels.tableExists(conn, "p3_worn");
+    if (!hasEquipTables && !hasP3Worn) {
       throw new IllegalArgumentException("Equipped slot map unavailable");
     }
+    TargetRef ref =
+        hasEquipTables ? resolveBasicEquippedTarget(conn, characterId, targetTab, targetSlot) : null;
+    if (ref == null && hasP3Worn) {
+      ref = resolveP3WornTarget(conn, characterId, targetTab, targetSlot);
+    }
+    if (ref == null) {
+      throw new IllegalArgumentException("Equipped enchant target not found");
+    }
+    return ref;
+  }
+
+  private static TargetRef resolveBasicEquippedTarget(
+      Connection conn, long characterId, int targetTab, int targetSlot) throws SQLException {
     String sql =
         "SELECT v.id, m.slot FROM character_inventory v "
             + "JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id "
@@ -240,9 +261,33 @@ public final class EnchantService {
       ps.setInt(3, targetSlot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          throw new IllegalArgumentException("Equipped enchant target not found");
+          return null;
         }
         TargetRef ref = new TargetRef(rs.getLong(1), rs.getString(2));
+        if (rs.next()) {
+          throw new IllegalArgumentException("Ambiguous equipped enchant target");
+        }
+        return ref;
+      }
+    }
+  }
+
+  private static TargetRef resolveP3WornTarget(
+      Connection conn, long characterId, int targetTab, int targetSlot) throws SQLException {
+    String sql =
+        "SELECT v.id FROM p3_worn w "
+            + "JOIN character_inventory v ON v.id=w.instance AND v.character_id=w.character_id "
+            + "WHERE w.character_id=? AND w.tab=? AND w.slot=? AND v.equipped=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, targetTab);
+      ps.setInt(3, targetSlot);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        TargetRef ref =
+            new TargetRef(rs.getLong(1), P3_WORN_SLOT_PREFIX + targetTab + ":" + targetSlot);
         if (rs.next()) {
           throw new IllegalArgumentException("Ambiguous equipped enchant target");
         }

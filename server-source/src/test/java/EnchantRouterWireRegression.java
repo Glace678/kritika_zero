@@ -207,24 +207,77 @@ public final class EnchantRouterWireRegression {
 
   private static void testWornAvatarEnchant(
       Database db, GameContext ctx, Session session, EmbeddedChannel channel) throws Exception {
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM equipment_slot_map WHERE equip_tab='AVATAR'") == 0,
+        "real equipment_slot_defaults.sql must not contain AVATAR rows");
     long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104");
-    // Worn AVATAR_WEAPON at (tab=1, slot=0, id=5004) with ENCHANT_AVATAR scroll at (tab=1, slot=3, id=5104)
-    Packet avatarReq = nativePacket(OP_ENCHANT, buildEnchantPayload(1, 0, true, 1, 3, 0));
-    List<Packet> replies = dispatchAndDrain(ctx, session, channel, avatarReq);
-    check(findEnchantResult(replies) == 0, "worn avatar enchant must return 0x48DF Result=0");
-    check(countOpcode(replies, OP_SET_ITEM) == 1, "worn avatar enchant must emit 1 0xED8C for scroll");
-    check(countOpcode(replies, OP_SET_EQUIPMENT_SLOTS) == 1, "worn avatar enchant must emit 1 0x4BE3");
+
+    // 1. p3_worn 属性时装 (tab=1, slot=0, id=5004) with ENCHANT_AVATAR scroll (tab=1, slot=3, id=5104)
+    Packet attrAvatarReq = nativePacket(OP_ENCHANT, buildEnchantPayload(1, 0, true, 1, 3, 0));
+    List<Packet> attrReplies = dispatchAndDrain(ctx, session, channel, attrAvatarReq);
+    check(findEnchantResult(attrReplies) == 0, "p3_worn tab=1 avatar enchant must return 0x48DF Result=0");
+    check(countOpcode(attrReplies, OP_SET_ITEM) == 1, "p3_worn tab=1 enchant must emit 1 0xED8C for scroll");
+    check(countOpcode(attrReplies, OP_SET_EQUIPMENT_SLOTS) == 1, "p3_worn tab=1 enchant must emit 1 0x4BE3");
     check(
         queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == scrollBefore - 1,
         "avatar enchant scroll stack must decrement by 1");
     check(
         "Enchant_Avatar_Wing".equals(queryString(db,
             "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5004 AND slot_index=0")),
-        "character_item_enchants must persist worn avatar enchant");
+        "character_item_enchants must persist p3_worn tab=1 avatar enchant");
     check(
-        hasEncodedWornEnchant(replies, "Enchant_Avatar_Wing"),
-        "0x4BE3 frame must carry Enchant_Avatar_Wing on worn avatar");
-    System.out.println("PASS [5/10]: worn AVATAR enchant with ENCHANT_AVATAR scroll & 0x4BE3 sync");
+        hasEncodedWornEnchant(attrReplies, 1, 0, "Enchant_Avatar_Wing"),
+        "0x4BE3 frame must carry Tab=1 Slot=0 Enchant_Avatar_Wing on worn attribute avatar");
+
+    // 2. p3_worn 外观时装 (tab=2, slot=13, id=5005) with last single-stack scroll (tab=1, slot=5, id=5106, stack=1)
+    Packet lookAvatarReq = nativePacket(OP_ENCHANT, buildEnchantPayload(2, 13, true, 1, 5, 0));
+    List<Packet> lookReplies = dispatchAndDrain(ctx, session, channel, lookAvatarReq);
+    check(findEnchantResult(lookReplies) == 0, "p3_worn tab=2 avatar enchant must return 0x48DF Result=0");
+    check(countOpcode(lookReplies, OP_SET_ITEM) == 1, "p3_worn tab=2 enchant must emit 1 0xED8C for empty scroll");
+    check(countOpcode(lookReplies, OP_SET_EQUIPMENT_SLOTS) == 1, "p3_worn tab=2 enchant must emit 1 0x4BE3 even when remaining=0");
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE id=5106") == 0,
+        "single-stack avatar scroll must be deleted when remaining hits 0");
+    check(
+        "Enchant_Avatar_Wing".equals(queryString(db,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5005 AND slot_index=0")),
+        "character_item_enchants must persist p3_worn tab=2 look avatar enchant");
+    check(
+        hasEncodedWornEnchant(lookReplies, 2, 13, "Enchant_Avatar_Wing"),
+        "0x4BE3 frame must carry Tab=2 Slot=13 Enchant_Avatar_Wing on worn look avatar");
+
+    // 3. 背包内时装 (tab=6, slot=0, id=5006, worn=false)
+    Packet bagAvatarReq = nativePacket(OP_ENCHANT, buildEnchantPayload(6, 0, false, 1, 3, 0));
+    List<Packet> bagReplies = dispatchAndDrain(ctx, session, channel, bagAvatarReq);
+    check(findEnchantResult(bagReplies) == 0, "bag avatar enchant must return 0x48DF Result=0");
+    check(countOpcode(bagReplies, OP_SET_ITEM) == 2, "bag avatar enchant must emit 2 0xED8C frames");
+    check(countOpcode(bagReplies, OP_SET_EQUIPMENT_SLOTS) == 0, "bag avatar enchant must not emit 0x4BE3");
+    check(
+        "Enchant_Avatar_Wing".equals(queryString(db,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5006 AND slot_index=0")),
+        "character_item_enchants must persist bag avatar enchant");
+    check(
+        hasEncodedBagEnchant(bagReplies, 6, 0, "Enchant_Avatar_Wing"),
+        "0xED8C target frame must carry Enchant_Avatar_Wing on bag avatar");
+
+    // 4. 空穿戴槽位（p3_worn 与 character_equipment 均无记录）必须拒收且不扣卡、不写库
+    long scrollAfterValid = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104");
+    long enchantRowsBefore = queryLong(db, "SELECT COUNT(*) FROM character_item_enchants");
+    List<Packet> missingReplies =
+        dispatchAndDrain(
+            ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(1, 7, true, 1, 3, 0)));
+    check(findEnchantResult(missingReplies) == 1, "missing p3_worn slot must return 0x48DF Result=1");
+    check(
+        countOpcode(missingReplies, OP_SET_ITEM) == 0
+            && countOpcode(missingReplies, OP_SET_EQUIPMENT_SLOTS) == 0,
+        "missing p3_worn slot must not push 0xED8C or 0x4BE3");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == scrollAfterValid,
+        "missing p3_worn slot must not consume scroll");
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM character_item_enchants") == enchantRowsBefore,
+        "missing p3_worn slot must not write character_item_enchants");
+    System.out.println("PASS [5/10]: real p3_worn tab=1/tab=2 + bag avatar enchant & 0x4BE3 sync + empty slot rejection");
   }
 
   private static void testExpiredAndIncompatibleRejections(
@@ -481,6 +534,12 @@ public final class EnchantRouterWireRegression {
 
   @SuppressWarnings("unchecked")
   private static boolean hasEncodedWornEnchant(List<Packet> packets, String expectedEnchantId) {
+    return hasEncodedWornEnchant(packets, -1, -1, expectedEnchantId);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static boolean hasEncodedWornEnchant(
+      List<Packet> packets, int expectedTab, int expectedSlot, String expectedEnchantId) {
     for (Packet p : packets) {
       if (p.opcode() != OP_SET_EQUIPMENT_SLOTS) {
         continue;
@@ -492,6 +551,14 @@ public final class EnchantRouterWireRegression {
         continue;
       }
       for (Map<String, Object> entry : equipInfo) {
+        if (expectedTab >= 0 && expectedSlot >= 0) {
+          Map<String, Object> key = (Map<String, Object>) entry.get("Key");
+          if (key == null
+              || !Long.valueOf(expectedTab).equals(key.get("Tab"))
+              || !Long.valueOf(expectedSlot).equals(key.get("Slot"))) {
+            continue;
+          }
+        }
         Map<String, Object> item = (Map<String, Object>) entry.get("Value");
         if (item == null) {
           continue;
@@ -604,8 +671,13 @@ public final class EnchantRouterWireRegression {
               + "(1,'Sword_Enchant_Test',40,'RARE','MAIN_WEAPON',120.0),"
               + "(5,'Avatar_Weapon_Test',40,'RARE','AVATAR_WEAPON',0.0)");
       st.execute(
-          "INSERT OR IGNORE INTO equipment_slot_map(slot,equip_tab,tab_index,slot_index,inventory_tab,enabled,required_unlock) VALUES"
-              + "('AVATAR_WEAPON','AVATAR',1,0,'AVATAR_TAB',1,NULL)");
+          "CREATE TABLE IF NOT EXISTS p3_worn("
+              + "character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "tab INTEGER NOT NULL,"
+              + "slot INTEGER NOT NULL,"
+              + "instance INTEGER NOT NULL UNIQUE REFERENCES character_inventory(id) ON DELETE CASCADE,"
+              + "visible INTEGER NOT NULL DEFAULT 1 CHECK(visible IN(0,1)),"
+              + "PRIMARY KEY(character_id,tab,slot))");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
               + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
@@ -613,15 +685,21 @@ public final class EnchantRouterWireRegression {
               + "(5002,101,0,-1,9002,1,'Sword_Enchant_Test',1,'RARE',100.0,1,1,0,7,''),"
               + "(5003,101,1,1,9003,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,0,'2020-01-01 00:00:00'),"
               + "(5004,101,0,-1,9004,1,'Avatar_Weapon_Test',5,'RARE',100.0,1,1,6,0,''),"
+              + "(5005,101,0,-1,9005,1,'Avatar_Weapon_Test',5,'RARE',100.0,1,1,6,0,''),"
+              + "(5006,101,0,0,9006,0,'Avatar_Weapon_Test',5,'RARE',100.0,1,0,6,0,''),"
               + "(5101,101,0,0,9101,0,'Enchant_Attack_Rare',2,'RARE',0.0,3,0,1,0,''),"
               + "(5102,101,1,1,9102,0,'Enchant_Crit_High',3,'HIGH',0.0,2,0,1,0,''),"
               + "(5103,101,2,2,9103,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0,'2020-01-01 00:00:00'),"
-              + "(5104,101,3,3,9104,0,'Enchant_Avatar_Wing',4,'RARE',0.0,2,0,1,0,''),"
+              + "(5104,101,3,3,9104,0,'Enchant_Avatar_Wing',4,'RARE',0.0,4,0,1,0,''),"
+              + "(5106,101,5,5,9106,0,'Enchant_Avatar_Wing',4,'RARE',0.0,1,0,1,0,''),"
               + "(6001,102,0,0,9201,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,0,'')");
       st.execute(
           "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id) VALUES"
-              + "(101,'MAIN_WEAPON',1,5002),"
-              + "(101,'AVATAR_WEAPON',5,5004)");
+              + "(101,'MAIN_WEAPON',1,5002)");
+      st.execute(
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+              + "(101,1,0,5004,1),"
+              + "(101,2,13,5005,1)");
     }
   }
 
