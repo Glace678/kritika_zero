@@ -77,7 +77,6 @@ public final class EnhanceService {
   public static int soloPrdChanceBps(int curEnh, int misses) {
     return soloPrdProfile(curEnh).forecast(misses).chanceBps();
   }
-  private static final EnhancementPrd.Profile[] HIGH_TIER_PROFILES = buildHighTierProfiles();
 
   public record Outcome(
       int nextLevel, int blessing, int legacyBlessing, boolean downgraded, boolean protectedApplied) {}
@@ -90,22 +89,6 @@ public final class EnhanceService {
   }
 
   public record RollResult(boolean improved, int chanceBps) {}
-
-  private static EnhancementPrd.Profile[] buildHighTierProfiles() {
-    double[] targets = {0.030, 0.025, 0.020, 0.017, 0.015};
-    int[] caps = {48, 58, 72, 85, 96};
-    EnhancementPrd.Profile[] profiles = new EnhancementPrd.Profile[targets.length];
-    for (int i = 0; i < targets.length; i++) {
-      double vanillaCap = VANILLA_CHANCE_BPS[15 + i] / 10000.0;
-      double target = Math.min(vanillaCap, targets[i]);
-      profiles[i] = new EnhancementPrd.Profile(target, caps[i], EnhancementPrd.solve(target, caps[i]));
-    }
-    return profiles;
-  }
-
-  private static EnhancementPrd.Profile soloProfile(int curEnh) {
-    return curEnh < 15 ? EnhancementPrd.profile(curEnh) : HIGH_TIER_PROFILES[curEnh - 15];
-  }
 
   /** Unified solo enhance success chance in basis points for +0..+19 (shared by bare and rune paths). */
   public static int resolveSoloEnhanceChanceBps(
@@ -120,7 +103,7 @@ public final class EnhanceService {
     if (!usePrd && curEnh < 15) {
       return (int) Math.clamp((long) SoloEconomy.enhanceChance(curEnh, misses) + bonus, 1L, 10000L);
     }
-    double chance = Math.min(1.0, soloProfile(curEnh).chance(misses) + bonus / 10000.0);
+    double chance = Math.min(1.0, soloPrdProfile(curEnh).chance(misses) + bonus / 10000.0);
     return (int) Math.clamp(Math.round(chance * 10000.0), 1L, 10000L);
   }
 
@@ -140,7 +123,7 @@ public final class EnhanceService {
         || nextLevel >= VANILLA_CHANCE_BPS.length) {
       return null;
     }
-    return soloProfile(nextLevel).forecast(blessing);
+    return soloPrdProfile(nextLevel).forecast(blessing);
   }
 
   /** Unified enhancement roll for solo and vanilla modes, with optional lucky rune bonus. */
@@ -160,7 +143,7 @@ public final class EnhanceService {
     }
     int chanceBps = resolveSoloEnhanceChanceBps(curEnh, misses, bonus, usePrd);
     if (usePrd || curEnh >= 15) {
-      double chance = Math.min(1.0, soloProfile(curEnh).chance(misses) + bonus / 10000.0);
+      double chance = Math.min(1.0, soloPrdProfile(curEnh).chance(misses) + bonus / 10000.0);
       return new RollResult(rng.nextDouble() < chance, chanceBps);
     }
     return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
@@ -501,22 +484,6 @@ public final class EnhanceService {
     return new Attempt(
         target.item(), outcome.nextLevel(), reportedLosses, improved, fee, target.gold() - fee,
         material.tab(), stoneSlot, target.wornSlot(), forecast, changedQuests, outcome.downgraded());
-  }
-
-  private boolean rollAttempt(
-      Connection connection, boolean soloEnabled, boolean usePrd, int curEnh, int misses)
-      throws SQLException {
-    if (!soloEnabled) {
-      return random.nextInt(10000) < vanillaChanceBps(connection, curEnh);
-    }
-    if (curEnh < 0 || curEnh >= SoloEconomy.MAX_ENHANCE_LEVEL || misses < 0) {
-      throw new IllegalArgumentException(
-          "Invalid enhancement state: curEnh=" + curEnh + ", misses=" + misses);
-    }
-    if (usePrd) {
-      return random.nextDouble() < soloPrdChance(curEnh, misses);
-    }
-    return random.nextInt(10000) < SoloEconomy.enhanceChance(curEnh, misses);
   }
 
   private record EarnedMaterial(long item, String itemId, int quantity, int tab) {}
