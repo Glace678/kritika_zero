@@ -22,6 +22,10 @@ from zenith_combat_verify import (check_actor, check_evidence, check_gear, diges
 
 
 SECOND = 1_000_000_000
+TOTAL_FIELDS = (
+    "inputs", "confirmed", "paid", "free", "debits", "hp_receipts", "hp_decreases",
+    "actual_hp_loss", "wire_hp_loss", "server_amount_including_overkill", "air_casts",
+)
 
 
 def target_flags(root):
@@ -397,6 +401,44 @@ def check_minute(role, catalog, equipment, flags, owner_hits, *, dual_trial=Fals
                 events=role["events"], stops=role["stops"], **timing, **gates, **notes, **mana, **hp)
 
 
+def summarize_results(result):
+    totals = {field: 0 for field in TOTAL_FIELDS}
+    settled = 0
+    no_cost = []
+    scripts = set()
+    partitions = Counter()
+    first = result[0]
+    min_last = max_last = first["last_ms"]
+    shortest = longest = first["duration_ns"]
+    largest = first["maximum_target_hp"]
+    for row in result:
+        for field in TOTAL_FIELDS:
+            totals[field] += row[field]
+        settled += row["settled"]
+        if not row["paid"]:
+            no_cost.append(row["number"])
+        scripts.update(row["script_conditions_not_evaluated"])
+        partitions[row["path"]] += 1
+        last_ms = row["last_ms"]
+        min_last = min(min_last, last_ms)
+        max_last = max(max_last, last_ms)
+        duration_ns = row["duration_ns"]
+        shortest = min(shortest, duration_ns)
+        longest = max(longest, duration_ns)
+        largest = max(largest, row["maximum_target_hp"])
+    script_uses = 0
+    if scripts:
+        script_uses = sum(
+            row["paid_skills"].get(name, 0) + row["zero_cost_skills"].get(name, 0)
+            for row in result
+            for name in scripts
+        )
+    return dict(totals=totals, settled=settled, observed_no_cost_only=no_cost,
+                unverified_script_skills=sorted(scripts), unverified_script_inputs=script_uses,
+                last_input_ms_range=[min_last, max_last], partitions=dict(partitions),
+                shortest_ns=shortest, longest_ns=longest, largest_target=largest)
+
+
 def validate(run, catalog, equipment, flags):
     require(run["observe60"] and run["exit"] == 0 and run["verified_log"], "missing live process proof")
     require(not run["rejections"] and not any(n for k, n in run["alerts"].items() if k != " WARN "),
@@ -418,28 +460,20 @@ def validate(run, catalog, equipment, flags):
     require(len(serials) == len({x["cid"] for x in roles}) == len(roles), "reused actor")
     require(serials == set(by_owner), "unmatched server damage trace")
     result = []
+    unconfirmed = 0
     for role in roles:
+        unconfirmed += len(role["unconfirmed"])
         row = check_minute(role, catalog, equipment, flags, by_owner[role["serial"]], dual_trial=dual)
         result.append(row)
-    totals = {}
-    for field in ("inputs", "confirmed", "paid", "free", "debits", "hp_receipts", "hp_decreases",
-                  "actual_hp_loss", "wire_hp_loss", "server_amount_including_overkill", "air_casts"):
-        totals[field] = sum(row[field] for row in result)
-    scripts = set()
-    for row in result:
-        scripts.update(row["script_conditions_not_evaluated"])
-    script_uses = sum(sum(row["paid_skills"].get(name, 0) + row["zero_cost_skills"].get(name, 0)
-                          for name in scripts) for row in result)
-    return dict(count=len(result), roles=result, totals=totals, full_roster=len(roles) == 32,
-                settled=sum(row["settled"] for row in result),
-                observed_no_cost_only=[row["number"] for row in result if not row["paid"]],
-                unverified_script_skills=sorted(set(scripts)), unverified_script_inputs=script_uses,
-                last_input_ms_range=[min(r["last_ms"] for r in result), max(r["last_ms"] for r in result)],
-                rejections=run["rejections"], unconfirmed=sum(len(r["unconfirmed"]) for r in roles),
-                partitions=dict(Counter(row["path"] for row in result)),
-                shortest_ns=min(row["duration_ns"] for row in result),
-                longest_ns=max(row["duration_ns"] for row in result),
-                largest_target=max(row["maximum_target_hp"] for row in result),
+    summary = summarize_results(result)
+    return dict(count=len(result), roles=result, totals=summary["totals"], full_roster=len(roles) == 32,
+                settled=summary["settled"], observed_no_cost_only=summary["observed_no_cost_only"],
+                unverified_script_skills=summary["unverified_script_skills"],
+                unverified_script_inputs=summary["unverified_script_inputs"],
+                last_input_ms_range=summary["last_input_ms_range"], rejections=run["rejections"],
+                unconfirmed=unconfirmed, partitions=summary["partitions"],
+                shortest_ns=summary["shortest_ns"], longest_ns=summary["longest_ns"],
+                largest_target=summary["largest_target"],
                 interpretation="independent tutorial observation windows, not continuous rotation or boss DPS")
 
 
