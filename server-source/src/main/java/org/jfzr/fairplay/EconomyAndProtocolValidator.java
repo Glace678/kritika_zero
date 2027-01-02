@@ -24,6 +24,7 @@ public final class EconomyAndProtocolValidator {
           + "SELECT DISTINCT item_serial FROM character_inventory "
           + "WHERE character_id = ? AND (item_serial != 0 OR COALESCE(item_serial_hi, 0) != 0)"
           + ")";
+  private static final int IN_CLAUSE_BATCH_SIZE = 500;
   public enum Source {
     LOOT,
     QUEST,
@@ -95,13 +96,86 @@ public final class EconomyAndProtocolValidator {
       return List.of();
     }
     var entries = new ArrayList<Entry>(other == null ? List.of() : other);
+    var seenBagRowIds = new HashSet<Long>();
+    var bagSeedSerials = new HashSet<Long>();
+    String scope = "characterId=" + characterId;
     try (var statement = connection.prepareStatement(CHARACTER_INVENTORY_SCOPED_SQL)) {
       statement.setLong(1, characterId);
       try (var rows = statement.executeQuery()) {
-        collectInventoryRows(rows, entries, "characterId=" + characterId);
+        collectInventoryRows(rows, entries, scope, seenBagRowIds, characterId, bagSeedSerials);
       }
     }
-    List<Collision> collisions = consistency(entries);
+    List<Long> extraSerialSeeds = collectExtraSerialSeeds(characterId, other, bagSeedSerials);
+    if (!extraSerialSeeds.isEmpty()) {
+      queryExtraInventoryRows(connection, extraSerialSeeds, entries, scope, seenBagRowIds);
+    }
+    return filterCollisionsForCharacter(consistency(entries), characterId);
+  }
+
+  private static List<Long> collectExtraSerialSeeds(
+      long characterId, Collection<Entry> other, Set<Long> bagSeedSerials) {
+    if (other == null || other.isEmpty()) {
+      return List.of();
+    }
+    var extraSerialSeeds = new LinkedHashSet<Long>();
+    for (Entry entry : other) {
+      if (entry == null
+          || entry.oid() == 0L
+          || entry.held() == null
+          || entry.held().owner() != characterId) {
+        continue;
+      }
+      long loUnsigned = entry.oid() & 0xFFFFFFFFL;
+      if (!bagSeedSerials.contains(loUnsigned)) {
+        extraSerialSeeds.add(loUnsigned);
+      }
+      long loSigned = (int) entry.oid();
+      if (!bagSeedSerials.contains(loSigned)) {
+        extraSerialSeeds.add(loSigned);
+      }
+    }
+    return extraSerialSeeds.isEmpty() ? List.of() : new ArrayList<>(extraSerialSeeds);
+  }
+
+  private static void queryExtraInventoryRows(
+      Connection connection,
+      List<Long> extraSerialSeeds,
+      List<Entry> entries,
+      String scope,
+      Set<Long> seenBagRowIds)
+      throws SQLException {
+    for (int start = 0; start < extraSerialSeeds.size(); start += IN_CLAUSE_BATCH_SIZE) {
+      int end = Math.min(start + IN_CLAUSE_BATCH_SIZE, extraSerialSeeds.size());
+      int batchSize = end - start;
+      String sql = buildInventoryBySerialsSql(batchSize);
+      try (var statement = connection.prepareStatement(sql)) {
+        for (int i = 0; i < batchSize; i++) {
+          statement.setLong(i + 1, extraSerialSeeds.get(start + i));
+        }
+        try (var rows = statement.executeQuery()) {
+          collectInventoryRows(rows, entries, scope, seenBagRowIds, 0L, null);
+        }
+      }
+    }
+  }
+
+  private static String buildInventoryBySerialsSql(int batchSize) {
+    var sql =
+        new StringBuilder(
+            "SELECT id, character_id, item_serial, item_serial_hi FROM character_inventory "
+                + "WHERE item_serial IN (");
+    for (int i = 0; i < batchSize; i++) {
+      if (i > 0) {
+        sql.append(',');
+      }
+      sql.append('?');
+    }
+    sql.append(')');
+    return sql.toString();
+  }
+
+  private static List<Collision> filterCollisionsForCharacter(
+      List<Collision> collisions, long characterId) {
     if (collisions.isEmpty()) {
       return List.of();
     }
@@ -116,16 +190,35 @@ public final class EconomyAndProtocolValidator {
 
   private static void collectInventoryRows(ResultSet rows, List<Entry> entries, String scope)
       throws SQLException {
+    collectInventoryRows(rows, entries, scope, null, 0L, null);
+  }
+
+  private static void collectInventoryRows(
+      ResultSet rows,
+      List<Entry> entries,
+      String scope,
+      Set<Long> seenBagRowIds,
+      long seedOwnerId,
+      Set<Long> bagSeedSerials)
+      throws SQLException {
     int skippedDirtyRows = 0;
     while (rows.next()) {
+      long rowId = rows.getLong(1);
+      if (seenBagRowIds != null && !seenBagRowIds.add(rowId)) {
+        continue;
+      }
       long owner = rows.getLong(2);
       if (owner <= 0) {
         skippedDirtyRows++;
         continue;
       }
-      long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
+      long rawSerial = rows.getLong(3);
+      long oid = Integer.toUnsignedLong((int) rawSerial) | ((long) rows.getInt(4) << 32);
       if (oid != 0) {
-        entries.add(new Entry(oid, new Position(owner, Container.BAG, rows.getLong(1))));
+        entries.add(new Entry(oid, new Position(owner, Container.BAG, rowId)));
+        if (bagSeedSerials != null && owner == seedOwnerId) {
+          bagSeedSerials.add(rawSerial);
+        }
       }
     }
     if (skippedDirtyRows > 0) {
