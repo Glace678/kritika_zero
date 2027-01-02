@@ -36,7 +36,9 @@ public final class PvpRewardChannelTrialTeamRegression {
       verifyChannelRoutesAndListSync(dir);
       verifyTrialRoomHashAndSoloStart(dir);
       verifyTeam2v2FullMemberSettlementAndOnlineHooks(dir);
-      System.out.println("PASS: PvpRewardChannelTrialTeamRegression (daily-reward, channels, trial-solo, 2v2-team)");
+      verifyTeam2v2ForfeitSurvivalGuardAndFullSettlement(dir);
+      verifyForfeit1v1RankedTournamentAndTrialIsolation(dir);
+      System.out.println("PASS: PvpRewardChannelTrialTeamRegression (daily-reward, channels, trial-solo, 2v2-team, forfeit-team)");
     } finally {
       Files.deleteIfExists(dir);
     }
@@ -314,6 +316,171 @@ public final class PvpRewardChannelTrialTeamRegression {
       db.close();
       Files.deleteIfExists(dbFile);
     }
+  }
+
+  private static void verifyTeam2v2ForfeitSurvivalGuardAndFullSettlement(Path dir) throws Exception {
+    Path dbFile = dir.resolve("team_2v2_forfeit.sqlite");
+    Database db = new Database(dbFile.toString());
+    List<Packet> pushed = new ArrayList<>();
+    try {
+      seedAccounts(db, 5001, 5002, 5003, 5004, 5005);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session r1 = makeSession(5001, "Red5001");
+      Session r2 = makeSession(5002, "Red5002");
+      Session b1 = makeSession(5003, "Blue5003");
+      Session b2 = makeSession(5004, "Blue5004");
+      Session spec = makeSession(5005, "Spec5005");
+      PvpMatchService.setOnlineSessionSupplier(() -> List.of(r1, r2, b1, b2, spec));
+      PvpMatchService.setPushListenerForTest((sess, pkt) -> pushed.add(pkt));
+
+      int room = PvpMatchService.createRoom(dao, 5001, "Red5001", "Team2v2Forfeit", "TEAM", "Arena02", 4, 2, false);
+      check(PvpMatchService.joinRoom(dao, room, 5002, "Red5002", 1), "5002 加入红队");
+      check(PvpMatchService.joinRoom(dao, room, 5003, "Blue5003", 2), "5003 加入蓝队");
+      check(PvpMatchService.joinRoom(dao, room, 5004, "Blue5004", 2), "5004 加入蓝队");
+      try (Connection conn = db.open()) {
+        PvpMatchStore.upsertRoomMember(conn, room, 5005, "Spec5005", 0, -1, false, 1, System.currentTimeMillis());
+      }
+      sendDirect(dao, r2, PvpMatchService.OP_READY);
+      sendDirect(dao, b1, PvpMatchService.OP_READY);
+      sendDirect(dao, b2, PvpMatchService.OP_READY);
+      check(PvpMatchService.startRoom(dao, 5001).started(), "2v2 房间开战");
+
+      // 观战者发送 OP_GIVE_UP 必须被拒绝
+      check(sendDirectResult(dao, spec, PvpMatchService.OP_GIVE_UP) == 1, "观战者 OP_GIVE_UP 返回 Result=1");
+      check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+          "观战者拒投后房间保持 PLAYING");
+
+      // 其余 3 人先完成倒计时，5001（房主）个人投降应移交房主、触发倒计时完成广播且不结算
+      sendDirect(dao, r2, PvpMatchService.OP_COUNTDOWN_END);
+      sendDirect(dao, b1, PvpMatchService.OP_COUNTDOWN_END);
+      sendDirect(dao, b2, PvpMatchService.OP_COUNTDOWN_END);
+      pushed.clear();
+      check(sendDirectResult(dao, r1, PvpMatchService.OP_GIVE_UP) == 0, "5001 单人投降返回 Result=0");
+      check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+          "2v2 单人投降后房间保持 PLAYING");
+      check(queryLong(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=5001", room) == 0L,
+          "5001 已被移出房间");
+      check(queryLong(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", room) == 5002L,
+          "房主已移交至存活参战者 5002");
+      check(queryLong(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 0L,
+          "单人投降未终局时不写入 pvp_match_history");
+      check(pushed.stream().anyMatch(p -> p.opcode() == PvpMatchService.OP_S2C_ALL_COUNTDOWN_END),
+          "单人投降后剩余成员倒计时齐全应广播 AllCountdownEnd");
+
+      // 红队最后一人 5002 投降 -> 触发团队全员结算
+      long now = System.currentTimeMillis();
+      check(sendDirectResult(dao, r2, PvpMatchService.OP_GIVE_UP) == 0, "5002 最后一人投降返回 Result=0");
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+          "最后一人投降后房间变为 SETTLED");
+      for (int winnerId : List.of(5003, 5004)) {
+        check(!PvpMatchService.history(dao, winnerId, 5).isEmpty(), "胜方 " + winnerId + " 写入历史");
+        var daily = PvpMatchService.dailyPvpProgress(dao, winnerId, now);
+        check(daily.matchesPlayed() == 1 && daily.wins() == 1,
+            "胜方 " + winnerId + " 每日进度 matches=1, wins=1: " + daily);
+      }
+      check(!PvpMatchService.history(dao, 5002, 5).isEmpty(), "败方 5002 写入历史");
+      var loserDaily = PvpMatchService.dailyPvpProgress(dao, 5002, now);
+      check(loserDaily.matchesPlayed() == 1 && loserDaily.wins() == 0,
+          "败方 5002 每日进度 matches=1, wins=0: " + loserDaily);
+      check(PvpMatchService.dailyPvpProgress(dao, 5001, now).matchesPlayed() == 0,
+          "先行离场的 5001 不计入终局每日进度");
+      check(PvpMatchService.dailyPvpProgress(dao, 5005, now).matchesPlayed() == 0,
+          "观战者 5005 不计入每日进度");
+      check(sendDirectResult(dao, b1, PvpMatchService.OP_GIVE_UP) == 1, "已 SETTLED 房间拒投");
+    } finally {
+      PvpMatchService.setPushListenerForTest(null);
+      PvpMatchService.setOnlineSessionSupplier(null);
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void verifyForfeit1v1RankedTournamentAndTrialIsolation(Path dir) throws Exception {
+    Path dbFile = dir.resolve("forfeit_1v1_tourn_trial.sqlite");
+    Database db = new Database(dbFile.toString());
+    try {
+      seedAccounts(db, 6001, 6002, 6003, 6004, 6005, 6006, 6007, 6008, 6009, 6010);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      int season = PvpMatchService.activeSeasonId(dao);
+
+      // 1v1 排位房单人投降立即结算并更新段位
+      var rq1 = PvpMatchService.enqueue(dao, 6001, "R6001", "RANKED_1V1");
+      var rq2 = PvpMatchService.enqueue(dao, 6002, "R6002", "RANKED_1V1");
+      check(!rq1.matched() && rq2.matched(), "排位 1v1 匹配成功");
+      check(sendDirectResult(dao, makeSession(6002, "R6002"), PvpMatchService.OP_GIVE_UP) == 0,
+          "排位 1v1 投降成功");
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", rq2.roomSerial())),
+          "排位 1v1 房间立即 SETTLED");
+      var winSnap = PvpMatchService.playerSeasonRating(dao, 6001, season);
+      check(winSnap != null && winSnap.wins() == 1 && winSnap.rating() > 1500, "排位 1v1 胜方升分");
+
+      // 锦标赛预选房单人投降触发晋级记账
+      check(PvpMatchService.applyTournament(dao, season, 6003, "T6003").resultCode() == 0, "6003 报名锦标赛");
+      check(PvpMatchService.applyTournament(dao, season, 6004, "T6004").resultCode() == 0, "6004 报名锦标赛");
+      var tm1 = PvpMatchService.joinTournamentPrelim(dao, season, 6003, "T6003");
+      var tm2 = PvpMatchService.joinTournamentPrelim(dao, season, 6004, "T6004");
+      check(tm1.success() && tm2.success() && tm2.roomSerial() > 0, "锦标赛预选匹配成功");
+      check(sendDirectResult(dao, makeSession(6004, "T6004"), PvpMatchService.OP_GIVE_UP) == 0,
+          "锦标赛预选投降成功");
+      check(queryLong(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE character_id=6003") == 1L,
+          "锦标赛预选投降必须触发胜方 prelim_wins 递增");
+
+      // 2v2 排位房最后一人投降触发团队均分结算
+      int rRoom = PvpMatchService.createRoom(dao, 6005, "TR1", "Ranked2v2F", "TEAM", "Arena02", 4, 2, true);
+      PvpMatchService.joinRoom(dao, rRoom, 6006, "TR2", 1);
+      PvpMatchService.joinRoom(dao, rRoom, 6007, "TB1", 2);
+      PvpMatchService.joinRoom(dao, rRoom, 6008, "TB2", 2);
+      sendDirect(dao, makeSession(6006, "TR2"), PvpMatchService.OP_READY);
+      sendDirect(dao, makeSession(6007, "TB1"), PvpMatchService.OP_READY);
+      sendDirect(dao, makeSession(6008, "TB2"), PvpMatchService.OP_READY);
+      check(PvpMatchService.startRoom(dao, 6005).started(), "2v2 排位房开战");
+      check(sendDirectResult(dao, makeSession(6005, "TR1"), PvpMatchService.OP_GIVE_UP) == 0, "6005 退场");
+      check(sendDirectResult(dao, makeSession(6006, "TR2"), PvpMatchService.OP_GIVE_UP) == 0, "6006 投降终局");
+      check(PvpMatchService.playerSeasonRating(dao, 6007, season).rating() > 1500
+          && PvpMatchService.playerSeasonRating(dao, 6008, season).rating() > 1500
+          && PvpMatchService.playerSeasonRating(dao, 6006, season).rating() < 1500,
+          "2v2 排位团战投降同步按团队均分结算评分");
+
+      // 2v2 试炼房团战投降遵守 trial 隔离（不写每日进度）
+      int trialRoom = PvpMatchService.createRoom(dao, 6009, "TrialR1", "Trial2v2", "TEAM", "Arena01", 4, 2, false);
+      PvpMatchService.joinRoom(dao, trialRoom, 6010, "TrialB1", 2);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE pvp_room SET is_trial=1, mode='TRIAL' WHERE room_serial=" + trialRoom);
+        PvpMatchStore.upsertRoomMember(conn, trialRoom, 6011, "TrialB2", 2, 2, true, 0, System.currentTimeMillis());
+      }
+      sendDirect(dao, makeSession(6010, "TrialB1"), PvpMatchService.OP_READY);
+      check(PvpMatchService.startRoom(dao, 6009).started(), "2v2 试炼房开战");
+      long now = System.currentTimeMillis();
+      check(sendDirectResult(dao, makeSession(6009, "TrialR1"), PvpMatchService.OP_GIVE_UP) == 0,
+          "试炼房投降结算成功");
+      check(PvpMatchService.dailyPvpProgress(dao, 6010, now).matchesPlayed() == 0
+          && PvpMatchService.dailyPvpProgress(dao, 6011, now).matchesPlayed() == 0,
+          "2v2 试炼房团队结算不得写入每日进度");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void seedAccounts(Database db, int... charIds) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, "
+          + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      for (int id : charIds) {
+        st.execute("INSERT OR IGNORE INTO game_character VALUES(" + id + ", " + (id + 10000) + ", 0, 0)");
+      }
+    }
+  }
+
+  private static int sendDirectResult(P12WaveStateDao dao, Session session, int opcode) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    PvpMatchService.handlePacket(
+        dao, session.characterId(), session, new Packet(opcode, new byte[0]), overrides);
+    Object res = overrides.get("Result");
+    return res instanceof Number n ? n.intValue() : -1;
   }
 
   private static Session makeSession(int charId, String account) {
