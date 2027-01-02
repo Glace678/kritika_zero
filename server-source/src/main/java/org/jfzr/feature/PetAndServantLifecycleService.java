@@ -1981,6 +1981,10 @@ public final class PetAndServantLifecycleService {
     }
     String effectiveShape =
         newShapeId == null || newShapeId.isEmpty() ? current.shapeId() : newShapeId;
+    boolean updateBaseShape =
+        !effectiveShape.isEmpty()
+            && (current.baseShapeId().isEmpty() || current.baseShapeId().equals(current.shapeId()));
+    String effectiveBaseShape = updateBaseShape ? effectiveShape : current.baseShapeId();
     String sql =
         """
         UPDATE p19_pet_instance
@@ -2000,7 +2004,7 @@ public final class PetAndServantLifecycleService {
     }
     if (tableExists(connection, TABLE_PET_TRANSFORM_STATE)) {
       upsertTransformStateInTx(
-          connection, petSerial, current.baseShapeId(), current.talentData(),
+          connection, petSerial, effectiveBaseShape, current.talentData(),
           current.statusPercentage(), nowEpochSeconds);
     }
     return new PetInstance(
@@ -2014,7 +2018,7 @@ public final class PetAndServantLifecycleService {
         nextStage,
         current.summoned(),
         effectiveShape,
-        current.baseShapeId(),
+        effectiveBaseShape,
         current.talentData(),
         current.statusPercentage(),
         nowEpochSeconds);
