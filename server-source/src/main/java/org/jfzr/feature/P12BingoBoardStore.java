@@ -22,10 +22,12 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12BingoEventService.BoardState;
+import org.jfzr.feature.P12BingoEventService.RewardGrant;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 
 final class P12BingoBoardStore {
   static final String EVENT_CONFIG_KEY_PREFIX = "bingo:";
+  private static final String TABLE_REWARD_CFG = "p12_event_reward_config";
   static final String NORMAL_TICKET_ITEM_ID = "P12_Bingo_Ticket";
   static final String SELECT_TICKET_ITEM_ID = "P12_Bingo_Select_Ticket";
   private static final Set<String> ALLOWED_TICKET_ITEM_IDS =
@@ -80,6 +82,67 @@ final class P12BingoBoardStore {
     }
     P12EventConfigStore.configureWindow(
         stateDao, eventConfigKey(eventId), enabled, startAtMillis, endAtMillis);
+  }
+
+  static RewardGrant defaultStackReward(int threshold) {
+    if (threshold < 1 || threshold > P12BingoEventService.LINE_COUNT) {
+      throw new IllegalArgumentException("Invalid bingo stack reward threshold: " + threshold);
+    }
+    return new RewardGrant(P12EventRewardSupport.DEFAULT_REWARD_ITEM, threshold);
+  }
+
+  static void configureStackReward(
+      P12WaveStateDao stateDao, String eventId, int threshold, String itemId, int quantity) {
+    if (eventId == null || eventId.isBlank() || !eventId.equals(eventId.strip())) {
+      throw new IllegalArgumentException("Invalid bingo eventId");
+    }
+    if (threshold < 1 || threshold > P12BingoEventService.LINE_COUNT) {
+      throw new IllegalArgumentException("Invalid bingo stack reward threshold: " + threshold);
+    }
+    if (itemId == null || itemId.isBlank() || !itemId.equals(itemId.strip()) || quantity <= 0) {
+      throw new IllegalArgumentException("Invalid bingo stack reward config");
+    }
+    P12OnTimeAndPeriodEventService.configureReward(
+        stateDao, eventConfigKey(eventId), threshold, itemId, quantity, 0L, 0);
+  }
+
+  static RewardGrant resolveStackRewardInTx(Connection connection, String eventId, int threshold)
+      throws SQLException {
+    RewardGrant configured = loadConfiguredRewardInTx(connection, eventConfigKey(eventId), threshold);
+    return configured != null ? configured : defaultStackReward(threshold);
+  }
+
+  static RewardGrant resolveLineRewardInTx(Connection connection, String eventId, int line) {
+    if (line < 0 || line >= P12BingoEventService.LINE_COUNT) {
+      throw new IllegalArgumentException("Invalid bingo line index: " + line);
+    }
+    return new RewardGrant(P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1);
+  }
+
+  private static RewardGrant loadConfiguredRewardInTx(
+      Connection connection, String eventKey, int rewardTier) throws SQLException {
+    if (!TradeModels.tableExists(connection, TABLE_REWARD_CFG)) {
+      return null;
+    }
+    String sql =
+        "SELECT item_id, item_count FROM p12_event_reward_config "
+            + "WHERE event_key = ? AND reward_tier = ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, eventKey);
+      query.setInt(2, rewardTier);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        String itemId = rows.getString(1);
+        int count = rows.getInt(2);
+        if (itemId == null || itemId.isBlank() || count <= 0) {
+          throw new BusinessRejectionException(
+              "Invalid configured bingo reward for " + eventKey + ":" + rewardTier);
+        }
+        return new RewardGrant(itemId.trim(), count);
+      }
+    }
   }
 
   static void setClockForTesting(LongSupplier clock) {
@@ -295,12 +358,12 @@ final class P12BingoBoardStore {
   }
 
   static List<InventorySlotSync> grantRewardItemInTx(
-      Connection connection, int characterId, String itemId, long fallbackRowId)
+      Connection connection, int characterId, String itemId, int quantity, long fallbackRowId)
       throws SQLException {
     if (hasItemDefinitionInTx(connection, itemId)) {
       try {
         return P12EventRewardBridge.toAcquiredSlots(
-            RewardInventory.give(connection, characterId, itemId, 1));
+            RewardInventory.give(connection, characterId, itemId, quantity));
       } catch (RewardInventory.Full full) {
         throw new BusinessRejectionException("Inventory full for bingo reward");
       } catch (SQLException sqlFailure) {
@@ -311,8 +374,8 @@ final class P12BingoBoardStore {
     }
     StockInventoryTransactions.GrantedItem granted =
         StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            connection, characterId, itemId, fallbackRowId, "RARE", 1);
-    return List.of(new InventorySlotSync(granted.tab(), granted.slot(), 1));
+            connection, characterId, itemId, fallbackRowId, "RARE", quantity);
+    return List.of(new InventorySlotSync(granted.tab(), granted.slot(), quantity));
   }
 
   private static void deductSingleTicketInTx(
