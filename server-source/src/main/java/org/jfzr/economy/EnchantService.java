@@ -76,9 +76,19 @@ public final class EnchantService {
       long targetInventoryId,
       String wornSlot,
       int scrollTab,
-      int scrollSlot) {}
+      int scrollSlot,
+      boolean wardrobeWorn) {
+    public SlotApplyResult(
+        ApplyResult applyResult,
+        long targetInventoryId,
+        String wornSlot,
+        int scrollTab,
+        int scrollSlot) {
+      this(applyResult, targetInventoryId, wornSlot, scrollTab, scrollSlot, false);
+    }
+  }
 
-  private record TargetRef(long inventoryId, String wornSlot) {}
+  private record TargetRef(long inventoryId, String wornSlot, boolean wardrobeWorn) {}
 
   public EnchantService(Database db) {
     this(db, resolveDefaultResourceRoot());
@@ -190,7 +200,13 @@ public final class EnchantService {
           commitEnchant(
               conn, characterId, target.inventoryId(), scrollId, enchantSlot, false, rng, resourceRoot);
       tx.commit();
-      return new SlotApplyResult(applied, target.inventoryId(), target.wornSlot(), scrollTab, scrollSlot);
+      return new SlotApplyResult(
+          applied,
+          target.inventoryId(),
+          target.wornSlot(),
+          scrollTab,
+          scrollSlot,
+          target.wardrobeWorn());
     }
   }
 
@@ -223,8 +239,21 @@ public final class EnchantService {
       throws SQLException {
     if (!worn) {
       return new TargetRef(
-          resolveBagInventoryId(conn, characterId, targetTab, targetSlot, "Enchant target"), null);
+          resolveBagInventoryId(conn, characterId, targetTab, targetSlot, "Enchant target"),
+          null,
+          false);
     }
+    if (targetTab == 0) {
+      return resolveBasicWornTarget(conn, characterId, targetSlot);
+    }
+    if (targetTab == 1 || targetTab == 2) {
+      return resolveWardrobeWornTarget(conn, characterId, targetTab, targetSlot);
+    }
+    throw new IllegalArgumentException("Unsupported equipped enchant tab: " + targetTab);
+  }
+
+  private static TargetRef resolveBasicWornTarget(
+      Connection conn, long characterId, int targetSlot) throws SQLException {
     if (!TradeModels.tableExists(conn, "character_equipment")
         || !TradeModels.tableExists(conn, "equipment_slot_map")) {
       throw new IllegalArgumentException("Equipped slot map unavailable");
@@ -232,8 +261,34 @@ public final class EnchantService {
     String sql =
         "SELECT v.id, m.slot FROM character_inventory v "
             + "JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id "
-            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab IN ('BASIC', 'AVATAR') "
-            + "WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1";
+            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 "
+            + "AND m.equip_tab='BASIC' AND m.tab_index=0 "
+            + "WHERE v.character_id=? AND m.slot_index=? AND v.equipped=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, targetSlot);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException("Equipped enchant target not found");
+        }
+        TargetRef ref = new TargetRef(rs.getLong(1), rs.getString(2), false);
+        if (rs.next()) {
+          throw new IllegalArgumentException("Ambiguous equipped enchant target");
+        }
+        return ref;
+      }
+    }
+  }
+
+  private static TargetRef resolveWardrobeWornTarget(
+      Connection conn, long characterId, int targetTab, int targetSlot) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p3_worn")) {
+      throw new IllegalArgumentException("Worn wardrobe slot table unavailable");
+    }
+    String sql =
+        "SELECT v.id FROM p3_worn w "
+            + "JOIN character_inventory v ON v.character_id = w.character_id AND v.id = w.instance "
+            + "WHERE w.character_id = ? AND w.tab = ? AND w.slot = ? AND v.equipped = 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setInt(2, targetTab);
@@ -242,7 +297,7 @@ public final class EnchantService {
         if (!rs.next()) {
           throw new IllegalArgumentException("Equipped enchant target not found");
         }
-        TargetRef ref = new TargetRef(rs.getLong(1), rs.getString(2));
+        TargetRef ref = new TargetRef(rs.getLong(1), null, true);
         if (rs.next()) {
           throw new IllegalArgumentException("Ambiguous equipped enchant target");
         }
