@@ -83,6 +83,25 @@ public final class TradeModels {
       int tab,
       int originSlot) {}
 
+  public static final String ESCROW_SPEC_COLUMNS =
+      "item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,"
+          + "enhance_level,option_choice,tab,origin_slot";
+
+  public static EscrowedItemSpec readEscrowedItemSpec(ResultSet rows) throws SQLException {
+    return new EscrowedItemSpec(
+        rows.getLong(1),
+        rows.getLong(2),
+        rows.getString(3),
+        rows.getLong(4),
+        rows.getString(5),
+        rows.getDouble(6),
+        rows.getInt(7),
+        rows.getInt(8),
+        rows.getString(9),
+        rows.getInt(10),
+        rows.getInt(11));
+  }
+
   private TradeModels() {}
 
   public static boolean isTradable(String bindType, String inventoryTab) {
