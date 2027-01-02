@@ -5,6 +5,8 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.economy.TradeModels.tableExists;
+
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -903,7 +905,7 @@ public final class PetAndServantLifecycleService {
     if (tableExists(connection, TABLE_PET_TRANSFORM_STATE)) {
       PetAppearanceStore.saveState(connection, petSerial, normalizedShape, "", defaultStatusPct, nowEpochSeconds);
     }
-    if (hasLivePetInventoryRowInTx(connection, characterId, petSerial)) {
+    if (PetRosterInventory.hasLiveItem(connection, characterId, petSerial)) {
       registerPetInventoryLinkInTx(connection, characterId, petSerial, nowEpochSeconds);
     }
     return PetInstance.newborn(characterId, petSerial, petId, initialSatiety, maxSatiety,
@@ -1004,7 +1006,7 @@ public final class PetAndServantLifecycleService {
     }
     insertNewPet(connection, characterId, petSerial, petId, initialSatiety, maxSatiety, normalizedShape, now);
     PetAppearanceStore.saveState(connection, petSerial, normalizedShape, "", defaultStatusPct, now);
-    if (hasLivePetInventoryRowInTx(connection, characterId, petSerial)) {
+    if (PetRosterInventory.hasLiveItem(connection, characterId, petSerial)) {
       registerPetInventoryLinkInTx(connection, characterId, petSerial, now);
     }
     return PetInstance.newborn(characterId, petSerial, petId, initialSatiety, maxSatiety,
@@ -1140,7 +1142,7 @@ public final class PetAndServantLifecycleService {
     if (!tableExists(connection, TABLE_PET_INSTANCE)) {
       return new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.of(foodItemId), Optional.empty());
     }
-    Optional<PetInstance> activePet = findActivePet(connection, characterId);
+    Optional<PetInstance> activePet = getActivePetInTx(connection, characterId);
     if (activePet.isEmpty()) {
       return new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.of(foodItemId), Optional.empty());
     }
@@ -1183,7 +1185,7 @@ public final class PetAndServantLifecycleService {
     validateGainArgs(satietyGain, expGain);
     Optional<PetInstance> activePet =
         tableExists(connection, TABLE_PET_INSTANCE)
-            ? findActivePet(connection, characterId)
+            ? getActivePetInTx(connection, characterId)
             : Optional.empty();
     if (activePet.isEmpty()) {
       return new AutoFeedTickResult(
@@ -1644,15 +1646,7 @@ public final class PetAndServantLifecycleService {
     if (characterId <= 0L || petSerial <= 0L) {
       return false;
     }
-    if (!tableExists(connection, "character_inventory")) {
-      return true;
-    }
-    boolean linked = hasPetInventoryLinkInTx(connection, petSerial);
-    boolean hasAnyRow = linked || hasAnyPetInventoryRowInTx(connection, petSerial);
-    if (!hasAnyRow) {
-      return true;
-    }
-    return hasLivePetInventoryRowInTx(connection, characterId, petSerial);
+    return PetRosterInventory.itemStillPresent(connection, characterId, petSerial);
   }
 
   public static boolean deletePetInstanceInTx(
@@ -2244,11 +2238,6 @@ public final class PetAndServantLifecycleService {
     }
   }
 
-  private Optional<PetInstance> findActivePet(Connection connection, long characterId)
-      throws SQLException {
-    return getActivePetInTx(connection, characterId);
-  }
-
   private static void validatePetFoodItemInTx(Connection connection, String foodItemId)
       throws SQLException {
     if (tableExists(connection, "ItemInfo") && hasPetFoodCatalogColumns(connection)) {
@@ -2741,72 +2730,6 @@ public final class PetAndServantLifecycleService {
     return PetRosterInventory.expiry(TradeModels.columnExists(connection, "character_inventory", "expire_time"));
   }
 
-  private static void bindPetSerialParams(
-      PreparedStatement ps, int startIndex, long petSerial, boolean hasSerial, boolean hasSerialHi)
-      throws SQLException {
-    ps.setLong(startIndex, petSerial);
-    if (hasSerial) {
-      ps.setLong(startIndex + 1, petSerial);
-      if (hasSerialHi) {
-        ps.setLong(startIndex + 2, petSerial);
-      }
-    }
-  }
-
-  private static boolean hasPetInventoryLinkInTx(Connection connection, long petSerial)
-      throws SQLException {
-    if (!tableExists(connection, TABLE_PET_INVENTORY_LINK)) {
-      return false;
-    }
-    String sql = "SELECT 1 FROM p19_pet_inventory_link WHERE pet_serial = ? LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, petSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static boolean hasAnyPetInventoryRowInTx(Connection connection, long petSerial)
-      throws SQLException {
-    boolean hasSerial = TradeModels.columnExists(connection, "character_inventory", "item_serial");
-    boolean hasSerialHi =
-        hasSerial && TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
-    String sql =
-        "SELECT 1 FROM character_inventory i WHERE "
-            + PetRosterInventory.parameterMatch(hasSerial, hasSerialHi)
-            + " LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      bindPetSerialParams(ps, 1, petSerial, hasSerial, hasSerialHi);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static boolean hasLivePetInventoryRowInTx(
-      Connection connection, long characterId, long petSerial) throws SQLException {
-    if (!tableExists(connection, "character_inventory")) {
-      return false;
-    }
-    boolean hasSerial = TradeModels.columnExists(connection, "character_inventory", "item_serial");
-    boolean hasSerialHi =
-        hasSerial && TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
-    String sql =
-        "SELECT 1 FROM character_inventory i WHERE character_id = ? AND "
-            + PetRosterInventory.parameterMatch(hasSerial, hasSerialHi)
-            + " AND slot_index >= 0 AND stack_count > 0"
-            + inventoryExpireClause(connection)
-            + " LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      bindPetSerialParams(ps, 2, petSerial, hasSerial, hasSerialHi);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
   private static Optional<ServantRideState> findServantRideState(
       Connection connection, long characterId) throws SQLException {
     String sql =
@@ -2829,16 +2752,6 @@ public final class PetAndServantLifecycleService {
                 rs.getLong(3),
                 rs.getInt(4) != 0,
                 rs.getLong(5)));
-      }
-    }
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
       }
     }
   }

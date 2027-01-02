@@ -6,6 +6,7 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import org.jfzr.economy.TradeModels;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -52,8 +53,74 @@ record PetRosterInventory(String where, boolean needsIndividualCheck) {
         || PetAndServantLifecycleService.isPetInventoryAliveInTx(connection, characterId, serial);
   }
 
-  static String parameterMatch(boolean serial, boolean high) {
-    return sameSerial(serial, high, "?");
+  static boolean itemStillPresent(Connection connection, long owner, long serial) throws SQLException {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
+      return true;
+    }
+    boolean linked = hasRecordedLink(connection, serial);
+    var item = ItemLayout.read(connection);
+    if (!linked && !item.hasRow(connection, serial)) {
+      return true;
+    }
+    return item.hasLiveRow(connection, owner, serial);
+  }
+
+  static boolean hasLiveItem(Connection connection, long owner, long serial) throws SQLException {
+    return TradeModels.tableExists(connection, "character_inventory")
+        && ItemLayout.read(connection).hasLiveRow(connection, owner, serial);
+  }
+
+  private static boolean hasRecordedLink(Connection connection, long serial) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p19_pet_inventory_link")) {
+      return false;
+    }
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM p19_pet_inventory_link WHERE pet_serial = ? LIMIT 1")) {
+      query.setLong(1, serial);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
+    }
+  }
+
+  // Bind the same SQLite parameter at every occurrence, including the optional high word.
+  private record ItemLayout(String serialPredicate, String stillCurrent) {
+    static ItemLayout read(Connection connection) throws SQLException {
+      boolean low = false, high = false, hasExpiry = false;
+      try (var query = connection.createStatement();
+           var columns = query.executeQuery("PRAGMA table_info(character_inventory)")) {
+        while (columns.next()) {
+          switch (columns.getString("name")) {
+            case "item_serial" -> low = true;
+            case "item_serial_hi" -> high = true;
+            case "expire_time" -> hasExpiry = true;
+          }
+        }
+      }
+      return new ItemLayout(sameSerial(low, high, "?1"), expiry(hasExpiry));
+    }
+
+    boolean hasRow(Connection connection, long serial) throws SQLException {
+      String sql = "SELECT 1 FROM character_inventory i WHERE " + serialPredicate + " LIMIT 1";
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, serial);
+        try (var row = query.executeQuery()) {
+          return row.next();
+        }
+      }
+    }
+
+    boolean hasLiveRow(Connection connection, long owner, long serial) throws SQLException {
+      String sql = "SELECT 1 FROM character_inventory i WHERE character_id = ?2 AND "
+          + serialPredicate + " AND slot_index >= 0 AND stack_count > 0" + stillCurrent + " LIMIT 1";
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, serial);
+        query.setLong(2, owner);
+        try (var row = query.executeQuery()) {
+          return row.next();
+        }
+      }
+    }
   }
 
   private static String sameSerial(boolean serial, boolean high, String key) {
