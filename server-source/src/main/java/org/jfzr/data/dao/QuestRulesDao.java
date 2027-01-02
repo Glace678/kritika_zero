@@ -18,7 +18,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.SAXParser;
+import javax.xml.parsers.SAXParserFactory;
 import javax.xml.transform.Transformer;
 import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.dom.DOMSource;
@@ -106,6 +109,23 @@ public final class QuestRulesDao {
         List.copyOf(entries));
   }
 
+  /** One independent streaming scanner, with the same external-resource prohibitions as task parsing. */
+  public static SAXParser secureXmlScanner() {
+    try {
+      var factory = SAXParserFactory.newDefaultInstance();
+      factory.setNamespaceAware(false);
+      factory.setXIncludeAware(false);
+      factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+      SAXParser parser = factory.newSAXParser();
+      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+      return parser;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot initialize a secure XML scanner", failure);
+    }
+  }
+
   public static Document document(Path path) throws Exception {
     return factory().newDocumentBuilder().parse(path.toFile());
   }
@@ -115,7 +135,11 @@ public final class QuestRulesDao {
   }
 
   public static Document documentText(String documentTextKey) throws Exception {
-    return factory().newDocumentBuilder().parse(new InputSource(new StringReader(documentTextKey)));
+    return document(new InputSource(new StringReader(documentTextKey)));
+  }
+
+  public static Document document(InputSource source) throws Exception {
+    return factory().newDocumentBuilder().parse(source);
   }
 
   public static QuestRulesDao.Value parse(String parseKey) throws Exception {

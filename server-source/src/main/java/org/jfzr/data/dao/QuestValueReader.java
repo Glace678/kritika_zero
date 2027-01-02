@@ -9,9 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import javax.xml.XMLConstants;
 import javax.xml.parsers.SAXParser;
-import javax.xml.parsers.SAXParserFactory;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXParseException;
@@ -29,18 +27,7 @@ final class QuestValueReader extends DefaultHandler {
   private Branch closedFrame;
 
   QuestValueReader() {
-    try {
-      var factory = SAXParserFactory.newDefaultInstance();
-      factory.setNamespaceAware(false);
-      factory.setXIncludeAware(false);
-      factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-      parser = factory.newSAXParser();
-      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    } catch (Exception failure) {
-      throw new IllegalStateException("Cannot initialize the quest value reader", failure);
-    }
+    parser = QuestRulesDao.secureXmlScanner();
   }
 
   QuestRulesDao.Value parse(String xml) throws Exception {

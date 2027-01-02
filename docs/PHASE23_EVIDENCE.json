@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP068",
+  "checkpoint": "CP069",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T07:19:16.967400+00:00",
+  "utc": "2027-01-02T07:37:26.712923+00:00",
   "parents": {
-    "kritika_zero": "5c06938e35387304df6bcec7d9366b8913bef0c9",
-    "kritika123": "7f7ad75b3d63915fb8a05465a94b4b6be66dce46"
+    "kritika_zero": "2d13c410bfe62e5569b52e431d74729168e680ca",
+    "kritika123": "5da646c3bfcaef4d5358bc8dd2e19ce19109f8cc"
   },
   "previous_index": {
-    "server_commit": "5c06938e35387304df6bcec7d9366b8913bef0c9",
+    "server_commit": "2d13c410bfe62e5569b52e431d74729168e680ca",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "0a07ece694fc5baeb051bcd1d6c53073dedae3c3bf007224e845b5749883fb30"
+    "sha256": "74ce9ade01621c8b0908fceec0b3b7a675058f9b32c6e6010c3300f3b7ad30f9"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,647 +19,208 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Owned minigame settlement and schema, public compiler serial dispatch, original strict SBF4 outcomes. No global acceptance change inferred.",
+  "scope": "Owned public startup migration optimization with full-catalog atomicity, independent physical XML readback, final release build; full serial SBF4 and G19 stay separate.",
   "current": {
-    "party_minigame_real_java_sqlite": {
-      "parent": "5c06938e35387304df6bcec7d9366b8913bef0c9",
-      "old_owner_physical": 2120,
-      "candidate_modules_physical": {
-        "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java": 1724,
-        "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameSchema.java": 66,
-        "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameSettlement.java": 346
+    "consumable_normal_startup_migration": {
+      "ab_parent": "2d13c410bfe62e5569b52e431d74729168e680ca",
+      "changed_files": {
+        "server-source/src/main/java/org/jfzr/data/dao/QuestValueReader.java": "fee96e573ec452b00253566ac9f38a7653c181c9fe16424c29264b78b2c78c19",
+        "server-source/src/main/java/org/jfzr/data/dao/QuestRulesDao.java": "edd70efcc5de0617dfc9459c226b5a2652a2813c6ec97959ad190f93bedefb27",
+        "server-source/src/main/java/org/jfzr/data/ConsumableMigration.java": "d8dfcf285468a32737cbb3763b32704e0c8d0e67d2201b3e82d8ae828e7f2bdb",
+        "server-source/src/main/java/org/jfzr/data/ConsumableSourceText.java": "eaf500726f8ae93ed1ac69feae9e64ecb0c0bb043fa6f2c778de7b8f6b173c8e"
       },
-      "domain": "Public two-player party mini-game: join, ready, turns, rank publication, single wallet settlement, repeat settlement and reopen. Four new/old schema shapes checked; positive modern account and old character-owned histories independently checked. These are the owned actual JAR and SQLite with a controlled player fixture, not a network login, original client, or a real user save.",
-      "same_final_jar_and_final_comment_hashes": {
-        "headers": {
-          "kritika_zero/server-source/src/main/java/org/jfzr/pvp/PartyMiniGameSchema.java": {
-            "measured_code_with_original_comment_style_sha256": "6439117a290b4e14869854b7a1422b12c11ad61b379a1020901e4774fb2ee802",
-            "final_labels_sha256": "22cc0b97ae823fb89508ef0ab117fc8235bf9f2a63c333543b677dcf7249b96f",
-            "changed_only_first_four_comment_labels": true
-          },
-          "kritika_zero/server-source/src/main/java/org/jfzr/pvp/PartyMiniGameSettlement.java": {
-            "measured_code_with_original_comment_style_sha256": "223a39cae19036359512cadb04ac9151ec493f7aaf6ee8f46858ae8fb41198fb",
-            "final_labels_sha256": "d213ad2e492c9b37fadbfada3c1995c31b588119922d7f0432904d9739c706f9",
-            "changed_only_first_four_comment_labels": true
-          },
-          "kritika123/kritika_test/tools/sbf4_work_queue.py": {
-            "measured_code_with_original_comment_style_sha256": "e90d4ad21630240def157d14d0ac27c65508e0568bcf90227fbe28621073d21c",
-            "final_labels_sha256": "5645bf303cc907cc45f359cf1e5f2b1a5b2562cd91df314cb9d4621d0ed17df9",
-            "changed_only_first_four_comment_labels": true
-          }
+      "exact_normal_JAR": "0b4722f297ea5fe2eb6f4fe2e866a6b59433dbc70a781408d30daed72f8cd522",
+      "scope": "Public owned Java migration, isolated complete unmodified 914968576-byte static seed and genuine XML. Regular migration run descends through official catalog files. One reusable import-bound decoder buffer; no persisted definition bypassed. Not the whole controller boot, ten-session memory, or an original player save.",
+      "observations": {
+        "apply_ms": {
+          "A": 5961.8706,
+          "B": 3376.0009
         },
-        "server_files": {
-          "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java": "f2eb28c0daff7878f05c10bfa49293d3e58b985d69f9f596f87f082ceb65bfe6",
-          "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameSchema.java": "22cc0b97ae823fb89508ef0ab117fc8235bf9f2a63c333543b677dcf7249b96f",
-          "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameSettlement.java": "d213ad2e492c9b37fadbfada3c1995c31b588119922d7f0432904d9739c706f9"
+        "jvm_wall_s": {
+          "A": 8.777494899986777,
+          "B": 5.680088199995225
         },
-        "client_files": {
-          "kritika_test/tools/sbf4_work_queue.py": "5645bf303cc907cc45f359cf1e5f2b1a5b2562cd91df314cb9d4621d0ed17df9"
+        "peak_rss_observed": {
+          "A": 630124544,
+          "B": 405823488
         },
-        "public_worktree_tests_before_label_canonicalization": true,
-        "complete_final_jar_sha256": "1c8017c548260e8c2f44db56d259b97094a069da28415bfed059e2214c06d6d6",
-        "final_mid_cli_receipt": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-        "sample_count": 78
-      },
-      "normal_whole_flow_medians": {
-        "ms": {
-          "A": 5566.198,
-          "B": 5464.0238
-        },
-        "allocated_java": {
-          "A": 28215888,
-          "B": 24099920
-        },
-        "sampled_group_rss": {
-          "A": 100065280,
-          "B": 92483584
-        },
-        "sampled_private": {
-          "A": 151683072,
-          "B": 141512704
+        "peak_private_observed": {
+          "A": 689995776,
+          "B": 455274496
         }
       },
-      "normal_whole_flow_pair_wins": 2,
-      "normal_flow_claims_5_percent_speed": false,
-      "independent_money_order_and_idempotence": {
-        "character-only": {
-          "turns": 40,
-          "ranked": 8,
-          "paid": 5,
-          "ordered_turn_cash_rank_sha": "7e2d8479c6cf8849f227e3e3f520878be4e748cd591d1248087b8e73f9a8aa7d"
-        },
-        "shared-accounts": {
-          "turns": 240,
-          "ranked": 48,
-          "paid": 30,
-          "ordered_turn_cash_rank_sha": "ae5b6c464297f304b6f1415349f190dca437ea6dbaaca0a0b7e61717178871b5"
-        }
-      },
-      "schema_public_attribution": {
-        "selected": true,
-        "activity": "Independent non-transport, public schema component attribution after 24-match positive flow; the initial overall time did NOT meet 5%, and is kept distinct. Retain ordinary source extraction only if all four upgrades stable, owner/schemas ABI equal, two independently proven layouts and uninstrumented schema path at least 5% faster over three pairs with >=2 wins and <=3% median sampled peak private/RSS regression. No claim of full-match speed or authenticated TCP.",
-        "medians": {
-          "ms_768": {
-            "A": 298.9503,
-            "B": 196.5368
-          },
-          "java_allocated": {
-            "A": 19714920,
-            "B": 12833536
-          },
-          "observed_rss": {
-            "A": 104247296,
-            "B": 85909504
-          },
-          "observed_private": {
-            "A": 153161728,
-            "B": 136003584
-          }
-        },
-        "wins": 3,
-        "three_pairs": [
-          {
-            "pair": 1,
-            "side": "A",
-            "metadata_queries_per_call": 7,
-            "schema_alters": 0,
-            "ms_768": 297.2236,
-            "java_allocated": 19714920,
-            "observed_rss": 110125056,
-            "observed_private": 159182848
-          },
-          {
-            "pair": 1,
-            "side": "B",
-            "metadata_queries_per_call": 3,
-            "schema_alters": 0,
-            "ms_768": 200.5281,
-            "java_allocated": 12833536,
-            "observed_rss": 85909504,
-            "observed_private": 136712192
-          },
-          {
-            "pair": 2,
-            "side": "B",
-            "metadata_queries_per_call": 3,
-            "schema_alters": 0,
-            "ms_768": 193.4832,
-            "java_allocated": 12833360,
-            "observed_rss": 85520384,
-            "observed_private": 136003584
-          },
-          {
-            "pair": 2,
-            "side": "A",
-            "metadata_queries_per_call": 7,
-            "schema_alters": 0,
-            "ms_768": 301.0074,
-            "java_allocated": 19701296,
-            "observed_rss": 97267712,
-            "observed_private": 146853888
-          },
-          {
-            "pair": 3,
-            "side": "A",
-            "metadata_queries_per_call": 7,
-            "schema_alters": 0,
-            "ms_768": 298.9503,
-            "java_allocated": 19749168,
-            "observed_rss": 104247296,
-            "observed_private": 153161728
-          },
-          {
-            "pair": 3,
-            "side": "B",
-            "metadata_queries_per_call": 3,
-            "schema_alters": 0,
-            "ms_768": 196.5368,
-            "java_allocated": 12835376,
-            "observed_rss": 86630400,
-            "observed_private": 135938048
-          }
-        ],
-        "live_release_sha": "1c8017c548260e8c2f44db56d259b97094a069da28415bfed059e2214c06d6d6",
-        "current_checkout": {
-          "shared-accounts": {
-            "turns": 240,
-            "ranked": 48,
-            "paid": 30,
-            "ordered_turn_cash_rank_sha": "ae5b6c464297f304b6f1415349f190dca437ea6dbaaca0a0b7e61717178871b5"
-          },
-          "character-only": {
-            "turns": 40,
-            "ranked": 8,
-            "paid": 5,
-            "ordered_turn_cash_rank_sha": "7e2d8479c6cf8849f227e3e3f520878be4e748cd591d1248087b8e73f9a8aa7d"
-          }
-        }
-      },
-      "JDK_and_descriptors": {
-        "parent": "5c06938e35387304df6bcec7d9366b8913bef0c9",
-        "stock_and_fresh_candidate": [
-          "9bf00288e1da1246406c6dca70ee3b9075a91259a4c2a30995eef62fe2a1136c",
-          "1c8017c548260e8c2f44db56d259b97094a069da28415bfed059e2214c06d6d6"
-        ],
-        "tracked_input_count": 2003,
-        "all_other_jar_members_identical": 5753,
-        "changed_members": [
-          "org/jfzr/pvp/PartyMiniGameSchema.class",
-          "org/jfzr/pvp/PartyMiniGameService$ActionResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$DepartedMember.class",
-          "org/jfzr/pvp/PartyMiniGameService$DisconnectOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$DispatchOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$EndStageResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$LobbyKickEvent.class",
-          "org/jfzr/pvp/PartyMiniGameService$MatchEndSnapshot.class",
-          "org/jfzr/pvp/PartyMiniGameService$PlayerActionState.class",
-          "org/jfzr/pvp/PartyMiniGameService$PlayerFinalRow.class",
-          "org/jfzr/pvp/PartyMiniGameService$PlayingMatchRow.class",
-          "org/jfzr/pvp/PartyMiniGameService$RemovedMember.class",
-          "org/jfzr/pvp/PartyMiniGameService$SettlementOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$StartMatchResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$TileRewardGrant.class",
-          "org/jfzr/pvp/PartyMiniGameService$TileRewardOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$TileRewardSpec.class",
-          "org/jfzr/pvp/PartyMiniGameService$TimeoutSweepBatch.class",
-          "org/jfzr/pvp/PartyMiniGameService$TimeoutSweepResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$TurnAdvanceEvent.class",
-          "org/jfzr/pvp/PartyMiniGameService.class",
-          "org/jfzr/pvp/PartyMiniGameSettlement$MatchEndSnapshot.class",
-          "org/jfzr/pvp/PartyMiniGameSettlement$SettlementOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameSettlement.class"
-        ],
-        "unexpected": [],
-        "normal_build": "BUILD OK: 1956 sources, 5736 classes"
-      },
-      "scope_limit": "The schema component tests baseline seven/candidate three directory queries. Runtime metadata is nonzero and M14 is not cleared. Checkout total-flow speed did not reach 5%; do not report that as a proven speed gain. No altered rewards, clock, caps or login shortcuts."
-    },
-    "SBF4_owned_normal_compiler": {
-      "parent": "7f7ad75b3d63915fb8a05465a94b4b6be66dce46",
-      "criteria": "Three genuine fresh-process alternating normal compiler --batch --all-xml --jobs 1 pairs on both fixed positive sets; median >=5% improvement and two wins on each, aggregate RSS and private <=+3%, compare every row to sealed full-run per-file receipts and compare all bytes to independent full readback hashes. --jobs 2 and valid+invalid atomic refusal unchanged.",
-      "real_input_count": {
-        "small": 9,
-        "mid": 78,
-        "mixed": 11
-      },
-      "three_pair_each": [
+      "wins": 3,
+      "six_processes": [
         {
-          "pair": 1,
-          "side": "A",
-          "fixture": "small",
-          "seconds": 0.8266196999757085,
-          "group_rss": 57737216,
-          "group_private": 36425728,
-          "max_observed_children": 2,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
+          "jvm_wall_s": 9.064580600010231,
+          "peak_rss_observed": 624984064,
+          "peak_private_observed": 689995776,
+          "apply_ms": 5683.1283
         },
         {
-          "pair": 1,
-          "side": "B",
-          "fixture": "small",
-          "seconds": 0.5932860999892,
-          "group_rss": 34041856,
-          "group_private": 20021248,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
+          "jvm_wall_s": 5.680088199995225,
+          "peak_rss_observed": 405823488,
+          "peak_private_observed": 455274496,
+          "apply_ms": 3376.0009
         },
         {
-          "pair": 1,
-          "side": "A",
-          "fixture": "mid",
-          "seconds": 2.09279249998508,
-          "group_rss": 58683392,
-          "group_private": 37326848,
-          "max_observed_children": 2,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
+          "jvm_wall_s": 4.087679099990055,
+          "peak_rss_observed": 412557312,
+          "peak_private_observed": 462503936,
+          "apply_ms": 2742.8539
         },
         {
-          "pair": 1,
-          "side": "B",
-          "fixture": "mid",
-          "seconds": 2.0246489999990445,
-          "group_rss": 36220928,
-          "group_private": 21897216,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
+          "jvm_wall_s": 8.525006300013047,
+          "peak_rss_observed": 630124544,
+          "peak_private_observed": 673406976,
+          "apply_ms": 5961.8706
         },
         {
-          "pair": 2,
-          "side": "B",
-          "fixture": "small",
-          "seconds": 0.5679506000014953,
-          "group_rss": 33714176,
-          "group_private": 19550208,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
+          "jvm_wall_s": 8.777494899986777,
+          "peak_rss_observed": 781299712,
+          "peak_private_observed": 831483904,
+          "apply_ms": 7200.4335
         },
         {
-          "pair": 2,
-          "side": "A",
-          "fixture": "small",
-          "seconds": 0.7475422999996226,
-          "group_rss": 57532416,
-          "group_private": 36532224,
-          "max_observed_children": 2,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
-        },
-        {
-          "pair": 2,
-          "side": "B",
-          "fixture": "mid",
-          "seconds": 1.9927481999911834,
-          "group_rss": 36106240,
-          "group_private": 21942272,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
-        },
-        {
-          "pair": 2,
-          "side": "A",
-          "fixture": "mid",
-          "seconds": 2.201283699978376,
-          "group_rss": 58343424,
-          "group_private": 37515264,
-          "max_observed_children": 2,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
-        },
-        {
-          "pair": 3,
-          "side": "A",
-          "fixture": "small",
-          "seconds": 0.8047931999899447,
-          "group_rss": 57966592,
-          "group_private": 37908480,
-          "max_observed_children": 2,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
-        },
-        {
-          "pair": 3,
-          "side": "B",
-          "fixture": "small",
-          "seconds": 0.6086412000004202,
-          "group_rss": 33910784,
-          "group_private": 20148224,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
-        },
-        {
-          "pair": 3,
-          "side": "A",
-          "fixture": "mid",
-          "seconds": 2.148657200013986,
-          "group_rss": 58269696,
-          "group_private": 37597184,
-          "max_observed_children": 2,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
-        },
-        {
-          "pair": 3,
-          "side": "B",
-          "fixture": "mid",
-          "seconds": 1.9611271999892779,
-          "group_rss": 34922496,
-          "group_private": 20414464,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
+          "jvm_wall_s": 6.99500719999196,
+          "peak_rss_observed": 395591680,
+          "peak_private_observed": 446115840,
+          "apply_ms": 5147.1375
         }
       ],
-      "medians": {
-        "small": {
-          "seconds": {
-            "A": 0.8047931999899447,
-            "B": 0.5932860999892
+      "original_catalog_bytes": {
+        "ItemInfo": 97216962,
+        "ItemPackageInfo": 178864876
+      },
+      "real_static_repair": {
+        "selected_actual_ids": {
+          "consumable_item_definition": [
+            "Box_Artifact_MiddleLegendary_01",
+            1829,
+            "Item/Fatigue_Ticket.xml"
+          ],
+          "consumable_package_definition": [
+            "Cash_FeverGacha_Box_01",
+            37226,
+            "Item/ItemPackageInfo_Fever.xml"
+          ]
+        },
+        "restored_original_rows_A_B": {
+          "A": {
+            "consumable_item_definition": {
+              "source": "Item/Fatigue_Ticket.xml",
+              "xml_bytes": 1829,
+              "xml_sha256": "8b6f4650c6df9e66d3a1f96db7967989413bcf4776205a3e05e83c6802cd359b"
+            },
+            "consumable_package_definition": {
+              "source": "Item/ItemPackageInfo_Fever.xml",
+              "xml_bytes": 37226,
+              "xml_sha256": "364ed4fc7f82d9b61fb31af9979bf7017fd54ce138a26b839d4ba5d5fdf9aab9"
+            }
           },
-          "group_rss": {
-            "A": 57737216,
-            "B": 33910784
-          },
-          "group_private": {
-            "A": 36532224,
-            "B": 20021248
-          },
-          "max_observed_children": {
-            "A": 2,
-            "B": 1
+          "B": {
+            "consumable_item_definition": {
+              "source": "Item/Fatigue_Ticket.xml",
+              "xml_bytes": 1829,
+              "xml_sha256": "8b6f4650c6df9e66d3a1f96db7967989413bcf4776205a3e05e83c6802cd359b"
+            },
+            "consumable_package_definition": {
+              "source": "Item/ItemPackageInfo_Fever.xml",
+              "xml_bytes": 37226,
+              "xml_sha256": "364ed4fc7f82d9b61fb31af9979bf7017fd54ce138a26b839d4ba5d5fdf9aab9"
+            }
           }
         },
-        "mid": {
-          "seconds": {
-            "A": 2.148657200013986,
-            "B": 1.9927481999911834
-          },
-          "group_rss": {
-            "A": 58343424,
-            "B": 36106240
-          },
-          "group_private": {
-            "A": 37515264,
-            "B": 21897216
-          },
-          "max_observed_children": {
-            "A": 2,
-            "B": 1
-          }
+        "quest_rows_nodes_semantic_sha": [
+          "2067",
+          "162795",
+          "c93a8f1821610bb0f21e09b024c5cb8cb491b22fdf4c4e9a368d36b4c3f60d03"
+        ],
+        "two_current_releases_quest": {
+          "A": [
+            "2067",
+            "162795",
+            "c93a8f1821610bb0f21e09b024c5cb8cb491b22fdf4c4e9a368d36b4c3f60d03"
+          ],
+          "B": [
+            "2067",
+            "162795",
+            "c93a8f1821610bb0f21e09b024c5cb8cb491b22fdf4c4e9a368d36b4c3f60d03"
+          ]
+        },
+        "component_peak_guards": {
+          "peak_rss_observed": true,
+          "peak_private_observed": true
         }
       },
-      "pair_wins": {
-        "small": 3,
-        "mid": 3
-      },
-      "independent_reference": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
-      "actual_final_cli": {
-        "small": {
-          "seconds": 0.6086570000043139,
-          "group_rss": 34267136,
-          "group_private": 20520960,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
-        },
-        "mid": {
-          "seconds": 1.9266293999971822,
-          "group_rss": 34328576,
-          "group_private": 19423232,
-          "max_observed_children": 1,
-          "exit": 0,
-          "receipt_sha": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 72
-          },
-          "durable_files": 72
-        },
-        "mixed": {
-          "seconds": 0.534206299984362,
-          "group_rss": 33595392,
-          "group_private": 19456000,
-          "max_observed_children": 1,
-          "exit": 1,
-          "receipt_sha": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3,
-            "failed": 2
-          },
-          "durable_files": 0
-        }
-      },
-      "both_worker_modes_and_refusals": [
-        {
-          "side": "A",
-          "fixture": "small",
-          "jobs": 2,
-          "seconds": 0.7217829000146594,
-          "group_rss": 82022400,
-          "group_private": 55209984,
-          "max_observed_children": 3,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
-        },
-        {
-          "side": "A",
-          "fixture": "mixed",
-          "jobs": 1,
-          "seconds": 0.767287899972871,
-          "group_rss": 58167296,
-          "group_private": 37412864,
-          "max_observed_children": 2,
-          "exit": 1,
-          "receipt_sha": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3,
-            "failed": 2
-          },
-          "durable_files": 0
-        },
-        {
-          "side": "A",
-          "fixture": "mixed",
-          "jobs": 2,
-          "seconds": 0.7624062999966554,
-          "group_rss": 82108416,
-          "group_private": 53698560,
-          "max_observed_children": 3,
-          "exit": 1,
-          "receipt_sha": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3,
-            "failed": 2
-          },
-          "durable_files": 0
-        },
-        {
-          "side": "B",
-          "fixture": "small",
-          "jobs": 2,
-          "seconds": 0.7547175000072457,
-          "group_rss": 82071552,
-          "group_private": 55021568,
-          "max_observed_children": 3,
-          "exit": 0,
-          "receipt_sha": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3
-          },
-          "durable_files": 3
-        },
-        {
-          "side": "B",
-          "fixture": "mixed",
-          "jobs": 1,
-          "seconds": 0.5670619999873452,
-          "group_rss": 34168832,
-          "group_private": 20529152,
-          "max_observed_children": 1,
-          "exit": 1,
-          "receipt_sha": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3,
-            "failed": 2
-          },
-          "durable_files": 0
-        },
-        {
-          "side": "B",
-          "fixture": "mixed",
-          "jobs": 2,
-          "seconds": 0.741587199998321,
-          "group_rss": 82198528,
-          "group_private": 54870016,
-          "max_observed_children": 3,
-          "exit": 1,
-          "receipt_sha": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746",
-          "counts": {
-            "keep_plain_xml": 6,
-            "persisted_readback": 3,
-            "failed": 2
-          },
-          "durable_files": 0
-        }
-      ],
-      "scope_limit": "Only --jobs 1 avoids the redundant worker. --jobs 2 default unchanged; six manifest files keep their original reads. Real malformed/unproven inputs give full failure receipts and zero published overlay; these subsets are not M17 all 4653. Observed process-tree sampling, not guaranteed allocation high-water."
-    },
-    "M04_M05_counters": {
-      "main": {
-        "files": 1956,
-        "sloc": 477087,
-        "physical_lines": 539048,
-        "over_450_sloc": 133,
-        "ordered_count_list_sha256": "6c87f176bb42e0a463950682acd20014694165a41d15a00cfb81f4252e8ff8f7"
-      },
-      "test": {
-        "files": 1426,
-        "sloc": 513406,
-        "physical_lines": 576469,
-        "over_450_sloc": 251,
-        "ordered_count_list_sha256": "f4f47937757269e92f6f3e4aaff86728ffd75db43edd1d1b29fe7adb6b9ac188"
+      "controls": {
+        "byte_cases": 269972,
+        "two_jar_regressions": 16,
+        "final_normal_regressions": [
+          "normal",
+          "covered-xml",
+          "item-ignore",
+          "item-rewrite",
+          "package-ignore",
+          "package-rewrite",
+          "marker-ignore",
+          "marker-rewrite"
+        ]
       }
     },
-    "limits": "Not final. No JFZR, no main writes, all previous failed formal gates and missing historical originals stay recorded.",
+    "full_serial_SBF4": {
+      "source_files": 4653,
+      "source_bytes": 2186356632,
+      "branch": "5da646c3bfcaef4d5358bc8dd2e19ce19109f8cc",
+      "prior_manifest_sha": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
+      "state": "running"
+    },
+    "native_G19_private_investigation": {
+      "parent": "5da646c3bfcaef4d5358bc8dd2e19ce19109f8cc",
+      "start": "2027-01-02T07:27:15.404302+00:00",
+      "scope": "Two cached axis reciprocal scales for ordinary seat lookup across arbitrary viewports; within four factor-of-64 binary64 epsilons of a boundary compute the original division by cell size. All other operations including tie-order, colors, center and error exit unchanged. Original 384 varied and 192 edge layouts, an independent division comparator at ULP/rounding boundaries, all 3x8 fresh two-room original runs. >=5% P95 with at least two group wins and no increased total spikes, or 24 genuine zero-spike traces without P95 regression. Capability only; M19 remains unaccepted until exact public output and full live gate.",
+      "observed_rows_at_freeze": 0
+    },
+    "owned_Java_SLOC": {
+      "scope": "CP069 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
+      "source_tree": "2d13c410bfe62e5569b52e431d74729168e680ca",
+      "groups": {
+        "main": {
+          "files": 1957,
+          "sloc": 477149,
+          "physical_lines": 539121,
+          "over_450_sloc": 133,
+          "ordered_count_list_sha256": "51dc55205f852f99bc5a33520334d59ca1ca8b9567be9bd55111993386fea296"
+        },
+        "test": {
+          "files": 1426,
+          "sloc": 513406,
+          "physical_lines": 576469,
+          "over_450_sloc": 251,
+          "ordered_count_list_sha256": "f4f47937757269e92f6f3e4aaff86728ffd75db43edd1d1b29fe7adb6b9ac188"
+        }
+      }
+    },
+    "formal_gate_change": "No whole-system M10 or M11, no retained-session M12, no M17, no M19 claimed here. Terminal condition not satisfied.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "5c06938e35387304df6bcec7d9366b8913bef0c9",
+          "sha": "2d13c410bfe62e5569b52e431d74729168e680ca",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP067.bundle",
-          "bundle_sha256": "05b064398ab6b7a18ecc3cfd977b078d0d2eb0c5c3b2560d385b5b8546308155",
-          "remote_readback_at": "2027-01-02T07:09:50.785634+00:00"
+          "bundle": "kritika_zero-CP068.bundle",
+          "bundle_sha256": "3ab16298dbf933866bbbf442c15aecfab0e0f9c4e22f576e02135dcddb34b65a",
+          "remote_readback_at": "2027-01-02T07:19:40.109845+00:00"
         },
         "kritika123": {
-          "sha": "7f7ad75b3d63915fb8a05465a94b4b6be66dce46",
+          "sha": "5da646c3bfcaef4d5358bc8dd2e19ce19109f8cc",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP067.bundle",
-          "bundle_sha256": "a0550d87f3a88f8fa60eceabd04f853ed01f2262d1cc03864e29492a977bfde1",
-          "remote_readback_at": "2027-01-02T07:09:47.898155+00:00"
+          "bundle": "kritika123-CP068.bundle",
+          "bundle_sha256": "1bfb2c541cb97dd621d180834257f6bf2950b6e034c910d864d29e1218048208",
+          "remote_readback_at": "2027-01-02T07:19:31.438175+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP068\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP069\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -735,501 +296,265 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP067"
+      "last_fully_verified_parent_checkpoint": "CP068"
     }
   },
   "receipts": {
-    "checkpoints/CP067/kritika123-exact-status.json": {
+    "checkpoints/CP068/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "84318cfd4ac5c15a3c7ea880aaa0f82730c7c71b2d863d41a0441fff17c57e06"
+      "sha256": "d26576462a70d952eefb68ac1b290d251b2c8376cf2052ca3711b7a8db76695b"
     },
-    "checkpoints/CP067/kritika_zero-exact-status.json": {
+    "checkpoints/CP068/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "f9f1a7d617c270a8f882ad51759520cbd293540bc3c3e0b1bc0f922fc072b595"
+      "sha256": "81486a984e2d119f35558c5e23fad7c4c9c4759fab2de0839a4a43ba2ecd54c2"
     },
-    "checkpoints/CP067/local-recovery-frozen.json": {
+    "checkpoints/CP068/local-recovery-frozen.json": {
       "bytes": 1085,
-      "sha256": "143209ba7fd4f37ea256dd25aeef77be3906262474bb71973e160fcb2f81960e"
+      "sha256": "99fab3a5e044ece6b5895bcf53eed40a85102f9d7881e3600cbf88c5dc0116e8"
     },
-    "checkpoints/CP067/pair-receipt.json": {
+    "checkpoints/CP068/pair-receipt.json": {
       "bytes": 1882,
-      "sha256": "1b1d5f38268bfa9978ced8b6388d18d7b5af7ee49e098ef4dc393eb53967c5a6"
+      "sha256": "6176140e88b11221d1fe738c6230e8e83d600f69893dd9f4a80248c8024d1ce3"
     },
-    "checkpoints/CP067/recovery.json": {
-      "bytes": 17455,
-      "sha256": "2b4757270cf6603dfcacd4bc7cf14c758ff5d5ea3b197e1e538ebc324e481ee4"
+    "checkpoints/CP068/recovery.json": {
+      "bytes": 26396,
+      "sha256": "4451be6f712fc5c6b76b22e819cb8804a9ac6023f63238c82ac8a0d79b9704cc"
     },
-    "cp068-final-tree.json": {
-      "bytes": 2006,
-      "sha256": "38557758864f20f5c769fd5aedec520e793038f6832663551fbe49c8b23da40a"
+    "cp069-consumable-bulk/1-A.log": {
+      "bytes": 155,
+      "sha256": "2b43982135a0c6cbfddac3ee5dc3cc2a3e0f6b9e079e7175221f96f3f6a81dd1"
     },
-    "cp068-finish-headers.py": {
-      "bytes": 2905,
-      "sha256": "f263a1a97c824c51069d78216ff46453fab66bd9dbd1c3e727859e95ce331a7a"
+    "cp069-consumable-bulk/1-B.log": {
+      "bytes": 155,
+      "sha256": "3263c377b2b827e57da752e2b219446de3dc8686a85adcda84a60a20228c3e86"
     },
-    "cp068-minigame-settlement/PartyFlow.java": {
-      "bytes": 3603,
-      "sha256": "f86338a841a1a6a45a1c58074694936e9d410dc107b426e100e1dc0df8fdb63b"
+    "cp069-consumable-bulk/2-A.log": {
+      "bytes": 155,
+      "sha256": "ee6356a6f9d17107a142dee80ea484498ce9f8813b54ed9d2d6ad6437c5ee6fb"
     },
-    "cp068-minigame-settlement/SchemaReuse.java": {
-      "bytes": 1960,
-      "sha256": "cb794860a3eca64ad446fb536a78b63b2b96167129a61943ca4bf25ce7c2519e"
+    "cp069-consumable-bulk/2-B.log": {
+      "bytes": 155,
+      "sha256": "f7341859c6e438e5e5187bc04a4d6ab78c5e1b183deda78c1158c7679f82caac"
     },
-    "cp068-minigame-settlement/build.json": {
-      "bytes": 1935,
-      "sha256": "29c5fadfe7ffdd1458bbd30a1c25896818deab3867fda7d61c610ca9ed3ba11c"
+    "cp069-consumable-bulk/3-A.log": {
+      "bytes": 155,
+      "sha256": "3f176bf7d8420c164fa8547d53a4bce060bd1e35369548cef7b543f9b2c96f32"
     },
-    "cp068-minigame-settlement/build.py": {
+    "cp069-consumable-bulk/3-B.log": {
+      "bytes": 155,
+      "sha256": "578b3c2cadac2f09eab5a637034e06f56f9872ce4747cb9609ffbdeee8b5e5fd"
+    },
+    "cp069-consumable-bulk/A-reg-covered-xml.log": {
+      "bytes": 183,
+      "sha256": "578dd7a858fd5c4b83deb73c7ab1085057298b00602f4fb28927a38ff9f2fb83"
+    },
+    "cp069-consumable-bulk/A-reg-item-ignore.log": {
+      "bytes": 53,
+      "sha256": "f20e1d1b831a78516e529527bc8bf851677c10b0e290acb0b5c70afedebd698b"
+    },
+    "cp069-consumable-bulk/A-reg-item-rewrite.log": {
+      "bytes": 54,
+      "sha256": "e433b4fedbd04c97f04ec5af5dc8e4fa7fa5eed8841957ec4c90dff8fde9295c"
+    },
+    "cp069-consumable-bulk/A-reg-marker-ignore.log": {
+      "bytes": 55,
+      "sha256": "37b71425ef9a4d468b919ac1ebbae9e4c7c27c816c9cd470054a91f86a91f6a9"
+    },
+    "cp069-consumable-bulk/A-reg-marker-rewrite.log": {
+      "bytes": 56,
+      "sha256": "dbf2c39be261ad24eb7d655e2195b0a3c7a2ae3d0d066510cc0732a1f74e6f63"
+    },
+    "cp069-consumable-bulk/A-reg-normal.log": {
+      "bytes": 48,
+      "sha256": "7c0e1cf6209fe4e457d11db2f2a956b24a78e36556ac547ceb3615ed8e4b9b12"
+    },
+    "cp069-consumable-bulk/A-reg-package-ignore.log": {
+      "bytes": 56,
+      "sha256": "f9f957f6546138d1e537c7fbc73acf856c4f013c3c19c3e14ca606e06b047efd"
+    },
+    "cp069-consumable-bulk/A-reg-package-rewrite.log": {
+      "bytes": 57,
+      "sha256": "c3bcf070a02c840f8c4c95b8cda5021417a36989d48968552bad9e910fa65ed4"
+    },
+    "cp069-consumable-bulk/B-reg-covered-xml.log": {
+      "bytes": 67,
+      "sha256": "cf57bdd6bfac78a470c5be25649c14a6be7ec09ef8b2665f0cb2977c95a36458"
+    },
+    "cp069-consumable-bulk/B-reg-item-ignore.log": {
+      "bytes": 53,
+      "sha256": "f20e1d1b831a78516e529527bc8bf851677c10b0e290acb0b5c70afedebd698b"
+    },
+    "cp069-consumable-bulk/B-reg-item-rewrite.log": {
+      "bytes": 54,
+      "sha256": "e433b4fedbd04c97f04ec5af5dc8e4fa7fa5eed8841957ec4c90dff8fde9295c"
+    },
+    "cp069-consumable-bulk/B-reg-marker-ignore.log": {
+      "bytes": 55,
+      "sha256": "37b71425ef9a4d468b919ac1ebbae9e4c7c27c816c9cd470054a91f86a91f6a9"
+    },
+    "cp069-consumable-bulk/B-reg-marker-rewrite.log": {
+      "bytes": 56,
+      "sha256": "dbf2c39be261ad24eb7d655e2195b0a3c7a2ae3d0d066510cc0732a1f74e6f63"
+    },
+    "cp069-consumable-bulk/B-reg-normal.log": {
+      "bytes": 48,
+      "sha256": "7c0e1cf6209fe4e457d11db2f2a956b24a78e36556ac547ceb3615ed8e4b9b12"
+    },
+    "cp069-consumable-bulk/B-reg-package-ignore.log": {
+      "bytes": 56,
+      "sha256": "f9f957f6546138d1e537c7fbc73acf856c4f013c3c19c3e14ca606e06b047efd"
+    },
+    "cp069-consumable-bulk/B-reg-package-rewrite.log": {
+      "bytes": 57,
+      "sha256": "c3bcf070a02c840f8c4c95b8cda5021417a36989d48968552bad9e910fa65ed4"
+    },
+    "cp069-consumable-bulk/CodecParity.java": {
+      "bytes": 2068,
+      "sha256": "bba46efe51e8e39da557faa89f97c4d729ad28bfe59a51070ef768199a4ddd5e"
+    },
+    "cp069-consumable-bulk/build.json": {
+      "bytes": 896,
+      "sha256": "593d62f959c8e6551fa7458c4cf45289baa06adec7975f383f4e08fd61d993ea"
+    },
+    "cp069-consumable-bulk/build.py": {
       "bytes": 2411,
       "sha256": "f381735a3d2716ff26a499b2d4ca66c8031a4401f3563ba3ebfe9749d3fcd8fb"
     },
-    "cp068-minigame-settlement/canonical-headers-normal-jdk.log": {
-      "bytes": 120,
-      "sha256": "1cefe5acbde278f7f29b30d9fa0817a73682c7cb97bd3188c84472a2de95c15b"
+    "cp069-consumable-bulk/decision.json": {
+      "bytes": 8830,
+      "sha256": "a0ef0c19d531ec42434a5133e27417510bec404b636031050940df54bf2ca1ef"
     },
-    "cp068-minigame-settlement/character-only-1-A.log": {
+    "cp069-consumable-bulk/final-physical.log": {
+      "bytes": 28,
+      "sha256": "9f92b03ba2bb2e74225572fbf29d7687d68ac7cc29dde23c26875b7a5d00f9fd"
+    },
+    "cp069-consumable-bulk/final-reg-covered-xml.log": {
+      "bytes": 67,
+      "sha256": "cf57bdd6bfac78a470c5be25649c14a6be7ec09ef8b2665f0cb2977c95a36458"
+    },
+    "cp069-consumable-bulk/final-reg-item-ignore.log": {
+      "bytes": 53,
+      "sha256": "f20e1d1b831a78516e529527bc8bf851677c10b0e290acb0b5c70afedebd698b"
+    },
+    "cp069-consumable-bulk/final-reg-item-rewrite.log": {
+      "bytes": 54,
+      "sha256": "e433b4fedbd04c97f04ec5af5dc8e4fa7fa5eed8841957ec4c90dff8fde9295c"
+    },
+    "cp069-consumable-bulk/final-reg-marker-ignore.log": {
+      "bytes": 55,
+      "sha256": "37b71425ef9a4d468b919ac1ebbae9e4c7c27c816c9cd470054a91f86a91f6a9"
+    },
+    "cp069-consumable-bulk/final-reg-marker-rewrite.log": {
+      "bytes": 56,
+      "sha256": "dbf2c39be261ad24eb7d655e2195b0a3c7a2ae3d0d066510cc0732a1f74e6f63"
+    },
+    "cp069-consumable-bulk/final-reg-normal.log": {
+      "bytes": 48,
+      "sha256": "7c0e1cf6209fe4e457d11db2f2a956b24a78e36556ac547ceb3615ed8e4b9b12"
+    },
+    "cp069-consumable-bulk/final-reg-package-ignore.log": {
+      "bytes": 56,
+      "sha256": "f9f957f6546138d1e537c7fbc73acf856c4f013c3c19c3e14ca606e06b047efd"
+    },
+    "cp069-consumable-bulk/final-reg-package-rewrite.log": {
+      "bytes": 57,
+      "sha256": "c3bcf070a02c840f8c4c95b8cda5021417a36989d48968552bad9e910fa65ed4"
+    },
+    "cp069-consumable-bulk/live-normal-jdk.log": {
+      "bytes": 115,
+      "sha256": "ef54435598bfd55e5e1c8c3146fabea3eb92cc46dcf623423f06de6018a45a09"
+    },
+    "cp069-consumable-bulk/missing-original.py": {
+      "bytes": 5682,
+      "sha256": "e7fdc5f46f34f674500e8566fdb3c9eeab94e14490d7fe85b599a20d80cfe09f"
+    },
+    "cp069-consumable-bulk/missing-original/A-migration.log": {
+      "bytes": 171,
+      "sha256": "18d63077bd454975aeece6c28e1f0a73e7c6c53d2db501296794ca27affcad17"
+    },
+    "cp069-consumable-bulk/missing-original/B-migration.log": {
+      "bytes": 170,
+      "sha256": "6bd10ad7f84448ea7578a7800b3cf199c1c39165f362cfb262992cb104c8f61b"
+    },
+    "cp069-consumable-bulk/missing-original/original-quest-trees-A.log": {
+      "bytes": 85,
+      "sha256": "6e3530571d1dc7188479d06eb3d1eb359bbeb71238fa6b8404f38d813908757d"
+    },
+    "cp069-consumable-bulk/missing-original/original-quest-trees-B.log": {
+      "bytes": 85,
+      "sha256": "6e3530571d1dc7188479d06eb3d1eb359bbeb71238fa6b8404f38d813908757d"
+    },
+    "cp069-consumable-bulk/missing-original/receipt.json": {
+      "bytes": 2700,
+      "sha256": "c9eab33d67489877a2082a687f5adea51f8a9ccfc7c2d46b31643040692a0e5d"
+    },
+    "cp069-consumable-bulk/normal-build.log": {
+      "bytes": 150,
+      "sha256": "38d06f44122b2dbbcef4ba54c44594be160b6cca64780c1cf13996f5cf2ac1b6"
+    },
+    "cp069-consumable-bulk/physical-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp069-consumable-bulk/physical-values.log": {
+      "bytes": 28,
+      "sha256": "9f92b03ba2bb2e74225572fbf29d7687d68ac7cc29dde23c26875b7a5d00f9fd"
+    },
+    "cp069-consumable-bulk/prepare.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp069-consumable-bulk/prepare.py": {
+      "bytes": 6302,
+      "sha256": "43e94c82e407bfbb5119d847f0b2f4b90c208a1b396b90aecdcce152eb506eb6"
+    },
+    "cp069-consumable-bulk/production-plan.json": {
+      "bytes": 1719,
+      "sha256": "4b9195f56adca4f29af062b91a361eb5f5ab35e1d5fcbf4b2354890e269b09fe"
+    },
+    "cp069-consumable-bulk/result.json": {
+      "bytes": 14559,
+      "sha256": "997eba4d8fb5f74b54c3826d9a71a4f7eaffaa96fe241ff8af16d7cac4932f80"
+    },
+    "cp069-consumable-bulk/select-live.py": {
+      "bytes": 3988,
+      "sha256": "63f79e0f3af9459075c8a87c52bd463f25801d077328b7e580a8b9eae76e33f7"
+    },
+    "cp069-consumable-bulk/selector.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp069-consumable-bulk/work.py": {
+      "bytes": 7010,
+      "sha256": "45a1fbf16924642eee21eb9ffe2a0d8d0c9d2b439e6ff1847473bd69236de4e6"
+    },
+    "cp069-freeze-inputs.json": {
       "bytes": 1271,
-      "sha256": "cf266fccacce196243941ac4f91b8e20032cc3017a074faaee49b20970ac4e10"
+      "sha256": "f19939f6d32ac4cbabec709d7875df638e1aa7a646d2342d26243e3cadb489f0"
     },
-    "cp068-minigame-settlement/character-only-1-B.log": {
-      "bytes": 1272,
-      "sha256": "a385ce20929b8f9266c884b68b6ee88d094b7a6bed6bed466a81d6bf827fa888"
+    "cp069-full-serial/verify.py": {
+      "bytes": 3951,
+      "sha256": "80a2d44f07ee48570d292ae6f6aeff3a3b7c32caedeb81170780970cd61fc0ab"
     },
-    "cp068-minigame-settlement/compile-driver.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "cp069-grid-cells/prepare.py": {
+      "bytes": 3331,
+      "sha256": "bdfeb3283ff3cf80dd4233c0f63967bcd17980c252944761f735c54e7137d3cf"
     },
-    "cp068-minigame-settlement/current-character-only.log": {
-      "bytes": 1276,
-      "sha256": "b8e46e32d8678601fc6e43e52200c40b0013ee782b360ef5f832bbeba811ec90"
+    "cp069-grid-cells/verify.py": {
+      "bytes": 6116,
+      "sha256": "abffe3f05f18db9a18cbc8ac09779b7f80450ce09e7b67b8b28c078ed0c80e13"
     },
-    "cp068-minigame-settlement/current-shared-accounts.log": {
-      "bytes": 6979,
-      "sha256": "8baf26f6dbeeec38f77e194da878f59ad34bf0557c299a18e2d0b1b3a8b70c30"
-    },
-    "cp068-minigame-settlement/decision.json": {
-      "bytes": 3414,
-      "sha256": "cd97db398eeae006889756d9afbb54934d140f9174da9ef03fb95a066bc6ee81"
-    },
-    "cp068-minigame-settlement/javac-schema.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/javap-A-end.log": {
-      "bytes": 1403,
-      "sha256": "073e25ae2d21408f5f06806f10ba33ee5c10398c4294921273c08181667168d3"
-    },
-    "cp068-minigame-settlement/javap-A-owner.log": {
-      "bytes": 6720,
-      "sha256": "39cee020cc3524d8cc0c9bade63d5daec19b44e41d0895d0428b9cb6de3b909f"
-    },
-    "cp068-minigame-settlement/javap-A-row.log": {
-      "bytes": 1057,
-      "sha256": "66dd32fd7c44cfdca3afb75807fedc1464bee625467592e13ccc2e535343447f"
-    },
-    "cp068-minigame-settlement/javap-B-end.log": {
-      "bytes": 1403,
-      "sha256": "073e25ae2d21408f5f06806f10ba33ee5c10398c4294921273c08181667168d3"
-    },
-    "cp068-minigame-settlement/javap-B-owner.log": {
-      "bytes": 6720,
-      "sha256": "39cee020cc3524d8cc0c9bade63d5daec19b44e41d0895d0428b9cb6de3b909f"
-    },
-    "cp068-minigame-settlement/javap-B-row.log": {
-      "bytes": 1057,
-      "sha256": "66dd32fd7c44cfdca3afb75807fedc1464bee625467592e13ccc2e535343447f"
-    },
-    "cp068-minigame-settlement/live-normal-build.log": {
-      "bytes": 119,
-      "sha256": "4a1e28ba2d997281a2b739b72e52129898b3ead0cb9026ef5a7309e33e66ec8f"
-    },
-    "cp068-minigame-settlement/normal-build.log": {
-      "bytes": 154,
-      "sha256": "7ccb408f9c24d995a8120a74a8f8ffd8cfccbc1f3d0fdb261d57ef539b56a83a"
-    },
-    "cp068-minigame-settlement/prepare.py": {
-      "bytes": 8343,
-      "sha256": "f69b1a29217074f196bfd999bd39f59fc982bc5dcbdbfa3e170378bc729aaa83"
-    },
-    "cp068-minigame-settlement/production-plan.json": {
-      "bytes": 1162,
-      "sha256": "ee14351a16c1b75cd91b247ad6c6bacd77a72ad33aaa94408978c1f8ab24b872"
-    },
-    "cp068-minigame-settlement/result.json": {
-      "bytes": 44012,
-      "sha256": "0dd82b5d578f644d819e117d887019e213d0d7774393dc19746f6e7ad5c57154"
-    },
-    "cp068-minigame-settlement/run.py": {
-      "bytes": 9868,
-      "sha256": "d161fdad4e2d158e975a6ca25e48338a366b84b3c7d91a0b3056451f57e481ba"
-    },
-    "cp068-minigame-settlement/schema-empty-A.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-empty-B.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-legacy-A.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-legacy-B.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-mixed-case-A.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-mixed-case-B.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-partial-A.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/schema-partial-B.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-minigame-settlement/select-live.py": {
-      "bytes": 4607,
-      "sha256": "ffdeb25edc46b4bd2708a06b12f29ade55f1d99f15552bd1e2615e80f4b7cf47"
-    },
-    "cp068-minigame-settlement/shared-accounts-1-A.log": {
-      "bytes": 6975,
-      "sha256": "16b7a246065cde97d60a6fe014cc543715b49759533260f0d5b8d1916e56c91d"
-    },
-    "cp068-minigame-settlement/shared-accounts-1-B.log": {
-      "bytes": 6975,
-      "sha256": "f246e8c4be4df346ea259ba9fd003acc2dd116a0d159f00ec28f70bcdae8629b"
-    },
-    "cp068-minigame-settlement/shared-accounts-2-A.log": {
-      "bytes": 6975,
-      "sha256": "92ecc0f0a44e8f7e9dd6f68c20a6b94bdd962ec2f4a777bef36e0feae2c467b0"
-    },
-    "cp068-minigame-settlement/shared-accounts-2-B.log": {
-      "bytes": 6975,
-      "sha256": "532a1aca662fa64fbceced5328276b852e26d1a1fe183a94a06d30db47302db0"
-    },
-    "cp068-minigame-settlement/shared-accounts-3-A.log": {
-      "bytes": 6975,
-      "sha256": "95c43cc9c1a34adf419224cff288e1e3f6f533a967f19503e6cfbdf4c1c03938"
-    },
-    "cp068-minigame-settlement/shared-accounts-3-B.log": {
-      "bytes": 6975,
-      "sha256": "c97e793253e718d07d823eda73f5bb80c07a9c550db6a77a0d861882d3f60022"
-    },
-    "cp068-minigame-settlement/timed-schema-1A.log": {
-      "bytes": 31,
-      "sha256": "7a1ea5881576c4d6003cf9368758c2e5bf3466bd61eb4630536d1f67cfca8518"
-    },
-    "cp068-minigame-settlement/timed-schema-1B.log": {
-      "bytes": 31,
-      "sha256": "cb22c173694135be470a6e8294a11ba10248efd206a5759c4cbd53c4fb74cee2"
-    },
-    "cp068-minigame-settlement/timed-schema-2A.log": {
-      "bytes": 31,
-      "sha256": "b3cb9951a9ce398e7c59784ee336fe258e8d5e359f03a59b9d503a3c419d85b7"
-    },
-    "cp068-minigame-settlement/timed-schema-2B.log": {
-      "bytes": 31,
-      "sha256": "a07277cff6af88c6c93ba3e2c6190d3ca7d8ec29cf3f92a74841aee38dca2450"
-    },
-    "cp068-minigame-settlement/timed-schema-3A.log": {
-      "bytes": 31,
-      "sha256": "a8b4f1ea083e720bdb5bb12c83c3028d599b713569cc79999920f74538c43d46"
-    },
-    "cp068-minigame-settlement/timed-schema-3B.log": {
-      "bytes": 31,
-      "sha256": "fb416523050e5b6782d92d6e7e5ebc69010cc356d0ada656d04d49fe834818f4"
-    },
-    "cp068-owned-sloc/current.json": {
+    "cp069-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "b300b7800fdfe856b5f83a65dcd1d575ab162ae6f682f7205d434f7c3210e283"
+      "sha256": "857d72cad4387b9bce8b379ea581581ea136ac5dafe3557295fc2b97f9191d5a"
     },
-    "cp068-owned-sloc/run.py": {
+    "cp069-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "1b78114f0fffbcbb542ae60a95ecb1a9f96a300f41e765440be45728d671e614"
-    },
-    "cp068-record-and-pair.py": {
-      "bytes": 6682,
-      "sha256": "a70cd2d990fc104e9e275e2399666fe6a0cec5ad23b023d475d525cfaa60fa67"
-    },
-    "cp068-serial-compiler/1-mid-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/1-mid-A.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/1-mid-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/1-mid-B.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/1-small-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/1-small-A.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/1-small-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/1-small-B.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/2-mid-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/2-mid-A.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/2-mid-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/2-mid-B.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/2-small-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/2-small-A.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/2-small-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/2-small-B.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/3-mid-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/3-mid-A.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/3-mid-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/3-mid-B.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/3-small-A.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/3-small-A.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/3-small-B.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/3-small-B.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/check-A-mixed-1.err": {
-      "bytes": 370,
-      "sha256": "cff76886649c08d01d58b1cf7055be02b331f8714811f2e05ec2b194e20249bc"
-    },
-    "cp068-serial-compiler/check-A-mixed-1.out": {
-      "bytes": 51,
-      "sha256": "cdca550155fdf0471a77caeb57e9909d1b8359972b0f75ba0f8e03e2309935ec"
-    },
-    "cp068-serial-compiler/check-A-mixed-2.err": {
-      "bytes": 370,
-      "sha256": "cff76886649c08d01d58b1cf7055be02b331f8714811f2e05ec2b194e20249bc"
-    },
-    "cp068-serial-compiler/check-A-mixed-2.out": {
-      "bytes": 51,
-      "sha256": "cdca550155fdf0471a77caeb57e9909d1b8359972b0f75ba0f8e03e2309935ec"
-    },
-    "cp068-serial-compiler/check-A-small-2.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/check-A-small-2.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/check-B-mixed-1.err": {
-      "bytes": 370,
-      "sha256": "cff76886649c08d01d58b1cf7055be02b331f8714811f2e05ec2b194e20249bc"
-    },
-    "cp068-serial-compiler/check-B-mixed-1.out": {
-      "bytes": 51,
-      "sha256": "cdca550155fdf0471a77caeb57e9909d1b8359972b0f75ba0f8e03e2309935ec"
-    },
-    "cp068-serial-compiler/check-B-mixed-2.err": {
-      "bytes": 370,
-      "sha256": "cff76886649c08d01d58b1cf7055be02b331f8714811f2e05ec2b194e20249bc"
-    },
-    "cp068-serial-compiler/check-B-mixed-2.out": {
-      "bytes": 51,
-      "sha256": "cdca550155fdf0471a77caeb57e9909d1b8359972b0f75ba0f8e03e2309935ec"
-    },
-    "cp068-serial-compiler/check-B-small-2.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/check-B-small-2.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/final-label-confirm.log": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/final-label-receipt.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/live-mid.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/live-mid.out": {
-      "bytes": 108,
-      "sha256": "0526380615919bd2bbc3ce82e1984204d82088c7aa47963911ddf1069bfa0250"
-    },
-    "cp068-serial-compiler/live-mixed.err": {
-      "bytes": 370,
-      "sha256": "cff76886649c08d01d58b1cf7055be02b331f8714811f2e05ec2b194e20249bc"
-    },
-    "cp068-serial-compiler/live-mixed.out": {
-      "bytes": 51,
-      "sha256": "cdca550155fdf0471a77caeb57e9909d1b8359972b0f75ba0f8e03e2309935ec"
-    },
-    "cp068-serial-compiler/live-small.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp068-serial-compiler/live-small.out": {
-      "bytes": 103,
-      "sha256": "e32b55419c6fb5a53e93ea97bd1284d5dff13523cf0bf92d0bc0dcc43f70fa1e"
-    },
-    "cp068-serial-compiler/plan.json": {
-      "bytes": 5762,
-      "sha256": "eb7487cde17d80d1691f131b237f5e4e05498b81d4ba0436810fe5205132bba7"
-    },
-    "cp068-serial-compiler/receipt-1-mid-A.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-1-mid-B.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-1-small-A.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-1-small-B.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-2-mid-A.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-2-mid-B.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-2-small-A.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-2-small-B.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-3-mid-A.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-3-mid-B.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-3-small-A.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-3-small-B.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-check-A-mixed-1.json": {
-      "bytes": 3468,
-      "sha256": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746"
-    },
-    "cp068-serial-compiler/receipt-check-A-mixed-2.json": {
-      "bytes": 3468,
-      "sha256": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746"
-    },
-    "cp068-serial-compiler/receipt-check-A-small-2.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-check-B-mixed-1.json": {
-      "bytes": 3468,
-      "sha256": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746"
-    },
-    "cp068-serial-compiler/receipt-check-B-mixed-2.json": {
-      "bytes": 3468,
-      "sha256": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746"
-    },
-    "cp068-serial-compiler/receipt-check-B-small-2.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/receipt-live-mid.json": {
-      "bytes": 24804,
-      "sha256": "7fbe65e358bf2dc215856bb506b9998d0e48b898f428a5c525347217092f0e02"
-    },
-    "cp068-serial-compiler/receipt-live-mixed.json": {
-      "bytes": 3468,
-      "sha256": "8b3229d9dd4b9acd4862cc121001b2585ca53a83b4ea538941b745aa7c33e746"
-    },
-    "cp068-serial-compiler/receipt-live-small.json": {
-      "bytes": 2292,
-      "sha256": "b5564bc22b37cbe1086840814079e5104a36e9714422c217a148f117ef6aa593"
-    },
-    "cp068-serial-compiler/result.json": {
-      "bytes": 10237,
-      "sha256": "5a8cfd27b30bb4eb7d01264e6cf16ff8cf94715e1b413b20cdfbf1faa796db95"
-    },
-    "cp068-serial-compiler/run.py": {
-      "bytes": 7664,
-      "sha256": "237c2c586b1363d07ce5eb4932e8cca22ffec984e3ad9c6ee90f7b3c49469e79"
+      "sha256": "673a0799b396e998b50170b40d1f9a746226c04035f2422f0ded4f503fe6f157"
+    },
+    "cp069-record-and-pair.py": {
+      "bytes": 6184,
+      "sha256": "1d9b094fb2f031a88e0370e2513cf6678b6f74248e79729c0f364d51e93f4333"
     }
   }
 }

@@ -24,6 +24,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
 import org.jfzr.data.dao.QuestRulesDao;
+import javax.xml.parsers.SAXParser;
+import org.xml.sax.InputSource;
+import org.xml.sax.helpers.DefaultHandler;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -132,8 +135,10 @@ public final class ConsumableMigration {
 
   private static void importCanonicalConsumables(
       Connection connection, Statement statement, Path path) throws Exception {
+    var text = new ConsumableSourceText();
+    SAXParser checker = QuestRulesDao.secureXmlScanner();
     for (String key : List.of("ItemInfo", "ItemPackageInfo")) {
-      importConsumableKind(connection, statement, path, key);
+      importConsumableKind(connection, statement, path, key, checker, text);
     }
 
     QuestCatalogMigration.mark(connection, "consumable-rules-v1",
@@ -143,15 +148,32 @@ public final class ConsumableMigration {
   private record Definition(String xml, String source) {}
 
   private static void importConsumableKind(
-      Connection connection, Statement statement, Path directory, String kind) throws Exception {
+      Connection connection, Statement statement, Path directory, String kind, SAXParser checker,
+      ConsumableSourceText text) throws Exception {
     boolean ordinaryItem = kind.equals("ItemInfo");
     var sources = sourceFiles(statement, kind, ordinaryItem);
     String destination = ordinaryItem ? "consumable_item_definition" : "consumable_package_definition";
     String key = ordinaryItem ? "item_id" : "package_id";
     Set<String> existing = existingDefinitions(statement, destination, key);
+    Set<String> missingFiles = new HashSet<>();
+    sources.forEach((id, file) -> {
+      if (!existing.contains(id)) {
+        missingFiles.add(file);
+      }
+    });
     var pending = new LinkedHashMap<String, Definition>();
+    var serializer = new QuestRulesDao.XmlWriter();
     for (String file : new LinkedHashSet<>(sources.values())) {
-      collectConsumableSource(sources, directory, ordinaryItem, file, existing, pending);
+      try (var reader = text.characters(Files.readAllBytes(sourcePath(directory, file)))) {
+        var source = new InputSource(reader);
+        if (missingFiles.contains(file)) {
+          Document document = QuestRulesDao.document(source);
+          collectConsumableSource(sources, document, ordinaryItem, file, existing, pending, serializer);
+        } else {
+          // Even a fully installed catalog must parse to its last tag before the import is recorded.
+          checker.parse(source, new DefaultHandler());
+        }
+      }
     }
     if (!pending.isEmpty()) {
       insertDefinitions(connection, destination, pending);
@@ -183,12 +205,13 @@ public final class ConsumableMigration {
     return ids;
   }
 
-  private static void collectConsumableSource(Map<String, String> sources, Path directory,
-      boolean ordinaryItem, String file, Set<String> existing, Map<String, Definition> pending)
-      throws Exception {
-    NodeList items = sourceDocument(directory, file).getElementsByTagName("item");
+  private static void collectConsumableSource(Map<String, String> sources, Document source,
+      boolean ordinaryItem, String file, Set<String> existing, Map<String, Definition> pending,
+      QuestRulesDao.XmlWriter serializer) throws Exception {
+    NodeList items = source.getElementsByTagName("item");
     String type = ordinaryItem ? "Apple::ItemInfo" : "Apple::Sdb::ItemPackageInfo";
-    for (int index = 0; index < items.getLength(); index++) {
+    int count = items.getLength();
+    for (int index = 0; index < count; index++) {
       Element item = (Element) items.item(index);
       if (!type.equals(item.getAttribute("type"))) {
         continue;
@@ -199,7 +222,7 @@ public final class ConsumableMigration {
           || existing.contains(id) || pending.containsKey(id)) {
         continue;
       }
-      pending.put(id, new Definition(QuestRulesDao.xml(item), file));
+      pending.put(id, new Definition(serializer.write(item), file));
     }
   }
 
@@ -235,18 +258,12 @@ public final class ConsumableMigration {
     }
   }
 
-  private static Document sourceDocument(Path directory, String file) throws Exception {
+  private static Path sourcePath(Path directory, String file) {
     Path source = directory.resolve(file).normalize();
     if (!source.startsWith(directory)) {
       throw new IllegalArgumentException("Item source escapes database root");
     }
-    byte[] bytes = Files.readAllBytes(source);
-    boolean utf16 = bytes.length > 1 && (bytes[0] & 255) == 255 && (bytes[1] & 255) == 254;
-    String text = new String(bytes, utf16 ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
-    if (text.startsWith("\ufeff")) {
-      text = text.substring(1);
-    }
-    return QuestRulesDao.documentText(text);
+    return source;
   }
 
   private static Element child(Element element, String name) {
