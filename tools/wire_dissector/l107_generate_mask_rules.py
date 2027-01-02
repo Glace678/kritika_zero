@@ -141,12 +141,13 @@ def _handshake_and_c2s_rules() -> list[dict]:
             "opcode_id": 0x945D,
             "opcode_hex": "0x945D",
             "message_name": "WhoAreYou",
-            "kind": "fixed_offset",
-            "offset": 14,
-            "length": 8,
+            "kind": "datetime_tag",
+            "tag16": hash16("ServerTime"),
+            "type16": DATETIME_TYPE_TAG,
+            "required": True,
             "guard": {"type": "apple_datetime_u64", "allow_zero": False},
             "action": "zero",
-            "reason": "WhoAreYou handshake carries 8-byte ServerTime at fixed body offset 14",
+            "reason": "WhoAreYou handshake carries 8-byte Apple::DateTime ServerTime after tag16=0xF8F2, type16=0x76D9 at body offset 16..24",
         },
         {
             "rule_id": "core_0xB685_SwitchChannel_C2S_sessionKey",
@@ -351,6 +352,30 @@ def _extract_catalog_datetime_rules(
     return rules, stats
 
 
+def _validate_no_conflicting_rules(all_rules: list[dict]) -> None:
+    seen_dt_tags: set[tuple[str, int, int]] = set()
+    dt_ops: set[tuple[str, int]] = set()
+    fixed_dt_ops: set[tuple[str, int]] = set()
+    who_are_you_rules: list[dict] = []
+    for r in all_rules:
+        key = (str(r["direction"]).upper(), int(r["opcode_id"]))
+        if key == ("S2C", 0x945D):
+            who_are_you_rules.append(r)
+        if r.get("kind") == "datetime_tag":
+            dt_key = (key[0], key[1], int(r["tag16"]))
+            if dt_key in seen_dt_tags:
+                raise ValueError(f"Duplicate datetime_tag rule for {dt_key}: {r.get('rule_id')}")
+            seen_dt_tags.add(dt_key)
+            dt_ops.add(key)
+        elif r.get("kind") == "fixed_offset" and r.get("guard", {}).get("type") == "apple_datetime_u64":
+            fixed_dt_ops.add(key)
+    overlap = dt_ops & fixed_dt_ops
+    if overlap:
+        raise ValueError(f"Conflicting datetime_tag and fixed_offset datetime rules for {sorted(overlap)}")
+    if len(who_are_you_rules) != 1 or who_are_you_rules[0].get("kind") != "datetime_tag":
+        raise ValueError(f"Expected exactly 1 datetime_tag rule for 0x945D, got {len(who_are_you_rules)}")
+
+
 def build_rules_document(catalog_path: Path = DEFAULT_CATALOG) -> dict:
     """Build complete declarative mask rules JSON document."""
     core_rules = _core_golden_rules()
@@ -361,6 +386,7 @@ def build_rules_document(catalog_path: Path = DEFAULT_CATALOG) -> dict:
     }
     cat_dt_rules, stats = _extract_catalog_datetime_rules(catalog_path, reserved_op_tags)
     all_rules = core_rules + _catalog_special_rules() + cat_dt_rules
+    _validate_no_conflicting_rules(all_rules)
     all_rules.sort(key=lambda r: (r["direction"], r["opcode_id"], r["rule_id"]))
     return {
         "schema_version": "l107.mask_rules.v1",

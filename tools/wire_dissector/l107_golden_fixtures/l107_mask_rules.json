@@ -3,8 +3,8 @@
   "source_catalog": "server-source/src/main/resources/p12_s2c_catalog.tsv",
   "summary": {
     "total_rules": 213,
-    "catalog_datetime_opcodes": 145,
-    "catalog_datetime_fields": 205,
+    "catalog_datetime_opcodes": 146,
+    "catalog_datetime_fields": 207,
     "catalog_item_serial_opcodes": 3,
     "catalog_random_opcodes": 7
   },
@@ -146,6 +146,23 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv GetAttachments.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x07F6_dt_LastUpdateDate_25232",
+      "direction": "S2C",
+      "opcode_id": 2038,
+      "opcode_hex": "0x07F6",
+      "message_name": "RequestFriendInfos",
+      "kind": "datetime_tag",
+      "tag16": 25232,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestFriendInfos.LastUpdateDate (date_time, type16=30425)"
     },
     {
       "rule_id": "cat_0x082B_dt_BlockExpiration_38047",
@@ -2411,7 +2428,7 @@
       "reason": "p12_s2c_catalog.tsv RequestChangePR.BlockExpiration (date_time, type16=30425)"
     },
     {
-      "rule_id": "cat_0x945D_dt_ServerTime_63730",
+      "rule_id": "core_0x945D_WhoAreYou_ServerTime",
       "direction": "S2C",
       "opcode_id": 37981,
       "opcode_hex": "0x945D",
@@ -2419,29 +2436,13 @@
       "kind": "datetime_tag",
       "tag16": 63730,
       "type16": 30425,
-      "required": false,
-      "guard": {
-        "type": "apple_datetime_u64",
-        "allow_zero": true
-      },
-      "action": "zero",
-      "reason": "p12_s2c_catalog.tsv WhoAreYou.ServerTime (date_time, type16=30425)"
-    },
-    {
-      "rule_id": "core_0x945D_WhoAreYou_ServerTime",
-      "direction": "S2C",
-      "opcode_id": 37981,
-      "opcode_hex": "0x945D",
-      "message_name": "WhoAreYou",
-      "kind": "fixed_offset",
-      "offset": 14,
-      "length": 8,
+      "required": true,
       "guard": {
         "type": "apple_datetime_u64",
         "allow_zero": false
       },
       "action": "zero",
-      "reason": "WhoAreYou handshake carries 8-byte ServerTime at fixed body offset 14"
+      "reason": "WhoAreYou handshake carries 8-byte Apple::DateTime ServerTime after tag16=0xF8F2, type16=0x76D9 at body offset 16..24"
     },
     {
       "rule_id": "cat_0x962F_dt_BlockExpiration_38047",
