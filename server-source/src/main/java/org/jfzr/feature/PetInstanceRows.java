@@ -4,8 +4,13 @@
  * 【修改指南】改列顺序时一起核对新/旧结构、换形默认值、原始形态和更新时间。 */
 package org.jfzr.feature;
 
+import static org.jfzr.economy.TradeModels.tableExists;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Optional;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
 
 final class PetInstanceRows {
@@ -32,6 +37,47 @@ final class PetInstanceRows {
         COALESCE(t.status_percentage, ?), MAX(p.updated_at, COALESCE(t.updated_at, p.updated_at))
         """ + extraColumn + " FROM p19_pet_instance p"
         + " LEFT JOIN p19_pet_transform_state t ON p.pet_serial = t.pet_serial";
+  }
+
+  static Optional<PetInstance> active(Connection db, long owner, int defaultPercentage)
+      throws SQLException {
+    String sql = select(tableExists(db, "p19_pet_transform_state"))
+        + " WHERE p.character_id = ? AND p.summoned = 1 LIMIT 1";
+    PetInstance pet;
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setInt(1, defaultPercentage);
+      query.setLong(2, owner);
+      pet = first(query);
+    }
+    return visible(db, owner, pet);
+  }
+
+  static Optional<PetInstance> owned(Connection db, long owner, long serial, int defaultPercentage)
+      throws SQLException {
+    String sql = select(tableExists(db, "p19_pet_transform_state"))
+        + " WHERE p.pet_serial = ? AND p.character_id = ? LIMIT 1";
+    PetInstance pet;
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setInt(1, defaultPercentage);
+      query.setLong(2, serial);
+      query.setLong(3, owner);
+      pet = first(query);
+    }
+    return visible(db, owner, pet);
+  }
+
+  private static PetInstance first(PreparedStatement query) throws SQLException {
+    try (ResultSet rows = query.executeQuery()) {
+      return rows.next() ? read(rows) : null;
+    }
+  }
+
+  private static Optional<PetInstance> visible(Connection db, long owner, PetInstance pet)
+      throws SQLException {
+    if (pet == null || !PetAndServantLifecycleService.isPetInventoryAliveInTx(db, owner, pet.petSerial())) {
+      return Optional.empty();
+    }
+    return Optional.of(pet);
   }
 
   static PetInstance read(ResultSet row) throws SQLException {

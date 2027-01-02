@@ -806,62 +806,7 @@ public final class PetAndServantLifecycleService {
 
   public static void ensureSchemaInTx(Connection connection) throws SQLException {
     Objects.requireNonNull(connection, "connection");
-    try (Statement st = connection.createStatement()) {
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS p19_pet_instance (
-            pet_serial INTEGER PRIMARY KEY,
-            character_id INTEGER NOT NULL,
-            pet_id TEXT NOT NULL,
-            level INTEGER NOT NULL,
-            exp INTEGER NOT NULL,
-            satiety INTEGER NOT NULL,
-            max_satiety INTEGER NOT NULL,
-            evolve_stage INTEGER NOT NULL,
-            summoned INTEGER NOT NULL DEFAULT 0,
-            shape_id TEXT NOT NULL DEFAULT '',
-            updated_at INTEGER NOT NULL
-          )
-          """);
-      st.execute(
-          """
-          CREATE INDEX IF NOT EXISTS idx_p19_pet_character_summoned
-            ON p19_pet_instance(character_id, summoned)
-          """);
-      st.execute(
-          """
-          CREATE UNIQUE INDEX IF NOT EXISTS uq_p19_pet_single_summoned
-            ON p19_pet_instance(character_id) WHERE summoned = 1
-          """);
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS p19_pet_transform_state (
-            pet_serial INTEGER PRIMARY KEY,
-            base_shape_id TEXT NOT NULL DEFAULT '',
-            talent_data TEXT NOT NULL DEFAULT '',
-            status_percentage INTEGER NOT NULL DEFAULT 100,
-            updated_at INTEGER NOT NULL
-          )
-          """);
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS p19_servant_ride_state (
-            character_id INTEGER PRIMARY KEY,
-            servant_id TEXT NOT NULL,
-            servant_serial INTEGER NOT NULL,
-            riding INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-          )
-          """);
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS p19_pet_inventory_link (
-            pet_serial INTEGER PRIMARY KEY,
-            character_id INTEGER NOT NULL,
-            created_at INTEGER NOT NULL
-          )
-          """);
-    }
+    PetLifecycleSchema.ensure(connection);
   }
 
   public static PetInstance hatchOrAdoptPetInTx(
@@ -1612,7 +1557,7 @@ public final class PetAndServantLifecycleService {
     if (characterId <= 0L || petSerial <= 0L || !tableExists(connection, TABLE_PET_INSTANCE)) {
       return Optional.empty();
     }
-    return findOwnedPet(connection, characterId, petSerial, TransformRules.DEFAULT_STATUS_PERCENTAGE);
+    return PetInstanceRows.owned(connection, characterId, petSerial, TransformRules.DEFAULT_STATUS_PERCENTAGE);
   }
 
   public static void registerPetInventoryLinkInTx(
@@ -1835,22 +1780,14 @@ public final class PetAndServantLifecycleService {
 
   public Optional<PetProjection> getActivePetProjection(long characterId) {
     requirePositive(characterId, "characterId");
-    try (Connection connection = db.open()) {
-      return withExpedition(connection, getActivePetInTx(connection, characterId));
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR, "Failed to query active pet projection for " + characterId, ex);
-    }
+    return read("Failed to query active pet projection for ", characterId,
+        connection -> withExpedition(connection, getActivePetInTx(connection, characterId)));
   }
 
   public List<PetInstance> listPets(long characterId) {
     requirePositive(characterId, "characterId");
-    try (Connection connection = db.open()) {
-      return listPetsInTx(connection, characterId);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR, "Failed to list pets for character " + characterId, ex);
-    }
+    return read("Failed to list pets for character ", characterId,
+        connection -> listPetsInTx(connection, characterId));
   }
 
   public List<PetInstance> listPetsInTx(Connection connection, long characterId)
@@ -1883,25 +1820,18 @@ public final class PetAndServantLifecycleService {
   public Optional<PetInstance> getPet(long characterId, long petSerial) {
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
-    try (Connection connection = db.open()) {
+    return read("Failed to query pet ", petSerial, connection -> {
       if (!tableExists(connection, TABLE_PET_INSTANCE)) {
         return Optional.empty();
       }
       return findOwnedPet(connection, characterId, petSerial);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR, "Failed to query pet " + petSerial, ex);
-    }
+    });
   }
 
   public Optional<PetInstance> getActivePet(long characterId) {
     requirePositive(characterId, "characterId");
-    try (Connection connection = db.open()) {
-      return getActivePetInTx(connection, characterId);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR, "Failed to query active pet for character " + characterId, ex);
-    }
+    return read("Failed to query active pet for character ", characterId,
+        connection -> getActivePetInTx(connection, characterId));
   }
 
   public Optional<PetInstance> getActivePetInTx(Connection connection, long characterId)
@@ -1911,23 +1841,7 @@ public final class PetAndServantLifecycleService {
     if (!tableExists(connection, TABLE_PET_INSTANCE)) {
       return Optional.empty();
     }
-    boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
-    String sql = PetInstanceRows.select(hasTransform)
-        + " WHERE p.character_id = ? AND p.summoned = 1 LIMIT 1";
-    PetInstance active = null;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setInt(1, rules.transformRules().defaultStatusPercentage());
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          active = PetInstanceRows.read(rs);
-        }
-      }
-    }
-    if (active == null || !isPetInventoryAliveInTx(connection, characterId, active.petSerial())) {
-      return Optional.empty();
-    }
-    return Optional.of(active);
+    return PetInstanceRows.active(connection, characterId, rules.transformRules().defaultStatusPercentage());
   }
 
   public List<Long> activePetSerials(long characterId) {
@@ -1950,12 +1864,8 @@ public final class PetAndServantLifecycleService {
   public Optional<PetProjection> queryPetProjection(long characterId, long petSerial) {
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
-    try (Connection connection = db.open()) {
-      return queryPetProjectionInTx(connection, characterId, petSerial);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR, "Failed to query pet projection " + petSerial, ex);
-    }
+    return read("Failed to query pet projection ", petSerial,
+        connection -> queryPetProjectionInTx(connection, characterId, petSerial));
   }
 
   public Optional<PetProjection> queryPetProjectionInTx(
@@ -1981,14 +1891,8 @@ public final class PetAndServantLifecycleService {
 
   public List<PetProjection> listPetProjections(long characterId) {
     requirePositive(characterId, "characterId");
-    try (Connection connection = db.open()) {
-      return listPetProjectionsInTx(connection, characterId);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR,
-          "Failed to list pet projections for character " + characterId,
-          ex);
-    }
+    return read("Failed to list pet projections for character ", characterId,
+        connection -> listPetProjectionsInTx(connection, characterId));
   }
 
   public List<PetProjection> listPetProjectionsInTx(Connection connection, long characterId)
@@ -2023,12 +1927,8 @@ public final class PetAndServantLifecycleService {
   public boolean canDispatchToExpedition(long characterId, long petSerial) {
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
-    try (Connection connection = db.open()) {
-      return canDispatchToExpeditionInTx(connection, characterId, petSerial);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR, "Failed to check expedition eligibility for pet " + petSerial, ex);
-    }
+    return read("Failed to check expedition eligibility for pet ", petSerial,
+        connection -> canDispatchToExpeditionInTx(connection, characterId, petSerial));
   }
 
   public boolean canDispatchToExpeditionInTx(
@@ -2148,14 +2048,8 @@ public final class PetAndServantLifecycleService {
 
   public Optional<ServantRideState> getServantRideState(long characterId) {
     requirePositive(characterId, "characterId");
-    try (Connection connection = db.open()) {
-      return getServantRideStateInTx(connection, characterId);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR,
-          "Failed to query servant ride state for character " + characterId,
-          ex);
-    }
+    return read("Failed to query servant ride state for character ", characterId,
+        connection -> getServantRideStateInTx(connection, characterId));
   }
 
   public Optional<ServantRideState> getServantRideStateInTx(
@@ -2170,14 +2064,8 @@ public final class PetAndServantLifecycleService {
 
   public MountStatus getMountStatus(long characterId, int townVehicleHash) {
     requirePositive(characterId, "characterId");
-    try (Connection connection = db.open()) {
-      return getMountStatusInTx(connection, characterId, townVehicleHash);
-    } catch (SQLException ex) {
-      throw new LifecycleException(
-          Reason.DATABASE_ERROR,
-          "Failed to query mount status for character " + characterId,
-          ex);
-    }
+    return read("Failed to query mount status for character ", characterId,
+        connection -> getMountStatusInTx(connection, characterId, townVehicleHash));
   }
 
   public MountStatus getMountStatusInTx(
@@ -2699,7 +2587,7 @@ public final class PetAndServantLifecycleService {
   private static PetInstance loadOwnedPetOrThrow(
       Connection connection, long characterId, long petSerial, int defaultStatusPct)
       throws SQLException {
-    return findOwnedPet(connection, characterId, petSerial, defaultStatusPct)
+    return PetInstanceRows.owned(connection, characterId, petSerial, defaultStatusPct)
         .orElseThrow(
             () ->
                 new LifecycleException(
@@ -2709,31 +2597,8 @@ public final class PetAndServantLifecycleService {
 
   private Optional<PetInstance> findOwnedPet(
       Connection connection, long characterId, long petSerial) throws SQLException {
-    return findOwnedPet(
+    return PetInstanceRows.owned(
         connection, characterId, petSerial, rules.transformRules().defaultStatusPercentage());
-  }
-
-  private static Optional<PetInstance> findOwnedPet(
-      Connection connection, long characterId, long petSerial, int defaultStatusPct)
-      throws SQLException {
-    boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
-    String sql = PetInstanceRows.select(hasTransform)
-        + " WHERE p.pet_serial = ? AND p.character_id = ? LIMIT 1";
-    PetInstance found = null;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setInt(1, defaultStatusPct);
-      ps.setLong(2, petSerial);
-      ps.setLong(3, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          found = PetInstanceRows.read(rs);
-        }
-      }
-    }
-    if (found == null || !isPetInventoryAliveInTx(connection, characterId, petSerial)) {
-      return Optional.empty();
-    }
-    return Optional.of(found);
   }
 
   private static String inventoryExpireClause(Connection connection) throws SQLException {
@@ -2769,6 +2634,14 @@ public final class PetAndServantLifecycleService {
   @FunctionalInterface
   private interface TxAction<T> {
     T run(Connection connection) throws SQLException;
+  }
+
+  private <T> T read(String failure, long id, TxAction<T> action) {
+    try (Connection connection = db.open()) {
+      return action.run(connection);
+    } catch (SQLException ex) {
+      throw new LifecycleException(Reason.DATABASE_ERROR, failure + id, ex);
+    }
   }
 
   private <T> T inWriteTxn(TxAction<T> action) {
