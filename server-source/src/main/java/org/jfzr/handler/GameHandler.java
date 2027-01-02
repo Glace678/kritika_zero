@@ -921,6 +921,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(session);
       return false;
     }
+    if (blockByCaptchaGate(session, packet, target)) {
+      return true;
+    }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
           "[Game] blocked pre-character packet route={} op={} session={} account={}",
@@ -962,6 +965,25 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       handleRouteFailure(session, packet, target, loadingOpen, failure);
       return false;
     }
+  }
+
+  private boolean blockByCaptchaGate(Session session, Packet packet, Target<GameHandler> target) {
+    var decision = org.jfzr.redteam.guards.L054_CaptchaGateGuard.evaluate(session, packet.opcode());
+    if (decision.allowed()) {
+      return false;
+    }
+    if (decision.reissueChallenge()) {
+      org.jfzr.feature.P12EventSessionService.issueCaptchaChallenge(this.ctx, session);
+    }
+    log.warn(
+        "[Game] blocked packet by captcha gate route={} op={} action={} reason={} account={} char={}",
+        target.name(),
+        packet.opcodeHex(),
+        decision.action(),
+        decision.reason(),
+        sessionAccount(session),
+        session.characterId());
+    return true;
   }
 
   private void handleRouteFailure(
@@ -1349,6 +1371,11 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         session,
         characterId,
         () -> Phase8GameplayRouter.clearAwakeningState(characterId));
+    runDisconnectCleanup(
+        "captcha_cache",
+        session,
+        characterId,
+        () -> org.jfzr.feature.P12EventSessionService.clearCaptchaState(characterId));
   }
 
   private static void runDisconnectCleanup(

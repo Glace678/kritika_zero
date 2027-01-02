@@ -105,7 +105,15 @@ final class P12SessionCaptchaStore {
         P12EventSessionService.OP_ISSUE_CAPTCHA, Map.of("Key", key));
   }
 
-  static void validate(
+  enum ValidationOutcome {
+    PASSED,
+    FAILED_MISMATCH,
+    FAILED_NO_CHALLENGE,
+    COOLDOWN_ACTIVE,
+    EXPIRED_ROTATED
+  }
+
+  static ValidationOutcome validate(
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -113,43 +121,43 @@ final class P12SessionCaptchaStore {
       Map<String, Object> overrides) {
     if (characterId <= 0) {
       fillReply(overrides, RESULT_INVALID, 0, 0, "");
-      return;
+      return ValidationOutcome.FAILED_NO_CHALLENGE;
     }
     ChallengeState state = CHALLENGES.get(characterId);
     if (state == null) {
       fillReply(overrides, RESULT_INVALID, 0, 0, "");
-      return;
+      return ValidationOutcome.FAILED_NO_CHALLENGE;
     }
     String submitted = normalizeKey(extractSubmittedAnswer(packet));
     long now = clockMs.getAsLong();
-    boolean passed;
+    ValidationOutcome outcome;
     synchronized (state) {
       if (state.expectedKey == null || state.expectedKey.isEmpty()) {
         fillReply(overrides, RESULT_INVALID, state.failCount, 0, "");
-        return;
+        return ValidationOutcome.FAILED_NO_CHALLENGE;
       }
       if (now < state.cooldownUntilMs) {
         int remainSec = (int) Math.max(1L, (state.cooldownUntilMs - now + 999L) / 1000L);
         fillReply(overrides, RESULT_COOLDOWN, state.failCount, remainSec, "");
-        return;
+        return ValidationOutcome.COOLDOWN_ACTIVE;
       }
       if (now > state.expiresAtMs) {
         String rotated = rotateKeyLocked(state, now);
         fillReply(overrides, RESULT_INVALID, state.failCount, 0, rotated);
-        passed = false;
+        outcome = ValidationOutcome.EXPIRED_ROTATED;
       } else if (!submitted.isEmpty() && constantTimeEquals(state.expectedKey, submitted)) {
         CHALLENGES.remove(characterId, state);
         state.expectedKey = "";
         state.failCount = 0;
         state.cooldownUntilMs = 0L;
         fillReply(overrides, RESULT_OK, 0, 0, "");
-        passed = true;
+        outcome = ValidationOutcome.PASSED;
       } else {
         handleMismatchLocked(state, now, overrides);
-        passed = false;
+        outcome = ValidationOutcome.FAILED_MISMATCH;
       }
     }
-    if (passed) {
+    if (outcome == ValidationOutcome.PASSED) {
       if (stateDao != null) {
         stateDao.putPreference(characterId, "captcha_validated", "true");
       }
@@ -157,6 +165,7 @@ final class P12SessionCaptchaStore {
     } else if (stateDao != null) {
       stateDao.putPreference(characterId, "captcha_validated", "false");
     }
+    return outcome;
   }
 
   private static void handleMismatchLocked(

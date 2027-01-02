@@ -25,6 +25,7 @@ import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
+import org.jfzr.redteam.guards.L054_CaptchaGateGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -156,6 +157,20 @@ public final class P12WaveRouter {
       return false;
     }
     int opcode = packet.opcode();
+    L054_CaptchaGateGuard.GateDecision captchaDecision =
+        L054_CaptchaGateGuard.evaluate(clientSession, opcode);
+    if (!captchaDecision.allowed()) {
+      if (captchaDecision.reissueChallenge()) {
+        P12EventSessionService.issueCaptchaChallenge(context, clientSession);
+      }
+      log.warn(
+          "[p12] blocked packet by captcha gate op=0x{} action={} reason={} char={}",
+          Integer.toHexString(opcode).toUpperCase(),
+          captchaDecision.action(),
+          captchaDecision.reason(),
+          clientSession.characterId());
+      return true;
+    }
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode) || routeSchema == null) {
       return false;

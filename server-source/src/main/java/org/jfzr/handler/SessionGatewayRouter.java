@@ -68,6 +68,7 @@ final class SessionGatewayRouter {
     clientSession.revoke();
     clientSession.secondPasswordAuthenticated(false);
     clientSession.switchPending(false);
+    org.jfzr.feature.P12EventSessionService.clearCaptchaState(clientSession.characterId());
     if (clientSession.account() != null && !clientSession.account().isEmpty()) {
       game.ctx.loginFrames().revokeSwitchTickets(clientSession.account());
     }
