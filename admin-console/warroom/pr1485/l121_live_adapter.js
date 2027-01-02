@@ -127,6 +127,82 @@ export function normalizeTelemetryRows(rows) {
   };
 }
 
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+
+function formatJavaInt(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') {
+    return null;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) {
+    return null;
+  }
+  return String(num);
+}
+
+// 基线对齐：server-source/.../AdminSupport.java:L30-L64 (c76e293b7)
+// 非有限值（NaN/Infinity）与非法类型返回 null，由调用方按 fail-closed 拦截。
+function formatJavaDouble(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') {
+    return null;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  if (Object.is(num, -0)) {
+    return '-0.0';
+  }
+  if (num === 0) {
+    return '0.0';
+  }
+  const abs = Math.abs(num);
+  if (abs >= 1e7 || abs < 1e-3) {
+    const [mantissa, exponent] = num.toExponential().split('e');
+    const fixedMantissa = mantissa.includes('.') ? mantissa : `${mantissa}.0`;
+    const fixedExp = exponent.startsWith('+') ? exponent.slice(1) : exponent;
+    return `${fixedMantissa}E${fixedExp}`;
+  }
+  return Number.isInteger(num) ? `${num}.0` : String(num);
+}
+
+function escapeJavaJsonString(value) {
+  if (value === null || value === undefined) {
+    return 'null';
+  }
+  const text = String(value);
+  let out = '"';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const code = text.charCodeAt(i);
+    if (ch === '"' || ch === '\\') {
+      out += `\\${ch}`;
+    } else if (code < 0x20 || ch === '<' || ch === '>' || ch === '&') {
+      out += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      out += ch;
+    }
+  }
+  return `${out}"`;
+}
+
+// 严格按 SessionObservations.java:L33-L42 9 键顺序与 AdminSupport.java:L30-L64 规则序列化。
+export function serializeSessionObservationJavaJson(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return null;
+  }
+  const id = formatJavaInt(entry.id);
+  const at = formatJavaInt(entry.at);
+  const owner = formatJavaInt(entry.owner);
+  const observed = formatJavaDouble(entry.observed);
+  const allowance = formatJavaDouble(entry.allowance);
+  const score = formatJavaDouble(entry.score);
+  if (id === null || at === null || owner === null || observed === null || allowance === null || score === null) {
+    return null;
+  }
+  return `{"id":${id},"at":${at},"owner":${owner},"category":${escapeJavaJsonString(entry.category)},"observed":${observed},"allowance":${allowance},"verdict":${escapeJavaJsonString(entry.verdict)},"score":${score},"previous":${escapeJavaJsonString(entry.previous)}}`;
+}
+
 function bytesToHex(buffer) {
   const bytes = new Uint8Array(buffer);
   let hex = '';
@@ -146,6 +222,33 @@ async function sha256Hex(text) {
   return bytesToHex(digest);
 }
 
+async function computeEvidenceDigestMatch(entry, expectedDigest) {
+  const javaCanonical = serializeSessionObservationJavaJson(entry);
+  if (javaCanonical === null) {
+    return { exactMatch: false, computedDigest: null };
+  }
+  const javaDigest = await sha256Hex(javaCanonical);
+  if (javaDigest === expectedDigest) {
+    return { exactMatch: true, computedDigest: javaDigest };
+  }
+  const jsCanonical = JSON.stringify({
+    id: entry.id,
+    at: entry.at,
+    owner: entry.owner,
+    category: entry.category,
+    observed: entry.observed,
+    allowance: entry.allowance,
+    verdict: entry.verdict,
+    score: entry.score,
+    previous: entry.previous,
+  });
+  const jsDigest = await sha256Hex(jsCanonical);
+  if (jsDigest === expectedDigest) {
+    return { exactMatch: true, computedDigest: jsDigest };
+  }
+  return { exactMatch: false, computedDigest: javaDigest };
+}
+
 export async function verifyEvidenceChain(entry, allEntries) {
   if (!entry) {
     return { status: 'EMPTY', verified: false, label: '未选中证据记录', computedDigest: null };
@@ -158,28 +261,41 @@ export async function verifyEvidenceChain(entry, allEntries) {
       computedDigest: null,
     };
   }
+  if (typeof entry.digest !== 'string' || !HEX_64_RE.test(entry.digest)) {
+    return {
+      status: 'DIGEST_INVALID',
+      verified: false,
+      label: '摘要缺失或格式非法（非 64 位 SHA-256 十六进制串，已阻断信任）',
+      computedDigest: null,
+    };
+  }
+  if (!globalThis.crypto || !globalThis.crypto.subtle || typeof TextEncoder === 'undefined') {
+    return {
+      status: 'CRYPTO_UNAVAILABLE',
+      verified: false,
+      label: '当前运行环境不支持 WebCrypto SHA-256（fail-closed 拒绝放行）',
+      computedDigest: null,
+    };
+  }
 
+  const expectedDigest = entry.digest.toLowerCase();
+  const { exactMatch, computedDigest } = await computeEvidenceDigestMatch(entry, expectedDigest);
+  if (!exactMatch) {
+    return {
+      status: 'TAMPERED_DIGEST',
+      verified: false,
+      label: '摘要校验失败（载荷或摘要疑似被篡改，已 fail-closed 拦截）',
+      computedDigest,
+    };
+  }
+
+  const prevLower = entry.previous.toLowerCase();
   const prevMatch = Array.isArray(allEntries)
-    ? allEntries.find(item => item && item.digest === entry.previous)
+    ? allEntries.find(item => item && typeof item.digest === 'string' && item.digest.toLowerCase() === prevLower)
     : null;
-  const isGenesis = /^0{64}$/.test(entry.previous);
-  const linkageOk = isGenesis || Boolean(prevMatch);
+  const linkageOk = /^0{64}$/.test(prevLower) || Boolean(prevMatch);
 
-  const canonical = JSON.stringify({
-    id: entry.id,
-    at: entry.at,
-    owner: entry.owner,
-    category: entry.category,
-    observed: entry.observed,
-    allowance: entry.allowance,
-    verdict: entry.verdict,
-    score: entry.score,
-    previous: entry.previous,
-  });
-  const computedDigest = await sha256Hex(canonical);
-  const exactMatch = Boolean(computedDigest && entry.digest && computedDigest === entry.digest);
-
-  if (exactMatch && linkageOk) {
+  if (linkageOk) {
     return {
       status: 'VERIFIED_SHA256',
       verified: true,
@@ -187,18 +303,10 @@ export async function verifyEvidenceChain(entry, allEntries) {
       computedDigest,
     };
   }
-  if (linkageOk) {
-    return {
-      status: 'LINK_VERIFIED',
-      verified: true,
-      label: '前序哈希链连续性一致（Java 浮点序列化差异，已附 WebCrypto 摘要）',
-      computedDigest,
-    };
-  }
   return {
     status: 'CHAIN_GAP',
     verified: false,
-    label: '窗口截断或链断裂（当前 100 条窗口内未命中前序摘要）',
+    label: '本条 SHA-256 合法但前序不在当前窗口内（窗口截断或链断裂）',
     computedDigest,
   };
 }

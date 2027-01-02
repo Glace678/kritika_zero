@@ -4,6 +4,7 @@
 // 【修改验证入口】在仓库根目录运行 node admin-console/warroom/test_warroom.mjs。
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ import {
   LiveReadOnlyAdapter,
   normalizeFairPlayRows,
   normalizeTelemetryRows,
+  serializeSessionObservationJavaJson,
   verifyEvidenceChain,
 } from './l121_live_adapter.js';
 import { MockFeedController } from './mock_feed.js';
@@ -202,8 +204,17 @@ function runIncrementalDomTest() {
   };
 }
 
+function sha256NodeHex(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 async function runFairPlayDualShapeTest() {
   const genesis = '0'.repeat(64);
+  const javaJson101 = `{"id":101,"at":1735580010,"owner":100401,"category":"CLOCK","observed":1.4,"allowance":1.05,"verdict":"OBSERVE","score":36.0,"previous":"${genesis}"}`;
+  const digest101 = sha256NodeHex(javaJson101);
+  const javaJson102 = `{"id":102,"at":1735580020,"owner":100401,"category":"SPEED","observed":22.5,"allowance":11.0,"verdict":"CORRECT","score":68.5,"previous":"${digest101}"}`;
+  const digest102 = sha256NodeHex(javaJson102);
+
   const sampleA = [
     {
       id: 102,
@@ -214,8 +225,8 @@ async function runFairPlayDualShapeTest() {
       allowance: 11.0,
       verdict: 'CORRECT',
       score: 68.5,
-      previous: 'a'.repeat(64),
-      digest: 'b'.repeat(64),
+      previous: digest101,
+      digest: digest102,
     },
     {
       id: 101,
@@ -227,7 +238,7 @@ async function runFairPlayDualShapeTest() {
       verdict: 'OBSERVE',
       score: 36.0,
       previous: genesis,
-      digest: 'a'.repeat(64),
+      digest: digest101,
     },
   ];
   const sampleB = [
@@ -246,6 +257,8 @@ async function runFairPlayDualShapeTest() {
   const normA = normalizeFairPlayRows(sampleA);
   const normB = normalizeFairPlayRows(sampleB);
 
+  assert.equal(serializeSessionObservationJavaJson(normA[1]), javaJson101);
+  assert.equal(serializeSessionObservationJavaJson(normA[0]), javaJson102);
   assert.equal(normA[0].chainContinuity, 'FULL_MEMORY_RING');
   assert.equal(normA[0].observed, 22.5);
   assert.equal(normA[0].allowance, 11.0);
@@ -258,6 +271,7 @@ async function runFairPlayDualShapeTest() {
   const verifyA = await verifyEvidenceChain(normA[0], normA);
   const verifyB = await verifyEvidenceChain(normB[0], normB);
   assert.equal(verifyA.verified, true);
+  assert.equal(verifyA.status, 'VERIFIED_SHA256');
   assert.equal(verifyB.verified, false);
   assert.equal(verifyB.status, 'PARTIAL_DB_FALLBACK');
 
@@ -265,6 +279,80 @@ async function runFairPlayDualShapeTest() {
     sampleAStatus: verifyA.status,
     sampleBContinuity: normB[0].chainContinuity,
     sampleBRestored: { observed: normB[0].observed, allowance: normB[0].allowance, hard: normB[0].hard },
+  };
+}
+
+async function runAntiTamperAndJavaCompatTest() {
+  const genesis = '0'.repeat(64);
+  const edgeRow = {
+    id: 201,
+    at: 1735581000,
+    owner: 100999,
+    category: 'A<B>&"\\C\n',
+    observed: 1e7,
+    allowance: 0,
+    verdict: 'AUTO_SUSPEND',
+    score: 100,
+    previous: genesis,
+    chainContinuity: 'FULL_MEMORY_RING',
+  };
+  const expectedEdgeJson = `{"id":201,"at":1735581000,"owner":100999,"category":"A\\u003cB\\u003e\\u0026\\"\\\\C\\u000a","observed":1.0E7,"allowance":0.0,"verdict":"AUTO_SUSPEND","score":100.0,"previous":"${genesis}"}`;
+  assert.equal(serializeSessionObservationJavaJson(edgeRow), expectedEdgeJson);
+  edgeRow.digest = sha256NodeHex(expectedEdgeJson);
+
+  const validEdge = await verifyEvidenceChain(edgeRow, [edgeRow]);
+  assert.equal(validEdge.verified, true);
+  assert.equal(validEdge.status, 'VERIFIED_SHA256');
+
+  const tamperedScore = await verifyEvidenceChain({ ...edgeRow, score: 999 }, [edgeRow]);
+  assert.equal(tamperedScore.verified, false);
+  assert.equal(tamperedScore.status, 'TAMPERED_DIGEST');
+
+  const tamperedVerdict = await verifyEvidenceChain({ ...edgeRow, verdict: 'PASS' }, [edgeRow]);
+  assert.equal(tamperedVerdict.verified, false);
+  assert.equal(tamperedVerdict.status, 'TAMPERED_DIGEST');
+
+  const tamperedOwner = await verifyEvidenceChain({ ...edgeRow, owner: 100001 }, [edgeRow]);
+  assert.equal(tamperedOwner.verified, false);
+  assert.equal(tamperedOwner.status, 'TAMPERED_DIGEST');
+
+  const invalidDigest = await verifyEvidenceChain({ ...edgeRow, digest: 'TAMPERED_NOT_SHA256' }, [edgeRow]);
+  assert.equal(invalidDigest.verified, false);
+  assert.equal(invalidDigest.status, 'DIGEST_INVALID');
+
+  const nullDigest = await verifyEvidenceChain({ ...edgeRow, digest: null }, [edgeRow]);
+  assert.equal(nullDigest.verified, false);
+  assert.equal(nullDigest.status, 'DIGEST_INVALID');
+
+  const nextRow = {
+    id: 202,
+    at: 1735581010,
+    owner: 100999,
+    category: 'SPEED',
+    observed: 1e-4,
+    allowance: 11,
+    verdict: 'CORRECT',
+    score: 60,
+    previous: edgeRow.digest,
+    chainContinuity: 'FULL_MEMORY_RING',
+  };
+  nextRow.digest = sha256NodeHex(serializeSessionObservationJavaJson(nextRow));
+  const chainTampered = await verifyEvidenceChain({ ...nextRow, score: 12 }, [nextRow, edgeRow]);
+  assert.equal(chainTampered.verified, false);
+  assert.equal(chainTampered.status, 'TAMPERED_DIGEST');
+
+  const chainGap = await verifyEvidenceChain(nextRow, [nextRow]);
+  assert.equal(chainGap.verified, false);
+  assert.equal(chainGap.status, 'CHAIN_GAP');
+
+  const nanScore = await verifyEvidenceChain({ ...edgeRow, score: Number.NaN }, [edgeRow]);
+  assert.equal(nanScore.verified, false);
+  assert.equal(nanScore.status, 'TAMPERED_DIGEST');
+
+  return {
+    javaEdgeStatus: validEdge.status,
+    tamperBlocked: true,
+    chainGapStatus: chainGap.status,
   };
 }
 
@@ -344,12 +432,18 @@ async function runAdapterDegradationAndTelemetryTest() {
   };
 }
 
-function runMockAndTopologySmokeTest() {
+async function runMockAndTopologySmokeTest() {
   const feed = new MockFeedController({ seed: 12345 });
   const snap = feed.snapshot();
   assert.ok(snap.fairplay.length >= 18);
   assert.ok(snap.topology.nodes.length >= 8);
   assert.equal(snap.telemetry.fairplayLatencyP99Ms, null);
+
+  for (const alert of snap.fairplay) {
+    const verified = await verifyEvidenceChain(alert, snap.fairplay);
+    assert.equal(verified.verified, true, `Mock alert #${alert.id} 应通过真实 SHA-256 验真`);
+    assert.equal(verified.status, 'VERIFIED_SHA256');
+  }
 
   const stage = createStubElement('div');
   const prevDoc = globalThis.document;
@@ -363,21 +457,23 @@ function runMockAndTopologySmokeTest() {
   } finally {
     globalThis.document = prevDoc;
   }
-  return { mockAlerts: snap.fairplay.length, topoNodes: snap.topology.nodes.length };
+  return { mockAlerts: snap.fairplay.length, mockAllVerified: true, topoNodes: snap.topology.nodes.length };
 }
 
 async function main() {
   const security = runStaticSecurityGate();
   const dom = runIncrementalDomTest();
   const dualShape = await runFairPlayDualShapeTest();
+  const antiTamper = await runAntiTamperAndJavaCompatTest();
   const adapter = await runAdapterDegradationAndTelemetryTest();
-  const smoke = runMockAndTopologySmokeTest();
+  const smoke = await runMockAndTopologySmokeTest();
 
   const summary = {
     status: 'PASS',
     security,
     dom,
     dualShape,
+    antiTamper,
     adapter,
     smoke,
   };
