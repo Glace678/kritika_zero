@@ -8,6 +8,7 @@ package org.jfzr.expansion.l019;
 import java.text.Normalizer;
 import java.util.List;
 import java.util.Locale;
+import org.jfzr.util.TextSanitizer;
 
 /**
  * Stateless text sanitizer for player megaphone messages, player event notices, and GM/system
@@ -15,6 +16,9 @@ import java.util.Locale;
  */
 public final class BroadcastTextSanitizer {
   public static final int MAX_SENDER_NAME_CODE_POINTS = 32;
+  public static final int MAX_UTF8_BYTES_PER_CODE_POINT = 4;
+  public static final int MAX_SENDER_NAME_UTF8_BYTES =
+      MAX_SENDER_NAME_CODE_POINTS * MAX_UTF8_BYTES_PER_CODE_POINT;
   public static final int DEFAULT_PLAYER_MAX_CODE_POINTS = 120;
   public static final int DEFAULT_SYSTEM_MAX_CODE_POINTS = 240;
   private static final int MIN_RAW_LENGTH_CAP = 480;
@@ -51,11 +55,9 @@ public final class BroadcastTextSanitizer {
     if (stripped.isEmpty()) {
       return fallbackPlayerName(characterId);
     }
-    String escaped = escapeRichText(stripped);
-    if (isReservedSenderTitle(stripped)) {
-      return "Player:" + escaped;
-    }
-    return escaped;
+    String prefix = isReservedSenderTitle(stripped) ? "Player:" : "";
+    String bounded = escapeWithinUtf8Limit(prefix, stripped, MAX_SENDER_NAME_UTF8_BYTES);
+    return bounded.isEmpty() ? fallbackPlayerName(characterId) : bounded;
   }
 
   public static String sanitizeSystemLabel(String rawLabel) {
@@ -67,7 +69,8 @@ public final class BroadcastTextSanitizer {
     if (stripped.isEmpty()) {
       return "SYSTEM";
     }
-    return escapeRichText(stripped);
+    String bounded = escapeWithinUtf8Limit("", stripped, MAX_SENDER_NAME_UTF8_BYTES);
+    return bounded.isEmpty() ? "SYSTEM" : bounded;
   }
 
   public static String sanitizePlayerBody(String rawText, int maxCodePoints) {
@@ -75,12 +78,20 @@ public final class BroadcastTextSanitizer {
     if (hasForgedSystemPrefix(validated)) {
       throw new IllegalArgumentException("Forged system notice prefix is not allowed");
     }
-    return escapeRichText(validated);
+    return escapeAndVerifyUtf8Limit(validated, maxCodePoints);
   }
 
   public static String sanitizeSystemNotice(String rawText, int maxCodePoints) {
     String validated = validateBodyInput(rawText, maxCodePoints);
-    return escapeRichText(validated);
+    return escapeAndVerifyUtf8Limit(validated, maxCodePoints);
+  }
+
+  public static int maxUtf8BytesForCodePoints(int maxCodePoints) {
+    if (maxCodePoints <= 0) {
+      throw new IllegalArgumentException("maxCodePoints must be positive");
+    }
+    long limit = (long) maxCodePoints * MAX_UTF8_BYTES_PER_CODE_POINT;
+    return (int) Math.min(Integer.MAX_VALUE, limit);
   }
 
   public static String sanitizeByOrigin(Origin origin, String rawText, int maxCodePoints) {
@@ -106,19 +117,11 @@ public final class BroadcastTextSanitizer {
   }
 
   public static boolean isDisallowedCodePoint(int cp) {
-    int type = Character.getType(cp);
-    return Character.isISOControl(cp)
-        || type == Character.FORMAT
-        || type == Character.SURROGATE
-        || cp == 0x2028
-        || cp == 0x2029;
+    return TextSanitizer.isDisallowedCodePoint(cp);
   }
 
   public static boolean hasDisallowedCodePoint(String value) {
-    if (value == null || value.isEmpty()) {
-      return false;
-    }
-    return value.codePoints().anyMatch(BroadcastTextSanitizer::isDisallowedCodePoint);
+    return TextSanitizer.hasDisallowedCodePoint(value);
   }
 
   public static boolean isReservedSenderTitle(String value) {
@@ -176,6 +179,45 @@ public final class BroadcastTextSanitizer {
     long scaled = (long) maxCodePoints * 4L;
     long bounded = Math.max(MIN_RAW_LENGTH_CAP, scaled);
     return (int) Math.min(Integer.MAX_VALUE, bounded);
+  }
+
+  private static String escapeAndVerifyUtf8Limit(String validated, int maxCodePoints) {
+    String escaped = escapeRichText(validated);
+    int maxUtf8Bytes = maxUtf8BytesForCodePoints(maxCodePoints);
+    if (TextSanitizer.utf8Length(escaped) > maxUtf8Bytes) {
+      throw new IllegalArgumentException(
+          "Escaped broadcast text exceeds UTF-8 byte limit: " + maxUtf8Bytes);
+    }
+    return escaped;
+  }
+
+  private static String escapeWithinUtf8Limit(String prefix, String value, int maxUtf8Bytes) {
+    StringBuilder out = new StringBuilder(Math.min(maxUtf8Bytes, value.length() * 2 + prefix.length()));
+    out.append(prefix);
+    int utf8Bytes = TextSanitizer.utf8Length(prefix);
+    for (int i = 0; i < value.length(); ) {
+      int cp = value.codePointAt(i);
+      i += Character.charCount(cp);
+      String piece = escapeCodePoint(cp);
+      int pieceBytes = TextSanitizer.utf8Length(piece);
+      if (utf8Bytes + pieceBytes > maxUtf8Bytes) {
+        break;
+      }
+      out.append(piece);
+      utf8Bytes += pieceBytes;
+    }
+    return out.toString().strip();
+  }
+
+  private static String escapeCodePoint(int cp) {
+    return switch (cp) {
+      case '&' -> "&amp;";
+      case '<' -> "&lt;";
+      case '>' -> "&gt;";
+      case '[' -> "&#91;";
+      case ']' -> "&#93;";
+      default -> new String(Character.toChars(cp));
+    };
   }
 
   private static String fallbackPlayerName(int characterId) {

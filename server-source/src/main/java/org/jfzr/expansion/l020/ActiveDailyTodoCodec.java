@@ -6,7 +6,6 @@
 
 package org.jfzr.expansion.l020;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -20,6 +19,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.util.TextSanitizer;
 
 /** Wire codec for 0x0E58 (3672) DailyTodoSystem::ActiveDailyTodoChanged. */
 public final class ActiveDailyTodoCodec {
@@ -215,6 +215,6 @@ public final class ActiveDailyTodoCodec {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       throw new IllegalArgumentException("Unterminated wstring in 0x0E58");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    return TextSanitizer.decodeStrictUtf16Le(raw, 0, raw.length - 2);
   }
 }

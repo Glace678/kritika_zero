@@ -5,6 +5,8 @@
 
 package org.jfzr.expansion.l014;
 
+import org.jfzr.util.TextSanitizer;
+
 /** Strict whitelist input sanitizer for L014 petitions and player reports. */
 public final class L014InputSanitizer_PR986 {
   public static final int MAX_TITLE_LENGTH = 128;
@@ -13,6 +15,7 @@ public final class L014InputSanitizer_PR986 {
   public static final int MAX_REASON_LENGTH = 512;
   public static final int MAX_RESOLUTION_LENGTH = 500;
   public static final int MAX_CONSECUTIVE_NEWLINES = 2;
+  private static final int MAX_UTF8_BYTES_PER_UNIT = 3;
 
   private L014InputSanitizer_PR986() {}
 
@@ -35,32 +38,12 @@ public final class L014InputSanitizer_PR986 {
   }
 
   private static void validateCodePoint(int cp, String fieldName, boolean allowNewline) {
-    if (cp == '\0') {
-      throw new IllegalArgumentException(fieldName + " contains NUL byte");
+    if (allowNewline && (cp == '\n' || cp == '\r')) {
+      return;
     }
-    if (isBidiControl(cp)) {
-      throw new IllegalArgumentException(fieldName + " contains Unicode Bidi control");
+    if (TextSanitizer.isDisallowedCodePoint(cp)) {
+      throw new IllegalArgumentException(fieldName + " contains disallowed code point");
     }
-    if (!allowNewline && isLineBreak(cp)) {
-      throw new IllegalArgumentException(fieldName + " must not contain line breaks");
-    }
-    if (Character.isISOControl(cp) && (!allowNewline || (cp != '\n' && cp != '\r'))) {
-      throw new IllegalArgumentException(fieldName + " contains disallowed ISO control char");
-    }
-  }
-
-  private static boolean isBidiControl(int cp) {
-    if (cp >= 0x202A && cp <= 0x202E) {
-      return true;
-    }
-    if (cp >= 0x2066 && cp <= 0x2069) {
-      return true;
-    }
-    return cp == 0x200E || cp == 0x200F || cp == 0x061C;
-  }
-
-  private static boolean isLineBreak(int cp) {
-    return cp == '\r' || cp == '\n' || cp == 0x0085 || cp == 0x2028 || cp == 0x2029;
   }
 
   public static String sanitizeTitle(String title) {
@@ -99,6 +82,7 @@ public final class L014InputSanitizer_PR986 {
     if (escaped.length() > maxLength) {
       throw new IllegalArgumentException(fieldName + " exceeds escaped max length " + maxLength);
     }
+    requireUtf8ByteBound(escaped, fieldName, maxLength);
     return escaped;
   }
 
@@ -115,7 +99,15 @@ public final class L014InputSanitizer_PR986 {
     if (escaped.length() > maxLength) {
       throw new IllegalArgumentException(fieldName + " exceeds escaped max length " + maxLength);
     }
+    requireUtf8ByteBound(escaped, fieldName, maxLength);
     return escaped;
+  }
+
+  private static void requireUtf8ByteBound(String value, String fieldName, int maxLength) {
+    int maxBytes = (int) Math.min(Integer.MAX_VALUE, (long) maxLength * MAX_UTF8_BYTES_PER_UNIT);
+    if (TextSanitizer.utf8Length(value) > maxBytes) {
+      throw new IllegalArgumentException(fieldName + " exceeds max UTF-8 bytes " + maxBytes);
+    }
   }
 
   /** Normalizes CRLF/CR to LF and caps consecutive newlines to MAX_CONSECUTIVE_NEWLINES. */

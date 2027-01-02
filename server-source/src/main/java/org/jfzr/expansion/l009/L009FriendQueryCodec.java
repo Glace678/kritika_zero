@@ -6,7 +6,6 @@
 
 package org.jfzr.expansion.l009;
 
-import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -23,6 +22,7 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.social.community.FriendQueries.BlockingRecord;
 import org.jfzr.social.community.FriendQueries.FriendApplyRecord;
+import org.jfzr.util.TextSanitizer;
 import org.jfzr.social.community.FriendQueries.FriendRecord;
 
 /**
@@ -278,7 +278,7 @@ public final class L009FriendQueryCodec {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       throw new IllegalArgumentException("Unterminated wide string");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    return TextSanitizer.decodeStrictUtf16Le(raw, 0, raw.length - 2);
   }
 
   private static void writeArrayContainer(

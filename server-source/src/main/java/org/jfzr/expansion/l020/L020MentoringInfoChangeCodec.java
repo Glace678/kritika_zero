@@ -6,12 +6,12 @@
 
 package org.jfzr.expansion.l020;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.util.TextSanitizer;
 
 public final class L020MentoringInfoChangeCodec {
   public static final int OP_S2C_CHANGE_FRIEND_INFO = 0x11B4; // 4532
@@ -69,7 +69,7 @@ public final class L020MentoringInfoChangeCodec {
     if (raw[byteLength - 2] != 0 || raw[byteLength - 1] != 0) {
       throw new IllegalArgumentException("MentoringInfoChange wstring missing NUL terminator");
     }
-    String value = new String(raw, 0, byteLength - 2, StandardCharsets.UTF_16LE);
+    String value = TextSanitizer.decodeStrictUtf16Le(raw, 0, byteLength - 2);
     return new MentoringInfoChangeFrame(type, value);
   }
 
