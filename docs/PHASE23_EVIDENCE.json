@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP101",
+  "checkpoint": "CP102",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T17:01:26.532744+00:00",
+  "utc": "2027-01-02T17:22:07.042567+00:00",
   "parents": {
-    "kritika_zero": "1a78b406b5936fc678be73b5f45bb22741920244",
-    "kritika123": "63796928fc738bf369a90d6cd0b19657be473fec"
+    "kritika_zero": "5ea9e99935525ae141e76468929a5671ac460586",
+    "kritika123": "9b2c0af8d718955ee1dddcbf3544a88159b14067"
   },
   "previous_index": {
-    "server_commit": "1a78b406b5936fc678be73b5f45bb22741920244",
+    "server_commit": "5ea9e99935525ae141e76468929a5671ac460586",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "14add90551557be8ccaa2565a2561b435ab5d551ca59de145ec373d57d57651a"
+    "sha256": "e9f65b8b0a8400d2605b14d7a6489ec87921f23adc3368408e975d02e271c5d2"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,12 +19,12 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Original arena ranking and tournament state, native software plates operator entry, retained primary and missing historical evidence. No change to main, user assets, permissions or original executables.",
+  "scope": "Test of ordinary paid guild ownership and legitimate eligibility, unified software optics operator and six natural ten-session arms with one incomplete post-GC diagnostic and exact original receipt preserved. No change to main, user assets, permissions or original executables.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP101 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP102 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "1a78b406b5936fc678be73b5f45bb22741920244",
+      "source_tree": "5ea9e99935525ae141e76468929a5671ac460586",
       "groups": {
         "main": {
           "files": 1993,
@@ -42,94 +42,108 @@
         }
       }
     },
-    "change_since_frozen_CP100": {
+    "change_since_frozen_CP101": {
       "main": 0,
       "test": 0
     },
-    "PvP_tournament_and_rank_policy": {
+    "PvP_tournament_qualified_guild_progression": {
       "status": "not selected",
       "gate_complete": false,
       "decision": {
-        "accepted": false,
         "files": {},
-        "scope": "Public type descriptors, private complete 1997-source jar; correct existing character/membership/paid guild in owned test. Baseline bracket still returns Result=1/room=0; not promoted, M06 not passed. Further check legitimate configured competition/eligibility only.",
-        "aggregate": {
-          "baseline_positive_exit": 1,
-          "failure_sha": "065ffc9334ab6be627ed96eaf5523f0865451341e2905987bae5174361275484",
-          "stage_at_refusal": "normal authorized setup not yet demonstrated; neither band-aid nor bypass",
-          "passed_rank_vectors": 69638,
-          "stock_jar": "bb62a7323b86e7a9dc6177e5828eb18d00e73610525566e957117d6430d757f3"
-        },
-        "utc": "2027-01-02T17:01:19.804942+00:00"
+        "accepted": false,
+        "scope": "Same privately built tournament/refactor plus corrected legitimate eligibility. At real stock rules 70 daily ordinary fatigue, 1 guild XP per fatigue, rank 2 at 22500 and rank 3 at 76500, exercise real business debits across deterministic simulated business dates, actual SQLite XP/level triggers, then the tournament siege entry. Self-contained test XML with the same scope rates; first guild creation 17/100 is separate owned fixture. No membership/XP/level direct grants, no lowered eligibility or network/authentication claims.",
+        "reason": "RuntimeError('M12 owner stopped; observe before doing work')"
       },
       "matrix.json": {
         "complete": false,
-        "accepted": null,
-        "scope": "Separate tournament entry, bracket transitions and team rating transaction bodies; reuse a single rank-boundary mapping without changing prize schedules, public API or outcomes. No authentication or gameplay changes."
-      },
-      "build.json": {
-        "normal_build": "BUILD OK: 1997 sources, 5768 classes"
-      },
-      "production-plan.json": {
-        "scope": "Separate tournament entry, bracket transitions and team rating transaction bodies; reuse a single rank-boundary mapping without changing prize schedules, public API or outcomes. No authentication or gameplay changes."
+        "accepted": false,
+        "scope": "Same privately built tournament/refactor plus corrected legitimate eligibility. At real stock rules 70 daily ordinary fatigue, 1 guild XP per fatigue, rank 2 at 22500 and rank 3 at 76500, exercise real business debits across deterministic simulated business dates, actual SQLite XP/level triggers, then the tournament siege entry. Self-contained test XML with the same scope rates; first guild creation 17/100 is separate owned fixture. No membership/XP/level direct grants, no lowered eligibility or network/authentication claims."
       }
     },
-    "Windows_owned_optical_entry": {
+    "Unified_owned_optical_operator": {
       "status": "selected",
       "gate_complete": false,
       "decision": {
-        "files": {
-          "tools/zenith_optics_temporal.py": "35cc6e4c876afccbe4b6158015ad1dff528d7f4c92ff5de4b3a703ebcff48673"
-        },
         "accepted": true,
-        "scope": "Fix actual Windows CLI import, CPU affinity and peak RSS; keep full authorized face input mandatory by default. Optional explicit plates-only uses exact existing native software EGL draw, 3 preexisting cases and independent 5e-6 optical error, disocclusion and camera-cut controls. No commercial face bytes or screenshots, no claim of full facial capture.",
-        "aggregate": {
-          "real_windows_successes": 3,
-          "baseline_import_failures": 3,
-          "full_face_ran": false,
-          "reason_no_full_face": "No supplied authorized complete facial mesh/clip/selection triple; no search for third-party assets."
+        "files": {
+          "tools/kritika_ctl.py": "c6f0729e922e7c20a63113e5aeeedeac35578edca3699de4703347b45b661625",
+          "tools/zenith_optics_temporal.py": "b66b1368fcc345eb491b2a411b4f830ffd156aef63fa88c9e9f51660b9919119"
         },
-        "normal_live": {
-          "renderer": "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11-10.0.22621.6931)",
-          "rss_peak_bytes": 58257408,
-          "cpu": 0,
-          "errors": [
-            5.960464477539063e-08,
-            5.960464477539063e-08,
-            0.0
-          ],
-          "ghosts": [
-            0.0,
-            0.08568120002746582,
-            0.0
-          ],
-          "history_max": [
-            0.8999999761581421,
-            0.8999999761581421,
-            0.0
-          ],
-          "timer_sample_counts": [
-            30,
-            30,
-            30
-          ],
-          "face": null
+        "scope": "Route the existing owned optical program into the unified workshop as render-optics without copying its arguments or exposing its affinity/software-GL environment to the long-running caller. Both entrypoints retain real C++/GLES execution or checked failure. Move heavy scientific imports from parser/help into the commands using them.",
+        "aggregate": {
+          "old_unified_rejected": 3,
+          "new_native_unified": 3,
+          "live_new_run": 1,
+          "standalone_reference": {
+            "renderer": "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11-10.0.22621.6931)",
+            "errors": [
+              5.960464477539063e-08,
+              5.960464477539063e-08,
+              0.0
+            ],
+            "ghosts": [
+              0.0,
+              0.08568120002746582,
+              0.0
+            ],
+            "history_max": [
+              0.8999999761581421,
+              0.8999999761581421,
+              0.0
+            ],
+            "timer_sample_counts": [
+              30,
+              30,
+              30
+            ],
+            "face": null
+          },
+          "root_eight_commands_preserved": true,
+          "direct_with_no_site_help_fixed": true,
+          "caller_affinity_env_path_unchanged": true,
+          "four_negative_cli_controls_exit2": true,
+          "full_face_and_original_game": false
         }
       },
       "matrix.json": {
         "complete": true,
         "accepted": true,
-        "reason": "Existing Windows import failed; new CLI passed native controls without reducing full-mode input requirements.",
-        "scope": "Fix actual Windows CLI import, CPU affinity and peak RSS; keep full authorized face input mandatory by default. Optional explicit plates-only uses exact existing native software EGL draw, 3 preexisting cases and independent 5e-6 optical error, disocclusion and camera-cut controls. No commercial face bytes or screenshots, no claim of full facial capture.",
+        "scope": "Route the existing owned optical program into the unified workshop as render-optics without copying its arguments or exposing its affinity/software-GL environment to the long-running caller. Both entrypoints retain real C++/GLES execution or checked failure. Move heavy scientific imports from parser/help into the commands using them.",
         "aggregate": {
-          "real_windows_successes": 3,
-          "baseline_import_failures": 3,
-          "full_face_ran": false,
-          "reason_no_full_face": "No supplied authorized complete facial mesh/clip/selection triple; no search for third-party assets."
+          "old_unified_rejected": 3,
+          "new_native_unified": 3,
+          "live_new_run": 1,
+          "standalone_reference": {
+            "renderer": "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11-10.0.22621.6931)",
+            "errors": [
+              5.960464477539063e-08,
+              5.960464477539063e-08,
+              0.0
+            ],
+            "ghosts": [
+              0.0,
+              0.08568120002746582,
+              0.0
+            ],
+            "history_max": [
+              0.8999999761581421,
+              0.8999999761581421,
+              0.0
+            ],
+            "timer_sample_counts": [
+              30,
+              30,
+              30
+            ],
+            "face": null
+          },
+          "root_eight_commands_preserved": true,
+          "direct_with_no_site_help_fixed": true,
+          "caller_affinity_env_path_unchanged": true,
+          "four_negative_cli_controls_exit2": true,
+          "full_face_and_original_game": false
         }
-      },
-      "production-plan.json": {
-        "scope": "Fix actual Windows CLI import, CPU affinity and peak RSS; keep full authorized face input mandatory by default. Optional explicit plates-only uses exact existing native software EGL draw, 3 preexisting cases and independent 5e-6 optical error, disocclusion and camera-cut controls. No commercial face bytes or screenshots, no claim of full facial capture."
       }
     },
     "M12_new_ordinary_six_arm": {
@@ -284,17 +298,98 @@
           "pair": 3,
           "side": "B",
           "begin": "2027-01-02T16:54:42.918095+00:00",
+          "end": "2027-01-02T17:19:04.168314+00:00",
           "empty_summary": {
             "natural_seconds": 331.0,
             "observed_rounds": 34,
             "last_180s_median_MiB": 125.70703125,
             "last_180s_max_MiB": 206.8125,
             "all_steady_le_180_MiB": false
-          }
+          },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 141.75390625,
+            "last_180s_max_MiB": 171.05078125,
+            "all_steady_le_180_MiB": true
+          },
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "unique_selected_by_server_log": 10
         }
       ],
       "formal_M12": false,
-      "reason": "Frozen CP092 vs compatible main, natural 331s RSS and diagnostically separate jcmd. Any natural peak over 180MiB is a fail."
+      "reason": "Original six natural empty/ten windows complete; all candidate empty peaks failed 180 MiB. Last arm only two of three subsequent diagnostics; third was not run. Source retained; no license/ticket changed or original receipt reconstructed.",
+      "original_controller_complete": false,
+      "all_natural_arms_completed": 6,
+      "all_diagnostics_completed": 5,
+      "source_sha": "370b0d5093cafaa964a3dba72f7670b2f3bbbe91f8e1a254dd137453ed928511",
+      "post_hoc_sixth_database_rows": 10,
+      "old_gen_slope": null,
+      "summary": {
+        "empty": {
+          "A": {
+            "per_pair_steady_median_MiB": [
+              125.69140625,
+              124.1640625,
+              125.82421875
+            ],
+            "per_pair_steady_peak_MiB": [
+              208.15234375,
+              203.96484375,
+              206.81640625
+            ],
+            "median_of_medians_MiB": 125.69140625,
+            "windows_above_peak_limit": 3
+          },
+          "B": {
+            "per_pair_steady_median_MiB": [
+              129.22265625,
+              143.3828125,
+              125.70703125
+            ],
+            "per_pair_steady_peak_MiB": [
+              216.17578125,
+              235.54296875,
+              206.8125
+            ],
+            "median_of_medians_MiB": 129.22265625,
+            "windows_above_peak_limit": 3
+          },
+          "relative_candidate_median_change_percent": 2.80946017341579
+        },
+        "ten": {
+          "A": {
+            "per_pair_steady_median_MiB": [
+              88.6171875,
+              104.484375,
+              87.1171875
+            ],
+            "per_pair_steady_peak_MiB": [
+              163.2421875,
+              177.98046875,
+              161.9375
+            ],
+            "median_of_medians_MiB": 88.6171875,
+            "windows_above_peak_limit": 0
+          },
+          "B": {
+            "per_pair_steady_median_MiB": [
+              119.1875,
+              152.1015625,
+              141.75390625
+            ],
+            "per_pair_steady_peak_MiB": [
+              170.33203125,
+              166.625,
+              171.05078125
+            ],
+            "median_of_medians_MiB": 141.75390625,
+            "windows_above_peak_limit": 0
+          },
+          "relative_candidate_median_change_percent": 59.9620911575421
+        }
+      }
     },
     "M12_existing_six_arm": {
       "medians_MiB": {
@@ -325,21 +420,21 @@
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "1a78b406b5936fc678be73b5f45bb22741920244",
+          "sha": "5ea9e99935525ae141e76468929a5671ac460586",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP100.bundle",
-          "bundle_sha256": "89d62ca9cf3448c04b548fceead7799355cef0f82fe71f0397fe25ff0fa6baa0",
-          "remote_readback_at": "2027-01-02T16:36:43.688822+00:00"
+          "bundle": "kritika_zero-CP101.bundle",
+          "bundle_sha256": "34f94d8a45c0d87c54509dad22376f1fe9f84de57d6cd1175581d6146cce7ea5",
+          "remote_readback_at": "2027-01-02T17:02:06.310518+00:00"
         },
         "kritika123": {
-          "sha": "63796928fc738bf369a90d6cd0b19657be473fec",
+          "sha": "9b2c0af8d718955ee1dddcbf3544a88159b14067",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP100.bundle",
-          "bundle_sha256": "42a685e5df80465ea8da14619da56a7fc11eb9cde0f98fd2951f6fd4e66fbdf6",
-          "remote_readback_at": "2027-01-02T16:36:52.435357+00:00"
+          "bundle": "kritika123-CP101.bundle",
+          "bundle_sha256": "4b084dad0ec46017f8eff784d411ea1ad521c4389a82ee3daf3ae3dc214109dd",
+          "remote_readback_at": "2027-01-02T17:01:43.823213+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP101\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP102\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -415,225 +510,209 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP100"
+      "last_fully_verified_parent_checkpoint": "CP101"
     }
   },
   "receipts": {
-    "checkpoints/CP100/kritika123-exact-status.json": {
+    "checkpoints/CP101/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "0494dbe43525c3cc6160354ae20896dded1300d36bcf836ec72d786c741392d8"
+      "sha256": "ee08df6a4b6b8d15661e7913312bb6b7007f77f16040fc8784e43323c97d3452"
     },
-    "checkpoints/CP100/kritika_zero-exact-status.json": {
+    "checkpoints/CP101/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "4fde2989318290df75565e4781773abf0b3ec887782e914d88ddd9a638db26da"
+      "sha256": "c925c28565505a071eb00c322ed985c1de555314f7495b2184261b8281d2ac10"
     },
-    "cp100-second-m12-pair.json": {
-      "bytes": 50906,
-      "sha256": "1954a643be78ad837d98c40d25e80c06fde861b22783c89ba89d1a4f6c101668"
-    },
-    "cp101-freeze-inputs.json": {
-      "bytes": 12215,
-      "sha256": "7e30ed37a8501d3b4b6ba508ad3bd857f0b5e4699154e15f943845748a3ec444"
-    },
-    "cp101-owned-optics-cli/1A.log": {
-      "bytes": 225,
-      "sha256": "0f8799a98a5ea9f88793d75ef5da71a59b558ae9b4837156d6b8aea704ee7480"
-    },
-    "cp101-owned-optics-cli/1B-receipt.json": {
-      "bytes": 3156,
-      "sha256": "d34506443717249afde463167902d5c017fff2180d63c3e74b30fca05c3786c0"
-    },
-    "cp101-owned-optics-cli/1B.log": {
-      "bytes": 39,
-      "sha256": "6de283a789e98c776167bc9b24871d5aa5b55151c511811d404787011e9fc3a4"
-    },
-    "cp101-owned-optics-cli/2A.log": {
-      "bytes": 225,
-      "sha256": "0f8799a98a5ea9f88793d75ef5da71a59b558ae9b4837156d6b8aea704ee7480"
-    },
-    "cp101-owned-optics-cli/2B-receipt.json": {
-      "bytes": 3157,
-      "sha256": "5b1b3988b6f5ae534a8822d9992dc460df9263960c036523a089147b429d77e4"
-    },
-    "cp101-owned-optics-cli/2B.log": {
-      "bytes": 39,
-      "sha256": "239b6924acb31bb9cf4f694122db67df749654e6e947095fc04265868aa4d24a"
-    },
-    "cp101-owned-optics-cli/3A.log": {
-      "bytes": 225,
-      "sha256": "0f8799a98a5ea9f88793d75ef5da71a59b558ae9b4837156d6b8aea704ee7480"
-    },
-    "cp101-owned-optics-cli/3B-receipt.json": {
-      "bytes": 3158,
-      "sha256": "f1185e1c3ff338389682f639c13a63cb457952d59312ce2f5e7aba5767a9cb2c"
-    },
-    "cp101-owned-optics-cli/3B.log": {
-      "bytes": 39,
-      "sha256": "af31aadd4f64cf500f7650556280e115a1e6a0349ffdbb0302fea35355af5c55"
-    },
-    "cp101-owned-optics-cli/conflict.log": {
-      "bytes": 284,
-      "sha256": "98198ca70c74d6896ba2309cd74bebaad7be8c1f57ec69845217dae37820c416"
-    },
-    "cp101-owned-optics-cli/decision.json": {
-      "bytes": 1335,
-      "sha256": "78f652b48762b49b4229ce1e6a0b4d69eefa067928afcab779208dd7eedb89ac"
-    },
-    "cp101-owned-optics-cli/driver.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp101-owned-optics-cli/live-receipt.json": {
-      "bytes": 3155,
-      "sha256": "a910604ed4729d2d07b5abff0120a3494ebf69d7cffa1289c55c6db9d7abbcd0"
-    },
-    "cp101-owned-optics-cli/live.log": {
-      "bytes": 39,
-      "sha256": "818a80bb78ac020a3f195ab2e9a21a7676f337c2dde3d764951dd8f6bc57e682"
-    },
-    "cp101-owned-optics-cli/matrix.json": {
-      "bytes": 5453,
-      "sha256": "fd9f6cc05577027bb2d65053efd344b14aa372907236a904ae235df1a317454f"
-    },
-    "cp101-owned-optics-cli/missing-full.log": {
-      "bytes": 308,
-      "sha256": "3cfe8c36b372b702188fe78195e951725c592067ef6cafac5e8552865a2d0a91"
-    },
-    "cp101-owned-optics-cli/prepare.py": {
-      "bytes": 4239,
-      "sha256": "625edbe9abb339a4ab2d3b80fc8de178bfbbf20b9bedd77839675292ac8e58c7"
-    },
-    "cp101-owned-optics-cli/production-plan.json": {
-      "bytes": 671,
-      "sha256": "ffcf5c8f44ce9099ce5391d63b702b4f5ed4b552dbfd835003f4fe1f80020fc5"
-    },
-    "cp101-owned-optics-cli/verify.py": {
-      "bytes": 4103,
-      "sha256": "51959e5aa7102f752682058215564a51545b1e54c816d74ee67923e10c85a375"
-    },
-    "cp101-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "09cfd1295046f0ffdbf83f62fbce04e98eb0a31bf176708bb72c1bf0dfffa09e"
-    },
-    "cp101-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "cf58610a0c7e56c26f991e820b16a37fdfcb01c6a0195919be9e64338e1f8b7f"
-    },
-    "cp101-pvp-domains/1A-bracket.log": {
-      "bytes": 10115,
-      "sha256": "bd78fce5019ba8a554d06dc52e15893024a88530beba029833b9f59d439b536f"
-    },
-    "cp101-pvp-domains/1A-rank.log": {
-      "bytes": 86,
-      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
-    },
-    "cp101-pvp-domains/PvpRangeParities.java": {
-      "bytes": 2115,
-      "sha256": "32337b1fe0a7e8fc026b06792bdd0426555cc12429bc9ff7686b3d01566ca338"
-    },
-    "cp101-pvp-domains/build-stage.log": {
-      "bytes": 695,
-      "sha256": "54560e3f52a3b4a55868575dc5e58650a210cfa2b9b221d76bc8fa03bd387e58"
-    },
-    "cp101-pvp-domains/build.json": {
-      "bytes": 772,
-      "sha256": "5b9eb8032453947b187c36bd743e59a69b57204697e33dac8bf3ba61646fe11d"
-    },
-    "cp101-pvp-domains/build.py": {
-      "bytes": 2570,
-      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
-    },
-    "cp101-pvp-domains/correct-owner-fixture.py": {
-      "bytes": 4952,
-      "sha256": "baf990e091714aee59e2625b3eff163975a532bfa339026ae8358c02e0aecfc1"
-    },
-    "cp101-pvp-domains/corrected-1A-bracket.log": {
-      "bytes": 10499,
-      "sha256": "065ffc9334ab6be627ed96eaf5523f0865451341e2905987bae5174361275484"
-    },
-    "cp101-pvp-domains/corrected-1A-rank.log": {
-      "bytes": 86,
-      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
-    },
-    "cp101-pvp-domains/corrected-driver.log": {
-      "bytes": 314,
-      "sha256": "c7edac4157b970cfaf9869db6191ddd3cf069afa672fa303fd242ee63d6c0aaf"
-    },
-    "cp101-pvp-domains/corrected-javac-actual.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp101-pvp-domains/corrected-javap-A.log": {
-      "bytes": 30937,
-      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
-    },
-    "cp101-pvp-domains/corrected-javap-B.log": {
-      "bytes": 30937,
-      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
-    },
-    "cp101-pvp-domains/decision.json": {
-      "bytes": 737,
-      "sha256": "a3ce3c0f388dd98670490d05898c376ff8689111edf67068bfea88c26d4336ea"
-    },
-    "cp101-pvp-domains/driver.log": {
-      "bytes": 304,
-      "sha256": "3f4b3c69c7680a07e2ca47ed6e3c1ffbe26d5764d4a7d798fd89038883b16605"
-    },
-    "cp101-pvp-domains/javac-actual.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp101-pvp-domains/javap-A.log": {
-      "bytes": 30937,
-      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
-    },
-    "cp101-pvp-domains/javap-B.log": {
-      "bytes": 30937,
-      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+    "cp093-ten-session-snapshot/driver.log": {
+      "bytes": 1816,
+      "sha256": "2ee1de6f8603619992e329be9cf48d45d11f1938a2f1196ee9f94ee452e331a6"
     },
     "cp101-pvp-domains/known-missing-only.json": {
       "bytes": 2936,
       "sha256": "a39035bbaf4d829ec9cc94cfb36a8b01615a179d8fa889ef17c14fc85fba6372"
     },
-    "cp101-pvp-domains/matrix-corrected.json": {
-      "bytes": 2096,
-      "sha256": "c901bc7e284feaf95be16af518897e2bf5b46d81c17a3f98ae9a92c9ec501d9c"
+    "cp102-boot-current-cutoff.json": {
+      "bytes": 1499,
+      "sha256": "cb432e876d0e09fbb692e6078d1408ab6fb604b9f58168276b17c2e1f1b9f968"
     },
-    "cp101-pvp-domains/matrix.json": {
-      "bytes": 1737,
-      "sha256": "6dfbb4b4499aae81eea57f63202f44debd16c8d2cc4cdc2331b8290d18a5398b"
+    "cp102-caption-dense-commit/SeatOracle.cpp": {
+      "bytes": 3211,
+      "sha256": "8e23f23177af1b5a42dd57fbcf44d94718e08062422096f30c7d7bbd0387b645"
     },
-    "cp101-pvp-domains/normal-build.log": {
-      "bytes": 146,
-      "sha256": "9c71bf3ac33de031a6362187aab7e521a0f27bb4fc471720e880b8212e888df4"
+    "cp102-caption-dense-commit/plan.json": {
+      "bytes": 5059,
+      "sha256": "e18552c07eb8012968b1588ddfd1dce346a76436cb99729312b8ca9d7478cfb9"
     },
-    "cp101-pvp-domains/plan-corrected.json": {
-      "bytes": 2864,
-      "sha256": "9a44d73448f2d26e95e850fe39db29f6bd03cfe38357ccc2a72368083283d0e8"
+    "cp102-freeze-inputs.json": {
+      "bytes": 14967,
+      "sha256": "e76acac49b4d7c580b05abeff9603cf4e91e3c48d6be5d1006e3d264c5e0a8d0"
     },
-    "cp101-pvp-domains/planned.json": {
-      "bytes": 1778,
-      "sha256": "be7d1b46e09218e88c17ddc045461b26d438c20b05ca40eacc83e4da4dbd690f"
+    "cp102-m12-closure/interrupted-3B.json": {
+      "bytes": 1756,
+      "sha256": "88de50feb69f6436aead3a568f42c6a079d2c768031f29f07e826b719cad5db8"
     },
-    "cp101-pvp-domains/prepare.py": {
-      "bytes": 7087,
-      "sha256": "8f4c6fb30fc2d60c5321d83f0f0cdb7d53f043405e432cae8d66cc429f26392f"
+    "cp102-m12-closure/natural-complete-retention-partial.json": {
+      "bytes": 142490,
+      "sha256": "ddd63922dd6f628f24762ec0162162e58d4f988fd1b4821275326170cc4114aa"
     },
-    "cp101-pvp-domains/production-plan.json": {
-      "bytes": 2017,
-      "sha256": "649dc913379d3cf77ff6bbb0228e712dee110034f0f1475d35fe158cb5b3a9fe"
+    "cp102-m12-closure/seal.py": {
+      "bytes": 6100,
+      "sha256": "b79737533c8a1e8f764eeef45870602cae9a9a6ca520e5a660ce814e04ed307c"
     },
-    "cp101-pvp-domains/verify-corrected.py": {
-      "bytes": 6262,
-      "sha256": "9e58cd44d335c2edd70c21da6c0d3e222df7524af79dc8a53e118f497397ac44"
+    "cp102-optics-family/1A.log": {
+      "bytes": 1451,
+      "sha256": "85e1d6f6dbbed89dc832f8e2f1a8841968c3c94b5487be947f1fdd787007d02e"
     },
-    "cp101-pvp-domains/verify.py": {
-      "bytes": 5087,
-      "sha256": "a8c6399fda7081a0ab09b412fd4a76f36d8fca05ab1d5c5512f4e691ecc81ba1"
+    "cp102-optics-family/1B-receipt.json": {
+      "bytes": 3163,
+      "sha256": "7110c4b610381bd583504dc874cf510c1d2ea4ab404f755fb1995e8f26fa7faf"
     },
-    "cp101-retained-arms.json": {
-      "bytes": 5156,
-      "sha256": "f0c737e52ca4fccdee71cc482fba0ce4b1624636a68b4842bef2bc793c6145d0"
+    "cp102-optics-family/1B.log": {
+      "bytes": 39,
+      "sha256": "4f45a46e44cfae3659869adaa083a60dc4aed33302c5ea96b338d84e2fae9828"
+    },
+    "cp102-optics-family/2A.log": {
+      "bytes": 1451,
+      "sha256": "85e1d6f6dbbed89dc832f8e2f1a8841968c3c94b5487be947f1fdd787007d02e"
+    },
+    "cp102-optics-family/2B-receipt.json": {
+      "bytes": 3156,
+      "sha256": "aee37e1be128cb9e78ff7834be399acf414779000d644df6391d6686f50be71b"
+    },
+    "cp102-optics-family/2B.log": {
+      "bytes": 39,
+      "sha256": "8cb1ad1751346186e931a8fb16ecc3aa7133d4a8358a2306007fac8466b0e9f7"
+    },
+    "cp102-optics-family/3A.log": {
+      "bytes": 1451,
+      "sha256": "85e1d6f6dbbed89dc832f8e2f1a8841968c3c94b5487be947f1fdd787007d02e"
+    },
+    "cp102-optics-family/3B-receipt.json": {
+      "bytes": 3158,
+      "sha256": "e9950788227d619cadcc52d0a74e1d4e70ba9d5d2110e7b4d4bb5439a78656c5"
+    },
+    "cp102-optics-family/3B.log": {
+      "bytes": 39,
+      "sha256": "7cdd28468ce865fa4766990ce1bde02c9f6662a48c4096b2c1c42df5695fe1fc"
+    },
+    "cp102-optics-family/A-root-help.log": {
+      "bytes": 2980,
+      "sha256": "b41a129bb17a03f3f5d3e1b0bdf5b731387ae7b9c224f72d2d79b9a114d1d93b"
+    },
+    "cp102-optics-family/A-stdlib-only-optics-help.log": {
+      "bytes": 222,
+      "sha256": "e8c85e67a16a17c996dfc6db8233b048251a051b155f1e80da1ece7cb478a1a3"
+    },
+    "cp102-optics-family/B-root-help.log": {
+      "bytes": 3100,
+      "sha256": "09096e2d4ded31133bc00cd023c58f47bf00b97406d0c91e499a7f15e3f39bf2"
+    },
+    "cp102-optics-family/B-stdlib-only-optics-help.log": {
+      "bytes": 1018,
+      "sha256": "967c3f22e645f9e474046139bdbaf6aba1f9e19a62eb273b0d2a22d5f0799a67"
+    },
+    "cp102-optics-family/caller-plates.json": {
+      "bytes": 3155,
+      "sha256": "7366968de1af8c6c274d502dd2c661f767e96c16b0314f697a1ccf8f762e2ca1"
+    },
+    "cp102-optics-family/caller-restored.log": {
+      "bytes": 59,
+      "sha256": "b547924acb07ba14656e59eb5ad32a075d4d4bfc6f7d75f0b46e9b9cd091faa9"
+    },
+    "cp102-optics-family/decision.json": {
+      "bytes": 1504,
+      "sha256": "f56dbf38316b96f03125c6168d6d39f8419c7234f3a84d5a1c61d9e9d51fa588"
+    },
+    "cp102-optics-family/direct-conflict.log": {
+      "bytes": 284,
+      "sha256": "98198ca70c74d6896ba2309cd74bebaad7be8c1f57ec69845217dae37820c416"
+    },
+    "cp102-optics-family/direct-missing.log": {
+      "bytes": 308,
+      "sha256": "3cfe8c36b372b702188fe78195e951725c592067ef6cafac5e8552865a2d0a91"
+    },
+    "cp102-optics-family/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp102-optics-family/live-receipt.json": {
+      "bytes": 3158,
+      "sha256": "f842363d84c5e52dc5e6eae4aea7a6f88194cc46188deffecc16eb4d4748df37"
+    },
+    "cp102-optics-family/live.log": {
+      "bytes": 39,
+      "sha256": "ed2e485e3cc78f7b6c49dfa2417df013a9c3451da0d284b5cb48eb0d918a4b4d"
+    },
+    "cp102-optics-family/matrix.json": {
+      "bytes": 8040,
+      "sha256": "f6288bcef12b66afe070f6e07c3e01c8fb7ab59bbd65f1fb8bca189be076f031"
+    },
+    "cp102-optics-family/plan.json": {
+      "bytes": 804,
+      "sha256": "6ed329a8fcae3a076ec46d4900b26d82459c83720147b25fe2049d5b7aac0c8b"
+    },
+    "cp102-optics-family/prepare.py": {
+      "bytes": 2794,
+      "sha256": "ce82ea7a3cbc0f4c93337f5d4c59ea6de69a9d4503a4076cbd89c53191d97ec9"
+    },
+    "cp102-optics-family/unified-conflict.log": {
+      "bytes": 284,
+      "sha256": "98198ca70c74d6896ba2309cd74bebaad7be8c1f57ec69845217dae37820c416"
+    },
+    "cp102-optics-family/unified-missing.log": {
+      "bytes": 308,
+      "sha256": "3cfe8c36b372b702188fe78195e951725c592067ef6cafac5e8552865a2d0a91"
+    },
+    "cp102-optics-family/verify.py": {
+      "bytes": 5249,
+      "sha256": "950c5a352d04bcffa122604c2a9cc1de9bbe728a4980c92006bf3c08822b937b"
+    },
+    "cp102-ordinary-c1-boot/provenance.json": {
+      "bytes": 567,
+      "sha256": "f9f88976bdd313c33b2b77ff2d25e667a562c5191ff4ee380762b80c482889ab"
+    },
+    "cp102-ordinary-c1-boot/run.py": {
+      "bytes": 7237,
+      "sha256": "b9acd45bbd30186cba38375f0e1ff4b2b8943b97016edffb7a093d9e366720f7"
+    },
+    "cp102-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "033f17c1abbe7cf386f01a1da39d454e0d9aead9809b262eb0476719c518f781"
+    },
+    "cp102-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "bf8c1f4aa78dcb9c1b1097998b1a08929165c11069abc9e6348fc4d7dd22feb1"
+    },
+    "cp102-pvp-progression/decision.json": {
+      "bytes": 665,
+      "sha256": "fc62c929ee45cd751f34d4556f3da08f992783b42ba3414acbea86ec4a43b796"
+    },
+    "cp102-pvp-progression/driver.log": {
+      "bytes": 581,
+      "sha256": "b55ae59098ee871bfa322e9c2b33ed878fa5b15f6f1e26b99ed57e0005fe0c8f"
+    },
+    "cp102-pvp-progression/matrix.json": {
+      "bytes": 733,
+      "sha256": "1649fd735741ba39626b28144845f27dc64c0e0a31d2f5a30c36b2e9da7d36a5"
+    },
+    "cp102-pvp-progression/plan.json": {
+      "bytes": 3138,
+      "sha256": "e4ca618eccd6f4f110f1138c358f3281277665d51057a17fb7ca4b7e5e4ca263"
+    },
+    "cp102-pvp-progression/prepare.py": {
+      "bytes": 5984,
+      "sha256": "6f96514b83861a6127f83690b0b9d9dc3be43cd17fb712fbe9d85e70d8513e4e"
+    },
+    "cp102-pvp-progression/terminal.json": {
+      "bytes": 168,
+      "sha256": "b97fa2076b2e34f65dc0c4c176ee2bb49445960db3ca5381ad1df1b8a6cad7d0"
+    },
+    "cp102-pvp-progression/verify.py": {
+      "bytes": 5864,
+      "sha256": "1d45c594e4af2adbce240c3f8e720b22bd3476758d3977ff50b45c96b0be1854"
+    },
+    "cp102-retained-arms.json": {
+      "bytes": 5534,
+      "sha256": "a25565f01f7b4e6616667a90e0e6beff58864ff6674fe1e011d29d2f8b9882e6"
     }
   }
 }
