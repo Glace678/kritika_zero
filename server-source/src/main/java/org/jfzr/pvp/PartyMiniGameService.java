@@ -710,10 +710,11 @@ public final class PartyMiniGameService {
     }
     IntPredicate onlineChecker = onlineSessionChecker;
     for (PlayerFinalRow row : result.rankings()) {
-      if (excludeWalletSyncCharacterId > 0 && row.characterId() == excludeWalletSyncCharacterId) {
+      // A positive acting player receives the wallet packet in the direct reply.
+      if (row.characterId() == excludeWalletSyncCharacterId && row.rewardGold() > 0L) {
         continue;
       }
-      if (row.rewardGold() > 0L && (onlineChecker == null || onlineChecker.test(row.characterId()))) {
+      if (onlineChecker == null || onlineChecker.test(row.characterId())) {
         hook.syncWallet(result.matchId(), row.characterId(), row.rewardGold());
       }
     }

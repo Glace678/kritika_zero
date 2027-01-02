@@ -7,6 +7,8 @@ package org.jfzr.pvp;
 import static org.jfzr.pvp.RaidInstanceService.COND_INVALID_STATE;
 import static org.jfzr.pvp.RaidInstanceService.COND_MEMBER_LOCKED_OUT;
 import static org.jfzr.pvp.RaidInstanceService.INVITE_TTL_MS;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -34,72 +36,30 @@ final class RaidInvitations {
       overrides.put("Result", 1);
       return;
     }
-    boolean accept = answerType != 0;
     long now = System.currentTimeMillis();
-    String wk = RaidInstanceService.weekKey(Instant.now());
-    int[] statusOut = {0}; // 0=fail, 1=declined, 2=accepted
-    RaidRosterStore.MemberRow[] addedOut = new RaidRosterStore.MemberRow[1];
-    RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    dao.runRaidAtomic(conn -> {
-      RaidApplicationStore.InviteRecord found = RaidApplicationStore.loadJoinInvite(conn, raidSerial, characterId);
-      if (found == null || !"PENDING".equals(found.status())) {
-        return null;
-      }
-      if (found.expiresAt() < now) {
-        RaidApplicationStore.deleteJoinInvite(conn, raidSerial, characterId);
-        return null;
-      }
-      if (!accept) {
-        RaidApplicationStore.deleteJoinInvite(conn, raidSerial, characterId);
-        statusOut[0] = 1;
-        return null;
-      }
-      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, raidSerial);
-      String region = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
-      if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || region == null) {
-        return null;
-      }
-      if (RaidEntryStore.isLockedOut(conn, characterId, region, wk)
-          || RaidInstanceStore.findActiveRaid(conn, characterId) > 0
-          || RaidRosterStore.countMembers(conn, raidSerial) >= RaidFormation.resolveMaxMembers(region)) {
-        return null;
-      }
-      if (!RaidEntryStore.validateEntryRequirements(
-          conn, characterId, region, EntryPolicy.STRICT).success()) {
-        return null;
-      }
-      RaidApplicationStore.RequesterRow seeker = RaidApplicationStore.loadJoinRequester(conn, 0, characterId);
-      int classType = seeker != null ? seeker.classType() : 1;
-      int level = RaidEntryStore.loadMemberLevel(conn, characterId);
-      RaidRosterStore.insertMember(
-          conn, raidSerial, characterId, accountId, account, classType, level, now);
-      RaidApplicationStore.deleteJoinRequester(conn, characterId);
-      RaidApplicationStore.deleteAllInvitesForCharacter(conn, characterId);
-      addedOut[0] = RaidRosterStore.loadMember(conn, raidSerial, characterId);
-      snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
-      statusOut[0] = 2;
-      return null;
-    });
-    if (statusOut[0] == 0) {
+    InviteAnswer decision = dao.runRaidAtomic(conn -> answerPendingInvite(
+        conn, raidSerial, answerType != 0, characterId, accountId, account, now));
+    overrides.put("RaidSerial", raidSerial);
+    if (decision.condition() != 0) {
       overrides.put("Result", 1);
-      overrides.put("RaidSerial", raidSerial);
+      overrides.put("ConditionResult", decision.condition());
       return;
     }
-    if (statusOut[0] == 1) {
+    if (answerType == 0) {
       overrides.put("Result", 0);
       overrides.put("AnswerType", 0);
-      overrides.put("RaidSerial", raidSerial);
       overrides.put("AnswerPlayerId", account);
       return;
     }
-    RaidRosterStore.MemberRow added = addedOut[0];
-    if (snapOut[0] != null) {
-      RaidSessionDelivery.broadcastToMembers(snapOut[0].memberIds(), 0, RaidNotifications.encodeSetRaidInfo(snapOut[0]));
+    var added = decision.member();
+    var snapshot = decision.raid();
+    if (snapshot != null) {
+      RaidSessionDelivery.broadcastToMembers(
+          snapshot.memberIds(), 0, RaidNotifications.encodeSetRaidInfo(snapshot));
       RaidInstanceService.emitEvent(RaidEventType.JOINED, raidSerial, characterId, characterId, account);
     }
     overrides.put("Result", 0);
     overrides.put("AnswerType", 1);
-    overrides.put("RaidSerial", raidSerial);
     overrides.put("AcceptedOidPlayer", (long) characterId);
     overrides.put("OidPlayer", (long) characterId);
     overrides.put("OidAccount", accountId);
@@ -108,6 +68,58 @@ final class RaidInvitations {
     overrides.put("ClassType", added != null ? added.classType() : 1);
     overrides.put("Level", added != null ? (long) added.level() : 1L);
     overrides.put("MemberState", added != null ? added.wireMemberState() : 1);
+  }
+
+  private record InviteAnswer(
+      int condition, RaidRosterStore.MemberRow member, RaidInstanceStore.RaidSnapshot raid) {
+    static InviteAnswer withoutMembership(int condition) {
+      return new InviteAnswer(condition, null, null);
+    }
+  }
+
+  private static InviteAnswer answerPendingInvite(
+      Connection conn, int serial, boolean accept, int characterId, long accountId,
+      String account, long now) throws SQLException {
+    var invite = RaidApplicationStore.loadJoinInvite(conn, serial, characterId);
+    if (invite == null || !"PENDING".equals(invite.status())) {
+      return InviteAnswer.withoutMembership(COND_INVALID_STATE);
+    }
+    if (invite.expiresAt() < now) {
+      RaidApplicationStore.deleteJoinInvite(conn, serial, characterId);
+      return InviteAnswer.withoutMembership(COND_INVALID_STATE);
+    }
+    if (!accept) {
+      RaidApplicationStore.deleteJoinInvite(conn, serial, characterId);
+      return InviteAnswer.withoutMembership(0);
+    }
+    var detail = RaidInstanceStore.loadRaidDetail(conn, serial);
+    if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit()) {
+      return InviteAnswer.withoutMembership(COND_INVALID_STATE);
+    }
+    String region = SoloRaidDirector.normalizeRegionId(detail.regionId());
+    if (region == null) {
+      return InviteAnswer.withoutMembership(COND_INVALID_STATE);
+    }
+    if (RaidEntryStore.isLockedOut(conn, characterId, region,
+        RaidInstanceService.weekKey(Instant.ofEpochMilli(now)))) {
+      return InviteAnswer.withoutMembership(COND_MEMBER_LOCKED_OUT);
+    }
+    if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0
+        || RaidRosterStore.countMembers(conn, serial) >= RaidFormation.resolveMaxMembers(region)) {
+      return InviteAnswer.withoutMembership(COND_INVALID_STATE);
+    }
+    var entry = RaidEntryStore.validateEntryRequirements(conn, characterId, region, EntryPolicy.STRICT);
+    if (!entry.success()) {
+      return InviteAnswer.withoutMembership(entry.conditionResult());
+    }
+    var seeker = RaidApplicationStore.loadJoinRequester(conn, 0, characterId);
+    int classType = seeker == null ? 1 : seeker.classType();
+    int level = RaidEntryStore.loadMemberLevel(conn, characterId);
+    RaidRosterStore.insertMember(conn, serial, characterId, accountId, account, classType, level, now);
+    RaidApplicationStore.deleteJoinRequester(conn, characterId);
+    RaidApplicationStore.deleteAllInvitesForCharacter(conn, characterId);
+    return new InviteAnswer(0, RaidRosterStore.loadMember(conn, serial, characterId),
+        RaidInstanceStore.loadRaidSnapshot(conn, serial));
   }
 
   static void handleInviteRequesterOpcode(

@@ -500,16 +500,20 @@ public final class RaidValidationRetryLeaveRegression {
     try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
       st.execute("UPDATE raid_member SET is_delayed=1, logout_time_ms=98765 WHERE raid_serial="
           + guardRaid + " AND character_id=402");
-      st.execute("INSERT OR REPLACE INTO raid_kick_vote("
-          + "raid_serial,initiator_id,target_id,yes_voters,no_voters,started_at,expires_at) "
-          + "VALUES(" + guardRaid + ",401,402,'401','',1000,999999)");
     }
+    seedPendingVote(dao, guardRaid);
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 1,
+        "pending vote exists before raid failure");
     check(Boolean.TRUE.equals(sendSimpleOp(dao, 401, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "guardRaid failed");
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_stage_state WHERE raid_serial=" + guardRaid) > 0,
         "stale raid_stage_state exists before retry");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 0,
+        "failure cancels the active vote immediately");
+    // Older failed saves can still contain a vote. Retrying must clear that row independently.
+    seedPendingVote(dao, guardRaid);
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 1,
-        "stale raid_kick_vote exists before retry");
+        "legacy failed save contains one stale vote before retry");
     check(Integer.valueOf(0).equals(
         sendSimpleOp(dao, 401, RaidInstanceService.OP_START_RAID).get("Result")),
         "leader OP_START_RAID retried FAILED raid");
@@ -522,6 +526,19 @@ public final class RaidValidationRetryLeaveRegression {
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + guardRaid
         + " AND (is_delayed<>0 OR logout_time_ms<>0)") == 0,
         "retry cleared is_delayed and logout_time_ms");
+  }
+
+  private static void seedPendingVote(P12WaveStateDao dao, int raidSerial) throws Exception {
+    String sql = "INSERT INTO raid_kick_vote"
+        + "(raid_serial,initiator_id,target_id,yes_voters,no_voters,started_at,expires_at) "
+        + "VALUES(?,401,402,'401','',?,?)";
+    long now = System.currentTimeMillis();
+    try (var conn = dao.database().open(); var vote = conn.prepareStatement(sql)) {
+      vote.setInt(1, raidSerial);
+      vote.setLong(2, now);
+      vote.setLong(3, now + 120_000L);
+      vote.executeUpdate();
+    }
   }
 
   private static Map<String, Object> sendCreateRaid(

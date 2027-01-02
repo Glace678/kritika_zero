@@ -29,6 +29,8 @@ import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.game.GameContext;
 import org.jfzr.party.PartyRuntimeService;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.PartyMiniGameBroadcaster;
 import org.jfzr.pvp.PartyMiniGameService;
@@ -66,7 +68,8 @@ public final class L007PartyMiniGameLifecycleTest {
   private static void testBootstrapStartupCleanupAndTilePush(GameContext ctx, P12WaveStateDao dao)
       throws Exception {
     L007PartyMiniGameBootstrap.shutdown();
-    PartyMiniGameService.resetClock();
+    AtomicLong clock = new AtomicLong(50_000L);
+    PartyMiniGameService.setClock(clock::get);
     long staleLobby = PartyMiniGameService.autoMatch(dao, 101, "StaleLobby", 1);
     long stalePlaying = PartyMiniGameService.autoMatch(dao, 102, "StaleP1", 2);
     check(PartyMiniGameService.autoMatch(dao, 103, "StaleP2", 2) == stalePlaying, "stale pair");
@@ -74,7 +77,8 @@ public final class L007PartyMiniGameLifecycleTest {
     check(PartyMiniGameService.setReady(dao, stalePlaying, 103, true), "stale 103 ready");
     check(PartyMiniGameService.startMatch(dao, stalePlaying, 102, 50_000L), "stale started");
 
-    var first = L007PartyMiniGameBootstrap.install(ctx, dao, 250L, 60_000L);
+    clock.set(60_000L);
+    var first = L007PartyMiniGameBootstrap.install(ctx, dao, 250L, clock.get());
     check(first.newlyInstalled(), "first install activates bootstrap");
     check(first.staleMatchesCleaned() == 2, "startup cleaned stale LOBBY and PLAYING");
     check(L007PartyMiniGameBootstrap.isInstalled(), "bootstrap marked installed");
@@ -83,7 +87,8 @@ public final class L007PartyMiniGameLifecycleTest {
     check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + stalePlaying)),
         "stale playing ended");
 
-    var second = L007PartyMiniGameBootstrap.install(ctx, dao, 250L, 61_000L);
+    clock.set(61_000L);
+    var second = L007PartyMiniGameBootstrap.install(ctx, dao, 250L, clock.get());
     check(!second.newlyInstalled(), "second install is idempotent");
 
     long freshLobby = PartyMiniGameService.autoMatch(dao, 101, "StaleLobby", 1);
@@ -98,9 +103,10 @@ public final class L007PartyMiniGameLifecycleTest {
     check(PartyMiniGameService.autoMatch(dao, 105, "TilePeer", 1) == tileMatch, "tile match pair");
     check(PartyMiniGameService.setReady(dao, tileMatch, 104, true), "104 ready");
     check(PartyMiniGameService.setReady(dao, tileMatch, 105, true), "105 ready");
-    check(PartyMiniGameService.startMatch(dao, tileMatch, 104, 70_000L), "tile match started");
+    clock.set(70_000L);
+    check(PartyMiniGameService.startMatch(dao, tileMatch, 104, clock.get()), "tile match started");
     drainChannel(ch104);
-    PartyMiniGameService.setClock(() -> 71_000L);
+    clock.set(71_000L);
     Map<String, Object> ov = new LinkedHashMap<>();
     PartyMiniGameService.handlePacket(
         dao, 104, s104, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov);
@@ -150,20 +156,23 @@ public final class L007PartyMiniGameLifecycleTest {
 
     // Simulate match duration > 180s; timeout scheduler auto-settles and syncs online wallet
     drainChannel(ch201);
+    drainChannel(ch202);
     clock.set(1_185_000L);
     boolean settled = waitUntil(
         () -> "ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + matchId)),
         2_000L);
     check(settled, "scheduler auto-settled match after >180s");
-    boolean walletPushed201 = waitUntil(() -> !ch201.outboundMessages().isEmpty(), 2_000L);
-    boolean walletPushed202 = waitUntil(() -> !ch202.outboundMessages().isEmpty(), 2_000L);
     long gold201 = queryLong(dao, "SELECT gold FROM game_character WHERE id=201");
     long gold202 = queryLong(dao, "SELECT gold FROM game_character WHERE id=202");
-    check(gold201 > 0L && gold201 > gold202, "active player 201 ranked higher than AFK player 202");
-    check(walletPushed201 && countOutboundFrames(ch201) > 0,
-        "online wallet sync frame pushed to player 201");
-    check(walletPushed202 && countOutboundFrames(ch202) > 0,
-        "online wallet sync frame pushed to player 202");
+    check(gold201 > 0 && gold202 == 0, "AFK player earns no gold; active player keeps the award");
+    check(waitUntil(() -> readWallet(ch201, "Hero_201", gold201), 2_000L),
+        "active player's wallet packet contains the persisted award");
+    check(waitUntil(() -> readWallet(ch202, "Hero_202", gold202), 2_000L),
+        "AFK player's wallet packet contains the unchanged balance");
+    check(!PartyMiniGameService.endEventStage(dao, matchId, clock.get()).newlySettled(),
+        "repeated settlement publishes no new rewards");
+    check(!readWallet(ch201, "Hero_201", gold201) && !readWallet(ch202, "Hero_202", gold202),
+        "repeated settlement sends neither wallet twice");
 
     ctx.sessions().remove(s201);
     ctx.sessions().remove(s202);
@@ -329,15 +338,25 @@ public final class L007PartyMiniGameLifecycleTest {
     }
   }
 
-  private static int countOutboundFrames(EmbeddedChannel channel) {
-    int count = 0;
-    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
-      count++;
-      if (msg instanceof ByteBuf buf) {
+  private static boolean readWallet(EmbeddedChannel channel, String player, long balance) {
+    channel.runPendingTasks();
+    for (ByteBuf buf = channel.readOutbound(); buf != null; buf = channel.readOutbound()) {
+      try {
+        byte[] header = new byte[FrameCodec.HEADER_LEN];
+        buf.readBytes(header);
+        int opcode = FrameCodec.peekOpcode(header);
+        if (opcode == 9317) {
+          byte[] body = new byte[buf.readableBytes()];
+          buf.readBytes(body);
+          var fields = NativeScalarCodec.decode(new Packet(opcode, body));
+          return player.equals(fields.get("PlayerId"))
+              && Long.toString(balance).equals(fields.get("Value"));
+        }
+      } finally {
         buf.release();
       }
     }
-    return count;
+    return false;
   }
 
   private static boolean waitUntil(java.util.function.BooleanSupplier cond, long timeoutMs)
@@ -416,17 +435,13 @@ public final class L007PartyMiniGameLifecycleTest {
     passed++;
   }
 
-  private static void deleteTree(Path root) {
+  private static void deleteTree(Path root) throws java.io.IOException {
+    List<Path> files;
     try (var walk = Files.walk(root)) {
-      walk.sorted(Comparator.reverseOrder()).forEach(path -> {
-        try {
-          Files.deleteIfExists(path);
-        } catch (Exception ignored) {
-          // Best-effort cleanup of temp test directory
-        }
-      });
-    } catch (Exception ignored) {
-      // Best-effort cleanup of temp test directory
+      files = walk.sorted(Comparator.reverseOrder()).toList();
+    }
+    for (Path file : files) {
+      Files.deleteIfExists(file);
     }
   }
 }
