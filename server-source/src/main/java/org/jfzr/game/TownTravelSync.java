@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -198,6 +199,7 @@ public final class TownTravelSync {
       GameContext gameContext, Session clientSession, String destinationStage, String startingSector) {
     String previousRunId = clientSession.dungeonRunId();
     long previousCharacterId = clientSession.characterId();
+    cancelActiveTradeOnVillageTravel(gameContext, previousCharacterId);
     clientSession.pendingVillageReturn(null);
     clientSession.dungeonRunId(null);
     MonsterLootSync.purgeRunIfChanged(gameContext, previousCharacterId, previousRunId, null);
@@ -225,6 +227,30 @@ public final class TownTravelSync {
       clientSession.gate().discard("village travel");
     }
     clientSession.leaveStageRoom();
+  }
+
+  private static void cancelActiveTradeOnVillageTravel(
+      GameContext gameContext, long previousCharacterId) {
+    if (gameContext == null || gameContext.database() == null || previousCharacterId <= 0L) {
+      return;
+    }
+    try {
+      var cancelled =
+          P12SocialService.tradeService(gameContext.database())
+              .cancelActiveTradeForCharacter(previousCharacterId);
+      if (cancelled != null) {
+        log.info(
+            "[trade] scene-change rolled back trade={} char={} status={} reason=village-travel",
+            cancelled.tradeId(),
+            previousCharacterId,
+            cancelled.status());
+      }
+    } catch (Exception failure) {
+      log.warn(
+          "[trade] scene-change cancel failed char={} reason=village-travel: {}",
+          previousCharacterId,
+          failure.getMessage());
+    }
   }
 
   private static void fail(
