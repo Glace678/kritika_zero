@@ -70,12 +70,16 @@ public final class FairPlayReportBridge {
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
           new Vec(-100_000.0, -10_000.0, -100_000.0), new Vec(100_000.0, 10_000.0, 100_000.0));
+  private static final double SCENE_GRAVITY = 981.0;
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+      new MovementConsistencyValidator.Authority(
+          600.0, 1.5, 1.2, 200.0, 600.0, 1000L, SCENE_GRAVITY);
   private static final MovementConsistencyValidator.Authority DASH_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 600.0, 1000L);
+      new MovementConsistencyValidator.Authority(
+          600.0, 1.5, 1.2, 2400.0, 600.0, 1000L, SCENE_GRAVITY);
   private static final MovementConsistencyValidator.Authority KNOCKBACK_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L);
+      new MovementConsistencyValidator.Authority(
+          600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L, SCENE_GRAVITY);
 
   public enum MobilityKind {
     DASH,
@@ -116,6 +120,8 @@ public final class FairPlayReportBridge {
   private static final double MAX_SLOPE_STEP_Y = 2.0;
   private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
   private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
+  private static final double MAX_BLINK_VERTICAL_GAIN = 200.0;
+  private static final double MAX_BLINK_PLANAR_DISTANCE = 8_000.0;
 
   private record ResourceSample(long atMs, long amount) {}
 
@@ -194,6 +200,7 @@ public final class FairPlayReportBridge {
     MovementConsistencyValidator.Authority mobilityAuthority;
     long mobilityExpiresAtMs;
     volatile boolean highRisk;
+    double confirmedGroundY = Double.NaN;
     double lastGroundedY = Double.NaN;
     double continuousSlopeGainY;
     volatile Signal lastSignal = Signal.OK;
@@ -526,6 +533,7 @@ public final class FairPlayReportBridge {
         MovementConsistencyValidator validator = movementOf(state, session);
         long nowMs = nextServerMs(state);
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
+        state.confirmedGroundY = vec.y();
         state.lastGroundedY = vec.y();
         state.continuousSlopeGainY = 0.0;
         state.healWindow.clear();
@@ -567,7 +575,12 @@ public final class FairPlayReportBridge {
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
         MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
         MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
-        signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
+        if (transition == MovementConsistencyValidator.Transition.BLINK) {
+          signal = validateBlinkTransition(state, prevAccepted, vec, ground);
+        }
+        if (signal == null || signal.allowedEvent()) {
+          signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
+        }
         if (signal.allowedEvent()
             && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
             && vec.y() - ground > MAX_UNSUPPORTED_AIR_HEIGHT) {
@@ -581,11 +594,17 @@ public final class FairPlayReportBridge {
             state.lastClientMs = clientMs;
           }
           if (transition == MovementConsistencyValidator.Transition.BLINK) {
+            clearMobilityState(state);
+            state.confirmedGroundY = vec.y();
             state.lastGroundedY = vec.y();
+            state.continuousSlopeGainY = 0.0;
           } else {
             updateGroundedY(state, prevAccepted, vec, ground);
           }
         } else {
+          if (transition == MovementConsistencyValidator.Transition.BLINK) {
+            clearMobilityState(state);
+          }
           state.highRisk = true;
         }
         if (telemetrySamplingEnabled() || state.highRisk) {
@@ -1886,27 +1905,50 @@ public final class FairPlayReportBridge {
     return FALLBACK_WORLD;
   }
 
+  private static Signal validateBlinkTransition(
+      SessionState state, Vec prevAccepted, Vec vec, double ground) {
+    if (vec.y() > ground + MAX_BLINK_VERTICAL_GAIN) {
+      clearMobilityState(state);
+      return Signal.issue(Signal.Kind.FLIGHT, 60, vec.y(), ground + MAX_BLINK_VERTICAL_GAIN);
+    }
+    if (prevAccepted != null) {
+      double planar = vec.minus(prevAccepted).planar();
+      if (planar > MAX_BLINK_PLANAR_DISTANCE) {
+        clearMobilityState(state);
+        return Signal.issue(Signal.Kind.DISCONTINUITY, 85, planar, MAX_BLINK_PLANAR_DISTANCE);
+      }
+    }
+    return Signal.OK;
+  }
+
   private static void updateGroundedY(
       SessionState state, Vec prevAccepted, Vec current, double ground) {
-    if (Double.isNaN(state.lastGroundedY) || prevAccepted == null) {
+    if (Double.isNaN(state.lastGroundedY)
+        || Double.isNaN(state.confirmedGroundY)
+        || prevAccepted == null) {
+      state.confirmedGroundY = current.y();
       state.lastGroundedY = current.y();
       state.continuousSlopeGainY = 0.0;
       return;
     }
     double stepDy = current.y() - prevAccepted.y();
-    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
+    if (stepDy <= GROUND_CONFIRM_DY_EPSILON
+        && current.y() <= state.confirmedGroundY + GROUND_CONTACT_EPSILON) {
+      state.confirmedGroundY = current.y();
       state.lastGroundedY = current.y();
       state.continuousSlopeGainY = 0.0;
       return;
     }
     double dy = current.y() - ground;
     double planar = current.minus(prevAccepted).planar();
+    double netGain = current.y() - state.confirmedGroundY;
     if (stepDy > 0.0
         && dy > 0.0
         && dy <= MAX_SLOPE_STEP_Y
         && planar >= dy * 2.0
+        && netGain <= MAX_CONTINUOUS_SLOPE_GAIN_Y
         && state.continuousSlopeGainY + stepDy <= MAX_CONTINUOUS_SLOPE_GAIN_Y) {
-      state.continuousSlopeGainY += stepDy;
+      state.continuousSlopeGainY = Math.max(state.continuousSlopeGainY + stepDy, netGain);
       state.lastGroundedY = current.y();
     }
   }
@@ -1926,6 +1968,7 @@ public final class FairPlayReportBridge {
         float[] authPos = session == null ? null : session.scenePosition();
         if (validPosition(authPos)) {
           Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
+          state.confirmedGroundY = baseline.y();
           state.lastGroundedY = baseline.y();
           long nowMs = nextServerMs(state);
           state.movement.observe(
@@ -1936,6 +1979,7 @@ public final class FairPlayReportBridge {
               DEFAULT_AUTHORITY,
               MovementConsistencyValidator.Transition.STAGE_ENTRY);
         } else {
+          state.confirmedGroundY = Double.NaN;
           state.lastGroundedY = Double.NaN;
         }
       }
