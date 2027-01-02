@@ -22,6 +22,8 @@ final class L116FlowGraph {
           .thenComparing(TransferEvent::sourceAccount)
           .thenComparing(TransferEvent::sinkAccount)
           .thenComparingLong(TransferEvent::amount)
+          .thenComparingInt(TransferEvent::quantity)
+          .thenComparingInt(TransferEvent::reasonOpcode)
           .thenComparing(TransferEvent::assetType)
           .thenComparing(TransferEvent::itemId);
 
@@ -33,6 +35,8 @@ final class L116FlowGraph {
   final int[] src;
   final int[] dst;
   final long[] amount;
+  final int[] quantity;
+  final double[] unitPrice;
   final int[] reasonOpcode;
   final String[] assetType;
   final long[] itemUid;
@@ -55,6 +59,8 @@ final class L116FlowGraph {
       int[] src,
       int[] dst,
       long[] amount,
+      int[] quantity,
+      double[] unitPrice,
       int[] reasonOpcode,
       String[] assetType,
       long[] itemUid,
@@ -77,6 +83,8 @@ final class L116FlowGraph {
     this.src = src;
     this.dst = dst;
     this.amount = amount;
+    this.quantity = quantity;
+    this.unitPrice = unitPrice;
     this.reasonOpcode = reasonOpcode;
     this.assetType = assetType;
     this.itemUid = itemUid;
@@ -108,6 +116,8 @@ final class L116FlowGraph {
     int[] src = new int[m];
     int[] dst = new int[m];
     long[] amount = new long[m];
+    int[] quantity = new int[m];
+    double[] unitPrice = new double[m];
     int[] reasonOpcode = new int[m];
     String[] assetType = new String[m];
     long[] itemUid = new long[m];
@@ -124,6 +134,8 @@ final class L116FlowGraph {
       src[i] = u;
       dst[i] = v;
       amount[i] = ev.amount();
+      quantity[i] = ev.quantity();
+      unitPrice[i] = ev.amount() / (double) ev.quantity();
       reasonOpcode[i] = ev.reasonOpcode();
       assetType[i] = ev.assetType();
       itemUid[i] = ev.itemUid();
@@ -141,7 +153,8 @@ final class L116FlowGraph {
     CsrPair uniqueUndir = mergeUniqueNeighbors(n, uniqueOut, uniqueIn);
 
     return new L116FlowGraph(
-        accounts, txId, timestampMs, src, dst, amount, reasonOpcode, assetType, itemUid, itemId,
+        accounts, txId, timestampMs, src, dst, amount, quantity, unitPrice,
+        reasonOpcode, assetType, itemUid, itemId,
         outHead, outEdgeIdx, inHead, inEdgeIdx,
         uniqueOut.head, uniqueOut.data, uniqueIn.head, uniqueIn.data,
         uniqueUndir.head, uniqueUndir.data);
@@ -151,7 +164,8 @@ final class L116FlowGraph {
     int[] zeroHead = new int[] {0};
     int[] emptyInts = new int[0];
     return new L116FlowGraph(
-        new String[0], new long[0], new long[0], emptyInts, emptyInts, new long[0], emptyInts,
+        new String[0], new long[0], new long[0], emptyInts, emptyInts,
+        new long[0], emptyInts, new double[0], emptyInts,
         new String[0], new long[0], new String[0],
         zeroHead, emptyInts, zeroHead, emptyInts,
         zeroHead, emptyInts, zeroHead, emptyInts, zeroHead, emptyInts);
