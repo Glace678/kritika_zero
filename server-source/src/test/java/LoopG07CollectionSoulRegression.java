@@ -112,6 +112,7 @@ public final class LoopG07CollectionSoulRegression {
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
       testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
+      testAccountLevelCrestOwnershipFallback(tmpDir);
       System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -948,5 +949,225 @@ public final class LoopG07CollectionSoulRegression {
         "257th soul rejected after backfilling 256 historical souls");
     check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=104") == 256,
         "historical soul count remains 256 after capacity rejection");
+  }
+
+  private static void testAccountLevelCrestOwnershipFallback(Path tmpDir) throws Exception {
+    String crestRoot = prepareExtendedResources(tmpDir.resolve("res-crest-acct")).toString();
+    var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+
+    // 1. Authoritative 0x5B01 by CharA -> same-account CharB can 0x2267/0xAA10/0x70E6;
+    //    different-account CharC rejected
+    String authDbPath = tmpDir.resolve("g07-crest-auth.db").toString();
+    try (Database db = new Database(authDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+      execSql(
+          db,
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+              + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
+              + " gold INTEGER NOT NULL DEFAULT 50000)");
+      execSql(db, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT)");
+      execSql(
+          db,
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, Grade TEXT,"
+              + " InventoryTab TEXT, MaxStackCount TEXT, UsableInfo_UseEffect TEXT,"
+              + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+      execSql(
+          db,
+          "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + " character_id INTEGER NOT NULL, slot_key INTEGER NOT NULL,"
+              + " slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+              + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+              + " item_row_id INTEGER NOT NULL, stack_count INTEGER NOT NULL,"
+              + " equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL, expire_time TEXT)");
+      execSql(
+          db,
+          "CREATE TABLE p4_account_collection(account_id INTEGER NOT NULL, category TEXT NOT NULL,"
+              + " collection_id TEXT NOT NULL, PRIMARY KEY(account_id,category,collection_id))");
+      Phase9Endgame.install(db);
+      execSql(db, "INSERT INTO account VALUES (1,'acct1'),(2,'acct2')");
+      execSql(
+          db,
+          "INSERT INTO game_character VALUES"
+              + " (101,1,'CharA',60,50000),(102,1,'CharB',60,50000),(201,2,'CharC',60,50000)");
+      execSql(db, "INSERT INTO inventory_tab_map VALUES (1,'CONSUME_TAB'),(3,'MATERIAL_TAB')");
+      execSql(
+          db,
+          "INSERT INTO ItemInfo VALUES"
+              + " (1,'Crest_Item_A','MIDDLE','CONSUME_TAB','10','REGISTER_CREST','CrestId','Crest_A'),"
+              + " (2,'Material_Crest_NormalGrowth_N','NORMAL','MATERIAL_TAB','999','','','')");
+      execSql(
+          db,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+              + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab) VALUES"
+              + " (101,1001,1,5001,1,'Crest_Item_A',1,1,0,1),"
+              + " (102,1002,1,5002,1,'Crest_Item_A',1,1,0,1),"
+              + " (102,1003,5,5003,1,'Material_Crest_NormalGrowth_N',2,5,0,3),"
+              + " (201,1004,5,5004,1,'Material_Crest_NormalGrowth_N',2,5,0,3)");
+      execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (102,'P9_Essence',10),(201,'P9_Essence',10)");
+
+      var gameA = new Phase9Endgame(db, 101L, crestRoot, clock);
+      var gameB = new Phase9Endgame(db, 102L, crestRoot, clock);
+      var gameC = new Phase9Endgame(db, 201L, crestRoot, clock);
+
+      // CharA registers Crest_A via authoritative 0x5B01
+      Packet regA = Phase9GameplayRouter.dispatch(gameA, wirePacket(0x5B01, 1), null, 1, 1L);
+      check(regA.body()[0] == 0, "CharA authoritative 0x5B01 succeeds");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=23297")
+              == 2,
+          "CharA 0x5B01 executed authoritative CrestRegistration ledger path");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='Crest_A'")
+              == 1,
+          "CharA authoritative 0x5B01 wrote p4_account_collection");
+      check(
+          scalar(db, "SELECT count(*) FROM p9_traits WHERE owner=102 AND k='crest:Crest_A'") == 0,
+          "CharB has no private crest trait");
+
+      // Same-account CharB cannot re-register via 0x5B01
+      Packet regB = Phase9GameplayRouter.dispatch(gameB, wirePacket(0x5B01, 1), null, 2, 2L);
+      check(regB.body()[0] == 1, "CharB duplicate 0x5B01 rejected by account-level dedup");
+
+      // Same-account CharB enhances via 0x2267
+      Packet enhB =
+          Phase9GameplayRouter.dispatch(
+              gameB,
+              wirePacket(0x2267, List.of(new Phase9Wire.Trace(3, 5, 2)), "Crest_A"),
+              null,
+              2,
+              3L);
+      check(enhB.body()[0] == 0, "CharB 0x2267 enhance succeeds via account-level crest ownership");
+      check(
+          scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=102 AND slot_index=5")
+              == 3,
+          "CharB 0x2267 deducted 2 enhancement materials");
+      check(
+          scalar(db, "SELECT v FROM p9_traits WHERE owner=102 AND k='enhance:Crest_A'") == 2
+              && scalar(db, "SELECT count(*) FROM p9_traits WHERE owner=101 AND k='enhance:Crest_A'")
+                  == 0,
+          "CharB 0x2267 updated CharB enhance trait independently of CharA");
+
+      // Same-account CharB grows via 0xAA10
+      Packet growB =
+          Phase9GameplayRouter.dispatch(gameB, wirePacket(0xAA10, "Crest_A", 0, 3), null, 2, 4L);
+      check(growB.body()[0] == 0, "CharB 0xAA10 growth succeeds via account-level crest ownership");
+      check(
+          scalar(db, "SELECT n FROM p9_goods WHERE owner=102 AND item='P9_Essence'") == 7,
+          "CharB 0xAA10 deducted 3 P9_Essence");
+      check(
+          scalar(db, "SELECT v FROM p9_traits WHERE owner=102 AND k='growth:Crest_A'") == 3
+              && scalar(db, "SELECT count(*) FROM p9_traits WHERE owner=101 AND k='growth:Crest_A'")
+                  == 0,
+          "CharB 0xAA10 updated CharB growth trait independently of CharA");
+
+      // Same-account CharB resets growth via 0x70E6
+      Packet resetB =
+          Phase9GameplayRouter.dispatch(gameB, wirePacket(0x70E6, "Crest_A"), null, 2, 5L);
+      check(resetB.body()[0] == 0, "CharB 0x70E6 reset succeeds via account-level crest ownership");
+      check(
+          scalar(db, "SELECT count(*) FROM p9_traits WHERE owner=102 AND k='growth:Crest_A'") == 0
+              && scalar(db, "SELECT v FROM p9_traits WHERE owner=102 AND k='enhance:Crest_A'") == 2,
+          "CharB 0x70E6 cleared growth trait while preserving enhance trait");
+
+      // Different-account CharC rejected on 0x2267, 0xAA10, 0x70E6
+      Packet enhC =
+          Phase9GameplayRouter.dispatch(
+              gameC,
+              wirePacket(0x2267, List.of(new Phase9Wire.Trace(3, 5, 1)), "Crest_A"),
+              null,
+              3,
+              6L);
+      Packet growC =
+          Phase9GameplayRouter.dispatch(gameC, wirePacket(0xAA10, "Crest_A", 0, 2), null, 3, 7L);
+      Packet resetC =
+          Phase9GameplayRouter.dispatch(gameC, wirePacket(0x70E6, "Crest_A"), null, 3, 8L);
+      check(
+          enhC.body()[0] == 1 && growC.body()[0] == 1 && resetC.body()[0] == 1,
+          "different-account CharC rejected on 0x2267/0xAA10/0x70E6");
+      check(
+          scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=201 AND slot_index=5")
+                  == 5
+              && scalar(db, "SELECT n FROM p9_goods WHERE owner=201 AND item='P9_Essence'") == 10,
+          "rejected CharC materials and essence untouched");
+    }
+
+    // 2. Minimal legacy schema without p4_account_collection continues working via p9_traits
+    String minimalDbPath = tmpDir.resolve("g07-crest-minimal.db").toString();
+    try (Database db = new Database(minimalDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(
+          db,
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+              + " name TEXT UNIQUE NOT NULL)");
+      execSql(
+          db,
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
+              + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+      execSql(
+          db,
+          "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
+              + " stack_count INTEGER NOT NULL DEFAULT 1, slot_index INTEGER DEFAULT 0,"
+              + " tab INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0)");
+      Phase9Endgame.install(db);
+      execSql(db, "INSERT INTO game_character VALUES (101,1,'MinA'),(102,1,'MinB')");
+      execSql(
+          db,
+          "INSERT INTO ItemInfo(Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value)"
+              + " VALUES ('Crest_Item_A','MIDDLE','CrestId','Crest_A')");
+      execSql(
+          db,
+          "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab) VALUES"
+              + " (101,'Crest_Item_A',1,1,1),"
+              + " (101,'Material_Crest_NormalGrowth_N',4,5,3),"
+              + " (102,'Material_Crest_NormalGrowth_N',4,5,3)");
+      execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (101,'P9_Essence',10),(102,'P9_Essence',10)");
+
+      var minA = new Phase9Endgame(db, 101L, crestRoot, clock);
+      var minB = new Phase9Endgame(db, 102L, crestRoot, clock);
+      check(
+          Phase9GameplayRouter.dispatch(minA, wirePacket(0x5B01, 1), null, 1, 1L).body()[0] == 0,
+          "minimal schema fallback 0x5B01 succeeds for MinA");
+      check(
+          Phase9GameplayRouter.dispatch(
+                      minA,
+                      wirePacket(0x2267, List.of(new Phase9Wire.Trace(3, 5, 1)), "Crest_A"),
+                      null,
+                      1,
+                      2L)
+                  .body()[0]
+              == 0,
+          "minimal schema 0x2267 succeeds via p9_traits fast path");
+      check(
+          Phase9GameplayRouter.dispatch(minA, wirePacket(0xAA10, "Crest_A", 0, 2), null, 1, 3L)
+                  .body()[0]
+              == 0,
+          "minimal schema 0xAA10 succeeds via p9_traits fast path");
+      check(
+          Phase9GameplayRouter.dispatch(minA, wirePacket(0x70E6, "Crest_A"), null, 1, 4L).body()[0]
+              == 0,
+          "minimal schema 0x70E6 succeeds via p9_traits fast path");
+      check(
+          Phase9GameplayRouter.dispatch(
+                      minB,
+                      wirePacket(0x2267, List.of(new Phase9Wire.Trace(3, 5, 1)), "Crest_A"),
+                      null,
+                      2,
+                      5L)
+                  .body()[0]
+              == 1
+              && Phase9GameplayRouter.dispatch(
+                          minB, wirePacket(0xAA10, "Crest_A", 0, 2), null, 2, 6L)
+                      .body()[0]
+                  == 1
+              && Phase9GameplayRouter.dispatch(minB, wirePacket(0x70E6, "Crest_A"), null, 2, 7L)
+                      .body()[0]
+                  == 1,
+          "minimal schema without p4_account_collection rejects unowned MinB cleanly");
+    }
   }
 }
