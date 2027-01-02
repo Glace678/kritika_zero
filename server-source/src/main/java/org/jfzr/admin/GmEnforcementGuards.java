@@ -51,18 +51,50 @@ final class GmEnforcementGuards {
     return false;
   }
 
-  static boolean isProtectedAccount(Connection connection, String account) throws SQLException {
-    String normalized = normalizeAccountKey(account);
+  private static boolean isProtectedAccountLiteral(Connection connection, String normalized)
+      throws SQLException {
     if (normalized.isEmpty()) {
       return false;
     }
     if ("admin".equals(normalized)) {
       return true;
     }
-    if (!tableExists(connection, "p9_gm_roles")) {
+    return tableExists(connection, "p9_gm_roles")
+        && hasRole(connection, normalized, "SUPER_ADMIN");
+  }
+
+  private static long parsePositiveAccountId(String normalized) {
+    if (normalized == null || normalized.isEmpty()) {
+      return -1L;
+    }
+    try {
+      long id = Long.parseLong(normalized);
+      return id > 0L ? id : -1L;
+    } catch (NumberFormatException ex) {
+      return -1L;
+    }
+  }
+
+  static boolean isProtectedAccount(Connection connection, String account) throws SQLException {
+    String normalized = normalizeAccountKey(account);
+    if (normalized.isEmpty()) {
       return false;
     }
-    return hasRole(connection, normalized, "SUPER_ADMIN");
+    if (isProtectedAccountLiteral(connection, normalized)) {
+      return true;
+    }
+    long accountId = parsePositiveAccountId(normalized);
+    if (accountId <= 0L || !tableExists(connection, "account")) {
+      return false;
+    }
+    for (var row : rows(connection, "SELECT login FROM account WHERE id = ?", accountId)) {
+      Object rawLogin = row.get("login");
+      if (rawLogin != null
+          && isProtectedAccountLiteral(connection, normalizeAccountKey(String.valueOf(rawLogin)))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static boolean isProtectedCharacter(
