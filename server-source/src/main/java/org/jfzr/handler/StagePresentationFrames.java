@@ -7,6 +7,7 @@ package org.jfzr.handler;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.jfzr.combat.ChaosTower;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.DungeonEntry;
@@ -74,60 +75,80 @@ final class StagePresentationFrames {
       DungeonEntry.FrameInput accepted) {
     StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(game.ctx, accepted);
     var combat = clientSession.stageRoom().combat();
-    var tower = combat.hasTower() ? combat.tower() : null;
+    ChaosTower tower = combat.hasTower() ? combat.tower() : null;
     if (tower != null) {
-      var ch = CombatActionRouter.charOf(game, clientSession);
-      clientSession
-          .stageRoom()
-          .combat()
-          .bindCombat(
-              game.ctx.database(),
-              java.nio.file.Path.of(game.ctx.config().effectiveResourceRoot()),
-              clientSession,
-              tower.level(),
-              ch.level(),
-              game.ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty()));
-      game.ctx.sendPacket(clientSession, tower.start(clientSession, inputResult));
-      game.ctx.sendPacket(clientSession, tower.geometry(clientSession));
-      game.ctx.sendPacket(clientSession, stageBusinessFrames.miscs(clientSession));
-      game.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
+      sendTowerStageData(game, clientSession, stageBusinessFrames, inputResult, tower);
       return;
     }
     if (!legacyReplayFallback()) {
-      for (Packet packet :
-          inputResult == null
-              ? stageBusinessFrames.entryData(clientSession)
-              : stageBusinessFrames.entryData(clientSession, inputResult)) {
-        game.ctx.sendPacket(clientSession, packet);
-      }
+      sendEntryData(game, clientSession, stageBusinessFrames, inputResult);
       sendDynamicStageAuxiliary(game, clientSession);
       return;
     }
+    sendLegacyStageData(game, clientSession, stageBusinessFrames, inputResult);
+  }
+
+  private static void sendEntryData(
+      GameHandler game,
+      Session clientSession,
+      StageBusinessFrames stageBusinessFrames,
+      StartStagePacket.Result inputResult) {
+    for (Packet packet :
+        inputResult == null
+            ? stageBusinessFrames.entryData(clientSession)
+            : stageBusinessFrames.entryData(clientSession, inputResult)) {
+      game.ctx.sendPacket(clientSession, packet);
+    }
+  }
+
+  private static void sendTowerStageData(
+      GameHandler game,
+      Session clientSession,
+      StageBusinessFrames stageBusinessFrames,
+      StartStagePacket.Result inputResult,
+      ChaosTower tower) {
+    var ch = CombatActionRouter.charOf(game, clientSession);
+    clientSession
+        .stageRoom()
+        .combat()
+        .bindCombat(
+            game.ctx.database(),
+            java.nio.file.Path.of(game.ctx.config().effectiveResourceRoot()),
+            clientSession,
+            tower.level(),
+            ch.level(),
+            game.ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty()));
+    game.ctx.sendPacket(clientSession, tower.start(clientSession, inputResult));
+    game.ctx.sendPacket(clientSession, tower.geometry(clientSession));
+    game.ctx.sendPacket(clientSession, stageBusinessFrames.miscs(clientSession));
+    game.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
+  }
+
+  private static void sendLegacyStageData(
+      GameHandler game,
+      Session clientSession,
+      StageBusinessFrames stageBusinessFrames,
+      StartStagePacket.Result inputResult) {
     StageInfoDao.Segment segment =
         game.ctx.stageInfos().frameSegment(clientSession.currentStage(), "data");
-    if (segment != null) {
-      for (int index = segment.lo(); index <= segment.hi(); index++) {
-        int opcodeAt = ServerFrameCatalog.opcodeAt(index);
-        if (opcodeAt == 36249) {
-          game.ctx.sendPacket(
-              clientSession,
-              inputResult == null
-                  ? stageBusinessFrames.start(clientSession)
-                  : stageBusinessFrames.start(clientSession, inputResult));
-        } else if (opcodeAt == 7263) {
-          game.ctx.sendPacket(clientSession, stageBusinessFrames.miscs(clientSession));
-        } else if (opcodeAt == 60229) {
-          game.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
-        } else if (opcodeAt != 38903 && opcodeAt != 56143 && opcodeAt != 5389) {
-          sendBusinessReference(game, clientSession, index);
-        }
-      }
-    } else {
-      for (Packet packet :
-          inputResult == null
-              ? stageBusinessFrames.entryData(clientSession)
-              : stageBusinessFrames.entryData(clientSession, inputResult)) {
-        game.ctx.sendPacket(clientSession, packet);
+    if (segment == null) {
+      sendEntryData(game, clientSession, stageBusinessFrames, inputResult);
+      return;
+    }
+    for (int index = segment.lo(); index <= segment.hi(); index++) {
+      int opcodeAt = ServerFrameCatalog.opcodeAt(index);
+      if (opcodeAt == 36249) {
+        game.ctx.sendPacket(
+            clientSession,
+            inputResult == null
+                ? stageBusinessFrames.start(clientSession)
+                : stageBusinessFrames.start(clientSession, inputResult));
+      } else if (opcodeAt == 7263) {
+        game.ctx.sendPacket(clientSession, stageBusinessFrames.miscs(clientSession));
+      } else if (opcodeAt == 60229) {
+        game.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
+      } else if (opcodeAt != 38903 && opcodeAt != 56143 && opcodeAt != 5389) {
+        sendBusinessReference(game, clientSession, index);
       }
     }
   }
