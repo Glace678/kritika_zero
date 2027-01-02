@@ -71,7 +71,9 @@ public final class L011SoulPassiveBonusEngine {
     if (!ENABLED.get() || db == null || characterId <= 0) {
       return emptyBreakdown(0);
     }
-    try (Connection connection = db.open()) {
+    try (Connection connection = db.open();
+        L011SoulBonusCache.ReadSnapshot ignored =
+            new L011SoulBonusCache.ReadSnapshot(connection, !db.isReadOnlySnapshot())) {
       if (!L011SoulBonusCache.tableExists(connection, "l011_soul_equip_slot")
           || !L011SoulBonusCache.tableExists(connection, "p9_souls")) {
         return emptyBreakdown(0);
