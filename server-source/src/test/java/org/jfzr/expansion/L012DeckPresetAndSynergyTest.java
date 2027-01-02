@@ -82,6 +82,10 @@ public final class L012DeckPresetAndSynergyTest {
         testMultiPresetSwitchAndMirrorAtomicity(db, resRoot.toString());
         testSynergyActivationAndFallback(db, resRoot.toString());
         testAutoBattle0x034BOwnershipGuard(db);
+        testLegacyDeckMigrationToPresetZero(db, resRoot.toString());
+        testDelistedCardExcludedFromMirrorAndSynergy(db, resRoot.toString());
+        testStatCancellationRemovesZeroKey(tmpDir);
+        testCorruptedXmlDoesNotPoisonCatalogCache(tmpDir);
       }
       System.out.println("PASS L012DeckPresetAndSynergyTest assertions=" + assertions);
     } finally {
@@ -464,5 +468,231 @@ public final class L012DeckPresetAndSynergyTest {
                   conn, 1L, List.of("Card_DPS_1", "Card_God_Unowned")),
           "0x034B batch reject when any card is unowned");
     }
+  }
+
+  private static void testLegacyDeckMigrationToPresetZero(Database db, String root)
+      throws Exception {
+    execSql(
+        db,
+        "INSERT INTO account VALUES (3,'hero_three'),(4,'hero_four')");
+    execSql(
+        db,
+        "INSERT INTO game_character VALUES (103,3,'Rogue',60),(104,4,'Warrior',60)");
+    execSql(
+        db,
+        "INSERT INTO account_login_card(account_id,card_id,count,level) VALUES"
+            + " (2,'Card_DPS_1',2,1),(2,'Card_DPS_2',2,0),(2,'Card_DPS_3',1,0),"
+            + " (2,'Card_Tank_1',1,0),(2,'Card_ZeroCount',0,0),(2,'Card_Fake_Injected',5,0),"
+            + " (3,'Card_DPS_1',1,0),(3,'Card_DPS_2',1,0),(3,'Card_Tank_1',1,0),"
+            + " (4,'Card_DPS_1',1,0),(4,'Card_DPS_2',1,0)");
+    // Account 2: legacy deck has 2 valid cards + 1 non-whitelisted + 1 zero-count card
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_slot(account_id,slot_index,card_id,updated_at) VALUES"
+            + " (2,0,'Card_DPS_1',50),(2,1,'Card_DPS_2',50),"
+            + " (2,3,'Card_Fake_Injected',50),(2,4,'Card_ZeroCount',50)");
+    L012CardDeckPresetService.equipSlot(db, 2L, 0, 2, "Card_DPS_3", root, 400L);
+    var acc2Preset0 = L012CardDeckPresetService.listPresetSlots(db, 2L, 0);
+    check(acc2Preset0.size() == 3, "legacy valid slots preserved and illegal rows skipped");
+    check("Card_DPS_1".equals(acc2Preset0.get(0).cardId()), "migrated slot 0 preserved");
+    check("Card_DPS_2".equals(acc2Preset0.get(1).cardId()), "migrated slot 1 preserved");
+    check("Card_DPS_3".equals(acc2Preset0.get(2).cardId()), "new slot 2 equipped");
+    var acc2Legacy = Phase9WireCardCollection.listDeckSlots(db, 2L);
+    check(acc2Legacy.size() == 3, "p9_card_deck_slot mirrors migrated + new slots");
+
+    // Account 3: first equipSlot overwrites an existing legacy slot 0 while keeping legacy slot 1
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_slot(account_id,slot_index,card_id,updated_at) VALUES"
+            + " (3,0,'Card_DPS_1',50),(3,1,'Card_DPS_2',50)");
+    L012CardDeckPresetService.equipSlot(db, 3L, 0, 0, "Card_Tank_1", root, 401L);
+    var acc3Preset0 = L012CardDeckPresetService.listPresetSlots(db, 3L, 0);
+    check(acc3Preset0.size() == 2, "overwrite migrated slot 0 keeps legacy slot 1");
+    check("Card_Tank_1".equals(acc3Preset0.get(0).cardId()), "slot 0 overwritten with Card_Tank_1");
+    check("Card_DPS_2".equals(acc3Preset0.get(1).cardId()), "slot 1 preserved as Card_DPS_2");
+
+    // Account 4: first unequipSlot migrates legacy deck then removes only target slot
+    execSql(
+        db,
+        "INSERT INTO p9_card_deck_slot(account_id,slot_index,card_id,updated_at) VALUES"
+            + " (4,0,'Card_DPS_1',50),(4,1,'Card_DPS_2',50)");
+    L012CardDeckPresetService.unequipSlot(db, 4L, 0, 0, root, 402L);
+    var acc4Preset0 = L012CardDeckPresetService.listPresetSlots(db, 4L, 0);
+    check(acc4Preset0.size() == 1, "unequip on migrated legacy deck leaves remaining slot");
+    check("Card_DPS_2".equals(acc4Preset0.get(0).cardId()), "remaining legacy slot 1 preserved");
+    var acc4Legacy = Phase9WireCardCollection.listDeckSlots(db, 4L);
+    check(acc4Legacy.size() == 1, "p9_card_deck_slot retains remaining legacy slot after unequip");
+  }
+
+  private static void testDelistedCardExcludedFromMirrorAndSynergy(Database db, String root)
+      throws Exception {
+    // Account 2 currently has Card_DPS_1, Card_DPS_2, Card_DPS_3 (Crimson_3Set active)
+    var beforeDelist = L012CardDeckPresetService.evaluateActiveSynergy(db, 2L, root);
+    check(beforeDelist.activatedSynergies().size() == 1, "Crimson_3Set active before delisting");
+
+    // Delist Card_DPS_3 from RandomCardInfo
+    execSql(db, "DELETE FROM RandomCardInfo WHERE Id='Card_DPS_3'");
+    try {
+      var slotsAfterDelist = L012CardDeckPresetService.listPresetSlots(db, 2L, 0);
+      check(slotsAfterDelist.size() == 2, "delisted card excluded from listPresetSlots");
+      var synAfterDelist = L012CardDeckPresetService.evaluateActiveSynergy(db, 2L, root);
+      check(synAfterDelist.activatedSynergies().isEmpty(), "delisted card excluded from synergy");
+
+      // Equip another valid card in slot 3 -> triggers mirrorActivePresetInTxn
+      L012CardDeckPresetService.equipSlot(db, 2L, 0, 3, "Card_Tank_1", root, 410L);
+      var mirrored = Phase9WireCardCollection.listDeckSlots(db, 2L);
+      check(mirrored.size() == 3, "delisted card not mirrored to p9_card_deck_slot");
+      check(
+          mirrored.stream().noneMatch(s -> "Card_DPS_3".equals(s.cardId())),
+          "p9_card_deck_slot does not contain delisted Card_DPS_3");
+    } finally {
+      execSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_DPS_3','LEGENDARY')");
+    }
+  }
+
+  private static void testStatCancellationRemovesZeroKey(Path tmpDir) throws Exception {
+    Path cancelRoot = Files.createDirectories(tmpDir.resolve("res-cancel"));
+    Path appleDir = Files.createDirectories(cancelRoot.resolve("AppleMain"));
+    Files.writeString(
+        appleDir.resolve("Cards.xml"),
+        """
+        <allm>
+          <Cards>
+            <item>
+              <Id value="Card_Pos"/>
+              <Series value="CancelSet"/>
+              <RewardStatus>
+                <item><key value="AttackPower"/><value value="100.0"/></item>
+                <item><key value="CritRate"/><value value="10.0"/></item>
+                <item><key value="Defense"/><value value="50.0"/></item>
+                <item><key value="Defense"/><value value="-50.0"/></item>
+              </RewardStatus>
+            </item>
+            <item>
+              <Id value="Card_Neg"/>
+              <Series value="CancelSet"/>
+              <RewardStatus>
+                <item><key value="AttackPower"/><value value="-100.0"/></item>
+              </RewardStatus>
+            </item>
+          </Cards>
+          <Synergies>
+            <item>
+              <Id value="Cancel_2Set"/>
+              <Series value="CancelSet"/>
+              <RequiredCount value="2"/>
+              <RewardStatus>
+                <item><key value="CritRate"/><value value="-10.0"/></item>
+              </RewardStatus>
+            </item>
+          </Synergies>
+        </allm>
+        """);
+    var result =
+        L012CardSynergyCalculator.calculate(
+            cancelRoot.toString(),
+            List.of(
+                new L012CardSynergyCalculator.EquippedCard("Card_Pos", 0),
+                new L012CardSynergyCalculator.EquippedCard("Card_Neg", 0)));
+    check(
+        !result.singleCardStats().containsKey("AttackPower"),
+        "mergeFinite removes AttackPower when +100.0 + (-100.0) == 0.0");
+    check(
+        !result.singleCardStats().containsKey("Defense"),
+        "appendStatusPair removes Defense when +50.0 + (-50.0) == 0.0");
+    check(
+        !result.totalStats().containsKey("AttackPower"),
+        "totalStats does not retain zero AttackPower key");
+    check(
+        !result.totalStats().containsKey("CritRate"),
+        "totalStats removes CritRate when single +10.0 + synergy -10.0 == 0.0");
+  }
+
+  private static void testCorruptedXmlDoesNotPoisonCatalogCache(Path tmpDir) throws Exception {
+    Path brokenRoot = Files.createDirectories(tmpDir.resolve("res-corrupt"));
+    Path appleDir = Files.createDirectories(brokenRoot.resolve("AppleMain"));
+    Path cardsXml = appleDir.resolve("Cards.xml");
+    // Step 1: Write malformed XML (truncated) -> degraded empty result, NOT cached
+    Files.writeString(
+        cardsXml,
+        "<allm><Cards><item><Id value=\"Card_Rec_1\"/><RewardStatus><item>"
+            + "<key value=\"AttackPower\"/><value value=\"200.0\"/>");
+    var brokenRes =
+        L012CardSynergyCalculator.calculate(
+            brokenRoot.toString(),
+            List.of(new L012CardSynergyCalculator.EquippedCard("Card_Rec_1", 0)));
+    check(brokenRes.totalStats().isEmpty(), "corrupted XML returns degraded empty stats");
+
+    // Step 2: Write partially-parseable XML (item 1 valid, item 2 invalid number) -> atomic discard
+    Files.writeString(
+        cardsXml,
+        """
+        <allm><Cards>
+          <item>
+            <Id value="Card_Rec_1"/>
+            <RewardStatus><item><key value="AttackPower"/><value value="200.0"/></item></RewardStatus>
+          </item>
+          <item>
+            <Id value="Card_Rec_2"/>
+            <StarScale value="NOT_A_NUMBER"/>
+          </item>
+        </Cards></allm>
+        """);
+    var partialRes =
+        L012CardSynergyCalculator.calculate(
+            brokenRoot.toString(),
+            List.of(new L012CardSynergyCalculator.EquippedCard("Card_Rec_1", 0)));
+    check(
+        partialRes.totalStats().isEmpty(),
+        "mid-parse failure discards partial cards and does not cache");
+
+    // Step 3: Repair Cards.xml on disk -> auto-recovers WITHOUT calling clearCache()
+    Files.writeString(
+        cardsXml,
+        """
+        <allm>
+          <Cards>
+            <item>
+              <Id value="Card_Rec_1"/>
+              <Series value="Phoenix"/>
+              <RewardStatus>
+                <item><key value="AttackPower"/><value value="200.0"/></item>
+              </RewardStatus>
+            </item>
+            <item>
+              <Id value="Card_Rec_2"/>
+              <Series value="Phoenix"/>
+              <RewardStatus>
+                <item><key value="Defense"/><value value="40.0"/></item>
+              </RewardStatus>
+            </item>
+          </Cards>
+          <Synergies>
+            <item>
+              <Id value="Phoenix_2Set"/>
+              <Series value="Phoenix"/>
+              <RequiredCount value="2"/>
+              <RewardStatus>
+                <item><key value="MaxHp"/><value value="300.0"/></item>
+              </RewardStatus>
+            </item>
+          </Synergies>
+        </allm>
+        """);
+    var recovered =
+        L012CardSynergyCalculator.calculate(
+            brokenRoot.toString(),
+            List.of(
+                new L012CardSynergyCalculator.EquippedCard("Card_Rec_1", 0),
+                new L012CardSynergyCalculator.EquippedCard("Card_Rec_2", 0)));
+    check(recovered.activatedSynergies().size() == 1, "repaired XML recovers synergy auto-cache");
+    checkClose(
+        recovered.totalStats().getOrDefault("AttackPower", 0.0),
+        200.0,
+        "repaired XML recovers AttackPower");
+    checkClose(
+        recovered.totalStats().getOrDefault("MaxHp", 0.0),
+        300.0,
+        "repaired XML recovers Phoenix_2Set MaxHp");
   }
 }

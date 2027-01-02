@@ -70,6 +70,8 @@ public final class L012CardSynergyCalculator {
     static final SynergyCatalog EMPTY = new SynergyCatalog(Map.of(), List.of());
   }
 
+  private record LoadOutcome(SynergyCatalog catalog, boolean complete) {}
+
   private L012CardSynergyCalculator() {}
 
   public static void clearCache() {
@@ -81,7 +83,16 @@ public final class L012CardSynergyCalculator {
       return SynergyCatalog.EMPTY;
     }
     Path key = Path.of(resourceRoot).toAbsolutePath().normalize();
-    return CATALOG_CACHE.computeIfAbsent(key, L012CardSynergyCalculator::loadCatalog);
+    SynergyCatalog cached = CATALOG_CACHE.get(key);
+    if (cached != null) {
+      return cached;
+    }
+    LoadOutcome outcome = loadCatalog(key);
+    if (outcome.complete()) {
+      SynergyCatalog previous = CATALOG_CACHE.putIfAbsent(key, outcome.catalog());
+      return previous != null ? previous : outcome.catalog();
+    }
+    return outcome.catalog();
   }
 
   public static SynergyResult calculate(String resourceRoot, List<EquippedCard> equippedCards) {
@@ -175,18 +186,21 @@ public final class L012CardSynergyCalculator {
     return activated;
   }
 
-  private static SynergyCatalog loadCatalog(Path root) {
+  private static LoadOutcome loadCatalog(Path root) {
     Map<String, CardMeta> cards = new LinkedHashMap<>();
     List<SynergyRule> rules = new ArrayList<>();
+    boolean complete = true;
     Path cardsXml = resolveCardsXml(root);
     if (cardsXml != null) {
-      parseXmlInto(cardsXml, cards, rules);
+      complete &= parseXmlInto(cardsXml, cards, rules);
     }
     Path collectionXml = root.resolve("Common/Database/CardCollectionInfo_CN.xml");
     if (Files.isRegularFile(collectionXml)) {
-      parseXmlInto(collectionXml, cards, rules);
+      complete &= parseXmlInto(collectionXml, cards, rules);
     }
-    return new SynergyCatalog(Collections.unmodifiableMap(cards), List.copyOf(rules));
+    SynergyCatalog snapshot =
+        new SynergyCatalog(Collections.unmodifiableMap(cards), List.copyOf(rules));
+    return new LoadOutcome(snapshot, complete);
   }
 
   private static Path resolveCardsXml(Path root) {
@@ -201,16 +215,24 @@ public final class L012CardSynergyCalculator {
     return null;
   }
 
-  private static void parseXmlInto(
+  private static boolean parseXmlInto(
       Path xmlPath, Map<String, CardMeta> cards, List<SynergyRule> rules) {
     try {
       String text = readXmlText(xmlPath);
       Document doc =
           secureFactory().newDocumentBuilder().parse(new InputSource(new StringReader(text)));
-      parseCardContainers(doc, cards);
-      parseSynergyContainers(doc, rules);
+      Map<String, CardMeta> localCards = new LinkedHashMap<>(cards);
+      List<SynergyRule> localRules = new ArrayList<>(rules);
+      parseCardContainers(doc, localCards);
+      parseSynergyContainers(doc, localRules);
+      cards.clear();
+      cards.putAll(localCards);
+      rules.clear();
+      rules.addAll(localRules);
+      return true;
     } catch (Exception ex) {
       log.warn("[l012-synergy] failed parsing {}: {}", xmlPath.getFileName(), ex.getMessage());
+      return false;
     }
   }
 
@@ -346,12 +368,17 @@ public final class L012CardSynergyCalculator {
     if (!Double.isFinite(amount)) {
       throw new IllegalArgumentException("Non-finite card synergy stat: " + key);
     }
-    if (amount != 0.0) {
-      double next = stats.getOrDefault(key, 0.0) + amount;
-      if (!Double.isFinite(next)) {
-        throw new IllegalArgumentException("Card synergy stat overflow: " + key);
-      }
+    if (amount == 0.0) {
+      return;
+    }
+    double next = stats.getOrDefault(key, 0.0) + amount;
+    if (!Double.isFinite(next)) {
+      throw new IllegalArgumentException("Card synergy stat overflow: " + key);
+    }
+    if (next != 0.0) {
       stats.put(key, next);
+    } else {
+      stats.remove(key);
     }
   }
 
@@ -365,6 +392,8 @@ public final class L012CardSynergyCalculator {
       }
       if (next != 0.0) {
         target.put(entry.getKey(), next);
+      } else {
+        target.remove(entry.getKey());
       }
     }
   }
