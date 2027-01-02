@@ -70,6 +70,8 @@ public final class InventoryActions {
 
   private void remove(Session clientSession, Packet packet) {
     byte flag;
+    boolean committed = false;
+    InventoryActionDao.Removal committedRemoval = null;
     try {
       InventoryActionCodec.Remove currentRemove = InventoryActionCodec.readRemove(packet.body());
       if (clientSession.characterId() <= 0) {
@@ -86,33 +88,13 @@ public final class InventoryActions {
                 currentRemove.slot(),
                 currentRemove.count());
         if (removal.ok()) {
-          this.context.sendPacket(
-              clientSession,
-              new Packet(
-                  60812,
-                  InventoryActionCodec.removedItem(
-                      removal.before(), removal.remaining(), currentRemove.count())));
-          log.info(
-              "[inventory-remove] char={} tab={} slot={} row={} removed={} remaining={} committed",
-              new Object[] {
-                clientSession.characterId(),
-                removal.before().tab(),
-                currentRemove.slot(),
-                removal.before().id(),
-                currentRemove.count(),
-                removal.remaining()
-              });
+          committed = true;
+          committedRemoval = removal;
+          publishCommittedRemove(clientSession, currentRemove, removal);
           return;
         }
 
-        String code = removal.code();
-
-        flag =
-            switch (code) {
-              case "INVALID_TAB" -> 10;
-              case "CANNOT_DISCARD" -> 8;
-              default -> 4;
-            };
+        flag = rejectionFlag(removal.code());
         log.info(
             "[inventory-remove] char={} tab={} slot={} rejected={} result={}",
             new Object[] {
@@ -124,6 +106,10 @@ public final class InventoryActions {
             });
       }
     } catch (RuntimeException runtimeException) {
+      if (committed) {
+        compensateCommittedRemove(clientSession, committedRemoval, runtimeException);
+        return;
+      }
       flag = 4;
       log.warn(
           "[inventory-remove] char={} rejected: {}",
@@ -133,5 +119,66 @@ public final class InventoryActions {
 
     this.context.sendPacket(
         clientSession, new Packet(64462, InventoryActionCodec.removeResult(flag)));
+  }
+
+  private void publishCommittedRemove(
+      Session clientSession,
+      InventoryActionCodec.Remove currentRemove,
+      InventoryActionDao.Removal removal) {
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            60812,
+            InventoryActionCodec.removedItem(
+                removal.before(), removal.remaining(), currentRemove.count())));
+    log.info(
+        "[inventory-remove] char={} tab={} slot={} row={} removed={} remaining={} committed",
+        new Object[] {
+          clientSession.characterId(),
+          removal.before().tab(),
+          currentRemove.slot(),
+          removal.before().id(),
+          currentRemove.count(),
+          removal.remaining()
+        });
+  }
+
+  private static byte rejectionFlag(String code) {
+    return switch (code) {
+      case "INVALID_TAB" -> 10;
+      case "CANNOT_DISCARD" -> 8;
+      default -> 4;
+    };
+  }
+
+  private void compensateCommittedRemove(
+      Session clientSession, InventoryActionDao.Removal removal, RuntimeException failure) {
+    int characterId = clientSession.characterId();
+    log.warn(
+        "[inventory-remove] char={} committed; resyncing inventory after publish failure",
+        characterId,
+        failure);
+    if (clientSession.channel() == null || !clientSession.channel().isActive()) {
+      clientSession.pendingInventoryRestore(characterId);
+      log.warn("[inventory-remove] char={} channel unavailable; deferred inventory restore", characterId);
+      return;
+    }
+    try {
+      if (removal != null && removal.before() != null && removal.remaining() == 0) {
+        this.context.sendPacket(
+            clientSession,
+            new Packet(
+                60812,
+                BackpackSender.buildEmpty(removal.before().tab(), removal.before().slot())));
+      }
+      FeatureDb featureDb =
+          this.context.features() != null
+              ? this.context.features().db()
+              : new FeatureDb(this.context.database());
+      BackpackSender.sendAll(this.context, featureDb, clientSession, (long) characterId);
+    } catch (RuntimeException unavailable) {
+      clientSession.pendingInventoryRestore(characterId);
+      log.warn("[inventory-remove] char={} inventory resync deferred", characterId, unavailable);
+    }
   }
 }

@@ -156,7 +156,7 @@ final class InventoryBagStore {
     try (Connection connection = owner.db.open();
         PreparedStatement findCharacterInventory = connection.prepareStatement(
             "SELECT count(*) FROM character_inventory WHERE character_id=? AND slot_index >="
-            + " 0");) {
+            + " 0 AND equipped = 0");) {
       findCharacterInventory.setLong(1, usedSlotsId);
 
       try (ResultSet rows = findCharacterInventory.executeQuery()) {
