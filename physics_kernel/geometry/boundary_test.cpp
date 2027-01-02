@@ -154,6 +154,96 @@ void checkExtremeFiniteBoundsAndEquivalence() {
     }
 }
 
+void checkOrient3ScalingAndMixedScale() {
+    const double scales[] = {1.0, 1e120, 1e-120, 1e160};
+    for (double s : scales) {
+        pg::Vec a{0, 0, 0};
+        pg::Vec b{s, 0, 0};
+        pg::Vec c{0, s, 0};
+        pg::Vec pos{0, 0, s};
+        pg::Vec neg{0, 0, -s};
+        pg::Vec coplanar{0.5 * s, 0.5 * s, 0};
+        require(pg::orient3(a, b, c, pos) == 1, "orient3 positive at scale");
+        require(pg::orient3(a, b, c, neg) == -1, "orient3 negative at scale");
+        require(pg::orient3(a, b, c, coplanar) == 0, "orient3 coplanar at scale");
+    }
+    require(pg::orient3({}, {}, {}, {}) == 0, "orient3 all-zero must return 0");
+
+    // 极端混尺度冷路径（触发 BigInt 精确展开）
+    require(pg::orient3({0, 0, 0}, {1e150, 0, 0}, {0, 1e-150, 0}, {0, 0, 1e-150}) == 1,
+            "orient3 mixed-scale 1e150/1e-150 positive");
+    require(pg::orient3({0, 0, 0}, {1e150, 0, 0}, {0, 1e-150, 0}, {0, 0, -1e-150}) == -1,
+            "orient3 mixed-scale 1e150/1e-150 negative");
+    require(pg::orient3({0, 0, 0}, {1e200, 0, 0}, {0, 1e-200, 0}, {0, 0, 1e-200}) == 1,
+            "orient3 mixed-scale 1e200/1e-200 positive");
+    require(pg::orient3({0, 0, 0}, {1e200, 0, 0}, {0, 1e-200, 0}, {1e200, 1e-200, 0}) == 0,
+            "orient3 mixed-scale coplanar");
+
+    // 非有限输入仍须抛出 std::invalid_argument
+    expectInvalidArgument([] { (void)pg::orient3({kNaN, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}); },
+                          "orient3 NaN");
+    expectInvalidArgument([] { (void)pg::orient3({0, 0, 0}, {kPosInf, 0, 0}, {0, 1, 0}, {0, 0, 1}); },
+                          "orient3 +Inf");
+    expectInvalidArgument([] { (void)pg::orient3({0, 0, 0}, {1, 0, 0}, {0, kNegInf, 0}, {0, 0, 1}); },
+                          "orient3 -Inf");
+}
+
+void checkExtremeScaleGjkAndEpa() {
+    // 1e160 分离与重叠 GJK
+    pg::Shape smallLargeBox = pg::Shape::box({1e155, 1e155, 1e155});
+    pg::Motion sepA{smallLargeBox, {0, 0, 0}};
+    pg::Motion sepB{smallLargeBox, {1e160, 0, 0}};
+    pg::GjkResult sepLarge = pg::distance(pg::difference(sepA, sepB, 0), 4e-13);
+    require(sepLarge.state == pg::GjkState::separated, "GJK 1e160 separated state");
+    require(std::isfinite(sepLarge.distance) && std::abs(sepLarge.distance - 9.9998e159) <= 1e147,
+            "GJK 1e160 separated distance");
+
+    pg::Shape hugeBox = pg::Shape::box({1e160, 1e160, 1e160});
+    pg::Motion ovA{hugeBox, {0, 0, 0}};
+    pg::Motion ovB{hugeBox, {0.5e160, 0, 0}};
+    pg::GjkResult ovLarge = pg::distance(pg::difference(ovA, ovB, 0), 4e-13);
+    require(ovLarge.state == pg::GjkState::nearOrIntersecting, "GJK 1e160 overlapping state");
+
+    // 1e-170 分离 GJK
+    pg::Shape tinyBox = pg::Shape::box({1e-175, 1e-175, 1e-175});
+    pg::Motion tinyA{tinyBox, {0, 0, 0}};
+    pg::Motion tinyB{tinyBox, {1e-170, 0, 0}};
+    pg::GjkResult sepTiny = pg::distance(pg::difference(tinyA, tinyB, 0), 1e-180);
+    require(sepTiny.state == pg::GjkState::separated, "GJK 1e-170 separated state");
+    require(std::isfinite(sepTiny.distance) && std::abs(sepTiny.distance - 9.9998e-171) <= 1e-182,
+            "GJK 1e-170 separated distance");
+
+    // 1e120 重叠 EPA 与 interiorMargin
+    double marginLarge = pg::interiorMargin({1e120, 1e120, 1e120}, {-1e120, -1e120, 1e120},
+                                            {-1e120, 1e120, -1e120}, {1e120, -1e120, -1e120});
+    double marginTiny = pg::interiorMargin({1e-120, 1e-120, 1e-120}, {-1e-120, -1e-120, 1e-120},
+                                           {-1e-120, 1e-120, -1e-120}, {1e-120, -1e-120, -1e-120});
+    require(std::abs(marginLarge - 0.25) < 1e-12 && std::abs(marginTiny - 0.25) < 1e-12,
+            "interiorMargin scaled symmetry");
+
+    pg::Shape box120 = pg::Shape::box({1e120, 1e120, 1e120});
+    pg::Motion epaA{box120, {0, 0, 0}};
+    pg::Motion epaB{box120, {0.5e120, 0, 0}};
+    pg::Support epaSup = pg::difference(epaA, epaB, 0);
+    pg::GjkResult epaGjk = pg::distance(epaSup, 4e-13);
+    require(epaGjk.state == pg::GjkState::nearOrIntersecting, "GJK 1e120 overlap state");
+    pg::EpaResult epaRes = pg::penetration(epaSup, epaGjk, 5e-8);
+    require(epaRes.state == pg::EpaState::converged, "EPA 1e120 converged");
+    require(std::isfinite(epaRes.lowerDepth) && std::abs(epaRes.lowerDepth - 1.5e120) <= 1e108,
+            "EPA 1e120 penetration depth");
+    require(std::abs(epaRes.normal.x - 1.0) < 1e-9 && std::abs(epaRes.normal.y) < 1e-9
+            && std::abs(epaRes.normal.z) < 1e-9, "EPA 1e120 normal");
+    require(epaRes.vertexCount - epaRes.edgeCount + epaRes.faceCount == 2, "EPA 1e120 Euler invariant");
+
+    // 普通尺度回归不变量
+    pg::Shape unitBox = pg::Shape::box({1, 1, 1});
+    pg::Support unitSup = pg::difference(pg::Motion{unitBox, {}}, pg::Motion{unitBox, {0.5, 0, 0}}, 0);
+    pg::GjkResult unitGjk = pg::distance(unitSup, 4e-13);
+    pg::EpaResult unitEpa = pg::penetration(unitSup, unitGjk, 5e-8);
+    require(unitEpa.state == pg::EpaState::converged && std::abs(unitEpa.lowerDepth - 1.5) < 1e-7,
+            "ordinary scale EPA depth regression");
+}
+
 }  // namespace
 
 int main() {
@@ -162,6 +252,8 @@ int main() {
     checkEmptySceneBehavior();
     checkDegenerateAndStaticQueries();
     checkExtremeFiniteBoundsAndEquivalence();
+    checkOrient3ScalingAndMixedScale();
+    checkExtremeScaleGjkAndEpa();
     std::cout << "BVH_BOUNDARY_OK\n";
     return 0;
 }
