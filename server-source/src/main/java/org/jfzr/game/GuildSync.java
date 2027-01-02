@@ -218,79 +218,80 @@ public final class GuildSync {
 
   public static void publish(GameContext gameContext, Session clientSession) {
     registerContext(gameContext);
-    if (clientSession.characterId() > 0) {
-      GuildDao guildDao = new GuildDao(gameContext.database());
-      GuildDao.Transition transition = guildDao.reconcile((long) clientSession.characterId());
-      if (transition.changed() && transition.before() != null && transition.before().novice()) {
-        CharacterDao.Character character =
-            gameContext.characters().findById((long) clientSession.characterId());
-        gameContext.sendRaw(
-            clientSession,
-            packet(
-                10664,
-                m(
-                    "GuildId",
-                    transition.before().id(),
-                    "Result",
-                    0L,
-                    "BlockExpiration",
-                    0L,
-                    "IsNoviceGuild",
-                    1L)));
-        removed(
-            gameContext,
-            transition.before(),
-            character.name(),
-            (long) clientSession.characterId(),
-            false);
-      }
-
-      org.jfzr.feature.SoloGuildProgress.attend(
-          gameContext.database(), clientSession.characterId());
-      snapshot(gameContext, clientSession, true);
+    if (clientSession.characterId() <= 0) {
+      return;
     }
+    GuildDao guildDao = new GuildDao(gameContext.database());
+    GuildDao.Transition transition = guildDao.reconcile((long) clientSession.characterId());
+    if (transition.changed() && transition.before() != null && transition.before().novice()) {
+      CharacterDao.Character character =
+          gameContext.characters().findById((long) clientSession.characterId());
+      gameContext.sendRaw(
+          clientSession,
+          packet(
+              10664,
+              m(
+                  "GuildId",
+                  transition.before().id(),
+                  "Result",
+                  0L,
+                  "BlockExpiration",
+                  0L,
+                  "IsNoviceGuild",
+                  1L)));
+      removed(
+          gameContext,
+          transition.before(),
+          character.name(),
+          (long) clientSession.characterId(),
+          false);
+    }
+
+    org.jfzr.feature.SoloGuildProgress.attend(
+        gameContext.database(), clientSession.characterId());
+    snapshot(gameContext, clientSession, true);
   }
 
   public static void snapshot(GameContext gameContext, Session clientSession, boolean enabled) {
     registerContext(gameContext);
-    if (clientSession.characterId() > 0) {
-      GuildDao guildDao = new GuildDao(gameContext.database());
-      GuildDao.Guild currentGuild = guildDao.current((long) clientSession.characterId());
-      var roster =
-          currentGuild == null
-              ? List.<Map<String, Object>>of()
-              : guildDao.members(currentGuild.oid()).stream()
-                  .map(inputMember -> m("Value", member(gameContext, inputMember)))
-                  .toList();
+    if (clientSession.characterId() <= 0) {
+      return;
+    }
+    GuildDao guildDao = new GuildDao(gameContext.database());
+    GuildDao.Guild currentGuild = guildDao.current((long) clientSession.characterId());
+    var roster =
+        currentGuild == null
+            ? List.<Map<String, Object>>of()
+            : guildDao.members(currentGuild.oid()).stream()
+                .map(inputMember -> m("Value", member(gameContext, inputMember)))
+                .toList();
+    gameContext.sendRaw(
+        clientSession,
+        packet(
+            21060,
+            m(
+                "Result",
+                currentGuild == null ? 1L : 0L,
+                "MyGuild",
+                guild(gameContext, currentGuild, roster))));
+    gameContext.sendRaw(clientSession, packet(34327, m("Step", 0L, "MemberList", List.of())));
+    if (currentGuild != null) {
+      gameContext.sendRaw(clientSession, packet(34327, m("Step", 1L, "MemberList", roster)));
+    }
+
+    gameContext.sendRaw(clientSession, packet(34327, m("Step", 2L, "MemberList", List.of())));
+    CharacterDao.Character character =
+        gameContext.characters().findById((long) clientSession.characterId());
+    if (enabled && character != null && !clientSession.account().isBlank()) {
+      RoleBusinessFrames frames = new RoleBusinessFrames(gameContext);
       gameContext.sendRaw(
           clientSession,
-          packet(
-              21060,
-              m(
-                  "Result",
-                  currentGuild == null ? 1L : 0L,
-                  "MyGuild",
-                  guild(gameContext, currentGuild, roster))));
-      gameContext.sendRaw(clientSession, packet(34327, m("Step", 0L, "MemberList", List.of())));
-      if (currentGuild != null) {
-        gameContext.sendRaw(clientSession, packet(34327, m("Step", 1L, "MemberList", roster)));
-      }
-
-      gameContext.sendRaw(clientSession, packet(34327, m("Step", 2L, "MemberList", List.of())));
-      CharacterDao.Character character =
-          gameContext.characters().findById((long) clientSession.characterId());
-      if (enabled && character != null && !clientSession.account().isBlank()) {
-        gameContext.sendRaw(
-            clientSession,
-            new RoleBusinessFrames(gameContext)
-                .byOpcode(
-                    new RoleBusinessFrames(gameContext)
-                        .snapshot(clientSession.account(), character, clientSession.villageEntry()),
-                    15724));
-      }
-
-      floating(gameContext, clientSession, List.of(character == null ? "" : character.name()));
+          frames.byOpcode(
+              frames.snapshot(clientSession.account(), character, clientSession.villageEntry()),
+              15724));
     }
+
+    floating(gameContext, clientSession, List.of(character == null ? "" : character.name()));
   }
 
   public static void afterPacket(GameContext context, Session session, Packet packet) {

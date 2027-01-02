@@ -287,12 +287,7 @@ public final class GuildHandler {
     }
     for (GuildDao.DissolvedMember member : dissolution.members()) {
       GuildSync.removed(this.ctx, dissolution.guild(), member.name(), member.character(), false);
-
-      for (Session session : this.ctx.sessions().all()) {
-        if ((long) session.characterId() == member.character()) {
-          GuildSync.snapshot(this.ctx, session, true);
-        }
-      }
+      refreshCharacterSnapshots(member.character());
     }
   }
 
@@ -309,14 +304,16 @@ public final class GuildHandler {
     if (change9.changed()) {
       GuildSync.removed(
           this.ctx, change9.guild(), text(lookup, "ExpelleeId"), change9.target(), true);
-
-      for (Session clientSession5 : this.ctx.sessions().all()) {
-        if ((long) clientSession5.characterId() == change9.target()) {
-          GuildSync.snapshot(this.ctx, clientSession5, true);
-        }
-      }
-
+      refreshCharacterSnapshots(change9.target());
       GuildSync.refreshGuild(this.ctx, change9.guild().oid());
+    }
+  }
+
+  private void refreshCharacterSnapshots(long targetCharacterId) {
+    for (Session session : this.ctx.sessions().all()) {
+      if ((long) session.characterId() == targetCharacterId) {
+        GuildSync.snapshot(this.ctx, session, true);
+      }
     }
   }
 
