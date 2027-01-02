@@ -59,9 +59,8 @@ public final class ReviveSync {
       String roleName,
       ConsumableUseDao$Resources resources,
       ReviveDao.Receipt receipt) {
-    P12CombatReports.authorizeRebirth(clientSession);
+    P12CombatReports.authorizeRebirth(ctx.database(), clientSession);
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
-    P12CombatReports.authorizeRebirth(clientSession);
     ctx.sendRaw(
         clientSession,
         new Packet(
@@ -73,6 +72,10 @@ public final class ReviveSync {
         clientSession,
         new ConsumableUseDao$Resources(
             resources.maxHp(), resources.maxMp(), resources.maxHp(), resources.maxMp()));
+    if (clientSession.playerSerial() > 0) {
+      P12CombatReports.defaultBuffScheduler()
+          .setActorHp(clientSession.playerSerial(), resources.maxHp(), resources.maxHp());
+    }
     GoldSender.sendField(ctx, clientSession, 6, receipt.daily());
     GoldSender.sendField(ctx, clientSession, 7, receipt.owned());
   }

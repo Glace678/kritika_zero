@@ -147,33 +147,55 @@ public final class P12CombatReports {
     defaultBuffScheduler = scheduler != null ? scheduler : new BuffTickScheduler(null, null);
   }
 
+  public static BuffTickScheduler defaultBuffScheduler() {
+    return defaultBuffScheduler;
+  }
+
   public static ActorReportState stateOf(Session session) {
     String key = sessionKey(session);
     return STATES.computeIfAbsent(key, ignored -> new ActorReportState());
   }
 
   public static void authorizeRebirth(Session session) {
+    authorizeRebirth(null, session);
+  }
+
+  public static void authorizeRebirth(Database db, Session session) {
     ActorReportState state = stateOf(session);
     state.rebirthAuthorized = true;
     state.dead = false;
-    float[] anchor = session != null ? session.scenePosition() : null;
-    if (CombatReportValues.isFiniteVec3(anchor)) {
-      state.deathPosition = anchor.clone();
-    } else if (state.deathPosition == null && CombatReportValues.isFiniteVec3(state.lastPosition)) {
-      state.deathPosition = state.lastPosition.clone();
+    if (state.deathPosition == null && session != null) {
+      float[] anchor = session.scenePosition();
+      if (CombatReportValues.isFiniteVec3(anchor)) {
+        state.deathPosition = anchor.clone();
+      }
     }
+    cleanupDeathTransientState(db, session, defaultBuffScheduler, System.currentTimeMillis());
   }
 
   public static void recordVerifiedPositionSync(Session session, float[] pos, long clientTs) {
-    if (!ENABLED || pos == null || pos.length < 3) {
+    if (!ENABLED || session == null || pos == null || pos.length < 3) {
       return;
     }
     ActorReportState state = stateOf(session);
+    if (isAuthoritativelyDead(session) || state.dead) {
+      return;
+    }
     state.lastPosition = pos;
     state.lastPositionTimestamp = (int) clientTs;
-    if (session != null) {
-      session.scenePosition(pos);
+    session.scenePosition(pos);
+  }
+
+  private static void cleanupDeathTransientState(
+      Database db, Session session, BuffTickScheduler buffs, long nowMs) {
+    if (session == null) {
+      return;
     }
+    if (session.playerSerial() > 0 && buffs != null) {
+      buffs.detachAll(session.playerSerial(), false, nowMs);
+      buffs.removeFloorsByOwner(session.playerSerial());
+    }
+    clearAwakeningAndSpecialAttack(db, session, nowMs);
   }
 
   public static void clearState(Session session) {
@@ -416,11 +438,7 @@ public final class P12CombatReports {
         } else if (CombatReportValues.isFiniteVec3(state.lastPosition)) {
           state.deathPosition = state.lastPosition.clone();
         }
-        if (session.playerSerial() > 0) {
-          buffs.detachAll(session.playerSerial(), false, nowMs);
-          buffs.removeFloorsByOwner(session.playerSerial());
-        }
-        clearAwakeningAndSpecialAttack(db, session, nowMs);
+        cleanupDeathTransientState(db, session, buffs, nowMs);
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
@@ -977,12 +995,12 @@ public final class P12CombatReports {
 
   private static void applyPositionSync(
       Database db, byte[] body, Session session, ActorReportState state) {
-    if (body.length < 20) {
+    if (body.length < 20 || session == null || isAuthoritativelyDead(session) || state.dead) {
       return;
     }
     PacketReader r = new PacketReader(body);
     int serial = (int) r.u32();
-    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
+    if (session.playerSerial() > 0 && serial != session.playerSerial()) {
       return;
     }
     float[] pos = new float[] {
@@ -998,9 +1016,7 @@ public final class P12CombatReports {
     }
     state.lastPosition = pos;
     state.lastPositionTimestamp = (int) clientTs;
-    if (session != null) {
-      session.scenePosition(pos);
-    }
+    session.scenePosition(pos);
   }
 
   private static void trackProjectileSerials(byte[] body, ActorReportState state, boolean add) {
