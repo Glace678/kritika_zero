@@ -939,29 +939,85 @@ final class P12CashShop {
     }
   }
 
+  private static final long[] VIP_TIER_MIN_POINTS = {0L, 200L, 1200L, 2800L, 4800L, 5400L};
+
+  private static String vipTierNameForStep(int step) {
+    return switch (step) {
+      case 1 -> "BRONZE";
+      case 2 -> "SILVER";
+      case 3 -> "GOLD";
+      case 4 -> "DIAMOND";
+      case 5 -> "MASTER";
+      case 6 -> "BARON";
+      default -> null;
+    };
+  }
+
+  private static long vipStepMinPoint(Connection conn, int targetStep) throws SQLException {
+    String tier = vipTierNameForStep(targetStep);
+    if (tier != null && TradeModels.tableExists(conn, "vip_level_rule")) {
+      String sql = "SELECT MIN(min_point) FROM vip_level_rule WHERE tier = ?";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+        stmt.setString(1, tier);
+        try (ResultSet rows = stmt.executeQuery()) {
+          if (rows.next() && rows.getObject(1) != null) {
+            return rows.getLong(1);
+          }
+        }
+      }
+    }
+    int index = Math.max(1, Math.min(VIP_TIER_MIN_POINTS.length, targetStep)) - 1;
+    return VIP_TIER_MIN_POINTS[index];
+  }
+
+  private static long[] readVipStepState(Connection conn, long accountId, boolean hasVipPoint)
+      throws SQLException {
+    String sql = hasVipPoint
+        ? "SELECT vip_step, vip_point FROM account_vip WHERE account_id = ?"
+        : "SELECT vip_step FROM account_vip WHERE account_id = ?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return new long[] {1L, 0L};
+        }
+        int step = rows.getObject(1) != null ? rows.getInt(1) : 1;
+        long point = hasVipPoint ? rows.getLong(2) : 0L;
+        return new long[] {step, point};
+      }
+    }
+  }
+
   private static void upgradeVipStepInTx(Connection conn, long accountId, int targetStep)
       throws SQLException {
     if (!TradeModels.tableExists(conn, "account_vip")) {
       throw new BusinessRejectionException("account_vip unavailable");
     }
-    int currentStep = 1;
-    try (PreparedStatement stmt =
-        conn.prepareStatement("SELECT vip_step FROM account_vip WHERE account_id = ?")) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          currentStep = rows.getInt(1);
-        }
-      }
-    }
-    if (currentStep != targetStep - 1) {
+    boolean hasVipPoint = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip").contains("vip_point");
+    long[] state = readVipStepState(conn, accountId, hasVipPoint);
+    if ((int) state[0] != targetStep - 1) {
       throw new BusinessRejectionException("Invalid VIP step-up transition");
     }
-    String sql = "INSERT INTO account_vip(account_id, vip_step) VALUES(?, ?)"
-        + " ON CONFLICT(account_id) DO UPDATE SET vip_step = excluded.vip_step";
+    if (!hasVipPoint) {
+      String sql = "INSERT INTO account_vip(account_id, vip_step) VALUES(?, ?)"
+          + " ON CONFLICT(account_id) DO UPDATE SET"
+          + " vip_step = MAX(COALESCE(account_vip.vip_step, 1), excluded.vip_step)";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+        stmt.setLong(1, accountId);
+        stmt.setInt(2, targetStep);
+        stmt.executeUpdate();
+      }
+      return;
+    }
+    long nextPoint = Math.max(state[1], vipStepMinPoint(conn, targetStep));
+    String sql = "INSERT INTO account_vip(account_id, vip_point, vip_step) VALUES(?, ?, ?)"
+        + " ON CONFLICT(account_id) DO UPDATE SET"
+        + " vip_point = MAX(COALESCE(account_vip.vip_point, 0), excluded.vip_point),"
+        + " vip_step = MAX(COALESCE(account_vip.vip_step, 1), excluded.vip_step)";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
-      stmt.setInt(2, targetStep);
+      stmt.setLong(2, nextPoint);
+      stmt.setInt(3, targetStep);
       stmt.executeUpdate();
     }
   }

@@ -288,15 +288,53 @@ final class FeatureLedger {
         "SELECT 1 FROM account_vip WHERE account_id=? AND membership_expire=?", account, expiry);
   }
 
-  private record DailySnapshot(long points, String lastDaily, String ticket) {}
+  private record DailySnapshot(long points, int step, String lastDaily, String ticket) {}
 
   private static DailySnapshot dailySnapshot(Connection connection, long account) throws SQLException {
-    String sql = "SELECT vip_point,last_daily_grant,noble_ticket_expire FROM account_vip WHERE account_id=?";
+    String sql =
+        "SELECT vip_point,vip_step,last_daily_grant,noble_ticket_expire FROM account_vip WHERE account_id=?";
     try (var statement = query(connection, sql, account); var rows = statement.executeQuery()) {
-      return rows.next()
-          ? new DailySnapshot(rows.getLong(1), rows.getString(2), rows.getString(3))
-          : new DailySnapshot(0, null, null);
+      if (!rows.next()) {
+        return new DailySnapshot(0, 1, null, null);
+      }
+      int step = rows.getInt(2);
+      if (step < 1) {
+        step = 1;
+      }
+      return new DailySnapshot(rows.getLong(1), step, rows.getString(3), rows.getString(4));
     }
+  }
+
+  private static int stepForTier(String tier) {
+    if (tier == null) {
+      return 0;
+    }
+    return switch (tier) {
+      case "BRONZE" -> 1;
+      case "SILVER" -> 2;
+      case "GOLD" -> 3;
+      case "DIAMOND" -> 4;
+      case "MASTER" -> 5;
+      case "BARON" -> 6;
+      default -> 0;
+    };
+  }
+
+  private static int pointStepFor(Connection connection, long points) throws SQLException {
+    int hasRules = value(
+        connection,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vip_level_rule' LIMIT 1");
+    if (hasRules == 1) {
+      String tier = text(
+          connection,
+          "SELECT tier FROM vip_level_rule WHERE min_point<=? ORDER BY min_point DESC LIMIT 1",
+          points);
+      int ruleStep = stepForTier(tier);
+      if (ruleStep > 0) {
+        return ruleStep;
+      }
+    }
+    return FeatureConfig.stepFor(points);
   }
 
   static boolean dailyVip(FeatureDb db, long account, LocalDateTime now) {
@@ -331,7 +369,7 @@ final class FeatureLedger {
     long grant =
         (long) FeatureConfig.DAILY_VIP_POINT * (until != null && until.isAfter(now) ? 2 : 1);
     long next = Math.min(FeatureConfig.VIP_POINT_CAP, points + grant);
-    int step = FeatureConfig.stepFor(next);
+    int step = Math.max(snapshot.step(), pointStepFor(connection, next));
     write(
         connection,
         "INSERT INTO account_vip(account_id,vip_point,vip_step,last_daily_grant) VALUES(?,?,?,?)"
