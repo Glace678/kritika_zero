@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -14,12 +15,23 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.DyePointCodec;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.PlayerEquipInfoBuilder;
 import org.jfzr.session.Session;
 
 public final class DyePointService {
   private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DyePointService.class);
   private static final int MAX_DYE_TARGETS = 30;
+  private static final int OP_DYE_AVATAR = 0xB566;
+  private static final int OP_DYE_AVATAR_RESULT = 0xE237;
+  private static final int MIN_DYE_PAYLOAD_BYTES = 16;
+  private static final int MAX_DYE_PAYLOAD_BYTES = 2048;
+  private static final int LEGACY_TRAILER_BYTES = 3;
+  private static final byte LEGACY_MAGIC_HI = (byte) 0xAA;
+  private static final byte LEGACY_MAGIC_LO = (byte) 0x55;
+  private static final int PURCHASE_PAYLOAD_BYTES = 4;
 
   private DyePointService() {}
 
@@ -131,13 +143,21 @@ public final class DyePointService {
   }
 
   public static void apply(GameContext ctx, Session clientSession, Packet packet) {
+    if (ctx == null || clientSession == null) {
+      return;
+    }
     AvatarDyes.Wallet wallet;
     try {
+      if (packet == null || packet.opcode() != OP_DYE_AVATAR) {
+        throw new IllegalArgumentException("Wrong dye avatar opcode");
+      }
       if (!WearSync.selected(ctx, clientSession)) {
         throw new IllegalArgumentException("No selected role");
       }
 
-      var changes = org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(packet.body());
+      byte[] payload =
+          NativeRequestEnvelope.payload(packet, MIN_DYE_PAYLOAD_BYTES, MAX_DYE_PAYLOAD_BYTES);
+      var changes = PlayerEquipInfoBuilder.dyes(shieldLegacySentinel(payload));
       validateChanges(changes, SoloGuildProgress.catalog(ctx.database()));
       wallet = AvatarDyes.dye(ctx.database(), clientSession.characterId(), changes);
     } catch (IllegalArgumentException rejected) {
@@ -162,15 +182,46 @@ public final class DyePointService {
     reply(ctx, clientSession, 0);
   }
 
+  private static byte[] shieldLegacySentinel(byte[] payload) {
+    if (!endsWithLegacyMagic(payload)) {
+      return payload;
+    }
+    if (payload.length + LEGACY_TRAILER_BYTES > MAX_DYE_PAYLOAD_BYTES) {
+      throw new IllegalArgumentException(
+          "Stripped dye payload collides with legacy 0xAA55 sentinel at max size");
+    }
+    byte[] shielded = Arrays.copyOf(payload, payload.length + LEGACY_TRAILER_BYTES);
+    shielded[payload.length] = 0;
+    shielded[payload.length + 1] = LEGACY_MAGIC_HI;
+    shielded[payload.length + 2] = LEGACY_MAGIC_LO;
+    return shielded;
+  }
+
+  private static boolean endsWithLegacyMagic(byte[] payload) {
+    return payload != null
+        && payload.length >= LEGACY_TRAILER_BYTES
+        && payload[payload.length - 2] == LEGACY_MAGIC_HI
+        && payload[payload.length - 1] == LEGACY_MAGIC_LO;
+  }
+
   private static void reply(GameContext context, Session session, int result) {
-    context.sendRaw(session, new Packet(0xE237, new org.jfzr.protocol.PacketWriter().u32(result).toByteArray()));
+    context.sendRaw(
+        session, new Packet(OP_DYE_AVATAR_RESULT, new PacketWriter().u32(result).toByteArray()));
   }
 
   public static void purchase(GameContext gameContext, Session clientSession, Packet packet) {
+    if (gameContext == null || clientSession == null) {
+      return;
+    }
     SessionValuesDao.DyePurchase dyePurchase;
     long accountId;
     try {
-      long product = DyePointCodec.product(packet.body());
+      if (packet == null || packet.opcode() != DyePointCodec.REQUEST) {
+        throw new IllegalArgumentException("Wrong dye purchase opcode");
+      }
+      byte[] payload =
+          NativeRequestEnvelope.payload(packet, PURCHASE_PAYLOAD_BYTES, PURCHASE_PAYLOAD_BYTES);
+      long product = DyePointCodec.product(payload);
       accountId = gameContext.features().resolveAccountId(clientSession);
       dyePurchase =
           new SessionValuesDao(gameContext.database())
