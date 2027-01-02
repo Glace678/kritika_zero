@@ -6,11 +6,14 @@ package org.jfzr.data.dao;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.ItemHash;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,7 +72,71 @@ public final class EquipmentDao {
     EquipmentSlots.ensureDefaults(this, ensureDefaultsId, ensureDefaultsIndex);
   }
 
-  record CachedGear(long revision, EquipmentSnapshot snapshot, long nextExpireEpochMs) {}
+  record CharacterFingerprint(Integer level, Integer classId, String unlockSignature) {
+    static CharacterFingerprint read(Database db, long characterId) throws Exception {
+      try (Connection connection = db.open()) {
+        return read(connection, characterId);
+      }
+    }
+
+    static CharacterFingerprint read(Connection connection, long characterId) throws Exception {
+      Integer[] levelAndClass = readLevelAndClass(connection, characterId);
+      String unlockSignature = readUnlockSignature(connection, characterId);
+      return new CharacterFingerprint(levelAndClass[0], levelAndClass[1], unlockSignature);
+    }
+
+    private static Integer[] readLevelAndClass(Connection connection, long characterId)
+        throws Exception {
+      if (!EquipmentDefinitionStatus.hasTable(connection, "game_character")
+          || !TradeModels.columnExists(connection, "game_character", "level")
+          || !TradeModels.columnExists(connection, "game_character", "class_id")) {
+        return new Integer[] {null, null};
+      }
+      try (PreparedStatement ps =
+          connection.prepareStatement("SELECT level, class_id FROM game_character WHERE id=?")) {
+        ps.setLong(1, characterId);
+        try (ResultSet rows = ps.executeQuery()) {
+          if (!rows.next()) {
+            return new Integer[] {null, null};
+          }
+          return new Integer[] {readNullableInt(rows, 1), readNullableInt(rows, 2)};
+        }
+      }
+    }
+
+    private static Integer readNullableInt(ResultSet rows, int columnIndex) throws Exception {
+      Object value = rows.getObject(columnIndex);
+      return value instanceof Number number ? number.intValue() : null;
+    }
+
+    private static String readUnlockSignature(Connection connection, long characterId)
+        throws Exception {
+      if (!EquipmentDefinitionStatus.hasTable(connection, "character_quest_equip_unlock")
+          || !TradeModels.columnExists(connection, "character_quest_equip_unlock", "equip_part")) {
+        return "";
+      }
+      StringBuilder signature = new StringBuilder();
+      try (PreparedStatement ps =
+          connection.prepareStatement(
+              "SELECT DISTINCT equip_part FROM character_quest_equip_unlock"
+                  + " WHERE character_id=? AND equip_part IS NOT NULL ORDER BY equip_part")) {
+        ps.setLong(1, characterId);
+        try (ResultSet rows = ps.executeQuery()) {
+          while (rows.next()) {
+            String part = rows.getString(1);
+            signature.append(part.length()).append(':').append(part).append('|');
+          }
+        }
+      }
+      return signature.toString();
+    }
+  }
+
+  record CachedGear(
+      long revision,
+      EquipmentSnapshot snapshot,
+      long nextExpireEpochMs,
+      CharacterFingerprint fingerprint) {}
 
   final java.util.LinkedHashMap<Long, CachedGear> snapshots =
       new java.util.LinkedHashMap<>(32, .75f, true);
