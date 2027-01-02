@@ -65,15 +65,17 @@ public final class L019BossRaidEventPushTest {
 
   public static void main(String[] args) throws Exception {
     test01WorldBoss0xD479ByteTable();
+    test01bWorldBoss0xD479AppleMicrosEdgeCasesAndParity();
     test02GuildBossSummoned0xF6CCByteTable();
     test03RaidSystemMessage0xCD99ByteTable();
     test04EventNotice0xD085And0xF6BCOpcodesAndLzmaRoundtrip();
     test05ThreeAudienceIsolationAndPayloadCopy();
     test06PeriodicWarningAndDeduplicationWithClock();
     test07RaidEventListenerBridgeAndFaultIsolation();
-    System.out.println("PASS: L019BossRaidEventPushTest (all 7 deterministic test groups)");
+    System.out.println("PASS: L019BossRaidEventPushTest (all 8 deterministic test groups)");
   }
 
+  @SuppressWarnings("deprecation")
   private static void test01WorldBoss0xD479ByteTable() {
     Packet emptyActual = L019S2cFrameCodec_PR897.encodeWorldBossInfoEmpty();
     Packet emptyExpected = Phase8EconomyCodec.worldBossInfoEmpty();
@@ -129,14 +131,79 @@ public final class L019BossRaidEventPushTest {
     checkEquals(3, buf.getInt(), "FinishPlayer.ClassType");
     checkEquals(1, buf.get() & 0xFF, "FinishPlayer.IsOvercome");
 
+    long expectedStartMicros =
+        LoginProtocolCodec.appleMicroseconds(
+            LocalDateTime.ofInstant(Instant.ofEpochSecond(startEpoch), ZoneOffset.UTC));
+    long expectedEndMicros =
+        LoginProtocolCodec.appleMicroseconds(
+            LocalDateTime.ofInstant(Instant.ofEpochSecond(endEpoch), ZoneOffset.UTC));
+
     checkEquals(OpcodeHash.hash16("StartTime"), buf.getShort() & 0xFFFF, "StartTime tag");
     checkEquals(30425, buf.getShort() & 0xFFFF, "StartTime DATETIME_TAG");
-    checkEquals(L019S2cFrameCodec_PR897.toDotNetTicks(startEpoch), buf.getLong(), "StartTime ticks");
+    long actualStartMicros = buf.getLong();
+    checkEquals(expectedStartMicros, actualStartMicros, "StartTime Apple microseconds (UTC)");
+    checkEquals(
+        19_737_443_200_000_000L,
+        actualStartMicros,
+        "StartTime for epochSeconds=1_750_000_000 must equal 19_737_443_200_000_000L");
+    checkEquals(
+        LoginProtocolCodec.appleMicroseconds(LocalDateTime.of(2025, 6, 15, 15, 6, 40)),
+        actualStartMicros,
+        "StartTime must match LoginProtocolCodec.appleMicroseconds(2025-06-15T15:06:40)");
+    check(
+        actualStartMicros != L019S2cFrameCodec_PR897.toDotNetTicks(startEpoch),
+        "StartTime must NOT use legacy .NET 100ns ticks");
 
     checkEquals(OpcodeHash.hash16("EndTime"), buf.getShort() & 0xFFFF, "EndTime tag");
     checkEquals(30425, buf.getShort() & 0xFFFF, "EndTime DATETIME_TAG");
-    checkEquals(L019S2cFrameCodec_PR897.toDotNetTicks(endEpoch), buf.getLong(), "EndTime ticks");
+    long actualEndMicros = buf.getLong();
+    checkEquals(expectedEndMicros, actualEndMicros, "EndTime Apple microseconds (UTC)");
+    check(
+        actualEndMicros != L019S2cFrameCodec_PR897.toDotNetTicks(endEpoch),
+        "EndTime must NOT use legacy .NET 100ns ticks");
     checkEquals(0, buf.remaining(), "0xD479 no trailing bytes");
+  }
+
+  private static void test01bWorldBoss0xD479AppleMicrosEdgeCasesAndParity() {
+    // 非法或 <= 0 的纪元秒值必须安全回退为 0L，不抛异常、不溢出
+    checkEquals(0L, L019S2cFrameCodec_PR897.toAppleMicroseconds(0L), "epoch=0 fallback");
+    checkEquals(0L, L019S2cFrameCodec_PR897.toAppleMicroseconds(-1L), "epoch=-1 fallback");
+    checkEquals(
+        0L, L019S2cFrameCodec_PR897.toAppleMicroseconds(Long.MIN_VALUE), "epoch=MIN_VALUE fallback");
+    checkEquals(
+        0L, L019S2cFrameCodec_PR897.toAppleMicroseconds(Long.MAX_VALUE), "epoch=MAX_VALUE fallback");
+
+    WorldBossService.BossInstance invalidWindow = bossInstance(99L, "ACTIVE", 1_000L, 0L, -3600L);
+    Packet invalidPkt = L019S2cFrameCodec_PR897.encodeWorldBossInfo(invalidWindow, 0L);
+    ByteBuffer invalidBuf = ByteBuffer.wrap(invalidPkt.body()).order(ByteOrder.LITTLE_ENDIAN);
+    // 跳过末尾前的所有字段：末尾固定为 StartTime(2+2+8) + EndTime(2+2+8) = 24 字节
+    invalidBuf.position(invalidPkt.body().length - 24);
+    checkEquals(OpcodeHash.hash16("StartTime"), invalidBuf.getShort() & 0xFFFF, "Fallback StartTime tag");
+    checkEquals(30425, invalidBuf.getShort() & 0xFFFF, "Fallback StartTime DATETIME_TAG");
+    checkEquals(0L, invalidBuf.getLong(), "Fallback StartTime=0L for epoch<=0");
+    checkEquals(OpcodeHash.hash16("EndTime"), invalidBuf.getShort() & 0xFFFF, "Fallback EndTime tag");
+    checkEquals(30425, invalidBuf.getShort() & 0xFFFF, "Fallback EndTime DATETIME_TAG");
+    checkEquals(0L, invalidBuf.getLong(), "Fallback EndTime=0L for epoch<=0");
+
+    // 同文件 0xD479 与 0xF6BC 对同一 UTC 时刻的 typeTag=30425 编码必须逐位一致
+    long sampleEpoch = 1_750_000_000L;
+    Packet wbPkt =
+        L019S2cFrameCodec_PR897.encodeWorldBossInfo(
+            bossInstance(100L, "ACTIVE", 1_000L, sampleEpoch, sampleEpoch + 600L), 0L);
+    ByteBuffer wbBuf = ByteBuffer.wrap(wbPkt.body()).order(ByteOrder.LITTLE_ENDIAN);
+    wbBuf.position(wbPkt.body().length - 20);
+    long d479StartMicros = wbBuf.getLong();
+
+    Packet noticeEndPkt =
+        L019S2cFrameCodec_PR897.encodeEventNoticeInfoEnd(
+            Instant.ofEpochSecond(sampleEpoch), ZoneOffset.UTC);
+    ByteBuffer noticeBuf = ByteBuffer.wrap(noticeEndPkt.body()).order(ByteOrder.LITTLE_ENDIAN);
+    noticeBuf.position(4); // 跳过 ServerTime tag(2) + DATETIME_TAG(2)
+    long f6bcServerMicros = noticeBuf.getLong();
+    checkEquals(
+        f6bcServerMicros,
+        d479StartMicros,
+        "0xD479 StartTime and 0xF6BC ServerTime must produce identical Apple::DateTime micros");
   }
 
   private static void test02GuildBossSummoned0xF6CCByteTable() {
