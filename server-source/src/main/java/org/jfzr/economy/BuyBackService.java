@@ -50,11 +50,13 @@ public final class BuyBackService {
     }
 
     long total = Math.multiplyExact(n, unit);
-    boolean hasExpire = hasExpireColumn(connection);
+    ensureSaleBoundColumn(connection);
+    boolean hasExpire = hasInventoryColumn(connection, "expire_time");
+    boolean hasBound = hasInventoryColumn(connection, "is_bound");
     int changed =
         EconomyTransaction.change(
             connection,
-            rememberSql(hasExpire),
+            rememberSql(hasExpire, hasBound),
             vendor,
             total,
             n,
@@ -288,11 +290,12 @@ public final class BuyBackService {
 
   
 
-  private static boolean hasExpireColumn(Connection connection) throws SQLException {
+  private static boolean hasTableColumn(Connection connection, String table, String column)
+      throws SQLException {
     try (var statement = connection.createStatement();
-        var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
+        var rows = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
       while (rows.next()) {
-        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+        if (column.equalsIgnoreCase(rows.getString("name"))) {
           return true;
         }
       }
@@ -300,39 +303,65 @@ public final class BuyBackService {
     }
   }
 
-  private static String rememberSql(boolean hasExpire) {
+  private static boolean hasInventoryColumn(Connection connection, String column)
+      throws SQLException {
+    return hasTableColumn(connection, "character_inventory", column);
+  }
+
+  private static void ensureSaleBoundColumn(Connection connection) throws SQLException {
+    if (hasTableColumn(connection, "track2_merchant_sale", "is_bound")) {
+      return;
+    }
+    try (var statement = connection.createStatement()) {
+      statement.execute(
+          "ALTER TABLE track2_merchant_sale ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+    }
+  }
+
+  private static String rememberSql(boolean hasExpire, boolean hasBound) {
     String expireExpr = hasExpire ? "v.expire_time" : "''";
+    String boundExpr = hasBound ? "COALESCE(v.is_bound,0)" : "0";
     String expireFilter = hasExpire ? UNEXPIRED_INVENTORY : "";
     return """
         INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,original_tab,original_slot,item_id,item_row_id,
-           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses)
+           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses,is_bound)
         SELECT v.character_id,?,?,v.id,v.stack_count=?,v.tab,v.slot_index,v.item_id,v.item_row_id,v.item_serial,COALESCE(v.item_serial_hi,0),
-           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0)
+           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0),%s
         FROM character_inventory v LEFT JOIN solo_enhance_blessing b ON b.character_id=v.character_id AND b.instance_id=v.id
         WHERE v.character_id=? AND v.id=? AND v.equipped=0 AND v.stack_count>=? AND v.slot_index>=0%s"""
-        .formatted(expireExpr, expireFilter);
+        .formatted(expireExpr, boundExpr, expireFilter);
+  }
+
+  private static String restoreInventorySql(boolean hasExpire, boolean hasBound) {
+    StringBuilder cols = new StringBuilder();
+    StringBuilder select = new StringBuilder();
+    if (hasExpire) {
+      cols.append(",expire_time");
+      select.append(",expire_time");
+    }
+    if (hasBound) {
+      cols.append(",is_bound");
+      select.append(",COALESCE(is_bound,0)");
+    }
+    return """
+        INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
+           stack_count,equipped,created_at,enhance_level,option_choice,tab%s)
+        SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,original_tab%s
+        FROM track2_merchant_sale WHERE id=? AND owner=?"""
+        .formatted(cols, select)
+        + UNEXPIRED_SALE;
   }
 
   private static void restoreInventory(
       Connection connection, long owner, long ticket, Sale sale, int slot, Serial serial)
       throws SQLException {
-    String sql =
-        (hasExpireColumn(connection)
-            ? """
-              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-                   stack_count,equipped,created_at,enhance_level,option_choice,expire_time,tab)
-              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,expire_time,original_tab
-              FROM track2_merchant_sale WHERE id=? AND owner=?"""
-            : """
-              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-                   stack_count,equipped,created_at,enhance_level,option_choice,tab)
-              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,original_tab
-              FROM track2_merchant_sale WHERE id=? AND owner=?""")
-            + UNEXPIRED_SALE;
+    ensureSaleBoundColumn(connection);
+    boolean hasExpire = hasInventoryColumn(connection, "expire_time");
+    boolean hasBound = hasInventoryColumn(connection, "is_bound");
     int changes =
         EconomyTransaction.change(
             connection,
-            sql,
+            restoreInventorySql(hasExpire, hasBound),
             sale.full() ? sale.original() : null,
             SlotKey.of(slot),
             slot,
