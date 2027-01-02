@@ -289,11 +289,25 @@ public final class EnhanceSdbRecognitionRegression {
             !EnhanceItemCatalog.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
             "mismatched item_row_id must fail-closed for stone when ItemInfo exists");
         check(
+            !EnhanceService.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
+            "EnhanceService.isEnhanceStone must fail-closed on mismatched item_row_id when ItemInfo exists");
+        check(
+            !EnhanceService.isEnhanceStone(conn, 0, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
+            "EnhanceService.isEnhanceStone must fail-closed on missing row when ItemInfo exists");
+        check(
             EnhanceItemCatalog.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 0,
             "mismatched item_row_id must fail-closed for rune when ItemInfo exists");
         check(
+            EnhanceSync.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 0
+                && EnhanceSync.runeBonusBps(conn, 0, "RubyRune", 65, 15, "MAIN_WEAPON") == 0,
+            "EnhanceSync.runeBonusBps must fail-closed on mismatched row_id or missing row when ItemInfo exists");
+        check(
             !EnhanceItemCatalog.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
             "mismatched item_row_id must fail-closed for protection item when ItemInfo exists");
+        check(
+            !EnhanceSync.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON")
+                && !EnhanceSync.isProtectionItem(conn, 0, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
+            "EnhanceSync.isProtectionItem must fail-closed on mismatched row_id or missing row when ItemInfo exists");
 
         int r1 = EnhanceItemCatalog.runeBonusBps(conn, 120, "Rune_Rate1", 40, 10, "MAIN_WEAPON");
         int r2 = EnhanceItemCatalog.runeBonusBps(conn, 121, "Rune_Rate2", 40, 10, "MAIN_WEAPON");
@@ -322,13 +336,16 @@ public final class EnhanceSdbRecognitionRegression {
     try (Database db = new Database(noTablePath.toString(), SoloBalance.from(new Properties()));
         Connection conn = db.open()) {
       check(
-          EnhanceItemCatalog.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
+          EnhanceItemCatalog.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON")
+              && EnhanceService.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
           "missing ItemInfo table still allows built-in stone fallback");
       check(
-          EnhanceItemCatalog.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 1000,
+          EnhanceItemCatalog.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 1000
+              && EnhanceSync.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 1000,
           "missing ItemInfo table still allows built-in rune fallback");
       check(
-          EnhanceItemCatalog.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
+          EnhanceItemCatalog.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON")
+              && EnhanceSync.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
           "missing ItemInfo table still allows built-in protection fallback");
     }
     System.out.println("PASS fail-closed validation and monotonic percentage/bps unit conversion");
@@ -370,7 +387,17 @@ public final class EnhanceSdbRecognitionRegression {
             + "(50,'Craft_Potion_Luck','CONSUME_TAB','','','40','NONE',"
             + "'SuccessRate','0.20','(0, 0)'),"
             + "(51,'CN_Cash_RubyRune_MatTab','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
-            + "'AddSuccessRate','0.15','(0, 0)')");
+            + "'AddSuccessRate','15.0','(0, 0)'),"
+            + "(52,'CN_Cash_RubyRune_ConsumeTab','CONSUME_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','15.0','(0, 0)'),"
+            + "(53,'RubyRune_MatTab_Inf','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','Infinity','(0, 0)'),"
+            + "(54,'RubyRune_MatTab_NegInf','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','-Infinity','(0, 0)'),"
+            + "(55,'RubyRune_MatTab_NaN','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','NaN','(0, 0)'),"
+            + "(56,'RubyRune_MatTab_Neg','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','-5.0','(0, 0)')");
     exec(
         db,
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
@@ -462,8 +489,15 @@ public final class EnhanceSdbRecognitionRegression {
           EnhanceSync.runeBonusBps(conn, 50, "Craft_Potion_Luck", 40, 10, "MAIN_WEAPON") == 0,
           "NONE-effect non-rune consumable with SuccessRate=0.20 must return 0 bps");
       check(
-          EnhanceSync.runeBonusBps(conn, 51, "CN_Cash_RubyRune_MatTab", 65, 15, "MAIN_WEAPON") == 1500,
-          "MATERIAL_TAB valid rune must be recognized with 1500 bps");
+          EnhanceSync.runeBonusBps(conn, 51, "CN_Cash_RubyRune_MatTab", 65, 15, "MAIN_WEAPON") == 1500
+              && EnhanceSync.runeBonusBps(conn, 52, "CN_Cash_RubyRune_ConsumeTab", 65, 15, "MAIN_WEAPON") == 1500,
+          "MATERIAL_TAB and CONSUME_TAB valid runes share identical 15.0 -> 1500 bps conversion");
+      check(
+          EnhanceSync.runeBonusBps(conn, 53, "RubyRune_MatTab_Inf", 65, 15, "MAIN_WEAPON") == 0
+              && EnhanceSync.runeBonusBps(conn, 54, "RubyRune_MatTab_NegInf", 65, 15, "MAIN_WEAPON") == 0
+              && EnhanceSync.runeBonusBps(conn, 55, "RubyRune_MatTab_NaN", 65, 15, "MAIN_WEAPON") == 0
+              && EnhanceSync.runeBonusBps(conn, 56, "RubyRune_MatTab_Neg", 65, 15, "MAIN_WEAPON") == 0,
+          "MATERIAL_TAB non-finite and negative rune rates must return 0 bps without fallback");
     }
     expectIllegalArg(
         () -> applyRune(db, 0, 0, 1, "EnhanceStone_2", Map.of(22, 1), false),
