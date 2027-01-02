@@ -10,8 +10,12 @@ import org.jfzr.combat.ChaosTower;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.WarpGateTable;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class WarpGateGeometryChecker {
+
+  private static final Logger log = LoggerFactory.getLogger(WarpGateGeometryChecker.class);
 
   public record LookupContext(String stageId, String sectorId, boolean tower) {}
 
@@ -44,7 +48,18 @@ public final class WarpGateGeometryChecker {
       boolean allowed, double observedDistance, double maxAllowedDistance, VerdictReason reason) {}
 
   public static final SectorLookup DEFAULT_LOOKUP =
-      (stageId, sectorId) -> SectorGeometry.from(WarpGateTable.sector(stageId, sectorId));
+      (stageId, sectorId) -> {
+        try {
+          return SectorGeometry.from(WarpGateTable.sector(stageId, sectorId));
+        } catch (IllegalArgumentException ex) {
+          log.warn(
+              "[l016] Ambiguous stage lookup in WarpGateTable stage={} sector={}: {}",
+              stageId,
+              sectorId,
+              ex.getMessage());
+          return null;
+        }
+      };
 
   private final SectorLookup sectorLookup;
 
@@ -91,7 +106,17 @@ public final class WarpGateGeometryChecker {
     if (isBlank(stageId) || isBlank(sectorId) || isBlank(gateId)) {
       return unavailableVerdict(effectiveConfig);
     }
-    SectorGeometry sector = sectorLookup.lookup(stageId, sectorId);
+    SectorGeometry sector;
+    try {
+      sector = sectorLookup.lookup(stageId, sectorId);
+    } catch (IllegalArgumentException ex) {
+      log.warn(
+          "[l016] Sector geometry lookup failed stage={} sector={}: {}",
+          stageId,
+          sectorId,
+          ex.getMessage());
+      return unavailableVerdict(effectiveConfig);
+    }
     double[] gate = extractGatePoint(sector, gateId);
     if (gate == null) {
       return unavailableVerdict(effectiveConfig);
@@ -130,7 +155,7 @@ public final class WarpGateGeometryChecker {
   private static double resolveRadius(
       SectorGeometry sector, String gateId, WarpGateGuardConfig config) {
     Double declared = sector.radius() == null ? null : sector.radius().get(gateId);
-    if (declared != null && Double.isFinite(declared) && declared >= 0.0) {
+    if (declared != null && Double.isFinite(declared) && declared > 0.0) {
       return declared;
     }
     if (config.rejectMissingRadius()) {

@@ -33,9 +33,16 @@ public final class L016SharedRoomState {
       String itemId,
       int quantity) {}
 
+  public static final int DEFAULT_MAX_DOOR_SLOTS = 32;
+  public static final int DEFAULT_MAX_CHEST_SLOTS = 64;
+  public static final int DEFAULT_MAX_REPLAY_ENTRIES = 32;
+
   private final String sharedRunKey;
   private final long createdAtNs;
   private final AtomicLong lastActivityAtNs;
+  private final int maxDoorSlots;
+  private final int maxChestSlots;
+  private final int maxReplayEntries;
   private final ConcurrentHashMap<String, AtomicReference<DoorState>> doors =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, AtomicReference<ChestState>> chests =
@@ -44,9 +51,22 @@ public final class L016SharedRoomState {
   private final ConcurrentHashMap<Integer, AtomicInteger> replayCounts = new ConcurrentHashMap<>();
 
   public L016SharedRoomState(String sharedRunKey, long nowNs) {
+    this(
+        sharedRunKey,
+        nowNs,
+        DEFAULT_MAX_DOOR_SLOTS,
+        DEFAULT_MAX_CHEST_SLOTS,
+        DEFAULT_MAX_REPLAY_ENTRIES);
+  }
+
+  public L016SharedRoomState(
+      String sharedRunKey, long nowNs, int maxDoorSlots, int maxChestSlots, int maxReplayEntries) {
     this.sharedRunKey = sharedRunKey;
     this.createdAtNs = nowNs;
     this.lastActivityAtNs = new AtomicLong(nowNs);
+    this.maxDoorSlots = maxDoorSlots > 0 ? maxDoorSlots : DEFAULT_MAX_DOOR_SLOTS;
+    this.maxChestSlots = maxChestSlots > 0 ? maxChestSlots : DEFAULT_MAX_CHEST_SLOTS;
+    this.maxReplayEntries = maxReplayEntries > 0 ? maxReplayEntries : DEFAULT_MAX_REPLAY_ENTRIES;
   }
 
   public String sharedRunKey() {
@@ -65,8 +85,30 @@ public final class L016SharedRoomState {
     lastActivityAtNs.accumulateAndGet(nowNs, Math::max);
   }
 
+  public AtomicReference<DoorState> tryAcquireDoorSlot(String sectorId) {
+    if (sectorId == null || sectorId.isBlank()) {
+      return null;
+    }
+    AtomicReference<DoorState> existing = doors.get(sectorId);
+    if (existing != null) {
+      return existing;
+    }
+    synchronized (doors) {
+      existing = doors.get(sectorId);
+      if (existing != null) {
+        return existing;
+      }
+      if (doors.size() >= maxDoorSlots) {
+        return null;
+      }
+      AtomicReference<DoorState> created = new AtomicReference<>(DoorState.LOCKED);
+      doors.put(sectorId, created);
+      return created;
+    }
+  }
+
   public AtomicReference<DoorState> doorSlot(String sectorId) {
-    return doors.computeIfAbsent(sectorId, ignored -> new AtomicReference<>(DoorState.LOCKED));
+    return tryAcquireDoorSlot(sectorId);
   }
 
   public DoorState doorState(String sectorId) {
@@ -78,9 +120,31 @@ public final class L016SharedRoomState {
     return doorState(sectorId) == DoorState.UNLOCKED;
   }
 
-  public AtomicReference<ChestState> chestSlot(String sectorId, String chestId) {
+  public AtomicReference<ChestState> tryAcquireChestSlot(String sectorId, String chestId) {
+    if (sectorId == null || sectorId.isBlank() || chestId == null || chestId.isBlank()) {
+      return null;
+    }
     String key = chestKey(sectorId, chestId);
-    return chests.computeIfAbsent(key, ignored -> new AtomicReference<>(ChestState.LOCKED));
+    AtomicReference<ChestState> existing = chests.get(key);
+    if (existing != null) {
+      return existing;
+    }
+    synchronized (chests) {
+      existing = chests.get(key);
+      if (existing != null) {
+        return existing;
+      }
+      if (chests.size() >= maxChestSlots) {
+        return null;
+      }
+      AtomicReference<ChestState> created = new AtomicReference<>(ChestState.LOCKED);
+      chests.put(key, created);
+      return created;
+    }
+  }
+
+  public AtomicReference<ChestState> chestSlot(String sectorId, String chestId) {
+    return tryAcquireChestSlot(sectorId, chestId);
   }
 
   public ChestState chestState(String sectorId, String chestId) {
@@ -92,7 +156,10 @@ public final class L016SharedRoomState {
     if (claim == null) {
       return;
     }
-    claims.put(chestKey(claim.sectorId(), claim.chestId()), claim);
+    String key = chestKey(claim.sectorId(), claim.chestId());
+    if (claims.containsKey(key) || claims.size() < maxChestSlots) {
+      claims.put(key, claim);
+    }
   }
 
   public ChestClaimRecord claimRecord(String sectorId, String chestId) {
@@ -100,9 +167,34 @@ public final class L016SharedRoomState {
   }
 
   public int incrementReplayCount(int characterId) {
-    AtomicInteger counter =
-        replayCounts.computeIfAbsent(characterId, ignored -> new AtomicInteger(0));
-    return counter.incrementAndGet();
+    AtomicInteger counter = replayCounts.get(characterId);
+    if (counter != null) {
+      return counter.incrementAndGet();
+    }
+    synchronized (replayCounts) {
+      counter = replayCounts.get(characterId);
+      if (counter != null) {
+        return counter.incrementAndGet();
+      }
+      if (replayCounts.size() >= maxReplayEntries) {
+        return 1;
+      }
+      AtomicInteger created = new AtomicInteger(1);
+      replayCounts.put(characterId, created);
+      return 1;
+    }
+  }
+
+  public int doorSlotCount() {
+    return doors.size();
+  }
+
+  public int chestSlotCount() {
+    return chests.size();
+  }
+
+  public int replayEntryCount() {
+    return replayCounts.size();
   }
 
   public static String chestKey(String sectorId, String chestId) {
