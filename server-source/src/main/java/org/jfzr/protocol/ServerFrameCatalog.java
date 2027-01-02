@@ -11,7 +11,6 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -23,7 +22,6 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.game.GameContext;
-import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.session.Session;
 
