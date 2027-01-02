@@ -29,8 +29,11 @@ import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.util.TextSanitizer;
 
 public final class PvpMatchService {
+  public static final int MAX_ROOM_TEXT_CODE_POINTS = 128;
+  public static final int MAX_ROOM_TEXT_UTF8_BYTES = 384;
   public static final int DEFAULT_SEASON_ID = 1;
   public static final int SOFT_RESET_ANCHOR = 1000;
   public static final double SOFT_RESET_KEEP_RATIO = 0.5;
@@ -406,6 +409,14 @@ public final class PvpMatchService {
       P12WaveStateDao dao, int hostId, String hostName, String roomName,
       String battleType, String mapId, int maxPlayers, int fightEndScore, boolean isRanked) {
     if (dao == null || hostId <= 0) {
+      return 0;
+    }
+    if (roomName != null
+        && !TextSanitizer.isValidText(roomName, MAX_ROOM_TEXT_CODE_POINTS, MAX_ROOM_TEXT_UTF8_BYTES)) {
+      return 0;
+    }
+    if (mapId != null
+        && !TextSanitizer.isValidText(mapId, MAX_ROOM_TEXT_CODE_POINTS, MAX_ROOM_TEXT_UTF8_BYTES)) {
       return 0;
     }
     String safeName = roomName == null || roomName.isBlank() ? "ArenaRoom" : roomName;

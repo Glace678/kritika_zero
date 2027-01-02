@@ -4,6 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更校验规则后运行 L150StringSanitizationTest 与 ChatSenderSanitizationRegression。
 package org.jfzr.util;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+
 public final class TextSanitizer {
   private TextSanitizer() {}
 
@@ -118,6 +123,64 @@ public final class TextSanitizer {
       }
     }
     return true;
+  }
+
+  public static String decodeStrictUtf16Le(byte[] bytes, int offset, int length) {
+    if (bytes == null) {
+      throw new IllegalArgumentException("UTF-16LE bytes must not be null");
+    }
+    if (offset < 0 || length < 0 || offset > bytes.length - length) {
+      throw new IllegalArgumentException("UTF-16LE slice out of bounds");
+    }
+    if ((length & 1) != 0) {
+      throw new IllegalArgumentException("UTF-16LE byte length must be even");
+    }
+    if (length == 0) {
+      return "";
+    }
+    String decoded;
+    try {
+      decoded =
+          StandardCharsets.UTF_16LE
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(bytes, offset, length))
+              .toString();
+    } catch (CharacterCodingException ex) {
+      throw new IllegalArgumentException("Malformed UTF-16LE input", ex);
+    }
+    for (int i = 0; i < decoded.length(); ) {
+      int cp = decoded.codePointAt(i);
+      i += Character.charCount(cp);
+      if (cp == 0 || Character.getType(cp) == Character.SURROGATE) {
+        throw new IllegalArgumentException("UTF-16LE payload contains NUL or isolated surrogate");
+      }
+    }
+    return decoded;
+  }
+
+  public static String truncateByCodePoints(String value, int maxCodePoints, int maxUtf8Bytes) {
+    if (maxCodePoints < 0 || maxUtf8Bytes < 0) {
+      throw new IllegalArgumentException("Invalid truncation limits");
+    }
+    if (value == null || value.isEmpty() || maxCodePoints == 0 || maxUtf8Bytes == 0) {
+      return "";
+    }
+    int codePoints = 0;
+    int utf8Bytes = 0;
+    int endIndex = 0;
+    while (endIndex < value.length()) {
+      int cp = value.codePointAt(endIndex);
+      int cpBytes = utf8ByteLengthOfCodePoint(cp);
+      if (codePoints + 1 > maxCodePoints || utf8Bytes + cpBytes > maxUtf8Bytes) {
+        break;
+      }
+      codePoints++;
+      utf8Bytes += cpBytes;
+      endIndex += Character.charCount(cp);
+    }
+    return endIndex == value.length() ? value : value.substring(0, endIndex);
   }
 
   private static int utf8ByteLengthOfCodePoint(int cp) {

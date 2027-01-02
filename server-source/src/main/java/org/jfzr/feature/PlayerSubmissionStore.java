@@ -24,10 +24,13 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
 import org.jfzr.feature.ContractAndLuckyService.CashInputRow;
 import org.jfzr.feature.ContractAndLuckyService.UserReportRow;
+import org.jfzr.util.TextSanitizer;
 
 final class PlayerSubmissionStore {
   private static final int REPORT_TEXT_LIMIT = 512;
+  private static final int REPORT_TEXT_UTF8_LIMIT = REPORT_TEXT_LIMIT * 3;
   private static final int MAX_FIELD_LEN = 64;
+  private static final int MAX_FIELD_UTF8_BYTES = MAX_FIELD_LEN * 3;
   private static final int MAX_QUERY_ROWS = 200;
   private static final long WINDOW_SECONDS = 60L;
   private static final int MAX_WINDOW_ATTEMPTS = 10;
@@ -53,7 +56,8 @@ final class PlayerSubmissionStore {
       return new ActionResult(false, "rate_limited", Map.of());
     }
     String name = normalizeField(target);
-    if (name.isEmpty() || name.length() > MAX_FIELD_LEN || reason == null || reason.isBlank()) {
+    if (name.isEmpty() || name.length() > MAX_FIELD_LEN || reason == null || reason.isBlank()
+        || TextSanitizer.hasDisallowedCodePoint(reason, true)) {
       recordFailure(state, nowSec);
       return new ActionResult(false, "invalid_report", Map.of());
     }
@@ -92,14 +96,9 @@ final class PlayerSubmissionStore {
   }
 
   private static String boundedReason(String reason) {
-    if (reason.length() <= REPORT_TEXT_LIMIT) {
-      return reason;
-    }
-    int end = REPORT_TEXT_LIMIT;
-    if (Character.isSurrogatePair(reason.charAt(end - 1), reason.charAt(end))) {
-      end--;
-    }
-    return reason.substring(0, end);
+    String truncated =
+        TextSanitizer.truncateByCodePoints(reason, REPORT_TEXT_LIMIT, REPORT_TEXT_UTF8_LIMIT);
+    return TextSanitizer.validateText(truncated, REPORT_TEXT_LIMIT, REPORT_TEXT_UTF8_LIMIT, true);
   }
 
   static ActionResult cashInput(Database db, long character, String product, String code,
@@ -200,12 +199,18 @@ final class PlayerSubmissionStore {
     }
     String nfkc = Normalizer.normalize(raw, Normalizer.Form.NFKC);
     StringBuilder cleaned = new StringBuilder(nfkc.length());
-    nfkc.codePoints().forEach(cp -> {
-      if (!Character.isISOControl(cp) && Character.getType(cp) != Character.FORMAT) {
+    for (int i = 0; i < nfkc.length(); ) {
+      int cp = nfkc.codePointAt(i);
+      i += Character.charCount(cp);
+      if (!TextSanitizer.isDisallowedCodePoint(cp)) {
         cleaned.appendCodePoint(cp);
       }
-    });
-    return cleaned.toString().strip();
+    }
+    String result = cleaned.toString().strip();
+    if (!TextSanitizer.isValidText(result, MAX_FIELD_LEN, MAX_FIELD_UTF8_BYTES)) {
+      return "";
+    }
+    return result;
   }
 
   private static String normalizeCode(String raw) {

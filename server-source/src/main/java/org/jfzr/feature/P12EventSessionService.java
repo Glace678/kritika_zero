@@ -30,6 +30,7 @@ import org.jfzr.session.Session;
 import org.jfzr.progression.social.EventRequests;
 import org.jfzr.social.community.SocialBody;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.util.TextSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -116,6 +117,7 @@ public final class P12EventSessionService {
   public static final int OP_REMOVE_TUTORIAL = 0x136A;
 
   public static final int MAX_CUSTOM_CUT_MENU_CHARS = 16_384;
+  private static final int MAX_CUSTOM_CUT_MENU_UTF8_BYTES = MAX_CUSTOM_CUT_MENU_CHARS * 3;
   private static final Logger log = LoggerFactory.getLogger(P12EventSessionService.class);
 
   private P12EventSessionService() {}
@@ -702,32 +704,35 @@ public final class P12EventSessionService {
       return;
     }
     String menu = decodeStrictWideString(packet.body());
-    if (menu == null || menu.length() > MAX_CUSTOM_CUT_MENU_CHARS) {
+    if (menu == null) {
       log.warn(
-          "Rejecting invalid 0xC85B UpdateCustomCutMenu payload for character={} chars={}",
+          "Rejecting invalid 0xC85B UpdateCustomCutMenu payload for character={} bytes={}",
           characterId,
-          menu == null ? -1 : menu.length());
+          packet.bodyLength());
       return;
     }
     stateDao.putPreference(characterId, "custom_cut_menu", menu);
   }
 
   private static String decodeStrictWideString(byte[] body) {
-    if (body == null || body.length < 4) {
+    if (body == null || body.length < 4 || (body.length & 1) != 0) {
       return null;
     }
     int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
     int byteEnd = 2 + codeUnits * 2;
-    if (codeUnits < 1 || byteEnd > body.length) {
+    if (codeUnits < 1 || byteEnd != body.length) {
       return null;
     }
     if (body[byteEnd - 2] != 0 || body[byteEnd - 1] != 0) {
       return null;
     }
-    if (codeUnits == 1) {
-      return body.length == 4 ? "" : null;
+    try {
+      String decoded = TextSanitizer.decodeStrictUtf16Le(body, 2, (codeUnits - 1) * 2);
+      return TextSanitizer.validateText(
+          decoded, MAX_CUSTOM_CUT_MENU_CHARS, MAX_CUSTOM_CUT_MENU_UTF8_BYTES, false);
+    } catch (IllegalArgumentException rejected) {
+      return null;
     }
-    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
   }
 
   private static boolean isSecondPasswordOpcode(int opcode) {
