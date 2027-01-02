@@ -614,10 +614,10 @@ public final class EconomyPacketRouter {
       int targetSlot,
       EnchantService.SlotApplyResult result) {
     int remaining = result.applyResult().remainingScrolls();
+    boolean needInventory =
+        remaining > 0 || result.wornSlot() == null || EnchantService.isP3WornSlot(result.wornSlot());
     List<FeatureDb.InvRow> inv =
-        remaining > 0 || result.wornSlot() == null
-            ? new FeatureDb(ctx.database()).inventory(owner)
-            : List.of();
+        needInventory ? new FeatureDb(ctx.database()).inventory(owner) : List.of();
     publishEnchantScroll(ctx, clientSession, inv, result);
     publishEnchantTarget(ctx, clientSession, owner, targetTab, targetSlot, inv, result);
   }
@@ -663,10 +663,18 @@ public final class EconomyPacketRouter {
                       new Packet(60812, BackpackSender.buildDefinition(row, row.count()))));
       return;
     }
+    var role = ctx.characters().findById(owner);
+    if (role == null) {
+      return;
+    }
+    if (EnchantService.isP3WornSlot(result.wornSlot())) {
+      publishP3WornEnchantTarget(
+          ctx, clientSession, role.name(), targetTab, targetSlot, inv, result.targetInventoryId());
+      return;
+    }
     var snap = ctx.equipment().snapshot(owner);
     var current = snap.item(result.wornSlot());
-    var role = ctx.characters().findById(owner);
-    if (role == null || current == null || current.inventoryId() != result.targetInventoryId()) {
+    if (current == null || current.inventoryId() != result.targetInventoryId()) {
       return;
     }
     clientSession.equipmentSnapshot(snap);
@@ -675,9 +683,36 @@ public final class EconomyPacketRouter {
             ? EquipmentSync.delta(
                 snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true)
             : buildWornSlotDelta(
-                role.name(), clientSession.playerSerial(), targetTab, targetSlot, current);
+                role.name(),
+                clientSession.playerSerial(),
+                targetTab,
+                targetSlot,
+                InventoryItemBusiness.equipped(current));
     ctx.sendPacket(clientSession, delta);
     clientSession.equipmentPublishedRevision(snap.revision());
+  }
+
+  private static void publishP3WornEnchantTarget(
+      GameContext ctx,
+      Session clientSession,
+      String playerName,
+      int targetTab,
+      int targetSlot,
+      List<FeatureDb.InvRow> inv,
+      long targetInventoryId) {
+    inv.stream()
+        .filter(row -> row.id() == targetInventoryId && row.equipped())
+        .findFirst()
+        .ifPresent(
+            row ->
+                ctx.sendPacket(
+                    clientSession,
+                    buildWornSlotDelta(
+                        playerName,
+                        clientSession.playerSerial(),
+                        targetTab,
+                        targetSlot,
+                        InventoryItemBusiness.inventory(row, row.count()))));
   }
 
   private static Packet buildWornSlotDelta(
@@ -685,7 +720,7 @@ public final class EconomyPacketRouter {
       int playerSerial,
       int targetTab,
       int targetSlot,
-      org.jfzr.data.dao.EquipmentSnapshot.Item item) {
+      Map<String, Object> itemValue) {
     Map<String, Object> entry =
         Map.of(
             "Key",
@@ -693,7 +728,7 @@ public final class EconomyPacketRouter {
                 "Tab", Integer.toUnsignedLong(targetTab),
                 "Slot", Integer.toUnsignedLong(targetSlot)),
             "Value",
-            InventoryItemBusiness.equipped(item));
+            itemValue);
     return new Packet(
         19427,
         ActorInventoryNativeCodec.encode(
