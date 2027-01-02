@@ -295,6 +295,167 @@ public final class PvpScoringLedgerRegression {
         "history loser_id must be real opponent 5302, not low-id spectator 100");
   }
 
+  private static void verifyRanked2v2MvpDeltaPointDisparity(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int seasonId = PvpMatchService.activeSeasonId(dao);
+    long now = System.currentTimeMillis();
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id, account_id, class_type) VALUES "
+          + "(5401, 54010, 5), (5402, 54020, 6), (5403, 54030, 8), (5404, 54040, 9)");
+    }
+    int room = PvpMatchService.createRoom(dao, 5401, "CarryW1", "Ranked2v2RD", "PARTY", "Arena02", 4, 2, true);
+    check(room > 0, "2v2 ranked RD room created");
+    check(PvpMatchService.joinRoom(dao, room, 5402, "MateW2", 1), "MateW2 joined");
+    check(PvpMatchService.joinRoom(dao, room, 5403, "LoseA", 2), "LoseA joined");
+    check(PvpMatchService.joinRoom(dao, room, 5404, "LoseB", 2), "LoseB joined");
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO pvp_player_rating(season_id,character_id,player_name,rating,peak_rating,deviation,volatility,updated_at) "
+            + "VALUES(?,?,?,?,?,?,0.06,?) ON CONFLICT(season_id,character_id) DO UPDATE SET "
+            + "rating=excluded.rating, peak_rating=excluded.peak_rating, deviation=excluded.deviation, updated_at=excluded.updated_at")) {
+      int[][] seeds = {
+          {5401, 2000, 60},
+          {5402, 1000, 350},
+          {5403, 1500, 200},
+          {5404, 1500, 200}
+      };
+      String[] names = {"CarryW1", "MateW2", "LoseA", "LoseB"};
+      for (int i = 0; i < seeds.length; i++) {
+        ps.setInt(1, seasonId);
+        ps.setInt(2, seeds[i][0]);
+        ps.setString(3, names[i]);
+        ps.setInt(4, seeds[i][1]);
+        ps.setInt(5, seeds[i][1]);
+        ps.setDouble(6, seeds[i][2]);
+        ps.setLong(7, now);
+        ps.executeUpdate();
+      }
+    }
+    dispatchRaw(db, makeSession(5402, "MateW2"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5403, "LoseA"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5404, "LoseB"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start = dispatchDecoded(db, makeSession(5401, "CarryW1"), PvpMatchService.OP_START_PVP);
+    check(((Number) start.get("Result")).intValue() == 0, "2v2 ranked RD room started");
+
+    PvpMatchService.recordCombatDamage(dao, room, 5401, 5403, 60000L, now - 400L);
+    var k1 = PvpMatchService.recordCombatKill(dao, room, 5401, 5403, List.of(5402), now - 200L);
+    check(k1.accepted() && !k1.settled(), "2v2 ranked RD kill 1 recorded");
+    var k2 = PvpMatchService.recordCombatKill(dao, room, 5401, 5404, List.of(), now);
+    check(k2.accepted() && k2.settled() && k2.mvpCharacterId() == 5401, "CarryW1 settled as MVP");
+
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 2,
+        "2v2 ranked RD wrote 2 history rows");
+    check(queryInt(db, "SELECT COUNT(DISTINCT mvp_id) FROM pvp_match_history WHERE room_serial=?", room) == 1,
+        "2v2 ranked RD batch has single distinct mvp_id");
+    long carryDelta = queryInt(db,
+        "SELECT winner_rating_after - winner_rating_before FROM pvp_match_history WHERE room_serial=? AND winner_id=?",
+        room, 5401);
+    long mateDelta = queryInt(db,
+        "SELECT winner_rating_after - winner_rating_before FROM pvp_match_history WHERE room_serial=? AND winner_id=?",
+        room, 5402);
+    check(carryDelta > 0 && mateDelta > carryDelta + 50,
+        "expected large RD delta disparity: carry=" + carryDelta + ", mate=" + mateDelta);
+
+    for (Session viewer : List.of(
+        makeSession(5401, "CarryW1"), makeSession(5402, "MateW2"), makeSession(5403, "LoseA"))) {
+      Map<String, Object> mvpReply = dispatchDecoded(db, viewer, PvpMatchService.OP_MVP);
+      check("CarryW1".equals(mvpReply.get("MvpId")), "OP_MVP MvpId=CarryW1: " + mvpReply);
+      check(((Number) mvpReply.get("DeltaPoint")).longValue() == carryDelta,
+          "OP_MVP DeltaPoint must match CarryW1 (" + carryDelta + "), not MateW2 (" + mateDelta + "): " + mvpReply);
+      check(Boolean.TRUE.equals(mvpReply.get("IsRankedGame")), "OP_MVP IsRankedGame=true");
+    }
+  }
+
+  private static void verifyRanked2v2TiedWinnersUnifiedMvp(Database db, P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id, account_id, class_type) VALUES "
+          + "(5501, 55010, 1), (5502, 55020, 2), (5503, 55030, 3), (5504, 55040, 4)");
+    }
+    int room = PvpMatchService.createRoom(dao, 5501, "TieW1", "Ranked2v2Tie", "PARTY", "Arena02", 4, 2, true);
+    check(room > 0, "2v2 ranked tie room created");
+    check(PvpMatchService.joinRoom(dao, room, 5502, "TieW2", 1), "TieW2 joined");
+    check(PvpMatchService.joinRoom(dao, room, 5503, "TieL1", 2), "TieL1 joined");
+    check(PvpMatchService.joinRoom(dao, room, 5504, "TieL2", 2), "TieL2 joined");
+    dispatchRaw(db, makeSession(5502, "TieW2"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5503, "TieL1"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5504, "TieL2"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start = dispatchDecoded(db, makeSession(5501, "TieW1"), PvpMatchService.OP_START_PVP);
+    check(((Number) start.get("Result")).intValue() == 0, "2v2 ranked tie room started");
+
+    long now = System.currentTimeMillis();
+    PvpMatchService.recordCombatDamage(dao, room, 5501, 5503, 10000L, now - 400L);
+    var k1 = PvpMatchService.recordCombatKill(dao, room, 5501, 5503, List.of(), now - 300L);
+    check(k1.accepted() && !k1.settled(), "tied kill 1 recorded");
+    PvpMatchService.recordCombatDamage(dao, room, 5502, 5504, 10000L, now - 100L);
+    var k2 = PvpMatchService.recordCombatKill(dao, room, 5502, 5504, List.of(), now);
+    check(k2.accepted() && k2.settled() && k2.mvpCharacterId() == 5502,
+        "tied winners settled with final killer TieW2 (5502) as MVP: " + k2);
+
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 2,
+        "tied 2v2 wrote 2 history rows");
+    check(queryInt(db, "SELECT COUNT(DISTINCT mvp_id) FROM pvp_match_history WHERE room_serial=?", room) == 1,
+        "tied 2v2 batch must have single distinct mvp_id");
+    check(queryInt(db, "SELECT DISTINCT mvp_id FROM pvp_match_history WHERE room_serial=?", room) == 5502,
+        "tied 2v2 batch mvp_id matches settlement mvpCharacterId 5502");
+
+    long expectedDelta = queryInt(db,
+        "SELECT winner_rating_after - winner_rating_before FROM pvp_match_history WHERE room_serial=? AND winner_id=?",
+        room, 5502);
+    for (Session viewer : List.of(makeSession(5501, "TieW1"), makeSession(5502, "TieW2"))) {
+      Map<String, Object> mvpReply = dispatchDecoded(db, viewer, PvpMatchService.OP_MVP);
+      check("TieW2".equals(mvpReply.get("MvpId")), "tied 2v2 OP_MVP MvpId=TieW2: " + mvpReply);
+      check(((Number) mvpReply.get("DeltaPoint")).longValue() == expectedDelta,
+          "tied 2v2 OP_MVP DeltaPoint matches TieW2: " + mvpReply);
+    }
+  }
+
+  private static void verifyCustom2v2ReturnRoomLatestBatchMvp(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int room = PvpMatchService.createRoom(dao, 5601, "ReuseW1", "CustomReuse2v2", "PARTY", "Arena02", 4, 2, false);
+    check(room > 0, "custom reuse 2v2 room created");
+    check(PvpMatchService.joinRoom(dao, room, 5602, "ReuseW2", 1), "ReuseW2 joined");
+    check(PvpMatchService.joinRoom(dao, room, 5603, "ReuseL1", 2), "ReuseL1 joined");
+    check(PvpMatchService.joinRoom(dao, room, 5604, "ReuseL2", 2), "ReuseL2 joined");
+
+    dispatchRaw(db, makeSession(5602, "ReuseW2"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5603, "ReuseL1"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5604, "ReuseL2"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start1 = dispatchDecoded(db, makeSession(5601, "ReuseW1"), PvpMatchService.OP_START_PVP);
+    check(((Number) start1.get("Result")).intValue() == 0, "reuse match 1 started");
+
+    long t1 = System.currentTimeMillis();
+    PvpMatchService.recordCombatDamage(dao, room, 5602, 5603, 40000L, t1 - 200L);
+    PvpMatchService.recordCombatKill(dao, room, 5602, 5603, List.of(), t1 - 100L);
+    var m1End = PvpMatchService.recordCombatKill(dao, room, 5602, 5604, List.of(), t1);
+    check(m1End.accepted() && m1End.settled() && m1End.mvpCharacterId() == 5602, "match 1 MVP is ReuseW2");
+    Map<String, Object> mvp1 = dispatchDecoded(db, makeSession(5601, "ReuseW1"), PvpMatchService.OP_MVP);
+    check("ReuseW2".equals(mvp1.get("MvpId")), "match 1 OP_MVP returned ReuseW2: " + mvp1);
+
+    Map<String, Object> ret = new java.util.LinkedHashMap<>();
+    PvpMatchService.handlePacket(dao, 5601, makeSession(5601, "ReuseW1"),
+        new Packet(PvpMatchService.OP_RETURN_ROOM, EMPTY), ret);
+    check(Integer.valueOf(0).equals(ret.get("Result")), "OP_RETURN_ROOM succeeded: " + ret);
+    check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "reused room returned to WAITING");
+
+    dispatchRaw(db, makeSession(5602, "ReuseW2"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5603, "ReuseL1"), PvpMatchService.OP_READY, EMPTY);
+    dispatchRaw(db, makeSession(5604, "ReuseL2"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start2 = dispatchDecoded(db, makeSession(5601, "ReuseW1"), PvpMatchService.OP_START_PVP);
+    check(((Number) start2.get("Result")).intValue() == 0, "reuse match 2 started");
+
+    long t2 = t1 + 5000L;
+    PvpMatchService.recordCombatDamage(dao, room, 5601, 5603, 60000L, t2 - 200L);
+    PvpMatchService.recordCombatKill(dao, room, 5601, 5603, List.of(), t2 - 100L);
+    var m2End = PvpMatchService.recordCombatKill(dao, room, 5601, 5604, List.of(), t2);
+    check(m2End.accepted() && m2End.settled() && m2End.mvpCharacterId() == 5601, "match 2 MVP is ReuseW1");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 4,
+        "reused room accumulated 4 history rows across 2 matches");
+
+    Map<String, Object> mvp2 = dispatchDecoded(db, makeSession(5602, "ReuseW2"), PvpMatchService.OP_MVP);
+    check("ReuseW1".equals(mvp2.get("MvpId")), "match 2 OP_MVP must return latest batch MVP ReuseW1: " + mvp2);
+  }
+
   private static String queryStr(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -316,6 +477,9 @@ public final class PvpScoringLedgerRegression {
       verifyRankedMatchFullLifecycle(db, dao);
       verifyTeamSubstageWinAndMvpSelection(db, dao);
       verifySpectatorNotSelectedAsLoser(db, dao);
+      verifyRanked2v2MvpDeltaPointDisparity(db, dao);
+      verifyRanked2v2TiedWinnersUnifiedMvp(db, dao);
+      verifyCustom2v2ReturnRoomLatestBatchMvp(db, dao);
       System.out.println("PASS: PvpScoringLedgerRegression (ledger, ScoreBoard, MVP, Revive, RankList, anti-cheat)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

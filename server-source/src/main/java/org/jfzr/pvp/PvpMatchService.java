@@ -797,7 +797,8 @@ public final class PvpMatchService {
           settlementWinner, mutation.loserId(), false, nowMs);
     } else {
       settlement = recordResult(
-          conn, roomSerial, mutation.ranked(), settlementWinner, mutation.loserId(), false, nowMs);
+          conn, roomSerial, mutation.ranked(), settlementWinner, mutation.loserId(),
+          false, settlementWinner, nowMs);
     }
     return new CombatBroadcast(
         new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
@@ -824,8 +825,9 @@ public final class PvpMatchService {
     }
     Map<Integer, int[]> ratingChanges = settleTeamRatings(
         conn, roomSerial, seasonId, ranked, winners, losers, draw, now);
+    int resolvedMvpId = primaryWinnerId > 0 ? primaryWinnerId : leadWinner;
     long primaryMatchId = insertTeamMatchHistory(
-        conn, roomSerial, seasonId, winners, losers, ratingChanges, draw, now);
+        conn, roomSerial, seasonId, winners, losers, ratingChanges, draw, resolvedMvpId, now);
     if (!sameAccount) {
       String day = dayKey(now);
       for (int winnerId : winners) {
@@ -915,7 +917,8 @@ public final class PvpMatchService {
   private static long insertTeamMatchHistory(
       Connection conn, int roomSerial, int seasonId,
       List<Integer> winners, List<Integer> losers,
-      Map<Integer, int[]> ratingChanges, boolean draw, long now) throws SQLException {
+      Map<Integer, int[]> ratingChanges, boolean draw, int resolvedMvpId, long now)
+      throws SQLException {
     int pairs = Math.max(winners.size(), losers.size());
     long primaryMatchId = 0L;
     for (int i = 0; i < pairs; i++) {
@@ -925,7 +928,7 @@ public final class PvpMatchService {
       int[] lChange = ratingChanges.getOrDefault(lId, new int[] {PracticeRating.START, PracticeRating.START});
       long matchId = PvpMatchStore.insertMatchHistory(
           conn, roomSerial, seasonId, wId, lId, draw,
-          wChange[0], wChange[1], lChange[0], lChange[1], now);
+          wChange[0], wChange[1], lChange[0], lChange[1], resolvedMvpId, now);
       if (i == 0) {
         primaryMatchId = matchId;
       }
@@ -1023,6 +1026,12 @@ public final class PvpMatchService {
   static MatchSettlement recordResult(
       Connection conn, int roomSerial, boolean ranked, int winnerId, int loserId,
       boolean draw, long now) throws SQLException {
+    return recordResult(conn, roomSerial, ranked, winnerId, loserId, draw, 0, now);
+  }
+
+  static MatchSettlement recordResult(
+      Connection conn, int roomSerial, boolean ranked, int winnerId, int loserId,
+      boolean draw, int resolvedMvpId, long now) throws SQLException {
     int seasonId = PvpMatchStore.activeSeasonId(conn);
     PvpMatchStore.RoomMeta roomMeta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
     if (isDuplicateSettlement(conn, roomSerial, ranked, roomMeta)) {
@@ -1060,7 +1069,8 @@ public final class PvpMatchService {
       lAfter = lBefore;
     }
     long matchId = PvpMatchStore.insertMatchHistory(
-        conn, roomSerial, seasonId, winnerId, loserId, draw, wBefore, wAfter, lBefore, lAfter, now);
+        conn, roomSerial, seasonId, winnerId, loserId, draw,
+        wBefore, wAfter, lBefore, lAfter, resolvedMvpId, now);
     if (!trialOrMissing && winnerId > 0 && loserId > 0 && winnerId != loserId && !sameAccount) {
       String day = dayKey(now);
       PvpMatchStore.recordDailyMatchProgress(conn, day, winnerId, !draw, now);

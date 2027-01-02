@@ -1109,6 +1109,15 @@ final class PvpMatchStore {
   static long insertMatchHistory(
       Connection conn, int roomSerial, int seasonId, int winnerId, int loserId, boolean draw,
       int wBefore, int wAfter, int lBefore, int lAfter, long now) throws SQLException {
+    return insertMatchHistory(
+        conn, roomSerial, seasonId, winnerId, loserId, draw,
+        wBefore, wAfter, lBefore, lAfter, 0, now);
+  }
+
+  static long insertMatchHistory(
+      Connection conn, int roomSerial, int seasonId, int winnerId, int loserId, boolean draw,
+      int wBefore, int wAfter, int lBefore, int lAfter, int resolvedMvpId, long now)
+      throws SQLException {
     String mode = "ARENA";
     int winnerScore = 0;
     int loserScore = 0;
@@ -1130,7 +1139,9 @@ final class PvpMatchStore {
         }
       }
     }
-    int mvpId = PvpScoreBoardQueries.resolveMvpCandidate(conn, roomSerial, winnerId, draw);
+    int mvpId = resolvedMvpId > 0
+        ? resolvedMvpId
+        : PvpScoreBoardQueries.resolveMvpCandidate(conn, roomSerial, winnerId, draw);
     if (mvpId <= 0) {
       mvpId = winnerId;
     }
