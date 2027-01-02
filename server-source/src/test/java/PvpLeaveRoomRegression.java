@@ -32,11 +32,13 @@ public final class PvpLeaveRoomRegression {
       testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
       testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
       testSpectatorDoesNotBlockCountdownOrForfeit(dao);
+      testTeamForfeitKeepsAliveTeammatePlayingAndSettlesFullTeam(dao);
+      testSoloForfeitAndSpectatorGiveUpGuard(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 10 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -257,9 +259,9 @@ public final class PvpLeaveRoomRegression {
 
   private static void testSpectatorDoesNotBlockCountdownOrForfeit(P12WaveStateDao dao) throws Exception {
     // 1. Custom PLAYING room with spectator: countdown completes for combatants, spectator leave is isolated.
-    int host = 9601;
-    int guest = 9602;
-    int watcher = 9603;
+    int host = 9621;
+    int guest = 9622;
+    int watcher = 9623;
     int customRoom = PvpMatchService.createRoom(dao, host, "CHost", "WatchCustom", "1V1", "Arena01", 2, 3, false);
     check(customRoom > 0, "custom room created");
     check(PvpMatchService.joinRoom(dao, customRoom, guest, "CGuest", 2), "guest joined custom room");
@@ -331,6 +333,112 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void testTeamForfeitKeepsAliveTeammatePlayingAndSettlesFullTeam(
+      P12WaveStateDao dao) throws Exception {
+    int red1 = 101;
+    int red2 = 102;
+    int blue1 = 201;
+    int blue2 = 202;
+    int room = PvpMatchService.createRoom(
+        dao, red1, "Red101", "TeamGiveUp2v2", "PARTY", "Arena01", 4, 3, true);
+    check(room > 0, "2v2 room created");
+    check(PvpMatchService.joinRoom(dao, room, red2, "Red102", 1), "red2 joined team 1");
+    check(PvpMatchService.joinRoom(dao, room, blue1, "Blue201", 2), "blue1 joined team 2");
+    check(PvpMatchService.joinRoom(dao, room, blue2, "Blue202", 2), "blue2 joined team 2");
+    check(Integer.valueOf(0).equals(send(dao, red2, "Red102", PvpMatchService.OP_READY, new byte[0])),
+        "red2 ready");
+    check(Integer.valueOf(0).equals(send(dao, blue1, "Blue201", PvpMatchService.OP_READY, new byte[0])),
+        "blue1 ready");
+    check(Integer.valueOf(0).equals(send(dao, blue2, "Blue202", PvpMatchService.OP_READY, new byte[0])),
+        "blue2 ready");
+    check(Integer.valueOf(0).equals(send(dao, red1, "Red101", PvpMatchService.OP_START_PVP, new byte[0])),
+        "2v2 room started");
+
+    // 1) 红队 101 单独投降：仅移除 101、移交房主，房间维持 PLAYING，不提前结算。
+    check(Integer.valueOf(0).equals(send(dao, red1, "Red101", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "red1 OP_GIVE_UP returns Result=0");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "2v2 room stays PLAYING while red2 is still active");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 0,
+        "no premature match history after first teammate gives up");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + red1) == 0, "red1 removed from pvp_room_member");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == red2,
+        "host transferred from red1 to red2");
+
+    // 存活队友 102 仍可正常触发击杀计分。
+    var kill = PvpMatchService.recordCombatKill(dao, room, red2, blue1);
+    check(kill.accepted(), "surviving teammate red2 can still recordCombatKill");
+    check(kill.redScore() == 1 && !kill.settled(),
+        "red2 kill increments redScore without premature settle");
+
+    // 2) 红队最后一名在场成员 102 投降：整队结算并写入蓝队全体胜者（201 与 202）。
+    check(Integer.valueOf(0).equals(send(dao, red2, "Red102", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "last red member red2 OP_GIVE_UP returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "2v2 room transitions to SETTLED after last red member gives up");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 2,
+        "team forfeit writes history rows for both blue winners");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND winner_id=" + blue1 + " AND loser_id=" + red2) == 1,
+        "blue1 recorded as winner in pvp_match_history");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND winner_id=" + blue2 + " AND loser_id=" + red2) == 1,
+        "blue2 recorded as winner in pvp_match_history");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + blue1) > 1500,
+        "blue1 rating increased after team forfeit win");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + blue2) > 1500,
+        "blue2 rating increased after team forfeit win");
+
+    // 已结算房间重复投降幂等返回 Result=1。
+    check(Integer.valueOf(1).equals(send(dao, red2, "Red102", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "duplicate OP_GIVE_UP on settled room returns Result=1");
+  }
+
+  private static void testSoloForfeitAndSpectatorGiveUpGuard(P12WaveStateDao dao) throws Exception {
+    int host = 9801;
+    int guest = 9802;
+    int watcher = 9803;
+    int room = PvpMatchService.createRoom(
+        dao, host, "SoloHost", "SoloGiveUp1v1", "1V1", "Arena01", 2, 3, true);
+    check(room > 0, "1v1 room created");
+    check(PvpMatchService.joinRoom(dao, room, guest, "SoloGuest", 2), "guest joined 1v1 room");
+    check(Integer.valueOf(0).equals(send(dao, guest, "SoloGuest", PvpMatchService.OP_READY, new byte[0])),
+        "1v1 guest ready");
+    check(Integer.valueOf(0).equals(send(dao, host, "SoloHost", PvpMatchService.OP_START_PVP, new byte[0])),
+        "1v1 room started");
+
+    // 观战者发送 OP_GIVE_UP 必须返回 Result=1 且不改房间状态。
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,"
+                + "is_ready,list_type,joined_at) VALUES(?,?,?,0,-1,0,1,?)")) {
+      ps.setInt(1, room);
+      ps.setInt(2, watcher);
+      ps.setString(3, "SoloWatcher");
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
+    }
+    check(Integer.valueOf(1).equals(send(dao, watcher, "SoloWatcher", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "spectator OP_GIVE_UP rejected with Result=1");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "spectator OP_GIVE_UP leaves room in PLAYING");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 0,
+        "spectator OP_GIVE_UP writes no match history");
+
+    // 1v1 参战者投降立即正常结算。
+    check(Integer.valueOf(0).equals(send(dao, host, "SoloHost", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "1v1 combatant OP_GIVE_UP returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "1v1 room settled immediately on OP_GIVE_UP");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 1,
+        "1v1 forfeit writes 1 match history row");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + room) == guest,
+        "1v1 opponent awarded win on OP_GIVE_UP");
+    check(queryInt(dao, "SELECT loser_id FROM pvp_match_history WHERE room_serial=" + room) == host,
+        "1v1 forfeiter recorded as loser on OP_GIVE_UP");
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
