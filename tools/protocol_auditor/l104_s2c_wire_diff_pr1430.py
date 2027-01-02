@@ -147,8 +147,8 @@ def _check_java_omissions(
     xml_entry: XmlProtocolEntry | None,
     java_codec: JavaOpcodeCodec,
 ) -> list[dict[str, object]]:
-    """Detect missing top-level container fields in Java codecs with direct container calls."""
-    if not java_codec.fields or any(f.field_type == "struct_hdr" for f in entry.fields):
+    """Detect missing top-level container fields in Java codecs with parsed field specs."""
+    if not java_codec.fields:
         return []
     tsv_containers = [f.name for f in entry.fields if f.field_type in ("array", "map")]
     if not tsv_containers:
