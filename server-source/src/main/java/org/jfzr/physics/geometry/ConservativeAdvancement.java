@@ -52,7 +52,7 @@ public final class ConservativeAdvancement {
         double probeTime = Math.min(duration, Math.nextDown(advance.time + timeTolerance));
         if (probeTime > advance.time) {
             Gjk.Result probe = Gjk.distance(Gjk.difference(first, second, probeTime), distanceTolerance);
-            if (probe.distance() <= clearance) {
+            if (Double.isFinite(probe.distance()) && probe.distance() <= clearance) {
                 return new Interval(advance, probeTime);
             }
         }
@@ -83,7 +83,7 @@ public final class ConservativeAdvancement {
             Gjk.Result gap = Gjk.distance(Gjk.difference(first, second, time), distanceTolerance);
             distance = gap.distance();
             if (!Double.isFinite(distance) || !Double.isFinite(gap.lowerBound())) {
-                return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
+                return new Result(State.POTENTIAL_CONTACT, time, Double.POSITIVE_INFINITY, iteration);
             }
             if (distance <= clearance) {
                 return new Result(State.CONTACT, time, distance, iteration);
@@ -134,10 +134,19 @@ public final class ConservativeAdvancement {
 
     private static Result initialContact(Convex.Motion first, Convex.Motion second,
                                          double clearance, double distanceTolerance) {
-        Vec3 centerGap = first.origin().minus(second.origin());
+        double dx = first.origin().x() - second.origin().x();
+        double dy = first.origin().y() - second.origin().y();
+        double dz = first.origin().z() - second.origin().z();
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
+            return new Result(State.POTENTIAL_CONTACT, 0, Double.POSITIVE_INFINITY, 1);
+        }
+        Vec3 centerGap = new Vec3(dx, dy, dz);
         Gjk.Support support = direction -> centerGap.plus(
                 first.offsetSupport(direction, 0).minus(second.offsetSupport(direction.times(-1), 0)));
         Gjk.Result gap = Gjk.distance(support, distanceTolerance);
+        if (!Double.isFinite(gap.distance())) {
+            return new Result(State.POTENTIAL_CONTACT, 0, Double.POSITIVE_INFINITY, 1);
+        }
         State state = gap.distance() <= clearance ? State.CONTACT : State.POTENTIAL_CONTACT;
         return new Result(state, 0, gap.distance(), 1);
     }
