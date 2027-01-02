@@ -393,7 +393,7 @@ public final class EnchantIsolationRegression {
     boolean replaceEscrowRejected = false;
     try {
       svc.replaceEnchant(1L, 100L, 200L, 0, new Random(66));
-    } catch (SQLException expected) {
+    } catch (IllegalArgumentException expected) {
       replaceEscrowRejected = true;
     }
     check(replaceEscrowRejected
