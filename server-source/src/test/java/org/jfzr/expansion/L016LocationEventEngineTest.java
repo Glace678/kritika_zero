@@ -4,25 +4,40 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L016 协议码、宽容解析或风控阈值后必须全量运行本测试并确保退出码为 0。
 package org.jfzr.expansion;
 
+import java.lang.reflect.Field;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.combat.CombatModifiers;
 import org.jfzr.expansion.l016.L016LenientEventCatalog;
 import org.jfzr.expansion.l016.L016LocationEventCodec;
 import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 import org.jfzr.expansion.l016.L016LocationEventDispatcher.DispatchOutcome;
+import org.jfzr.expansion.l016.L016LocationEventDispatcher.LocationEffectBridge;
 import org.jfzr.expansion.l016.L016LocationEventSpec;
+import org.jfzr.expansion.l016.L016LocationEventSpec.BuffSpec;
+import org.jfzr.expansion.l016.L016LocationEventSpec.SpawnSpec;
 import org.jfzr.expansion.l016.L016LocationFairPlayGuard;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -93,7 +108,12 @@ public final class L016LocationEventEngineTest {
     testFourThreadMillisecondConcurrencyIdempotency();
     testMultiUserGatheringAndBuffEffect();
     testLoadingGateRejection();
-    System.out.println("L016LocationEventEngineTest ALL PASSED (7/7)");
+    testMonsterConditionChecksSectorAndPendingAlive();
+    testNonEnterLocationConditionTypeRejectedWithoutCheatSignal();
+    testDispatcherSpawnWaveSyncAndCasRollback();
+    testPartyBuffDistributionAndNoSyntheticKey();
+    testStageListDisambiguationNoBomEncodingsAndSqliteBuffs();
+    System.out.println("L016LocationEventEngineTest ALL PASSED (12/12)");
   }
 
   /** 用例 1：0xD67A/0x7BCD 线格式往返、字节级比对与畸形包拒绝。 */
@@ -210,9 +230,11 @@ public final class L016LocationEventEngineTest {
 
     int triggeredCount = 0;
     int rejectedCount = 0;
+    LocationEffectBridge okBridge = alwaysOkBridge();
     for (int i = 0; i < 100; i++) {
       DispatchOutcome outcome =
-          L016LocationEventDispatcher.handle(null, null, catalog, guard, cheater, validPacket, null);
+          L016LocationEventDispatcher.handle(
+              null, null, null, catalog, guard, okBridge, cheater, validPacket, null);
       if (i == 0) {
         assertEquals(L016LocationEventCodec.RESULT_OK, outcome.resultCode(), "首次合法请求应返回 RESULT_OK");
         assertTrue(outcome.triggered(), "首次合法请求应触发效果");
@@ -275,7 +297,7 @@ public final class L016LocationEventEngineTest {
                 }
                 DispatchOutcome outcome =
                     L016LocationEventDispatcher.handle(
-                        null, null, catalog, guard, member, packet, null);
+                        null, null, null, catalog, guard, alwaysOkBridge(), member, packet, null);
                 if (outcome.triggered() && outcome.resultCode() == L016LocationEventCodec.RESULT_OK) {
                   successCount.incrementAndGet();
                 } else if (outcome.resultCode()
@@ -357,6 +379,563 @@ public final class L016LocationEventEngineTest {
         outcome.resultCode(),
         "加载窗口打开时必须拒绝触发");
     assertTrue(!outcome.triggered(), "加载窗口打开时不得触发");
+  }
+
+  /** 用例 8（Criterion 2a）：清怪门禁同时计入 sectorAliveCount 与 pendingAliveCount。 */
+  private static void testMonsterConditionChecksSectorAndPendingAlive() throws Exception {
+    L016LenientEventCatalog catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageL016.xml", MULTI_CONDITION_XML.getBytes(StandardCharsets.UTF_8));
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    Session player =
+        createDungeonSession("alive-1", 5001, "run-alive", "StageL016", "Sector01", 10f, 10f);
+    FairPlayReportBridge.clear(player);
+    setSectorAliveEntries(player.stageRoom().combat(), Map.of(9001, Boolean.TRUE));
+    assertEquals(1, player.stageRoom().combat().sectorAliveCount(), "前置应有 1 只已分类存活怪");
+    assertEquals(0, player.stageRoom().combat().pendingAliveCount(), "前置未分类存活怪应为 0");
+
+    Packet packet =
+        new Packet(
+            L016LocationEventCodec.OP_LOCATION_CONDITION,
+            L016LocationEventCodec.encodeRequest("EvtSoloSpawn"));
+    LocationEffectBridge bridge = alwaysOkBridge();
+
+    DispatchOutcome blocked =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, bridge, player, packet, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        blocked.resultCode(),
+        "存在已分类存活怪时必须拒绝 MonsterCount==0 地点事件");
+    assertTrue(!blocked.triggered(), "清怪未完成不得触发");
+    assertTrue(
+        !guard.isClaimed("run-alive", "StageL016", "Sector01", "EvtSoloSpawn"),
+        "清怪未完成不得消费 CAS 锁");
+
+    setSectorAliveEntries(player.stageRoom().combat(), Map.of());
+    assertEquals(0, player.stageRoom().combat().sectorAliveCount(), "清怪后已分类存活怪应为 0");
+
+    DispatchOutcome cleared =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, bridge, player, packet, null);
+    assertEquals(L016LocationEventCodec.RESULT_OK, cleared.resultCode(), "清怪后再次请求应放行");
+    assertTrue(cleared.triggered(), "清怪后应触发成功");
+    assertTrue(
+        guard.isClaimed("run-alive", "StageL016", "Sector01", "EvtSoloSpawn"),
+        "放行后应持有 CAS 锁");
+    FairPlayReportBridge.clear(player);
+  }
+
+  /** 用例 9（Criterion 2b）：非 ENTER_LOCATION 的 conditionType 被拒绝且不记作跨区作弊。 */
+  private static void testNonEnterLocationConditionTypeRejectedWithoutCheatSignal()
+      throws Exception {
+    String killXml =
+        """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="StageL016"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector">
+              <Id value="Sector01"/>
+              <SectorSpecificEvents>
+                <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                  <Id value="EvtKillOnly"/>
+                  <Condition>
+                    <SpecificConditionType value="KILL_MONSTER"/>
+                    <MonsterCount value="-1"/>
+                    <LocationConditions>
+                      <item><Position value="(10,10)"/><Range value="(6,6)"/><UserCount value="1"/></item>
+                    </LocationConditions>
+                  </Condition>
+                </item>
+              </SectorSpecificEvents>
+            </item>
+          </Sectors>
+        </item></Stage></allm>
+        """;
+    L016LenientEventCatalog catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageKill.xml", killXml.getBytes(StandardCharsets.UTF_8));
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    Session player =
+        createDungeonSession("cond-1", 5002, "run-cond", "StageL016", "Sector01", 10f, 10f);
+    FairPlayReportBridge.clear(player);
+
+    Packet packet =
+        new Packet(
+            L016LocationEventCodec.OP_LOCATION_CONDITION,
+            L016LocationEventCodec.encodeRequest("EvtKillOnly"));
+    DispatchOutcome outcome =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, alwaysOkBridge(), player, packet, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        outcome.resultCode(),
+        "非 ENTER_LOCATION 必须返回 RESULT_CONDITION_NOT_MET");
+    assertTrue(!outcome.triggered(), "非 ENTER_LOCATION 不得触发");
+    assertTrue(
+        FairPlayReportBridge.lastSignal(player).allowedEvent(),
+        "非 ENTER_LOCATION 不应误报跨区作弊信号");
+    assertTrue(
+        !guard.isClaimed("run-cond", "StageL016", "Sector01", "EvtKillOnly"),
+        "非 ENTER_LOCATION 不得进入 CAS 抢占");
+    FairPlayReportBridge.clear(player);
+  }
+
+  /** 用例 10（Criterion 3）：派发器刷怪/波次同步桥接未就绪或失败时回滚 CAS 锁，成功时正常提交。 */
+  private static void testDispatcherSpawnWaveSyncAndCasRollback() throws Exception {
+    L016LenientEventCatalog catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageL016.xml", MULTI_CONDITION_XML.getBytes(StandardCharsets.UTF_8));
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    Session player =
+        createDungeonSession("bridge-1", 5003, "run-bridge", "StageL016", "Sector01", 10f, 10f);
+    FairPlayReportBridge.clear(player);
+
+    Packet packet =
+        new Packet(
+            L016LocationEventCodec.OP_LOCATION_CONDITION,
+            L016LocationEventCodec.encodeRequest("EvtSoloSpawn"));
+
+    // (a) 未注入桥接
+    DispatchOutcome unbound =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, null, player, packet, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        unbound.resultCode(),
+        "未注入桥接必须返回非零拒绝码");
+    assertTrue(!unbound.triggered(), "未注入桥接不得标记 triggered");
+    assertTrue(
+        !guard.isClaimed("run-bridge", "StageL016", "Sector01", "EvtSoloSpawn"),
+        "未注入桥接必须回滚 CAS 锁");
+
+    // (b1) 刷怪抛异常
+    LocationEffectBridge throwingBridge =
+        new LocationEffectBridge() {
+          @Override
+          public int spawnMonsters(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            throw new IllegalStateException("spawn failure");
+          }
+
+          @Override
+          public boolean syncWaveLocation(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            return true;
+          }
+        };
+    DispatchOutcome spawnFail =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, throwingBridge, player, packet, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        spawnFail.resultCode(),
+        "刷怪抛异常必须返回非零拒绝码");
+    assertTrue(!spawnFail.triggered(), "刷怪异常不得标记 triggered");
+    assertTrue(
+        !guard.isClaimed("run-bridge", "StageL016", "Sector01", "EvtSoloSpawn"),
+        "刷怪异常必须回滚 CAS 锁");
+
+    // (b2) 刷怪成功但波次同步失败
+    LocationEffectBridge unsyncedBridge =
+        new LocationEffectBridge() {
+          @Override
+          public int spawnMonsters(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            return spec.createMonsters().size();
+          }
+
+          @Override
+          public boolean syncWaveLocation(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            return false;
+          }
+        };
+    DispatchOutcome syncFail =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, unsyncedBridge, player, packet, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        syncFail.resultCode(),
+        "波次同步失败必须返回非零拒绝码");
+    assertTrue(!syncFail.triggered(), "波次同步失败不得标记 triggered");
+    assertTrue(
+        !guard.isClaimed("run-bridge", "StageL016", "Sector01", "EvtSoloSpawn"),
+        "波次同步失败必须回滚 CAS 锁");
+
+    // (c) 正常桥接成功：验证此前回滚无软锁，且收到预期 SpawnSpec 与 syncWaveLocation 调用
+    List<SpawnSpec> capturedSpawns = new ArrayList<>();
+    AtomicBoolean waveSynced = new AtomicBoolean(false);
+    LocationEffectBridge successBridge =
+        new LocationEffectBridge() {
+          @Override
+          public int spawnMonsters(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            capturedSpawns.addAll(spec.createMonsters());
+            return spec.createMonsters().size();
+          }
+
+          @Override
+          public boolean syncWaveLocation(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            waveSynced.set(true);
+            return true;
+          }
+        };
+    DispatchOutcome ok =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, successBridge, player, packet, null);
+    assertEquals(L016LocationEventCodec.RESULT_OK, ok.resultCode(), "正常桥接应返回 RESULT_OK");
+    assertTrue(ok.triggered(), "正常桥接应标记 triggered=true");
+    assertEquals(1, capturedSpawns.size(), "桥接应收到 1 条 SpawnSpec");
+    assertEquals("HiddenBoss", capturedSpawns.get(0).npcId(), "刷怪 NPC 应为 HiddenBoss");
+    assertTrue(waveSynced.get(), "必须调用 syncWaveLocation");
+    assertTrue(
+        guard.isClaimed("run-bridge", "StageL016", "Sector01", "EvtSoloSpawn"),
+        "成功后应持有 CAS 锁");
+    FairPlayReportBridge.clear(player);
+  }
+
+  /** 用例 11（Criterion 4）：同扇区 4 人全队生效 AttackPower 增量，异扇区队友不受影响，且无 L016Buff: 假键。 */
+  private static void testPartyBuffDistributionAndNoSyntheticKey() throws Exception {
+    String buffXml =
+        """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="StageL016"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector">
+              <Id value="Sector04"/>
+              <SectorSpecificEvents>
+                <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                  <Id value="EvtTeamBuff"/>
+                  <Condition>
+                    <SpecificConditionType value="ENTER_LOCATION"/>
+                    <MonsterCount value="3"/>
+                    <LocationConditions>
+                      <item><Position value="(100,200)"/><Range value="(10,10)"/><UserCount value="4"/></item>
+                    </LocationConditions>
+                  </Condition>
+                  <Achieve>
+                    <Buffs>
+                      <item>
+                        <BuffId value="VaultPowerBuff"/>
+                        <Level value="2"/>
+                        <Duration value="45"/>
+                        <Params>
+                          <item><key value="AttackPower"/><value value="150.0"/></item>
+                        </Params>
+                      </item>
+                    </Buffs>
+                  </Achieve>
+                </item>
+                <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                  <Id value="EvtEmptyParamBuff"/>
+                  <Condition>
+                    <SpecificConditionType value="ENTER_LOCATION"/>
+                    <MonsterCount value="-1"/>
+                    <LocationConditions>
+                      <item><Position value="(100,200)"/><Range value="(10,10)"/><UserCount value="1"/></item>
+                    </LocationConditions>
+                  </Condition>
+                  <Achieve>
+                    <Buffs>
+                      <item>
+                        <BuffId value="DecorativeBuff"/>
+                        <Level value="1"/>
+                        <Duration value="30"/>
+                      </item>
+                    </Buffs>
+                  </Achieve>
+                </item>
+              </SectorSpecificEvents>
+            </item>
+          </Sectors>
+        </item></Stage></allm>
+        """;
+    L016LenientEventCatalog catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageBuffs.xml", buffXml.getBytes(StandardCharsets.UTF_8));
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+
+    List<Session> sameSectorTeam = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      Session member =
+          createDungeonSession(
+              "team-buff-" + i, 6000 + i, "run-team-buff", "StageL016", "Sector04", 100f, 200f);
+      FairPlayReportBridge.clear(member);
+      sameSectorTeam.add(member);
+    }
+    Session otherSectorTeammate =
+        createDungeonSession(
+            "team-other", 6099, "run-team-buff", "StageL016", "Sector02", 10f, 10f);
+    FairPlayReportBridge.clear(otherSectorTeammate);
+
+    List<Session> allParty = new ArrayList<>(sameSectorTeam);
+    allParty.add(otherSectorTeammate);
+    AtomicInteger notifyCount = new AtomicInteger();
+    LocationEffectBridge partyBridge =
+        new LocationEffectBridge() {
+          @Override
+          public int spawnMonsters(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            return 0;
+          }
+
+          @Override
+          public boolean syncWaveLocation(
+              GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+            return true;
+          }
+
+          @Override
+          public List<Session> resolvePartyRecipients(GameContext ctx, Session triggerSession) {
+            List<Session> matched = new ArrayList<>();
+            for (Session s : allParty) {
+              if (!s.isRevoked()
+                  && triggerSession.dungeonRunId().equals(s.dungeonRunId())
+                  && triggerSession.currentStage().equals(s.currentStage())
+                  && triggerSession.combatSector().equals(s.combatSector())) {
+                matched.add(s);
+              }
+            }
+            return matched;
+          }
+
+          @Override
+          public void notifyBuffApplied(
+              GameContext ctx, Session recipient, L016LocationEventSpec spec, BuffSpec buff) {
+            notifyCount.incrementAndGet();
+          }
+        };
+
+    Packet teamBuffPacket =
+        new Packet(
+            L016LocationEventCodec.OP_LOCATION_CONDITION,
+            L016LocationEventCodec.encodeRequest("EvtTeamBuff"));
+    for (int i = 0; i < 3; i++) {
+      DispatchOutcome wait =
+          L016LocationEventDispatcher.handle(
+              null, null, null, catalog, guard, partyBridge, sameSectorTeam.get(i), teamBuffPacket, null);
+      assertEquals(L016LocationEventCodec.RESULT_CONDITION_NOT_MET, wait.resultCode(), "未满 4 人等待");
+    }
+    DispatchOutcome fourth =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, partyBridge, sameSectorTeam.get(3), teamBuffPacket, null);
+    assertEquals(L016LocationEventCodec.RESULT_OK, fourth.resultCode(), "4 人集合触发应成功");
+    assertEquals(4, notifyCount.get(), "同扇区 4 名队友均应收到 Buff 应用通知");
+
+    long now = System.nanoTime();
+    for (Session member : sameSectorTeam) {
+      Map<String, Double> effective =
+          readModifiers(member.stageRoom().combat()).apply(Map.of("AttackPower", 100.0), now);
+      assertTrue(
+          Math.abs(effective.getOrDefault("AttackPower", 0.0) - 250.0) < 1e-6,
+          "同扇区队友 AttackPower 应增加 150.0，实际=" + effective.get("AttackPower"));
+    }
+    Map<String, Double> otherEffective =
+        readModifiers(otherSectorTeammate.stageRoom().combat())
+            .apply(Map.of("AttackPower", 100.0), now);
+    assertTrue(
+        Math.abs(otherEffective.getOrDefault("AttackPower", 0.0) - 100.0) < 1e-6,
+        "异扇区队友不应受到 Buff 影响，实际=" + otherEffective.get("AttackPower"));
+
+    // 验证无 Params 的 Buff 不写入 L016Buff: 合成假键
+    L016LocationEventSpec emptyBuffSpec =
+        catalog.find("StageL016", "Sector04", "EvtEmptyParamBuff", null);
+    assertTrue(emptyBuffSpec != null && emptyBuffSpec.buffs().size() == 1, "应解析出空参数 Buff");
+    assertTrue(!emptyBuffSpec.buffs().get(0).hasEffectiveDeltas(), "无 Params Buff 不得有有效增量");
+    assertTrue(emptyBuffSpec.buffs().get(0).statusDeltas().isEmpty(), "无 Params Buff 映射应为空");
+
+    Packet emptyBuffPacket =
+        new Packet(
+            L016LocationEventCodec.OP_LOCATION_CONDITION,
+            L016LocationEventCodec.encodeRequest("EvtEmptyParamBuff"));
+    DispatchOutcome emptyOutcome =
+        L016LocationEventDispatcher.handle(
+            null, null, null, catalog, guard, partyBridge, sameSectorTeam.get(0), emptyBuffPacket, null);
+    assertEquals(L016LocationEventCodec.RESULT_OK, emptyOutcome.resultCode(), "空 Buff 事件可正常结束");
+    assertEquals(0, emptyOutcome.appliedBuffs(), "无有效增量的 Buff 应跳过写入");
+    for (Session member : sameSectorTeam) {
+      Map<String, Double> allDeltas =
+          readModifiers(member.stageRoom().combat()).apply(Map.of(), System.nanoTime());
+      for (String key : allDeltas.keySet()) {
+        assertTrue(!key.startsWith("L016Buff:"), "CombatModifiers 不得包含 L016Buff: 假键: " + key);
+      }
+      FairPlayReportBridge.clear(member);
+    }
+    FairPlayReportBridge.clear(otherSectorTeammate);
+  }
+
+  /** 用例 12（Criterion 5）：StageList.xml 重名关卡消歧、无 BOM UTF-16LE/UTF-32LE 解析与 SQLite Buff 读取。 */
+  private static void testStageListDisambiguationNoBomEncodingsAndSqliteBuffs() throws Exception {
+    // 1. StageList.xml 重名关卡消歧
+    Path tempRoot = Files.createTempDirectory("l016-catalog-test");
+    try {
+      Path stageDir = tempRoot.resolve("Common/Database/Stage");
+      Files.createDirectories(stageDir);
+      String oldDupXml = singleEventStageXml("StageDup", "Sector01", "EvtOldLegacy");
+      String activeDupXml = singleEventStageXml("StageDup", "Sector01", "EvtActiveRegistered");
+      String unreg1Xml = singleEventStageXml("StageUnregDup", "Sector01", "EvtUnreg1");
+      String unreg2Xml = singleEventStageXml("StageUnregDup", "Sector01", "EvtUnreg2");
+      Files.writeString(stageDir.resolve("a_legacy.xml"), oldDupXml, StandardCharsets.UTF_8);
+      Files.writeString(stageDir.resolve("z_active.xml"), activeDupXml, StandardCharsets.UTF_8);
+      Files.writeString(stageDir.resolve("u1.xml"), unreg1Xml, StandardCharsets.UTF_8);
+      Files.writeString(stageDir.resolve("u2.xml"), unreg2Xml, StandardCharsets.UTF_8);
+      String stageListXml =
+          """
+          <allm><StageList>
+            <item type="resource" value="/Database/Stage/z_active.xml"/>
+          </StageList></allm>
+          """;
+      Files.writeString(
+          tempRoot.resolve("Common/Database/StageList.xml"), stageListXml, StandardCharsets.UTF_8);
+
+      L016LenientEventCatalog catalog = L016LenientEventCatalog.loadFromResourceRoot(tempRoot);
+      assertTrue(
+          catalog.find("StageDup", "Sector01", "EvtActiveRegistered", null) != null,
+          "StageList.xml 注册版本必须生效");
+      assertTrue(
+          catalog.find("StageDup", "Sector01", "EvtOldLegacy", null) == null,
+          "字典序靠前但未在 StageList.xml 注册的重名版本不得生效");
+      assertTrue(
+          catalog.find("StageUnregDup", "Sector01", "EvtUnreg1", null) == null
+              && catalog.find("StageUnregDup", "Sector01", "EvtUnreg2", null) == null,
+          "未在 StageList.xml 注册的重名关卡必须被排除");
+    } finally {
+      try (var walk = Files.walk(tempRoot)) {
+        walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+    }
+
+    // 2. 无 BOM UTF-16LE 与 无 BOM UTF-32LE 解析 + XXE 依然拦截
+    String utf16Xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-16LE\"?>\n"
+            + singleEventStageXml("StageU16", "Sector01", "EvtUtf16");
+    L016LenientEventCatalog u16Catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageU16.xml", utf16Xml.getBytes(StandardCharsets.UTF_16LE));
+    assertTrue(
+        u16Catalog.find("StageU16", "Sector01", "EvtUtf16", null) != null,
+        "无 BOM UTF-16LE XML 应正常解析");
+
+    String utf32Xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-32LE\"?>\n"
+            + singleEventStageXml("StageU32", "Sector01", "EvtUtf32");
+    L016LenientEventCatalog u32Catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageU32.xml", utf32Xml.getBytes(Charset.forName("UTF-32LE")));
+    assertTrue(
+        u32Catalog.find("StageU32", "Sector01", "EvtUtf32", null) != null,
+        "无 BOM UTF-32LE XML 应正常解析");
+
+    String xxeUtf32 =
+        "<?xml version=\"1.0\" encoding=\"UTF-32LE\"?>"
+            + "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><allm><Stage/></allm>";
+    boolean xxeBlocked = false;
+    try {
+      L016LenientEventCatalog.fromXmlBytes(
+          "xxe32.xml", xxeUtf32.getBytes(Charset.forName("UTF-32LE")));
+    } catch (Exception expected) {
+      xxeBlocked = true;
+    }
+    assertTrue(xxeBlocked, "UTF-32LE XML 中的 XXE 必须仍被拦截");
+
+    // 3. 内存 SQLite 读取事件与 Buff 子表
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:");
+        var st = conn.createStatement()) {
+      st.execute("CREATE TABLE StageInfo (row_id INTEGER PRIMARY KEY, Id TEXT)");
+      st.execute(
+          "CREATE TABLE Sector (row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, Id TEXT)");
+      st.execute(
+          "CREATE TABLE SectorSpecificEventInfo (row_id INTEGER PRIMARY KEY, _parent_table TEXT,"
+              + " _parent_row_id TEXT, Id TEXT, Condition_SpecificConditionType TEXT,"
+              + " Condition_MonsterCount TEXT)");
+      st.execute(
+          "CREATE TABLE LocationConditionInfo (row_id INTEGER PRIMARY KEY, _parent_table TEXT,"
+              + " _parent_row_id TEXT, _ordinal TEXT, Position TEXT, Range TEXT, UserCount TEXT)");
+      st.execute(
+          "CREATE TABLE SectorSpecificEventBuffInfo (row_id INTEGER PRIMARY KEY, _parent_table TEXT,"
+              + " _parent_row_id TEXT, _ordinal TEXT, BuffId TEXT, Level TEXT, Duration TEXT)");
+      st.execute(
+          "CREATE TABLE BuffParamInfo (row_id INTEGER PRIMARY KEY, _parent_table TEXT,"
+              + " _parent_row_id TEXT, key TEXT, value TEXT)");
+
+      st.execute("INSERT INTO StageInfo VALUES (1, 'StageSql')");
+      st.execute("INSERT INTO Sector VALUES (10, 'StageInfo', '1', 'Sector01')");
+      st.execute(
+          "INSERT INTO SectorSpecificEventInfo VALUES"
+              + " (100, 'Sector', '10', 'EvtSqlBuff', 'ENTER_LOCATION', '0')");
+      st.execute(
+          "INSERT INTO LocationConditionInfo VALUES"
+              + " (200, 'SectorSpecificEventInfo', '100', '0', '(10,10)', '(6,6)', '1')");
+      st.execute(
+          "INSERT INTO SectorSpecificEventBuffInfo VALUES"
+              + " (300, 'SectorSpecificEventInfo', '100', '0', 'SqlPowerBuff', '3', '60')");
+      st.execute(
+          "INSERT INTO BuffParamInfo VALUES"
+              + " (400, 'SectorSpecificEventBuffInfo', '300', 'AttackPower', '200.0')");
+
+      L016LenientEventCatalog sqlCatalog = L016LenientEventCatalog.loadFromSqlite(conn);
+      L016LocationEventSpec spec = sqlCatalog.find("StageSql", "Sector01", "EvtSqlBuff", null);
+      assertTrue(spec != null, "SQLite 应成功加载位置事件");
+      assertEquals(1, spec.buffs().size(), "SQLite 应加载出 1 条 Buff");
+      BuffSpec buff = spec.buffs().get(0);
+      assertEquals("SqlPowerBuff", buff.buffId(), "SQLite BuffId 应匹配");
+      assertEquals(3, buff.level(), "SQLite Buff Level 应匹配");
+      assertTrue(buff.hasEffectiveDeltas(), "SQLite Buff 应含有效属性增量");
+      assertTrue(
+          Math.abs(buff.statusDeltas().getOrDefault("AttackPower", 0.0) - 200.0) < 1e-6,
+          "SQLite Buff AttackPower 应为 200.0");
+    }
+  }
+
+  private static String singleEventStageXml(String stageId, String sectorId, String eventId) {
+    return "<allm><Stage><item type=\"Apple::Sdb::StageInfo\"><Id value=\""
+        + stageId
+        + "\"/><Sectors><item type=\"Apple::Sdb::Sector\"><Id value=\""
+        + sectorId
+        + "\"/><SectorSpecificEvents><item><Id value=\""
+        + eventId
+        + "\"/><Condition><SpecificConditionType value=\"ENTER_LOCATION\"/>"
+        + "<MonsterCount value=\"-1\"/><LocationConditions>"
+        + "<item><Position value=\"(10,10)\"/><Range value=\"(6,6)\"/><UserCount value=\"1\"/></item>"
+        + "</LocationConditions></Condition></item></SectorSpecificEvents>"
+        + "</item></Sectors></item></Stage></allm>";
+  }
+
+  private static LocationEffectBridge alwaysOkBridge() {
+    return new LocationEffectBridge() {
+      @Override
+      public int spawnMonsters(
+          GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+        return spec.createMonsters().size();
+      }
+
+      @Override
+      public boolean syncWaveLocation(
+          GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+        return true;
+      }
+    };
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void setSectorAliveEntries(StageCombatState combat, Map<Integer, Boolean> entries)
+      throws Exception {
+    Field sectorsField = StageCombatState.class.getDeclaredField("sectors");
+    sectorsField.setAccessible(true);
+    Object sectors = sectorsField.get(combat);
+    Field aliveField = sectors.getClass().getDeclaredField("alive");
+    aliveField.setAccessible(true);
+    Map<Integer, Boolean> aliveMap = (Map<Integer, Boolean>) aliveField.get(sectors);
+    aliveMap.clear();
+    aliveMap.putAll(entries);
+  }
+
+  private static CombatModifiers readModifiers(StageCombatState combat) throws Exception {
+    Field modField = StageCombatState.class.getDeclaredField("modifiers");
+    modField.setAccessible(true);
+    return (CombatModifiers) modField.get(combat);
   }
 
   private static Session createDungeonSession(

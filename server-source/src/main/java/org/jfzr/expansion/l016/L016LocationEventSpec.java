@@ -111,8 +111,12 @@ public record L016LocationEventSpec(
       }
       statusDeltas =
           statusDeltas == null || statusDeltas.isEmpty()
-              ? Map.of("L016Buff:" + buffId, (double) level)
+              ? Map.of()
               : Map.copyOf(statusDeltas);
+    }
+
+    public boolean hasEffectiveDeltas() {
+      return !statusDeltas.isEmpty();
     }
 
     public long durationNanos() {

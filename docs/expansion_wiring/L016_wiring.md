@@ -244,29 +244,50 @@ org.jfzr.expansion.l016.L016SecretRoomRouter.register(index);
   - `L016LocationEventDispatcher.java`：统一公开静态调度入口 `L016LocationEventDispatcher.handle(GameContext, Session, Packet)`。
 - **零冲突写锁说明**：当前分支仅新增上述独立包、自动化测试与本文档，未修改任何存量共享 `.java` 文件，无数据库 schema 变更。
 
-## 2. 次日解除并发写锁后的精确 2 行接线
-目标文件：`server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java`
+## 2. 次日解除并发写锁后的接线清单
+目标文件：`server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java`（及启动/波次适配初始化点）
 
 1. **第 1 行（导入区域新增）**：
 ```java
 import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 ```
 
-2. **第 2 行（替换 `bindProgression` 中原 L66 的 `quest.place` 注册）**：
+2. **第 2 行（替换 `bindProgression` 中原 L67 的 `quest.place` 注册）**：
 ```java
     index.game("quest.place", (h, s, p) -> L016LocationEventDispatcher.handle(h.ctx, s, p), OP_LOCATION_CONDITION);
 ```
 
-> 可选启动期预加载（推荐在非热路径初始化阶段调用一次，避免 EventLoop 磁盘扫描）：
-> `L016LocationEventDispatcher.preloadCatalog(Path.of(config.effectiveResourceRoot()));`
+3. **效果适配层注入（必选，否则含刷怪或必经单人清怪地点事件将自动回滚 CAS 锁并返回 `RESULT_CONDITION_NOT_MET`，防止扇区门软锁）**：
+在非热路径初始化阶段（如 `GameHandler` 构造或服务器启动装配处）调用一次：
+```java
+L016LocationEventDispatcher.preloadCatalog(Path.of(config.effectiveResourceRoot()));
+L016LocationEventDispatcher.installEffectBridge(new L016LocationEventDispatcher.LocationEffectBridge() {
+  @Override
+  public int spawnMonsters(GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+    // 基于 WaveSpawner.buildCreateNpc + 房间序列号向同扇区成员下发 0x6D54 并登记存活怪
+    return spawnLocationMonsters(ctx, triggerSession, spec);
+  }
+
+  @Override
+  public boolean syncWaveLocation(GameContext ctx, Session triggerSession, L016LocationEventSpec spec) {
+    // 通知 StageWaveRuntime 登记已触发地点事件并扣减 remainingLocations（需在主干解封写锁后暴露受控登记入口或经 onValidatedPosition 协同）
+    return triggerSession.stageRoom().waves().recordExternalLocation(triggerSession, spec.eventId());
+  }
+});
+```
+
+> **与 `StageWaveRuntime` 的同步契约**：
+> - `L016LocationFairPlayGuard.monsterConditionMet` 已对齐 `StageWaveRuntime.java:L399`，按 `Math.addExact(combat.sectorAliveCount(), combat.pendingAliveCount())` 判定清怪门禁，且仅放行 `conditionType == "ENTER_LOCATION"`。
+> - 当事件包含 `CreateMonsterInfos` 或为单人 `MonsterCount == 0` 必经地点事件时，`L016LocationEventDispatcher` 强制校验 `LocationEffectBridge` 已绑定且 `spawnMonsters` 与 `syncWaveLocation` 均成功；任一步骤未绑定、返回失败或抛出异常时，自动调用 `guard.releaseClaim(...)` 原子回滚 CAS 锁并返回非零拒绝码（`RESULT_CONDITION_NOT_MET`），杜绝“已消费 CAS 但 `remainingLocations > 0` 永久锁门”死锁。
+> - Buff 奖励默认经 `SessionManager.byStage(Stage.GAME)` 筛选同 `dungeonRunId` / `currentStage` / `combatSector` 的在线队友分发，并按 `StageRoom.runOnOwner` 遵守跨房间 EventLoop 线程亲和性；无有效 `statusDeltas` 的 Buff 跳过写入，不向 `CombatModifiers` 注入 `L016Buff:` 合成假键。
 
 ## 3. 一键回滚步骤
 若上线观察期需要立即恢复原日志空壳行为：
-1. 将 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java:L66` 恢复为：
+1. 将 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java:L67` 恢复为：
 ```java
     index.game("quest.place", FeatureCommandRouter::onLocationConditionAchieve, OP_LOCATION_CONDITION);
 ```
-2. 移除 `FeatureCommandRouter.java` 顶部的 `import org.jfzr.expansion.l016.L016LocationEventDispatcher;`。
+2. 移除 `FeatureCommandRouter.java` 顶部的 `import org.jfzr.expansion.l016.L016LocationEventDispatcher;` 以及启动装配处的 `L016LocationEventDispatcher.installEffectBridge(...)` / `preloadCatalog(...)` 调用（或显式调用 `L016LocationEventDispatcher.installEffectBridge(null)` 恢复未绑定态）。
 3. 重新构建 `server-source/build.py` 并重启服务即可；本模块无任何持久化表结构变更，零回滚残留。
 
 ## 4. 外部资源挂载与预发布复测清单

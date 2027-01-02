@@ -93,6 +93,9 @@ public final class L016LocationFairPlayGuard {
       Signal sig = reportPhaseViolation(db, session, Scene.STAGE);
       return GuardDecision.reject(L016LocationEventCodec.RESULT_OUT_OF_SECTOR, sig);
     }
+    if (!"ENTER_LOCATION".equals(spec.conditionType())) {
+      return GuardDecision.reject(L016LocationEventCodec.RESULT_CONDITION_NOT_MET, Signal.OK);
+    }
     GuardDecision burstCheck = checkBurstRate(db, session, eventId, nowMs);
     if (burstCheck != null) {
       return burstCheck;
@@ -125,6 +128,19 @@ public final class L016LocationFairPlayGuard {
   public boolean isClaimed(String dungeonRunId, String stageId, String sectorId, String eventId) {
     String key = claimKey(dungeonRunId, stageId, sectorId, eventId);
     return claims.containsKey(key);
+  }
+
+  /** 定向回滚当前会话持有的 CAS 幂等锁；仅当胜出者与当前会话一致时原子移除。 */
+  public boolean releaseClaim(Session session, String stageId, String sectorId, String eventId) {
+    if (session == null || stageId == null || sectorId == null || eventId == null) {
+      return false;
+    }
+    String key = claimKey(effectiveRunId(session), stageId, sectorId, eventId);
+    ClaimRecord existing = claims.get(key);
+    if (existing == null || !session.id().equals(existing.winnerSessionId())) {
+      return false;
+    }
+    return claims.remove(key, existing);
   }
 
   private GuardDecision verifyAuthoritativeScene(
@@ -196,7 +212,11 @@ public final class L016LocationFairPlayGuard {
     if (spec.requiredMonsterCount() < 0) {
       return true;
     }
-    int alive = session.stageRoom().combat().pendingAliveCount();
+    if (session == null || session.stageRoom() == null || session.stageRoom().combat() == null) {
+      return false;
+    }
+    var combat = session.stageRoom().combat();
+    int alive = Math.addExact(combat.sectorAliveCount(), combat.pendingAliveCount());
     return alive <= spec.requiredMonsterCount();
   }
 

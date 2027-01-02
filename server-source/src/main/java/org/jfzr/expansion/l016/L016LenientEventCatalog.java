@@ -12,10 +12,13 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.expansion.l016.L016LenientXmlReader.ParsedStage;
 import org.jfzr.expansion.l016.L016LocationEventSpec.SectorKey;
 import org.jfzr.expansion.l016.L016LocationEventSpec.SpawnSpec;
 import org.jfzr.expansion.l016.L016LocationEventSpec.ZoneRule;
@@ -68,23 +71,30 @@ public final class L016LenientEventCatalog {
     return new L016LenientEventCatalog(parsed);
   }
 
-  /** 启动期从资源根目录扫描 Common/Database/Stage 下的 XML（拒绝符号链接，单文件异常隔离）。 */
+  /** 启动期从资源根目录扫描 Common/Database/Stage 下的 XML，并按 StageList.xml 消解重名关卡。 */
   public static L016LenientEventCatalog loadFromResourceRoot(Path resourceRoot) {
     if (resourceRoot == null) {
       return EMPTY;
     }
-    Path stageDir = resourceRoot.toAbsolutePath().normalize().resolve("Common/Database/Stage");
+    Path root = resourceRoot.toAbsolutePath().normalize();
+    Path stageDir = root.resolve("Common/Database/Stage");
     if (!Files.isDirectory(stageDir, LinkOption.NOFOLLOW_LINKS)) {
       return EMPTY;
     }
-    Map<SectorKey, Map<String, L016LocationEventSpec>> merged = new LinkedHashMap<>();
+    List<ParsedStage> allRecords = new ArrayList<>();
+    Map<String, ParsedStage> unique = new LinkedHashMap<>();
+    Set<String> ambiguous = new LinkedHashSet<>();
     try (var walk = Files.find(stageDir, Integer.MAX_VALUE, L016LenientEventCatalog::isStageXml)) {
-      List<Path> files = walk.sorted().toList();
-      for (Path file : files) {
-        parseFileSafely(file, merged);
+      for (Path file : walk.sorted().toList()) {
+        collectStageFile(stageDir, file, allRecords, unique, ambiguous);
       }
     } catch (Exception ex) {
       log.warn("[l016] 扫描 Stage 目录失败 {}: {}", stageDir, ex.getMessage());
+    }
+    disambiguateWithStageList(root, allRecords, unique, ambiguous);
+    Map<SectorKey, Map<String, L016LocationEventSpec>> merged = new LinkedHashMap<>();
+    for (ParsedStage stage : unique.values()) {
+      L016LenientXmlReader.mergeEvents(stage.events(), merged);
     }
     return new L016LenientEventCatalog(merged);
   }
@@ -207,13 +217,91 @@ public final class L016LenientEventCatalog {
     return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml");
   }
 
-  private static void parseFileSafely(
-      Path file, Map<SectorKey, Map<String, L016LocationEventSpec>> merged) {
+  private static void collectStageFile(
+      Path stageDir,
+      Path file,
+      List<ParsedStage> allRecords,
+      Map<String, ParsedStage> unique,
+      Set<String> ambiguous) {
+    String relativePath = stageDir.relativize(file).toString().replace('\\', '/');
+    for (ParsedStage stage : parseFileSafely(file, relativePath)) {
+      allRecords.add(stage);
+      if (ambiguous.contains(stage.stageId()) || unique.putIfAbsent(stage.stageId(), stage) != null) {
+        unique.remove(stage.stageId());
+        ambiguous.add(stage.stageId());
+      }
+    }
+  }
+
+  private static void disambiguateWithStageList(
+      Path root,
+      List<ParsedStage> allRecords,
+      Map<String, ParsedStage> unique,
+      Set<String> ambiguous) {
+    if (ambiguous.isEmpty()) {
+      return;
+    }
+    Path registry = root.resolve("Common/Database/StageList.xml");
+    if (Files.isRegularFile(registry, LinkOption.NOFOLLOW_LINKS)) {
+      resolveRegisteredStages(registry, allRecords, unique, ambiguous);
+    }
+    for (String unresolved : ambiguous) {
+      log.warn("[l016] 重名关卡 {} 未在 StageList.xml 中唯一注册，已从自动加载排除", unresolved);
+    }
+  }
+
+  private static void resolveRegisteredStages(
+      Path registry,
+      List<ParsedStage> allRecords,
+      Map<String, ParsedStage> unique,
+      Set<String> ambiguous) {
+    List<String> registeredPaths;
+    try {
+      registeredPaths = L016LenientXmlReader.parseStageListPaths(Files.readAllBytes(registry));
+    } catch (Exception ex) {
+      log.warn("[l016] 解析 StageList.xml 失败 {}: {}", registry, ex.getMessage());
+      return;
+    }
+    Map<String, List<ParsedStage>> byPath = ambiguousByPath(allRecords, ambiguous);
+    Map<String, ParsedStage> selected = new LinkedHashMap<>();
+    Set<String> conflicts = new LinkedHashSet<>();
+    for (String path : registeredPaths) {
+      selectRegistered(byPath.getOrDefault(path, List.of()), selected, conflicts);
+    }
+    conflicts.forEach(selected::remove);
+    unique.putAll(selected);
+    ambiguous.removeAll(selected.keySet());
+  }
+
+  private static Map<String, List<ParsedStage>> ambiguousByPath(
+      List<ParsedStage> allRecords, Set<String> ambiguous) {
+    Map<String, List<ParsedStage>> byPath = new LinkedHashMap<>();
+    for (ParsedStage stage : allRecords) {
+      if (ambiguous.contains(stage.stageId())) {
+        String resource = ("/Database/Stage/" + stage.sourcePath()).toLowerCase(Locale.ROOT);
+        byPath.computeIfAbsent(resource, ignored -> new ArrayList<>()).add(stage);
+      }
+    }
+    return byPath;
+  }
+
+  private static void selectRegistered(
+      List<ParsedStage> candidates, Map<String, ParsedStage> selected, Set<String> conflicts) {
+    for (ParsedStage stage : candidates) {
+      ParsedStage earlier = selected.putIfAbsent(stage.stageId(), stage);
+      if (earlier != null && earlier != stage) {
+        conflicts.add(stage.stageId());
+      }
+    }
+  }
+
+  private static List<ParsedStage> parseFileSafely(Path file, String relativePath) {
     try {
       byte[] bytes = Files.readAllBytes(file);
-      L016LenientXmlReader.parseStageXmlInto(file.getFileName().toString(), bytes, merged);
+      return L016LenientXmlReader.parseStageRecords(relativePath, bytes);
     } catch (Exception ex) {
-      log.debug("[l016] 跳过非标准或无法解析的 XML {}: {}", file.getFileName(), ex.getMessage());
+      log.warn("[l016] 跳过非标准或无法解析的 XML {}: {}", relativePath, ex.getMessage());
+      return List.of();
     }
   }
 }

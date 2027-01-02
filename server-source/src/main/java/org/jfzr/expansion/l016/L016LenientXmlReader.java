@@ -5,6 +5,7 @@
 package org.jfzr.expansion.l016;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -12,8 +13,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.SAXParser;
@@ -22,30 +25,101 @@ import org.jfzr.expansion.l016.L016LocationEventSpec.BuffSpec;
 import org.jfzr.expansion.l016.L016LocationEventSpec.SectorKey;
 import org.jfzr.expansion.l016.L016LocationEventSpec.SpawnSpec;
 import org.jfzr.expansion.l016.L016LocationEventSpec.ZoneRule;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
 import org.xml.sax.helpers.DefaultHandler;
 
 /** 包级私有只读解析器：负责 XXE 防护 XML 解析与 SQLite 只读提取。 */
 final class L016LenientXmlReader {
+  private static final Logger log = LoggerFactory.getLogger(L016LenientXmlReader.class);
+  private static final List<String> BUFF_TABLE_CANDIDATES =
+      List.of("SectorSpecificEventBuffInfo", "BuffInfo", "SectorSpecificEventBuff", "Buff");
+  private static final List<String> PARAM_TABLE_CANDIDATES =
+      List.of("BuffParamInfo", "StatusDeltaInfo", "BuffParams", "Params");
+  private static final DetectedEncoding UTF8 = new DetectedEncoding(StandardCharsets.UTF_8, 0, false);
+  private static final DetectedEncoding UTF8_BOM = new DetectedEncoding(StandardCharsets.UTF_8, 3, false);
+  private static final DetectedEncoding UTF16_LE = new DetectedEncoding(StandardCharsets.UTF_16LE, 2, false);
+  private static final DetectedEncoding UTF16_BE = new DetectedEncoding(StandardCharsets.UTF_16BE, 2, false);
+  private static final DetectedEncoding UTF16_LE_XML = new DetectedEncoding(StandardCharsets.UTF_16LE, 0, true);
+  private static final DetectedEncoding UTF16_BE_XML = new DetectedEncoding(StandardCharsets.UTF_16BE, 0, true);
+  private static final DetectedEncoding UTF32_LE = new DetectedEncoding(Charset.forName("UTF-32LE"), 4, false);
+  private static final DetectedEncoding UTF32_BE = new DetectedEncoding(Charset.forName("UTF-32BE"), 4, false);
+  private static final DetectedEncoding UTF32_LE_XML = new DetectedEncoding(UTF32_LE.charset(), 0, false);
+  private static final DetectedEncoding UTF32_BE_XML = new DetectedEncoding(UTF32_BE.charset(), 0, false);
+  private static final byte[] LE_DECL = "<?xml".getBytes(StandardCharsets.UTF_16LE);
+  private static final byte[] BE_DECL = "<?xml".getBytes(StandardCharsets.UTF_16BE);
+
+  record ParsedStage(
+      String stageId, String sourcePath, Map<SectorKey, Map<String, L016LocationEventSpec>> events) {}
+
   private L016LenientXmlReader() {}
 
   static void parseStageXmlInto(
       String sourceName, byte[] data, Map<SectorKey, Map<String, L016LocationEventSpec>> out)
       throws Exception {
+    for (ParsedStage stage : parseStageRecords(sourceName, data)) {
+      mergeEvents(stage.events(), out);
+    }
+  }
+
+  static List<ParsedStage> parseStageRecords(String sourcePath, byte[] data) throws Exception {
     if (data == null || data.length == 0) {
-      return;
+      return List.of();
     }
     XmlNode root = parseXmlSecure(data);
     if (root == null || !"allm".equals(root.tag)) {
-      throw new IllegalArgumentException("非 AllM 文档: " + sourceName);
+      throw new IllegalArgumentException("非 AllM 文档: " + sourcePath);
     }
     XmlNode stageContainer = root.child("Stage");
     if (stageContainer == null) {
-      return;
+      return List.of();
     }
+    List<ParsedStage> stages = new ArrayList<>();
     for (XmlNode stageNode : stageContainer.children("item")) {
-      parseStageNode(stageNode, out);
+      String stageId = stageNode.field("Id");
+      if (stageId.isEmpty()) {
+        continue;
+      }
+      Map<SectorKey, Map<String, L016LocationEventSpec>> events = new LinkedHashMap<>();
+      parseStageNode(stageNode, events);
+      stages.add(new ParsedStage(stageId, sourcePath, events));
+    }
+    return stages;
+  }
+
+  static List<String> parseStageListPaths(byte[] data) throws Exception {
+    if (data == null || data.length == 0) {
+      return List.of();
+    }
+    XmlNode root = parseXmlSecure(data);
+    if (root == null || !"allm".equals(root.tag)) {
+      throw new IllegalArgumentException("非 AllM StageList 文档");
+    }
+    XmlNode container = root.child("StageList");
+    if (container == null) {
+      throw new IllegalArgumentException("缺少 StageList 根节点");
+    }
+    List<String> paths = new ArrayList<>();
+    for (XmlNode item : container.children("item")) {
+      if ("resource".equals(item.type) && !item.value.isBlank()) {
+        String normalized = item.value.strip().replace('\\', '/').toLowerCase(Locale.ROOT);
+        paths.add(normalized.startsWith("/") ? normalized : "/" + normalized);
+      }
+    }
+    return paths;
+  }
+
+  static void mergeEvents(
+      Map<SectorKey, Map<String, L016LocationEventSpec>> from,
+      Map<SectorKey, Map<String, L016LocationEventSpec>> into) {
+    for (var entry : from.entrySet()) {
+      Map<String, L016LocationEventSpec> target =
+          into.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashMap<>());
+      for (var ev : entry.getValue().entrySet()) {
+        target.putIfAbsent(ev.getKey(), ev.getValue());
+      }
     }
   }
 
@@ -54,6 +128,7 @@ final class L016LenientXmlReader {
     if (conn == null || !tableExists(conn, "SectorSpecificEventInfo")) {
       return;
     }
+    SqliteBuffSchema buffSchema = probeSqliteBuffSchema(conn);
     String sql =
         """
         SELECT st.Id, sec.Id, e.row_id, e.Id,
@@ -66,7 +141,7 @@ final class L016LenientXmlReader {
     try (var stmt = conn.prepareStatement(sql);
         var rs = stmt.executeQuery()) {
       while (rs.next()) {
-        readSqliteEventRow(conn, rs, out);
+        readSqliteEventRow(conn, rs, buffSchema, out);
       }
     }
   }
@@ -200,7 +275,10 @@ final class L016LenientXmlReader {
   }
 
   private static void readSqliteEventRow(
-      Connection conn, ResultSet rs, Map<SectorKey, Map<String, L016LocationEventSpec>> out)
+      Connection conn,
+      ResultSet rs,
+      SqliteBuffSchema buffSchema,
+      Map<SectorKey, Map<String, L016LocationEventSpec>> out)
       throws SQLException {
     String eventId = rs.getString(4);
     if (eventId == null || eventId.isBlank()) {
@@ -216,7 +294,7 @@ final class L016LenientXmlReader {
             querySqliteZones(conn, rowId),
             monsters,
             querySqliteSpawns(conn, rowId),
-            List.of());
+            querySqliteBuffs(conn, buffSchema, rowId));
     out.computeIfAbsent(key, ignored -> new LinkedHashMap<>()).putIfAbsent(eventId, spec);
   }
 
@@ -279,6 +357,154 @@ final class L016LenientXmlReader {
     }
   }
 
+  private record SqliteBuffSchema(
+      String table,
+      String rowIdCol,
+      String idCol,
+      String levelCol,
+      String durationCol,
+      String orderClause,
+      String paramTable,
+      String paramKeyCol,
+      String paramValCol) {}
+
+  private static SqliteBuffSchema probeSqliteBuffSchema(Connection conn) {
+    try {
+      String table = firstExistingTable(conn, BUFF_TABLE_CANDIDATES);
+      if (table == null) {
+        log.info("[l016] SQLite 静态库未发现 Buff 子表，本次仅加载无 Buff 的位置事件");
+        return null;
+      }
+      Map<String, String> cols = tableColumns(conn, table);
+      if (!cols.containsKey("_parent_table") || !cols.containsKey("_parent_row_id")) {
+        log.warn("[l016] SQLite Buff 子表 {} 缺少父表关联列，已跳过", table);
+        return null;
+      }
+      String idCol = firstColumn(cols, "buffid", "id", "statusid", "name");
+      if (idCol == null) {
+        log.warn("[l016] SQLite Buff 子表 {} 缺少 BuffId 列，已跳过", table);
+        return null;
+      }
+      String rowIdCol = firstColumn(cols, "row_id");
+      String levelCol = firstColumn(cols, "level");
+      String durCol = firstColumn(cols, "duration", "time", "durationseconds");
+      String order = cols.containsKey("_ordinal") ? "CAST(_ordinal AS INTEGER), " : "";
+      order += rowIdCol != null ? rowIdCol : "rowid";
+      String paramTable = firstExistingTable(conn, PARAM_TABLE_CANDIDATES);
+      String pKey = null;
+      String pVal = null;
+      if (paramTable != null) {
+        Map<String, String> pCols = tableColumns(conn, paramTable);
+        if (pCols.containsKey("_parent_table") && pCols.containsKey("_parent_row_id")) {
+          pKey = firstColumn(pCols, "key", "paramkey", "statuskey", "name");
+          pVal = firstColumn(pCols, "value", "paramvalue", "statusvalue", "delta");
+        }
+      }
+      return new SqliteBuffSchema(
+          table, rowIdCol == null ? "rowid" : rowIdCol, idCol, levelCol, durCol, order,
+          pKey != null && pVal != null ? paramTable : null, pKey, pVal);
+    } catch (SQLException ex) {
+      log.warn("[l016] 探测 SQLite Buff 表结构失败: {}", ex.getMessage());
+      return null;
+    }
+  }
+
+  private static List<BuffSpec> querySqliteBuffs(
+      Connection conn, SqliteBuffSchema schema, long eventRowId) {
+    if (schema == null) {
+      return List.of();
+    }
+    String levelExpr = schema.levelCol() == null ? "'1'" : "coalesce(" + schema.levelCol() + ", '1')";
+    String durExpr = schema.durationCol() == null ? "'30'" : "coalesce(" + schema.durationCol() + ", '30')";
+    String sql =
+        "SELECT " + schema.rowIdCol() + ", " + schema.idCol() + ", " + levelExpr + ", " + durExpr
+            + " FROM " + schema.table()
+            + " WHERE _parent_table='SectorSpecificEventInfo' AND CAST(_parent_row_id AS INTEGER)=?"
+            + " ORDER BY " + schema.orderClause();
+    List<BuffSpec> buffs = new ArrayList<>();
+    try (var stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, eventRowId);
+      try (var rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          String buffId = rs.getString(2);
+          if (buffId == null || buffId.isBlank()) {
+            continue;
+          }
+          long buffRowId = rs.getLong(1);
+          int level = Math.max(1, parseIntOr(rs.getString(3), 1));
+          double duration = parseDoubleOr(rs.getString(4), 30.0);
+          Map<String, Double> deltas = querySqliteBuffParams(conn, schema, buffRowId);
+          buffs.add(new BuffSpec(buffId.strip(), level, duration, deltas));
+        }
+      }
+    } catch (SQLException ex) {
+      log.warn("[l016] 读取 SQLite 事件 {} 的 Buff 失败: {}", eventRowId, ex.getMessage());
+      return List.of();
+    }
+    return List.copyOf(buffs);
+  }
+
+  private static Map<String, Double> querySqliteBuffParams(
+      Connection conn, SqliteBuffSchema schema, long buffRowId) throws SQLException {
+    if (schema.paramTable() == null) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT " + schema.paramKeyCol() + ", " + schema.paramValCol()
+            + " FROM " + schema.paramTable()
+            + " WHERE _parent_table=? AND CAST(_parent_row_id AS INTEGER)=?";
+    Map<String, Double> deltas = new LinkedHashMap<>();
+    try (var stmt = conn.prepareStatement(sql)) {
+      stmt.setString(1, schema.table());
+      stmt.setLong(2, buffRowId);
+      try (var rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          String key = rs.getString(1);
+          double val = parseDoubleOr(rs.getString(2), Double.NaN);
+          if (key != null && !key.isBlank() && Double.isFinite(val)) {
+            deltas.put(key.strip(), val);
+          }
+        }
+      }
+    }
+    return deltas;
+  }
+
+  private static String firstExistingTable(Connection conn, List<String> candidates)
+      throws SQLException {
+    for (String name : candidates) {
+      if (tableExists(conn, name)) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  private static Map<String, String> tableColumns(Connection conn, String tableName)
+      throws SQLException {
+    Map<String, String> cols = new LinkedHashMap<>();
+    try (var stmt = conn.createStatement();
+        var rs = stmt.executeQuery("PRAGMA table_info(" + tableName + ")")) {
+      while (rs.next()) {
+        String col = rs.getString("name");
+        if (col != null && !col.isBlank()) {
+          cols.put(col.toLowerCase(Locale.ROOT), col);
+        }
+      }
+    }
+    return cols;
+  }
+
+  private static String firstColumn(Map<String, String> cols, String... lowerNames) {
+    for (String candidate : lowerNames) {
+      String actual = cols.get(candidate);
+      if (actual != null) {
+        return actual;
+      }
+    }
+    return null;
+  }
+
   private static boolean tableExists(Connection conn, String tableName) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?";
     try (var stmt = conn.prepareStatement(sql)) {
@@ -302,29 +528,66 @@ final class L016LenientXmlReader {
     DetectedEncoding enc = detectEncoding(data);
     try (var stream = new ByteArrayInputStream(data, enc.prefix(), data.length - enc.prefix())) {
       InputSource source = new InputSource(stream);
-      source.setEncoding(enc.charset().name());
+      if (!enc.deferToSaxDeclaration()) {
+        source.setEncoding(enc.charset().name());
+      }
+      if (enc.isUtf32()) {
+        source.setCharacterStream(new InputStreamReader(stream, enc.charset().newDecoder()));
+      }
       XmlTreeHandler handler = new XmlTreeHandler();
       parser.parse(source, handler);
       return handler.root;
     }
   }
 
-  private record DetectedEncoding(Charset charset, int prefix) {}
+  private record DetectedEncoding(Charset charset, int prefix, boolean deferToSaxDeclaration) {
+    boolean isUtf32() {
+      return charset.name().startsWith("UTF-32");
+    }
+  }
+
+  private static boolean hasXmlDeclaration(byte[] data, byte[] tag, int characterByte) {
+    if (data.length < tag.length + 2 || !Arrays.equals(data, 0, tag.length, tag, 0, tag.length)) {
+      return false;
+    }
+    int whitespace = data[tag.length + characterByte];
+    return data[tag.length + 1 - characterByte] == 0
+        && (whitespace == ' ' || whitespace == '\t' || whitespace == '\n' || whitespace == '\r');
+  }
 
   private static DetectedEncoding detectEncoding(byte[] data) {
-    if (data.length >= 3
-        && (data[0] & 0xFF) == 0xEF
-        && (data[1] & 0xFF) == 0xBB
-        && (data[2] & 0xFF) == 0xBF) {
-      return new DetectedEncoding(StandardCharsets.UTF_8, 3);
+    if (data.length >= 4) {
+      int sig = ((data[0] & 0xFF) << 24) | ((data[1] & 0xFF) << 16)
+          | ((data[2] & 0xFF) << 8) | (data[3] & 0xFF);
+      if (sig == 0x3C003F00 && hasXmlDeclaration(data, LE_DECL, 0)) {
+        return UTF16_LE_XML;
+      }
+      if (sig == 0x003C003F && hasXmlDeclaration(data, BE_DECL, 1)) {
+        return UTF16_BE_XML;
+      }
+      if (sig == 0x3C000000) {
+        return UTF32_LE_XML;
+      }
+      if (sig == 0x0000003C) {
+        return UTF32_BE_XML;
+      }
+      if (sig == 0xFFFE0000) {
+        return UTF32_LE;
+      }
+      if (sig == 0x0000FEFF) {
+        return UTF32_BE;
+      }
     }
     if (data.length >= 2 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xFE) {
-      return new DetectedEncoding(StandardCharsets.UTF_16LE, 2);
+      return UTF16_LE;
     }
     if (data.length >= 2 && (data[0] & 0xFF) == 0xFE && (data[1] & 0xFF) == 0xFF) {
-      return new DetectedEncoding(StandardCharsets.UTF_16BE, 2);
+      return UTF16_BE;
     }
-    return new DetectedEncoding(StandardCharsets.UTF_8, 0);
+    if (data.length >= 3 && (data[0] & 0xFF) == 0xEF && (data[1] & 0xFF) == 0xBB && (data[2] & 0xFF) == 0xBF) {
+      return UTF8_BOM;
+    }
+    return UTF8;
   }
 
   private static String firstNonEmpty(XmlNode node, String... tags) {
@@ -385,11 +648,13 @@ final class L016LenientXmlReader {
 
   private static final class XmlNode {
     final String tag;
+    final String type;
     final String value;
     final List<XmlNode> children = new ArrayList<>();
 
-    XmlNode(String tag, String value) {
+    XmlNode(String tag, String type, String value) {
       this.tag = tag;
+      this.type = type == null ? "" : type;
       this.value = value == null ? "" : value;
     }
 
@@ -429,7 +694,7 @@ final class L016LenientXmlReader {
 
     @Override
     public void startElement(String uri, String localName, String qName, Attributes attrs) {
-      XmlNode node = new XmlNode(qName, attrs.getValue("value"));
+      XmlNode node = new XmlNode(qName, attrs.getValue("type"), attrs.getValue("value"));
       XmlNode parent = stack.peek();
       if (parent == null) {
         root = node;
