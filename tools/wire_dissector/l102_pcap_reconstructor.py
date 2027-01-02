@@ -639,6 +639,13 @@ class HalfStream:
         is_syn = (flags & TCP_SYN) != 0
         is_fin = (flags & TCP_FIN) != 0
 
+        if self.desynced:
+            if is_fin:
+                self.fin_seen = True
+            if self.frame_buf or self.ooo:
+                self.clear_buffers()
+            return False, False
+
         if is_syn:
             syn_next = (seq + 1) & 0xFFFFFFFF
             if self.next_seq is None:
@@ -1000,8 +1007,7 @@ class StreamingPcapReconstructor:
                     "INVALID_FRAME_LEN", hs.stream_offset, sample, output_fp,
                 )
                 hs.desynced = True
-                hs.buf_pos = len(buf)
-                hs.compact_if_needed()
+                hs.clear_buffers()
                 return handshake_just_done
 
             if stream_hash not in KNOWN_STREAM_HASHES:
@@ -1012,8 +1018,7 @@ class StreamingPcapReconstructor:
                     stream_hash=stream_hash,
                 )
                 hs.desynced = True
-                hs.buf_pos = len(buf)
-                hs.compact_if_needed()
+                hs.clear_buffers()
                 return handshake_just_done
 
             if hs.available_bytes() < total_len:
@@ -1122,6 +1127,7 @@ class StreamingPcapReconstructor:
         raw_bytes: bytes,
         output_fp: TextIO,
         stream_hash: int = 0,
+        extra_fields: dict[str, int] | None = None,
     ) -> None:
         session.frame_seq += 1
         self.stats.anomalies += 1
@@ -1144,6 +1150,8 @@ class StreamingPcapReconstructor:
             "error_code": error_code,
             "stream_offset": stream_offset,
         }
+        if extra_fields:
+            record.update(extra_fields)
         self._write_if_matched(record, "Anomaly", output_fp)
 
     def _write_if_matched(self, record: dict, system_name: str, output_fp: TextIO) -> None:
@@ -1166,6 +1174,35 @@ class StreamingPcapReconstructor:
                     )
                 )
 
+    def _emit_ooo_close_anomaly(
+        self,
+        session: TcpSession,
+        ep: tuple[str, int],
+        hs: HalfStream,
+        output_fp: TextIO,
+    ) -> None:
+        if hs.next_seq is not None:
+            hs.ooo.sort(key=lambda item: seq_diff(item[0], hs.next_seq))
+            gap_bytes = max(0, seq_diff(hs.ooo[0][0], hs.next_seq))
+        else:
+            gap_bytes = 0
+        ooo_payload = b"".join(seg_data for _, _, seg_data in hs.ooo)
+        ooo_offset = hs.stream_offset + hs.available_bytes()
+        self._emit_anomaly(
+            session,
+            hs.last_ts_ms or session.last_activity_ms,
+            session.direction_for(ep),
+            "TRUNCATED_OOO_GAP",
+            ooo_offset,
+            ooo_payload,
+            output_fp,
+            extra_fields={
+                "ooo_gap_bytes": gap_bytes,
+                "ooo_buffered_bytes": hs.ooo_bytes,
+                "ooo_segments": len(hs.ooo),
+            },
+        )
+
     def _close_session(
         self,
         key: tuple[tuple[str, int], tuple[str, int]],
@@ -1176,7 +1213,9 @@ class StreamingPcapReconstructor:
         if session is None:
             return
         for ep, hs in ((session.ep_a, session.stream_a_to_b), (session.ep_b, session.stream_b_to_a)):
-            if not hs.desynced and hs.available_bytes() > 0:
+            if hs.desynced:
+                continue
+            if hs.available_bytes() > 0:
                 rem = bytes(hs.frame_buf[hs.buf_pos :])
                 stream_hash = (rem[2] | (rem[3] << 8)) if len(rem) >= 4 else 0
                 self._emit_anomaly(
@@ -1189,6 +1228,8 @@ class StreamingPcapReconstructor:
                     output_fp,
                     stream_hash=stream_hash,
                 )
+            if hs.ooo:
+                self._emit_ooo_close_anomaly(session, ep, hs, output_fp)
         session.clear()
 
     def _evict_idle_sessions(self, now_ms: int, output_fp: TextIO) -> None:
