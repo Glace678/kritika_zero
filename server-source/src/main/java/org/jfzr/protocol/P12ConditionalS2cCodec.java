@@ -6,7 +6,6 @@
 
 package org.jfzr.protocol;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -222,7 +221,6 @@ public final class P12ConditionalS2cCodec {
   public record ChangeBuffDurationData(int actorSerial, List<BuffDurationEntry> entries) {}
 
   static final int HIT_INFO_ELEMENT_BYTES = 22;
-  private static final int BUFF_DURATION_ELEMENT_BYTES = 20;
 
   public static Packet encodeActionSync(int s2cOpcode, ActionSyncData data) {
     return ConditionalMovementMessages.encodeActionSync(s2cOpcode, data);
