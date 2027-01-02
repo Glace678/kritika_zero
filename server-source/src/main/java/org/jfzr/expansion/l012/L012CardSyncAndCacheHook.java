@@ -4,14 +4,21 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更卡牌同步操作码集合后须同步运行 L012SyncAndUseCardItemTest。
 package org.jfzr.expansion.l012;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
+import org.jfzr.data.Database;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.WearSync;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Post-commit hook for L012 card write operations. Invalidates account-level passive collection
@@ -21,6 +28,8 @@ public final class L012CardSyncAndCacheHook {
   /** Authoritative card opcodes whose committed mutations require character status sync. */
   public static final Set<Integer> L012_CARD_STATUS_SYNC_OPCODES =
       Set.of(0x544F, 0x9510, 0xF3B8, 0x1CDC, 0x9077, 0x135B, 0x7151, 0x4FBB);
+
+  private static final Logger LOG = LoggerFactory.getLogger(L012CardSyncAndCacheHook.class);
 
   private static final L012CardSyncAndCacheHook DEFAULT_INSTANCE =
       new L012CardSyncAndCacheHook(
@@ -114,7 +123,60 @@ public final class L012CardSyncAndCacheHook {
 
   private static void publishOnline(GameContext ctx, Session session) {
     if (isOnlineSessionReady(ctx, session)) {
+      bumpStatusRevision(ctx.database(), session.accountId(), session.characterId());
       ActorEquipmentStatusSync.publish(ctx, session);
+    }
+  }
+
+  /**
+   * Atomically increments {@code p3_status_revision} for the account (or character fallback) when
+   * the database and revision table are present, ensuring {@code PlayerStatusCalculator} computes a
+   * fresh revision instead of returning an LRU-cached snapshot.
+   */
+  public static boolean bumpStatusRevision(Database db, long accountId, long characterId) {
+    if (db == null || (accountId <= 0 && characterId <= 0)) {
+      return false;
+    }
+    try (Connection connection = db.open()) {
+      if (!L012AccountPointLedger.tableExists(connection, "p3_status_revision")
+          || !L012AccountPointLedger.tableExists(connection, "game_character")) {
+        return false;
+      }
+      try (WriteTxn tx = new WriteTxn(connection)) {
+        int updated = updateStatusRevisionInTxn(connection, accountId, characterId);
+        tx.commit();
+        return updated > 0;
+      }
+    } catch (SQLException failure) {
+      LOG.warn(
+          "Failed to bump p3_status_revision for accountId={} characterId={}: {}",
+          accountId,
+          characterId,
+          failure.getMessage());
+      return false;
+    }
+  }
+
+  private static int updateStatusRevisionInTxn(
+      Connection connection, long accountId, long characterId) throws SQLException {
+    if (accountId > 0) {
+      String sql =
+          "INSERT INTO p3_status_revision(character_id,revision)"
+              + " SELECT ch.id,1 FROM game_character ch WHERE ch.account_id=?"
+              + " ON CONFLICT(character_id) DO UPDATE SET revision=revision+1";
+      try (PreparedStatement ps = connection.prepareStatement(sql)) {
+        ps.setLong(1, accountId);
+        return ps.executeUpdate();
+      }
+    }
+    String sql =
+        "INSERT INTO p3_status_revision(character_id,revision)"
+            + " SELECT ?,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id=?)"
+            + " ON CONFLICT(character_id) DO UPDATE SET revision=revision+1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, characterId);
+      return ps.executeUpdate();
     }
   }
 }

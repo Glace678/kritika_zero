@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L012 钩子或 0x4FBB 规则后须先构建 server.jar 再运行本测试。
 package org.jfzr.expansion;
 
+import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,12 +17,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l012.L012CardSyncAndCacheHook;
 import org.jfzr.expansion.l012.L012UseCardItemHandler;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireCardCollection;
+import org.jfzr.game.GameContext;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class L012SyncAndUseCardItemTest {
   @FunctionalInterface
@@ -77,6 +82,7 @@ public final class L012SyncAndUseCardItemTest {
         testNullSafeOfflineHookBehavior();
         testPassiveCacheInvalidationAfterStarUpgradeAndDecision(db, resRoot.toString());
         testUseCardItemExpirationGuardAndItemInfoMapping(db, resRoot.toString());
+        testStatusRevisionBumpOnCardWriteCommitted(db, tmpDir, resRoot);
       }
       System.out.println("PASS L012SyncAndUseCardItemTest assertions=" + assertions);
     } finally {
@@ -313,6 +319,99 @@ public final class L012SyncAndUseCardItemTest {
         () -> handler.useCardItem(db, 1L, 101L, 18, 1, null, null),
         "0x4FBB 非法 expire_time 格式必须按 fail-closed 拒单");
     check(syncCalls.get() == 3, "所有拒单路径均未误触发状态同步");
+  }
+
+  private static void testStatusRevisionBumpOnCardWriteCommitted(
+      Database lightweightDb, Path tmpDir, Path resRoot) throws Exception {
+    // 1. 轻量单测库无 p3_status_revision 表时安全降级为 no-op
+    check(
+        !L012CardSyncAndCacheHook.bumpStatusRevision(lightweightDb, 1L, 101L),
+        "缺少 p3_status_revision 表时 bumpStatusRevision 安全降级为 no-op");
+
+    // 2. 在线 GameContext + 已选角 Session 下调用 defaultHook().onCardWriteCommitted 递增 p3_status_revision
+    Path onlineDbPath = tmpDir.resolve("l012-online-rev.db");
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resourceRoot");
+    String prevResDot = System.getProperty("jfzr.resource.root");
+    System.setProperty("jfzr.db.path", onlineDbPath.toString());
+    System.setProperty("jfzr.resourceRoot", resRoot.toString());
+    System.setProperty("jfzr.resource.root", resRoot.toString());
+    GameContext ctx = null;
+    try {
+      ServerConfig config = ServerConfig.load();
+      Database onlineDb = new Database(config.databasePath(), config.soloBalance());
+      onlineDb.applySchema();
+      execSql(
+          onlineDb,
+          "CREATE TABLE IF NOT EXISTS p3_status_revision ("
+              + "character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, onlineDb);
+
+      ctx.accounts().findOrCreate("l012_rev_user", "");
+      var role = ctx.characters().create("l012_rev_user", 0, "L012RevHero", 1, 60, null, null);
+      Session session = new Session("l012-rev-session", null, Stage.GAME);
+      session.account("l012_rev_user");
+      session.accountId(role.accountId());
+      session.characterId((int) role.id());
+
+      // 失败提交不得递增 p3_status_revision
+      var failOutcome =
+          L012CardSyncAndCacheHook.defaultHook()
+              .onCardWriteCommitted(role.accountId(), 0x544F, false, ctx, session);
+      check(
+          !failOutcome.statusSyncTriggered()
+              && scalar(
+                      onlineDb,
+                      "SELECT coalesce(max(revision),0) FROM p3_status_revision WHERE character_id="
+                          + role.id())
+                  == 0,
+          "succeeded=false 时不得递增 p3_status_revision");
+
+      // 成功提交后 onCardWriteCommitted 必须原子递增 p3_status_revision（0 -> 1 -> 2）
+      var firstOutcome =
+          L012CardSyncAndCacheHook.defaultHook()
+              .onCardWriteCommitted(role.accountId(), 0x544F, true, ctx, session);
+      check(
+          firstOutcome.cacheInvalidated() && firstOutcome.statusSyncTriggered(),
+          "在线会话 0x544F 提交成功触发缓存失效与状态同步");
+      check(
+          scalar(
+                  onlineDb,
+                  "SELECT revision FROM p3_status_revision WHERE character_id=" + role.id())
+              == 1,
+          "首次 onCardWriteCommitted 将 p3_status_revision 递增为 1");
+
+      var secondOutcome =
+          L012CardSyncAndCacheHook.defaultHook()
+              .onCardWriteCommitted(role.accountId(), 0x9077, true, ctx, session);
+      check(
+          secondOutcome.cacheInvalidated() && secondOutcome.statusSyncTriggered(),
+          "在线会话 0x9077 提交成功再次触发状态同步");
+      check(
+          scalar(
+                  onlineDb,
+                  "SELECT revision FROM p3_status_revision WHERE character_id=" + role.id())
+              == 2,
+          "二次 onCardWriteCommitted 将 p3_status_revision 递增为 2");
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      }
+      restoreProp("jfzr.db.path", prevDb);
+      restoreProp("jfzr.resourceRoot", prevRes);
+      restoreProp("jfzr.resource.root", prevResDot);
+    }
+  }
+
+  private static void restoreProp(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
+    }
   }
 
   private static Path prepareResources(Path root) throws Exception {

@@ -42,6 +42,7 @@ public final class L012EconomyAndLedgerTest {
         testInv05AccountSharedThreeTrackLedgerAndWireReply(db);
         testLegacyTraitsIdempotentMigration(db);
         testReadOnlyXmlCatalogAndRollback(db, tmpDir.resolve("res"));
+        testUnmigratedLegacyBalanceOnRejectionAndFrameGuard(db);
       }
       System.out.println("PASS L012EconomyAndLedgerTest assertions=" + assertions);
     } finally {
@@ -255,6 +256,64 @@ public final class L012EconomyAndLedgerTest {
     L012AccountPointLedger.adjust(db, accountId, PointTrack.MYTH, 1);
     var ok = xmlGuard.makeCard(db, accountId, "Card_Myth_01", 1);
     check(ok.totalCost() == 5 && ok.balance().mythPoint() == 0, "XML-overridden MYTH craft deducts 5");
+  }
+
+  private static void testUnmigratedLegacyBalanceOnRejectionAndFrameGuard(Database db)
+      throws Exception {
+    L012CardEconomyGuard guard = L012CardEconomyGuard.defaultGuard();
+    long accountId = 40L;
+    long charId = 401L;
+    execSql(db, "INSERT INTO account(id,login) VALUES (40,'acc40')");
+    execSql(db, "INSERT INTO game_character(id,account_id,name) VALUES (401,40,'Char40A')");
+    execSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES (401,'points',50)");
+
+    // 1) Rejected MYTH craft rolls back WriteTxn; reply must still display effective legacy normalPoint=50
+    Packet rejected = guard.dispatchWire(db, charId, wireRequest(0x7151, "Card_Myth_01", 1));
+    WireCardPointReply decoded = decodeCardPointReply(rejected, true);
+    check(decoded.result() == 1, "rejected MYTH craft with unmigrated legacy points returns status=1");
+    check(
+        decoded.normalPoint() == 50 && decoded.goldPoint() == 0 && decoded.mythPoint() == 0,
+        "rejection reply merges unmigrated p9_traits(k='points') read-only to display normalPoint=50");
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_profile WHERE account_id=40") == 0,
+        "read-only reply balance merge must not create account_login_profile row after rollback");
+    check(
+        scalar(db, "SELECT v FROM p9_traits WHERE owner=401 AND k='points'") == 50,
+        "read-only reply balance merge must not mutate p9_traits after rollback");
+
+    // 2) Saturation to Integer.MAX_VALUE when stored + unmigrated legacy exceeds int max
+    execSql(
+        db,
+        "INSERT INTO account_login_profile(account_id,card_collection_point) VALUES (40,"
+            + (Integer.MAX_VALUE - 10) + ")");
+    try (Connection conn = db.open()) {
+      Packet saturated =
+          L012AccountPointLedger.encodeCardPointReply(
+              conn, accountId, L012AccountPointLedger.OPCODE_DISASSEMBLE_CARD, 1);
+      WireCardPointReply satDecoded = decodeCardPointReply(saturated, false);
+      check(
+          satDecoded.normalPoint() == Integer.MAX_VALUE,
+          "read-only legacy balance merge saturates cleanly at Integer.MAX_VALUE");
+    }
+
+    // 3) 65520B reply frame limit guard
+    long oversizedAccount = 41L;
+    execSql(db, "INSERT INTO account(id,login) VALUES (41,'acc41')");
+    String pad = "X".repeat(140);
+    for (int i = 0; i < 256; i++) {
+      execSql(
+          db,
+          "INSERT INTO account_login_card(account_id,card_id,count,level) VALUES (41,'Card_"
+              + pad + "_" + i + "',1,1)");
+    }
+    boolean frameOverflowCaught = false;
+    try (Connection conn = db.open()) {
+      L012AccountPointLedger.encodeCardPointReply(
+          conn, oversizedAccount, L012AccountPointLedger.OPCODE_DISASSEMBLE_CARD, 0);
+    } catch (IllegalStateException expected) {
+      frameOverflowCaught = true;
+    }
+    check(frameOverflowCaught, "encodeCardPointReply enforces 65520B frame limit guard");
   }
 
   private static void seedSchema(Database db) throws Exception {
