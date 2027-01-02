@@ -429,18 +429,37 @@ public final class ReforgeDiceRegression {
         check(readRowStack(db, 2001L) == 10, "expired reforge stone stack unchanged");
         check(readReforgeCount(db, 101, 1001L) == 0, "expired reforge stone writes 0 reforge rows");
 
-        // 2. Add unexpired stone stack alongside expired stack -> skips expired and consumes unexpired.
+        // 2. Add future time-limited stone stack alongside expired stack -> still rejected, zero writes.
         try (Connection conn = db.open();
             Statement st = conn.createStatement()) {
           st.execute(
               "INSERT INTO character_inventory VALUES "
                   + "(2002, 101, 1, 1, 'Mat_Dice_Stone', 5, 0, datetime('now', '+1 day'))");
         }
+        DecodedReforgeReply timedMat =
+            sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 19, 1001L);
+        check(timedMat.result() != 0 && timedMat.options().isEmpty(), "限时洗练石必须被拒绝");
+        check(readGold(db, 101) == 50000L, "限时洗练石被拒后金币零消耗");
+        check(readRowStack(db, 2001L) == 10 && readRowStack(db, 2002L) == 5,
+            "限时与过期洗练石堆叠均未被消耗");
+        check(readReforgeCount(db, 101, 1001L) == 0, "限时洗练石被拒后 p12_dice_reforge_state 零写入");
+
+        // 2b. Add permanent stone stacks (NULL & blank) alongside expired/timed -> consumes only permanent stacks.
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.execute(
+              "INSERT INTO character_inventory VALUES "
+                  + "(2003, 101, 1, 2, 'Mat_Dice_Stone', 2, 0, NULL), "
+                  + "(2004, 101, 1, 3, 'Mat_Dice_Stone', 3, 0, '  ')");
+        }
         DecodedReforgeReply mixedOk =
             sendReforge(db, player, OP_REFORGE_DICE_WIRE, 0, 19, 1001L);
-        check(mixedOk.result() == 0 && mixedOk.options().size() == 3, "mixed expired+unexpired stones succeeds");
-        check(readRowStack(db, 2001L) == 10, "expired stone stack untouched during mixed reforge");
-        check(readRowStack(db, 2002L) == 2, "unexpired stone stack deducted by 3");
+        check(mixedOk.result() == 0 && mixedOk.options().size() == 3, "永久洗练石对照组洗练成功");
+        check(readRowStack(db, 2001L) == 10 && readRowStack(db, 2002L) == 5,
+            "混合堆叠洗练后过期与限时洗练石均未被消耗");
+        check(readRowStack(db, 2003L) == 0 && readRowStack(db, 2004L) == 2,
+            "永久洗练石(NULL+空串)按槽位顺序扣除 3 个");
+        check(readReforgeCount(db, 101, 1001L) == 1, "永久洗练石洗练后 p12_dice_reforge_state 写入成功");
 
         // 3. Expired target dice (by instanceId and by tab+slot) -> rejected, no reforge state written.
         long goldBefore = readGold(db, 101);
@@ -453,7 +472,7 @@ public final class ReforgeDiceRegression {
         check(expiredTargetBySlot.result() != 0 && expiredTargetBySlot.options().isEmpty(),
             "expired target dice by slot rejected");
         check(readGold(db, 101) == goldBefore, "expired target dice leaves gold unchanged");
-        check(readRowStack(db, 2002L) == 2, "expired target dice leaves material unchanged");
+        check(readRowStack(db, 2004L) == 2, "expired target dice leaves material unchanged");
         check(readReforgeCount(db, 101, 1004L) == 0, "expired target dice writes 0 reforge rows");
 
         // 4. Zero-stack target dice (by instanceId and by tab+slot) -> rejected, no reforge state written.
@@ -466,7 +485,7 @@ public final class ReforgeDiceRegression {
         check(zeroStackBySlot.result() != 0 && zeroStackBySlot.options().isEmpty(),
             "stack_count=0 target dice by slot rejected");
         check(readGold(db, 101) == goldBefore, "stack_count=0 target dice leaves gold unchanged");
-        check(readRowStack(db, 2002L) == 2, "stack_count=0 target dice leaves material unchanged");
+        check(readRowStack(db, 2004L) == 2, "stack_count=0 target dice leaves material unchanged");
         check(readReforgeCount(db, 101, 1005L) == 0, "stack_count=0 target dice writes 0 reforge rows");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

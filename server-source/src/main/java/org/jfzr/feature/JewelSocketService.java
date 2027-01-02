@@ -371,7 +371,7 @@ public final class JewelSocketService {
       throw new BusinessRejectionException("Missing required material slot");
     }
     InventoryItemRow mat = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, matTab, matSlot, true);
+        conn, characterId, matTab, matSlot, true, true);
     if (mat.id() == equipRowId || !expectedItemId.equals(mat.itemId())) {
       throw new BusinessRejectionException("Material item mismatch");
     }

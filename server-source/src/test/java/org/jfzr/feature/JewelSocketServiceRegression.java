@@ -58,6 +58,7 @@ public final class JewelSocketServiceRegression {
       verifyPermanentCombineUidAndTabCapacity();
       verifyItemInfoEquipmentCatalogGuard();
       verifyTimeLimitedJewelRejectedForCombineAndInsert();
+      verifyTimeLimitedMaterialRejectedForMakeAndUpgradeSocket();
       System.out.println("PASS JewelSocketServiceRegression assertions=" + assertions);
     } finally {
       JewelRuleCatalog.clearTestOverride();
@@ -1161,6 +1162,84 @@ public final class JewelSocketServiceRegression {
           JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 901, timedEquipRow).orElseThrow();
       check("Jewel_Ruby_Compat".equals(timedEquipState.primaryJewelId()),
           "未过期限时装备的永久宝石镶嵌状态已持久化");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static void verifyTimeLimitedMaterialRejectedForMakeAndUpgradeSocket() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-permanent-mat-");
+    Path dbPath = dir.resolve("permanent-mat.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 902, "TimedMatTester", 20_000L);
+      long permEquipRow = insertItem(db, 902, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
+      long timedDrillRow = insertItemWithExpire(
+          db, 902, MATERIAL_TAB, 0, "Mat_Drill_01", 5, "2099-01-01T00:00:00Z");
+      long permNullDrillRow = insertItemWithExpire(
+          db, 902, MATERIAL_TAB, 1, "Mat_Drill_01", 1, null);
+      long permEmptyDrillRow = insertItemWithExpire(
+          db, 902, MATERIAL_TAB, 2, "Mat_Drill_01", 2, "   ");
+      long timedPolishRow = insertItemWithExpire(
+          db, 902, MATERIAL_TAB, 3, "Mat_Polish_01", 3, "2099-01-01T00:00:00Z");
+      long permEmptyPolishRow = insertItemWithExpire(
+          db, 902, MATERIAL_TAB, 4, "Mat_Polish_01", 1, "");
+      Session hero = makeSession(902, "TimedMatTester");
+
+      // 负例 1：未过期限时打孔钻调用 0x0459 打孔，必须返回 Result=1、零消耗、零写入 p12_item_jewel_sockets
+      Map<String, Object> timedMake = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0));
+      check(intVal(timedMake, "Result") == 1, "限时打孔钻走 0x0459 必须返回 Result=1");
+      check(queryGold(db, 902) == 20_000L && queryStackById(db, timedDrillRow) == 5,
+          "限时打孔钻被拒后金币与限时材料零消耗");
+      check(countSocketRows(db) == 0, "限时打孔钻被拒后 p12_item_jewel_sockets 零写入");
+
+      // 正例 1：永久打孔钻（NULL 与空白 expire_time）走 0x0459 正常开主孔与副孔
+      Map<String, Object> permMake0 = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1));
+      check(intVal(permMake0, "Result") == 0, "永久打孔钻(NULL)主孔开孔成功");
+      check(queryStackById(db, permNullDrillRow) == 0 && queryStackById(db, timedDrillRow) == 5,
+          "永久打孔钻(NULL)已消耗且限时打孔钻未受影响");
+
+      Map<String, Object> permMake1 = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 1, MATERIAL_TAB, 2));
+      check(intVal(permMake1, "Result") == 0, "永久打孔钻(空串)副孔开孔成功");
+      check(queryStackById(db, permEmptyDrillRow) == 0, "永久打孔钻(空串)已消耗");
+
+      // 负例 2：未过期限时升孔石调用 0x8CA4 升孔，必须返回 Result=1、零消耗、p12_item_jewel_sockets 无变更
+      long goldBeforeUpgrade = queryGold(db, 902);
+      JewelSocketService.ItemSocketState beforeUpgrade =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 902, permEquipRow).orElseThrow();
+      Map<String, Object> timedUpgrade = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 3));
+      check(intVal(timedUpgrade, "Result") == 1, "限时升孔石走 0x8CA4 必须返回 Result=1");
+      check(queryGold(db, 902) == goldBeforeUpgrade && queryStackById(db, timedPolishRow) == 3,
+          "限时升孔石被拒后金币与限时材料零消耗");
+      JewelSocketService.ItemSocketState afterTimedUpgrade =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 902, permEquipRow).orElseThrow();
+      check("Shape_Circle_Lv1".equals(afterTimedUpgrade.primarySocketShapeId())
+              && afterTimedUpgrade.updatedAt() == beforeUpgrade.updatedAt(),
+          "限时升孔石被拒后 p12_item_jewel_sockets 未写入新形态");
+
+      // 正例 2：永久升孔石（空串 expire_time）走 0x8CA4 正常升孔
+      Map<String, Object> permUpgrade = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 4));
+      check(intVal(permUpgrade, "Result") == 0, "永久升孔石走 0x8CA4 升孔成功");
+      check(queryStackById(db, permEmptyPolishRow) == 0 && queryStackById(db, timedPolishRow) == 3,
+          "永久升孔石已消耗且限时升孔石未受影响");
+      JewelSocketService.ItemSocketState afterPermUpgrade =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 902, permEquipRow).orElseThrow();
+      check("Shape_Circle_Lv2".equals(afterPermUpgrade.primarySocketShapeId()),
+          "永久升孔石升孔后主孔形态已持久化为 Shape_Circle_Lv2");
       P12WaveRouter.shutdownBatchEngine(db);
     } finally {
       JewelRuleCatalog.clearTestOverride();
