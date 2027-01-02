@@ -4,11 +4,12 @@
 // 【安全修改指南】在隔离的真实 SQLite 上复查正常与回滚，不改角色数值及物品来源。
 package org.jfzr.data.dao;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 
-final class WaveCharacterState {
+public final class WaveCharacterState {
   private WaveCharacterState() {}
 
   static void putPreference(
@@ -143,6 +144,15 @@ final class WaveCharacterState {
       P12WaveStateDao storage,
       int characterId, String stateKey, String stateValue, int levelValue) {
     long nowMillis = System.currentTimeMillis();
+    storage.runWrite(true, connection -> {
+      writeProgressionValue(connection, characterId, stateKey, stateValue, levelValue, nowMillis);
+      return null;
+    });
+  }
+
+  /** Write within the caller's transaction when another gameplay record must commit with it. */
+  public static void writeProgressionValue(Connection connection, int characterId,
+      String stateKey, String stateValue, int levelValue, long nowMillis) throws SQLException {
     String upsertSql =
         "INSERT INTO p12_progression_state "
             + "(character_id, state_key, state_value, level_value, updated_at) "
@@ -150,19 +160,14 @@ final class WaveCharacterState {
             + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
             + "state_value = excluded.state_value, level_value = excluded.level_value, "
             + "updated_at = excluded.updated_at";
-    storage.runWrite(
-        true,
-        connection -> {
-          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
-            statement.setInt(1, characterId);
-            statement.setString(2, stateKey);
-            statement.setString(3, stateValue == null ? "" : stateValue);
-            statement.setInt(4, levelValue);
-            statement.setLong(5, nowMillis);
-            writeOne(statement);
-          }
-          return null;
-        });
+    try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, stateKey);
+      statement.setString(3, stateValue == null ? "" : stateValue);
+      statement.setInt(4, levelValue);
+      statement.setLong(5, nowMillis);
+      writeOne(statement);
+    }
   }
 
   static int incrementProgressionLevel(

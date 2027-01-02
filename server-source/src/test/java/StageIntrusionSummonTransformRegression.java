@@ -452,6 +452,52 @@ public final class StageIntrusionSummonTransformRegression {
         "0xD509 rejects transform after room monsters are destroyed");
   }
 
+  private static void verifyTransformCommitBoundary(Database db, P12WaveStateDao dao,
+      boolean refuseProgression) throws Exception {
+    int id = refuseProgression ? 8122 : 8121;
+    int monster = 910000 + id;
+    Session hero = makeOfflineSession(id, 50000 + id, "TransformRollback");
+    hero.currentStage("Ep01Stage03");
+    hero.dungeonRunId("transform-commit-" + id);
+    spawnAliveMonster(hero, 0, monster, "Mob_Slime01");
+    StageCombatState combat = hero.stageRoom().combat();
+    combat.monsterHp(monster, 600.0);
+    byte[] change = new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(1).toByteArray();
+    String key = "active_transform_monster";
+    dao.upsertProgressionState(id, key, "previous", 0);
+    String table = refuseProgression ? "p12_progression_state" : "g12_stage_transform_state";
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      StageLobbyStateStore.ensureSchema(conn);
+      st.execute("CREATE TRIGGER refuse_transform BEFORE INSERT ON " + table
+          + " WHEN NEW.character_id=" + id + " BEGIN SELECT RAISE(ABORT,'transform write refused'); END");
+      try {
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, change);
+        throw new AssertionError("transform reported success despite failed write");
+      } catch (IllegalStateException failure) {
+        Throwable cause = failure;
+        while (cause.getCause() != null) {
+          cause = cause.getCause();
+        }
+        check(cause instanceof java.sql.SQLException && cause.getMessage().contains("transform write refused"),
+            "preserve the actual rejected SQLite statement");
+      } finally {
+        st.execute("DROP TRIGGER refuse_transform");
+      }
+    }
+    String live = StageLobbyStateStore.resolveCombatTransformNpcId(dao, id, hero, monster);
+    boolean stored = StageLobbyStateStore.loadActiveTransform(dao, id, hero) != null;
+    String progression = dao.loadProgressionValue(id, key, "");
+    check(!stored && "previous".equals(progression) && "Mob_Slime01".equals(live)
+            && combat.monsterHp(monster) == 600.0 && combat.monsterMaxHp(monster) == 1200.0,
+        "failed " + table + " transform split: stored=" + stored + " progression=" + progression
+            + " live=" + live + " HP=" + combat.monsterHp(monster));
+    Map<String, Object> retry = dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, change);
+    check(Boolean.TRUE.equals(retry.get("IsValiationPass")) && "Mob_Slime02".equals(dao.loadProgressionValue(id, key, ""))
+            && "Mob_Slime02".equals(StageLobbyStateStore.loadActiveTransform(dao, id, hero).npcId())
+            && "Mob_Slime01".equals(hero.questNpcId(monster)) && combat.monsterHp(monster) == 1500.0,
+        "valid retry persists both views, keeps quest ownership and transforms at half HP");
+  }
+
   private static void verifyLiveSessionTransformSpoofBlocked(Database db, P12WaveStateDao dao) {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
@@ -529,6 +575,8 @@ public final class StageIntrusionSummonTransformRegression {
         verifyConfigDrivenIntrusion(db, dao);
         verifyRenewNpcSummon(db, dao);
         verifyTransformMonsterWithNpcCatalog(db, dao);
+        verifyTransformCommitBoundary(db, dao, false);
+        verifyTransformCommitBoundary(db, dao, true);
         verifyLiveSessionTransformSpoofBlocked(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
