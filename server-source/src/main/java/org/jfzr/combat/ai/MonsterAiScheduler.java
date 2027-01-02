@@ -82,7 +82,6 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final int threadCount;
   private final int maxActors;
   private final long tickBudgetNanos;
-  private final Supplier<TargetSnapshot> targetSupplier;
   private volatile Supplier<List<TargetSnapshot>> targetsSupplier;
   private final MonsterAiOutbox outbox;
   private final AtomicLong lastSupplierWarnNanos = new AtomicLong(Long.MIN_VALUE);
@@ -157,7 +156,6 @@ public final class MonsterAiScheduler implements AutoCloseable {
     this.threadCount = Math.clamp(threadCount, 1, MAX_THREADS);
     this.maxActors = maxActors;
     this.tickBudgetNanos = tickBudgetNanos;
-    this.targetSupplier = targetSupplier != null ? targetSupplier : () -> TargetSnapshot.NONE;
     this.targetsSupplier = wrapSingleTargetSupplier(targetSupplier);
     this.outbox = new MonsterAiOutbox(eventListener, packetEmitter);
   }
@@ -200,7 +198,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     return () -> {
       TargetSnapshot provided = singleSupplier.get();
-      return TargetSnapshot.isValid(provided) ? List.of(provided) : List.of();
+      return provided == null ? List.of() : List.of(provided);
     };
   }
 
@@ -495,8 +493,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     recordMonotonicNowMs(nowMs);
-    List<TargetSnapshot> candidates = filterValidTargets(targetsSupplier.get());
-    TargetSnapshot target = candidates.isEmpty() ? TargetSnapshot.NONE : candidates.getFirst();
+    Map<Integer, TargetSnapshot> candidates = roomTargets();
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
     int cursor = resumeFromCursor ? tickCursor : lastGranted;
     TickFrame frame = new TickFrame();
@@ -516,27 +513,35 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return List.copyOf(events);
   }
 
-  private static List<TargetSnapshot> filterValidTargets(List<TargetSnapshot> provided) {
-    if (provided == null || provided.isEmpty()) { return List.of(); }
-    List<TargetSnapshot> valid = new ArrayList<>(provided.size());
-    for (TargetSnapshot c : provided) { if (TargetSnapshot.isValid(c)) { valid.add(c); } }
-    return valid;
-  }
-
-  private TargetSnapshot resolveTargetSnapshot() {
+  private Map<Integer, TargetSnapshot> roomTargets() {
+    List<TargetSnapshot> provided;
     try {
-      TargetSnapshot provided = targetSupplier.get();
-      return provided == null ? TargetSnapshot.NONE : provided;
+      provided = targetsSupplier.get();
     } catch (RuntimeException failure) {
       if (shouldWarn(lastSupplierWarnNanos)) {
-        log.warn("[ai] Target supplier failed; degrading to TargetSnapshot.NONE", failure);
+        log.warn("[ai] Target supplier failed; using an empty room observation", failure);
       }
-      return TargetSnapshot.NONE;
+      return Map.of();
     }
+    return indexTargets(provided);
+  }
+
+  // Each room tick owns this index. Last valid observation for a serial wins.
+  static Map<Integer, TargetSnapshot> indexTargets(Collection<TargetSnapshot> provided) {
+    if (provided == null || provided.isEmpty()) {
+      return Map.of();
+    }
+    var targets = new LinkedHashMap<Integer, TargetSnapshot>();
+    for (TargetSnapshot target : provided) {
+      if (TargetSnapshot.isValid(target)) {
+        targets.put(target.serial(), target);
+      }
+    }
+    return targets;
   }
 
   private void tickGroup(Collection<Registration> group, long nowMs,
-      List<TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
+      Map<Integer, TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     for (var registration : group) {
       tickSingleActor(registration, nowMs, candidates, events, frame);
       frame.processed++;
@@ -549,9 +554,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private void tickSingleActor(Registration registration, long nowMs,
-      List<TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
+      Map<Integer, TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     try {
-      var event = change(registration, true, brain -> brain.tick(
+      var event = change(registration, true, brain -> brain.tickRoom(
           nowMs, candidates, ignored -> reserveWindup(registration)));
       if (event != null) {
         events.add(event);

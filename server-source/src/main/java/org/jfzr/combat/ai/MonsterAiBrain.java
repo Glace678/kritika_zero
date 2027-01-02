@@ -280,16 +280,19 @@ public final class MonsterAiBrain {
 
   public MonsterAiScheduler.TargetSnapshot selectTarget(
       Collection<MonsterAiScheduler.TargetSnapshot> candidates) {
-    return selectTargetInternal(candidates, false);
-  }
-
-  private MonsterAiScheduler.TargetSnapshot selectTargetInternal(
-      Collection<MonsterAiScheduler.TargetSnapshot> candidates, boolean allowDamagedFallback) {
-    if (state == State.DEAD || candidates == null || candidates.isEmpty()) {
+    if (state == State.DEAD) {
       clearThreat();
       return MonsterAiScheduler.TargetSnapshot.NONE;
     }
-    Map<Integer, MonsterAiScheduler.TargetSnapshot> valid = collectValidCandidates(candidates);
+    return selectTargetInternal(MonsterAiScheduler.indexTargets(candidates), false);
+  }
+
+  private MonsterAiScheduler.TargetSnapshot selectTargetInternal(
+      Map<Integer, MonsterAiScheduler.TargetSnapshot> valid, boolean allowDamagedFallback) {
+    if (valid.isEmpty()) {
+      clearThreat();
+      return MonsterAiScheduler.TargetSnapshot.NONE;
+    }
     double maxRange = activeTargetRange();
     pruneInvalidThreats(valid, maxRange);
     MonsterAiScheduler.TargetSnapshot best = pickBestInRange(valid, maxRange);
@@ -318,17 +321,6 @@ public final class MonsterAiBrain {
     }
     threatTable.remove(lowestSerial);
     return true;
-  }
-
-  private Map<Integer, MonsterAiScheduler.TargetSnapshot> collectValidCandidates(
-      Collection<MonsterAiScheduler.TargetSnapshot> candidates) {
-    Map<Integer, MonsterAiScheduler.TargetSnapshot> valid = new LinkedHashMap<>();
-    for (MonsterAiScheduler.TargetSnapshot candidate : candidates) {
-      if (MonsterAiScheduler.TargetSnapshot.isValid(candidate)) {
-        valid.put(candidate.serial(), candidate);
-      }
-    }
-    return valid;
   }
 
   private double activeTargetRange() {
@@ -423,8 +415,12 @@ public final class MonsterAiBrain {
         && homeDist <= profile.aggroRange() * MAX_HOME_LEASH_FACTOR;
   }
 
+  private boolean ignoreTick(long nowMs) {
+    return state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs;
+  }
+
   public AiEvent tick(long nowMs, MonsterAiScheduler.TargetSnapshot target) {
-    if (state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs) {
+    if (ignoreTick(nowMs)) {
       return null;
     }
     if (!MonsterAiScheduler.TargetSnapshot.isValid(target)) {
@@ -432,26 +428,34 @@ public final class MonsterAiBrain {
         removeThreat(target.serial());
       }
       currentTargetSerial = 0;
-      return tick(nowMs, 0.0, 0.0, false, actor -> true);
+      return advance(nowMs, 0.0, 0.0, false, actor -> true);
     }
     currentTargetSerial = target.serial();
-    return tick(nowMs, target.x(), target.z(), true, actor -> true);
+    return advance(nowMs, target.x(), target.z(), true, actor -> true);
   }
 
   public AiEvent tick(long nowMs, Collection<MonsterAiScheduler.TargetSnapshot> candidates) {
-    return tick(nowMs, candidates, actor -> true);
-  }
-
-  AiEvent tick(long nowMs, Collection<MonsterAiScheduler.TargetSnapshot> candidates,
-      Predicate<MonsterAiBrain> reserveWindup) {
-    if (state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs) {
+    if (ignoreTick(nowMs)) {
       return null;
     }
+    return advanceWithTargets(nowMs, MonsterAiScheduler.indexTargets(candidates), actor -> true);
+  }
+
+  AiEvent tickRoom(long nowMs, Map<Integer, MonsterAiScheduler.TargetSnapshot> candidates,
+      Predicate<MonsterAiBrain> reserveWindup) {
+    if (ignoreTick(nowMs)) {
+      return null;
+    }
+    return advanceWithTargets(nowMs, candidates, reserveWindup);
+  }
+
+  private AiEvent advanceWithTargets(long nowMs, Map<Integer, MonsterAiScheduler.TargetSnapshot> candidates,
+      Predicate<MonsterAiBrain> reserveWindup) {
     boolean allowDamagedFallback =
         state != State.IDLE && state != State.PATROL && isInDamagedPursuit(nowMs);
     MonsterAiScheduler.TargetSnapshot selected =
         selectTargetInternal(candidates, allowDamagedFallback);
-    return tick(nowMs, selected.x(), selected.z(), selected.alive(), reserveWindup);
+    return advance(nowMs, selected.x(), selected.z(), selected.alive(), reserveWindup);
   }
 
   public AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive) {
@@ -461,9 +465,14 @@ public final class MonsterAiBrain {
   AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive,
       Predicate<MonsterAiBrain> reserveWindup) {
     // A delayed observation must not spend movement time twice or replace a newer target decision.
-    if (state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs) {
+    if (ignoreTick(nowMs)) {
       return null;
     }
+    return advance(nowMs, targetX, targetZ, targetAlive, reserveWindup);
+  }
+
+  private AiEvent advance(long nowMs, double targetX, double targetZ, boolean targetAlive,
+      Predicate<MonsterAiBrain> reserveWindup) {
     double dtSec = Math.clamp((nowMs - lastTickMs) / 1000.0, 0.0, 1.0);
     lastTickMs = nowMs;
     long elapsed = Math.max(0L, nowMs - stateEnteredMs);
