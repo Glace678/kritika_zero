@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -18,6 +19,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.telemetry.MotionFilter;
+import org.jfzr.fairplay.telemetry.ObservationStream;
+import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 
 /**
@@ -39,6 +43,10 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyEvictedTelemetryRetentionAndConcurrentSortSafety();
+    verifyPolicyFromSnapshotDefense();
+    verifyBlinkSingleConsumptionAndMobilityCompatibility();
+    verifyCharacterEconomyStateTtlAndHighRiskCap();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -459,6 +467,346 @@ public final class FairPlayHardeningRegression {
       check(
           FairPlayRiskRegistry.size(fullDb) == 1,
           "all idle entries including high-risk are evicted after idleTtlMs");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyEvictedTelemetryRetentionAndConcurrentSortSafety() throws Exception {
+    List<Session> created = new ArrayList<>();
+    List<EmbeddedChannel> channels = new ArrayList<>();
+    FairPlayReportBridge.clearArchivedTelemetry();
+    try {
+      // Part A: Reviewed telemetry must survive closed-channel eviction.
+      EmbeddedChannel closedCh = new EmbeddedChannel();
+      channels.add(closedCh);
+      Session reviewedSession = newSession("st-tele-evict", 701, "tele_cheater", 5001, closedCh);
+      created.add(reviewedSession);
+
+      long baseNanos = 1_000_000_000L;
+      for (int step = 1; step <= 12; step++) {
+        long eventNanos = baseNanos + step * 16_666_667L;
+        MotionFilter.Frame frame =
+            new MotionFilter.Frame(
+                step,
+                eventNanos,
+                eventNanos,
+                20.0,
+                new Vec(step * 5000.0, 0.0, 0.0),
+                Vec.ZERO);
+        ObservationStream.Window extremeWindow =
+            new ObservationStream.Window(0.0001, 999_999.0, 999_999.0);
+        FairPlayReportBridge.recordTelemetrySample(reviewedSession, frame, extremeWindow);
+      }
+
+      int beforeEvict =
+          FairPlayReportBridge.reviewActiveTelemetryDetailed().report().reviewStreams();
+      check(beforeEvict >= 1, "reviewed telemetry stream flagged before eviction");
+      int countBeforeEvict = FairPlayReportBridge.stateCount();
+
+      closedCh.close();
+      long now = System.currentTimeMillis();
+      FairPlayReportBridge.evictStaleStates(
+          now, FairPlayReportBridge.STATE_IDLE_TTL_MS, FairPlayReportBridge.STATE_MAX_ENTRIES);
+
+      check(
+          FairPlayReportBridge.stateCount() < countBeforeEvict,
+          "closed-channel reviewed session removed from STATES");
+      int afterEvict =
+          FairPlayReportBridge.reviewActiveTelemetryDetailed().report().reviewStreams();
+      check(
+          afterEvict >= 1,
+          "reviewed telemetry stream preserved in reviewActiveTelemetryDetailed after eviction");
+
+      // Part B: Concurrent highRisk/lastTouchMs mutation during >1000 evictStaleStates calls.
+      int sessionPoolSize = 48;
+      int maxCap = 16;
+      List<Session> concurrentSessions = new ArrayList<>(sessionPoolSize);
+      for (int i = 0; i < sessionPoolSize; i++) {
+        EmbeddedChannel ch = new EmbeddedChannel();
+        channels.add(ch);
+        Session s = newSession("st-conc-" + i, 800 + i, "conc_" + i, 6000 + i, ch);
+        created.add(s);
+        concurrentSessions.add(s);
+        FairPlayReportBridge.checkSkillCast(null, s, 3, 100L, 1L);
+      }
+
+      AtomicBoolean running = new AtomicBoolean(true);
+      ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
+      CountDownLatch start = new CountDownLatch(1);
+      var pool = Executors.newFixedThreadPool(4);
+      List<Future<?>> futures = new ArrayList<>();
+
+      // Two mutator threads flipping highRisk and updating lastTouchMs while re-seeding sessions.
+      for (int t = 0; t < 2; t++) {
+        final int offset = t;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    start.await(5, TimeUnit.SECONDS);
+                    long tick = System.currentTimeMillis();
+                    int iter = 0;
+                    while (running.get()) {
+                      Session target =
+                          concurrentSessions.get((iter + offset * 7) % sessionPoolSize);
+                      if ((iter & 1) == 0) {
+                        FairPlayReportBridge.recordGeometryViolation(null, target);
+                      } else {
+                        FairPlayReportBridge.checkSkillCast(null, target, 3, 100L, 1L);
+                        FairPlayReportBridge.clearHighRisk(target);
+                      }
+                      FairPlayReportBridge.touchStateForTest(target, tick + (iter & 31));
+                      iter++;
+                    }
+                  } catch (Throwable ex) {
+                    errors.add(ex);
+                  }
+                }));
+      }
+
+      // Evictor thread running >1000 capacity-cap evictions.
+      futures.add(
+          pool.submit(
+              () -> {
+                try {
+                  start.await(5, TimeUnit.SECONDS);
+                  long evictNow = System.currentTimeMillis();
+                  for (int i = 0; i < 1200; i++) {
+                    FairPlayReportBridge.evictStaleStates(
+                        evictNow + i, FairPlayReportBridge.STATE_IDLE_TTL_MS, maxCap);
+                  }
+                } catch (Throwable ex) {
+                  errors.add(ex);
+                } finally {
+                  running.set(false);
+                }
+              }));
+
+      start.countDown();
+      for (Future<?> f : futures) {
+        f.get(30, TimeUnit.SECONDS);
+      }
+      pool.shutdown();
+
+      check(errors.isEmpty(), "concurrent evictStaleStates produced zero errors: " + errors);
+      FairPlayReportBridge.evictStaleStates(
+          System.currentTimeMillis(), FairPlayReportBridge.STATE_IDLE_TTL_MS, maxCap);
+      check(
+          FairPlayReportBridge.stateCount() <= maxCap,
+          "STATES strictly bounded to maxEntries after concurrent eviction");
+    } finally {
+      for (Session s : created) {
+        FairPlayReportBridge.clear(s);
+      }
+      for (EmbeddedChannel ch : channels) {
+        ch.close();
+      }
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyPolicyFromSnapshotDefense() {
+    FairPlayEnforcementEngine.Policy std = FairPlayEnforcementEngine.Policy.standard();
+
+    check(
+        FairPlayReportBridge.policyFromSnapshot(null).equals(std),
+        "null snapshot falls back to Policy.standard()");
+
+    Map<String, Double> withNullValues = new HashMap<>();
+    withNullValues.put("observe", null);
+    withNullValues.put("correct", null);
+    withNullValues.put("quarantine", null);
+    withNullValues.put("suspend", null);
+    check(
+        FairPlayReportBridge.policyFromSnapshot(withNullValues).equals(std),
+        "snapshot with null values falls back to Policy.standard() without NPE");
+
+    Map<String, Double> nonMonotonic =
+        Map.of("observe", 80.0, "correct", 60.0, "quarantine", 85.0, "suspend", 100.0);
+    check(
+        FairPlayReportBridge.policyFromSnapshot(nonMonotonic).equals(std),
+        "non-monotonic snapshot falls back to Policy.standard()");
+
+    Map<String, Double> withNaN =
+        Map.of("observe", Double.NaN, "correct", 60.0, "quarantine", 85.0, "suspend", 100.0);
+    check(
+        FairPlayReportBridge.policyFromSnapshot(withNaN).equals(std),
+        "NaN threshold snapshot falls back to Policy.standard()");
+
+    Map<String, Double> outOfRange =
+        Map.of("observe", 30.0, "correct", 60.0, "quarantine", 85.0, "suspend", 2000.0);
+    check(
+        FairPlayReportBridge.policyFromSnapshot(outOfRange).equals(std),
+        "out-of-range suspend threshold snapshot falls back to Policy.standard()");
+
+    Map<String, Double> validCustom =
+        Map.of("observe", 20.0, "correct", 50.0, "quarantine", 80.0, "suspend", 120.0);
+    FairPlayEnforcementEngine.Policy custom = FairPlayReportBridge.policyFromSnapshot(validCustom);
+    check(
+        custom.watch() == 20.0
+            && custom.correct() == 50.0
+            && custom.quarantine() == 80.0
+            && custom.suspend() == 120.0,
+        "valid monotonic snapshot returns custom thresholds");
+  }
+
+  private static void verifyBlinkSingleConsumptionAndMobilityCompatibility() throws Exception {
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session session = newSession("st-blink-compat", 901, "blink_tester", 7001, ch);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "mobility baseline accepted");
+
+      // BLINK grants single teleport only; second teleport in same 5000ms window must trigger DISCONTINUITY.
+      FairPlayReportBridge.grantMobilityWindow(
+          session, FairPlayReportBridge.MobilityKind.BLINK, 5000L);
+      Thread.sleep(20L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {8000f, 0f, 0f}, 1020L)
+              .allowedEvent(),
+          "first BLINK teleport allowed");
+      Thread.sleep(20L);
+      Signal secondBlink =
+          FairPlayReportBridge.checkPosition(null, session, new float[] {16000f, 0f, 0f}, 1040L);
+      check(
+          !secondBlink.allowedEvent() && secondBlink.kind() == Signal.Kind.DISCONTINUITY,
+          "second teleport inside same BLINK window triggers DISCONTINUITY");
+
+      // Second BLINK test: high-altitude flight after first consumed BLINK must trigger non-OK violation.
+      FairPlayReportBridge.grantMobilityWindow(
+          session, FairPlayReportBridge.MobilityKind.BLINK, 5000L);
+      Thread.sleep(20L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {10000f, 0f, 0f}, 1060L)
+              .allowedEvent(),
+          "first BLINK before flight check allowed");
+      Thread.sleep(20L);
+      Signal flightAfterBlink =
+          FairPlayReportBridge.checkPosition(null, session, new float[] {10000f, 5000f, 0f}, 1080L);
+      check(
+          !flightAfterBlink.allowedEvent()
+              && (flightAfterBlink.kind() == Signal.Kind.FLIGHT
+                  || flightAfterBlink.kind() == Signal.Kind.DISCONTINUITY),
+          "high-altitude move after consumed BLINK triggers FLIGHT or DISCONTINUITY");
+
+      // DASH window continues to allow multiple consecutive fast horizontal frames.
+      FairPlayReportBridge.grantMobilityWindow(
+          session, FairPlayReportBridge.MobilityKind.DASH, 1000L);
+      Thread.sleep(150L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {10300f, 0f, 0f}, 1230L)
+              .allowedEvent(),
+          "first DASH frame allowed");
+      Thread.sleep(150L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {10600f, 0f, 0f}, 1380L)
+              .allowedEvent(),
+          "second DASH frame allowed inside same window");
+
+      // KNOCKBACK window continues to allow multiple consecutive airborne frames.
+      FairPlayReportBridge.grantMobilityWindow(
+          session, FairPlayReportBridge.MobilityKind.KNOCKBACK, 1000L);
+      Thread.sleep(150L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {10900f, 200f, 0f}, 1530L)
+              .allowedEvent(),
+          "first KNOCKBACK frame allowed");
+      Thread.sleep(150L);
+      check(
+          FairPlayReportBridge.checkPosition(null, session, new float[] {11200f, 350f, 0f}, 1680L)
+              .allowedEvent(),
+          "second KNOCKBACK frame allowed inside same window");
+
+      // clearMobilityWindow immediately restores strict detection.
+      FairPlayReportBridge.clearMobilityWindow(session);
+      Signal afterClear =
+          FairPlayReportBridge.checkPosition(null, session, new float[] {22000f, 0f, 0f}, 1700L);
+      check(
+          afterClear.kind() == Signal.Kind.DISCONTINUITY,
+          "teleport after clearMobilityWindow triggers DISCONTINUITY");
+
+      // Window expiration restores strict detection.
+      FairPlayReportBridge.grantMobilityWindow(
+          session, FairPlayReportBridge.MobilityKind.BLINK, 30L);
+      Thread.sleep(60L);
+      Signal afterExpiry =
+          FairPlayReportBridge.checkPosition(null, session, new float[] {30000f, 0f, 0f}, 1760L);
+      check(
+          afterExpiry.kind() == Signal.Kind.DISCONTINUITY,
+          "teleport after expired BLINK window triggers DISCONTINUITY");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      ch.close();
+    }
+  }
+
+  private static void verifyCharacterEconomyStateTtlAndHighRiskCap() throws Exception {
+    Path dir = Files.createTempDirectory("fp-char-econ-cap-");
+    Path dbPath = dir.resolve("char-econ.sqlite");
+    try (Database db = new Database(dbPath.toString())) {
+      long highRiskCharId = 90_001L;
+      long expiredCharId = 90_002L;
+
+      // Seed 1 high-risk offline character (UNSPECIFIED source triggers CURRENCY violation).
+      Signal hrSignal =
+          FairPlayReportBridge.auditCurrencyDelta(
+              db,
+              highRiskCharId,
+              EconomyAndProtocolValidator.Source.UNSPECIFIED,
+              100L,
+              50L,
+              150L);
+      check(
+          !hrSignal.allowedEvent() && hrSignal.kind() == Signal.Kind.CURRENCY,
+          "offline high-risk currency audit returns CURRENCY signal");
+
+      // Seed 1 clean character that will expire by idle TTL.
+      Signal expiredSignal =
+          FairPlayReportBridge.auditCurrencyDelta(
+              db,
+              expiredCharId,
+              EconomyAndProtocolValidator.Source.QUEST,
+              100L,
+              50L,
+              150L);
+      check(expiredSignal.allowedEvent(), "clean offline currency audit allowed");
+
+      long now = System.currentTimeMillis();
+      FairPlayReportBridge.touchCharacterEconomyStateForTest(
+          db, expiredCharId, now - FairPlayReportBridge.CHAR_ECONOMY_IDLE_TTL_MS - 1_000L);
+      FairPlayReportBridge.evictStaleCharacterEconomyStates(
+          db,
+          now,
+          FairPlayReportBridge.CHAR_ECONOMY_IDLE_TTL_MS,
+          FairPlayReportBridge.CHAR_ECONOMY_MAX_ENTRIES);
+      check(
+          FairPlayReportBridge.characterEconomyStateCount(db) == 1,
+          "expired idle offline character economy state evicted by TTL");
+
+      // Flood clean offline characters past small maxEntries cap.
+      int smallCap = 4;
+      for (int i = 0; i < 12; i++) {
+        FairPlayReportBridge.auditCurrencyDelta(
+            db,
+            91_000L + i,
+            EconomyAndProtocolValidator.Source.QUEST,
+            100L,
+            10L,
+            110L);
+      }
+      FairPlayReportBridge.evictStaleCharacterEconomyStates(
+          db, System.currentTimeMillis(), FairPlayReportBridge.CHAR_ECONOMY_IDLE_TTL_MS, smallCap);
+
+      check(
+          FairPlayReportBridge.characterEconomyStateCount(db) <= smallCap,
+          "CHARACTER_ECONOMY_STATES strictly capped to maxEntries");
+      check(
+          FairPlayReportBridge.lastCharacterCurrencySignal(db, highRiskCharId).kind()
+              == Signal.Kind.CURRENCY,
+          "high-risk offline character state and lastCharacterCurrencySignal retained over clean entries");
     } finally {
       deleteTree(dir);
     }
