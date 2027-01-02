@@ -13,6 +13,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.OpcodeHash;
@@ -33,6 +34,7 @@ import org.jfzr.pvp.PvpMatchStore.TournamentMatch;
 import org.jfzr.pvp.PvpMatchStore.TournamentSchedule;
 import org.jfzr.pvp.arena.PvpWirePayloads.PvpModeRecord;
 import org.jfzr.session.Session;
+import org.jfzr.util.SafePagination;
 
 final class PvpMatchViews {
   private static final int PACKET_PAGE_SIZE = 100;
@@ -1079,8 +1081,12 @@ final class PvpMatchViews {
     if (dao == null) {
       return List.of();
     }
-    int safePage = Math.max(0, page);
-    int safeSize = Math.max(1, Math.min(50, pageSize));
+    int safeSize = SafePagination.clampPageSize(pageSize, 1, 50);
+    OptionalLong safeOffset = SafePagination.offsetZeroBased(page, safeSize);
+    if (safeOffset.isEmpty()) {
+      return List.of();
+    }
+    long offset = safeOffset.getAsLong();
     String filter = battleTypeFilter == null ? "" : battleTypeFilter.trim();
     try (Connection conn = dao.database().open()) {
       if (!PvpMatchService.hasTable(conn, "pvp_room")
@@ -1103,7 +1109,7 @@ final class PvpMatchViews {
           ps.setString(idx++, filter);
         }
         ps.setInt(idx++, safeSize);
-        ps.setInt(idx, safePage * safeSize);
+        ps.setLong(idx, offset);
         return OrderedResults.read(ps, (rs, pos) -> {
           int maxPlayers = rs.getInt(8);
           int closedMask = rs.getInt(10);

@@ -25,6 +25,7 @@ import org.jfzr.pvp.arena.PvpCombatLedger;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.session.Session;
+import org.jfzr.util.SafePagination;
 
 final class PvpPacketHandler {
   private PvpPacketHandler() {}
@@ -834,8 +835,8 @@ final class PvpPacketHandler {
 
   private static void handleRoomList(P12WaveStateDao dao, Session session, byte[] body) {
     BodyCursor c = new BodyCursor(body);
-    int page = (int) c.nextU32(0L);
-    int pageSize = (int) c.nextU32(20L);
+    int page = SafePagination.saturateU32ToInt(c.nextU32(0L));
+    int pageSize = SafePagination.saturateU32ToInt(c.nextU32(20L));
     boolean waitingOnly = c.nextBool(false);
     String battleType = c.nextWstr();
     List<PvpMatchViews.RoomListEntry> rooms =
