@@ -23,6 +23,7 @@ import org.jfzr.feature.FeatureHandler;
 import org.jfzr.feature.InventoryActions;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.SkillActions;
@@ -1321,6 +1322,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         ? this.endgameLane
         : P12WaveRouter.batchEngineFor(this.ctx.database());
     P12WaveStateDao dao = new P12WaveStateDao(this.ctx.database(), lane);
+    runDisconnectCleanup("stage_watch", session, characterId, () -> StageG12LifecycleBridge.onOwnerDisconnect(dao, session));
     runDisconnectCleanup("pvp", session, characterId, () -> PvpMatchService.onDisconnect(dao, characterId));
     runDisconnectCleanup("raid", session, characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
     runDisconnectCleanup("minigame", session, characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));

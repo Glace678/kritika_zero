@@ -135,6 +135,13 @@ public final class StageG12LifecycleBridge {
     closeWatchableRoom(dao, session, session.characterId());
   }
 
+  /** The owning game connection is gone; never detach a newer registration for the same role. */
+  public static void onOwnerDisconnect(P12WaveStateDao dao, Session owner) {
+    if (StageLobbyStateStore.releaseWatchSession(owner)) {
+      closeWatchableRoom(dao, owner, owner.characterId());
+    }
+  }
+
   public static void closeWatchableRoom(P12WaveStateDao dao, Session session, int characterId) {
     if (dao == null) {
       return;
@@ -143,9 +150,7 @@ public final class StageG12LifecycleBridge {
     if (roomNumber <= 0L) {
       return;
     }
-    StageLobbyStateStore.broadcastToSpectators(
-        roomNumber, StageLobbyStateStore.buildStageMoveFinishedPacket(true));
-    StageLobbyStateStore.closeWatchableRoom(dao, roomNumber);
+    StageLobbyStateStore.closeAndNotifyWatchers(dao, roomNumber);
   }
 
   private static int syncPendingInternal(P12WaveStateDao dao, int filterCharacterId, Session session) {

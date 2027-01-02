@@ -2574,6 +2574,8 @@ public final class LoopG12StageRankingEventRegression {
           check(!StageLobbyStateStore.spectatorsForRoom(hostRoom).contains(combatWatcherCharId),
               "rejected combat dungeon character not written to ROOM_SPECTATORS");
 
+          verifyFailedWatchCloseHasNoNotification(wdb, wdao, host, hostCharId, watcherCharId, hostRoom, watcherChannel);
+
           // 3. Normal stage clear (0x3BBF -> StageClearRewards) immediately closes watchable room
           bindBossClearAuthority(host, "Ep05Stage01", "watch-clear-run-1", 7001);
           byte[] clearBody = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
@@ -2653,6 +2655,26 @@ public final class LoopG12StageRankingEventRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
+  }
+
+  private static void verifyFailedWatchCloseHasNoNotification(Database db, P12WaveStateDao dao,
+      Session host, int hostId, int watcherId, long room, EmbeddedChannel viewer) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TRIGGER refused_watch_close BEFORE UPDATE OF state ON g12_watchable_stage_room "
+          + "WHEN NEW.state='CLOSED' BEGIN SELECT RAISE(ABORT,'watch storage temporarily unavailable'); END");
+      try {
+        StageG12LifecycleBridge.closeWatchableRoom(dao, host, hostId);
+        throw new AssertionError("failed SQLite close was reported as successful");
+      } catch (IllegalStateException expected) {
+        check(expected.getCause() instanceof java.sql.SQLException,
+            "the actual watch-room SQL failure remains visible");
+      } finally {
+        st.execute("DROP TRIGGER refused_watch_close");
+      }
+    }
+    check("ACTIVE".equals(readWatchRoomState(db, room)) && StageLobbyStateStore.spectatorsForRoom(room).contains(watcherId),
+        "rolled-back watch close preserves the active room and viewer");
+    check(drainChannelPackets(viewer).isEmpty(), "a failed close cannot send StageMoveFinished");
   }
 
   public static void main(String[] args) throws Exception {

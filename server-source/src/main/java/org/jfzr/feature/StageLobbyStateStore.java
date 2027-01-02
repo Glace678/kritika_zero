@@ -36,7 +36,6 @@ import org.jfzr.handler.GameHandler;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
-import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -46,7 +45,6 @@ import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.jfzr.world.stage.StageReferences;
-import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,12 +68,6 @@ public final class StageLobbyStateStore {
   private static volatile DoubleSupplier intrusionRollOverride;
   private static volatile Clock clock = Clock.systemUTC();
   private static final ConcurrentHashMap<Integer, Session> TRACKED_HOST_SESSIONS =
-      new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<Long, Set<Integer>> ROOM_SPECTATORS =
-      new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<Integer, Long> SPECTATOR_ROOM =
-      new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<Integer, Session> SPECTATOR_SESSIONS =
       new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<Integer, ReentrantLock> RECHALLENGE_LOCKS =
       new ConcurrentHashMap<>();
@@ -179,7 +171,7 @@ public final class StageLobbyStateStore {
       for (String ddl : SCHEMA_DDL) {
         stmt.execute(ddl);
       }
-      if (!hasWatchableClassesColumn(conn)) {
+      if (!StageWatchRooms.hasWatchableClassesColumn(conn)) {
         stmt.execute("ALTER TABLE g12_watchable_stage_room ADD COLUMN classes_csv TEXT NOT NULL DEFAULT ''");
       }
     }
@@ -212,169 +204,60 @@ public final class StageLobbyStateStore {
   }
 
   public static Set<Integer> spectatorsForRoom(long roomNumber) {
-    Set<Integer> ids = ROOM_SPECTATORS.get(roomNumber);
-    if (ids == null || ids.isEmpty()) {
-      return Set.of();
-    }
-    return Set.copyOf(ids);
+    return StageWatchRooms.spectators.ids(roomNumber);
   }
 
   public static List<Session> spectatorSessionsForRoom(long roomNumber) {
-    Set<Integer> ids = ROOM_SPECTATORS.get(roomNumber);
-    if (ids == null || ids.isEmpty()) {
-      return List.of();
-    }
-    List<Session> active = new ArrayList<>();
-    for (Integer id : List.copyOf(ids)) {
-      Session session = SPECTATOR_SESSIONS.get(id);
-      if (session == null
-          || session.isRevoked()
-          || (session.channel() != null && !session.channel().isActive())) {
-        unregisterSpectator(id);
-        continue;
-      }
-      active.add(session);
-    }
-    return List.copyOf(active);
+    return StageWatchRooms.spectators.sessions(roomNumber);
   }
 
   public static void unregisterSpectator(int characterId) {
-    if (characterId <= 0) {
-      return;
-    }
-    Long previousRoom = SPECTATOR_ROOM.remove(characterId);
-    SPECTATOR_SESSIONS.remove(characterId);
-    if (previousRoom != null) {
-      Set<Integer> members = ROOM_SPECTATORS.get(previousRoom);
-      if (members != null) {
-        members.remove(characterId);
-        if (members.isEmpty()) {
-          ROOM_SPECTATORS.remove(previousRoom, members);
-        }
-      }
-    }
+    StageWatchRooms.spectators.leave(characterId);
   }
 
-  public static void registerWatchableRoom(
-      P12WaveStateDao dao, long roomNumber, int hostCharacterId, int stageHash,
-      String sectorId, int difficulty, int routeIndex, boolean pvp) {
-    List<Integer> hostClasses = resolveHostClasses(dao, hostCharacterId);
-    registerWatchableRoom(
-        dao, roomNumber, hostCharacterId, stageHash, sectorId, difficulty, routeIndex, pvp, hostClasses);
+  public static void registerWatchableRoom(P12WaveStateDao dao, long room, int host, int stageHash,
+      String sector, int difficulty, int route, boolean pvp) {
+    StageWatchRooms.register(dao, room, host, stageHash, sector, difficulty, route, pvp);
   }
 
-  public static void registerWatchableRoom(
-      P12WaveStateDao dao,
-      long roomNumber,
-      int hostCharacterId,
-      int stageHash,
-      String sectorId,
-      int difficulty,
-      int routeIndex,
-      boolean pvp,
-      List<Integer> classes) {
-    if (dao == null || roomNumber <= 0L || hostCharacterId <= 0 || sectorId == null || sectorId.isBlank()) {
-      return;
-    }
-    List<Integer> effectiveClasses =
-        classes == null || classes.isEmpty() ? resolveHostClasses(dao, hostCharacterId) : classes;
-    String classesCsv = encodeClassesCsv(effectiveClasses);
-    long now = clock.millis();
-    dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      String sql =
-          "INSERT INTO g12_watchable_stage_room "
-              + "(room_number, host_character_id, stage_hash, sector_id, difficulty, route_index, "
-              + "is_pvp, classes_csv, state, updated_at) "
-              + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?) "
-              + "ON CONFLICT(room_number) DO UPDATE SET host_character_id = excluded.host_character_id, "
-              + "stage_hash = excluded.stage_hash, sector_id = excluded.sector_id, "
-              + "difficulty = excluded.difficulty, route_index = excluded.route_index, "
-              + "is_pvp = excluded.is_pvp, classes_csv = excluded.classes_csv, "
-              + "state = 'ACTIVE', updated_at = excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, roomNumber);
-        ps.setInt(2, hostCharacterId);
-        ps.setInt(3, stageHash);
-        ps.setString(4, sectorId.trim());
-        ps.setInt(5, difficulty);
-        ps.setInt(6, routeIndex);
-        ps.setInt(7, pvp ? 1 : 0);
-        ps.setString(8, classesCsv);
-        ps.setLong(9, now);
-        ps.executeUpdate();
-      }
-      return null;
-    });
+  public static void registerWatchableRoom(P12WaveStateDao dao, long room, int host, int stageHash,
+      String sector, int difficulty, int route, boolean pvp, List<Integer> classes) {
+    StageWatchRooms.register(dao, room, host, stageHash, sector, difficulty, route, pvp, classes);
   }
 
   public static void closeWatchableRoom(P12WaveStateDao dao, long roomNumber) {
-    if (dao == null || roomNumber <= 0L) {
+    StageWatchRooms.close(dao, roomNumber);
+  }
+
+  static void closeAndNotifyWatchers(P12WaveStateDao dao, long room) {
+    List<Session> viewers = StageWatchRooms.close(dao, room);
+    if (viewers.isEmpty()) {
       return;
     }
-    clearRoomSpectators(roomNumber);
-    long now = clock.millis();
-    dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      String sql =
-          "UPDATE g12_watchable_stage_room SET state = 'CLOSED', updated_at = ? WHERE room_number = ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, now);
-        ps.setLong(2, roomNumber);
-        ps.executeUpdate();
+    Packet finished = buildStageMoveFinishedPacket(true);
+    if (finished != null) {
+      for (Session viewer : viewers) {
+        sendDirectS2c(viewer, finished);
       }
-      return null;
-    });
+    }
   }
 
-  static void handleWatchStage(
-      P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleWatchStage(dao, characterId, null, packet, overrides);
+  static boolean releaseWatchSession(Session owner) {
+    StageWatchRooms.spectators.leaveSession(owner);
+    return TRACKED_HOST_SESSIONS.remove(owner.characterId(), owner);
   }
 
-  static void handleWatchStage(
-      P12WaveStateDao dao,
-      int characterId,
-      Session clientSession,
-      Packet packet,
+  static void handleWatchStage(P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
+    StageWatchRooms.watch(dao, characterId, null, packet, overrides);
+  }
+
+  static void handleWatchStage(P12WaveStateDao dao, int characterId, Session session, Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
-    long roomNumber = body.length >= 4 ? Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, 0)) : 0L;
-    if (dao == null || characterId <= 0 || roomNumber <= 0L || isInCombatDungeon(clientSession)) {
-      rejectWatchStage(overrides);
-      return;
-    }
-    long now = clock.millis();
-    purgeExpiredWatchableRooms(dao, now);
-    WatchableRoom room = findActiveRoom(dao, roomNumber, now);
-    if (room == null || room.hostCharacterId() == characterId) {
-      rejectWatchStage(overrides);
-      return;
-    }
-    if (isHostUnavailableForWatch(room.hostCharacterId(), clientSession)) {
-      closeWatchableRoom(dao, room.roomNumber());
-      rejectWatchStage(overrides);
-      return;
-    }
-    registerSpectator(room.roomNumber(), characterId, clientSession);
-    dao.upsertProgressionState(
-        characterId, "watching_room_number", Long.toString(room.roomNumber()),
-        (int) Math.min(Integer.MAX_VALUE, room.roomNumber()));
-    overrides.put("StageHash", room.stageHash());
-    overrides.put("SectorId", room.sectorId());
-    overrides.put("Difficulty", room.difficulty());
-    overrides.put("SelectedRouteIndex", room.routeIndex());
-    overrides.put("IsPvp", room.pvp());
-    overrides.put("RoomNumber", room.roomNumber());
-    if (!room.classes().isEmpty()) {
-      overrides.put("Classes", encodeClassesPayload(room.classes()));
-    }
-    if (isOnlineSession(clientSession) && clientSession.channel().isActive()) {
-      Packet watchLoadEnd = buildWatchLoadEndPacket(room.hostCharacterId());
-      if (watchLoadEnd != null) {
-        overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(watchLoadEnd));
-      }
-    }
+    StageWatchRooms.watch(dao, characterId, session, packet, overrides);
+  }
+
+  static long now() {
+    return clock.millis();
   }
 
   static void handleRoleCombatSelect(
@@ -1176,7 +1059,7 @@ public final class StageLobbyStateStore {
         characterId, key, Long.toString(value), (int) Math.min(Integer.MAX_VALUE, value));
   }
 
-  private static boolean isOnlineSession(Session session) {
+  static boolean isOnlineSession(Session session) {
     return session != null && session.channel() != null;
   }
 
@@ -1216,28 +1099,7 @@ public final class StageLobbyStateStore {
     }
   }
 
-  private static void registerSpectator(long roomNumber, int characterId, Session session) {
-    unregisterSpectator(characterId);
-    ROOM_SPECTATORS.computeIfAbsent(roomNumber, ignored -> ConcurrentHashMap.newKeySet()).add(characterId);
-    SPECTATOR_ROOM.put(characterId, roomNumber);
-    if (session != null) {
-      SPECTATOR_SESSIONS.put(characterId, session);
-    }
-  }
-
-  private static void clearRoomSpectators(long roomNumber) {
-    Set<Integer> removed = ROOM_SPECTATORS.remove(roomNumber);
-    if (removed == null || removed.isEmpty()) {
-      return;
-    }
-    for (Integer spectatorId : removed) {
-      if (SPECTATOR_ROOM.remove(spectatorId, roomNumber)) {
-        SPECTATOR_SESSIONS.remove(spectatorId);
-      }
-    }
-  }
-
-  private static boolean isHostUnavailableForWatch(int hostCharacterId, Session clientSession) {
+  static boolean isHostUnavailableForWatch(int hostCharacterId, Session clientSession) {
     Session host = TRACKED_HOST_SESSIONS.get(hostCharacterId);
     if (host == null) {
       return isOnlineSession(clientSession);
@@ -1322,148 +1184,8 @@ public final class StageLobbyStateStore {
     }
   }
 
-  private static List<Integer> resolveHostClasses(P12WaveStateDao dao, int hostCharacterId) {
-    if (dao == null || dao.database() == null || hostCharacterId <= 0) {
-      return List.of();
-    }
-    try (Connection conn = dao.database().open()) {
-      if (!tableExists(conn, "game_character") || !hasTableColumn(conn, "game_character", "class_id")) {
-        return List.of();
-      }
-      String sql = "SELECT class_id FROM game_character WHERE id = ? LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, hostCharacterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          int classId = rs.next() ? rs.getInt(1) : 0;
-          return classId > 0 ? List.of(classId) : List.of();
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to resolve host class for character " + hostCharacterId, failure);
-    }
-  }
-
   public static int purgeExpiredWatchableRooms(P12WaveStateDao dao, long nowMs) {
-    if (dao == null || dao.database() == null) {
-      return 0;
-    }
-    long cutoff = nowMs - WATCHABLE_ROOM_TTL_MS;
-    List<Long> expiredRooms = findExpiredActiveRoomNumbers(dao, cutoff);
-    if (expiredRooms.isEmpty()) {
-      return 0;
-    }
-    for (Long roomNumber : expiredRooms) {
-      clearRoomSpectators(roomNumber);
-    }
-    return dao.runAtomic(true, conn -> {
-      String sql =
-          "UPDATE g12_watchable_stage_room SET state = 'CLOSED', updated_at = ? "
-              + "WHERE state = 'ACTIVE' AND updated_at <= ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, nowMs);
-        ps.setLong(2, cutoff);
-        return ps.executeUpdate();
-      }
-    });
-  }
-
-  private static List<Long> findExpiredActiveRoomNumbers(P12WaveStateDao dao, long cutoff) {
-    try (Connection conn = dao.database().open()) {
-      if (!hasWatchableTable(conn)) {
-        return List.of();
-      }
-      List<Long> expired = new ArrayList<>();
-      String sql = "SELECT room_number FROM g12_watchable_stage_room WHERE state = 'ACTIVE' AND updated_at <= ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, cutoff);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            expired.add(rs.getLong(1));
-          }
-        }
-      }
-      return expired;
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query expired watchable rooms", failure);
-    }
-  }
-
-  private static WatchableRoom findActiveRoom(P12WaveStateDao dao, long roomNumber, long nowMs) {
-    try (Connection conn = dao.database().open()) {
-      if (!hasWatchableTable(conn)) {
-        return null;
-      }
-      String classesCol = hasWatchableClassesColumn(conn) ? "classes_csv" : "''";
-      String sql =
-          "SELECT room_number, host_character_id, stage_hash, sector_id, difficulty, "
-              + "route_index, is_pvp, " + classesCol + ", updated_at"
-              + " FROM g12_watchable_stage_room WHERE room_number = ? AND state = 'ACTIVE' LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, roomNumber);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return null;
-          }
-          long updatedAt = rs.getLong(9);
-          if (updatedAt <= nowMs - WATCHABLE_ROOM_TTL_MS) {
-            return null;
-          }
-          return new WatchableRoom(
-              rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getString(4),
-              rs.getInt(5), rs.getInt(6), rs.getInt(7) != 0, parseClassesCsv(rs.getString(8)));
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query watchable stage room " + roomNumber, failure);
-    }
-  }
-
-  private static String encodeClassesCsv(List<Integer> classes) {
-    if (classes == null || classes.isEmpty()) {
-      return "";
-    }
-    return classes.stream()
-        .filter(id -> id != null && id > 0)
-        .map(String::valueOf)
-        .collect(java.util.stream.Collectors.joining(","));
-  }
-
-  private static List<Integer> parseClassesCsv(String raw) {
-    if (raw == null || raw.isBlank()) {
-      return List.of();
-    }
-    List<Integer> result = new ArrayList<>();
-    for (String part : raw.split(",")) {
-      int value = (int) Math.min(Integer.MAX_VALUE, parseNonNegativeLong(part));
-      if (value > 0) {
-        result.add(value);
-      }
-    }
-    return List.copyOf(result);
-  }
-
-  private static ContainerPayload encodeClassesPayload(List<Integer> classes) {
-    List<byte[]> items = new ArrayList<>(classes.size());
-    for (int classId : classes) {
-      items.add(new PacketWriter().u32(classId).toByteArray());
-    }
-    return ContainerPayload.arrayOf(items, 0);
-  }
-
-  private static boolean hasWatchableClassesColumn(Connection conn) throws SQLException {
-    try (Statement stmt = conn.createStatement();
-        ResultSet rs = stmt.executeQuery("PRAGMA table_info(g12_watchable_stage_room)")) {
-      while (rs.next()) {
-        if ("classes_csv".equalsIgnoreCase(rs.getString(2))) {
-          return true;
-        }
-      }
-      return false;
-    }
-  }
-
-  private static boolean hasWatchableTable(Connection conn) throws SQLException {
-    return tableExists(conn, "g12_watchable_stage_room");
+    return StageWatchRooms.purgeExpired(dao, nowMs);
   }
 
   static boolean tableExists(Connection conn, String tableName) throws SQLException {
@@ -1476,7 +1198,7 @@ public final class StageLobbyStateStore {
     }
   }
 
-  private static boolean hasTableColumn(Connection conn, String tableName, String columnName)
+  static boolean hasTableColumn(Connection conn, String tableName, String columnName)
       throws SQLException {
     try (Statement stmt = conn.createStatement();
         ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + tableName + ")")) {
@@ -1867,7 +1589,7 @@ public final class StageLobbyStateStore {
     return true;
   }
 
-  private static long parseNonNegativeLong(String raw) {
+  static long parseNonNegativeLong(String raw) {
     if (raw == null || raw.isBlank()) {
       return 0L;
     }
@@ -1877,16 +1599,6 @@ public final class StageLobbyStateStore {
     } catch (NumberFormatException ignored) {
       return 0L;
     }
-  }
-
-  private static void rejectWatchStage(Map<String, Object> overrides) {
-    overrides.put("StageHash", 0);
-    overrides.put("SectorId", "");
-    overrides.put("Difficulty", 0);
-    overrides.put("SelectedRouteIndex", 0);
-    overrides.put("IsPvp", false);
-    overrides.put("RoomNumber", 0L);
-    overrides.put("zenith.suppressUnresolvedReply", true);
   }
 
   private static void rejectRoleCombatSelect(Map<String, Object> overrides) {

@@ -561,6 +561,10 @@ public final class P12WaveRouter {
   private static boolean isSceneAllowed(
       P12BinaryWireCodec.RouteSchema schema, Session clientSession) {
     if (schema.wave() == 1) {
+      // Spectators join a host's stage from town; only that watch request uses the spectator's scene.
+      if (schema.c2sOpcode() == P12CombatStageService.OP_WATCH_STAGE) {
+        return !StageLobbyStateStore.isInCombatDungeon(clientSession);
+      }
       return !clientSession.villageEntry();
     }
     if (schema.wave() == 2 && isTownOnlyWave2System(schema.systemName())) {
