@@ -8,16 +8,22 @@ package org.jfzr.feature;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.config.ServerConfig;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.LoadingGate;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -29,6 +35,7 @@ public final class RouterDefenseInDepthRegression {
     0xF0B6, 0x67B6, 0xA84E, 0xFE79
   };
 
+  private static final int OP_DEADLY_SKILL_MODE = 0x4DF6;
   private static int assertions;
 
   private RouterDefenseInDepthRegression() {}
@@ -66,6 +73,10 @@ public final class RouterDefenseInDepthRegression {
         verifyP12DirectOwnedOverlapBlocked(ctx, db);
         verifyFourRouterSessionGuards(ctx, db);
         verifyPhase8BroadcastIsolation(ctx);
+        verifyP12FindActiveOpponentSessionGuards(ctx);
+        verifyP12DispatchAndSyncPostCommitGuards(ctx);
+        verifyPhase8AwakeningExpiryBroadcastGuards(ctx);
+        verifyPhase9OfflineSettlementGuards(ctx, db);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -271,6 +282,331 @@ public final class RouterDefenseInDepthRegression {
       chSameRoom.finishAndReleaseAll();
       chOtherRoom.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyP12FindActiveOpponentSessionGuards(GameContext ctx) throws Exception {
+    Method finder =
+        P12WaveRouter.class.getDeclaredMethod(
+            "findActiveOpponentSession", GameContext.class, Session.class, int.class);
+    finder.setAccessible(true);
+
+    var chReq = new EmbeddedChannel();
+    var chOppNonOwner = new EmbeddedChannel();
+    var chOppLoading = new EmbeddedChannel();
+    var chOppOverflow = new EmbeddedChannel();
+    var chOppHealthy = new EmbeddedChannel();
+    try {
+      Session requester = registerGameSession(ctx, "p12-opp-req", chReq, "P12OppReq");
+      requester.characterId(300);
+
+      // 1. 非活跃归属对手会话必须被拒绝
+      Session nonOwner = new Session("p12-opp-nonowner", chOppNonOwner, Stage.GAME);
+      nonOwner.account("P12OppGhost");
+      nonOwner.characterId(301);
+      ctx.sessions().add(nonOwner);
+      check(
+          finder.invoke(null, ctx, requester, 301) == null,
+          "findActiveOpponentSession rejects non-owner opponent");
+
+      // 2. LoadingGate 打开的对手会话必须被拒绝
+      Session loadingOpp = registerGameSession(ctx, "p12-opp-loading", chOppLoading, "P12OppLoad");
+      loadingOpp.characterId(302);
+      loadingOpp.gate().open("stage-transition");
+      check(
+          finder.invoke(null, ctx, requester, 302) == null,
+          "findActiveOpponentSession rejects loading-gate-open opponent");
+
+      // 3. LoadingGate 溢出异常终态的对手会话必须被拒绝
+      Session overflowOpp = registerGameSession(ctx, "p12-opp-ovf", chOppOverflow, "P12OppOvf");
+      overflowOpp.characterId(303);
+      overflowLoadingGate(overflowOpp);
+      check(
+          finder.invoke(null, ctx, requester, 303) == null,
+          "findActiveOpponentSession rejects overflowed-gate opponent");
+
+      // 4. 正例对照：活跃归属且门控健康的对手会话正常命中
+      Session healthyOpp = registerGameSession(ctx, "p12-opp-ok", chOppHealthy, "P12OppOk");
+      healthyOpp.characterId(304);
+      check(
+          finder.invoke(null, ctx, requester, 304) == healthyOpp,
+          "findActiveOpponentSession returns active owned non-loading opponent");
+    } finally {
+      chReq.finishAndReleaseAll();
+      chOppNonOwner.finishAndReleaseAll();
+      chOppLoading.finishAndReleaseAll();
+      chOppOverflow.finishAndReleaseAll();
+      chOppHealthy.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyP12DispatchAndSyncPostCommitGuards(GameContext ctx) throws Exception {
+    Method dispatchAndSync =
+        P12WaveRouter.class.getDeclaredMethod(
+            "dispatchAndSync",
+            GameContext.class,
+            SqliteWriteBatchEngine.class,
+            Session.class,
+            Packet.class,
+            P12StockSyncSender.PostCommitSync.class);
+    dispatchAndSync.setAccessible(true);
+
+    var chRevoked = new EmbeddedChannel();
+    var chEvicted = new EmbeddedChannel();
+    var chWinner = new EmbeddedChannel();
+    try {
+      Packet raidQuery = new Packet(0xA177, new byte[0]);
+
+      // 1. 已撤销会话在 dispatchAndSync 中不得发送 pendingReplies
+      Session revoked = makeOwnedSession(ctx, "p12-sync-revoked", chRevoked, "P12SyncRev", 401);
+      revoked.revoke();
+      drainPackets(chRevoked);
+      dispatchAndSync.invoke(
+          null, ctx, null, revoked, raidQuery, new P12StockSyncSender.PostCommitSync());
+      check(
+          drainPackets(chRevoked).isEmpty(),
+          "dispatchAndSync suppresses pendingReplies for revoked session");
+
+      // 2. 被顶号的非活跃归属会话不得发送 pendingReplies
+      Session evicted = makeOwnedSession(ctx, "p12-sync-evicted", chEvicted, "P12SyncOwn", 402);
+      Session winner = makeOwnedSession(ctx, "p12-sync-winner", chWinner, "P12SyncOwn", 402);
+      drainPackets(chEvicted);
+      dispatchAndSync.invoke(
+          null, ctx, null, evicted, raidQuery, new P12StockSyncSender.PostCommitSync());
+      check(
+          drainPackets(chEvicted).isEmpty(),
+          "dispatchAndSync suppresses pendingReplies for non-owner session");
+
+      // 3. 正例对照：活跃归属会话正常收到 pendingReplies
+      drainPackets(chWinner);
+      dispatchAndSync.invoke(
+          null, ctx, null, winner, raidQuery, new P12StockSyncSender.PostCommitSync());
+      check(
+          !drainPackets(chWinner).isEmpty(),
+          "dispatchAndSync delivers pendingReplies to active owned session");
+    } finally {
+      chRevoked.finishAndReleaseAll();
+      chEvicted.finishAndReleaseAll();
+      chWinner.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase8AwakeningExpiryBroadcastGuards(GameContext ctx) {
+    var chRevoked = new EmbeddedChannel();
+    var chEvicted = new EmbeddedChannel();
+    var chWinner = new EmbeddedChannel();
+    var chPeer = new EmbeddedChannel();
+    try {
+      Session peer = registerGameSession(ctx, "awk-peer", chPeer, "AwkPeerAcct");
+      configureDungeonAwakeningSession(peer, 500, 5000, "Dungeon_AwkGuard", "run-awk-guard");
+
+      // 1. 已撤销会话觉醒到期：清理 Map 状态，但 0 广播
+      Session revoked = registerGameSession(ctx, "awk-revoked", chRevoked, "AwkRevAcct");
+      configureDungeonAwakeningSession(revoked, 501, 5001, "Dungeon_AwkGuard", "run-awk-guard");
+      long t0 = System.currentTimeMillis();
+      activateAwakening(ctx, revoked, t0);
+      drainPackets(chRevoked);
+      drainPackets(chPeer);
+      revoked.revoke();
+      long tExp = t0 + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS;
+      check(
+          Phase8GameplayRouter.expireAwakeningModeIfNeeded(ctx, revoked, tExp),
+          "expireAwakeningModeIfNeeded clears expired state for revoked session");
+      check(
+          !Phase8GameplayRouter.isAwakeningModeActive(501, tExp),
+          "revoked session awakening state removed from map");
+      check(
+          drainPackets(chRevoked).isEmpty() && drainPackets(chPeer).isEmpty(),
+          "revoked session awakening expiry emits 0 broadcasts");
+
+      // 2. 被顶号的非活跃归属会话觉醒到期：清理 Map 状态，但 0 广播
+      Session evicted = registerGameSession(ctx, "awk-evicted", chEvicted, "AwkOwnAcct");
+      configureDungeonAwakeningSession(evicted, 502, 5002, "Dungeon_AwkGuard", "run-awk-guard");
+      activateAwakening(ctx, evicted, t0);
+      drainPackets(chEvicted);
+      drainPackets(chPeer);
+      Session winner = registerGameSession(ctx, "awk-winner", chWinner, "AwkOwnAcct");
+      configureDungeonAwakeningSession(winner, 503, 5003, "Dungeon_AwkGuard", "run-awk-guard");
+      check(
+          Phase8GameplayRouter.expireAwakeningModeIfNeeded(ctx, evicted, tExp),
+          "expireAwakeningModeIfNeeded clears expired state for evicted session");
+      check(
+          !Phase8GameplayRouter.isAwakeningModeActive(502, tExp),
+          "evicted session awakening state removed from map");
+      check(
+          drainPackets(chEvicted).isEmpty() && drainPackets(chPeer).isEmpty(),
+          "evicted session awakening expiry emits 0 broadcasts");
+
+      // 3. 正例对照：活跃归属会话到期广播 0x4DF6 给自身与同副本队友
+      activateAwakening(ctx, winner, t0);
+      drainPackets(chWinner);
+      drainPackets(chPeer);
+      check(
+          Phase8GameplayRouter.expireAwakeningModeIfNeeded(ctx, winner, tExp),
+          "expireAwakeningModeIfNeeded converges active owned session");
+      check(
+          drainPackets(chWinner).stream().anyMatch(p -> p.opcode() == OP_DEADLY_SKILL_MODE)
+              && drainPackets(chPeer).stream().anyMatch(p -> p.opcode() == OP_DEADLY_SKILL_MODE),
+          "active owned session expiry broadcasts close frame to self and peer");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(501);
+      Phase8GameplayRouter.clearAwakeningState(502);
+      Phase8GameplayRouter.clearAwakeningState(503);
+      chRevoked.finishAndReleaseAll();
+      chEvicted.finishAndReleaseAll();
+      chWinner.finishAndReleaseAll();
+      chPeer.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase9OfflineSettlementGuards(GameContext ctx, Database db)
+      throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR IGNORE INTO account(id,login) VALUES(9101,'P9SyncAcct')");
+      stmt.execute(
+          "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+              + " VALUES(9101,9101,0,'P9SyncHero',10,60,5000)");
+    }
+    Method pushSync =
+        Phase9GameplayRouter.class.getDeclaredMethod(
+            "pushOfflineSettlementSync",
+            GameContext.class,
+            Session.class,
+            long.class,
+            Phase9Offline.OnlineSessionSettlement.class);
+    pushSync.setAccessible(true);
+    var settlement =
+        new Phase9Offline.OnlineSessionSettlement(
+            new Phase9Offline.SessionActiveSummary(
+                new Phase9Offline.SettlementResult(600L, 600L, 100L, 1_700_000_600L, false),
+                false,
+                0,
+                0,
+                0),
+            5100L,
+            List.of());
+
+    var ch = new EmbeddedChannel();
+    var chOther = new EmbeddedChannel();
+    try {
+      Session active = makeOwnedSession(ctx, "p9-sync-ok", ch, "P9SyncAcct", 9101);
+      // 1. 加载门控打开时跳过推送
+      active.gate().open("p9-loading");
+      drainPackets(ch);
+      pushSync.invoke(null, ctx, active, 9101L, settlement);
+      check(drainPackets(ch).isEmpty(), "pushOfflineSettlementSync skips loading-gate-open session");
+      active.gate().discard("done");
+
+      // 2. 加载门控溢出异常时跳过推送
+      Session ovf = makeOwnedSession(ctx, "p9-sync-ovf", ch, "P9SyncAcct", 9101);
+      overflowLoadingGate(ovf);
+      drainPackets(ch);
+      pushSync.invoke(null, ctx, ovf, 9101L, settlement);
+      check(drainPackets(ch).isEmpty(), "pushOfflineSettlementSync skips overflowed-gate session");
+
+      // 3. 正例对照：活跃健康会话收到金币同步帧
+      Session healthy = makeOwnedSession(ctx, "p9-sync-healthy", ch, "P9SyncAcct", 9101);
+      drainPackets(ch);
+      pushSync.invoke(null, ctx, healthy, 9101L, settlement);
+      check(!drainPackets(ch).isEmpty(), "pushOfflineSettlementSync sends gold sync to healthy owner");
+
+      // 4. 被顶号（非活跃归属）时跳过推送
+      makeOwnedSession(ctx, "p9-sync-winner", chOther, "P9SyncAcct", 9101);
+      drainPackets(ch);
+      pushSync.invoke(null, ctx, healthy, 9101L, settlement);
+      check(drainPackets(ch).isEmpty(), "pushOfflineSettlementSync skips evicted non-owner session");
+
+      // 5. 已撤销会话跳过推送
+      Session revoked = makeOwnedSession(ctx, "p9-sync-rev", ch, "P9SyncAcct", 9101);
+      revoked.revoke();
+      drainPackets(ch);
+      pushSync.invoke(null, ctx, revoked, 9101L, settlement);
+      check(drainPackets(ch).isEmpty(), "pushOfflineSettlementSync skips revoked session");
+
+      // 6. settleSessionIfNeeded 遇非预期故障向上抛出受控异常，禁止静默吞错
+      verifyPhase9SettleFailurePropagates(ctx, ch);
+    } finally {
+      ch.finishAndReleaseAll();
+      chOther.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase9SettleFailurePropagates(GameContext ctx, EmbeddedChannel ch)
+      throws Exception {
+    Method settle =
+        Phase9GameplayRouter.class.getDeclaredMethod(
+            "settleSessionIfNeeded", GameContext.class, Session.class, Phase9Endgame.class);
+    settle.setAccessible(true);
+    Session probe = makeOwnedSession(ctx, "p9-settle-err", ch, "P9SyncAcct", 9101);
+    Clock failingClock =
+        new Clock() {
+          @Override
+          public java.time.ZoneId getZone() {
+            return java.time.ZoneOffset.UTC;
+          }
+
+          @Override
+          public Clock withZone(java.time.ZoneId zone) {
+            return this;
+          }
+
+          @Override
+          public java.time.Instant instant() {
+            throw new IllegalStateException("injected-settlement-failure");
+          }
+        };
+    Path tmpDir = Files.createTempDirectory("p9-settle-err-");
+    Path soloPath = tmpDir.resolve("solo.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    boolean threw = false;
+    try (Database soloDb = new Database(soloPath.toString(), SoloBalance.from(props))) {
+      Phase9Endgame brokenGame =
+          new Phase9Endgame(
+              soloDb, 9101L, ctx.config().resourceRoot(), failingClock, null, null);
+      try {
+        settle.invoke(null, ctx, probe, brokenGame);
+      } catch (InvocationTargetException ex) {
+        threw = ex.getCause() instanceof IllegalStateException;
+      }
+    } finally {
+      Files.deleteIfExists(soloPath);
+      Files.deleteIfExists(Path.of(soloPath + "-wal"));
+      Files.deleteIfExists(Path.of(soloPath + "-shm"));
+      Files.deleteIfExists(tmpDir);
+    }
+    check(threw, "settleSessionIfNeeded propagates unexpected RuntimeException instead of swallowing");
+  }
+
+  private static void overflowLoadingGate(Session session) {
+    session.gate().open("overflow-probe");
+    session.gate().intercept(0xF704, new byte[(int) LoadingGate.MAX_BUFFERED_BYTES + 1]);
+  }
+
+  private static void configureDungeonAwakeningSession(
+      Session session, int charId, int serial, String stage, String runId) {
+    session.characterId(charId);
+    session.playerSerial(serial);
+    session.villageEntry(false);
+    session.currentStage(stage);
+    session.dungeonRunId(runId);
+    session.stageRoom();
+  }
+
+  private static void activateAwakening(GameContext ctx, Session session, long nowMs) {
+    Phase8GameplayRouter.setServerAwakeningGauge(
+        session.characterId(), Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE);
+    Packet activateReq =
+        signedPacket(
+            OP_DEADLY_SKILL_MODE,
+            Phase8GameplayRouter.deadlySkillModeReply(
+                    session.playerSerial(),
+                    true,
+                    Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE,
+                    1L,
+                    Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE,
+                    Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE)
+                .body());
+    Phase8GameplayRouter.handleDeadlySkillMode(ctx, session, activateReq, nowMs);
   }
 
   private static void shareStageRoom(Session owner, Session peer) throws Exception {

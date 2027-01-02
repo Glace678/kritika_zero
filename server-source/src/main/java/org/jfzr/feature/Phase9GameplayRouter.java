@@ -231,11 +231,20 @@ public final class Phase9GameplayRouter {
           game.who,
           rejected.getMessage());
       return;
+    } catch (RuntimeException internal) {
+      LOG.error("P9 session offline settlement failed for owner={}", game.who, internal);
+      throw internal;
     } catch (Exception internal) {
       LOG.error("P9 session offline settlement failed for owner={}", game.who, internal);
-      return;
+      throw new IllegalStateException(
+          "P9 session offline settlement failed for owner=" + game.who, internal);
     }
     pushOfflineSettlementSync(ctx, clientSession, game.who, result);
+  }
+
+  private static boolean isGateBlocked(Session clientSession) {
+    var gate = clientSession.gate();
+    return gate != null && (gate.isOpen() || gate.expired() || gate.overflowed());
   }
 
   private static void pushOfflineSettlementSync(
@@ -245,6 +254,10 @@ public final class Phase9GameplayRouter {
       Phase9Offline.OnlineSessionSettlement result) {
     if (ctx == null
         || clientSession == null
+        || clientSession.isRevoked()
+        || ctx.sessions() == null
+        || !ctx.sessions().isActiveAccountOwner(clientSession)
+        || isGateBlocked(clientSession)
         || clientSession.characterId() != owner
         || !WearSync.selected(ctx, clientSession)) {
       return;

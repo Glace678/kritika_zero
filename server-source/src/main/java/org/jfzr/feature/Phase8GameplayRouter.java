@@ -498,7 +498,11 @@ public final class Phase8GameplayRouter {
       return false;
     }
     cancelAwakeningExpiryFuture(characterId);
-    if (ctx != null && isSameActiveDungeonScene(session, expiredState[0])) {
+    if (ctx != null
+        && !session.isRevoked()
+        && ctx.sessions() != null
+        && ctx.sessions().isActiveAccountOwner(session)
+        && isSameActiveDungeonScene(session, expiredState[0])) {
       Packet closeReply =
           deadlySkillModeReply(
               session.playerSerial(),
