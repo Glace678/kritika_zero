@@ -473,7 +473,7 @@ public final class LiveGmOperator {
     };
   }
 
-  private record BanOutcome(long banId, Set<String> protectedAccounts) {}
+  private record BanOutcome(long banId, Set<String> protectedAccounts, String targetValue) {}
 
   private Map<String, Object> banTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
@@ -512,18 +512,19 @@ public final class LiveGmOperator {
     if (outcome.banId() < 0) {
       throw new AdminAuth.Denied(403);
     }
+    String effectiveTarget = outcome.targetValue();
     int kicked =
         (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType))
             ? GmEnforcementGuards.kickNonProtectedIpSessions(
-                sessions, targetValue, outcome.protectedAccounts())
-            : FairPlayBanStore.kickMatching(sessions, targetType, targetValue);
+                sessions, effectiveTarget, outcome.protectedAccounts())
+            : FairPlayBanStore.kickMatching(sessions, targetType, effectiveTarget);
     return Map.of(
         "ok", true,
         "action", "ban",
         "banId", outcome.banId(),
         "kicked", kicked,
         "targetType", targetType,
-        "targetValue", targetValue);
+        "targetValue", effectiveTarget);
   }
 
   private BanOutcome persistBanOrDeny(
@@ -535,10 +536,17 @@ public final class LiveGmOperator {
       String reason)
       throws Exception {
     ensureSchema(connection);
+    String canonicalTarget =
+        FairPlayBanStore.canonicalizeTargetValue(connection, targetType, targetValue);
     boolean nonSuperAdmin = user.role() != AdminAuth.Role.SUPER_ADMIN;
-    if (nonSuperAdmin
-        && GmEnforcementGuards.isProtectedTarget(
-            connection, sessions, adminAuth, targetType, targetValue)) {
+    boolean protectedTarget =
+        nonSuperAdmin
+            && (GmEnforcementGuards.isProtectedTarget(
+                    connection, sessions, adminAuth, targetType, targetValue)
+                || (!canonicalTarget.equals(targetValue)
+                    && GmEnforcementGuards.isProtectedTarget(
+                        connection, sessions, adminAuth, targetType, canonicalTarget)));
+    if (protectedTarget) {
       appendAudit(
           connection,
           user,
@@ -547,22 +555,23 @@ public final class LiveGmOperator {
           Map.of("active", 0),
           Map.of("denied", true, "reason", "protected_super_admin_target"),
           null);
-      return new BanOutcome(-1L, Set.of());
+      return new BanOutcome(-1L, Set.of(), canonicalTarget);
     }
     Set<String> protectedAccounts =
         (nonSuperAdmin && "IP".equals(targetType))
             ? GmEnforcementGuards.loadProtectedSuperAdminAccounts(connection)
             : Set.of();
-    long id = FairPlayBanStore.ban(connection, targetType, targetValue, duration, reason, user.user());
+    long id =
+        FairPlayBanStore.ban(connection, targetType, canonicalTarget, duration, reason, user.user());
     appendAudit(
         connection,
         user,
         "ban",
-        targetType + ":" + targetValue,
+        targetType + ":" + canonicalTarget,
         Map.of("active", 0),
         Map.of("banId", id, "duration", duration, "reason", reason),
         null);
-    return new BanOutcome(id, protectedAccounts);
+    return new BanOutcome(id, protectedAccounts, canonicalTarget);
   }
 
   private void recordEnforcementDenial(
