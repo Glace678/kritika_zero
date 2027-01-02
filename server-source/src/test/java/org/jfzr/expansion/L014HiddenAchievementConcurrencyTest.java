@@ -5,6 +5,7 @@
 
 package org.jfzr.expansion;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -48,13 +49,6 @@ public final class L014HiddenAchievementConcurrencyTest {
     }
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static long queryLong(Database db, String sql) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement();
@@ -64,26 +58,26 @@ public final class L014HiddenAchievementConcurrencyTest {
   }
 
   private static void seedMinimalSchema(Database db, int bagCapacity) throws Exception {
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70, delete_at TEXT)");
-    exec(db, "INSERT INTO game_character(id, level, delete_at) VALUES(1001, 70, NULL)");
-    exec(
+    SqliteFixture.executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70, delete_at TEXT)");
+    SqliteFixture.executeSql(db, "INSERT INTO game_character(id, level, delete_at) VALUES(1001, 70, NULL)");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE character_inventory_expansion("
             + "character_id INTEGER PRIMARY KEY,"
             + "paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE InventoryExtendLevelInfo("
             + "ExpandLevel INTEGER NOT NULL,"
             + "SlotSize INTEGER NOT NULL,"
             + "CashInventoryNumber INTEGER NOT NULL,"
             + "src_file TEXT NOT NULL)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO InventoryExtendLevelInfo VALUES(1, "
             + bagCapacity
             + ", 0, 'GeneralInfo_CN.xml')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE character_quest_title("
             + "oid INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -91,14 +85,14 @@ public final class L014HiddenAchievementConcurrencyTest {
             + "title_id TEXT NOT NULL,"
             + "source_quest TEXT NOT NULL,"
             + "UNIQUE(character_id, title_id))");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE inventory_tab_map("
             + "code TEXT PRIMARY KEY,"
             + "tab_value INTEGER NOT NULL,"
             + "scope TEXT NOT NULL)");
-    exec(db, "INSERT INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ROLE')");
-    exec(
+    SqliteFixture.executeSql(db, "INSERT INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ROLE')");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE ItemInfo("
             + "row_id INTEGER PRIMARY KEY,"
@@ -108,12 +102,12 @@ public final class L014HiddenAchievementConcurrencyTest {
             + "MaxPossessionLimit INTEGER NOT NULL,"
             + "Grade TEXT NOT NULL,"
             + "EquipInfo_MaxDurability REAL NOT NULL)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO ItemInfo VALUES(9001, '"
             + TEST_REWARD_BOX
             + "', 'CONSUME', 1, 99, 'RARE', 0.0)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE character_inventory("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -403,7 +397,7 @@ public final class L014HiddenAchievementConcurrencyTest {
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       // 容量仅 1 格并预先占满
       seedMinimalSchema(db, 1);
-      exec(
+      SqliteFixture.executeSql(
           db,
           "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
               + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
@@ -423,7 +417,7 @@ public final class L014HiddenAchievementConcurrencyTest {
           "full bag rollback must leave ledger and character_quest_title completely clean");
 
       // 清理背包后重试应成功入包并出帧
-      exec(db, "DELETE FROM character_inventory WHERE character_id=1001");
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1001");
       EvaluationOutcome retryOutcome = evaluator.onAuthoritativeStageClear(db, clear);
       check(retryOutcome.committed() && !retryOutcome.inventoryFullRollback(), "retry after freeing bag must succeed");
       check(retryOutcome.postCommitFrames().size() == 2, "retry must emit 0xE4FA and 0x297C");

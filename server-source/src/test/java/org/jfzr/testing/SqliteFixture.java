@@ -1,6 +1,6 @@
 // 【职责】为领域回归执行建表或准备语句，并从其隔离库读取单个值。
 // 【入口与输出】角色、装备、宠物等测试传入隔离库与现有固定 SQL；不接收客户端数据。
-// 【不变量】每条语句独立打开连接；方法名标明无行时的值，有行时按 JDBC 原样读取。
+// 【不变量】单条方法按调用打开连接；批量建立即用的同一连接并保留逐句提交；方法名标明无行时的值，有行时按 JDBC 原样读取。
 // 【复核】如需覆盖多条语句的同一事务，应直接使用该用例的事务，而非本方法。
 package org.jfzr.testing;
 
@@ -20,6 +20,15 @@ public final class SqliteFixture {
     try (var connection = database.open();
         var statement = connection.createStatement()) {
       statement.execute(sql);
+    }
+  }
+
+  /** Share one connection across setup statements; each keeps the existing autocommit boundary. */
+  public static void executeSqlBatch(Database database, String... statements) throws SQLException {
+    try (var connection = database.open(); var statement = connection.createStatement()) {
+      for (String sql : statements) {
+        statement.execute(sql);
+      }
     }
   }
 

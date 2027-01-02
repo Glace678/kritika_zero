@@ -5,6 +5,7 @@
 
 package org.jfzr.economy;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -82,7 +83,7 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
       initTradeSchema(db);
       long origUid = 6001L;
       long origRow = seedFullItem(db, 1L, 0, origUid);
-      exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,"
+      SqliteFixture.executeSql(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,"
           + "updated_at) VALUES(2," + origUid + ",'BobExistingBlade',1700001099)");
       var trade = new TradeTransactionService(db, Clock.systemUTC(), 0L);
       var sess = trade.beginOpenTrade(1L, 2L, "Bob");
@@ -263,39 +264,39 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
   private static long seedFullItem(Database db, long ownerId, int slot, long uid) throws Exception {
     long rowId = insertPlainItem(db, ownerId, slot, uid);
     check(rowId != uid, "seedFullItem requires item_serial != rowId");
-    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
         + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,"
         + "applied_at) VALUES(" + ownerId + "," + rowId
         + ",0,'ENCH_ATK_7','SCROLL_ATK_7','RARE','ATK','PLUS',42.5,0.125,77,1700000123)");
-    exec(db, "INSERT INTO p3_dye(instance,channel,color) VALUES(" + rowId + ",0,1122867),("
+    SqliteFixture.executeSql(db, "INSERT INTO p3_dye(instance,channel,color) VALUES(" + rowId + ",0,1122867),("
         + rowId + ",2,11189196)");
-    exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
+    SqliteFixture.executeSql(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
         + "VALUES(" + rowId + ",'BASE','ATK',125.5,'BASE_ROLL'),"
         + "(" + rowId + ",'STATUS','CRIT_RATE',8.25,'IDENTIFY')");
-    exec(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
         + "primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,"
         + "updated_at) VALUES(" + ownerId + "," + rowId
         + ",2,'SHAPE_CIRCLE','SHAPE_STAR','JEWEL_ATK_5','JEWEL_CRIT_4',1700001001)");
-    exec(db, "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
+    SqliteFixture.executeSql(db, "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
         + "VALUES(" + ownerId + "," + rowId + ",3,1700001002)");
-    exec(db, "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,"
         + "attempt_count,updated_at) VALUES(" + ownerId + "," + rowId + ",0,1,5,1700001003),("
         + ownerId + "," + rowId + ",1,0,2,1700001004)");
-    exec(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
         + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) VALUES("
         + ownerId + "," + rowId + ",'BASE_ATK_TIER1',210.75,4,2,1700099999000,1700001005)");
-    exec(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
         + "event_option_id,reforge_count,updated_at) VALUES("
         + ownerId + "," + rowId + ",0,'EVT_OPT_CRIT_DMG',3,1700001006),("
         + ownerId + "," + rowId + ",1,'EVT_OPT_ATK_SPEED',5,1700001007)");
-    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,"
+    SqliteFixture.executeSql(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,"
         + "updated_at) VALUES(" + ownerId + "," + uid + ",'Starbreaker',1700001008)");
     return rowId;
   }
 
   private static long insertPlainItem(Database db, long ownerId, int slot, long uid)
       throws Exception {
-    exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+    SqliteFixture.executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
         + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
         + "enhance_level,option_choice) VALUES(" + ownerId + "," + (500 + slot) + "," + slot + ","
         + uid + ",0,'Equip_Blade_01',10,'RARE',96.0,1,0,0,9,'CRIT+9')");
@@ -375,12 +376,6 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
         Statement st = conn.createStatement();
         var rs = st.executeQuery(sql)) {
       return rs.next() ? rs.getLong(1) : -1L;
-    }
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 

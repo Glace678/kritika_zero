@@ -1,5 +1,6 @@
 package org.jfzr.expansion;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -149,7 +150,7 @@ public final class L009MentorBreakProtocolTest {
     check(decodeBreakAgreeResult(selfReplies.get(0)) == 1, "发起人自同意被拒绝");
     check(pushes.isEmpty(), "发起人自同意拒绝时零推送");
     check(
-        scalarLong(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId) == 202L,
+        SqliteFixture.longOrZero(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId) == 202L,
         "自同意失败后 break_requester_id 保持不变");
 
     // 3. 事务失败校验：第三方越权 -> 拒绝且零推送
@@ -179,7 +180,7 @@ public final class L009MentorBreakProtocolTest {
     check(decodeBreakAgreeResult(denyReplies.get(0)) == 0, "0x394F 拒绝和平解约成功");
     check(
         "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", bindingId))
-            && scalarLong(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId) == 0L,
+            && SqliteFixture.longOrZero(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId) == 0L,
         "拒绝后绑定保持 ACTIVE 且待审字段已清空");
     check(
         hasPush(pushes, 202, L009MentorSnapshotEncoder.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED)
@@ -456,17 +457,6 @@ public final class L009MentorBreakProtocolTest {
       try (ResultSet rs = ps.getGeneratedKeys()) {
         check(rs.next(), "插入 ACTIVE 师徒绑定返回自增 ID");
         return rs.getLong(1);
-      }
-    }
-  }
-
-  private static long scalarLong(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
       }
     }
   }

@@ -3,11 +3,11 @@
 // 【线程模型与不变量】严禁触碰正式存档；每次运行使用独立临时 SQLite 目录并在退出前清理。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增校验规则或边界用例时在此补充断言，不吞异常。
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Comparator;
 import java.util.List;
@@ -141,7 +141,7 @@ public final class AchievementValidationAndSchemaInitRegression {
         () -> AchievementAndPetitionService.recordProgress(db, ghostId, "ACH_ITEM_ONLY", 2),
         "ghost character recordProgress rejected");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_achievement_progress WHERE character_id=?", ghostId) == 0,
+        SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM p12_achievement_progress WHERE character_id=?", ghostId) == 0,
         "ghost character wrote zero progress rows");
 
     try (Connection conn = db.open();
@@ -163,25 +163,25 @@ public final class AchievementValidationAndSchemaInitRegression {
     check(!AchievementAndPetitionService.claimReward(db, ghostId, "ACH_GOLD_ONLY"), "ghost gold claim rejected");
     check(!AchievementAndPetitionService.claimReward(db, ghostId, "ACH_HONOR_ONLY"), "ghost honor claim rejected");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_achievement_progress WHERE character_id=? AND claimed=1", ghostId) == 0,
+        SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM p12_achievement_progress WHERE character_id=? AND claimed=1", ghostId) == 0,
         "ghost character claimed flag stayed 0");
     check(
-        scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_goods'") == 0
-            || scalar(db, "SELECT COUNT(*) FROM p9_goods WHERE owner=?", ghostId) == 0,
+        SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_goods'") == 0
+            || SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM p9_goods WHERE owner=?", ghostId) == 0,
         "ghost character received zero p9_goods rows");
 
     long heroId = 101L;
-    long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=?", heroId);
+    long goldBefore = SqliteFixture.longOrZero(db, "SELECT gold FROM game_character WHERE id=?", heroId);
 
     AchievementView itemView = AchievementAndPetitionService.recordProgress(db, heroId, "ACH_ITEM_ONLY", 2);
     check(itemView.completed() && !itemView.claimed(), "real character completed pure-item achievement");
     check(AchievementAndPetitionService.claimReward(db, heroId, "ACH_ITEM_ONLY"), "real character claimed pure-item");
     check(!AchievementAndPetitionService.claimReward(db, heroId, "ACH_ITEM_ONLY"), "pure-item cannot double-claim");
     check(
-        scalar(db, "SELECT n FROM p9_goods WHERE owner=? AND item='P9_PureItem'", heroId) == 3,
+        SqliteFixture.longOrZero(db, "SELECT n FROM p9_goods WHERE owner=? AND item='P9_PureItem'", heroId) == 3,
         "real character received pure-item goods");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=?", heroId) == goldBefore,
+        SqliteFixture.longOrZero(db, "SELECT gold FROM game_character WHERE id=?", heroId) == goldBefore,
         "pure-item claim did not alter gold");
 
     AchievementView goldView = AchievementAndPetitionService.recordProgress(db, heroId, "ACH_GOLD_ONLY", 1);
@@ -189,7 +189,7 @@ public final class AchievementValidationAndSchemaInitRegression {
     check(AchievementAndPetitionService.claimReward(db, heroId, "ACH_GOLD_ONLY"), "real character claimed gold");
     check(!AchievementAndPetitionService.claimReward(db, heroId, "ACH_GOLD_ONLY"), "gold cannot double-claim");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=?", heroId) == goldBefore + 1500L,
+        SqliteFixture.longOrZero(db, "SELECT gold FROM game_character WHERE id=?", heroId) == goldBefore + 1500L,
         "real character received gold reward");
 
     AchievementView honorView = AchievementAndPetitionService.recordProgress(db, heroId, "ACH_HONOR_ONLY", 1);
@@ -221,18 +221,6 @@ public final class AchievementValidationAndSchemaInitRegression {
         check(petitionsDuringWriteLock.isEmpty(), "listPetitions readable under active write lock");
         check(elapsedMs < 2000L, "read-only paths did not block on SQLite write lock: " + elapsedMs + "ms");
         lockTx.rollback();
-      }
-    }
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
       }
     }
   }

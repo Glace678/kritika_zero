@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试数据，不访问真实存档或静态库。
 package org.jfzr.data.dao;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -208,7 +209,7 @@ public final class MonsterDropConditionRegression {
         "<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"" + stageLevel
             + "\"/><DropItemWhenDie value=\"true\"/><ItemDropInfo>"
             + "<DropByType value=\"BY_RULE\"/></ItemDropInfo></item>";
-    exec(db,
+    SqliteFixture.executeSqlBatch(db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)",
         "INSERT INTO game_character VALUES(11, 100)",
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER,"
@@ -258,15 +259,7 @@ public final class MonsterDropConditionRegression {
             + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
     if (!catXml.isBlank()) {
       String catId = catXml.contains("CatEmpty") ? "CatEmpty" : "CatTrim";
-      exec(db, "INSERT INTO monster_loot_category VALUES('" + catId + "','" + catXml + "')");
-    }
-  }
-
-  private static void exec(Database db, String... statements) throws Exception {
-    try (var conn = db.open(); var stmt = conn.createStatement()) {
-      for (String sql : statements) {
-        stmt.execute(sql);
-      }
+      SqliteFixture.executeSqlBatch(db, "INSERT INTO monster_loot_category VALUES('" + catId + "','" + catXml + "')");
     }
   }
 

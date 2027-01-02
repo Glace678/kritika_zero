@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行前先执行 python3 server-source/build.py；新增分支须同步补充正反例。
 package org.jfzr.expansion;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -51,7 +52,7 @@ public final class L012DisassembleConcurrencyTest {
 
   private static void testInv06PreservesUpgradedUnequippedBaseCard(Database db, String root)
       throws Exception {
-    execSql(
+    SqliteFixture.executeSql(
         db,
         "INSERT OR REPLACE INTO account_login_card"
             + "(account_id,card_id,count,level,win_count,draw_count,lose_count)"
@@ -85,7 +86,7 @@ public final class L012DisassembleConcurrencyTest {
 
   private static void testDisassembleExcessAndEquippedGuard(Database db, String root)
       throws Exception {
-    execSql(
+    SqliteFixture.executeSql(
         db,
         "INSERT OR REPLACE INTO account_login_card"
             + "(account_id,card_id,count,level,win_count,draw_count,lose_count)"
@@ -149,7 +150,7 @@ public final class L012DisassembleConcurrencyTest {
         "reject out-of-bounds gradeIndex");
     check(readPoints(db, 101L) == pointsBefore, "invalid inputs must not change points");
 
-    execSql(
+    SqliteFixture.executeSql(
         db,
         "INSERT OR REPLACE INTO account_login_card(account_id,card_id,count,level,win_count)"
             + " VALUES(1,'Card_Batch_A',4,1,7),(1,'Card_Batch_B',1,2,9)");
@@ -171,11 +172,11 @@ public final class L012DisassembleConcurrencyTest {
   }
 
   private static void testAtomicRollbackOnPointsFailure(Database db, String root) throws Exception {
-    execSql(
+    SqliteFixture.executeSql(
         db,
         "INSERT OR REPLACE INTO account_login_card(account_id,card_id,count,level)"
             + " VALUES(1,'Card_Rollback',3,0)");
-    execSql(
+    SqliteFixture.executeSql(
         db,
         "CREATE TRIGGER abort_l012_points BEFORE UPDATE ON p9_traits"
             + " BEGIN SELECT RAISE(ABORT,'simulated points failure'); END");
@@ -185,7 +186,7 @@ public final class L012DisassembleConcurrencyTest {
               L012CardDisassembleGuard.disassembleCard(db, 101L, 1L, "Card_Rollback", 1, root),
           "points failure must roll back card deduction");
     } finally {
-      execSql(db, "DROP TRIGGER IF EXISTS abort_l012_points");
+      SqliteFixture.executeSql(db, "DROP TRIGGER IF EXISTS abort_l012_points");
     }
     check(
         scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Rollback'")
@@ -218,7 +219,7 @@ public final class L012DisassembleConcurrencyTest {
     int upgradeWins = 0;
     int disassembleWins = 0;
     for (int round = 0; round < rounds; round++) {
-      execSql(
+      SqliteFixture.executeSql(
           db,
           "INSERT OR REPLACE INTO account_login_card"
               + "(account_id,card_id,count,level,win_count,draw_count,lose_count)"
@@ -338,23 +339,23 @@ public final class L012DisassembleConcurrencyTest {
   }
 
   private static void seedSchema(Database db) throws Exception {
-    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    SqliteFixture.executeSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
             + " gold INTEGER NOT NULL DEFAULT 50000)");
-    execSql(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL,"
             + " count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0,"
             + " win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0,"
             + " lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
-    execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    SqliteFixture.executeSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account VALUES (1,'alice')");
-    execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
-    execSql(
+    SqliteFixture.executeSql(db, "INSERT INTO account VALUES (1,'alice')");
+    SqliteFixture.executeSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO RandomCardInfo VALUES"
             + " ('Card_Inv06','HIGH'),"
@@ -380,13 +381,6 @@ public final class L012DisassembleConcurrencyTest {
         var rs = st.executeQuery(sql)) {
       check(rs.next(), "missing row for " + sql);
       return rs.getLong(1);
-    }
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 

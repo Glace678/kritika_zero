@@ -5,12 +5,11 @@
 
 package org.jfzr.feature;
 
+import org.jfzr.testing.SqliteFixture;
 import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -37,13 +36,6 @@ public final class Phase9AuctionDisabledRegression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static Packet signed(int opcode, byte[] payload) {
@@ -157,22 +149,22 @@ public final class Phase9AuctionDisabledRegression {
     db.applySchema();
     Phase9Endgame.install(db);
     Phase9Auction.installSchema(db);
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO account(id,login,password_hash) VALUES (1,'seller',''),(2,'buyer','')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
             + "(1,1,0,'SellerOne',1,70,1000),(2,2,0,'BuyerOne',2,70,5000)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
             + "tab_value INTEGER PRIMARY KEY, code TEXT, scope TEXT DEFAULT 'SHARED')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT OR IGNORE INTO inventory_tab_map(tab_value,code,scope) VALUES "
             + "(3,'MATERIAL_TAB','SHARED')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory ("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
@@ -183,7 +175,7 @@ public final class Phase9AuctionDisabledRegression {
             + " stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
             + " enhance_level INTEGER NOT NULL DEFAULT 0,"
             + " tab INTEGER NOT NULL DEFAULT 3, option_choice TEXT, expire_time TEXT)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
             + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, MarketCategory TEXT,"
@@ -191,14 +183,14 @@ public final class Phase9AuctionDisabledRegression {
             + " InventoryTab TEXT DEFAULT 'MATERIAL_TAB',"
             + " MaxStackCount INTEGER DEFAULT 99, MaxPossessionLimit INTEGER DEFAULT 0,"
             + " EquipInfo_MaxDurability REAL DEFAULT 100)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO ItemInfo(row_id,Id,MarketCategory,ItemLevel,Grade,BindType,InventoryTab) VALUES "
             + "(1,'mat_ore','Material',10,'LOW','NONE','MATERIAL_TAB'),"
             + "(2,'mat_gem','Material',20,'RARE','NONE','MATERIAL_TAB'),"
             + "(3,'bot_herb','Material',10,'LOW','NONE','MATERIAL_TAB'),"
             + "(4,'gear_blade','Weapon',70,'RARE','NONE','EQUIP_TAB')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory ("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
@@ -207,13 +199,13 @@ public final class Phase9AuctionDisabledRegression {
             + "grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1,"
             + "equipped INTEGER DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0,"
             + "option_choice TEXT, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,"
             + "item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
             + "(1,100,0,9001,'bot_herb',3,'LOW',100.0,4,0,3,0,NULL)");
     long expires = FIXED_EPOCH_SEC + 3600L;
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
             + "(1,1,'mat_ore',5,100,"
@@ -221,7 +213,7 @@ public final class Phase9AuctionDisabledRegression {
             + "),(2,1,'mat_gem',3,250,"
             + expires
             + ")");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO auction_listings(seller_id,item_uid,origin_uid,item_id,item_row_id,category,"
             + "grade,durability,item_level,stack_count,enhance_level,option_choice,tab,origin_slot,"
@@ -229,7 +221,7 @@ public final class Phase9AuctionDisabledRegression {
             + "(1,88001,88001,'gear_blade',4,'Weapon','RARE',95.0,70,1,10,'AttackPower',0,0,"
             + "5000,0,0,0,500," + FIXED_EPOCH_SEC + "," + expires + ",'ACTIVE')");
     long epoch = FIXED_EPOCH_SEC / 1800L;
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO p9_market(oid,epoch,item,price,stock) VALUES "
             + "(101,"

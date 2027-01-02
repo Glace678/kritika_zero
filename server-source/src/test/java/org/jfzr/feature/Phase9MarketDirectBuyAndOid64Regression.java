@@ -4,12 +4,12 @@
 // 【修改后的验证入口】运行 python3 server-source/build.py 并执行 org.jfzr.feature.Phase9MarketDirectBuyAndOid64Regression。
 package org.jfzr.feature;
 
+import org.jfzr.testing.SqliteFixture;
 import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -40,13 +40,6 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static Packet signed(int opcode, byte[] payload) {
@@ -85,32 +78,32 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
       AuctionListingStore.ensureSchema(conn);
       MailService.ensureSchema(conn);
     }
-    exec(db, "INSERT INTO account(id,login,password_hash) VALUES (1,'seller',''),(2,'buyer','')");
-    exec(
+    SqliteFixture.executeSql(db, "INSERT INTO account(id,login,password_hash) VALUES (1,'seller',''),(2,'buyer','')");
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
             + "(1,1,0,'SellerOne',1,70,5000),(2,2,0,'BuyerOne',2,70,5000)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
             + "tab_value INTEGER PRIMARY KEY, code TEXT, scope TEXT DEFAULT 'ROLE')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT OR IGNORE INTO inventory_tab_map(tab_value,code,scope) VALUES "
             + "(0,'EQUIPMENT_TAB','ROLE'),(3,'MATERIAL_TAB','ROLE'),(4,'AVATAR_TAB','ROLE')");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory_expansion ("
             + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo ("
             + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO InventoryExtendLevelInfo(src_file,ExpandLevel,SlotSize,CashInventoryNumber) "
             + "VALUES ('GeneralInfo_CN.xml',1,2,0)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory ("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
@@ -121,7 +114,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
             + " stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
             + " tab INTEGER NOT NULL DEFAULT 3, enhance_level INTEGER DEFAULT 0,"
             + " option_choice TEXT, expire_time TEXT)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
             + "row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, BindType TEXT DEFAULT 'NONE',"
@@ -129,14 +122,14 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
             + " ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'MIDDLE',"
             + " MaxStackCount INTEGER DEFAULT 10, MaxPossessionLimit INTEGER DEFAULT 0,"
             + " EquipInfo_MaxDurability REAL DEFAULT 100)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO ItemInfo(Id,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) VALUES "
             + "('Material_Ore','MATERIAL_TAB','050200',10,'MIDDLE',10),"
             + "('Material_Blocker','MATERIAL_TAB','050200',10,'MIDDLE',1),"
             + "('Avatar_Coat','AVATAR_TAB','060100',20,'RARE',1)");
     long expires = FIXED_EPOCH_SEC + 3600L;
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO auction_listings("
             + "listing_id,seller_id,item_uid,origin_uid,item_id,item_row_id,category,grade,"
@@ -218,7 +211,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(buyer.count("Material_Ore") == 0L, "0x3356 does not write p9_goods");
 
     // Fill buyer MATERIAL_TAB capacity (2 slots: slot 0 already has 2 Material_Ore; occupy slot 1 with blocker)
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) "
             + "VALUES (2,1,1,777,'Material_Blocker',2,1,0,3)");
@@ -274,7 +267,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
   private static void verifyNonStockTradeInner(
       Database db, Phase9Endgame seller, Phase9Endgame buyer) throws Exception {
     long expires = FIXED_EPOCH_SEC + 3600L;
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
             + "(55,1,'Material_Ore',15,100," + expires + "),"
@@ -325,7 +318,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(buyer.count("Material_Ore") == 0L, "non-stock 0x3356 does not write p9_goods");
 
     // Seller fills both MATERIAL_TAB slots -> cancel 0x9E6C falls back safely to mail without p9_goods
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) "
             + "VALUES (1,0,0,801,'Material_Blocker',2,1,0,3),(1,1,1,802,'Material_Blocker',2,1,0,3)");
@@ -346,7 +339,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
         "non-stock 0x9E6C full-bag delivers 3 Material_Ore to seller mail");
 
     // Free one slot for seller -> cancel 0x9E6C (-56L, qty 4) succeeds directly into inventory
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND slot_index=1");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND slot_index=1");
     Packet rCancelOk =
         Phase9GameplayRouter.dispatch(seller, wirePacket(0x9E6C, -56L), null, 1, 9L);
     check(

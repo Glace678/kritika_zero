@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成 SDB 结构与数据，不依赖真实存档或外部静态库。
 package org.jfzr.data.dao;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -46,7 +47,7 @@ public final class MonsterEquipmentPoolSafetyRegression {
           + "</DropInfos></Specific>"
           + "</SurelyDropInfo>"
           + "</item>";
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "INSERT INTO ItemInfo(row_id,Id,src_file,Grade,InventoryTab,EquipInfo_EquipPart,"
               + "ItemLevel,NoDropFromNpc,EquipInfo_IsTemplateItem,StatusCondition_key)"
               + " VALUES(1,'BossExclusiveToken','Item/Etc.xml','RARE','ETC_TAB','',10,'false','false','')",
@@ -93,7 +94,7 @@ public final class MonsterEquipmentPoolSafetyRegression {
           + "</Equipable>"
           + "</SurelyDropInfo>"
           + "</item>";
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "INSERT INTO ItemInfo(row_id,Id,src_file,Grade,InventoryTab,EquipInfo_EquipPart,"
               + "ItemLevel,NoDropFromNpc,EquipInfo_IsTemplateItem,StatusCondition_key) VALUES"
               + "(10,'BlankPurpleTemplate','Item/Equipment_Random.xml','EPIC','EQUIPMENT_TAB','WEAPON',50,'false','true',''),"
@@ -147,7 +148,7 @@ public final class MonsterEquipmentPoolSafetyRegression {
           + "</Equipable>"
           + "</SurelyDropInfo>"
           + "</item>";
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "INSERT INTO ItemInfo(row_id,Id,src_file,Grade,InventoryTab,EquipInfo_EquipPart,"
               + "ItemLevel,NoDropFromNpc,EquipInfo_IsTemplateItem,StatusCondition_key) VALUES"
               + "(20,'HighTierWeapon','Item/Equipment_Random.xml','LEGENDARY','EQUIPMENT_TAB','WEAPON',70,'false','true','')",
@@ -177,7 +178,7 @@ public final class MonsterEquipmentPoolSafetyRegression {
               + weapon.item().status().get("Defence"));
 
       // 再测试完全无因子时单条跳过，同事务金币仍保留
-      exec(db, "DELETE FROM equipment_level_status");
+      SqliteFixture.executeSqlBatch(db, "DELETE FROM equipment_level_status");
       List<MonsterLootDao.Ground> skippedDrops =
           dao.death(11L, "run-missing-factor", "StBoss", "NORMAL", "sec1", 802, "BossNpc", 0f, 0f, 0f);
       check(skippedDrops.size() == 1 && "Gold".equals(skippedDrops.get(0).item().id()),
@@ -215,7 +216,7 @@ public final class MonsterEquipmentPoolSafetyRegression {
           + "</DropInfos></Specific>"
           + "</SurelyDropInfo>"
           + "</item>";
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "INSERT INTO ItemInfo(row_id,Id,src_file,Grade,InventoryTab,EquipInfo_EquipPart,"
               + "ItemLevel,NoDropFromNpc,EquipInfo_IsTemplateItem,StatusCondition_key) VALUES"
               + "(30,'ValidPotion','Item/Etc.xml','HIGH','ETC_TAB','',10,'false','false','')",
@@ -244,7 +245,7 @@ public final class MonsterEquipmentPoolSafetyRegression {
   private static void seedBaseSchema(Database db) throws Exception {
     String npcXml = "<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"60\"/>"
         + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"BY_RULE\"/></ItemDropInfo></item>";
-    exec(db,
+    SqliteFixture.executeSqlBatch(db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)",
         "INSERT INTO game_character VALUES(11, 100)",
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,Grade TEXT,"
@@ -291,14 +292,6 @@ public final class MonsterEquipmentPoolSafetyRegression {
         "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
             + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
             + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
-  }
-
-  private static void exec(Database db, String... statements) throws Exception {
-    try (var conn = db.open(); var stmt = conn.createStatement()) {
-      for (String sql : statements) {
-        stmt.execute(sql);
-      }
-    }
   }
 
   private static long scalar(Database db, String sql) throws Exception {

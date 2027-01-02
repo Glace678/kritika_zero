@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试数据，不访问真实存档或静态库。
 package org.jfzr.data.dao;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -39,7 +40,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
             + "</Items></ItemDropInfo></item>";
     try (var db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
-      exec(
+      SqliteFixture.executeSqlBatch(
           db,
           "INSERT INTO ItemInfo VALUES(1,'BossRelic',10,0,'EPIC','BAG',100)",
           "INSERT INTO Npc VALUES(1,'BaseBoss','Demon','false','AI_Boss','5')",
@@ -77,7 +78,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
             + "</Items></ItemDropInfo></item>";
     try (var db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
-      exec(
+      SqliteFixture.executeSqlBatch(
           db,
           "INSERT INTO ItemInfo VALUES(1,'FallbackGem',10,0,'HIGH','BAG',100)",
           "INSERT INTO Npc VALUES(1,'CycleA','Demon','false','AI_Boss','3')",
@@ -104,7 +105,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
             + "<CategoryDropInfoIds value=\"CatFixedGold\"/></ItemDropInfo></item>";
     try (var db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
-      exec(
+      SqliteFixture.executeSqlBatch(
           db,
           "INSERT INTO Npc VALUES(1,'GoldMob','Goblin','false','AI_Normal','1')",
           "INSERT INTO monster_loot_npc_definition VALUES('GoldMob','" + mobXml + "')",
@@ -135,7 +136,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
             + "<CategoryDropInfoIds value=\"CatLegacyGold\"/></ItemDropInfo></item>";
     try (var db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
-      exec(
+      SqliteFixture.executeSqlBatch(
           db,
           "INSERT INTO Npc VALUES(1,'LegacyMob','Goblin','false','AI_Normal','1')",
           "INSERT INTO monster_loot_npc_definition VALUES('LegacyMob','" + mobXml + "')",
@@ -162,7 +163,7 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
   }
 
   private static void seedBaseSchema(Database db) throws Exception {
-    exec(
+    SqliteFixture.executeSqlBatch(
         db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)",
         "INSERT INTO game_character VALUES(11, 100)",
@@ -197,14 +198,6 @@ public final class MonsterNamedNpcAndSdbGoldRegression {
         "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
             + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
             + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
-  }
-
-  private static void exec(Database db, String... statements) throws Exception {
-    try (var conn = db.open(); var stmt = conn.createStatement()) {
-      for (String sql : statements) {
-        stmt.execute(sql);
-      }
-    }
   }
 
   private static void check(boolean condition, String message) {

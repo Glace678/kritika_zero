@@ -5,6 +5,7 @@
 
 package org.jfzr.economy;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -78,7 +79,7 @@ public final class TradeFullBagMailUidCollisionRegression {
       return;
     }
     if ("expire".equals(mode)) {
-      exec(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
+      SqliteFixture.executeSql(db, "UPDATE trade_sessions SET updated_at=100 WHERE trade_id='" + tradeId + "'");
       var report = TradeTransactionService.expireStaleSessions(db, 1000L, 60L, 300L);
       check(report.sessionsRolledBack() == 1 && report.itemsReturned() == 1,
           "expire: stale session rolled back with 1 item");
@@ -129,13 +130,13 @@ public final class TradeFullBagMailUidCollisionRegression {
         .filter(id -> id != existingMailId)
         .findFirst()
         .orElseThrow();
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=0");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=0");
     mail.claimDetailed(1L, existingMailId);
     check(
         scalar(db, "SELECT enhance_level FROM character_inventory WHERE character_id=1 AND item_serial=7001") == 5L,
         mode + ": original mail claimed intact");
 
-    exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=1");
+    SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=1");
     mail.claimDetailed(1L, refundMailId);
     long restoredEnhance =
         scalar(
@@ -171,7 +172,7 @@ public final class TradeFullBagMailUidCollisionRegression {
           "no-collision full-bag mail attachment preserved item_uid=7002");
 
       // 2. Non-full-bag refund with NO inventory collision keeps original UID=7003.
-      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0");
+      SqliteFixture.executeSql(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=0");
       seedEquip(db, 1L, 0, 7003L, 4);
       var s2 = trade.beginOpenTrade(1L, 2L, "Bob");
       trade.putItem(1L, s2.tradeId(), 0, 0, 1, 7003L);
@@ -209,7 +210,7 @@ public final class TradeFullBagMailUidCollisionRegression {
 
   private static void seedEquip(Database db, long ownerId, int slot, long uid, int enhance)
       throws Exception {
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
@@ -224,12 +225,6 @@ public final class TradeFullBagMailUidCollisionRegression {
           + " AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
         seedEquip(db, ownerId, slot, serialBase + slot, 0);
       }
-    }
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 

@@ -5,13 +5,12 @@
 
 package org.jfzr.economy.zenith;
 
+import org.jfzr.testing.SqliteFixture;
 import static org.jfzr.testing.SqliteFixture.longOrZero;
 import static org.jfzr.testing.SqliteFixture.textOrEmpty;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,12 +46,6 @@ public final class CashExchangeExpiryIsolationRegression {
     s.playerSerial(charId * 10);
     s.account(name);
     return s;
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static Map<String, Object> dispatch(Database db, Session actor, int opcode, byte[] body) {
@@ -95,12 +88,12 @@ public final class CashExchangeExpiryIsolationRegression {
   }
 
   private static void seedSchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+    SqliteFixture.executeSql(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
         + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+    SqliteFixture.executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
         + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
         + " delete_at TEXT, updated_at TEXT)");
-    exec(db, "CREATE TABLE track2_mail("
+    SqliteFixture.executeSql(db, "CREATE TABLE track2_mail("
         + " id INTEGER PRIMARY KEY AUTOINCREMENT,"
         + " owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
         + " milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,"
@@ -108,13 +101,13 @@ public final class CashExchangeExpiryIsolationRegression {
         + " item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),"
         + " is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,"
         + " deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
-    exec(db, "CREATE TABLE p4_mail_delivery("
+    SqliteFixture.executeSql(db, "CREATE TABLE p4_mail_delivery("
         + " owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
         + " mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
-    exec(db, "INSERT INTO account VALUES"
+    SqliteFixture.executeSql(db, "INSERT INTO account VALUES"
         + "(1,'BadSeller',0,0),(2,'NormalSeller',0,0),(3,'FullWalletSeller',0,0),"
         + "(4,'OrphanSeller',0,0),(5,'Buyer',0,0)");
-    exec(db, "INSERT INTO game_character VALUES"
+    SqliteFixture.executeSql(db, "INSERT INTO game_character VALUES"
         + "(201,1,'BadSeller',50000,500,NULL,'now'),"
         + "(202,2,'NormalSeller',50000,500,NULL,'now'),"
         + "(203,3,'FullWalletSeller'," + NEAR_CAP_GOLD + ",500,NULL,'now'),"
@@ -140,11 +133,11 @@ public final class CashExchangeExpiryIsolationRegression {
     long orphanId = orphanOrder.primaryId();
 
     // Refill full-wallet seller to near cap so 1000 gold refund must take MailService fallback.
-    exec(db, "UPDATE game_character SET gold=" + NEAR_CAP_GOLD + " WHERE id=203");
+    SqliteFixture.executeSql(db, "UPDATE game_character SET gold=" + NEAR_CAP_GOLD + " WHERE id=203");
     // Delete orphan seller so expiry must take CashEscrow.forfeitOrphan path.
-    exec(db, "DELETE FROM game_character WHERE id=204");
+    SqliteFixture.executeSql(db, "DELETE FROM game_character WHERE id=204");
     // Poison badOrder with a trigger that causes runAtomic to throw IllegalStateException.
-    exec(db, "CREATE TRIGGER poison_bad_cash_order BEFORE UPDATE ON p12_cash_exchange_order"
+    SqliteFixture.executeSql(db, "CREATE TRIGGER poison_bad_cash_order BEFORE UPDATE ON p12_cash_exchange_order"
         + " WHEN NEW.order_id = " + badId + " AND NEW.status = 'EXPIRED'"
         + " BEGIN SELECT RAISE(ABORT, 'simulated poisoned cash exchange order'); END");
 
@@ -199,7 +192,7 @@ public final class CashExchangeExpiryIsolationRegression {
     check(buyInfoReply.containsKey("SalePrice"), "read-only buy info succeeds despite bad order");
 
     // 6. Cooldown prevents immediate retry storm, then recovers once cooldown elapses.
-    exec(db, "DROP TRIGGER poison_bad_cash_order");
+    SqliteFixture.executeSql(db, "DROP TRIGGER poison_bad_cash_order");
     check(P12EconomyService.expireCashExchangeOrders(dao, baseMs + 100L) == 0,
         "bad order skipped while inside failure cooldown window");
     check(P12EconomyService.expireCashExchangeOrders(dao, baseMs + 2_000L) == 1,
@@ -234,13 +227,13 @@ public final class CashExchangeExpiryIsolationRegression {
         "legacy bridge buy left meta LISTED");
 
     // Any write attempt against p12_cash_exchange_order during sweep must fail if candidates were not filtered.
-    exec(db, "CREATE TRIGGER forbid_terminal_order_write BEFORE UPDATE ON p12_cash_exchange_order"
+    SqliteFixture.executeSql(db, "CREATE TRIGGER forbid_terminal_order_write BEFORE UPDATE ON p12_cash_exchange_order"
         + " BEGIN SELECT RAISE(ABORT, 'unexpected write tx on terminal order'); END");
     try {
       int swept = P12EconomyService.expireCashExchangeOrders(dao, expiresAt + 60_000L);
       check(swept == 0, "terminal bridge orders excluded by candidate query without write tx");
     } finally {
-      exec(db, "DROP TRIGGER IF EXISTS forbid_terminal_order_write");
+      SqliteFixture.executeSql(db, "DROP TRIGGER IF EXISTS forbid_terminal_order_write");
     }
   }
 

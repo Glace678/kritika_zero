@@ -5,12 +5,12 @@
 
 package org.jfzr.expansion;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -96,18 +96,6 @@ public final class L009MentorBreakGuardTest {
         opcode, new PacketWriter().u64(bindingId).u8(agree ? 1 : 0).toByteArray());
   }
 
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
   private static String scalarText(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -120,24 +108,17 @@ public final class L009MentorBreakGuardTest {
     }
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static void seed(Database db) throws Exception {
     db.applySchema();
     try (Connection conn = db.open()) {
       P12FriendMentorService.ensureMentorSchema(conn);
     }
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO account(id,login,password_hash,banned) VALUES "
             + "(101,'m1_acc','',0),(102,'p1_acc','',0),(103,'m2_acc','',0),"
             + "(104,'p2_acc','',0),(105,'outsider_acc','',0)");
-    exec(
+    SqliteFixture.executeSql(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) "
             + "VALUES "
@@ -195,11 +176,11 @@ public final class L009MentorBreakGuardTest {
         "deny break handled");
     check(
         "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", bindingId))
-            && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId)
+            && SqliteFixture.longOrZero(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId)
                 == 0L,
         "deny clears pending fields and preserves ACTIVE");
     check(
-        scalar(
+        SqliteFixture.longOrZero(
                 db,
                 "SELECT deny_count FROM l009_mentor_break_deny_cooldown WHERE binding_id=? AND requester_id=?",
                 bindingId,
@@ -248,7 +229,7 @@ public final class L009MentorBreakGuardTest {
             new HashMap<>()),
         "re-negotiate succeeds after 600s deny cooldown");
     check(
-        scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId)
+        SqliteFixture.longOrZero(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", bindingId)
             == 202L,
         "re-negotiate recorded requester after cooldown");
   }
@@ -353,16 +334,16 @@ public final class L009MentorBreakGuardTest {
         "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", bindingId)),
         "binding transitioned to BROKEN");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201, 202)")
+        SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201, 202)")
             == 0L,
         "peaceful agree writes zero p12_mentor_penalty rows");
 
     long expectedUntil =
         agreeTime + L009MentorPeacefulBreakGuard.DEFAULT_PEACEFUL_UNBIND_COOLDOWN_SECONDS;
     check(
-        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=201")
+        SqliteFixture.longOrZero(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=201")
                 == expectedUntil
-            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=202")
+            && SqliteFixture.longOrZero(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=202")
                 == expectedUntil,
         "both mentor and apprentice receive 24h p12_mentor_cooldown");
 
@@ -450,7 +431,7 @@ public final class L009MentorBreakGuardTest {
             && ((Number) forceOut.get("PenaltyExpireTime")).longValue() > 0L,
         "force break returns non-zero PenaltyExpireTime");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id=204") == 1L,
+        SqliteFixture.longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id=204") == 1L,
         "force break still writes p12_mentor_penalty");
   }
 
@@ -542,8 +523,8 @@ public final class L009MentorBreakGuardTest {
       testPeacefulAgreeNoPenaltyAndCooldown(db, dao, clock, mentor1, pupil1, binding1);
       testPairMilestoneDedupeAcrossRebind(db, dao, clock, mentor2, pupil2);
       // Clear pair2 cooldown/penalty so daily-limit test can create a fresh active binding
-      exec(db, "DELETE FROM p12_mentor_cooldown WHERE character_id IN (203, 204)");
-      exec(db, "DELETE FROM p12_mentor_penalty WHERE character_id IN (203, 204)");
+      SqliteFixture.executeSql(db, "DELETE FROM p12_mentor_cooldown WHERE character_id IN (203, 204)");
+      SqliteFixture.executeSql(db, "DELETE FROM p12_mentor_penalty WHERE character_id IN (203, 204)");
       testRollbackFlagAndDailyDenyLimit(dao, clock, mentor2, pupil2);
 
       System.out.println(

@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整公会双模归一化或 5 处解析器后运行本测试及既有 3 组公会回归。
 package org.jfzr.game;
 
+import org.jfzr.testing.SqliteFixture;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -80,7 +81,7 @@ public final class GuildDualModePayloadNormalizationRegression {
         check(Long.valueOf(1L).equals(decodeReply(0x3D31, extBad).get("Result")), "0x3D31 tampered 3B rejected");
 
         // 0x5CBC: 真实 3B 尾与篡改尾负例
-        exec(db, "UPDATE guild_skill_state SET expiration_time_ms=" + (System.currentTimeMillis() - 60_000L));
+        SqliteFixture.executeSql(db, "UPDATE guild_skill_state SET expiration_time_ms=" + (System.currentTimeMillis() - 60_000L));
         dispatchP12(db, master, 0x5CBC, withBadTrailer(0x5CBC, wstr("GUILD_ATK_01")));
         check(queryInt(db, "SELECT buff_active FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'") == 1,
             "0x5CBC tampered 3B does not mutate buff_active");
@@ -105,7 +106,7 @@ public final class GuildDualModePayloadNormalizationRegression {
         Map<String, Object> ren3bDec = decodeReply(0xD288, ren3b);
         check(Long.valueOf(0L).equals(ren3bDec.get("Result")) && "Alpha3B".equals(ren3bDec.get("GuildId")),
             "0xD288 3B CRC renames guild");
-        exec(db, "UPDATE guild_rename_cooldown SET block_expiration_ms=1 WHERE guild_id=10");
+        SqliteFixture.executeSql(db, "UPDATE guild_rename_cooldown SET block_expiration_ms=1 WHERE guild_id=10");
         Packet renRaw = dispatchP12(db, master, 0xD288, wstr("AlphaRaw"));
         Map<String, Object> renRawDec = decodeReply(0xD288, renRaw);
         check(Long.valueOf(0L).equals(renRawDec.get("Result")) && "AlphaRaw".equals(renRawDec.get("GuildId")),
@@ -417,12 +418,6 @@ public final class GuildDualModePayloadNormalizationRegression {
   private static Map<String, Object> decodeReply(int c2sOpcode, Packet reply) {
     check(reply != null, "reply must not be null for 0x" + Integer.toHexString(c2sOpcode));
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(c2sOpcode), reply.body());
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static int queryInt(Database db, String sql) throws Exception {

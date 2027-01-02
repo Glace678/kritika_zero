@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试数据，不访问真实存档或静态库。
 package org.jfzr.data.dao;
 
+import org.jfzr.testing.SqliteFixture;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -516,7 +517,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         ? "INSERT INTO ItemInfo VALUES(3,'ep_1_manapotion_1','Item/Consume.xml','',1,'true','','','',999,0,'LOW','BAG',0)"
         : "INSERT INTO ItemInfo VALUES(3,'ep_1_manapotion_1','Item/Consume.xml','',1,'','','',999,0,'LOW','BAG',0)";
 
-    exec(db,
+    SqliteFixture.executeSqlBatch(db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER,level INTEGER,class_id INTEGER)",
         "INSERT INTO game_character VALUES(11, 1000, 60, 1)",
         "CREATE TABLE class_equip_category(class_type INTEGER,category TEXT)",
@@ -708,7 +709,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         : "INSERT INTO ItemInfo VALUES(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','"
             + PART + "'," + ITEM_LEVEL + ",1,0,'" + GRADE + "','BAG',100" + extraVals + ")";
 
-    exec(db,
+    SqliteFixture.executeSqlBatch(db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)",
         "INSERT INTO game_character VALUES(11, 1000)",
         itemTable,
@@ -767,18 +768,10 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
             + "value REAL NOT NULL,source TEXT NOT NULL DEFAULT 'monster-loot',"
             + "PRIMARY KEY(loot_id,status_key))");
     if (seedAttackInEquipLevel) {
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "INSERT INTO equipment_level_status VALUES(" + (ITEM_LEVEL + 5) + ",'AttackPower',"
               + BASE_ATTACK_FACTOR + ",'test'),"
               + "(" + ITEM_LEVEL + ",'AttackPower'," + AFFIX_ATTACK_FACTOR + ",'test')");
-    }
-  }
-
-  private static void exec(Database db, String... statements) throws Exception {
-    try (var conn = db.open(); var stmt = conn.createStatement()) {
-      for (String sql : statements) {
-        stmt.execute(sql);
-      }
     }
   }
 
@@ -885,7 +878,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       check(Math.abs(bagMeta.status().get("MoveSpeed") - dbMoveSpeed) < 1e-4,
           "Case E: bag MoveSpeed mismatch: " + bagMeta.status());
 
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "UPDATE character_inventory SET equipped=1,slot_index=-1 WHERE id=" + instanceId,
           "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id) VALUES(11,'MAIN_WEAPON',1," + instanceId + ")");
       var snapshot = equipDao.snapshot(11L);
@@ -983,7 +976,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
 
   private static void seedTestProtector(Database db) throws Exception {
     // 本地合约夹具，与 ReidentifyPendingConfirmRegression 的消耗品定义相同；不是原版物品清单。
-    exec(db,
+    SqliteFixture.executeSqlBatch(db,
         "INSERT INTO ItemInfo(row_id,Id,ItemLevel,UsableInfo_UseEffect,UsableInfo_TargetLimitGrade,"
             + "UsableInfo_TargetLimitItemLevel,UsableInfo_LimitLevel,MaxStackCount,Grade,InventoryTab)"
             + " VALUES(4,'Reidentify_Protect_01',1,'REIDENTIFY_PROTECT','(0,0)','(0,0)','(0,0)',99,'RARE','CONSUME_TAB')",
@@ -996,7 +989,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
     Files.createDirectories(dir);
     Path dbPath = dir.resolve("legacy_ground_status.db");
     try (var db = new Database(dbPath.toString())) {
-      exec(db,
+      SqliteFixture.executeSqlBatch(db,
           "CREATE TABLE monster_loot_import(source TEXT PRIMARY KEY)",
           "INSERT INTO monster_loot_import VALUES('enabled-cn-v1')",
           "CREATE TABLE monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT,source TEXT)",
@@ -1076,7 +1069,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         + "<LevelRange value=\"(60,60)\"/></Equipable>"
         + "<Specific><DropCount value=\"(0,0)\"/><DropInfos/></Specific></SurelyDropInfo>"
         + "<RandomDropInfo><DropCount value=\"0\"/><DropNothingProbability value=\"100\"/></RandomDropInfo></item>";
-    exec(db,
+    SqliteFixture.executeSqlBatch(db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER,level INTEGER DEFAULT 60)",
         "INSERT INTO game_character VALUES(11, 50000, 60)",
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,"
