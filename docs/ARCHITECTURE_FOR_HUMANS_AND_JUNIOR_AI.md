@@ -35,6 +35,7 @@ SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查�
 ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。
 
 ### CP029：商城时段与真实奖励投递
+组队小游戏：PartyMiniGameService 接正常入房和回合；PartyMiniGameSettlement 在同一事务按原排名与历史限额落金币、道具和结算行；PartyMiniGameSchema 原地补齐旧存档列。重复结算只读已有排名。
 宠物消耗口粮或材料后，槽同步只标记受影响的页与槽，获得数量是零，不是堆叠剩余量。整服启动用正常 cmd 同时记录 JVM 和批处理到三端口两种时钟。
 登录配置只修真实 XML 属性；CDATA、注释与处理指令内容保持原样。副本战力、结算、NPC 生命和两项掉落导入复用一个连接，按原顺序分五次独立提交；中途失败不撤销先前的成功步骤。
 比较消耗品导入候选时，必须分别核对完整静态物品、任务树与已写入的迁移回执，不按组件加速推算整服启动。
