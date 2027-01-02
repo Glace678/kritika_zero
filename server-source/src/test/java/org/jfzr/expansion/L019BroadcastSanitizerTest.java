@@ -253,12 +253,131 @@ public final class L019BroadcastSanitizerTest {
     check(decodedSystemWorld.senderVipStepType() == 0, "系统广播 SenderVipStepType 必须为 0");
   }
 
+  private static void testRedTeamForgedPrefixBypass() {
+    List<String> redTeamForgedBodies =
+        List.of(
+            "SYSTEM : click here",
+            "系统 ：停服维护",
+            "系 统：停服维护",
+            "G M: free gold",
+            "·【系 统】停服维护",
+            "![G M] free gold",
+            "【系\u034F统公告】全服发奖",
+            "系·统：停服维护",
+            "系统\u00A0：停服维护");
+    for (String forged : redTeamForgedBodies) {
+      checkThrowsIae(
+          () -> BroadcastTextSanitizer.sanitizePlayerBody(forged, 120),
+          "红队伪造前缀绕过载荷必须被拦截: " + forged);
+    }
+    check(
+        BroadcastTextSanitizer.hasForgedSystemPrefix("【系\u034F统公告】全服发奖"),
+        "hasForgedSystemPrefix 直接调用也应识别含 CGJ 的伪造前缀");
+
+    List<String> benignBodies =
+        List.of(
+            "今天一起打副本 : 缺奶妈",
+            "官方活动几点开始呀！",
+            "这把武器强化系统真好玩！",
+            "system is really smooth today!",
+            "guide me to the boss room :)",
+            "room 3 is open - come join");
+    for (String benign : benignBodies) {
+      String out = BroadcastTextSanitizer.sanitizePlayerBody(benign, 120);
+      check(benign.equals(out), "正常玩家中英文正文不应被误杀: expected=" + benign + ", got=" + out);
+    }
+    String normalizedNbsp = BroadcastTextSanitizer.sanitizePlayerBody("你好\u00A0世界\u3000加油", 120);
+    check(
+        "你好 世界 加油".equals(normalizedNbsp),
+        "正常正文中的 NBSP 与全角空格应归一化为普通空格: got=" + normalizedNbsp);
+  }
+
+  private static void testInvisibleCodePointsAndSpaceNormalization() {
+    String supplementalVs = new String(Character.toChars(0xE0100));
+    String plane1NonChar = new String(Character.toChars(0x1FFFE));
+    String plane16NonChar = new String(Character.toChars(0x10FFFF));
+    List<String> invisibleAndNonCharBodies =
+        List.of(
+            "测试\u034F文本",
+            "测试\uFE00文本",
+            "测试\uFE0F文本",
+            "测试" + supplementalVs + "文本",
+            "测试\u3164文本",
+            "测试\uFFA0文本",
+            "测试\u2800文本",
+            "测试\u115F文本",
+            "测试\u1160文本",
+            "测试\u180E文本",
+            "测试\uFDD0文本",
+            "测试\uFDEF文本",
+            "测试\uFFFE文本",
+            "测试\uFFFF文本",
+            "测试" + plane1NonChar + "文本",
+            "测试" + plane16NonChar + "文本",
+            "\u00A0\u00A0\u00A0",
+            "\u2000\u200A\u3000");
+    for (String bad : invisibleAndNonCharBodies) {
+      checkThrowsIae(
+          () -> BroadcastTextSanitizer.sanitizePlayerBody(bad, 120),
+          "玩家正文含不可见码点/非字符/纯 NBSP 必须抛错: " + bad);
+      checkThrowsIae(
+          () -> BroadcastTextSanitizer.sanitizeSystemNotice(bad, 240),
+          "GM 公告含不可见码点/非字符/纯 NBSP 必须抛错: " + bad);
+    }
+  }
+
+  private static void testSenderInvisibleSpoofingAndRawCap() {
+    List<String> spoofedInvisibleSenders =
+        List.of("系\u034F统公告", "G\u034FM", "系\u3164统", "G\uFE0FM");
+    int charId = 500;
+    for (String raw : spoofedInvisibleSenders) {
+      String sanitized = BroadcastTextSanitizer.sanitizeSenderName(raw, charId++);
+      check(
+          sanitized.startsWith("Player:"),
+          "含不可见码点的伪造发送者称谓应触发 Player: 隔离: raw=" + raw + ", got=" + sanitized);
+      check(!hasRawMarkupOrControl(sanitized), "净化后发送者名不得残留不可见码点: " + sanitized);
+    }
+
+    check(
+        "Player#601".equals(BroadcastTextSanitizer.sanitizeSenderName("\u00A0\u00A0\u00A0", 601)),
+        "纯 NBSP 角色名必须回退 Player#601");
+    check(
+        "Player#602"
+            .equals(
+                BroadcastTextSanitizer.sanitizeSenderName(
+                    "\u3164\uFFA0\u2800\u034F\uFE0F\u180E", 602)),
+        "纯不可见填充符角色名必须回退 Player#602");
+    check(
+        "SYSTEM".equals(BroadcastTextSanitizer.sanitizeSystemLabel("\u00A0\u00A0\u00A0")),
+        "纯 NBSP 系统标签必须回退 SYSTEM");
+    check(
+        "SYSTEM"
+            .equals(
+                BroadcastTextSanitizer.sanitizeSystemLabel("\u3164\uFFA0\u2800\u034F\uFE0F")),
+        "纯不可见填充符系统标签必须回退 SYSTEM");
+
+    String paddedInvisible = "\u200B".repeat(300) + "Alice";
+    check(
+        "Player#603".equals(BroadcastTextSanitizer.sanitizeSenderName(paddedInvisible, 603)),
+        "超过原始长度上限的不可见前缀角色名应受预截断保护并回退");
+    check(
+        "SYSTEM".equals(BroadcastTextSanitizer.sanitizeSystemLabel(paddedInvisible)),
+        "超过原始长度上限的不可见前缀系统标签应受预截断保护并回退");
+    String boundarySurrogate = "a".repeat(255) + "\uD83D\uDE00";
+    check(
+        "a".repeat(32).equals(BroadcastTextSanitizer.sanitizeSenderName(boundarySurrogate, 604)),
+        "原始长度预截断在代理对边界不应产生孤立代理字符");
+  }
+
   public static void main(String[] args) {
     testReservedSenderTitles();
     testPlayerBodyForgedPrefix();
     testControlCharsAndFallback();
     testRichTextEscapingAndLengthBoundary();
     testS2cFrameCodecIsolation();
+    testRedTeamForgedPrefixBypass();
+    testInvisibleCodePointsAndSpaceNormalization();
+    testSenderInvisibleSpoofingAndRawCap();
     System.out.println("PASS: L019BroadcastSanitizerTest assertions=" + passed);
   }
 }
