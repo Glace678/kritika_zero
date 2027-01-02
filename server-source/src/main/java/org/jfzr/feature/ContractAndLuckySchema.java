@@ -5,6 +5,8 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.economy.TradeModels;
@@ -20,7 +22,7 @@ final class ContractAndLuckySchema {
           + "expires_at INTEGER NOT NULL CHECK(expires_at > 0), updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id, contract_id))");
       st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_state (character_id INTEGER PRIMARY KEY,"
-          + "lucky_number INTEGER NOT NULL DEFAULT 7 CHECK(lucky_number BETWEEN 1 AND 99),"
+          + "lucky_number INTEGER NOT NULL DEFAULT 7 CHECK(lucky_number >= 1),"
           + "score INTEGER NOT NULL DEFAULT 0 CHECK(score >= 0),"
           + "draw_count INTEGER NOT NULL DEFAULT 0 CHECK(draw_count >= 0),"
           + "lantern_score INTEGER NOT NULL DEFAULT 0 CHECK(lantern_score >= 0),"
@@ -105,6 +107,7 @@ final class ContractAndLuckySchema {
           + "UNIQUE(character_id, input_code))");
     }
     ensureLuckyColumns(conn);
+    relaxLuckyNumberCheckIfNeeded(conn);
   }
 
   private static void ensureLuckyColumns(Connection conn) throws SQLException {
@@ -118,6 +121,45 @@ final class ContractAndLuckySchema {
     addColumnIfMissing(conn, "e2_lucky_affix_state", "affix_lock_mask", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(conn, "p12_lucky_config", "fix_cost_gold", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(conn, "p12_lucky_config", "daily_limit", "INTEGER NOT NULL DEFAULT 100");
+  }
+
+  private static void relaxLuckyNumberCheckIfNeeded(Connection conn) throws SQLException {
+    String tableSql = null;
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='e2_lucky_state'");
+        ResultSet rs = ps.executeQuery()) {
+      if (rs.next()) {
+        tableSql = rs.getString(1);
+      }
+    }
+    if (tableSql == null || !tableSql.contains("BETWEEN 1 AND 99")) {
+      return;
+    }
+    String cols = "character_id, lucky_number, score, draw_count, lantern_score, lantern_draws,"
+        + " affix_fixed, affix_seed, event_active, updated_at, affix_lock_mask, affix_slots,"
+        + " reroll_count, reward_reroll_count, jackpot_flags, lantern_success_counts";
+    try (Statement st = conn.createStatement()) {
+      st.execute("DROP TABLE IF EXISTS e2_lucky_state_migrated");
+      st.execute("CREATE TABLE e2_lucky_state_migrated (character_id INTEGER PRIMARY KEY,"
+          + "lucky_number INTEGER NOT NULL DEFAULT 7 CHECK(lucky_number >= 1),"
+          + "score INTEGER NOT NULL DEFAULT 0 CHECK(score >= 0),"
+          + "draw_count INTEGER NOT NULL DEFAULT 0 CHECK(draw_count >= 0),"
+          + "lantern_score INTEGER NOT NULL DEFAULT 0 CHECK(lantern_score >= 0),"
+          + "lantern_draws INTEGER NOT NULL DEFAULT 0 CHECK(lantern_draws >= 0),"
+          + "affix_fixed INTEGER NOT NULL DEFAULT 0 CHECK(affix_fixed IN (0, 1)),"
+          + "affix_seed INTEGER NOT NULL DEFAULT 0,"
+          + "event_active INTEGER NOT NULL DEFAULT 1 CHECK(event_active IN (0, 1)),"
+          + "updated_at INTEGER NOT NULL,"
+          + "affix_lock_mask INTEGER NOT NULL DEFAULT 0,"
+          + "affix_slots TEXT NOT NULL DEFAULT '',"
+          + "reroll_count INTEGER NOT NULL DEFAULT 0,"
+          + "reward_reroll_count INTEGER NOT NULL DEFAULT 0,"
+          + "jackpot_flags INTEGER NOT NULL DEFAULT 0,"
+          + "lantern_success_counts TEXT NOT NULL DEFAULT '0,0,0,0')");
+      st.execute("INSERT INTO e2_lucky_state_migrated(" + cols + ") SELECT " + cols + " FROM e2_lucky_state");
+      st.execute("DROP TABLE e2_lucky_state");
+      st.execute("ALTER TABLE e2_lucky_state_migrated RENAME TO e2_lucky_state");
+    }
   }
 
   private static void addColumnIfMissing(Connection conn, String table, String column, String def)
