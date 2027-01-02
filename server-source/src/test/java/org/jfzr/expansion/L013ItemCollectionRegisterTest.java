@@ -444,6 +444,72 @@ public final class L013ItemCollectionRegisterTest {
         "milestone claim rolled back on payout failure");
   }
 
+  private static void testEscrowStrictUidAllowsNewSlotItemAndPreventsCrossPlayerMailDoS(
+      Database db, String root) throws Exception {
+    // 1. Auction vacated slot: old UID held in auction_listings & economy_auction_escrow at (0,5),
+    //    new UID legitimate item placed at (0,5) must be allowed to register.
+    execSql(
+        db,
+        "INSERT INTO auction_listings(seller_id,item_uid,origin_uid,tab,origin_slot,status)"
+            + " VALUES(3,60001,60001,0,5,'ACTIVE')");
+    execSql(
+        db,
+        "INSERT INTO economy_auction_escrow(oid,seller,item_uid,item_id,qty,price,expires,"
+            + "item_row_id,grade,durability,origin_uid,tab,origin_slot)"
+            + " VALUES(1,3,60002,'Item_Normal1',1,100,9999999,0,'LOW',100.0,60002,0,5)");
+    insertItem(db, 2001, 3, 0, 5, 70001, "Item_Normal1", 1, 0, 0, null);
+    RegisterResult okAuctionSlot =
+        L013ItemCollectionRegisterHandler.handlePacket(
+            db, root, 3L, wire0xE990("Col_Normal1", "Item_Normal1", "PET", "", 0, 5), 0, List.of(), 4001L);
+    check(okAuctionSlot.accepted(), "new UID in vacated auction slot accepted: " + okAuctionSlot.rejectReason());
+    check(statusOf0x39E2(okAuctionSlot.toReplyPacket()) == 0, "vacated auction slot reply status=0");
+    check(okAuctionSlot.consumedItemUid() == 70001L, "vacated auction slot consumed new UID=70001");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=2001") == 0,
+        "new item in vacated auction slot consumed");
+    check(scalar(db, "SELECT count(*) FROM p4_account_collection WHERE account_id=20 AND collection_id='Col_Normal1'") == 1,
+        "account 20 Col_Normal1 persisted");
+
+    // 2. Trade vacated slot: old UID held in trade_escrow_items at (0,4),
+    //    new UID legitimate item placed at (0,4) must be allowed to register.
+    execSql(
+        db,
+        "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,tab,origin_slot,state)"
+            + " VALUES('tr-vacated',3,60003,60003,0,4,'HELD')");
+    insertItem(db, 2002, 3, 0, 4, 70002, "Item_Stack3", 1, 0, 0, null);
+    RegisterResult okTradeSlot =
+        L013ItemCollectionRegisterHandler.handlePacket(
+            db, root, 3L, wire0xE990("Col_Stack3", "Item_Stack3", "PET", "", 0, 4), 0, List.of(), 4002L);
+    check(okTradeSlot.accepted(), "new UID in vacated trade slot accepted: " + okTradeSlot.rejectReason());
+    check(statusOf0x39E2(okTradeSlot.toReplyPacket()) == 0, "vacated trade slot reply status=0");
+    check(okTradeSlot.consumedItemUid() == 70002L, "vacated trade slot consumed new UID=70002");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=2002") == 0,
+        "new item in vacated trade slot consumed");
+    check(scalar(db, "SELECT count(*) FROM p4_account_collection WHERE account_id=20 AND collection_id='Col_Stack3'") == 1,
+        "account 20 Col_Stack3 persisted");
+
+    // 3. Cross-player mail DoS: attacker sends unclaimed mail to victim (track2_mail.owner=3)
+    //    with attachment from sender's (0,7); victim's own item at (0,7) must NOT be mail_locked.
+    execSql(
+        db,
+        "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted)"
+            + " VALUES(88,3,9002,'Spam','CrossPlayerDoS',4000,0,'Item_Rollback',1,0,0)");
+    execSql(
+        db,
+        "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,tab,origin_slot,state)"
+            + " VALUES(88,60004,60004,0,7,'HELD')");
+    insertItem(db, 2003, 3, 0, 7, 70003, "Item_Rollback", 1, 0, 0, null);
+    RegisterResult okMailSlot =
+        L013ItemCollectionRegisterHandler.handlePacket(
+            db, root, 3L, wire0xE990("Col_Rollback", "Item_Rollback", "PET", "", 0, 7), 0, List.of(), 4003L);
+    check(okMailSlot.accepted(), "victim item at same slot as unclaimed mail accepted: " + okMailSlot.rejectReason());
+    check(statusOf0x39E2(okMailSlot.toReplyPacket()) == 0, "cross-player mail slot reply status=0");
+    check(okMailSlot.consumedItemUid() == 70003L, "victim item consumed with UID=70003");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=2003") == 0,
+        "victim item at (0,7) consumed");
+    check(scalar(db, "SELECT count(*) FROM p4_account_collection WHERE account_id=20 AND collection_id='Col_Rollback'") == 1,
+        "account 20 Col_Rollback persisted");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("l013-collection-register-");
     try {
@@ -454,6 +520,7 @@ public final class L013ItemCollectionRegisterTest {
         testFakeSlotsAndEligibilityRejections(db, resRoot.toString());
         testAtomicConsumptionDedupCrossAccountAndCache(db, resRoot.toString());
         testTransactionRollbackAtomicity(db, resRoot.toString());
+        testEscrowStrictUidAllowsNewSlotItemAndPreventsCrossPlayerMailDoS(db, resRoot.toString());
       }
       System.out.println("PASS L013ItemCollectionRegisterTest assertions=" + assertions);
     } finally {
