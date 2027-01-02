@@ -74,6 +74,13 @@ final class P12EntitlementCatalogGuard {
 
   static boolean isOfficialPeriodPackage(long oidProduct) { return OFFICIAL_PERIOD_PACKAGES.containsKey(oidProduct); }
 
+  static long expectedGachaResetOidForCount(int currentResetCount) {
+    if (currentResetCount < 0) {
+      throw new BusinessRejectionException("Invalid gacha board reset count");
+    }
+    return currentResetCount == 0 ? GACHA_RESET_TIER_1_OID : GACHA_RESET_TIER_2_OID;
+  }
+
   static CatalogOffer lookupDirectPurchaseGachaResetOffer(
       Connection connection, long oidProduct) throws SQLException {
     if (oidProduct != GACHA_RESET_TIER_1_OID && oidProduct != GACHA_RESET_TIER_2_OID) {

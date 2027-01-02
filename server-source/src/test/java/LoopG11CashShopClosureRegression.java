@@ -37,6 +37,7 @@ import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeatureService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12GachaBoardService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.CashProductCodec;
 import org.jfzr.protocol.FrameCodec;
@@ -1786,6 +1787,9 @@ public final class LoopG11CashShopClosureRegression {
         "0x762E preserves normal paid product");
 
     // 0x8A88 ResetGachaBoard (104100901=500, 104100902=1000)
+    P12WaveStateDao gachaDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    P12GachaBoardService.configureEventWindow(
+        gachaDao, P12GachaBoardService.DEFAULT_EVENT_ID, true, 0L, 0L);
     exec(db, "UPDATE account SET cash_point=1600 WHERE id=1");
     dispatch(db, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         new PacketWriter().u32(999999).toByteArray());
@@ -2175,6 +2179,25 @@ public final class LoopG11CashShopClosureRegression {
       byte[] tier1Req = new PacketWriter().u32(104100901).toByteArray();
       byte[] tier2Req = new PacketWriter().u32(104100902).toByteArray();
 
+      // 0. 活动窗未配置/关闭/过期反例
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝未配置活动窗的扭蛋重置");
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, false, 0L, 0L);
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝关闭状态(enabled=0)活动窗的扭蛋重置");
+      long expiredEnd = System.currentTimeMillis() - 60_000L;
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, true, expiredEnd - 60_000L, expiredEnd);
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝已过期活动窗的扭蛋重置");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 活动窗拦截不扣点券");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 0L,
+          "0x8A88 活动窗拦截不递增 sold_count");
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, true, 0L, 0L);
+
       // 1. 下架反例：enabled = 0
       check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
           "0x8A88 拒绝已下架(enabled=0)扭蛋重置档位");
@@ -2236,13 +2259,39 @@ public final class LoopG11CashShopClosureRegression {
             "0x8A88 写入 CashPointJournal 点券消耗贷方分录(+500)");
       }
 
-      // 6. 账号限购键一致性反例：account_max_quantity=1 已购 1 次，再次重置必须被拦截
+      // 6. 账号限购与错档反例：reset_count=1 时传 104100901 必须被拦截
       check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
-          "0x8A88 复用 direct_104100901 统计拦截超账号限购重置");
+          "0x8A88 reset_count=1 拒绝错传首档 104100901 或超账号限购重置");
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
-          "0x8A88 账号限购拦截不扣点券");
+          "0x8A88 错档/账号限购拦截不扣点券");
       check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
-          "0x8A88 账号限购拦截不递增 sold_count");
+          "0x8A88 错档/账号限购拦截不递增 sold_count");
+
+      // 7. 阶梯次档推进至 3 次上限后锁定 max_reset_count=3 不被抬高
+      exec(db, "UPDATE account SET cash_point=5000 WHERE id=1");
+      exec(db, "UPDATE direct_purchase_product SET is_cash_usable=1, is_gold_usable=0,"
+          + " limit_product_count=5, sold_count=0, enabled=1 WHERE oid_product=104100902");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier2Req) == 0,
+          "0x8A88 reset_count=1 传入次档 104100902 重置成功");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 4000L,
+          "0x8A88 次档 104100902 扣除 1000 点券");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 2L
+              && queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=501") == 3L,
+          "0x8A88 次档重置推进至 reset_count=2 且保持 max_reset_count=3");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier2Req) == 0,
+          "0x8A88 reset_count=2 传入次档 104100902 重置至上限成功");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 3000L,
+          "0x8A88 第 3 次重置扣除 1000 点券");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 3L
+              && queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=501") == 3L,
+          "0x8A88 第 3 次重置达到 reset_count=3 且保持 max_reset_count=3");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1
+              && dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier2Req) == 1,
+          "0x8A88 达 3 次上限后无论首档或次档均拒绝重置");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 3000L,
+          "0x8A88 达上限拦截不扣点券");
+      check(queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=501") == 3L,
+          "0x8A88 达上限拦截严禁抬高 max_reset_count");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
