@@ -9,7 +9,6 @@ package org.jfzr.forensics;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +17,7 @@ import org.jfzr.forensics.L116ForensicsModels.WashCycleHit;
 
 final class L116CycleDetector {
   private static final int MAX_VISITS_PER_SCC = 60_000;
+  private static final int MAX_EDGES_PER_NEIGHBOR = 4;
 
   private L116CycleDetector() {}
 
@@ -155,67 +155,105 @@ final class L116CycleDetector {
     ctx.inPath[startNode] = false;
   }
 
-  private static void dfsCycle(
-      SearchContext ctx,
-      int startNode,
-      int current,
-      int depth,
-      long firstTs,
-      long prevTs,
-      long minAmt,
-      long maxAmt,
-      int foundBefore) {
+  private static boolean dfsCycle(
+      SearchContext ctx, int startNode, int current, int depth,
+      long firstTs, long prevTs, long minAmt, long maxAmt, int foundBefore) {
     if (ctx.limitReached(foundBefore) || depth >= ctx.config.maxCycleHops()) {
-      return;
+      return false;
     }
     ctx.visits++;
+    Map<Integer, NeighborCandidates> candidates = collectCandidates(
+        ctx, startNode, current, depth, firstTs, prevTs, minAmt, maxAmt);
+    if (candidates == null) {
+      return false;
+    }
+    boolean anyHit = false;
+    for (Map.Entry<Integer, NeighborCandidates> entry : candidates.entrySet()) {
+      if (ctx.limitReached(foundBefore)) {
+        break;
+      }
+      if (tryNeighborEdges(ctx, startNode, entry.getKey(), depth, firstTs,
+          minAmt, maxAmt, foundBefore, entry.getValue())) {
+        anyHit = true;
+      }
+    }
+    return anyHit;
+  }
+
+  private static Map<Integer, NeighborCandidates> collectCandidates(
+      SearchContext ctx, int startNode, int current, int depth,
+      long firstTs, long prevTs, long minAmt, long maxAmt) {
     L116FlowGraph g = ctx.graph;
     long maxTs = firstTs + ctx.config.cycleMaxWindowMs();
     int startPos = lowerBoundTime(g, current, prevTs);
     int endPos = g.outHead[current + 1];
-    HashSet<Integer> triedNeighbors = new HashSet<>();
+    Map<Integer, NeighborCandidates> byNeighbor = null;
 
     for (int p = startPos; p < endPos; p++) {
       int e = g.outEdgeIdx[p];
-      long ts = g.timestampMs[e];
-      if (ts > maxTs) {
+      if (g.timestampMs[e] > maxTs) {
         break;
       }
       int next = g.dst[e];
-      if (ctx.sccId[next] != ctx.targetSccId || !isAmountCompatible(ctx, g.amount[e], minAmt, maxAmt)) {
+      if (!isEligibleEdge(ctx, startNode, next, depth, g.amount[e], minAmt, maxAmt)) {
         continue;
       }
-      if (!triedNeighbors.add(next)) {
-        continue;
+      if (byNeighbor == null) {
+        byNeighbor = new LinkedHashMap<>();
       }
-      stepCycleEdge(ctx, startNode, e, next, depth, firstTs, ts,
-          Math.min(minAmt, g.amount[e]), Math.max(maxAmt, g.amount[e]), foundBefore);
+      byNeighbor.computeIfAbsent(next, k -> new NeighborCandidates())
+          .offer(e, g.amount[e], minAmt, maxAmt);
     }
+    return byNeighbor;
   }
 
-  private static void stepCycleEdge(
-      SearchContext ctx,
-      int startNode,
-      int edgeIdx,
-      int next,
-      int depth,
-      long firstTs,
-      long ts,
-      long nextMinAmt,
-      long nextMaxAmt,
-      int foundBefore) {
+  private static boolean isEligibleEdge(
+      SearchContext ctx, int startNode, int next, int depth,
+      long amt, long minAmt, long maxAmt) {
+    if (ctx.sccId[next] != ctx.targetSccId) {
+      return false;
+    }
+    if (next != startNode && (ctx.inPath[next] || depth + 1 >= ctx.config.maxCycleHops())) {
+      return false;
+    }
+    return isAmountCompatible(ctx, amt, minAmt, maxAmt);
+  }
+
+  private static boolean tryNeighborEdges(
+      SearchContext ctx, int startNode, int next, int depth,
+      long firstTs, long minAmt, long maxAmt, int foundBefore, NeighborCandidates bucket) {
+    L116FlowGraph g = ctx.graph;
+    for (int i = 0; i < bucket.size; i++) {
+      if (ctx.limitReached(foundBefore)) {
+        return false;
+      }
+      int e = bucket.edgeIdx[i];
+      long amt = g.amount[e];
+      if (stepCycleEdge(ctx, startNode, e, next, depth, firstTs, g.timestampMs[e],
+          Math.min(minAmt, amt), Math.max(maxAmt, amt), foundBefore)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean stepCycleEdge(
+      SearchContext ctx, int startNode, int edgeIdx, int next, int depth,
+      long firstTs, long ts, long nextMinAmt, long nextMaxAmt, int foundBefore) {
     ctx.pathEdges[depth] = edgeIdx;
     if (next == startNode) {
       recordCycle(ctx, depth + 1, ts - firstTs, nextMinAmt, nextMaxAmt);
-      return;
+      return true;
     }
     if (ctx.inPath[next] || depth + 1 >= ctx.config.maxCycleHops()) {
-      return;
+      return false;
     }
     ctx.inPath[next] = true;
     ctx.pathNodes[depth + 1] = next;
-    dfsCycle(ctx, startNode, next, depth + 1, firstTs, ts, nextMinAmt, nextMaxAmt, foundBefore);
+    boolean hit = dfsCycle(
+        ctx, startNode, next, depth + 1, firstTs, ts, nextMinAmt, nextMaxAmt, foundBefore);
     ctx.inPath[next] = false;
+    return hit;
   }
 
   private static boolean isAmountCompatible(SearchContext ctx, long amt, long minAmt, long maxAmt) {
@@ -269,6 +307,55 @@ final class L116CycleDetector {
         accounts, txIds, hopCount, windowMs, minAmt, maxAmt, retention, risk);
     ctx.canonicalHits.merge(key.toString(), hit,
         (a, b) -> a.riskScore() >= b.riskScore() ? a : b);
+  }
+
+  private static final class NeighborCandidates {
+    boolean hasInRange;
+    long bestLowAmt = Long.MIN_VALUE;
+    long bestHighAmt = Long.MAX_VALUE;
+    final int[] edgeIdx = new int[MAX_EDGES_PER_NEIGHBOR];
+    final double[] retention = new double[MAX_EDGES_PER_NEIGHBOR];
+    int size;
+
+    void offer(int edge, long amt, long minAmt, long maxAmt) {
+      if (hasInRange) {
+        return;
+      }
+      if (amt < minAmt) {
+        if (amt <= bestLowAmt) {
+          return;
+        }
+        bestLowAmt = amt;
+      } else if (amt > maxAmt) {
+        if (amt >= bestHighAmt) {
+          return;
+        }
+        bestHighAmt = amt;
+      } else {
+        hasInRange = true;
+      }
+      long newMin = Math.min(minAmt, amt);
+      long newMax = Math.max(maxAmt, amt);
+      placeRanked(edge, (double) newMin / (double) newMax);
+    }
+
+    private void placeRanked(int edge, double ret) {
+      int pos = size;
+      while (pos > 0 && ret > retention[pos - 1]) {
+        if (pos < MAX_EDGES_PER_NEIGHBOR) {
+          edgeIdx[pos] = edgeIdx[pos - 1];
+          retention[pos] = retention[pos - 1];
+        }
+        pos--;
+      }
+      if (pos < MAX_EDGES_PER_NEIGHBOR) {
+        edgeIdx[pos] = edge;
+        retention[pos] = ret;
+        if (size < MAX_EDGES_PER_NEIGHBOR) {
+          size++;
+        }
+      }
+    }
   }
 
   private record SccResult(int[] sccId, List<int[]> nonTrivialSccs) {}
