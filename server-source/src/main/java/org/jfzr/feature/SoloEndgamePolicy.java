@@ -6,7 +6,6 @@
 package org.jfzr.feature;
 
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -22,6 +21,7 @@ import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.balance.SingleplayerBalanceProfile;
 import org.jfzr.data.Database;
+import org.jfzr.data.ResourceXmlText;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
@@ -76,25 +76,7 @@ public final class SoloEndgamePolicy {
 
   private static org.w3c.dom.Document parseXml(DocumentBuilderFactory dbf, Path path)
       throws Exception {
-    byte[] raw = Files.readAllBytes(path);
-    String text;
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
-      text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
-    } else if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
-      text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
-    } else if (raw.length >= 3
-        && (raw[0] & 0xFF) == 0xEF
-        && (raw[1] & 0xFF) == 0xBB
-        && (raw[2] & 0xFF) == 0xBF) {
-      text = new String(raw, 3, raw.length - 3, StandardCharsets.UTF_8);
-    } else {
-      text = new String(raw, StandardCharsets.UTF_8);
-    }
-    int lt = text.indexOf('<');
-    if (lt > 0) {
-      text = text.substring(lt);
-    }
-
+    String text = ResourceXmlText.readCatalog(path);
     return dbf.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
   }
 

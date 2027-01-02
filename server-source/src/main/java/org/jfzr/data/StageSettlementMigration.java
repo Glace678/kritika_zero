@@ -22,40 +22,19 @@ import org.w3c.dom.NodeList;
 public final class StageSettlementMigration {
   private StageSettlementMigration() {}
 
-  public static void apply(Database inputDatabase, String applyKey) {
-    Path path =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : inputDatabase.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize()
-            .resolve("Common/Database");
+  public static void apply(Database database, String resourceRoot) {
+    CombatCatalogStep.SETTLEMENT.apply(database, resourceRoot);
+  }
 
-    try (Connection connection = inputDatabase.open();
-        Statement statement = connection.createStatement(); ) {
-      connection.setAutoCommit(false);
-
-      try {
-        createSettlementTables(statement);
-        boolean enabled;
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT 1 FROM stage_settlement_import WHERE source='clear-drop-canonical-v1'")) {
-          enabled = rows.next();
-        }
-
-        if (!enabled) {
-          importStageSettlementSources(connection, statement, path);
-        }
-
-        connection.commit();
-      } catch (Exception failure) {
-        connection.rollback();
-        throw failure;
+  static void populate(Connection connection, Statement statement, Path root) throws Exception {
+    createSettlementTables(statement);
+    try (ResultSet rows = statement.executeQuery(
+        "SELECT 1 FROM stage_settlement_import WHERE source='clear-drop-canonical-v1'")) {
+      if (rows.next()) {
+        return;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Migrate stage settlement failed", currentFailure);
     }
+    importStageSettlementSources(connection, statement, root.resolve("Common/Database"));
   }
 
   private static double number(String numberKey) {

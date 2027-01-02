@@ -27,18 +27,11 @@ import org.w3c.dom.NodeList;
 public final class MonsterLootMigration {
   private MonsterLootMigration() {}
 
-  public static void apply(Database database, String applyKey) {
-    Path root = applyKey != null && !applyKey.isBlank()
-        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
-    try (Connection connection = database.open(); Statement statement = connection.createStatement()) {
-      MigrationTransaction.run(connection,
-          () -> importIfNeeded(connection, statement, root.toAbsolutePath().normalize()));
-    } catch (Exception failure) {
-      throw new IllegalStateException("Migrate CN monster loot failed", failure);
-    }
+  public static void apply(Database database, String resourceRoot) {
+    CombatCatalogStep.MONSTER_LOOT.apply(database, resourceRoot);
   }
 
-  private static void importIfNeeded(Connection connection, Statement statement, Path root)
+  static void importIfNeeded(Connection connection, Statement statement, Path root)
       throws Exception {
     var state = NpcImportSchema.LOOT.inspect(statement);
     if (state == NpcImportSchema.State.READY) {

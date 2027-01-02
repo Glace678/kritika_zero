@@ -25,24 +25,11 @@ import org.w3c.dom.NodeList;
 public final class MonsterLootCatalogMigration {
   private MonsterLootCatalogMigration() {}
 
-  public static void apply(Database inputDatabase, String applyKey) {
-    Path path =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : inputDatabase.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize()
-            .resolve("Common/Database");
-
-    try (Connection connection = inputDatabase.open();
-        Statement statement = connection.createStatement()) {
-      MigrationTransaction.run(connection, () -> importLootCatalog(connection, statement, path));
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Import active CN loot catalogs failed", currentFailure);
-    }
+  public static void apply(Database database, String resourceRoot) {
+    CombatCatalogStep.LOOT_CATALOG.apply(database, resourceRoot);
   }
 
-  private static void importLootCatalog(Connection connection, Statement statement, Path path) throws Exception {
+  static void importLootCatalog(Connection connection, Statement statement, Path path) throws Exception {
     prepareLootCatalogTables(statement);
     try (var rows = statement.executeQuery(
         "SELECT 1 FROM monster_loot_import WHERE source='active-cn-extra-v2'")) {

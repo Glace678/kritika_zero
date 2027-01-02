@@ -34,18 +34,11 @@ public final class StageCombatPowerMigration {
   private static final Pattern CRITICAL_REQUIREMENT = Pattern.compile(
       "RequiredCriticalRatingList\\[(\\d+)\\]\\s*=\\s*([0-9.eE+-]+)\\s*;");
 
-  public static void apply(Database database, String applyKey) {
-    Path path = (applyKey != null && !applyKey.isBlank()
-        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource"))
-        .toAbsolutePath().normalize();
-    try (var connection = database.open(); var statement = connection.createStatement()) {
-      MigrationTransaction.run(connection, () -> restore(connection, statement, path));
-    } catch (Exception failure) {
-      throw new IllegalStateException("Import native combat power curve failed", failure);
-    }
+  public static void apply(Database database, String resourceRoot) {
+    CombatCatalogStep.POWER.apply(database, resourceRoot);
   }
 
-  private static void restore(Connection connection, Statement statement, Path path) throws Exception {
+  static void restore(Connection connection, Statement statement, Path path) throws Exception {
     if (ready(statement)) {
       return;
     }

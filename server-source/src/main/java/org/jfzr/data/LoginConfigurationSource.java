@@ -7,7 +7,6 @@
 package org.jfzr.data;
 
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -16,6 +15,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.protocol.EventConfigurationCodec;
 import org.w3c.dom.Document;
@@ -39,132 +39,108 @@ public final class LoginConfigurationSource {
 
   private LoginConfigurationSource() {}
 
-  public static LoginConfigurationSource.Source read(String readKey, int offset) throws Exception {
-    String currentText = FILES.get(offset);
-    if (currentText == null) {
+  public static Source read(String root, int index) throws Exception {
+    String name = FILES.get(index);
+    if (name == null) {
       throw new IllegalArgumentException("Unknown login XML index");
-    } else {
-      Path path =
-          Path.of(readKey)
-              .resolve("Common/Database")
-              .resolve(currentText)
-              .toAbsolutePath()
-              .normalize();
-      byte[] allBytes = Files.readAllBytes(path);
-      String localText;
-      if (allBytes.length >= 2 && allBytes[0] == -1 && allBytes[1] == -2) {
-        localText = new String(allBytes, 2, allBytes.length - 2, StandardCharsets.UTF_16LE);
-      } else if (allBytes.length >= 2 && allBytes[0] == -2 && allBytes[1] == -1) {
-        localText = new String(allBytes, 2, allBytes.length - 2, StandardCharsets.UTF_16BE);
-      } else {
-        localText = new String(allBytes, StandardCharsets.UTF_8).replaceFirst("^\\uFEFF", "");
-      }
-
-      LoginConfigurationSource.Repair repair = repairAttributes(localText);
-      DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
-      documentBuilderFactory.setFeature(
-          "http://apache.org/xml/features/disallow-doctype-decl", true);
-      documentBuilderFactory.setAttribute(
-          "http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-      documentBuilderFactory.setAttribute(
-          "http://javax.xml.XMLConstants/property/accessExternalSchema", "");
-      Document document =
-          documentBuilderFactory
-              .newDocumentBuilder()
-              .parse(new InputSource(new StringReader(repair.text())));
-      ArrayList entries = new ArrayList();
-
-      for (Element element : children(document.getDocumentElement())) {
-        for (Element currentElement : children(element)) {
-          if (currentElement.getTagName().equals("item")) {
-            entries.add(currentElement);
-          }
+    }
+    Path path = Path.of(root).resolve("Common/Database").resolve(name).toAbsolutePath().normalize();
+    byte[] original = Files.readAllBytes(path);
+    Repair repair = repairAttributes(ResourceXmlText.decodeText(original));
+    DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+    factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "");
+    Document document = factory.newDocumentBuilder().parse(new InputSource(new StringReader(repair.text())));
+    var records = new ArrayList<Element>();
+    for (Element group : children(document.getDocumentElement())) {
+      for (Element row : children(group)) {
+        if (row.getTagName().equals("item")) {
+          records.add(row);
         }
       }
-
-      if (entries.isEmpty()) {
-        throw new IllegalStateException(
-            "Resource contains no login configuration records: " + path);
-      } else {
-        return new LoginConfigurationSource.Source(
-            offset,
-            path.toString(),
-            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(allBytes)),
-            repair.attributes(),
-            List.copyOf(entries));
-      }
     }
+    if (records.isEmpty()) {
+      throw new IllegalStateException("Resource contains no login configuration records: " + path);
+    }
+    String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(original));
+    return new Source(index, path.toString(), digest, repair.attributes(), List.copyOf(records));
   }
 
-  private static LoginConfigurationSource.Repair repairAttributes(String repairAttributesKey) {
-    StringBuilder textBuilder = new StringBuilder(repairAttributesKey.length());
-    boolean enabled = false;
-    char character = 0;
-    int number = 0;
-    boolean currentEnabled = false;
+  private static final Pattern ENTITY = Pattern.compile("&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);");
 
-    for (int currentIndex = 0; currentIndex < repairAttributesKey.length(); currentIndex++) {
-      if (character == 0 && repairAttributesKey.startsWith("<!--", currentIndex)) {
-        int indexOf = repairAttributesKey.indexOf("-->", currentIndex + 4);
-        if (indexOf < 0) {
-          throw new IllegalArgumentException("Unclosed resource comment");
+  private static Repair repairAttributes(String xml) {
+    var entity = ENTITY.matcher(xml);
+    StringBuilder repaired = null;
+    char quote = 0;
+    boolean inTag = false, changedAttribute = false;
+    int copied = 0, count = 0;
+    for (int i = 0; i < xml.length(); i++) {
+      char letter = xml.charAt(i);
+      if (quote == 0) {
+        if (letter == '<') {
+          int next = endOfNonTag(xml, i);
+          if (next != i) {
+            i = next - 1;
+            continue;
+          }
+          inTag = true;
+        } else if (letter == '>') {
+          inTag = false;
+        } else if (inTag && (letter == '"' || letter == '\'')) {
+          quote = letter;
         }
-
-        textBuilder.append(repairAttributesKey, currentIndex, indexOf + 3);
-        currentIndex = indexOf + 2;
-
         continue;
       }
-      char currentCharacter = repairAttributesKey.charAt(currentIndex);
-      if (character == 0) {
-        if (currentCharacter == '<') {
-          enabled = true;
-        } else if (currentCharacter == '>') {
-          enabled = false;
-        } else if (enabled && (currentCharacter == '"' || currentCharacter == '\'')) {
-          character = currentCharacter;
+      if (letter == quote) {
+        quote = 0;
+        if (changedAttribute) {
+          count++;
+          changedAttribute = false;
         }
-
-        textBuilder.append(currentCharacter);
         continue;
       }
-      if (currentCharacter == character) {
-        character = 0;
-        if (currentEnabled) {
-          number++;
-        }
-
-        currentEnabled = false;
-        textBuilder.append(currentCharacter);
-      } else if (currentCharacter == '<') {
-        textBuilder.append("&lt;");
-        currentEnabled = true;
-      } else if (currentCharacter == '&') {
-        int currentIndexOf = repairAttributesKey.indexOf(59, currentIndex + 1);
-        String currentText =
-            currentIndexOf > currentIndex && currentIndexOf - currentIndex <= 12
-                ? repairAttributesKey.substring(currentIndex, currentIndexOf + 1)
-                : "";
-        if (currentText.matches("&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);")) {
-          textBuilder.append(currentCharacter);
-        } else {
-          textBuilder.append("&amp;");
-          currentEnabled = true;
-        }
-      } else {
-        textBuilder.append(currentCharacter);
+      if (letter != '<' && (letter != '&' || entity.region(i, Math.min(xml.length(), i + 13)).lookingAt())) {
+        continue;
       }
+      if (repaired == null) {
+        repaired = new StringBuilder(xml.length());
+      }
+      repaired.append(xml, copied, i).append(letter == '<' ? "&lt;" : "&amp;");
+      copied = i + 1;
+      changedAttribute = true;
     }
-
-    if (character != 0) {
+    if (quote != 0) {
       throw new IllegalArgumentException("Unclosed resource attribute");
-    } else {
-      return new LoginConfigurationSource.Repair(textBuilder.toString(), number);
     }
+    String text = repaired == null ? xml : repaired.append(xml, copied, xml.length()).toString();
+    return new Repair(text, count);
+  }
+
+  // Comments, CDATA and processing instructions may contain ordinary unmatched quotes.
+  private static int endOfNonTag(String xml, int start) {
+    if (xml.startsWith("<!--", start)) {
+      return afterMarker(xml, start + 4, "-->", "comment");
+    }
+    if (xml.startsWith("<![CDATA[", start)) {
+      return afterMarker(xml, start + 9, "]]>", "CDATA");
+    }
+    if (xml.startsWith("<?", start)) {
+      return afterMarker(xml, start + 2, "?>", "processing instruction");
+    }
+    return start;
+  }
+
+  private static int afterMarker(String xml, int content, String marker, String kind) {
+    int end = xml.indexOf(marker, content);
+    if (end < 0) {
+      throw new IllegalArgumentException("Unclosed resource " + kind);
+    }
+    return end + marker.length();
   }
 
   private static List<Element> children(Element element) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<Element>();
 
     for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
       if (node instanceof Element currentElement) {
@@ -209,8 +185,8 @@ public final class LoginConfigurationSource {
     }
   }
 
-  private static record Repair(String text, int attributes) {}
+  private record Repair(String text, int attributes) {}
 
-  public static record Source(
+  public record Source(
       int index, String file, String sha256, int repairedAttributes, List<Element> records) {}
 }

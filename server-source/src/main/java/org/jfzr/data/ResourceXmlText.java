@@ -41,10 +41,14 @@ public final class ResourceXmlText {
     return format.charset().newDecoder().decode(payload).toString();
   }
 
-  public static String readCatalog(Path path) throws IOException {
-    byte[] raw = Files.readAllBytes(path);
+  /** BOM-aware decoding with replacement, without removing any leading text. */
+  public static String decodeText(byte[] raw) {
     Encoding format = bomOrUtf8(raw);
-    String text = new String(raw, format.prefix(), raw.length - format.prefix(), format.charset());
+    return new String(raw, format.prefix(), raw.length - format.prefix(), format.charset());
+  }
+
+  public static String readCatalog(Path path) throws IOException {
+    String text = decodeText(Files.readAllBytes(path));
     int firstTag = text.indexOf('<');
     return firstTag > 0 ? text.substring(firstTag) : text;
   }

@@ -39,11 +39,7 @@ public final class GameplayMigration {
     InventoryStartupStep.applyAll(database);
     VipEffectsMigration.apply(database, resourceRoot);
     ConsumableMigration.apply(database, resourceRoot);
-    StageCombatPowerMigration.apply(database, resourceRoot);
-    StageSettlementMigration.apply(database, resourceRoot);
-    NpcVitalMigration.apply(database, resourceRoot);
-    MonsterLootMigration.apply(database, resourceRoot);
-    MonsterLootCatalogMigration.apply(database, resourceRoot);
+    CombatCatalogStep.applyAll(database, resourceRoot);
     LoginProtocolMigration.apply(database, resourceRoot);
     InputCommandMigration.apply(database, resourceRoot);
     SessionValuesMigration.apply(database, resourceRoot);

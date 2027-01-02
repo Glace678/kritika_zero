@@ -1,4 +1,6 @@
 import java.io.StringReader;
+import java.nio.file.Files;
+import org.jfzr.data.LoginConfigurationSource;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,6 +19,7 @@ public final class EventConfigXmlScalarValidationRegression {
   private EventConfigXmlScalarValidationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    verifySourceTextIsNotAnAttribute();
     verifyInvalidFloatsRejected();
     verifyInvalidDoublesRejected();
     verifyOutOfRangeIntsRejected();
@@ -24,6 +27,31 @@ public final class EventConfigXmlScalarValidationRegression {
     verifyBlankMissingDefaultsAndMalformedText();
     System.out.println(
         "PASS EventConfigXmlScalarValidationRegression (" + assertions + " assertions)");
+  }
+
+  private static void verifySourceTextIsNotAnAttribute() throws Exception {
+    String literal = "<caption x=\"a&b\"> & 'unpaired";
+    String instruction = "a=\"do not rewrite & literal < glyph";
+    var root = Files.createTempDirectory("event-source-text-");
+    var common = Files.createDirectory(root.resolve("Common"));
+    var directory = Files.createDirectory(common.resolve("Database"));
+    var file = directory.resolve("EventInfo.xml");
+    try {
+      String xml = "<allm><Event><item desc=\"A & B < C &amp; D\"><?label " + instruction
+          + "?><![CDATA[" + literal + "]]></item></Event></allm>";
+      Files.writeString(file, xml);
+      var source = LoginConfigurationSource.read(root.toString(), 4);
+      Element row = source.records().get(0);
+      check(source.repairedAttributes() == 1, "count the one repaired attribute only");
+      check(row.getAttribute("desc").equals("A & B < C & D"), "preserve real attribute repairs");
+      check(row.getFirstChild().getNodeValue().equals(instruction), "keep processing-instruction data");
+      check(row.getTextContent().equals(literal), "keep literal CDATA");
+    } finally {
+      Files.deleteIfExists(file);
+      Files.delete(directory);
+      Files.delete(common);
+      Files.delete(root);
+    }
   }
 
   private static void verifyInvalidFloatsRejected() throws Exception {

@@ -26,18 +26,11 @@ import org.w3c.dom.NodeList;
 public final class NpcVitalMigration {
   private NpcVitalMigration() {}
 
-  public static void apply(Database database, String applyKey) {
-    Path root = applyKey != null && !applyKey.isBlank()
-        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
-    try (Connection connection = database.open(); Statement statement = connection.createStatement()) {
-      MigrationTransaction.run(connection,
-          () -> importIfNeeded(connection, statement, root.toAbsolutePath().normalize()));
-    } catch (Exception failure) {
-      throw new IllegalStateException("Import NPC life definitions failed", failure);
-    }
+  public static void apply(Database database, String resourceRoot) {
+    CombatCatalogStep.NPC_VITAL.apply(database, resourceRoot);
   }
 
-  private static void importIfNeeded(Connection connection, Statement statement, Path root)
+  static void importIfNeeded(Connection connection, Statement statement, Path root)
       throws Exception {
     if (NpcImportSchema.VITAL.inspect(statement) == NpcImportSchema.State.READY) {
       return;

@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.random.RandomGenerator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jfzr.data.ResourceXmlText;
 import org.w3c.dom.Element;
 
 final class EnchantSdbResolver {
@@ -246,7 +247,7 @@ final class EnchantSdbResolver {
 
   private static void loadSingleXmlFile(Path xmlPath, Map<String, EnchantSpec> out) {
     try {
-      String text = decodeXmlText(Files.readAllBytes(xmlPath));
+      String text = ResourceXmlText.decodeText(Files.readAllBytes(xmlPath));
       for (String docText : splitTrailingFragment(text)) {
         String clean = stripXmlDeclaration(docText);
         Element root = SdbEconomyXml.read(new ByteArrayInputStream(clean.getBytes(StandardCharsets.UTF_8)));
@@ -295,17 +296,6 @@ final class EnchantSdbResolver {
       }
     }
     return Set.copyOf(parts);
-  }
-
-  private static String decodeXmlText(byte[] raw) {
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
-      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
-    }
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
-      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
-    }
-    String utf8 = new String(raw, StandardCharsets.UTF_8);
-    return utf8.startsWith("\uFEFF") ? utf8.substring(1) : utf8;
   }
 
   private static List<String> splitTrailingFragment(String text) {

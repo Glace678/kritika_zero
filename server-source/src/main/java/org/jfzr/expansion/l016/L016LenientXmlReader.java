@@ -5,8 +5,6 @@
 package org.jfzr.expansion.l016;
 
 import java.io.ByteArrayInputStream;
-import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -18,6 +16,7 @@ import java.util.Map;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
+import org.jfzr.data.ResourceXmlText;
 import org.jfzr.expansion.l016.L016LocationEventSpec.BuffSpec;
 import org.jfzr.expansion.l016.L016LocationEventSpec.SectorKey;
 import org.jfzr.expansion.l016.L016LocationEventSpec.SpawnSpec;
@@ -299,7 +298,7 @@ final class L016LenientXmlReader {
     SAXParser parser = factory.newSAXParser();
     parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
     parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    DetectedEncoding enc = detectEncoding(data);
+    var enc = ResourceXmlText.bomOrUtf8(data);
     try (var stream = new ByteArrayInputStream(data, enc.prefix(), data.length - enc.prefix())) {
       InputSource source = new InputSource(stream);
       source.setEncoding(enc.charset().name());
@@ -307,24 +306,6 @@ final class L016LenientXmlReader {
       parser.parse(source, handler);
       return handler.root;
     }
-  }
-
-  private record DetectedEncoding(Charset charset, int prefix) {}
-
-  private static DetectedEncoding detectEncoding(byte[] data) {
-    if (data.length >= 3
-        && (data[0] & 0xFF) == 0xEF
-        && (data[1] & 0xFF) == 0xBB
-        && (data[2] & 0xFF) == 0xBF) {
-      return new DetectedEncoding(StandardCharsets.UTF_8, 3);
-    }
-    if (data.length >= 2 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xFE) {
-      return new DetectedEncoding(StandardCharsets.UTF_16LE, 2);
-    }
-    if (data.length >= 2 && (data[0] & 0xFF) == 0xFE && (data[1] & 0xFF) == 0xFF) {
-      return new DetectedEncoding(StandardCharsets.UTF_16BE, 2);
-    }
-    return new DetectedEncoding(StandardCharsets.UTF_8, 0);
   }
 
   private static String firstNonEmpty(XmlNode node, String... tags) {
