@@ -144,9 +144,10 @@ def test_catalog_coverage_is_100_percent() -> None:
     report = compute_coverage_report(doc, DEFAULT_CATALOG)
     assert report["l107_s2c_dynamic_mask_coverage_pct"] == 100.0
     assert report["missing_opcodes"] == []
-    assert report["datetime_opcodes"] == 145
+    assert report["datetime_opcodes"] == 146
     assert report["item_serial_opcodes"] == 3
     assert report["random_opcodes"] == 7
+    assert report["timestamp_opcodes"] == 10
 
 
 @pytest.mark.parametrize("opcode", [0xFF7A, 0x5BC5, 0xF6BC])
@@ -443,3 +444,138 @@ def test_sandbox_launcher_flags_and_sqlite_isolation(tmp_path: Path) -> None:
     )
     for flag in expected_flags:
         assert flag in joined
+
+
+def _make_all_load_end_frame(ts_ms: int) -> bytes:
+    body = struct.pack("<I", ts_ms & 0xFFFFFFFF) + b"\x00\x00\x80\x3f\x01\x00\x00\x00\x00\x00"
+    return build_frame(0x15F7, body)
+
+
+def _make_change_village_frame(ts_ms: int, block_dt: datetime | None = None) -> bytes:
+    dt_val = 0 if block_dt is None else apple_microseconds(block_dt)
+    body = b"".join((
+        struct.pack("<I", 0),
+        encode_wstring("Ep01Village01"),
+        encode_wstring("Sector01"),
+        struct.pack("<IB", ts_ms & 0xFFFFFFFF, 0),
+        struct.pack("<HHQ", hash16("BlockExpiration"), DATETIME_TYPE_TAG, dt_val),
+    ))
+    return build_frame(0x487D, body)
+
+
+def _make_join_village_frame(ts_ms: int) -> bytes:
+    body = b"".join((
+        struct.pack("<BB", 0, 1),
+        encode_wstring("Ep01Village01"),
+        encode_wstring("Sector01"),
+        struct.pack("<IB", ts_ms & 0xFFFFFFFF, 0),
+    ))
+    return build_frame(0xA425, body)
+
+
+def _make_change_sector_frame(ts_ms: int) -> bytes:
+    body = b"".join((
+        encode_wstring("Sector02"),
+        struct.pack("<IIfffI", ts_ms & 0xFFFFFFFF, 1001, 12.5, 0.0, -4.25, 0),
+    ))
+    return build_frame(0x9A08, body)
+
+
+def _make_stage_load_params_frame(ts_ms: int) -> bytes:
+    body = b"".join((
+        struct.pack("<I", 0x12345678),
+        encode_wstring("Sector01"),
+        struct.pack("<IIBHIBIIIiI", 2, ts_ms & 0xFFFFFFFF, 0, 1, 0, 0, 0, 1, 0, 3, 0),
+    ))
+    return build_frame(0x8D99, body)
+
+
+def _make_catalog_timestamp_frames(ts_ms: int) -> list[tuple[int, bytes]]:
+    ts = ts_ms & 0xFFFFFFFF
+    trial_body = (
+        struct.pack("<HH", 7364, 52878)
+        + struct.pack("<IIIIIIiIi", 0, 120, 1, 2, 3, 4, 0x7788, ts, 0)
+    )
+    start_pvp_body = (
+        struct.pack("<iIii", 0x55AA, ts, 1, 0)
+        + struct.pack("<HHQ", hash16("BlockExpiration"), DATETIME_TYPE_TAG, 0)
+    )
+    return [
+        (0x15F7, _make_all_load_end_frame(ts)),
+        (0x487D, _make_change_village_frame(ts)),
+        (0xA425, _make_join_village_frame(ts)),
+        (0x9A08, _make_change_sector_frame(ts)),
+        (0x8D99, _make_stage_load_params_frame(ts)),
+        (0x5847, build_frame(0x5847, struct.pack("<I", ts))),
+        (0xA8B2, build_frame(0xA8B2, struct.pack("<ifffI", 42, 1.0, 2.0, 3.0, ts))),
+        (0xAC10, build_frame(0xAC10, struct.pack("<IHHI", ts, 7344, 14652, 0))),
+        (0x2BF9, build_frame(0x2BF9, start_pvp_body)),
+        (0xC474, build_frame(0xC474, trial_body)),
+    ]
+
+
+def test_timestamp_u32_stage_and_catalog_deterministic_hash(mask_engine: DynamicMaskEngine) -> None:
+    """All 10 32-bit TimeStamp/TickCount opcodes yield identical SHA-256 across 998ms drift."""
+    t1 = 1_767_100_000
+    t2 = t1 + 998
+    frames_t1 = _make_catalog_timestamp_frames(t1)
+    frames_t2 = _make_catalog_timestamp_frames(t2)
+    assert len(frames_t1) == 10
+    for (op1, f1), (op2, f2) in zip(frames_t1, frames_t2, strict=True):
+        assert op1 == op2 and f1 != f2
+        r1 = mask_engine.mask_frame(f1, "S2C")
+        r2 = mask_engine.mask_frame(f2, "S2C")
+        assert r1.sha256_hex == r2.sha256_hex, f"0x{op1:04X} hash mismatch after 998ms drift"
+        ts_spans = [s for s in r1.applied_spans if "TimeStamp" in s.rule_id or "TickCount" in s.rule_id]
+        assert len(ts_spans) == 1 and ts_spans[0].length == 4
+
+
+def test_timestamp_u32_one_bit_tamper_zero_false_negatives(mask_engine: DynamicMaskEngine) -> None:
+    """Every non-clock business byte in 0x15F7/0x487D/0xA425/0x9A08/0x8D99 catches a 1-bit flip."""
+    ts = 1_767_100_555
+    for frame in (
+        _make_all_load_end_frame(ts),
+        _make_change_village_frame(ts),
+        _make_join_village_frame(ts),
+        _make_change_sector_frame(ts),
+        _make_stage_load_params_frame(ts),
+    ):
+        _assert_every_unmasked_byte_detects_1bit_flip(mask_engine, frame)
+
+
+def test_timestamp_u32_guard_rejects_truncated_and_zero_live_clock(mask_engine: DynamicMaskEngine) -> None:
+    # Truncated payloads must raise MaskGuardViolation rather than silently zeroing.
+    with pytest.raises(MaskGuardViolation):
+        mask_engine.mask_frame(build_frame(0x15F7, b"\x01\x02"), "S2C")
+    truncated_join = build_frame(0xA425, struct.pack("<BB", 0, 1) + encode_wstring("Ep01Village01"))
+    with pytest.raises(MaskGuardViolation):
+        mask_engine.mask_frame(truncated_join, "S2C")
+    # Zero timestamp forbidden on live stage/village clock opcodes (allow_zero=False).
+    for zero_frame in (
+        _make_all_load_end_frame(0),
+        _make_change_village_frame(0),
+        _make_join_village_frame(0),
+        _make_change_sector_frame(0),
+        _make_stage_load_params_frame(0),
+    ):
+        with pytest.raises(MaskGuardViolation):
+            mask_engine.mask_frame(zero_frame, "S2C")
+    # Catalog timestamp opcodes with allow_zero=True accept 0 cleanly.
+    res = mask_engine.mask_frame(build_frame(0x5847, struct.pack("<I", 0)), "S2C")
+    assert len(res.applied_spans) == 1 and res.applied_spans[0].length == 4
+
+
+def test_coverage_report_detects_missing_timestamp_rules() -> None:
+    doc = json.loads(DEFAULT_RULES.read_text(encoding="utf-8"))
+    dropped_ops = {0x15F7, 0x487D, 0xA425}
+    filtered = {
+        **doc,
+        "rules": [
+            r for r in doc["rules"]
+            if not (int(r["opcode_id"]) in dropped_ops and r.get("guard", {}).get("type") == "timestamp_u32")
+        ],
+    }
+    report = compute_coverage_report(filtered, DEFAULT_CATALOG)
+    assert report["l107_s2c_dynamic_mask_coverage_pct"] < 100.0
+    assert report["timestamp_opcodes"] == 10
+    assert {"0x15F7", "0x487D", "0xA425"}.issubset(set(report["missing_opcodes"]))
