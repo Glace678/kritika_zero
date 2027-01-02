@@ -12,8 +12,10 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Properties;
 import org.jfzr.balance.EnhanceItemCatalog;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.game.EnhanceSync;
 
 public final class L127EnhanceItemCatalogFailClosedTest {
   public static void main(String[] args) throws Exception {
@@ -54,7 +56,9 @@ public final class L127EnhanceItemCatalogFailClosedTest {
               + "(102,'Custom_Rune_NaN','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','NaN','(0, 0)'),"
               + "(103,'Custom_Rune_NegInf','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','-Infinity','(0, 0)'),"
               + "(104,'Custom_Rune_Neg','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','-10','(0, 0)'),"
-              + "(105,'Custom_Rune_Valid','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','0.15','(0, 0)'),"
+              + "(105,'Custom_Rune_Valid','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','15.0','(0, 0)'),"
+              + "(106,'Custom_Rune_Mat_Inf','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','Infinity','(0, 0)'),"
+              + "(107,'Custom_Rune_Mat_Valid','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','15.0','(0, 0)'),"
               + "(201,'Stone_BadAlpha','CONSUME_TAB','','ENHANCE','','','(abc,def)'),"
               + "(202,'Stone_BadNegMin','CONSUME_TAB','','ENHANCE','','','(-5,10)'),"
               + "(203,'Stone_BadNegMax','CONSUME_TAB','','ENHANCE','','','(10,-5)'),"
@@ -74,9 +78,9 @@ public final class L127EnhanceItemCatalogFailClosedTest {
               + "(305,'Rune_BadInvertedMinMax','CONSUME_TAB','','ENHANCE_ADD_RATE',"
               + "'SuccessRate|MinEnhanceLevel|MaxEnhanceLevel','0.10|15|10','(0, 0)'),"
               + "(306,'Rune_MinOnly','CONSUME_TAB','','ENHANCE_ADD_RATE',"
-              + "'SuccessRate|MinEnhanceLevel','0.10|12','(0, 0)'),"
+              + "'SuccessRate|MinEnhanceLevel','10.0|12','(0, 0)'),"
               + "(307,'Rune_MaxOnly','CONSUME_TAB','','ENHANCE_ADD_RATE',"
-              + "'SuccessRate|MaxEnhanceLevel','0.10|12','(0, 0)'),"
+              + "'SuccessRate|MaxEnhanceLevel','10.0|12','(0, 0)'),"
               + "(401,'Protect_BadRangeAlpha','CONSUME_TAB','','ENHANCE_PROTECT',"
               + "'EnhanceLevelRange','(abc,def)','(0, 0)'),"
               + "(402,'Protect_BadRangeNeg','CONSUME_TAB','','ENHANCE_PROTECT',"
@@ -89,11 +93,15 @@ public final class L127EnhanceItemCatalogFailClosedTest {
               + "(503,'Stone_ValidTilde','CONSUME_TAB','','ENHANCE','','','30~44'),"
               + "(504,'Stone_ValidHyphen','CONSUME_TAB','','ENHANCE','','','30-44'),"
               + "(505,'Stone_ValidComma','CONSUME_TAB','','ENHANCE','','','30,44'),"
-              + "(506,'Stone_ValidSingle','CONSUME_TAB','','ENHANCE','','','40'),"
-              + "(507,'Stone_ValidSingleParen','CONSUME_TAB','','ENHANCE','','','(40)'),"
-              + "(508,'Protect_ValidSingleEnh','CONSUME_TAB','','ENHANCE_PROTECT',"
+              + "(506,'Stone_BadSingle','CONSUME_TAB','','ENHANCE','','','40'),"
+              + "(507,'Stone_BadSingleParen','CONSUME_TAB','','ENHANCE','','','(40)'),"
+              + "(508,'Protect_BadSingleEnh','CONSUME_TAB','','ENHANCE_PROTECT',"
               + "'TargetEnhanceLevel','10','(0, 0)'),"
-              + "(601,'RowId_Check_Rune','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','0.20','(0, 0)'),"
+              + "(509,'Stone_ValidBracket','CONSUME_TAB','','ENHANCE','','','[30, 44]'),"
+              + "(510,'Stone_ValidExactTuple','CONSUME_TAB','','ENHANCE','','','(40, 40)'),"
+              + "(511,'Protect_ValidExactEnh','CONSUME_TAB','','ENHANCE_PROTECT',"
+              + "'TargetEnhanceLevel','(10, 10)','(0, 0)'),"
+              + "(601,'RowId_Check_Rune','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','20.0','(0, 0)'),"
               + "(602,'RowId_Check_Stone','CONSUME_TAB','','ENHANCE','','','(1, 70)')");
     }
   }
@@ -114,7 +122,13 @@ public final class L127EnhanceItemCatalogFailClosedTest {
     check(
         EnhanceItemCatalog.runeBonusBps(conn, 105, "Custom_Rune_Valid", 60, 10, "MAIN_WEAPON")
             == 1500,
-        "V3a control: valid SuccessRate=0.15 returns 1500 bps");
+        "V3a control: valid CONSUME_TAB SuccessRate=15.0 returns 1500 bps");
+    check(
+        EnhanceSync.runeBonusBps(conn, 106, "Custom_Rune_Mat_Inf", 60, 10, "MAIN_WEAPON") == 0,
+        "V3a: MATERIAL_TAB SuccessRate=Infinity must return 0 bps via EnhanceSync");
+    check(
+        EnhanceSync.runeBonusBps(conn, 107, "Custom_Rune_Mat_Valid", 60, 10, "MAIN_WEAPON") == 1500,
+        "V3a control: valid MATERIAL_TAB SuccessRate=15.0 matches CONSUME_TAB 1500 bps");
     System.out.println("PASS [V3a]: parseBonusBps rejects Infinity/-Infinity/NaN/negative");
   }
 
@@ -192,9 +206,9 @@ public final class L127EnhanceItemCatalogFailClosedTest {
     check(
         EnhanceItemCatalog.isEnhanceStone(conn, 501, "Stone_ValidBlank", 99, "MAIN_WEAPON"),
         "blank TargetLimitItemLevel remains unrestricted");
-    long[] rangeIds = {502, 503, 504, 505};
+    long[] rangeIds = {502, 503, 504, 505, 509};
     String[] rangeNames = {
-      "Stone_ValidParen", "Stone_ValidTilde", "Stone_ValidHyphen", "Stone_ValidComma"
+      "Stone_ValidParen", "Stone_ValidTilde", "Stone_ValidHyphen", "Stone_ValidComma", "Stone_ValidBracket"
     };
     for (int i = 0; i < rangeIds.length; i++) {
       check(
@@ -208,22 +222,27 @@ public final class L127EnhanceItemCatalogFailClosedTest {
           "valid range format works for " + rangeNames[i]);
     }
     check(
-        EnhanceItemCatalog.isEnhanceStone(conn, 506, "Stone_ValidSingle", 40, "MAIN_WEAPON")
-            && !EnhanceItemCatalog.isEnhanceStone(
-                conn, 506, "Stone_ValidSingle", 41, "MAIN_WEAPON"),
-        "single-value range 40 matches 40 and rejects 41");
+        !EnhanceItemCatalog.isEnhanceStone(conn, 506, "Stone_BadSingle", 40, "MAIN_WEAPON"),
+        "single-value range 40 fails closed under strict 2-element range contract");
     check(
-        EnhanceItemCatalog.isEnhanceStone(conn, 507, "Stone_ValidSingleParen", 40, "MAIN_WEAPON")
+        !EnhanceItemCatalog.isEnhanceStone(conn, 507, "Stone_BadSingleParen", 40, "MAIN_WEAPON"),
+        "parenthesized single-value range (40) fails closed under strict 2-element range contract");
+    check(
+        !EnhanceItemCatalog.isProtectionItem(
+            conn, 508, "Protect_BadSingleEnh", 60, 10, "MAIN_WEAPON"),
+        "single TargetEnhanceLevel=10 fails closed under strict 2-element range contract");
+    check(
+        EnhanceItemCatalog.isEnhanceStone(conn, 510, "Stone_ValidExactTuple", 40, "MAIN_WEAPON")
             && !EnhanceItemCatalog.isEnhanceStone(
-                conn, 507, "Stone_ValidSingleParen", 39, "MAIN_WEAPON"),
-        "parenthesized single-value range (40) matches 40 and rejects 39");
+                conn, 510, "Stone_ValidExactTuple", 41, "MAIN_WEAPON"),
+        "exact 2-element range (40, 40) matches 40 and rejects 41");
     check(
         EnhanceItemCatalog.isProtectionItem(
-                conn, 508, "Protect_ValidSingleEnh", 60, 10, "MAIN_WEAPON")
+                conn, 511, "Protect_ValidExactEnh", 60, 10, "MAIN_WEAPON")
             && !EnhanceItemCatalog.isProtectionItem(
-                conn, 508, "Protect_ValidSingleEnh", 60, 11, "MAIN_WEAPON"),
-        "single TargetEnhanceLevel=10 matches +10 and rejects +11");
-    System.out.println("PASS [compat]: valid SDB range formats (blank/paren/tilde/hyphen/comma/single)");
+                conn, 511, "Protect_ValidExactEnh", 60, 11, "MAIN_WEAPON"),
+        "exact 2-element TargetEnhanceLevel=(10, 10) matches +10 and rejects +11");
+    System.out.println("PASS [compat]: valid SDB range formats (blank/paren/bracket/tilde/hyphen/comma/exact-tuple)");
   }
 
   private static void verifyNegativeRowIdBinding(Connection conn) throws Exception {
@@ -247,8 +266,15 @@ public final class L127EnhanceItemCatalogFailClosedTest {
             == 2000,
         "V3e: runeBonusBps with negative rowId resolves via Id fallback to 2000 bps");
     check(
-        !EnhanceItemCatalog.isEnhanceStone(conn, -1L, "RowId_Check_Stone", 40, "MAIN_WEAPON"),
-        "V3e: isEnhanceStone with negative rowId and non-official Id returns false cleanly");
+        EnhanceItemCatalog.isEnhanceStone(conn, -1L, "RowId_Check_Stone", 40, "MAIN_WEAPON")
+            && !EnhanceItemCatalog.isEnhanceStone(conn, -1L, "RowId_Check_Stone", 99, "MAIN_WEAPON"),
+        "V3e: isEnhanceStone with negative rowId resolves via Id fallback and enforces (1, 70)");
+    check(
+        !EnhanceItemCatalog.isEnhanceStone(conn, 9999L, "RowId_Check_Stone", 40, "MAIN_WEAPON")
+            && !EnhanceService.isEnhanceStone(conn, 9999L, "RowId_Check_Stone", 40, "MAIN_WEAPON")
+            && EnhanceItemCatalog.runeBonusBps(conn, 9999L, "RowId_Check_Rune", 60, 10, "MAIN_WEAPON") == 0
+            && !EnhanceItemCatalog.isEnhanceStone(conn, -1L, "Missing_Stone_Id", 40, "MAIN_WEAPON"),
+        "V3e: positive mismatched rowId and missing Id fail closed without Id fallback");
     System.out.println("PASS [V3e]: negative rowId skips row_id query and binds SQL placeholders 1:1");
   }
 
