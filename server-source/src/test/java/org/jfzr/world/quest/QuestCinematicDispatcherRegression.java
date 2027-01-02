@@ -48,11 +48,16 @@ public final class QuestCinematicDispatcherRegression {
   private static final String QUEST_BATCH = "Ep04Stage02_016_BATCH";
   private static final String QUEST_FAULT = "Ep04Stage02_017_FAULT";
   private static final String QUEST_JFR = "Ep04Stage02_018_JFR";
+  private static final String QUEST_MIXED = "Ep04Stage02_019_MIXED";
   private static final String STAGE_ID = "Ep04Stage02";
   private static final String SECTOR_ENTER = "Sector01";
   private static final String SECTOR_CLEAR = "Sector02";
+  private static final String SECTOR_PURE_MOVIE = "Sector03_Movie";
+  private static final String SECTOR_PURE_QUEST_MOVIE = "Sector04_QuestMovie";
   private static final String BOSS_NPC = "Boss_Ep04_Guard";
   private static final String MOVIE_PATH = "Movie/Ep04_Clear.bik";
+  private static final String PURE_MOVIE_PATH = "Movie/Ep04_PureClear.bik";
+  private static final String PURE_QUEST_MOVIE_PATH = "Movie/Ep04_PureQuestClear.bik";
   private static final String OWNER = "cinematic-regression-owner";
 
   private QuestCinematicDispatcherRegression() {}
@@ -65,6 +70,8 @@ public final class QuestCinematicDispatcherRegression {
     Path dbPath = scratch.resolve("fixture.db");
     try {
       verifyResolutionAndNegativeControls();
+      verifyMixedNodeResolution();
+      verifyOfflineStrictBuildRejectsBlankDialog(scratch);
       setupDatabase(dbPath);
       System.setProperty("jfzr.db.path", dbPath.toString());
       System.setProperty("jfzr.resource.root", resourceRoot.toString());
@@ -72,6 +79,7 @@ public final class QuestCinematicDispatcherRegression {
       System.setProperty("jfzr.bind.address", "127.0.0.1");
       try (var game = openContext()) {
         verifyFullLifecycleAndSuppression(game);
+        verifyMixedNodePureMovieFallback(game);
         verifyThrowingSinkIsolation(game);
         verifyJfrNonWhitelistRecording(game, scratch);
       }
@@ -138,6 +146,127 @@ public final class QuestCinematicDispatcherRegression {
     var divDisp = new QuestCinematicDispatcher(null, QuestCinematicRecording.INSTANCE, xml, divBin);
     need(divDisp.resolve(rule, new Event(QUEST_FULL, When.ACCEPTED, "", "", "", ""), "F_WARRIOR").isEmpty(),
         "divergent script must be skipped");
+  }
+
+  private static void verifyMixedNodeResolution() throws Exception {
+    var rule = new QuestRulesDao.Rule(
+        QUEST_MIXED, "MAIN", 10, QuestRulesDao.parse(mixedNodeQuestXml()));
+    List<QuestSceneIndex.Binding> bindings = QuestSceneIndex.bindings(rule);
+    need(bindings.size() == 6, "mixed node should keep all 6 valid bindings, got " + bindings.size());
+    for (QuestSceneIndex.Binding binding : bindings) {
+      need(!binding.script().isBlank(), "binding script must never be blank");
+    }
+    List<String> scriptsOrder = bindings.stream().map(QuestSceneIndex.Binding::script).toList();
+    need(scriptsOrder.equals(List.of(
+        "CD_Mix_Enter_Before", "CD_Mix_Enter_After",
+        "CD_Mix_Clear_Before", "CD_Mix_Clear_After",
+        "CD_Mix_Kill_Before", "CD_Mix_Kill_After")),
+        "mixed node bindings must preserve valid sibling order: " + scriptsOrder);
+
+    var scripts = new LinkedHashMap<String, List<Line>>();
+    List<Line> line = List.of(sampleLine("F_WARRIOR", "LINE_OK"));
+    for (String id : scriptsOrder) {
+      scripts.put(id, line);
+    }
+    var dispatcher = new QuestCinematicDispatcher(null, QuestCinematicRecording.INSTANCE, scripts, scripts);
+
+    assertResolvedScript(dispatcher, rule,
+        new Event(QUEST_MIXED, When.CLEAR_SECTOR, STAGE_ID, "Sec_Clear_Before", "NORMAL", ""),
+        "CD_Mix_Clear_Before");
+    assertResolvedScript(dispatcher, rule,
+        new Event(QUEST_MIXED, When.CLEAR_SECTOR, STAGE_ID, "Sec_Clear_After", "NORMAL", ""),
+        "CD_Mix_Clear_After");
+    need(dispatcher.resolve(rule,
+        new Event(QUEST_MIXED, When.CLEAR_SECTOR, STAGE_ID, SECTOR_PURE_MOVIE, "NORMAL", ""), "F_WARRIOR").isEmpty(),
+        "pure MoviePath sector must resolve to empty dialog cue");
+    need(dispatcher.resolve(rule,
+        new Event(QUEST_MIXED, When.CLEAR_SECTOR, STAGE_ID, SECTOR_PURE_QUEST_MOVIE, "NORMAL", ""), "F_WARRIOR").isEmpty(),
+        "whitespace DialogId pure QuestMoviePath sector must resolve to empty dialog cue");
+
+    assertResolvedScript(dispatcher, rule,
+        new Event(QUEST_MIXED, When.ENTER_SECTOR, STAGE_ID, "Sec_Enter_Before", "NORMAL", ""),
+        "CD_Mix_Enter_Before");
+    assertResolvedScript(dispatcher, rule,
+        new Event(QUEST_MIXED, When.ENTER_SECTOR, STAGE_ID, "Sec_Enter_After", "NORMAL", ""),
+        "CD_Mix_Enter_After");
+    need(dispatcher.resolve(rule,
+        new Event(QUEST_MIXED, When.ENTER_SECTOR, STAGE_ID, "Sec_Enter_Movie", "NORMAL", ""), "F_WARRIOR").isEmpty(),
+        "blank DialogId OnEnterSector item must resolve to empty dialog cue");
+
+    assertResolvedScript(dispatcher, rule,
+        new Event(QUEST_MIXED, When.KILL_NPC, "", "", "", "Npc_Kill_Before"),
+        "CD_Mix_Kill_Before");
+    assertResolvedScript(dispatcher, rule,
+        new Event(QUEST_MIXED, When.KILL_NPC, "", "", "", "Npc_Kill_After"),
+        "CD_Mix_Kill_After");
+    need(dispatcher.resolve(rule,
+        new Event(QUEST_MIXED, When.KILL_NPC, "", "", "", "Npc_Kill_Blank"), "F_WARRIOR").isEmpty(),
+        "blank DialogId OnKillNpc item must resolve to empty dialog cue");
+
+    var allBlankRule = new QuestRulesDao.Rule(
+        "Ep04Stage02_020_ALLMOVIE", "MAIN", 10, QuestRulesDao.parse(pureMovieOnlyQuestXml()));
+    need(QuestSceneIndex.bindings(allBlankRule).isEmpty(),
+        "all-blank DialogId node must yield empty bindings without throwing");
+    need(dispatcher.resolve(allBlankRule,
+        new Event("Ep04Stage02_020_ALLMOVIE", When.CLEAR_SECTOR, STAGE_ID, SECTOR_PURE_MOVIE, "NORMAL", ""),
+        "F_WARRIOR").isEmpty(),
+        "all-blank DialogId node must resolve to empty cue");
+  }
+
+  private static void assertResolvedScript(
+      QuestCinematicDispatcher dispatcher, QuestRulesDao.Rule rule, Event event, String expectedScript) {
+    Optional<DispatchCue> cue = dispatcher.resolve(rule, event, "F_WARRIOR");
+    need(cue.isPresent() && expectedScript.equals(cue.get().scriptId()),
+        "expected resolved script " + expectedScript + " for " + event);
+  }
+
+  private static void verifyMixedNodePureMovieFallback(GameContext game) throws Exception {
+    CharacterDao.Character role = createCharacter(game, 3, "MixedMovieHero", 20);
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = bindSession(role, channel);
+      var sync = new QuestSync(game);
+      sync.accept(session, RoleListBuilder.wstr(QUEST_MIXED));
+
+      var dispatcher = new QuestCinematicDispatcher(game.database());
+      need(PURE_MOVIE_PATH.equals(
+          dispatcher.moviePathForSectorClear(role.id(), STAGE_ID, SECTOR_PURE_MOVIE, 1)),
+          "pure MoviePath sector in mixed OnClearSector must still return MoviePath");
+      need(PURE_QUEST_MOVIE_PATH.equals(
+          dispatcher.moviePathForSectorClear(role.id(), STAGE_ID, SECTOR_PURE_QUEST_MOVIE, 1)),
+          "pure QuestMoviePath sector in mixed OnClearSector must still return QuestMoviePath");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyOfflineStrictBuildRejectsBlankDialog(Path scratch) throws Exception {
+    String strictQuestId = "Ep04Stage02_020_ALLMOVIE";
+    Path strictDbPath = scratch.resolve("strict-offline.db");
+    try (var db = new Database(strictDbPath.toString())) {
+      try (Connection conn = db.open(); Statement sql = conn.createStatement()) {
+        sql.execute("CREATE TABLE quest_rule_definition("
+            + "quest_id TEXT PRIMARY KEY, category TEXT NOT NULL, level INTEGER NOT NULL,"
+            + " definition_xml TEXT NOT NULL, source TEXT)");
+        try (var ps = conn.prepareStatement(
+            "INSERT INTO quest_rule_definition VALUES(?, ?, ?, ?, 'test')")) {
+          ps.setString(1, strictQuestId);
+          ps.setString(2, "MAIN");
+          ps.setInt(3, 10);
+          ps.setString(4, pureMovieOnlyQuestXml());
+          ps.executeUpdate();
+        }
+        UniversalQuestUniverse universe = UniversalQuestUniverse.read(conn);
+        boolean threw = false;
+        try {
+          QuestSceneIndex.build(universe, Map.of(), Map.of());
+        } catch (IllegalArgumentException expected) {
+          threw = expected.getMessage() != null
+              && expected.getMessage().contains("Missing script reference for quest " + strictQuestId);
+        }
+        need(threw, "offline QuestSceneIndex.build must still throw IllegalArgumentException on blank DialogId");
+      }
+    }
   }
 
   private static void verifyFullLifecycleAndSuppression(GameContext game) throws Exception {
@@ -411,6 +540,7 @@ public final class QuestCinematicDispatcherRegression {
         insertQuest(conn, 2, QUEST_BATCH, "MAIN", 10, simpleCompleteQuestXml(QUEST_BATCH, "CD_Ep04_Complete"));
         insertQuest(conn, 3, QUEST_FAULT, "MAIN", 10, simpleCompleteQuestXml(QUEST_FAULT, "CD_Ep04_Complete"));
         insertQuest(conn, 4, QUEST_JFR, "MAIN", 10, simpleCompleteQuestXml(QUEST_JFR, "CD_Ep04_JfrComplete"));
+        insertQuest(conn, 5, QUEST_MIXED, "MAIN", 10, mixedNodeQuestXml());
       }
       org.jfzr.data.LauncherMigration.apply(db);
     }
@@ -541,6 +671,66 @@ public final class QuestCinematicDispatcherRegression {
         + "<CompleteCondition/>"
         + "<CompleteReward/>"
         + "<CinematicDialogInfo><OnQuestCompleted value=\"" + scriptId + "\"/></CinematicDialogInfo>"
+        + "</Quest>";
+  }
+
+  private static String mixedNodeQuestXml() {
+    return "<Quest>"
+        + "<Id value=\"" + QUEST_MIXED + "\"/>"
+        + "<Category value=\"MAIN\"/>"
+        + "<Level value=\"10\"/>"
+        + "<AcceptCondition/>"
+        + "<CompleteCondition/>"
+        + "<CompleteReward/>"
+        + "<CinematicDialogInfo>"
+        + "  <OnUnknownTrigger value=\"CD_Should_Ignore\"/>"
+        + "  <OnEnterSector>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"Sec_Enter_Before\"/>"
+        + "    <Difficulty value=\"NORMAL\"/></SectorInfo><DialogId value=\"CD_Mix_Enter_Before\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"Sec_Enter_Movie\"/>"
+        + "    <Difficulty value=\"NORMAL\"/></SectorInfo><MoviePath value=\"Movie/EnterOnly.bik\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><Difficulty value=\"NORMAL\"/></SectorInfo>"
+        + "    <DialogId value=\"CD_Mix_Enter_Broken\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"Sec_Enter_After\"/>"
+        + "    <Difficulty value=\"NORMAL\"/></SectorInfo><DialogId value=\"CD_Mix_Enter_After\"/></Item>"
+        + "  </OnEnterSector>"
+        + "  <OnClearSector>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"Sec_Clear_Before\"/>"
+        + "    <Difficulty value=\"NORMAL\"/></SectorInfo><DialogId value=\"CD_Mix_Clear_Before\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"" + SECTOR_PURE_MOVIE
+        + "\"/><Difficulty value=\"NORMAL\"/></SectorInfo><MoviePath value=\"" + PURE_MOVIE_PATH + "\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"Sec_Clear_Broken\"/>"
+        + "    </SectorInfo><DialogId value=\"CD_Mix_Clear_Broken\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"Sec_Clear_After\"/>"
+        + "    <Difficulty value=\"NORMAL\"/></SectorInfo><DialogId value=\"CD_Mix_Clear_After\"/></Item>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"" + SECTOR_PURE_QUEST_MOVIE
+        + "\"/><Difficulty value=\"NORMAL\"/></SectorInfo><DialogId value=\"   \"/>"
+        + "    <QuestMoviePath value=\"" + PURE_QUEST_MOVIE_PATH + "\"/></Item>"
+        + "  </OnClearSector>"
+        + "  <OnKillNpc>"
+        + "    <Item><NpcId value=\"Npc_Kill_Before\"/><DialogId value=\"CD_Mix_Kill_Before\"/></Item>"
+        + "    <Item><NpcId value=\"Npc_Kill_Blank\"/><DialogId value=\"\"/></Item>"
+        + "    <Item><DialogId value=\"CD_Mix_Kill_Broken\"/></Item>"
+        + "    <Item><NpcId value=\"Npc_Kill_After\"/><DialogId value=\"CD_Mix_Kill_After\"/></Item>"
+        + "  </OnKillNpc>"
+        + "</CinematicDialogInfo>"
+        + "</Quest>";
+  }
+
+  private static String pureMovieOnlyQuestXml() {
+    return "<Quest>"
+        + "<Id value=\"Ep04Stage02_020_ALLMOVIE\"/>"
+        + "<Category value=\"MAIN\"/>"
+        + "<Level value=\"10\"/>"
+        + "<AcceptCondition/>"
+        + "<CompleteCondition/>"
+        + "<CompleteReward/>"
+        + "<CinematicDialogInfo>"
+        + "  <OnClearSector>"
+        + "    <Item><SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"" + SECTOR_PURE_MOVIE
+        + "\"/><Difficulty value=\"NORMAL\"/></SectorInfo><MoviePath value=\"" + PURE_MOVIE_PATH + "\"/></Item>"
+        + "  </OnClearSector>"
+        + "</CinematicDialogInfo>"
         + "</Quest>";
   }
 
