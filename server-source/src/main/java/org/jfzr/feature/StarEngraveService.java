@@ -203,24 +203,24 @@ public final class StarEngraveService {
       throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
-    assertOwnsItemInTx(conn, characterId, request.itemRowId());
-    int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
+    long canonicalItemRowId = resolveOwnedEquipmentRowIdInTx(conn, characterId, request.itemRowId());
+    int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, canonicalItemRowId);
     StarEngraveRuleCatalog.PieceRule pieceRule = requireLevelRule(ruleSet, currentLevel).pieceRule();
     if (request.pieceSlot() < 0 || request.pieceSlot() >= pieceRule.requiredPieces()) {
       throw new BusinessRejectionException("StarEngrave piece slot out of range");
     }
-    PieceState existing = loadPieceStateInTx(conn, characterId, request.itemRowId(), request.pieceSlot());
+    PieceState existing = loadPieceStateInTx(conn, characterId, canonicalItemRowId, request.pieceSlot());
     if (existing.active()) {
       throw new BusinessRejectionException("StarEngrave piece already active");
     }
     List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
-        consumeMaterialsInTx(conn, characterId, request.itemRowId(), pieceRule.materials());
+        consumeMaterialsInTx(conn, characterId, canonicalItemRowId, pieceRule.materials());
     boolean goldDeducted = deductGoldIfNeededInTx(conn, characterId, pieceRule.goldCost());
     double rate = pieceRule.successRateForAttempt(existing.attemptCount());
     boolean success = rate >= 1.0 || (rate > 0.0 && randomRollSupplier.getAsDouble() < rate);
-    upsertStarLevelInTx(conn, characterId, request.itemRowId(), currentLevel, nowMillis);
+    upsertStarLevelInTx(conn, characterId, canonicalItemRowId, currentLevel, nowMillis);
     upsertPieceStateInTx(
-        conn, characterId, request.itemRowId(), request.pieceSlot(), success, existing.attemptCount() + 1, nowMillis);
+        conn, characterId, canonicalItemRowId, request.pieceSlot(), success, existing.attemptCount() + 1, nowMillis);
     return new MakePieceOutcome(0, success, goldDeducted, syncedSlots);
   }
 
@@ -244,17 +244,17 @@ public final class StarEngraveService {
       throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
-    assertOwnsItemInTx(conn, characterId, request.itemRowId());
-    int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
+    long canonicalItemRowId = resolveOwnedEquipmentRowIdInTx(conn, characterId, request.itemRowId());
+    int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, canonicalItemRowId);
     StarEngraveRuleCatalog.LevelRule levelRule = requireLevelRule(ruleSet, currentLevel);
     assertAllPiecesActiveInTx(
-        conn, characterId, request.itemRowId(), levelRule.pieceRule().requiredPieces());
+        conn, characterId, canonicalItemRowId, levelRule.pieceRule().requiredPieces());
     StarEngraveRuleCatalog.LevelUpRule levelUpRule = levelRule.levelUpRule();
     List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
-        consumeMaterialsInTx(conn, characterId, request.itemRowId(), levelUpRule.materials());
+        consumeMaterialsInTx(conn, characterId, canonicalItemRowId, levelUpRule.materials());
     boolean goldDeducted = deductGoldIfNeededInTx(conn, characterId, levelUpRule.goldCost());
-    upsertStarLevelInTx(conn, characterId, request.itemRowId(), currentLevel + 1, nowMillis);
-    resetPiecesInTx(conn, characterId, request.itemRowId());
+    upsertStarLevelInTx(conn, characterId, canonicalItemRowId, currentLevel + 1, nowMillis);
+    resetPiecesInTx(conn, characterId, canonicalItemRowId);
     return new LevelUpOutcome(0, goldDeducted, syncedSlots);
   }
 
@@ -311,33 +311,56 @@ public final class StarEngraveService {
         && TradeModels.tableExists(conn, "character_inventory");
   }
 
-  private static void assertOwnsItemInTx(Connection conn, int characterId, long itemRowId)
-      throws SQLException {
+  private static long resolveOwnedEquipmentRowIdInTx(
+      Connection conn, int characterId, long requestItemKey) throws SQLException {
     String tabClause =
         StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
             ? " AND (tab = 0 OR equipped = 1)"
             : "";
+    String serialExpr = buildSerialMatchExpr(conn);
+    String keyClause =
+        serialExpr != null ? " AND (id = ? OR " + serialExpr + " = ?)" : " AND id = ?";
     String sql =
-        "SELECT item_id FROM character_inventory "
-            + "WHERE id = ? AND character_id = ? AND stack_count = 1"
+        "SELECT id, item_id FROM character_inventory "
+            + "WHERE character_id = ? AND stack_count = 1"
             + tabClause
             + unexpiredClause(conn)
-            + " LIMIT 1";
+            + keyClause
+            + " LIMIT 2";
+    long canonicalRowId;
     String itemId;
     try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setLong(1, itemRowId);
-      query.setInt(2, characterId);
+      query.setInt(1, characterId);
+      query.setLong(2, requestItemKey);
+      if (serialExpr != null) {
+        query.setLong(3, requestItemKey);
+      }
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
           throw new BusinessRejectionException("Target item not eligible for StarEngrave");
         }
-        itemId = rows.getString(1);
+        canonicalRowId = rows.getLong(1);
+        itemId = rows.getString(2);
+        if (rows.next()) {
+          throw new BusinessRejectionException("Ambiguous StarEngrave target item key");
+        }
       }
     }
-    if (itemId == null || itemId.isBlank()) {
+    if (canonicalRowId <= 0L || itemId == null || itemId.isBlank()) {
       throw new BusinessRejectionException("Target item id is blank");
     }
     assertEquipmentInItemInfo(conn, itemId);
+    return canonicalRowId;
+  }
+
+  private static String buildSerialMatchExpr(Connection conn) throws SQLException {
+    if (!StockLedgerRows.hasColumn(conn, "character_inventory", "item_serial")) {
+      return null;
+    }
+    if (StockLedgerRows.hasColumn(conn, "character_inventory", "item_serial_hi")) {
+      return "((COALESCE(item_serial_hi, 0) << 32) | (item_serial & 4294967295))";
+    }
+    return "(item_serial & 4294967295)";
   }
 
   private static void assertEquipmentInItemInfo(Connection conn, String itemId) throws SQLException {

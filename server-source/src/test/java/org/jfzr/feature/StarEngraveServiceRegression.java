@@ -59,6 +59,8 @@ public final class StarEngraveServiceRegression {
       verifyExpiredMaterialsAndMixedStacks();
       verifyTargetEquipmentAndExpiryGuards();
       verifyCircuitBreakerSessionMismatchAndZeroGoldUnknownChar();
+      verifyItemSerial64NormalizationAndAmbiguityReject();
+      verifyInlineLevelAndExplicitStatusBonuses();
       System.out.println("{\"starEngraveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
@@ -610,6 +612,9 @@ public final class StarEngraveServiceRegression {
       Session online = new Session("star-online-1001", channel, Stage.GAME);
       online.characterId(CHAR_A);
       online.account("StarSyncHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
 
       // 1. 0x1BF1 piece 0 spans 2 stacks: slot 0 (1->deleted) and slot 1 (3->2)
       drainPackets(channel);
@@ -964,6 +969,210 @@ public final class StarEngraveServiceRegression {
       restoreSystemProp(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyItemSerial64NormalizationAndAmbiguityReject() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-star-serial64-");
+    Path dbFile = dir.resolve("star-serial64.db");
+    StarEngraveRuleCatalog.PieceRule pieceRule =
+        new StarEngraveRuleCatalog.PieceRule(
+            1, 1000L, List.of(new StarEngraveRuleCatalog.MaterialCost(MAT_PIECE, 2)), 1.0, 0.0, 1);
+    StarEngraveRuleCatalog.LevelUpRule upRule =
+        new StarEngraveRuleCatalog.LevelUpRule(
+            2000L, List.of(new StarEngraveRuleCatalog.MaterialCost(MAT_LEVELUP, 2)));
+    StarEngraveRuleCatalog.RuleSet twoLevelRules =
+        new StarEngraveRuleCatalog.RuleSet(
+            2,
+            Map.of(
+                0, new StarEngraveRuleCatalog.LevelRule(0, pieceRule, upRule),
+                1, new StarEngraveRuleCatalog.LevelRule(1, pieceRule, upRule)));
+    StarEngraveRuleCatalog.setTestOverride(twoLevelRules);
+    StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+    try (Database db = new Database(dbFile.toString())) {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character ("
+                + "id INTEGER PRIMARY KEY, gold INTEGER NOT NULL DEFAULT 0, "
+                + "dia INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+                + "tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+                + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, "
+                + "equipped INTEGER NOT NULL DEFAULT 0, "
+                + "item_serial INTEGER NOT NULL DEFAULT 0, "
+                + "item_serial_hi INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "CREATE TABLE ItemInfo ("
+                + "Id TEXT PRIMARY KEY, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+        st.execute(
+            "INSERT INTO ItemInfo (Id, InventoryTab, EquipInfo_EquipPart) VALUES "
+                + "('TEST_WEAPON_A', 'EQUIPMENT_TAB', 'WEAPON'),"
+                + "('TEST_STAR_PIECE_MAT', 'MATERIAL_TAB', ''),"
+                + "('TEST_STAR_UP_MAT', 'MATERIAL_TAB', '')");
+        st.execute(
+            "INSERT INTO game_character (id, gold, dia, updated_at) VALUES "
+                + "(1001, 20000, 0, datetime('now'))");
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, item_serial, item_serial_hi) VALUES "
+                + "(10, 1001, 0, -1, 'TEST_WEAPON_A', 1, 1, 50001, 1),"
+                + "(62001, 1001, 2, 0, 'TEST_STAR_PIECE_MAT', 10, 0, 0, 0),"
+                + "(62002, 1001, 2, 1, 'TEST_STAR_UP_MAT', 10, 0, 0, 0)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = makeSession(CHAR_A, "TesterA");
+      long wireSerial64 = (1L << 32) | 50001L;
+
+      // Case 1: 64-bit item_serial resolves and normalizes to canonical item_row_id=10
+      Map<String, Object> pieceOut = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(wireSerial64, 0)),
+          pieceOut);
+      check(Integer.valueOf(0).equals(pieceOut.get("Result")), "64-bit serial 0x1BF1 Result=0");
+      check(Boolean.TRUE.equals(pieceOut.get("IsMakeSuccess")), "64-bit serial 0x1BF1 IsMakeSuccess=true");
+
+      Map<String, Object> upOut = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(wireSerial64)),
+          upOut);
+      check(Integer.valueOf(0).equals(upOut.get("Result")), "64-bit serial 0xD7DA Result=0");
+
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT item_row_id, star_level FROM p12_item_star_engrave WHERE character_id = ?")) {
+        ps.setInt(1, CHAR_A);
+        try (ResultSet rs = ps.executeQuery()) {
+          check(rs.next(), "64-bit serial persisted row in p12_item_star_engrave");
+          check(rs.getLong(1) == 10L, "64-bit serial normalized to canonical item_row_id=10");
+          check(rs.getInt(2) == 1, "64-bit serial leveled up to star_level=1");
+          check(!rs.next(), "64-bit serial wrote exactly one authoritative row");
+        }
+      }
+      P12ItemWireHelper.StarEngraveData loaded = StarEngraveService.loadStarEngraveData(dao, CHAR_A, 10L);
+      check(loaded.level() == 1, "loadStarEngraveData by canonical id=10 returns level=1");
+
+      // Case 2a: Legacy u64=10 (canonical row id) remains compatible on the same item
+      Map<String, Object> legacyPieceOut = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(10L, 0)),
+          legacyPieceOut);
+      check(Integer.valueOf(0).equals(legacyPieceOut.get("Result")), "legacy id=10 0x1BF1 Result=0");
+
+      // Case 2b: Ambiguity collision (row id=50001 and another row with item_serial=50001) fails closed
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, item_serial, item_serial_hi) VALUES "
+                + "(50001, 1001, 0, 1, 'TEST_WEAPON_A', 1, 0, 99999, 0),"
+                + "(20, 1001, 0, 2, 'TEST_WEAPON_A', 1, 0, 50001, 0)");
+      }
+      long goldBeforeAmbig = queryGold(db, CHAR_A);
+      int pieceMatBeforeAmbig = queryMaterialCount(db, CHAR_A, MAT_PIECE);
+      int upMatBeforeAmbig = queryMaterialCount(db, CHAR_A, MAT_LEVELUP);
+
+      Map<String, Object> ambigPiece = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(50001L, 0)),
+          ambigPiece);
+      check(Integer.valueOf(1).equals(ambigPiece.get("Result")), "ambiguous key 0x1BF1 Result=1");
+      check(Boolean.FALSE.equals(ambigPiece.get("IsMakeSuccess")), "ambiguous key 0x1BF1 IsMakeSuccess=false");
+
+      Map<String, Object> ambigUp = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(50001L)),
+          ambigUp);
+      check(Integer.valueOf(1).equals(ambigUp.get("Result")), "ambiguous key 0xD7DA Result=1");
+      check(queryGold(db, CHAR_A) == goldBeforeAmbig, "ambiguous key did not deduct gold");
+      check(queryMaterialCount(db, CHAR_A, MAT_PIECE) == pieceMatBeforeAmbig, "ambiguous key did not deduct piece mat");
+      check(queryMaterialCount(db, CHAR_A, MAT_LEVELUP) == upMatBeforeAmbig, "ambiguous key did not deduct up mat");
+    } finally {
+      StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyInlineLevelAndExplicitStatusBonuses() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-star-bonuses-");
+    StarEngraveRuleCatalog.clearTestOverride();
+    try {
+      // Case 3: Inline <Status> inside <Level StarLevel="k"> maps to target star level k + 1
+      Path inlineXmlFile = dir.resolve("StarEngraveInfo_inline.xml");
+      String inlineXml =
+          """
+          <allm version="(0,0)">
+            <StarEngraveInfo>
+              <MaxLevel value="2" />
+              <Level StarLevel="0" RequiredPieces="1" PieceGoldCost="100" BaseSuccessRate="1.0" LevelUpGoldCost="200">
+                <Status Key="AttackPower" Value="100" />
+              </Level>
+              <Level StarLevel="1" RequiredPieces="1" PieceGoldCost="200" BaseSuccessRate="1.0" LevelUpGoldCost="400">
+                <Status Key="AttackPower" Value="250" />
+              </Level>
+            </StarEngraveInfo>
+          </allm>
+          """;
+      Files.writeString(inlineXmlFile, inlineXml, StandardCharsets.UTF_8);
+      StarEngraveRuleCatalog.RuleSet inlineSet =
+          StarEngraveRuleCatalog.loadFromXml(inlineXmlFile).orElseThrow();
+      check(inlineSet.statusBonusesForLevel(0).isEmpty(), "inline bonus level 0 is empty");
+      check(
+          Math.abs(inlineSet.statusBonusesForLevel(1).getOrDefault("AttackPower", -1f) - 100.0f) < 1e-4f,
+          "inline bonus level 1 has AttackPower=100.0");
+      check(
+          Math.abs(inlineSet.statusBonusesForLevel(2).getOrDefault("AttackPower", -1f) - 250.0f) < 1e-4f,
+          "inline bonus level 2 (maxLevel) has AttackPower=250.0");
+
+      // Case 4: Explicit <StatusBonuses> overrides inline mapping for specified star levels
+      Path overrideXmlFile = dir.resolve("StarEngraveInfo_override.xml");
+      String overrideXml =
+          """
+          <allm version="(0,0)">
+            <StarEngraveInfo>
+              <MaxLevel value="2" />
+              <Level StarLevel="0" RequiredPieces="1" PieceGoldCost="100" BaseSuccessRate="1.0" LevelUpGoldCost="200">
+                <Status Key="AttackPower" Value="100" />
+              </Level>
+              <Level StarLevel="1" RequiredPieces="1" PieceGoldCost="200" BaseSuccessRate="1.0" LevelUpGoldCost="400">
+                <Status Key="AttackPower" Value="250" />
+              </Level>
+              <StatusBonuses>
+                <Entry StarLevel="1">
+                  <Status Key="AttackPower" Value="150" />
+                </Entry>
+                <Entry StarLevel="2">
+                  <Status Key="AttackPower" Value="400" />
+                </Entry>
+              </StatusBonuses>
+            </StarEngraveInfo>
+          </allm>
+          """;
+      Files.writeString(overrideXmlFile, overrideXml, StandardCharsets.UTF_8);
+      StarEngraveRuleCatalog.RuleSet overrideSet =
+          StarEngraveRuleCatalog.loadFromXml(overrideXmlFile).orElseThrow();
+      check(overrideSet.statusBonusesForLevel(0).isEmpty(), "override bonus level 0 is empty");
+      check(
+          Math.abs(overrideSet.statusBonusesForLevel(1).getOrDefault("AttackPower", -1f) - 150.0f) < 1e-4f,
+          "explicit StatusBonuses overrides level 1 AttackPower=150.0");
+      check(
+          Math.abs(overrideSet.statusBonusesForLevel(2).getOrDefault("AttackPower", -1f) - 400.0f) < 1e-4f,
+          "explicit StatusBonuses overrides level 2 AttackPower=400.0");
+    } finally {
       deleteTree(dir);
     }
   }
