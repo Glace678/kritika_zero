@@ -9,6 +9,7 @@ package org.jfzr.expansion.l019;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -53,11 +54,40 @@ public final class L019S2cFrameCodec_PR897 {
   public static final RawLzmaCodec.Properties EVENT_NOTICE_LZMA_PROPERTIES =
       new RawLzmaCodec.Properties(3, 0, 2, 16384);
 
+  private static final long APPLE_EPOCH_TO_UNIX_EPOCH_SECONDS = 17_987_443_200L;
+  private static final long MAX_APPLE_MICROS_EPOCH_SECONDS =
+      (Long.MAX_VALUE / 1_000_000L) - APPLE_EPOCH_TO_UNIX_EPOCH_SECONDS;
   private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
   private static final long DOTNET_TICKS_PER_SECOND = 10_000_000L;
 
   private L019S2cFrameCodec_PR897() {}
 
+  /**
+   * 统一将 LocalDateTime 编码为客户端原生 Apple::DateTime（1400-01-01 纪元微秒，typeTag=30425）。
+   * 供 0xD479（StartTime/EndTime）与 0xF6BC（ServerTime）共享调用。
+   */
+  public static long toAppleMicroseconds(LocalDateTime dateTime) {
+    Objects.requireNonNull(dateTime, "dateTime");
+    return LoginProtocolCodec.appleMicroseconds(dateTime);
+  }
+
+  /**
+   * 将 UTC Unix 纪元秒编码为客户端原生 Apple::DateTime（1400-01-01 UTC 纪元微秒）。
+   * 对 <= 0 或超过 64 位微秒上限的非法纪元秒值安全回退返回 0L。
+   */
+  public static long toAppleMicroseconds(long epochSeconds) {
+    if (epochSeconds <= 0L || epochSeconds > MAX_APPLE_MICROS_EPOCH_SECONDS) {
+      return 0L;
+    }
+    return toAppleMicroseconds(
+        LocalDateTime.ofInstant(Instant.ofEpochSecond(epochSeconds), ZoneOffset.UTC));
+  }
+
+  /**
+   * @deprecated 历史 .NET 100ns ticks（0001-01-01 纪元）换算，与原生 Apple::DateTime 线格式不兼容；
+   *     请改用 {@link #toAppleMicroseconds(long)}。
+   */
+  @Deprecated
   public static long toDotNetTicks(long epochSeconds) {
     if (epochSeconds <= 0L) {
       return 0L;
@@ -91,8 +121,8 @@ public final class L019S2cFrameCodec_PR897 {
         instance.finishGuildId(),
         instance.finishClassType(),
         overcome,
-        toDotNetTicks(instance.windowStartEpoch()),
-        toDotNetTicks(instance.windowEndEpoch()));
+        toAppleMicroseconds(instance.windowStartEpoch()),
+        toAppleMicroseconds(instance.windowEndEpoch()));
   }
 
   public static Packet encodeWorldBossInfo(
@@ -106,8 +136,8 @@ public final class L019S2cFrameCodec_PR897 {
       long finishGuildId,
       int finishClassType,
       boolean isOvercome,
-      long startTimeDotNetTicks,
-      long endTimeDotNetTicks) {
+      long startTimeAppleMicros,
+      long endTimeAppleMicros) {
     String safeFinishPlayer = finishPlayerName == null ? "" : finishPlayerName;
     byte[] body =
         new PacketWriter()
@@ -125,10 +155,10 @@ public final class L019S2cFrameCodec_PR897 {
             .u8(isOvercome ? 1 : 0)
             .fieldTag("StartTime")
             .u16(DATETIME_TYPE_TAG)
-            .u64(startTimeDotNetTicks)
+            .u64(startTimeAppleMicros)
             .fieldTag("EndTime")
             .u16(DATETIME_TYPE_TAG)
-            .u64(endTimeDotNetTicks)
+            .u64(endTimeAppleMicros)
             .toByteArray();
     return new Packet(OP_GET_WORLD_BOSS_INFO, body);
   }
@@ -165,7 +195,7 @@ public final class L019S2cFrameCodec_PR897 {
 
   public static Packet encodeEventNoticeInfoEnd(LocalDateTime serverTime) {
     Objects.requireNonNull(serverTime, "serverTime");
-    long appleMicros = LoginProtocolCodec.appleMicroseconds(serverTime);
+    long appleMicros = toAppleMicroseconds(serverTime);
     return new Packet(OP_SET_EVENT_NOTICE_INFO_END, LoginProtocolCodec.configurationEnd(appleMicros));
   }
 

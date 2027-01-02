@@ -444,7 +444,7 @@ org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(gameContext::sendPacket
 
 | 协议 | 实测二进制 Opcode | 原生协议名 | 受众范围 | 编码入口 | 关键约束 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 世界 Boss 状态推送 | `0xD479` (`54393`) | `RankSystem::GetWorldBossInfo` | 全服在线 `Stage.GAME` | `L019S2cFrameCodec.encodeWorldBossInfo(...)` | 未收录于 `p12_s2c_catalog.tsv`，按 `native_structured_schema.xml:L105` 编码，.NET ticks + `DATETIME_TAG=30425` |
+| 世界 Boss 状态推送 | `0xD479` (`54393`) | `RankSystem::GetWorldBossInfo` | 全服在线 `Stage.GAME` | `L019S2cFrameCodec_PR897.encodeWorldBossInfo(...)` | 未收录于 `p12_s2c_catalog.tsv`，按 `native_structured_schema.xml:L105` 编码，Apple 微秒（`1400-01-01` UTC 基准，`LoginProtocolCodec.appleMicroseconds`）+ `DATETIME_TAG=30425`（`<= 0` 或溢出安全回退 `0L`） |
 | 公会 Boss 召唤通知 | `0xF6CC` (`63180`) | `GuildSystem::NoticeGuildBossSummoned` | 目标公会在线 `Stage.GAME` 成员 | `L019S2cFrameCodec.encodeNoticeGuildBossSummoned()` | `EMPTY` 零字节载荷，与 `P12BinaryWireCodec.encodeS2c(0xF6CC, Map.of())` 等价 |
 | 团本系统消息 | `0xCD99` (`52633`) | `RaidSystem::RaidSystemMessage` | 目标团本在线 `Stage.GAME` 成员 | `L019S2cFrameCodec.encodeRaidSystemMessage(result, msg)` | `Result\|i32;Message\|wstring`，委托 `P12BinaryWireCodec.encodeS2c`，`null` 规整为空串 |
 | 活动公告列表 | `0xD085` (`53381`) | `EventSystem::SetEventNoticeInfos` | 全服在线 `Stage.GAME` / 单会话登录补发 | `L019S2cFrameCodec.encodeEventNoticeInfos(rows)` | **严禁使用 `opcodes.csv` 公式哈希 `0x4FAC`**；LZMA `(3,0,2,16384)`，保留 `CompressedEventNoticeInfos` 与 `Propertices0..4` |
@@ -504,6 +504,7 @@ org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(gameContext::sendPacket
       .ifPresent(inst -> ctx.l019PushDispatcher().broadcastWorldBossSnapshot(inst));
   ```
 - **兜底与预警**：内置 5 秒周期巡检负责 T-5 分钟 / T-1 分钟开启前预警，以及状态跃迁（`ACTIVE` / `KILLED` / `EXPIRED`）的去重兜底广播。
+- **只读排查备注（`Apple::DateTime` 跨路径口径对齐）**：`L019S2cFrameCodec_PR897.encodeWorldBossInfo` 已将 `0xD479` 的 `StartTime`/`EndTime`（`typeTag=30425`）统一切换为 `LoginProtocolCodec.appleMicroseconds`（`1400-01-01` UTC 纪元微秒），与同文件 `0xF6BC`（`ServerTime`）及 `ServerFrameCatalog.java:L342` 保持一致。次日合流接线时，请同步核查上游存量主动查询路径 `server-source/src/main/java/org/jfzr/world/zenithboss/WorldBossQueries.java`（`L101-L102`、`L300`）中的历史 `toDotNetTicks` 用法，避免主动查询（`WorldBossQueries.infoPacket`）与主动推送（`L019S2cFrameCodec_PR897.encodeWorldBossInfo`）在 `0xD479` 时间字段上出现口径分叉。
 
 ### 2.4 `RaidInstanceService` 团本事件与失败路径接线（`0xCD99`）
 
