@@ -141,6 +141,7 @@ public final class L003PostCommitSync {
     if (room != null && room.combat() != null) {
       clearStageCombatState(room.combat());
     }
+    clientSession.combatPlayerMp(-1.0);
 
     int detachedBuffs = 0;
     int removedFloors = 0;
@@ -148,6 +149,7 @@ public final class L003PostCommitSync {
     if (buffScheduler != null && playerSerial > 0) {
       detachedBuffs = buffScheduler.detachAll(playerSerial, true, nowMs);
       removedFloors = clearOwnerFloors(buffScheduler, playerSerial, nowMs);
+      buffScheduler.removeActor(playerSerial);
     }
 
     Phase8GameplayRouter.clearAwakeningState(characterId);

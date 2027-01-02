@@ -46,6 +46,8 @@ final class L003SkillStateSupport {
     if (L003SkillLedgerSupport.tableExists(conn, "character_skill_event")) {
       deleteFromSkillTable(conn, "character_skill_event", characterId);
     }
+    deleteByCharacterIdIfTableExists(conn, "character_skill_cooldown", characterId);
+    deleteByCharacterIdIfTableExists(conn, "character_combat_mp", characterId);
     int clearedQuickSlots = cleanInvalidItemQuickSlots(conn, characterId, newClassCode);
     return new StripSummary(List.copyOf(removed), clearedQuickSlots);
   }
@@ -113,6 +115,18 @@ final class L003SkillStateSupport {
       throws SQLException {
     String sql =
         "DELETE FROM " + table + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void deleteByCharacterIdIfTableExists(
+      Connection conn, String table, long characterId) throws SQLException {
+    if (!L003SkillLedgerSupport.tableExists(conn, table)) {
+      return;
+    }
+    String sql = "DELETE FROM " + table + " WHERE character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.executeUpdate();
