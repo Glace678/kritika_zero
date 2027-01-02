@@ -56,6 +56,8 @@ public final class L011SoulCapacityAndSlotTest {
         testExpansionTo24DeltaFallbackAndClamp(db);
         testLegacyExcess20SoulsReadOnlyAndDisassemble(db);
         testSlotLockPagingAndToggleFlag(db);
+        testLockedEmptySlotPreservedAcrossSyncAndWrites(db);
+        testUnexpandedExcessSoulNotSyncedToMetaOrPage1(db);
       }
       System.out.println("PASS L011SoulCapacityAndSlotTest assertions=" + assertions);
     } finally {
@@ -267,5 +269,81 @@ public final class L011SoulCapacityAndSlotTest {
         System.setProperty(L011SoulCapacityPolicy.ENABLED_PROPERTY, previous);
       }
     }
+  }
+
+  private static void testLockedEmptySlotPreservedAcrossSyncAndWrites(Database db) throws Exception {
+    long owner = 105L;
+    execSql(db, "INSERT INTO account VALUES (5,'u5')");
+    execSql(db, "INSERT INTO game_character VALUES (105,5,'HeroLockGuard',60,50000)");
+    L011SoulSlotStore.ensureSchema(db);
+
+    // 预置已锁定空槽 slot=0 以及一颗未入槽的 p9_souls 记录，触发 syncMissingSlotsInTxn
+    execSql(
+        db,
+        "INSERT INTO l011_soul_slot_meta(owner,slot_index,page_index,locked) VALUES(105,0,0,1)");
+    execSql(db, "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES(105,'Soul_Fire',1,0,1)");
+
+    SlotOpResult allocRes =
+        L011SoulSlotStore.allocateFirstFreeSlot(db, owner, "Soul_Ice", 1, true);
+    check(allocRes.ok() && allocRes.slotIndex() == 2, "已锁定空槽 0 跳过，未追踪灵魂占 1，新分配落入 2");
+    SlotMeta afterAlloc = L011SoulSlotStore.slotMeta(db, owner, 0);
+    check(afterAlloc != null && afterAlloc.locked(), "allocateFirstFreeSlot 后 slot=0 保持 locked=true");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105 AND slot_index=0") == 0,
+        "已锁定空槽 0 未被 syncMissingSlotsInTxn 占用");
+
+    SlotOpResult storeLocked =
+        L011SoulSlotStore.storeAtSlot(db, owner, "Soul_Fire", 1, true, 0);
+    check(storeLocked.statusCode() == 1, "禁止直接写入已锁定空槽 0");
+    SlotOpResult storeOther =
+        L011SoulSlotStore.storeAtSlot(db, owner, "Soul_Fire", 1, true, 3);
+    check(storeOther.ok() && storeOther.slotIndex() == 3, "写入其他空闲槽位 3 成功");
+    SlotMeta afterStore = L011SoulSlotStore.slotMeta(db, owner, 0);
+    check(afterStore != null && afterStore.locked(), "storeAtSlot 后 slot=0 保持 locked=true");
+
+    SlotOpResult lockEmpty = L011SoulSlotStore.setSlotLocked(db, owner, 0, false);
+    check(lockEmpty.statusCode() == 1, "空槽调用 setSlotLocked 被拒绝且不改写既有锁标志");
+    SlotOpResult lockOther = L011SoulSlotStore.setSlotLocked(db, owner, 3, true);
+    check(lockOther.ok(), "锁定其他已占槽位 3 成功");
+    SlotMeta afterLock = L011SoulSlotStore.slotMeta(db, owner, 0);
+    check(afterLock != null && afterLock.locked(), "setSlotLocked 后 slot=0 保持 locked=true");
+
+    SlotOpResult moveOther = L011SoulSlotStore.moveOrSwap(db, owner, 2, 4);
+    check(moveOther.ok() && moveOther.slotIndex() == 4, "移动其他槽位 2->4 成功");
+    SlotMeta afterMove = L011SoulSlotStore.slotMeta(db, owner, 0);
+    check(afterMove != null && afterMove.locked(), "moveOrSwap 后 slot=0 保持 locked=true");
+  }
+
+  private static void testUnexpandedExcessSoulNotSyncedToMetaOrPage1(Database db) throws Exception {
+    long owner = 106L;
+    execSql(db, "INSERT INTO account VALUES (6,'u6')");
+    execSql(db, "INSERT INTO game_character VALUES (106,6,'HeroExcessGuard',60,50000)");
+    check(L011SoulCapacityPolicy.resolveUnlockedCapacity(db, owner) == 16, "未扩容角色默认容量 16");
+
+    // 写入 16 颗合法槽位 0..15，再在 p9_souls 预置第 17 颗（对应越界 slot=16）
+    for (int slot = 0; slot < 16; slot++) {
+      SlotOpResult res = L011SoulSlotStore.storeAtSlot(db, owner, "Soul_Fire", 1, true, slot);
+      check(res.ok() && res.slotIndex() == slot, "合法槽位写入 " + slot);
+    }
+    execSql(db, "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES(106,'Soul_Ice',1,0,2)");
+
+    // 触发受保护写操作（内部会执行 syncMissingSlotsInTxn）
+    SlotOpResult lockRes = L011SoulSlotStore.setSlotLocked(db, owner, 0, true);
+    check(lockRes.ok(), "合法槽位 0 锁定触发同步后正常提交");
+
+    check(
+        L011SoulSlotStore.slotMeta(db, owner, 16) == null,
+        "未扩容角色越界 slot=16 不得写入 l011_soul_slot_meta");
+    check(
+        scalar(db, "SELECT count(*) FROM l011_soul_slot_meta WHERE owner=106 AND slot_index>=16")
+            == 0,
+        "l011_soul_slot_meta 中不存在 slot>=16 记录");
+    Map<Integer, Long> page1 = L011SoulSlotStore.listSlotsByPage(db, owner, 1);
+    check(page1.isEmpty() && !page1.containsKey(16), "未扩容角色第 1 页视图不包含 slot=16");
+
+    SlotOpResult lockExcess = L011SoulSlotStore.setSlotLocked(db, owner, 16, true);
+    check(lockExcess.statusCode() == 1, "未扩容角色禁止锁定越界 slot=16");
+    check(L011SoulSlotStore.slotMeta(db, owner, 16) == null, "拒绝后仍无 slot=16 元数据");
+    check(L011SoulSlotStore.countSouls(db, owner) == 17, "历史超额 p9_souls 记录未被主动删除");
   }
 }

@@ -167,6 +167,9 @@ public final class L011SoulSlotStore {
         db,
         owner,
         (conn, unlocked) -> {
+          if (!L011SoulCapacityPolicy.canWriteToSlot(slotIndex, unlocked)) {
+            return SlotOpResult.rejected(unlocked, "SLOT_EXCEEDS_UNLOCKED_CAPACITY");
+          }
           long oid = readSlotOid(conn, owner, slotIndex);
           if (oid <= 0L) {
             return SlotOpResult.rejected(unlocked, "EMPTY_SLOT");
@@ -186,13 +189,19 @@ public final class L011SoulSlotStore {
 
   public static Map<Integer, Long> listSlotsByPage(Database db, long owner, int pageIndex)
       throws SQLException {
-    if (pageIndex < 0) {
+    if (db == null || owner <= 0 || pageIndex < 0) {
+      return Map.of();
+    }
+    int unlocked = L011SoulCapacityPolicy.resolveUnlockedCapacity(db, owner);
+    if (!L011SoulCapacityPolicy.isPageUnlocked(pageIndex, unlocked)) {
       return Map.of();
     }
     Map<Integer, Long> pageOut = new TreeMap<>();
     for (Map.Entry<Integer, Long> entry : listSlots(db, owner).entrySet()) {
-      if (L011SoulCapacityPolicy.pageOfSlot(entry.getKey()) == pageIndex) {
-        pageOut.put(entry.getKey(), entry.getValue());
+      int slot = entry.getKey();
+      if (L011SoulCapacityPolicy.canWriteToSlot(slot, unlocked)
+          && L011SoulCapacityPolicy.pageOfSlot(slot) == pageIndex) {
+        pageOut.put(slot, entry.getValue());
       }
     }
     return Collections.unmodifiableMap(pageOut);
@@ -235,7 +244,7 @@ public final class L011SoulSlotStore {
     try (Connection conn = db.open();
         WriteTxn tx = new WriteTxn(conn)) {
       int unlocked = L011SoulCapacityPolicy.resolveUnlockedCapacity(conn, owner);
-      syncMissingSlotsInTxn(conn, owner);
+      syncMissingSlotsInTxn(conn, owner, unlocked);
       SlotOpResult result = op.execute(conn, unlocked);
       if (result.ok()) {
         tx.commit();
@@ -396,22 +405,33 @@ public final class L011SoulSlotStore {
         == 1;
   }
 
-  private static void syncMissingSlotsInTxn(Connection conn, long owner) throws SQLException {
+  private static void syncMissingSlotsInTxn(Connection conn, long owner, int unlockedCapacity)
+      throws SQLException {
     List<Long> missing = findUntrackedSoulOids(conn, owner);
     if (missing.isEmpty()) {
       return;
     }
+    int limit = L011SoulCapacityPolicy.clampCapacity(unlockedCapacity);
     Set<Integer> used = readUsedSlots(conn, owner);
     int nextSlot = 0;
     for (long oid : missing) {
-      while (nextSlot < MAX_SOUL_CAPACITY && used.contains(nextSlot)) {
+      while (nextSlot < MAX_SOUL_CAPACITY
+          && (used.contains(nextSlot) || isSlotLocked(conn, owner, nextSlot))) {
         nextSlot++;
       }
       if (nextSlot >= MAX_SOUL_CAPACITY) {
         return;
       }
       exec(conn, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)", owner, nextSlot, oid);
-      upsertSlotMeta(conn, owner, nextSlot, L011SoulCapacityPolicy.pageOfSlot(nextSlot), 0);
+      if (L011SoulCapacityPolicy.canWriteToSlot(nextSlot, limit)) {
+        exec(
+            conn,
+            "INSERT OR IGNORE INTO l011_soul_slot_meta(owner,slot_index,page_index,locked)"
+                + " VALUES(?,?,?,0)",
+            owner,
+            nextSlot,
+            L011SoulCapacityPolicy.pageOfSlot(nextSlot));
+      }
       used.add(nextSlot);
       nextSlot++;
     }
