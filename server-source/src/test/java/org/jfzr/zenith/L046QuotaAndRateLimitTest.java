@@ -38,6 +38,8 @@ public final class L046QuotaAndRateLimitTest {
     verifyNonPositiveQuotaFallback();
     verifyIpNormalizationEquivalence();
     verifyStageIsolationProtectsGame();
+    verifyWorldStatusDedicatedPoolFullCapacity();
+    verifySharedPoolsRetainEntryStageCap();
     verifyRateLimiterNegativeBytesAndSubWindowAndRollback();
     verifyConnectionHandlerStickyPacketAndUnauthBytes();
     System.out.println("L046_QUOTA_AND_RATE_LIMIT_TEST=PASS");
@@ -218,6 +220,99 @@ public final class L046QuotaAndRateLimitTest {
     }
     require(quota.activeTotal() == 0 && quota.activeEntryStage() == 0, "stage isolation leaked permits");
     System.out.println("check4_stage_isolation=ok");
+  }
+
+  private static void verifyWorldStatusDedicatedPoolFullCapacity() {
+    ConnectionQuota wsQuota = ConnectionQuota.defaultFor(Stage.WORLD_STATUS);
+    require(wsQuota == ConnectionQuota.worldStatus(), "defaultFor(WORLD_STATUS) must return dedicated pool");
+    String prevGlobal = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+    String prevPerIp = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP);
+    List<ConnectionQuota.Permit> permits = new ArrayList<>();
+    try {
+      System.clearProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+      require(
+          wsQuota.maxEntryStage() == ConnectionQuota.DEFAULT_WORLD_STATUS_MAX_GLOBAL,
+          "default WORLD_STATUS maxEntryStage should equal full global capacity, got " + wsQuota.maxEntryStage());
+
+      System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, "10");
+      System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, "10");
+      require(wsQuota.maxEntryStage() == 10, "expected WORLD_STATUS maxEntryStage==10, got " + wsQuota.maxEntryStage());
+
+      for (int i = 0; i < 10; i++) {
+        var res = wsQuota.tryAcquire(Stage.WORLD_STATUS, "10.10.0." + (i + 1));
+        require(res.allowed(), "WORLD_STATUS dedicated pool rejected permit " + i + ": " + res.reason());
+        permits.add(res.permit());
+      }
+      require(wsQuota.activeTotal() == 10 && wsQuota.activeEntryStage() == 10, "WORLD_STATUS active counts mismatch");
+
+      var overflow = wsQuota.tryAcquire(Stage.WORLD_STATUS, "10.10.0.11");
+      require(
+          !overflow.allowed() && "global_limit".equals(overflow.reason()),
+          "11th WORLD_STATUS acquire should fail with global_limit, got " + overflow.reason());
+
+      System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, "20");
+      require(
+          wsQuota.maxEntryStage() == 20,
+          "dynamic WORLD_STATUS maxEntryStage did not track property update, got " + wsQuota.maxEntryStage());
+    } finally {
+      permits.forEach(ConnectionQuota.Permit::release);
+      restoreProp(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, prevGlobal);
+      restoreProp(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, prevPerIp);
+    }
+    require(
+        wsQuota.activeTotal() == 0 && wsQuota.activeEntryStage() == 0,
+        "WORLD_STATUS dedicated pool leaked permits: total="
+            + wsQuota.activeTotal()
+            + " entry="
+            + wsQuota.activeEntryStage());
+    System.out.println("check4b_world_status_dedicated_pool_full_capacity=ok");
+  }
+
+  private static void verifySharedPoolsRetainEntryStageCap() {
+    assertSharedPoolEntryCapAndGameReserve(new ConnectionQuota(10, 10), "custom(10,10)");
+
+    String prevGlobal = System.getProperty(ConnectionQuota.PROP_MAX_GLOBAL);
+    String prevPerIp = System.getProperty(ConnectionQuota.PROP_MAX_PER_IP);
+    try {
+      System.setProperty(ConnectionQuota.PROP_MAX_GLOBAL, "10");
+      System.setProperty(ConnectionQuota.PROP_MAX_PER_IP, "10");
+      assertSharedPoolEntryCapAndGameReserve(ConnectionQuota.shared(), "shared(10,10)");
+    } finally {
+      restoreProp(ConnectionQuota.PROP_MAX_GLOBAL, prevGlobal);
+      restoreProp(ConnectionQuota.PROP_MAX_PER_IP, prevPerIp);
+    }
+    System.out.println("check4c_shared_pools_retain_entry_stage_cap=ok");
+  }
+
+  private static void assertSharedPoolEntryCapAndGameReserve(ConnectionQuota quota, String label) {
+    require(quota.maxEntryStage() == 3, label + " expected maxEntryStage==3, got " + quota.maxEntryStage());
+    List<ConnectionQuota.Permit> permits = new ArrayList<>();
+    try {
+      for (int i = 0; i < 3; i++) {
+        Stage stage = (i % 2 == 0) ? Stage.WORLD_STATUS : Stage.GATEWAY;
+        var res = quota.tryAcquire(stage, "10.20.0." + (i + 1));
+        require(res.allowed(), label + " entry acquire failed at " + i + ": " + res.reason());
+        permits.add(res.permit());
+      }
+      var wsOverflow = quota.tryAcquire(Stage.WORLD_STATUS, "10.20.1.1");
+      var gwOverflow = quota.tryAcquire(Stage.GATEWAY, "10.20.1.2");
+      require(!wsOverflow.allowed() && "stage_limit".equals(wsOverflow.reason()), label + " WORLD_STATUS not capped");
+      require(!gwOverflow.allowed() && "stage_limit".equals(gwOverflow.reason()), label + " GATEWAY not capped");
+
+      for (int i = 0; i < 7; i++) {
+        var gameRes = quota.tryAcquire(Stage.GAME, "10.21.0." + (i + 1));
+        require(gameRes.allowed(), label + " GAME acquire failed at " + i + ": " + gameRes.reason());
+        permits.add(gameRes.permit());
+      }
+      require(
+          quota.activeEntryStage() == 3,
+          label + " GAME should not increment activeEntryStage, got " + quota.activeEntryStage());
+      var gameOverflow = quota.tryAcquire(Stage.GAME, "10.21.1.1");
+      require(!gameOverflow.allowed() && "global_limit".equals(gameOverflow.reason()), label + " global_limit failed");
+    } finally {
+      permits.forEach(ConnectionQuota.Permit::release);
+    }
+    require(quota.activeTotal() == 0 && quota.activeEntryStage() == 0, label + " leaked permits");
   }
 
   private static void verifyRateLimiterNegativeBytesAndSubWindowAndRollback() {
