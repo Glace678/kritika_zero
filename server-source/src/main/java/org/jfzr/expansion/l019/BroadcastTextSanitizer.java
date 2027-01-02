@@ -15,6 +15,7 @@ import java.util.Locale;
  */
 public final class BroadcastTextSanitizer {
   public static final int MAX_SENDER_NAME_CODE_POINTS = 32;
+  public static final int MAX_SENDER_NAME_RAW_LENGTH = 256;
   public static final int DEFAULT_PLAYER_MAX_CODE_POINTS = 120;
   public static final int DEFAULT_SYSTEM_MAX_CODE_POINTS = 240;
   private static final int MIN_RAW_LENGTH_CAP = 480;
@@ -43,7 +44,8 @@ public final class BroadcastTextSanitizer {
   private BroadcastTextSanitizer() {}
 
   public static String sanitizeSenderName(String rawName, int characterId) {
-    String stripped = stripDisallowedCodePoints(rawName).strip();
+    String bounded = capRawLength(rawName, MAX_SENDER_NAME_RAW_LENGTH);
+    String stripped = normalizeSpaceSeparators(stripDisallowedCodePoints(bounded)).strip();
     if (stripped.isEmpty()) {
       return fallbackPlayerName(characterId);
     }
@@ -59,7 +61,8 @@ public final class BroadcastTextSanitizer {
   }
 
   public static String sanitizeSystemLabel(String rawLabel) {
-    String stripped = stripDisallowedCodePoints(rawLabel).strip();
+    String bounded = capRawLength(rawLabel, MAX_SENDER_NAME_RAW_LENGTH);
+    String stripped = normalizeSpaceSeparators(stripDisallowedCodePoints(bounded)).strip();
     if (stripped.isEmpty()) {
       return "SYSTEM";
     }
@@ -106,12 +109,33 @@ public final class BroadcastTextSanitizer {
   }
 
   public static boolean isDisallowedCodePoint(int cp) {
+    if (!Character.isValidCodePoint(cp) || Character.isISOControl(cp)) {
+      return true;
+    }
     int type = Character.getType(cp);
-    return Character.isISOControl(cp)
-        || type == Character.FORMAT
-        || type == Character.SURROGATE
-        || cp == 0x2028
-        || cp == 0x2029;
+    if (type == Character.FORMAT || type == Character.SURROGATE) {
+      return true;
+    }
+    if (cp == 0x2028 || cp == 0x2029) {
+      return true;
+    }
+    return isInvisibleFillerOrSelector(cp) || isNonCharacter(cp);
+  }
+
+  private static boolean isInvisibleFillerOrSelector(int cp) {
+    if (cp == 0x034F || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF)) {
+      return true;
+    }
+    return cp == 0x3164
+        || cp == 0xFFA0
+        || cp == 0x2800
+        || cp == 0x115F
+        || cp == 0x1160
+        || cp == 0x180E;
+  }
+
+  private static boolean isNonCharacter(int cp) {
+    return (cp >= 0xFDD0 && cp <= 0xFDEF) || ((cp & 0xFFFF) >= 0xFFFE);
   }
 
   public static boolean hasDisallowedCodePoint(String value) {
@@ -148,6 +172,9 @@ public final class BroadcastTextSanitizer {
     if (matchesBracketedOrDelimitedTitle(leadingStripped, startsWithBracket)) {
       return true;
     }
+    if (matchesCompressedPrefixBeforeDelimiter(leadingStripped)) {
+      return true;
+    }
     if (startsWithBracket) {
       return matchesChineseTitle(compact) || matchesEnglishTitle(compact);
     }
@@ -164,7 +191,7 @@ public final class BroadcastTextSanitizer {
     if (hasDisallowedCodePoint(rawText)) {
       throw new IllegalArgumentException("Broadcast text contains disallowed control/format chars");
     }
-    String stripped = rawText.strip();
+    String stripped = normalizeSpaceSeparators(rawText).strip();
     int codePoints = stripped.codePointCount(0, stripped.length());
     if (codePoints == 0 || codePoints > maxCodePoints) {
       throw new IllegalArgumentException("Broadcast text is empty or exceeds code point limit");
@@ -180,6 +207,37 @@ public final class BroadcastTextSanitizer {
 
   private static String fallbackPlayerName(int characterId) {
     return "Player#" + characterId;
+  }
+
+  private static String capRawLength(String raw, int maxRawLength) {
+    if (raw == null || raw.isEmpty()) {
+      return "";
+    }
+    if (raw.length() <= maxRawLength) {
+      return raw;
+    }
+    int limit = maxRawLength;
+    if (Character.isHighSurrogate(raw.charAt(limit - 1))) {
+      limit--;
+    }
+    return raw.substring(0, limit);
+  }
+
+  private static String normalizeSpaceSeparators(String value) {
+    if (value == null || value.isEmpty()) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(value.length());
+    for (int i = 0; i < value.length(); ) {
+      int cp = value.codePointAt(i);
+      i += Character.charCount(cp);
+      if (Character.getType(cp) == Character.SPACE_SEPARATOR) {
+        out.append(' ');
+      } else {
+        out.appendCodePoint(cp);
+      }
+    }
+    return out.toString();
   }
 
   private static String stripDisallowedCodePoints(String raw) {
@@ -206,9 +264,9 @@ public final class BroadcastTextSanitizer {
   }
 
   private static String foldForMatching(String value) {
-    String cleaned = stripDisallowedCodePoints(value);
+    String cleaned = normalizeSpaceSeparators(stripDisallowedCodePoints(value));
     String normalized = Normalizer.normalize(cleaned, Normalizer.Form.NFKC);
-    return normalized.toLowerCase(Locale.ROOT).strip();
+    return normalizeSpaceSeparators(normalized).toLowerCase(Locale.ROOT).strip();
   }
 
   private static String stripLeadingDecorative(String value) {
@@ -235,7 +293,36 @@ public final class BroadcastTextSanitizer {
   }
 
   private static boolean startsWithOpeningBracket(String folded) {
-    return !folded.isEmpty() && OPENING_BRACKET_CHARS.indexOf(folded.charAt(0)) >= 0;
+    int idx = 0;
+    while (idx < folded.length()
+        && isDecorativeChar(folded.charAt(idx))
+        && OPENING_BRACKET_CHARS.indexOf(folded.charAt(idx)) < 0) {
+      idx++;
+    }
+    return idx < folded.length() && OPENING_BRACKET_CHARS.indexOf(folded.charAt(idx)) >= 0;
+  }
+
+  private static boolean matchesCompressedPrefixBeforeDelimiter(String leadingStripped) {
+    int delimIdx = findFirstDelimiterIndex(leadingStripped);
+    if (delimIdx <= 0) {
+      return false;
+    }
+    String compressed = stripAllDecorative(leadingStripped.substring(0, delimIdx));
+    if (compressed.isEmpty()) {
+      return false;
+    }
+    return RESERVED_ZH_TITLES.contains(compressed)
+        || RESERVED_EN_TITLES.contains(compressed)
+        || UNBRACKETED_FORGED_ZH_PREFIXES.contains(compressed);
+  }
+
+  private static int findFirstDelimiterIndex(String text) {
+    for (int i = 0; i < text.length(); i++) {
+      if (HEADER_DELIMITER_CHARS.indexOf(text.charAt(i)) >= 0) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private static boolean matchesEnglishTitle(String candidate) {
@@ -300,6 +387,14 @@ public final class BroadcastTextSanitizer {
     if (englishToken && next >= 'a' && next <= 'z') {
       return false;
     }
-    return startsWithBracket || HEADER_DELIMITER_CHARS.indexOf(next) >= 0;
+    if (startsWithBracket) {
+      return true;
+    }
+    while (nextIdx < leadingStripped.length()
+        && Character.isWhitespace(leadingStripped.charAt(nextIdx))) {
+      nextIdx++;
+    }
+    return nextIdx < leadingStripped.length()
+        && HEADER_DELIMITER_CHARS.indexOf(leadingStripped.charAt(nextIdx)) >= 0;
   }
 }
