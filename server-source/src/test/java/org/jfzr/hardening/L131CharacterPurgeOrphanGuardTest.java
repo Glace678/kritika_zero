@@ -14,12 +14,28 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.InventoryDao;
 
 public final class L131CharacterPurgeOrphanGuardTest {
+  private static final List<String> ANCILLARY_TABLES =
+      List.of(
+          "character_item_enchants",
+          "p12_item_jewel_sockets",
+          "p12_item_star_engrave",
+          "p12_item_star_engrave_pieces",
+          "p12_base_status_state",
+          "p12_dice_reforge_state",
+          "p12_equipment_given_name",
+          "pending_reidentify_options",
+          "p12_avatar_quickslot",
+          "p19_pet_inventory_link");
+
+  private static final int EXPECTED_FULL_DIRECT_DELETES = 6 + ANCILLARY_TABLES.size();
+
   private L131CharacterPurgeOrphanGuardTest() {}
 
   public static void main(String[] args) throws Exception {
@@ -81,10 +97,13 @@ public final class L131CharacterPurgeOrphanGuardTest {
       SeededAssets assetsB = seedCharacterAssets(db, charB.id(), 2001L, 0x445566, "IMP_B");
 
       int deleted = purgeInImmediateTx(db, charA.id(), false);
-      require(deleted == 6, "expected 6 direct deleted rows for charA, got " + deleted);
+      require(
+          deleted == EXPECTED_FULL_DIRECT_DELETES,
+          "expected " + EXPECTED_FULL_DIRECT_DELETES + " direct deleted rows for charA, got "
+              + deleted);
 
-      assertAssetCounts(db, charA.id(), assetsA, 0, 0, 0, 0, 0, "charA after commit");
-      assertAssetCounts(db, charB.id(), assetsB, 2, 2, 1, 2, 1, "charB after charA purge");
+      assertAssetCounts(db, charA.id(), assetsA, 0, 0, 0, 0, 0, 0, "charA after commit");
+      assertAssetCounts(db, charB.id(), assetsB, 2, 2, 1, 2, 1, 1, "charB after charA purge");
       assertSiblingPayloadIntact(db, charB.id(), assetsB, 0x445566, "IMP_B");
     }
   }
@@ -99,9 +118,12 @@ public final class L131CharacterPurgeOrphanGuardTest {
 
       SeededAssets assetsA = seedCharacterAssets(db, charA.id(), 3001L, 0x778899, "IMP_RB");
       int deleted = purgeInImmediateTx(db, charA.id(), true);
-      require(deleted == 6, "expected 6 deleted rows before rollback, got " + deleted);
+      require(
+          deleted == EXPECTED_FULL_DIRECT_DELETES,
+          "expected " + EXPECTED_FULL_DIRECT_DELETES + " deleted rows before rollback, got "
+              + deleted);
 
-      assertAssetCounts(db, charA.id(), assetsA, 2, 2, 1, 2, 1, "charA after rollback");
+      assertAssetCounts(db, charA.id(), assetsA, 2, 2, 1, 2, 1, 1, "charA after rollback");
     }
   }
 
@@ -144,20 +166,23 @@ public final class L131CharacterPurgeOrphanGuardTest {
 
       SeededAssets expiredAssets = seedCharacterAssets(db, expired.id(), 6001L, 0xABCDEF, "IMP_EX");
       SeededAssets aliveAssets = seedCharacterAssets(db, alive.id(), 7001L, 0x123456, "IMP_AL");
-      markExpired(db, expired.id(), LocalDateTime.now().minusHours(2).toString());
+      LocalDateTime expiredAt = LocalDateTime.now().minusHours(2);
+      markExpired(db, expired.id(), expiredAt.toString());
 
-      int purgedChars = characters.purgeExpiredByLogin("l131_baseline_acc");
+      int purgedChars = characters.purgeExpiredByLogin("l131_baseline_acc", expiredAt);
       require(purgedChars == 1, "expected 1 expired character purged, got " + purgedChars);
       require(characters.findByName("l131_baseline_acc", "expired_hero") == null, "role remained");
 
-      // 基线对比：现网 CharacterDao 尚未挂接资产清理，5 张资产表仍存在孤儿记录
-      assertAssetCounts(db, expired.id(), expiredAssets, 2, 2, 1, 2, 1, "baseline orphans");
+      // 基线对比：现网 CharacterDao 尚未挂接资产清理，全部 14 张非级联资产表与 p3_dye 仍存在孤儿记录
+      assertAssetCounts(db, expired.id(), expiredAssets, 2, 2, 1, 2, 1, 1, "baseline orphans");
 
       // 使用 L131 清理接口在同一事务内可将孤儿记录彻底归零，且不影响同账号存活角色
       int cleaned = purgeInImmediateTx(db, expired.id(), false);
-      require(cleaned == 6, "expected 6 orphan rows cleaned, got " + cleaned);
-      assertAssetCounts(db, expired.id(), expiredAssets, 0, 0, 0, 0, 0, "orphans cleaned");
-      assertAssetCounts(db, alive.id(), aliveAssets, 2, 2, 1, 2, 1, "alive sibling intact");
+      require(
+          cleaned == EXPECTED_FULL_DIRECT_DELETES,
+          "expected " + EXPECTED_FULL_DIRECT_DELETES + " orphan rows cleaned, got " + cleaned);
+      assertAssetCounts(db, expired.id(), expiredAssets, 0, 0, 0, 0, 0, 0, "orphans cleaned");
+      assertAssetCounts(db, alive.id(), aliveAssets, 2, 2, 1, 2, 1, 1, "alive sibling intact");
     }
   }
 
@@ -209,7 +234,76 @@ public final class L131CharacterPurgeOrphanGuardTest {
               + "character_id INTEGER NOT NULL,slot_type INTEGER NOT NULL,"
               + "imprinting_id TEXT NOT NULL,imprinting_grade INTEGER NOT NULL,"
               + "instance_id INTEGER,PRIMARY KEY(character_id,slot_type))");
+      createAncillarySchema(st);
     }
+  }
+
+  private static void createAncillarySchema(Statement st) throws SQLException {
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS character_item_enchants("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+            + "inventory_id INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+            + "enchant_id TEXT NOT NULL,scroll_item_id TEXT NOT NULL,"
+            + "grade TEXT NOT NULL DEFAULT '',stat_key TEXT NOT NULL DEFAULT '',"
+            + "increase_type TEXT NOT NULL DEFAULT 'PLUS',stat_value REAL NOT NULL DEFAULT 0.0,"
+            + "relative_rate REAL NOT NULL DEFAULT 0.0,market_product_id INTEGER NOT NULL DEFAULT 0,"
+            + "applied_at INTEGER NOT NULL,UNIQUE(inventory_id,slot_index))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets("
+            + "character_id INTEGER NOT NULL,item_row_id INTEGER NOT NULL,"
+            + "socket_count INTEGER NOT NULL DEFAULT 0 CHECK(socket_count BETWEEN 0 AND 2),"
+            + "primary_socket_shape_id TEXT NOT NULL DEFAULT '',"
+            + "secondary_socket_shape_id TEXT NOT NULL DEFAULT '',"
+            + "primary_jewel_id TEXT NOT NULL DEFAULT '',"
+            + "secondary_jewel_id TEXT NOT NULL DEFAULT '',"
+            + "updated_at INTEGER NOT NULL,PRIMARY KEY(character_id,item_row_id))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_item_star_engrave("
+            + "character_id INTEGER NOT NULL,item_row_id INTEGER NOT NULL,"
+            + "star_level INTEGER NOT NULL DEFAULT 0 CHECK(star_level >= 0),"
+            + "updated_at INTEGER NOT NULL,PRIMARY KEY(character_id,item_row_id))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces("
+            + "character_id INTEGER NOT NULL,item_row_id INTEGER NOT NULL,"
+            + "piece_slot INTEGER NOT NULL CHECK(piece_slot >= 0),"
+            + "active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1)),"
+            + "attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),"
+            + "updated_at INTEGER NOT NULL,PRIMARY KEY(character_id,item_row_id,piece_slot))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_base_status_state("
+            + "character_id INTEGER NOT NULL,instance_id INTEGER NOT NULL,"
+            + "base_status_id TEXT NOT NULL,current_value REAL NOT NULL DEFAULT 0,"
+            + "value REAL GENERATED ALWAYS AS (current_value) VIRTUAL,"
+            + "increase_steps INTEGER NOT NULL DEFAULT 0,override_count INTEGER NOT NULL DEFAULT 0,"
+            + "block_expiration_ms INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,"
+            + "PRIMARY KEY(character_id,instance_id))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+            + "character_id INTEGER NOT NULL,instance_id INTEGER NOT NULL,"
+            + "option_slot INTEGER NOT NULL,event_option_id TEXT NOT NULL,"
+            + "reforge_count INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,"
+            + "PRIMARY KEY(character_id,instance_id,option_slot))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_equipment_given_name("
+            + "character_id INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+            + "given_name TEXT NOT NULL,updated_at INTEGER NOT NULL,"
+            + "PRIMARY KEY(character_id,item_serial))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS pending_reidentify_options("
+            + "character_id INTEGER NOT NULL,instance_id INTEGER NOT NULL,"
+            + "candidate_options_json TEXT NOT NULL,baseline_options_json TEXT NOT NULL DEFAULT '',"
+            + "locked_indices_json TEXT NOT NULL,protector_item_id TEXT NOT NULL DEFAULT '',"
+            + "evaluation_item_id TEXT NOT NULL DEFAULT '',catalyst_item_id TEXT NOT NULL DEFAULT '',"
+            + "created_at_ms INTEGER NOT NULL,PRIMARY KEY(character_id,instance_id))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p12_avatar_quickslot("
+            + "character_id INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+            + "part_slot INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+            + "updated_at INTEGER NOT NULL,PRIMARY KEY(character_id,slot_index,part_slot))");
+    st.execute(
+        "CREATE TABLE IF NOT EXISTS p19_pet_inventory_link("
+            + "pet_serial INTEGER PRIMARY KEY,character_id INTEGER NOT NULL,"
+            + "created_at INTEGER NOT NULL)");
   }
 
   private static SeededAssets seedCharacterAssets(
@@ -224,7 +318,85 @@ public final class L131CharacterPurgeOrphanGuardTest {
       insertDye(conn, inv1, 0, dyeColor);
       insertDye(conn, inv1, 1, dyeColor + 1);
       insertImprinting(conn, charId, 1, imprintingId, 3, inv1);
+      seedAncillaryAssets(conn, charId, inv1, serialBase, imprintingId);
       return new SeededAssets(inv1, inv2);
+    }
+  }
+
+  private static void seedAncillaryAssets(
+      Connection conn, long charId, long invId, long serialBase, String tag) throws SQLException {
+    exec(
+        conn,
+        "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+            + "scroll_item_id,applied_at) VALUES (?,?,0,?,'SCROLL_01',1000)",
+        charId,
+        invId,
+        "ENC_" + tag);
+    exec(
+        conn,
+        "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
+            + "primary_jewel_id,updated_at) VALUES (?,?,1,?,1000)",
+        charId,
+        invId,
+        "JEWEL_" + tag);
+    exec(
+        conn,
+        "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
+            + "VALUES (?,?,3,1000)",
+        charId,
+        invId);
+    exec(
+        conn,
+        "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,"
+            + "attempt_count,updated_at) VALUES (?,?,0,1,2,1000)",
+        charId,
+        invId);
+    exec(
+        conn,
+        "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,"
+            + "updated_at) VALUES (?,?,?,15.5,1000)",
+        charId,
+        invId,
+        "BASE_" + tag);
+    exec(
+        conn,
+        "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,"
+            + "updated_at) VALUES (?,?,0,?,1000)",
+        charId,
+        invId,
+        "DICE_" + tag);
+    exec(
+        conn,
+        "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+            + "VALUES (?,?,?,1000)",
+        charId,
+        serialBase,
+        "NAME_" + tag);
+    exec(
+        conn,
+        "INSERT INTO pending_reidentify_options(character_id,instance_id,candidate_options_json,"
+            + "locked_indices_json,created_at_ms) VALUES (?,?,'[]','[]',1000)",
+        charId,
+        invId);
+    exec(
+        conn,
+        "INSERT INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,"
+            + "updated_at) VALUES (?,0,1,?,1000)",
+        charId,
+        serialBase);
+    exec(
+        conn,
+        "INSERT INTO p19_pet_inventory_link(pet_serial,character_id,created_at) VALUES (?,?,1000)",
+        serialBase + 100L,
+        charId);
+  }
+
+  private static void exec(Connection conn, String sql, Object... params) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < params.length; i++) {
+        ps.setObject(i + 1, params[i]);
+      }
+      ps.executeUpdate();
     }
   }
 
@@ -331,6 +503,7 @@ public final class L131CharacterPurgeOrphanGuardTest {
       int equip,
       int dye,
       int imprinting,
+      int ancillaryEach,
       String label)
       throws SQLException {
     require(countByChar(db, "character_inventory", charId) == inv, label + " inventory mismatch");
@@ -342,6 +515,12 @@ public final class L131CharacterPurgeOrphanGuardTest {
     require(
         countByChar(db, "p8_imprinting_slot", charId) == imprinting,
         label + " imprinting mismatch");
+    for (String table : ANCILLARY_TABLES) {
+      int actual = countByChar(db, table, charId);
+      require(
+          actual == ancillaryEach,
+          label + " " + table + " mismatch: expected " + ancillaryEach + ", got " + actual);
+    }
   }
 
   private static void assertSiblingPayloadIntact(
@@ -360,6 +539,22 @@ public final class L131CharacterPurgeOrphanGuardTest {
               "SELECT imprinting_id FROM p8_imprinting_slot WHERE character_id = ? AND slot_type=1",
               charId);
       require(expectedImprint.equals(imprint), "sibling imprinting mutated: " + imprint);
+      String givenName =
+          queryString(
+              conn,
+              "SELECT given_name FROM p12_equipment_given_name WHERE character_id = ?",
+              charId);
+      require(
+          ("NAME_" + expectedImprint).equals(givenName),
+          "sibling given_name mutated: " + givenName);
+      String enchantId =
+          queryString(
+              conn,
+              "SELECT enchant_id FROM character_item_enchants WHERE character_id = ?",
+              charId);
+      require(
+          ("ENC_" + expectedImprint).equals(enchantId),
+          "sibling enchant_id mutated: " + enchantId);
     }
   }
 
