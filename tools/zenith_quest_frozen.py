@@ -89,6 +89,36 @@ def origin(uri):
     return Path(url2pathname(parsed.path)).resolve(strict=True)
 
 
+def verify_class_binding(
+    log, classes, jar, application, loose, required, *, lambda_error, origin_error, missing_error
+):
+    loaded = set()
+    for line in log.read_text(encoding="utf-8").splitlines():
+        prefix, separator, uri = line.partition(" source: ")
+        name = prefix.rsplit(" ", 1)[-1]
+        if not separator or not name.startswith("org.jfzr."):
+            continue
+        key = name[len("org.jfzr."):].replace(".", "/")
+        if "$$Lambda/" in key:
+            host = key.split("$$Lambda/", 1)[0]
+            owner = host.split("$", 1)[0]
+            if not {owner, host} <= loaded or uri != "org.jfzr." + owner.replace("/", "."):
+                raise ValueError(lambda_error)
+            continue
+        source = origin(uri)
+        if not ((key in loose and source == classes) or (key in application and source == jar)):
+            raise ValueError(origin_error)
+        loaded.add(key)
+    if not required <= loaded:
+        message = missing_error(loaded) if callable(missing_error) else missing_error
+        raise ValueError(message)
+    return {
+        "classesLogSha256": verify.sha256(log),
+        "test": loose,
+        "business": {key: application[key] for key in sorted(loaded & set(application))},
+    }
+
+
 def load_report(log, jar, classes, application, tests):
     loaded = set()
     helpers = set()

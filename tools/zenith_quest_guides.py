@@ -132,25 +132,12 @@ def binding(work, jar, application):
     root = classes / frozen.ROOT
     loose = {path.relative_to(root).as_posix()[:-6]: verify.sha256(path) for path in classes.rglob("*.class")}
     require({k.split("$")[0] for k in loose} == TESTS, "Unexpected test output")
-    loaded = set()
-    log = work / "guides-classes.log"
-    for line in log.read_text(encoding="utf-8").splitlines():
-        label, found, origin = line.partition(" source: ")
-        name = label.rsplit(" ", 1)[-1]
-        if not found or not name.startswith("org.jfzr."):
-            continue
-        key = name[len("org.jfzr."):].replace(".", "/")
-        if "$$Lambda/" in key:
-            host = key.split("$$Lambda/", 1)[0]
-            owner = host.split("$", 1)[0]
-            require({host, owner} <= loaded and origin == "org.jfzr." + owner.replace("/", "."), "Bad lambda")
-            continue
-        path = frozen.origin(origin)
-        require((key in loose and path == classes) or (key in application and path == jar), "Class path drift")
-        loaded.add(key)
-    require((REQUIRED | set(loose)) <= loaded, "Required classes missing: " + str(sorted(REQUIRED - loaded)))
-    return {"test": loose, "business": {k: application[k] for k in sorted(loaded - set(loose))},
-            "classesLogSha256": verify.sha256(log)}
+    return frozen.verify_class_binding(
+        work / "guides-classes.log", classes, jar, application, loose, REQUIRED | set(loose),
+        lambda_error="Bad lambda",
+        origin_error="Class path drift",
+        missing_error=lambda loaded: "Required classes missing: " + str(sorted(REQUIRED - loaded)),
+    )
 
 
 def execute(args, work, sources, libs, ids):
