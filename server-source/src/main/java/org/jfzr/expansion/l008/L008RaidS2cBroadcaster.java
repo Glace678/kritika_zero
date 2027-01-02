@@ -112,10 +112,10 @@ public final class L008RaidS2cBroadcaster {
     fields.put("Title", snap.title());
     fields.put("RaidState", L008RaidStateReader.raidStateCode(snap.state()));
     fields.put("RegionId", snap.regionId());
-    fields.put("WaitingVillageId", "");
+    fields.put("WaitingVillageId", L008RaidStateReader.resolveWaitingVillageId(snap.regionId()));
     fields.put("IsRecruit", snap.isRecruit());
     fields.put("StepNumber", snap.currentPhase());
-    fields.put("ClearLimitTime", 0L);
+    fields.put("ClearLimitTime", L008RaidStateReader.computeClearLimitTicks(snap));
     fields.put("StageInfos", L008RaidStateReader.encodeStageInfos(snap));
     fields.put("ProgressPoint", snap.progressPoint());
     return P12BinaryWireCodec.encodeS2c(S2C_SET_RAID_INFO, fields);

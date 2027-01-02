@@ -25,6 +25,7 @@ import org.jfzr.expansion.l008.L008DisconnectDelayManager;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -33,6 +34,7 @@ public final class L008DisconnectDelayRejoinTest {
   private static final String WEEK_KEY =
       RaidInstanceService.weekKey(Instant.parse("2026-12-28T12:00:00Z"));
   private static final long DAMAGE_FIVE_MILLION = 5_000_000L;
+  private static final long DOTNET_EPOCH_OFFSET_MS = 62_135_596_800_000L;
 
   private L008DisconnectDelayRejoinTest() {}
 
@@ -69,9 +71,12 @@ public final class L008DisconnectDelayRejoinTest {
       long tablesBefore = scalarLong(emptyDao, "SELECT COUNT(*) FROM sqlite_master WHERE type='table'");
       boolean handled = L008DisconnectDelayManager.onDisconnect(emptyDao, 9001, "CH-00");
       check(!handled, "empty DB onDisconnect must return false");
+      List<Integer> expired = L008DelayReconciler.findExpiredDelayedMemberIds(
+          emptyDao, 1, 1_700_000_000_000L, L008DisconnectDelayManager.DEFAULT_GRACE_MS);
+      check(expired.isEmpty(), "empty DB findExpiredDelayedMemberIds returns empty");
       long tablesAfter = scalarLong(emptyDao, "SELECT COUNT(*) FROM sqlite_master WHERE type='table'");
       check(tablesBefore == tablesAfter && tablesAfter == 0L,
-          "empty DB onDisconnect must not create any tables");
+          "empty DB onDisconnect and findExpiredDelayedMemberIds must not create any tables");
     }
   }
 
@@ -81,6 +86,11 @@ public final class L008DisconnectDelayRejoinTest {
     check(recruitRaid > 0, "recruiting raid created");
     boolean handledRecruiting = L008DisconnectDelayManager.onDisconnect(dao, 9011, "CH-01");
     check(!handledRecruiting, "RECRUITING raid must return false to stock handler");
+    check(scalarLong(dao,
+        "SELECT is_delayed FROM raid_member WHERE raid_serial=" + recruitRaid + " AND character_id=9011")
+        == 0L, "RECRUITING disconnect leaves raid_member untouched");
+    boolean handledNonMember = L008DisconnectDelayManager.onDisconnect(dao, 99999, "CH-01");
+    check(!handledNonMember, "non-member disconnect must return false");
 
     check(RaidInstanceService.joinRaid(dao, recruitRaid, 9012, 90120L, "RecruitMate", 2, WEEK_KEY),
         "recruit mate joined");
@@ -105,6 +115,15 @@ public final class L008DisconnectDelayRejoinTest {
     check(RaidInstanceService.startRaid(dao, raidSerial, 9101, WEEK_KEY), "raid started");
     check(RaidInstanceService.recordMemberDamage(dao, raidSerial, 9102, DAMAGE_FIVE_MILLION),
         "recorded 5M damage for 9102");
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_member SET village_dps=888888, over_power=7777 "
+              + "WHERE raid_serial=? AND character_id=9102")) {
+        ps.setInt(1, raidSerial);
+        ps.executeUpdate();
+      }
+      return null;
+    });
 
     EmbeddedChannel leaderChannel = new EmbeddedChannel();
     Session leaderSession = createMockSession("lead-9101", leaderChannel, 9101, 91010L);
@@ -123,7 +142,10 @@ public final class L008DisconnectDelayRejoinTest {
         == 1L, "raid_member.is_delayed == 1");
     check(scalarLong(dao,
         "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + raidSerial + " AND character_id=9102")
-        == dcTimeMs, "raid_member.logout_time_ms > 0");
+        == dcTimeMs, "raid_member.logout_time_ms == dcTimeMs");
+    check(scalarLong(dao,
+        "SELECT member_state FROM raid_member WHERE raid_serial=" + raidSerial + " AND character_id=9102")
+        == 0L, "raid_member.member_state == 0 on disconnect");
     check(scalarLong(dao,
         "SELECT damage_dealt FROM raid_member WHERE raid_serial=" + raidSerial + " AND character_id=9102")
         == DAMAGE_FIVE_MILLION, "raid_member.damage_dealt preserved at 5_000_000");
@@ -141,7 +163,9 @@ public final class L008DisconnectDelayRejoinTest {
     check(((Number) decoded.get("RaidSerial")).intValue() == raidSerial, "0xFA8B RaidSerial");
     check(((Number) decoded.get("OidAccount")).longValue() == 91020L, "0xFA8B OidAccount");
     check(((Number) decoded.get("OidPlayer")).longValue() == 9102L, "0xFA8B OidPlayer");
-    check(((Number) decoded.get("LogoutTime")).longValue() == dcTimeMs, "0xFA8B LogoutTime");
+    long expectedLogoutTicks = (dcTimeMs + DOTNET_EPOCH_OFFSET_MS) * 10_000L;
+    check(((Number) decoded.get("LogoutTime")).longValue() == expectedLogoutTicks,
+        "0xFA8B LogoutTime must be .NET DateTime ticks");
     check("CH-07".equals(decoded.get("ChannelId")), "0xFA8B ChannelId");
     check("Dps9102".equals(decoded.get("PlayerId")), "0xFA8B PlayerId");
 
@@ -176,11 +200,16 @@ public final class L008DisconnectDelayRejoinTest {
 
     List<Packet> rejoinPkts = drainOutboundPackets(rejoinChannel);
     List<Packet> leaderAfterRejoinPkts = drainOutboundPackets(leaderChannel);
-    check(rejoinPkts.stream().anyMatch(p -> p.opcode() == RaidInstanceService.S2C_SET_RAID_INFO),
-        "rejoining player received SetRaidInfo (0x0432)");
-    check(leaderAfterRejoinPkts.stream()
-            .anyMatch(p -> p.opcode() == RaidInstanceService.S2C_SET_RAID_INFO),
-        "teammate received SetRaidInfo (0x0432)");
+    Packet rejoinSetInfo = rejoinPkts.stream()
+        .filter(p -> p.opcode() == RaidInstanceService.S2C_SET_RAID_INFO)
+        .findFirst().orElse(null);
+    Packet leaderSetInfo = leaderAfterRejoinPkts.stream()
+        .filter(p -> p.opcode() == RaidInstanceService.S2C_SET_RAID_INFO)
+        .findFirst().orElse(null);
+    check(rejoinSetInfo != null, "rejoining player received SetRaidInfo (0x0432)");
+    check(leaderSetInfo != null, "teammate received SetRaidInfo (0x0432)");
+    verifyFullSetRaidInfoPacket(rejoinSetInfo.body(), raidSerial, 2, 3, "RgRd02_WaitingVillage");
+    verifyFullSetRaidInfoPacket(leaderSetInfo.body(), raidSerial, 2, 3, "RgRd02_WaitingVillage");
 
     leaderChannel.finishAndReleaseAll();
     dpsChannel.finishAndReleaseAll();
@@ -236,6 +265,41 @@ public final class L008DisconnectDelayRejoinTest {
     check(scalarLong(dao,
         "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidSerial + " AND character_id=9151")
         == 1L, "online leader 9151 remains intact");
+
+    // Verify custom 300s grace window is respected by reconciler even when called with default 180s grace.
+    int customRaid = RaidInstanceService.createRaid(
+        dao, 9161, 91610L, "Lead9161", "CustomGraceRaid", "RgRd03", 3);
+    check(RaidInstanceService.joinRaid(dao, customRaid, 9162, 91620L, "Long9162", 2, WEEK_KEY),
+        "9162 joined custom grace raid");
+    check(RaidInstanceService.startRaid(dao, customRaid, 9161, WEEK_KEY), "custom grace raid started");
+    long customGraceMs = 300_000L;
+    check(L008DisconnectDelayManager.onDisconnect(dao, 9162, "CH-05", t0, customGraceMs),
+        "9162 disconnected with 300s grace");
+
+    long at180s = t0 + 180_001L;
+    check(L008DelayReconciler.findExpiredDelayedMemberIds(
+            dao, customRaid, at180s, L008DisconnectDelayManager.DEFAULT_GRACE_MS).isEmpty(),
+        "300s grace member must NOT appear expired at t0+180_001");
+    check(L008DelayReconciler.evictExpiredDelayedMembers(
+            dao, customRaid, at180s, L008DisconnectDelayManager.DEFAULT_GRACE_MS).isEmpty(),
+        "300s grace member must NOT be evicted at t0+180_001");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + customRaid + " AND character_id=9162")
+        == 1L, "300s grace member still in raid_member at t0+180_001");
+
+    long at300s = t0 + customGraceMs + 1L;
+    check(L008DelayReconciler.findExpiredDelayedMemberIds(
+            dao, customRaid, at300s, L008DisconnectDelayManager.DEFAULT_GRACE_MS).equals(List.of(9162)),
+        "300s grace member expires at t0+300_001");
+    check(L008DelayReconciler.evictExpiredDelayedMembers(
+            dao, customRaid, at300s, L008DisconnectDelayManager.DEFAULT_GRACE_MS).equals(List.of(9162)),
+        "300s grace member evicted at t0+300_001");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + customRaid + " AND character_id=9162")
+        == 0L, "300s grace member removed from raid_member");
+    check(scalarLong(dao,
+        "SELECT COUNT(*) FROM l008_raid_delay_session WHERE raid_serial=" + customRaid
+            + " AND character_id=9162") == 0L, "300s grace member removed from delay session");
   }
 
   private static void testFailAndRetryReconciler(P12WaveStateDao dao) throws Exception {
@@ -316,6 +380,7 @@ public final class L008DisconnectDelayRejoinTest {
           + "(9011,70,0,0),(9012,70,0,0),"
           + "(9101,70,0,0),(9102,70,0,0),"
           + "(9151,70,0,0),(9152,70,0,0),(9153,70,0,0),"
+          + "(9161,70,0,0),(9162,70,0,0),"
           + "(9201,70,0,0),(9202,70,0,0)");
     }
   }
@@ -334,6 +399,81 @@ public final class L008DisconnectDelayRejoinTest {
     } else {
       System.setProperty(L008DisconnectDelayManager.ENABLED_PROPERTY, previous);
     }
+  }
+
+  private static void verifyFullSetRaidInfoPacket(
+      byte[] body, int expectedSerial, int expectedMembers, int expectedStages,
+      String expectedWaitingVillage) {
+    check(body.length > 150, "full 0x0432 body length must exceed truncated 91B, actual=" + body.length);
+    PacketReader r = new PacketReader(body);
+    r.u16();
+    r.u16();
+    check(r.u32() == expectedSerial, "0x0432 Serial matches");
+    r.u64(); // LeaderOidAccount
+    r.u16();
+    check(r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x0432 Members array tag");
+    long memberCount = r.u32();
+    check(memberCount == expectedMembers, "0x0432 Members count == " + expectedMembers);
+    boolean sawRejoined9102 = false;
+    for (int i = 0; i < memberCount; i++) {
+      r.u16(); // item_N
+      check(r.u16() == RaidInstanceService.RaidWire.MEMBER_ELEM_TYPE16, "MEMBER_ELEM_TYPE16");
+      int elemStart = r.position();
+      r.u64(); // accountId
+      long cid = r.u64();
+      String name = readWstr(r);
+      r.u32(); // wireMemberState
+      check(r.u16() == RaidInstanceService.RaidWire.LOGOUT_TIME_TAG16, "LOGOUT_TIME_TAG16");
+      check(r.u16() == RaidInstanceService.RaidWire.DATETIME_TYPE_TAG16, "DATETIME_TYPE_TAG16");
+      r.u64(); // logoutTime ticks
+      r.u32(); // classType
+      r.u32(); // level
+      long villageDps = r.u64();
+      r.u8();  // inWaitingVillage
+      r.u8();  // isOvercome
+      r.u32(); // partyIndex
+      long overPower = r.u32();
+      r.u8();  // isPayment
+      int expectedLen = 63 + name.length() * 2;
+      check(r.position() - elemStart == expectedLen,
+          "member elem len expected=" + expectedLen + " actual=" + (r.position() - elemStart));
+      if (cid == 9102L) {
+        sawRejoined9102 = true;
+        check(villageDps == 888888L, "rejoin 0x0432 preserves villageDps=888888");
+        check(overPower == 7777L, "rejoin 0x0432 preserves overPower=7777");
+      }
+    }
+    check(sawRejoined9102, "rejoin 0x0432 includes member 9102");
+    readWstr(r); // Title
+    r.u32();     // RaidState
+    readWstr(r); // RegionId
+    String waitingVillage = readWstr(r);
+    check(expectedWaitingVillage.equals(waitingVillage),
+        "WaitingVillageId == " + expectedWaitingVillage + ", actual=" + waitingVillage);
+    r.u8();      // IsRecruit
+    r.u32();     // StepNumber
+    r.u16();
+    r.u16();
+    long clearLimitTicks = r.u64();
+    check(clearLimitTicks > 0L, "rejoin 0x0432 ClearLimitTime > 0");
+    r.u16();
+    check(r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "0x0432 StageInfos map tag");
+    long stageCount = r.u32();
+    check(stageCount == expectedStages, "0x0432 StageInfos count == " + expectedStages);
+  }
+
+  private static String readWstr(PacketReader r) {
+    int codeUnits = r.u16();
+    byte[] raw = r.bytes(codeUnits * 2);
+    int len = codeUnits;
+    while (len > 0 && raw[(len - 1) * 2] == 0 && raw[(len - 1) * 2 + 1] == 0) {
+      len--;
+    }
+    char[] chars = new char[len];
+    for (int i = 0; i < len; i++) {
+      chars[i] = (char) ((raw[i * 2] & 0xFF) | ((raw[i * 2 + 1] & 0xFF) << 8));
+    }
+    return new String(chars);
   }
 
   private static void check(boolean condition, String message) {

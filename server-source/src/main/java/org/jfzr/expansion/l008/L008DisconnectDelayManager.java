@@ -1,5 +1,5 @@
 // 【模块职责】管理团本进行中成员断线延迟保护、伤害贡献快照、0xFA8B 广播与 0x555D 无损重连闭环。
-// 【上游入口与下游输出】GameHandler 断线钩子与 0x555D 路由调用；复用 RaidInstanceService.markMemberDelayed 与 P12BinaryWireCodec。
+// 【上游入口与下游输出】GameHandler 断线钩子与 0x555D 路由调用；通过 L008RaidStateReader 与 L008DelayPacketBroadcaster 统一线层编码。
 // 【线程模型与不变量】所有写变更走 P12WaveStateDao.runAtomic；空库与非 IN_PROGRESS 只读返回 false 零建表；广播仅在事务外异步派发。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整宽限期或封包字段后运行 L008DisconnectDelayRejoinTest 与 PhaseEPvpRaidRegression。
 package org.jfzr.expansion.l008;
@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l008.L008RaidStateReader.RaidFullSnapshot;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
@@ -38,11 +39,6 @@ public final class L008DisconnectDelayManager {
   private record DisconnectSnapshot(
       int raidSerial, long accountId, String playerName, String channelId,
       long logoutTimeMs, List<Integer> memberIds) {}
-
-  private record RejoinSnapshot(
-      int raidSerial, long leaderAccountId, String title, String state,
-      String regionId, boolean isRecruit, int currentPhase, int progressPoint,
-      List<Integer> memberIds) {}
 
   private L008DisconnectDelayManager() {}
 
@@ -85,16 +81,9 @@ public final class L008DisconnectDelayManager {
     String normalizedChannel = channelId == null ? "" : channelId;
 
     DisconnectSnapshot snapshot = dao.runAtomic(true, conn ->
-        recordDelaySessionAtomic(conn, inProgressRaid, characterId, normalizedChannel,
+        recordDelaySessionAndMarkMemberAtomic(conn, inProgressRaid, characterId, normalizedChannel,
             effectiveNow, effectiveNow + effectiveGrace));
     if (snapshot == null) {
-      return false;
-    }
-
-    boolean marked = RaidInstanceService.markMemberDelayed(
-        dao, snapshot.raidSerial(), characterId, effectiveNow);
-    if (!marked) {
-      deleteDelaySessionSafe(dao, snapshot.raidSerial(), characterId);
       return false;
     }
 
@@ -121,21 +110,19 @@ public final class L008DisconnectDelayManager {
       L008DelayPacketBroadcaster.registerSession(characterId, session);
     }
     long effectiveNow = nowMs > 0L ? nowMs : System.currentTimeMillis();
-    RejoinSnapshot snap = dao.runAtomic(true, conn ->
+    RaidFullSnapshot fullSnap = dao.runAtomic(true, conn ->
         rejoinDelayedMemberAtomic(conn, characterId, requestedRaidSerial, effectiveNow));
-    if (snap == null) {
+    if (fullSnap == null) {
       fillRejoinFailure(overrides);
       return false;
     }
     if (overrides != null) {
       overrides.put("Result", 0);
-      overrides.put("RaidSerial", snap.raidSerial());
+      overrides.put("RaidSerial", fullSnap.raidSerial());
       overrides.put("OidPlayer", (long) characterId);
     }
-    Packet setRaidInfo = L008DelayPacketBroadcaster.encodeSetRaidInfo(
-        snap.raidSerial(), snap.leaderAccountId(), snap.title(), snap.state(),
-        snap.regionId(), snap.isRecruit(), snap.currentPhase(), snap.progressPoint());
-    L008DelayPacketBroadcaster.broadcastToMembers(snap.memberIds(), 0, setRaidInfo);
+    Packet setRaidInfo = L008DelayPacketBroadcaster.encodeFullSetRaidInfo(fullSnap);
+    L008DelayPacketBroadcaster.broadcastToMembers(fullSnap.memberIds(), 0, setRaidInfo);
     return true;
   }
 
@@ -175,13 +162,12 @@ public final class L008DisconnectDelayManager {
     }
   }
 
-  private static DisconnectSnapshot recordDelaySessionAtomic(
+  private static DisconnectSnapshot recordDelaySessionAndMarkMemberAtomic(
       Connection conn, int raidSerial, int characterId, String channelId,
       long logoutTimeMs, long graceExpiresAtMs) throws SQLException {
     if (!tableExists(conn, "raid_instance") || !tableExists(conn, "raid_member")) {
       return null;
     }
-    ensureSchema(conn);
     String loadSql = "SELECT m.account_id, m.player_name, m.damage_dealt "
         + "FROM raid_member m "
         + "JOIN raid_instance r ON r.raid_serial = m.raid_serial "
@@ -201,6 +187,10 @@ public final class L008DisconnectDelayManager {
         damageDealt = rs.getLong(3);
       }
     }
+    if (!markMemberDelayedInTx(conn, raidSerial, characterId, logoutTimeMs)) {
+      return null;
+    }
+    ensureSchema(conn);
     String safeName = playerName == null ? "" : playerName;
     upsertDelaySession(
         conn, raidSerial, characterId, accountId, safeName,
@@ -208,6 +198,18 @@ public final class L008DisconnectDelayManager {
     List<Integer> memberIds = loadRaidMemberIds(conn, raidSerial);
     return new DisconnectSnapshot(
         raidSerial, accountId, safeName, channelId, logoutTimeMs, memberIds);
+  }
+
+  private static boolean markMemberDelayedInTx(
+      Connection conn, int raidSerial, int characterId, long logoutTimeMs) throws SQLException {
+    String sql = "UPDATE raid_member SET is_delayed = 1, logout_time_ms = ?, member_state = 0 "
+        + "WHERE raid_serial = ? AND character_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, logoutTimeMs);
+      ps.setInt(2, raidSerial);
+      ps.setInt(3, characterId);
+      return ps.executeUpdate() == 1;
+    }
   }
 
   private static void upsertDelaySession(
@@ -237,22 +239,7 @@ public final class L008DisconnectDelayManager {
     }
   }
 
-  private static void deleteDelaySessionSafe(
-      P12WaveStateDao dao, int raidSerial, int characterId) {
-    dao.runAtomic(true, conn -> {
-      if (!tableExists(conn, TABLE_DELAY_SESSION)) {
-        return 0;
-      }
-      try (PreparedStatement ps = conn.prepareStatement(
-          "DELETE FROM l008_raid_delay_session WHERE raid_serial=? AND character_id=?")) {
-        ps.setInt(1, raidSerial);
-        ps.setInt(2, characterId);
-        return ps.executeUpdate();
-      }
-    });
-  }
-
-  private static RejoinSnapshot rejoinDelayedMemberAtomic(
+  private static RaidFullSnapshot rejoinDelayedMemberAtomic(
       Connection conn, int characterId, int requestedRaidSerial, long nowMs) throws SQLException {
     if (!tableExists(conn, "raid_instance")
         || !tableExists(conn, "raid_member")
@@ -274,32 +261,19 @@ public final class L008DisconnectDelayManager {
     }
   }
 
-  private static RejoinSnapshot finishRejoinFromRow(
+  private static RaidFullSnapshot finishRejoinFromRow(
       Connection conn, int characterId, ResultSet rs) throws SQLException {
     int raidSerial = rs.getInt("raid_serial");
-    long leaderAccountId = rs.getLong("leader_account_id");
-    String title = rs.getString("title");
-    String state = rs.getString("state");
-    String regionId = rs.getString("region_id");
-    boolean isRecruit = rs.getInt("is_recruit") != 0;
-    int currentPhase = rs.getInt("current_phase");
-    int progressPoint = rs.getInt("progress_point");
     long restoredDamage = Math.max(rs.getLong("damage_dealt"), rs.getLong("saved_damage_dealt"));
     if (!restoreMemberAndClearSession(conn, raidSerial, characterId, restoredDamage)) {
       return null;
     }
-    List<Integer> memberIds = loadRaidMemberIds(conn, raidSerial);
-    return new RejoinSnapshot(
-        raidSerial, leaderAccountId, title == null ? "" : title,
-        state == null ? "IN_PROGRESS" : state, regionId == null ? "" : regionId,
-        isRecruit, currentPhase, progressPoint, memberIds);
+    return L008RaidStateReader.loadSnapshot(conn, raidSerial);
   }
 
   private static String buildRejoinLookupSql(boolean filterSerial) {
     String serialClause = filterSerial ? "AND r.raid_serial = ? " : "";
-    return "SELECT r.raid_serial, r.leader_account_id, r.title, r.state, r.region_id, "
-        + "r.is_recruit, r.current_phase, r.progress_point, "
-        + "m.damage_dealt, d.saved_damage_dealt, d.grace_expires_at_ms "
+    return "SELECT r.raid_serial, m.damage_dealt, d.saved_damage_dealt, d.grace_expires_at_ms "
         + "FROM raid_member m "
         + "JOIN raid_instance r ON r.raid_serial = m.raid_serial "
         + "JOIN l008_raid_delay_session d "

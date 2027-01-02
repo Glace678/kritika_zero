@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
@@ -20,6 +21,8 @@ import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 
 final class L008RaidStateReader {
+  static final long DOTNET_EPOCH_OFFSET_MS = 62_135_596_800_000L;
+
   record MemberView(
       int characterId,
       long accountId,
@@ -30,14 +33,15 @@ final class L008RaidStateReader {
       boolean ready,
       boolean inWaitingVillage,
       int memberState,
+      boolean isDelayed,
       long logoutTimeMs,
       long villageDps,
       int overPower) {
     int wireMemberState() {
-      if (memberState == 2) {
-        return 2;
+      if (isDelayed || memberState <= 0) {
+        return 0;
       }
-      return ready ? 1 : 0;
+      return ready ? 2 : 1;
     }
   }
 
@@ -53,6 +57,7 @@ final class L008RaidStateReader {
       int currentPhase,
       int maxPhases,
       int progressPoint,
+      long createdAtMs,
       List<MemberView> members,
       List<StageView> stages) {
     List<Integer> memberIds() {
@@ -66,6 +71,27 @@ final class L008RaidStateReader {
 
   private L008RaidStateReader() {}
 
+  static long toDotNetTicks(long epochMs) {
+    return epochMs <= 0L ? 0L : (epochMs + DOTNET_EPOCH_OFFSET_MS) * 10_000L;
+  }
+
+  static String resolveWaitingVillageId(String regionId) {
+    SoloRaidDirector.RegionSpec spec = SoloRaidDirector.resolveRegionSpec(regionId);
+    return safeString(spec.waitingVillageId());
+  }
+
+  static long computeClearLimitTicks(RaidFullSnapshot snap) {
+    if (snap == null || snap.createdAtMs() <= 0L) {
+      return 0L;
+    }
+    SoloRaidDirector.RegionSpec spec = SoloRaidDirector.resolveRegionSpec(snap.regionId());
+    SoloRaidDirector.RegionMetadata xmlMeta =
+        SoloRaidDirector.resolveRegionMetadata(spec.regionId());
+    int clearLimitSeconds =
+        !xmlMeta.stageIds().isEmpty() ? xmlMeta.clearLimitSeconds() : spec.clearLimitSeconds();
+    return toDotNetTicks(snap.createdAtMs() + clearLimitSeconds * 1000L);
+  }
+
   static RaidFullSnapshot loadSnapshotReadOnly(P12WaveStateDao dao, int raidSerial) {
     if (dao == null || raidSerial <= 0) {
       return null;
@@ -78,7 +104,7 @@ final class L008RaidStateReader {
       return null;
     }
     String sql = "SELECT raid_serial, leader_account_id, title, state, region_id, "
-        + "is_recruit, current_phase, max_phases, progress_point "
+        + "is_recruit, current_phase, max_phases, progress_point, created_at "
         + "FROM raid_instance WHERE raid_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
@@ -95,11 +121,12 @@ final class L008RaidStateReader {
         int currentPhase = rs.getInt(7);
         int maxPhases = rs.getInt(8);
         int progressPoint = rs.getInt(9);
+        long createdAtMs = rs.getLong(10);
         List<MemberView> members = loadMembers(conn, serial);
         List<StageView> stages = loadStages(conn, serial);
         return new RaidFullSnapshot(
             serial, leaderAccountId, title, state, regionId, isRecruit,
-            currentPhase, maxPhases, progressPoint, members, stages);
+            currentPhase, maxPhases, progressPoint, createdAtMs, members, stages);
       }
     }
   }
@@ -110,7 +137,8 @@ final class L008RaidStateReader {
       return List.of();
     }
     String sql = "SELECT character_id, account_id, player_name, class_type, level, "
-        + "party_index, is_ready, in_waiting_village, member_state "
+        + "party_index, is_ready, in_waiting_village, member_state, "
+        + "is_delayed, logout_time_ms, village_dps, over_power "
         + "FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
     List<MemberView> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -120,7 +148,8 @@ final class L008RaidStateReader {
           rows.add(new MemberView(
               rs.getInt(1), rs.getLong(2), safeString(rs.getString(3)),
               rs.getInt(4), rs.getInt(5), rs.getInt(6),
-              rs.getInt(7) != 0, rs.getInt(8) != 0, rs.getInt(9), 0L, 0L, 0));
+              rs.getInt(7) != 0, rs.getInt(8) != 0, rs.getInt(9),
+              rs.getInt(10) != 0, rs.getLong(11), rs.getLong(12), rs.getInt(13)));
         }
       }
     }
@@ -154,14 +183,16 @@ final class L008RaidStateReader {
           .u64(m.characterId())
           .bytes(RoleListBuilder.wstr(m.playerName()))
           .u32(m.wireMemberState())
-          .u64(m.logoutTimeMs())
+          .u16(RaidInstanceService.RaidWire.LOGOUT_TIME_TAG16)
+          .u16(RaidInstanceService.RaidWire.DATETIME_TYPE_TAG16)
+          .u64(toDotNetTicks(m.logoutTimeMs()))
           .u32(m.classType())
           .u32(m.level())
-          .u64(m.villageDps())
+          .u64(Math.max(0L, m.villageDps()))
           .u8(m.inWaitingVillage() ? 1 : 0)
           .u8(0)
           .u32(m.partyIndex())
-          .u32(m.overPower())
+          .u32(Math.max(0, m.overPower()))
           .u8(0);
       items.add(w.toByteArray());
     }

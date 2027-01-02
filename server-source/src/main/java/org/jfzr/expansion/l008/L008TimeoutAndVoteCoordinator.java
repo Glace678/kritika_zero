@@ -227,13 +227,14 @@ public final class L008TimeoutAndVoteCoordinator {
       return null;
     }
     raidHolder[0] = active;
-    List<Integer> timedOut = loadTimedOutMemberIdsInTx(conn, active, cutoffMs, leaderId);
+    List<Integer> timedOut = loadTimedOutMemberIdsInTx(conn, active, nowMs, cutoffMs, leaderId);
     if (timedOut.isEmpty()) {
       return List.of();
     }
     for (int id : timedOut) {
       L008RaidGuardStore.snapshotMemberBeforeRemovalInTx(conn, active, id, minContrib, nowMs);
       deleteMemberInTx(conn, active, id);
+      deleteDelaySessionInTx(conn, active, id);
       onMemberRemovedInTx(conn, active, id);
     }
     return timedOut;
@@ -280,15 +281,27 @@ public final class L008TimeoutAndVoteCoordinator {
   }
 
   private static List<Integer> loadTimedOutMemberIdsInTx(
-      Connection conn, int raidSerial, long cutoffMs, int leaderId) throws SQLException {
-    String sql = "SELECT character_id FROM raid_member "
-        + "WHERE raid_serial=? AND is_delayed=1 AND logout_time_ms>0 AND logout_time_ms<=? "
-        + "AND character_id<>?";
+      Connection conn, int raidSerial, long nowMs, long cutoffMs, int leaderId) throws SQLException {
+    boolean hasDelayTable = L008RaidGuardStore.hasTable(
+        conn, L008DisconnectDelayManager.TABLE_DELAY_SESSION);
+    String sql = hasDelayTable
+        ? "SELECT m.character_id FROM raid_member m "
+            + "LEFT JOIN l008_raid_delay_session d "
+            + "ON d.raid_serial = m.raid_serial AND d.character_id = m.character_id "
+            + "WHERE m.raid_serial=? AND m.is_delayed=1 AND m.logout_time_ms>0 "
+            + "AND m.logout_time_ms<=? AND m.character_id<>? "
+            + "AND (d.grace_expires_at_ms IS NULL OR d.grace_expires_at_ms<=?)"
+        : "SELECT character_id FROM raid_member "
+            + "WHERE raid_serial=? AND is_delayed=1 AND logout_time_ms>0 AND logout_time_ms<=? "
+            + "AND character_id<>?";
     List<Integer> ids = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       ps.setLong(2, cutoffMs);
       ps.setInt(3, leaderId);
+      if (hasDelayTable) {
+        ps.setLong(4, nowMs);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           ids.add(rs.getInt(1));
@@ -296,6 +309,19 @@ public final class L008TimeoutAndVoteCoordinator {
       }
     }
     return ids;
+  }
+
+  private static void deleteDelaySessionInTx(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    if (!L008RaidGuardStore.hasTable(conn, L008DisconnectDelayManager.TABLE_DELAY_SESSION)) {
+      return;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "DELETE FROM l008_raid_delay_session WHERE raid_serial=? AND character_id=?")) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
+    }
   }
 
   private static void deleteMemberInTx(Connection conn, int raidSerial, int characterId)

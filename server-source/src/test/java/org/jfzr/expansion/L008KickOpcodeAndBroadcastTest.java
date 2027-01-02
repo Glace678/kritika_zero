@@ -6,6 +6,7 @@ package org.jfzr.expansion;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -14,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -51,9 +53,10 @@ public final class L008KickOpcodeAndBroadcastTest {
       testStrict12ByteDecoderAndInvalidPayloads();
       testDualTrackNoVoteDefenseAndMajorityKick(dao);
       testBroadcastsOnKickCancelStageAdvanceAndClear(dao);
+      testSetRaidInfo77ByteWireAlignmentAndFullFields(dao);
       testSimpleInfoAuthGuardAndEmptyDbReadOnly(dao, emptyDao);
 
-      System.out.println("PASS: L008KickOpcodeAndBroadcastTest (all 5 suites passed)");
+      System.out.println("PASS: L008KickOpcodeAndBroadcastTest (all 6 suites passed)");
     } finally {
       L008RaidS2cBroadcaster.detachListener();
       L008RaidS2cBroadcaster.clearSessions();
@@ -74,6 +77,7 @@ public final class L008KickOpcodeAndBroadcastTest {
           + "(201,70,0,0),(202,70,0,0),(203,70,0,0),(204,70,0,0),"
           + "(301,70,0,0),(302,70,0,0),(303,70,0,0),(304,70,0,0),"
           + "(401,70,0,0),(402,70,0,0),(403,70,0,0),"
+          + "(451,70,0,0),(452,70,0,0),"
           + "(501,70,0,0),(502,70,0,0),(599,70,0,0)");
     }
   }
@@ -232,7 +236,7 @@ public final class L008KickOpcodeAndBroadcastTest {
     L008RaidS2cBroadcaster.attachListener();
 
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-23T12:00:00Z"));
-    int raid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "BroadcastRaid", "SKY_RAID", 2);
+    int raid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "BroadcastRaid", "SKY_RAID", 3);
     check(RaidInstanceService.joinRaid(dao, raid, 402, 402L, "Mate402", 2, wk), "402 joined");
     check(RaidInstanceService.joinRaid(dao, raid, 403, 403L, "Mate403", 3, wk), "403 joined");
     check(RaidInstanceService.startRaid(dao, raid, 401, wk), "broadcast raid started");
@@ -267,7 +271,7 @@ public final class L008KickOpcodeAndBroadcastTest {
     check(hasOpcode(adv402, 0x3105), "402 received 0x3105 UpdateRaidStageState");
     Packet advInfo = findOpcode(adv402, 0x0432);
     check(advInfo != null, "402 received 0x0432 on stage advance");
-    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 2);
+    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 3);
     check(drainPackets((EmbeddedChannel) s403.channel()).isEmpty(), "revoked 403 received no broadcast");
 
     // Complete stage 2 and settle clear -> triggers 0x0474 RaidStageClear + 0x0432.
@@ -280,6 +284,135 @@ public final class L008KickOpcodeAndBroadcastTest {
 
     closeSessions(s401, s402, s403);
     L008RaidS2cBroadcaster.detachListener();
+  }
+
+  private static void testSetRaidInfo77ByteWireAlignmentAndFullFields(P12WaveStateDao dao)
+      throws Exception {
+    L008RaidS2cBroadcaster.clearSessions();
+    L008RaidS2cBroadcaster.bindDao(dao);
+    L008RaidS2cBroadcaster.attachListener();
+
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-23T15:00:00Z"));
+    int raid = RaidInstanceService.createRaid(dao, 451, 4510L, "Lead451", "WireAlign", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(dao, raid, 452, 4520L, "Mate452", 2, wk), "452 joined");
+    check(RaidInstanceService.startRaid(dao, raid, 451, wk), "wire align raid started");
+
+    long logoutMs = 1_700_000_000_000L;
+    long expectedTicks = (logoutMs + 62_135_596_800_000L) * 10_000L;
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_member SET village_dps=?, over_power=?, is_delayed=1, "
+              + "logout_time_ms=?, member_state=0 WHERE raid_serial=? AND character_id=?")) {
+        ps.setLong(1, 123456L);
+        ps.setInt(2, 9876);
+        ps.setLong(3, logoutMs);
+        ps.setInt(4, raid);
+        ps.setInt(5, 452);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+
+    Session s451 = mockSession(451, "Lead4510");
+    L008RaidS2cBroadcaster.registerSession(s451);
+    check(RaidInstanceService.recordCombatDamage(dao, raid, 451, 10000L), "451 damage");
+    check(RaidInstanceService.completeCurrentStage(dao, raid, "STAGE_1", 50) != null, "stage 1 done");
+
+    List<Packet> pkts = drainPackets((EmbeddedChannel) s451.channel());
+    Packet setInfo = findOpcode(pkts, 0x0432);
+    check(setInfo != null, "451 received 0x0432 for wire alignment check");
+    verifySetRaidInfoHasMembersAndStages(setInfo.body(), 2, 2);
+
+    // Parse full 0x0432 and verify 77-byte member element, DateTime header, DPS, OverPower, WaitingVillageId, ClearLimitTime.
+    PacketReader r = new PacketReader(setInfo.body());
+    r.u16();
+    r.u16();
+    check(r.u32() == raid, "0x0432 Serial matches raid");
+    r.u64(); // LeaderOidAccount
+    r.u16();
+    check(r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "Members array tag");
+    long count = r.u32();
+    check(count == 2L, "Members count == 2");
+    List<byte[]> l008MemberElems = new ArrayList<>();
+    boolean verifiedDelayedMember = false;
+    for (int i = 0; i < count; i++) {
+      r.u16(); // item_N
+      check(r.u16() == RaidInstanceService.RaidWire.MEMBER_ELEM_TYPE16, "MEMBER_ELEM_TYPE16");
+      int elemStart = r.position();
+      r.u64(); // accountId
+      long cid = r.u64();
+      int chars = r.u16();
+      r.bytes(chars * 2); // playerName (8 chars)
+      long memberState = r.u32();
+      int dtTag = r.u16();
+      int dtType = r.u16();
+      long logoutTicks = r.u64();
+      r.u32(); // classType
+      r.u32(); // level
+      long villageDps = r.u64();
+      r.u8();  // inWaitingVillage
+      r.u8();  // isOvercome
+      r.u32(); // partyIndex
+      long overPower = r.u32();
+      r.u8();  // isPayment
+      int elemLen = r.position() - elemStart;
+      check(elemLen == 77, "7-char member element length must be 77 bytes, actual=" + elemLen);
+      check(dtTag == RaidInstanceService.RaidWire.LOGOUT_TIME_TAG16, "LOGOUT_TIME_TAG16=9145");
+      check(dtType == RaidInstanceService.RaidWire.DATETIME_TYPE_TAG16, "DATETIME_TYPE_TAG16=30425");
+      l008MemberElems.add(Arrays.copyOfRange(setInfo.body(), elemStart, r.position()));
+      if (cid == 452L) {
+        verifiedDelayedMember = true;
+        check(memberState == 0L, "is_delayed=1 member wireMemberState == 0");
+        check(logoutTicks == expectedTicks, "delayed member logoutTicks matches .NET DateTime ticks");
+        check(villageDps == 123456L, "delayed member villageDps == 123456");
+        check(overPower == 9876L, "delayed member overPower == 9876");
+      }
+    }
+    check(verifiedDelayedMember, "verified delayed member 452 in 0x0432");
+    skipWstr(r); // Title
+    r.u32();     // RaidState
+    String regionId = readWstr(r);
+    String waitingVillageId = readWstr(r);
+    check("RgRd01".equals(regionId), "RegionId == RgRd01");
+    check("RgRd01_WaitingVillage".equals(waitingVillageId),
+        "WaitingVillageId resolved to RgRd01_WaitingVillage, actual=" + waitingVillageId);
+    r.u8();      // IsRecruit
+    r.u32();     // StepNumber
+    r.u16();
+    r.u16();
+    long clearLimitTicks = r.u64();
+    check(clearLimitTicks > 0L, "ClearLimitTime must be non-zero .NET ticks");
+
+    // Byte-for-byte comparison with authoritative RaidInstanceService.RaidWire.encodeMembers.
+    compareMembersByteForByteWithRaidWire(dao, raid, l008MemberElems);
+
+    closeSessions(s451);
+    L008RaidS2cBroadcaster.detachListener();
+  }
+
+  private static void compareMembersByteForByteWithRaidWire(
+      P12WaveStateDao dao, int raidSerial, List<byte[]> l008Elems) throws Exception {
+    Class<?> storeClass = Class.forName("org.jfzr.pvp.RaidInstanceStore");
+    Method loadSnapshot = storeClass.getDeclaredMethod("loadRaidSnapshot", Connection.class, int.class);
+    loadSnapshot.setAccessible(true);
+    Object raidSnapshot;
+    try (Connection conn = dao.database().open()) {
+      raidSnapshot = loadSnapshot.invoke(null, conn, raidSerial);
+    }
+    Method membersMethod = raidSnapshot.getClass().getDeclaredMethod("members");
+    membersMethod.setAccessible(true);
+    Object memberRows = membersMethod.invoke(raidSnapshot);
+    Method wireEncode = RaidInstanceService.RaidWire.class.getDeclaredMethod(
+        "encodeMembers", List.class);
+    wireEncode.setAccessible(true);
+    P12BinaryWireCodec.ContainerPayload authoritative =
+        (P12BinaryWireCodec.ContainerPayload) wireEncode.invoke(null, memberRows);
+    check(authoritative.arrayItems().size() == l008Elems.size(),
+        "authoritative and L008 member count match");
+    for (int i = 0; i < l008Elems.size(); i++) {
+      check(Arrays.equals(authoritative.arrayItems().get(i), l008Elems.get(i)),
+          "member[" + i + "] bytes must match RaidInstanceService.RaidWire.encodeMembers byte-for-byte");
+    }
   }
 
   private static void testSimpleInfoAuthGuardAndEmptyDbReadOnly(
@@ -347,7 +480,11 @@ public final class L008KickOpcodeAndBroadcastTest {
       int chars = r.u16();
       r.bytes(chars * 2); // playerName wstr
       r.u32(); // memberState
-      r.u64(); // logoutTime
+      int logoutTag = r.u16();
+      int dtType = r.u16();
+      check(logoutTag == RaidInstanceService.RaidWire.LOGOUT_TIME_TAG16, "LOGOUT_TIME_TAG16");
+      check(dtType == RaidInstanceService.RaidWire.DATETIME_TYPE_TAG16, "DATETIME_TYPE_TAG16");
+      r.u64(); // logoutTime (.NET DateTime ticks)
       r.u32(); // classType
       r.u32(); // level
       r.u64(); // villageDps
@@ -378,6 +515,20 @@ public final class L008KickOpcodeAndBroadcastTest {
   private static void skipWstr(PacketReader r) {
     int codeUnits = r.u16();
     r.bytes(codeUnits * 2);
+  }
+
+  private static String readWstr(PacketReader r) {
+    int codeUnits = r.u16();
+    byte[] raw = r.bytes(codeUnits * 2);
+    int len = codeUnits;
+    while (len > 0 && raw[(len - 1) * 2] == 0 && raw[(len - 1) * 2 + 1] == 0) {
+      len--;
+    }
+    char[] chars = new char[len];
+    for (int i = 0; i < len; i++) {
+      chars[i] = (char) ((raw[i * 2] & 0xFF) | ((raw[i * 2 + 1] & 0xFF) << 8));
+    }
+    return new String(chars);
   }
 
   private static long readLeadingResult(byte[] body) {
