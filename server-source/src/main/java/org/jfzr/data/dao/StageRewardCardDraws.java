@@ -5,6 +5,10 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -133,13 +137,20 @@ final class StageRewardCardDraws {
     double uniqueWeight = RewardInputs.number(creation.value("UniqueType"), 0.0);
     double randomWeight = RewardInputs.number(creation.value("RandomType"), 0.0);
     boolean randomType = StageSettlementRules.choose(owner, List.of(randomWeight, uniqueWeight)) == 0;
-    var candidates = equipmentRows(db, part, grade, StageSettlementRules.range(equipmentLevels),
-        character, randomType, owner.db.solo().enabled());
+    int[] levels = StageSettlementRules.range(equipmentLevels);
+    boolean solo = owner.db.solo().enabled();
+    boolean actualRandomType = randomType;
+    var candidates = equipmentRows(db, part, grade, levels, character, actualRandomType, solo);
+    double alternateWeight = actualRandomType ? uniqueWeight : randomWeight;
+    if (candidates.isEmpty() && alternateWeight > 0.0) {
+      actualRandomType = !actualRandomType;
+      candidates = equipmentRows(db, part, grade, levels, character, actualRandomType, solo);
+    }
     if (!candidates.isEmpty()) {
       long row = candidates.get(owner.random.nextInt(candidates.size()));
-      return equipmentReward(db, row, randomType, grade, rewardType);
+      return equipmentReward(db, row, actualRandomType, grade, rewardType);
     }
-    if (owner.db.solo().enabled()) {
+    if (solo) {
       return StageSettlementRules.specific(owner, db, EnhanceService.MATERIAL, 2, rewardType);
     }
     throw new IllegalStateException(
@@ -154,13 +165,13 @@ final class StageRewardCardDraws {
 
   private static List<Long> equipmentRows(Connection db, String part, String grade, int[] levels,
       long character, boolean randomType, boolean solo) throws Exception {
+    if (randomType && !MonsterCategoryDrops.tableExists(db, "stage_settlement_template_status")) {
+      return List.of();
+    }
     String from = randomType
         ? "src_file='Item/Equipment_Random.xml' AND EquipInfo_EquipPart=?"
         : "EquipInfo_EquipPart=?";
-    String filter = randomType ? "" : """
-         AND Grade=? AND COALESCE(lower(NoDropFromStageClear),'false') NOT IN ('true','1')
-         AND COALESCE(lower(EquipInfo_IsTemplateItem),'false') NOT IN ('true','1')
-        """;
+    String filter = buildEquipmentFilter(db, randomType);
     String category = solo ? """
          AND (COALESCE(EquipInfo_EquipCategory,'')='' OR EXISTS(
          SELECT 1 FROM game_character ch JOIN class_equip_category ce ON ce.class_type=ch.class_id
@@ -186,6 +197,35 @@ final class StageRewardCardDraws {
       }
     }
     return ids;
+  }
+
+  private static String buildEquipmentFilter(Connection db, boolean randomType) throws SQLException {
+    if (randomType) {
+      String statusCond = hasItemInfoColumn(db, "StatusCondition_key")
+          ? " AND COALESCE(trim(StatusCondition_key),'')=''"
+          : "";
+      return statusCond
+          + " AND EXISTS(SELECT 1 FROM stage_settlement_template_status s WHERE s.item_id=ItemInfo.Id)";
+    }
+    String tabFilter = hasItemInfoColumn(db, "InventoryTab")
+        ? " AND COALESCE(InventoryTab,'')='EQUIPMENT_TAB'"
+        : "";
+    return " AND Grade=?"
+        + tabFilter
+        + " AND COALESCE(lower(NoDropFromStageClear),'false') NOT IN ('true','1')"
+        + " AND COALESCE(lower(EquipInfo_IsTemplateItem),'false') NOT IN ('true','1')";
+  }
+
+  private static boolean hasItemInfoColumn(Connection db, String columnName) throws SQLException {
+    try (Statement statement = db.createStatement();
+        ResultSet rows = statement.executeQuery("PRAGMA table_info(ItemInfo)")) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString(2))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static StageSettlementDao.Reward equipmentReward(Connection db, long row, boolean randomType,
@@ -228,22 +268,75 @@ final class StageRewardCardDraws {
       query.setInt(1, level);
       query.setString(2, itemId);
       try (var rows = query.executeQuery()) {
-        return weightedStatuses(rows);
+        return weightedStatuses(db, rows, level);
       }
     }
   }
 
-  private static Map<String, Double> weightedStatuses(java.sql.ResultSet rows) throws Exception {
+  private static Map<String, Double> weightedStatuses(Connection db, ResultSet rows, int level) throws Exception {
     var result = new TreeMap<String, Double>();
     while (rows.next()) {
+      String statusKey = rows.getString(1);
       double weight = rows.getDouble(2);
       double factor = rows.getDouble(3);
-      if (rows.wasNull()) {
+      if (rows.wasNull() || !Double.isFinite(factor)) {
+        Double fallback = resolveTemplateFactor(db, statusKey, level);
+        if (fallback == null) {
+          throw new IllegalStateException("Missing equipment level/grade status factor");
+        }
+        factor = fallback;
+      }
+      double resolved = weight * factor;
+      if (!Double.isFinite(resolved)) {
         throw new IllegalStateException("Missing equipment level/grade status factor");
       }
-      result.put(rows.getString(1), weight * factor);
+      result.put(statusKey, resolved);
     }
     return Map.copyOf(result);
+  }
+
+  private static Double resolveTemplateFactor(Connection db, String statusKey, int effectiveLevel) throws Exception {
+    if ("AttackPower".equals(statusKey)) {
+      Double attackPower = queryAttackPowerFallback(db, effectiveLevel);
+      if (attackPower != null) {
+        return attackPower;
+      }
+    }
+    return queryMaxLevelFactor(db, statusKey, effectiveLevel);
+  }
+
+  private static Double queryAttackPowerFallback(Connection db, int effectiveLevel) throws Exception {
+    if (!MonsterCategoryDrops.tableExists(db, "item_status_by_level")) {
+      return null;
+    }
+    String sql = "SELECT attack_power FROM item_status_by_level WHERE level<=? ORDER BY level DESC LIMIT 1";
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setInt(1, effectiveLevel);
+      return readSingleFiniteDouble(query);
+    }
+  }
+
+  private static Double queryMaxLevelFactor(Connection db, String statusKey, int effectiveLevel) throws Exception {
+    if (!MonsterCategoryDrops.tableExists(db, "equipment_level_status")) {
+      return null;
+    }
+    String sql = "SELECT factor FROM equipment_level_status"
+        + " WHERE status_key=? AND level<=? ORDER BY level DESC LIMIT 1";
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setString(1, statusKey);
+      query.setInt(2, effectiveLevel);
+      return readSingleFiniteDouble(query);
+    }
+  }
+
+  private static Double readSingleFiniteDouble(PreparedStatement query) throws Exception {
+    try (ResultSet rows = query.executeQuery()) {
+      if (!rows.next()) {
+        return null;
+      }
+      double value = rows.getDouble(1);
+      return !rows.wasNull() && Double.isFinite(value) ? value : null;
+    }
   }
 
   private static StageSettlementDao.Reward fromSoloGear(SoloLootPolicy.Gear gear, int slot) {
