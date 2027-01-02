@@ -263,7 +263,7 @@ public final class EquipmentPresetDao {
   }
 
   private static void requirePreset(Connection connection, long character, int preset) throws SQLException {
-    if (!hasTable(connection)) {
+    if (!Database.hasTable(connection, "p14_ordinary_preset")) {
       throw new IllegalArgumentException("Equipment preset is not saved");
     }
     requireHeader(connection, character, preset);
@@ -278,13 +278,6 @@ public final class EquipmentPresetDao {
           throw new IllegalArgumentException("Equipment preset is not saved");
         }
       }
-    }
-  }
-
-  private static boolean hasTable(Connection connection) throws SQLException {
-    try (var read = connection.createStatement();
-         var rows = read.executeQuery("SELECT 1 FROM sqlite_schema WHERE name='p14_ordinary_preset'")) {
-      return rows.next();
     }
   }
 

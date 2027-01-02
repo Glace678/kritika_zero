@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -439,6 +440,37 @@ public final class Database implements AutoCloseable {
     if (columns.contains(field.toLowerCase(java.util.Locale.ROOT))) {
       statement.execute("CREATE INDEX IF NOT EXISTS " + name + " ON Quest(instr(" + field
           + ",'|')," + field + " COLLATE NOCASE,Id)");
+    }
+  }
+
+  public static boolean hasTable(Connection connection, String tableName) throws SQLException {
+    return queryExists(
+        connection, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", tableName);
+  }
+
+  public static boolean hasRelation(Connection connection, String relationName)
+      throws SQLException {
+    return queryExists(
+        connection,
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1",
+        relationName);
+  }
+
+  public static boolean hasRelationIgnoreCase(Connection connection, String relationName)
+      throws SQLException {
+    return queryExists(
+        connection,
+        "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=? COLLATE NOCASE LIMIT 1",
+        relationName);
+  }
+
+  private static boolean queryExists(Connection connection, String sql, String name)
+      throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, name);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
     }
   }
 

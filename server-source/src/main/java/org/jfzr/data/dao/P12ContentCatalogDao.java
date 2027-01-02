@@ -94,14 +94,14 @@ public final class P12ContentCatalogDao {
    */
   public List<ShopOfferPrice> loadRuntimeNpcShopOffers() {
     try (Connection connection = this.database.open()) {
-      if (tableExists(connection, "p12_content_shop_item")
-          && tableExists(connection, "p12_content_item_price")) {
+      if (Database.hasTable(connection, "p12_content_shop_item")
+          && Database.hasTable(connection, "p12_content_item_price")) {
         List<ShopOfferPrice> contentOffers = ContentOfferQueries.queryContentShopOffers(connection);
         if (!contentOffers.isEmpty()) {
           return contentOffers;
         }
       }
-      if (tableExists(connection, "SellItem") && tableExists(connection, "ItemInfo")) {
+      if (Database.hasTable(connection, "SellItem") && Database.hasTable(connection, "ItemInfo")) {
         return ContentOfferQueries.queryStockSellItemOffers(connection);
       }
       return List.of();
@@ -127,13 +127,13 @@ public final class P12ContentCatalogDao {
     if (connection == null || itemId == null || itemId.isBlank()) {
       return Optional.empty();
     }
-    if (tableExists(connection, "p12_content_item_price")) {
+    if (Database.hasTable(connection, "p12_content_item_price")) {
       Optional<ItemPriceRecord> fromContent = ContentOfferQueries.queryContentItem(connection, itemId);
       if (fromContent.isPresent()) {
         return fromContent;
       }
     }
-    if (tableExists(connection, "ItemInfo")) {
+    if (Database.hasTable(connection, "ItemInfo")) {
       return ContentOfferQueries.queryStockItem(connection, itemId);
     }
     return Optional.empty();
@@ -144,7 +144,7 @@ public final class P12ContentCatalogDao {
       return OptionalLong.empty();
     }
     try (Connection connection = this.database.open()) {
-      if (tableExists(connection, "p12_content_exp_curve")) {
+      if (Database.hasTable(connection, "p12_content_exp_curve")) {
         OptionalLong fromContent =
             querySingleLong(
                 connection,
@@ -169,13 +169,13 @@ public final class P12ContentCatalogDao {
       return Optional.empty();
     }
     try (Connection connection = this.database.open()) {
-      if (tableExists(connection, "p12_content_quest_reward")) {
+      if (Database.hasTable(connection, "p12_content_quest_reward")) {
         Optional<QuestRewardRecord> fromContent = ContentOfferQueries.queryContentQuest(connection, questId);
         if (fromContent.isPresent()) {
           return fromContent;
         }
       }
-      if (tableExists(connection, "Quest")) {
+      if (Database.hasTable(connection, "Quest")) {
         return ContentOfferQueries.queryStockQuest(connection, questId);
       }
       return Optional.empty();
@@ -186,13 +186,13 @@ public final class P12ContentCatalogDao {
 
   public Optional<ClassGrowthRecord> findClassGrowth(int classType) {
     try (Connection connection = this.database.open()) {
-      if (tableExists(connection, "p12_content_class_growth")) {
+      if (Database.hasTable(connection, "p12_content_class_growth")) {
         Optional<ClassGrowthRecord> fromContent = queryContentClass(connection, classType);
         if (fromContent.isPresent()) {
           return fromContent;
         }
       }
-      if (tableExists(connection, "ClassInfo")) {
+      if (Database.hasTable(connection, "ClassInfo")) {
         return queryStockClass(connection, classType);
       }
       return Optional.empty();
@@ -217,7 +217,7 @@ public final class P12ContentCatalogDao {
 
   private static OptionalLong queryStockExpCurve(Connection connection, int level)
       throws SQLException {
-    if (!tableExists(connection, "character_exp_curve")) {
+    if (!Database.hasTable(connection, "character_exp_curve")) {
       return OptionalLong.empty();
     }
     if (hasColumn(connection, "character_exp_curve", "required_exp")) {
@@ -237,7 +237,7 @@ public final class P12ContentCatalogDao {
 
   private static OptionalLong queryStockExpInfo(Connection connection, int level)
       throws SQLException {
-    if (!tableExists(connection, "ExpInfo")) {
+    if (!Database.hasTable(connection, "ExpInfo")) {
       return OptionalLong.empty();
     }
     String selectSql =
@@ -335,13 +335,13 @@ public final class P12ContentCatalogDao {
 
   private static int countBestTable(Connection connection, String primary, String fallback)
       throws SQLException {
-    if (tableExists(connection, primary)) {
+    if (Database.hasTable(connection, primary)) {
       int primaryCount = countTable(connection, primary);
       if (primaryCount > 0) {
         return primaryCount;
       }
     }
-    if (tableExists(connection, fallback)) {
+    if (Database.hasTable(connection, fallback)) {
       return countTable(connection, fallback);
     }
     return 0;
@@ -367,16 +367,6 @@ public final class P12ContentCatalogDao {
     try (PreparedStatement statement = connection.prepareStatement(sql);
         ResultSet rows = statement.executeQuery()) {
       return rows.next() ? rows.getInt(1) : 0;
-    }
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, tableName);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
     }
   }
 
