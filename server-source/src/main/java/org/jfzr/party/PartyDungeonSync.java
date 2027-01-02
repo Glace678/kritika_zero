@@ -126,6 +126,8 @@ public final class PartyDungeonSync {
     boolean bossClearedObserved;
     boolean cleared;
     double rewardRate = 1.0;
+    Set<Integer> eligibleClearCharIds = Set.of();
+    final Set<Integer> staleBossClearCharIds = new LinkedHashSet<>();
 
     MazeRunState(
         ParallelMazeRules.Route route,
@@ -181,6 +183,7 @@ public final class PartyDungeonSync {
     int leaderCharId;
     final List<Integer> memberOrder;
     final Set<Integer> inDungeonCharIds = new LinkedHashSet<>();
+    final Set<Integer> participatedCharIds = new LinkedHashSet<>();
     int waveIndex = 1;
     int roundRobinCursor;
     boolean completed;
@@ -252,6 +255,11 @@ public final class PartyDungeonSync {
   private volatile Map<String, Integer> stageIdToHash = Map.of();
   private volatile Function<String, StageGraph> stageGraphLookup;
   private volatile LongSupplier clockMs = System::currentTimeMillis;
+  private volatile Function<Integer, Session> sessionLookup;
+
+  void configureSessionLookup(Function<Integer, Session> sessionLookup) {
+    this.sessionLookup = sessionLookup;
+  }
 
   void configureMazeContext(
       StageReferences.Maze maze,
@@ -529,6 +537,43 @@ public final class PartyDungeonSync {
     return run != null && !run.completed && run.mazeState != null && run.mazeState.bossClearedObserved;
   }
 
+  synchronized void markMemberParticipated(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run != null && !run.completed && run.memberOrder.contains(charId)) {
+      run.participatedCharIds.add(charId);
+    }
+  }
+
+  synchronized void seedStaleMazeBossClear(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run != null && !run.completed && run.mazeState != null) {
+      run.mazeState.staleBossClearCharIds.add(charId);
+    }
+  }
+
+  synchronized void clearStaleMazeBossClear(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run != null && !run.completed && run.mazeState != null) {
+      run.mazeState.staleBossClearCharIds.remove(charId);
+    }
+  }
+
+  synchronized boolean isStaleMazeBossClear(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    return run != null
+        && !run.completed
+        && run.mazeState != null
+        && run.mazeState.staleBossClearCharIds.contains(charId);
+  }
+
+  synchronized Set<Integer> mazeClearEligibleCharIds(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.mazeState == null) {
+      return Set.of();
+    }
+    return run.mazeState.eligibleClearCharIds;
+  }
+
   synchronized RunTermination reconcileActiveRun(
       int partySerial,
       int onlineMemberCount,
@@ -603,17 +648,20 @@ public final class PartyDungeonSync {
         return null;
       }
       MazeRunState ms = run.mazeState;
+      Set<Integer> eligible = collectMazeClearEligibleLocked(run);
+      boolean effectiveCleared = cleared && !eligible.isEmpty();
       long elapsedMs = Math.max(0L, nowMs - ms.startedAtMs);
       long elapsedNanos = elapsedMs * 1_000_000L;
       ParallelMazeRules rules = ms.route.maze().rules();
-      if (cleared) {
+      if (effectiveCleared) {
         int clearBonus = ms.route.timedOut(elapsedNanos) ? rules.latePoints() : rules.clearPoints();
         ms.confirmedPoints = Math.min(rules.maximumPoints(), ms.confirmedPoints + clearBonus);
         ms.rewardRate = ms.route.rewardRate(elapsedNanos);
       } else {
         ms.rewardRate = 0.0;
       }
-      ms.cleared = cleared;
+      ms.cleared = effectiveCleared;
+      ms.eligibleClearCharIds = effectiveCleared ? Set.copyOf(eligible) : Set.of();
       run.completed = true;
       run.inDungeonCharIds.clear();
       runSnap = run.snapshot();
@@ -621,6 +669,25 @@ public final class PartyDungeonSync {
     }
     notifyRunCompleted(runSnap);
     return mazeSnap;
+  }
+
+  private Set<Integer> collectMazeClearEligibleLocked(MutableRun run) {
+    Set<Integer> eligible = new LinkedHashSet<>();
+    Function<Integer, Session> lookup = sessionLookup;
+    boolean requireParticipation = !run.participatedCharIds.isEmpty();
+    for (int charId : run.memberOrder) {
+      if (run.disconnectedMembers.containsKey(charId) || !run.inDungeonCharIds.contains(charId)) {
+        continue;
+      }
+      if (requireParticipation && !run.participatedCharIds.contains(charId)) {
+        continue;
+      }
+      if (lookup != null && lookup.apply(charId) == null) {
+        continue;
+      }
+      eligible.add(charId);
+    }
+    return eligible;
   }
 
   synchronized void markMemberDisconnected(int partySerial, int charId, long deadlineMs) {
@@ -683,6 +750,7 @@ public final class PartyDungeonSync {
     }
     run.vitals.keySet().retainAll(activeIds);
     run.inDungeonCharIds.retainAll(activeIds);
+    run.participatedCharIds.retainAll(activeIds);
     run.disconnectedMembers.keySet().retainAll(activeIds);
     run.memberActivity.keySet().retainAll(activeIds);
     run.leaderCharId =
@@ -701,6 +769,7 @@ public final class PartyDungeonSync {
     boolean removedOrder = run.memberOrder.remove(Integer.valueOf(charId));
     run.vitals.remove(charId);
     boolean removedInDungeon = run.inDungeonCharIds.remove(charId);
+    run.participatedCharIds.remove(charId);
     boolean removedDisconnected = run.disconnectedMembers.remove(charId) != null;
     run.memberActivity.remove(charId);
     if (!removedOrder && !removedInDungeon && !removedDisconnected) {
@@ -763,6 +832,11 @@ public final class PartyDungeonSync {
       if (run == null || run.completed || !run.memberOrder.contains(attackerCharId)) {
         return null;
       }
+      boolean runActiveInDungeon = isAnyMemberActiveInDungeon(run);
+      if (!isMemberPresentInRun(run, attackerCharId, runActiveInDungeon)
+          || !isMemberAliveInRun(run, attackerCharId)) {
+        return null;
+      }
       MonsterHpSnapshot prev = run.monsters.get(monsterSerial);
       if (prev == null || prev.dead()) {
         return prev;
@@ -770,6 +844,7 @@ public final class PartyDungeonSync {
       long nextHp = Math.max(0L, prev.hp() - rawDamage);
       updated = new MonsterHpSnapshot(monsterSerial, nextHp, prev.maxHp(), nextHp == 0L);
       run.monsters.put(monsterSerial, updated);
+      run.participatedCharIds.add(attackerCharId);
       run.lastActivityAtNs = nowNs();
       snap = run.snapshot();
     }
@@ -822,7 +897,7 @@ public final class PartyDungeonSync {
         return existing;
       }
       int owner = resolveDropOwner(run, killerCharId);
-      boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL;
+      boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL || owner <= 0;
       assignment = new DropAssignment(dropId, itemId, quantity, owner, run.lootRule, ffa);
       run.drops.put(dropId, assignment);
       run.lastActivityAtNs = nowNs();
@@ -836,13 +911,16 @@ public final class PartyDungeonSync {
   }
 
   private int resolveDropOwner(MutableRun run, int killerCharId) {
-    List<Integer> onlineMembers = new ArrayList<>(run.memberOrder.size());
+    boolean runActiveInDungeon = isAnyMemberActiveInDungeon(run);
+    List<Integer> candidates = new ArrayList<>(run.memberOrder.size());
     for (int charId : run.memberOrder) {
-      if (!run.disconnectedMembers.containsKey(charId)) {
-        onlineMembers.add(charId);
+      if (isMemberPresentInRun(run, charId, runActiveInDungeon)) {
+        candidates.add(charId);
       }
     }
-    List<Integer> candidates = onlineMembers.isEmpty() ? run.memberOrder : onlineMembers;
+    if (candidates.isEmpty()) {
+      return 0;
+    }
     return switch (run.lootRule) {
       case FREE_FOR_ALL -> candidates.contains(killerCharId) ? killerCharId : candidates.get(0);
       case LEADER_MASTER ->
@@ -854,6 +932,74 @@ public final class PartyDungeonSync {
       }
       case RANDOM -> candidates.get(random.nextInt(candidates.size()));
     };
+  }
+
+  private boolean isAnyMemberActiveInDungeon(MutableRun run) {
+    if (run.observedInDungeon) {
+      return true;
+    }
+    Function<Integer, Session> lookup = sessionLookup;
+    if (lookup == null) {
+      return false;
+    }
+    for (int id : run.inDungeonCharIds) {
+      Session s = lookup.apply(id);
+      if (s != null && (!s.villageEntry() || hasActiveRunId(s))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean isMemberPresentInRun(MutableRun run, int charId, boolean runActiveInDungeon) {
+    if (!run.memberOrder.contains(charId)
+        || run.disconnectedMembers.containsKey(charId)
+        || !run.inDungeonCharIds.contains(charId)) {
+      return false;
+    }
+    Function<Integer, Session> lookup = sessionLookup;
+    if (lookup == null) {
+      return true;
+    }
+    Session session = lookup.apply(charId);
+    if (session == null || !isStageMatched(run, session)) {
+      return false;
+    }
+    return !runActiveInDungeon || !session.villageEntry() || hasActiveRunId(session);
+  }
+
+  private boolean isStageMatched(MutableRun run, Session session) {
+    if (session == null || run.stageId == null || run.stageId.isBlank()) {
+      return true;
+    }
+    String memberStage = session.currentStage();
+    if (memberStage == null || memberStage.isBlank() || memberStage.equals(run.stageId)) {
+      return true;
+    }
+    return run.mazeState != null && memberStage.equals(run.mazeState.route.stage());
+  }
+
+  private boolean isMemberAliveInRun(MutableRun run, int charId) {
+    MemberVitals vitals = run.vitals.get(charId);
+    if (vitals != null && vitals.hp() <= 0L) {
+      return false;
+    }
+    Function<Integer, Session> lookup = sessionLookup;
+    if (lookup != null) {
+      Session session = lookup.apply(charId);
+      if (session != null) {
+        double hp = session.combatPlayerHp();
+        if (Double.isNaN(hp) || (Double.isFinite(hp) && hp == 0.0)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasActiveRunId(Session session) {
+    String runId = session.dungeonRunId();
+    return runId != null && !runId.isBlank();
   }
 
   public RunSnapshot markMemberReturnedToVillage(int partySerial, int characterId) {
@@ -885,6 +1031,7 @@ public final class PartyDungeonSync {
     }
     if (run.memberOrder.contains(characterId)) {
       run.inDungeonCharIds.add(characterId);
+      run.participatedCharIds.add(characterId);
       run.observedInDungeon = true;
       run.lastActivityAtNs = nowNs();
     }
