@@ -39,6 +39,7 @@ final class StageProjectileContact {
   static final long UNREGISTERED_MELEE_WINDOW_NANOS = 100_000_000L;
   static final long FLIGHT_LATENCY_TOLERANCE_NANOS = 150_000_000L;
   private static final int MAX_TRACKED_CASTS = 64;
+  static final int MAX_TRACKED_MELEE_PLAYERS = 32;
   private static final long CAST_LEDGER_TTL_NANOS = 30_000_000_000L;
   private static final Map<StageCombatState, ContactLedger> LEDGERS = new WeakHashMap<>();
 
@@ -61,6 +62,16 @@ final class StageProjectileContact {
     }
   }
 
+  private static final class MeleeWindow {
+    long windowStartNanos;
+    int hits;
+
+    MeleeWindow(long windowStartNanos, int hits) {
+      this.windowStartNanos = windowStartNanos;
+      this.hits = hits;
+    }
+  }
+
   private static final class ContactLedger {
     long entryGeneration;
     final Map<CastKey, CastRecord> casts =
@@ -70,9 +81,13 @@ final class StageProjectileContact {
             return size() > MAX_TRACKED_CASTS;
           }
         };
-    int meleePlayerSerial;
-    long meleeWindowStartNanos;
-    int meleeWindowHits;
+    final Map<Integer, MeleeWindow> meleeWindows =
+        new LinkedHashMap<>(16, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<Integer, MeleeWindow> eldest) {
+            return size() > MAX_TRACKED_MELEE_PLAYERS;
+          }
+        };
 
     ContactLedger(long entryGeneration) {
       this.entryGeneration = entryGeneration;
@@ -81,9 +96,7 @@ final class StageProjectileContact {
     void resetSector(long nextGeneration) {
       entryGeneration = nextGeneration;
       casts.clear();
-      meleePlayerSerial = 0;
-      meleeWindowStartNanos = 0L;
-      meleeWindowHits = 0;
+      meleeWindows.clear();
     }
   }
 
@@ -434,23 +447,25 @@ final class StageProjectileContact {
       }
     }
     int playerSerial = clientSession.playerSerial();
-    if (ledger.meleePlayerSerial != playerSerial
-        || now - ledger.meleeWindowStartNanos >= UNREGISTERED_MELEE_WINDOW_NANOS
-        || now < ledger.meleeWindowStartNanos) {
-      ledger.meleePlayerSerial = playerSerial;
-      ledger.meleeWindowStartNanos = now;
-      ledger.meleeWindowHits = 0;
+    MeleeWindow window = ledger.meleeWindows.get(playerSerial);
+    if (window == null) {
+      window = new MeleeWindow(now, 0);
+      ledger.meleeWindows.put(playerSerial, window);
+    } else if (now - window.windowStartNanos >= UNREGISTERED_MELEE_WINDOW_NANOS
+        || now < window.windowStartNanos) {
+      window.windowStartNanos = now;
+      window.hits = 0;
     }
-    if (ledger.meleeWindowHits >= MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW) {
+    if (window.hits >= MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW) {
       rejectTamper(
           room,
           clientSession,
           targetSerial,
           new Signal(
-              Signal.Kind.RATE, 60, ledger.meleeWindowHits + 1, MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW, false));
+              Signal.Kind.RATE, 60, window.hits + 1, MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW, false));
       return false;
     }
-    ledger.meleeWindowHits++;
+    window.hits++;
     return true;
   }
 
