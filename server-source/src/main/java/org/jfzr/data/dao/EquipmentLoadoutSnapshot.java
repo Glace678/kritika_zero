@@ -30,15 +30,13 @@ final class EquipmentLoadoutSnapshot {
   static EquipmentSnapshot snapshot(EquipmentDao owner, long snapshotId) {
     try {
       EquipmentSnapshot equipmentSnapshot;
+      EquipmentDao.CharacterFingerprint snapshotFingerprint;
       long nextExpireEpochMs = Long.MAX_VALUE;
       var stamp = org.jfzr.feature.SoloGuildProgress.catalog(owner.db) == null
           ? null
           : org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId);
       var cached = owner.snapshots.get(snapshotId);
-      if (stamp != null
-          && cached != null
-          && cached.revision() == stamp.sequence()
-          && System.currentTimeMillis() < cached.nextExpireEpochMs()) {
+      if (isCacheHit(owner, snapshotId, cached, stamp)) {
         return cached.snapshot();
       }
 
@@ -59,6 +57,7 @@ final class EquipmentLoadoutSnapshot {
         Map lookup = EquipmentSlots.readSlotIndices(connection);
         StringBuilder textBuilder = new StringBuilder().append(snapshotId);
 
+        snapshotFingerprint = EquipmentDao.CharacterFingerprint.read(connection, snapshotId);
         nextExpireEpochMs =
             readEquippedSnapshotRows(owner, connection, snapshotId, currentEntries, textBuilder);
         connection.commit();
@@ -71,7 +70,8 @@ final class EquipmentLoadoutSnapshot {
       if (stamp != null && stamp.equals(org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId))) {
         owner.snapshots.put(
             snapshotId,
-            new EquipmentDao.CachedGear(stamp.sequence(), equipmentSnapshot, nextExpireEpochMs));
+            new EquipmentDao.CachedGear(
+                stamp.sequence(), equipmentSnapshot, nextExpireEpochMs, snapshotFingerprint));
         if (owner.snapshots.size() > 256) {
           owner.snapshots.remove(owner.snapshots.keySet().iterator().next());
         }
@@ -80,6 +80,22 @@ final class EquipmentLoadoutSnapshot {
     } catch (Exception failure) {
       throw new IllegalStateException("Read equipment snapshot failed: " + snapshotId, failure);
     }
+  }
+
+  private static boolean isCacheHit(
+      EquipmentDao owner,
+      long snapshotId,
+      EquipmentDao.CachedGear cached,
+      org.jfzr.feature.Phase3Gear.Revision stamp)
+      throws Exception {
+    if (stamp == null
+        || cached == null
+        || cached.revision() != stamp.sequence()
+        || System.currentTimeMillis() >= cached.nextExpireEpochMs()) {
+      return false;
+    }
+    return EquipmentDao.CharacterFingerprint.read(owner.db, snapshotId)
+        .equals(cached.fingerprint());
   }
 
   static void normalizeIfNeeded(EquipmentDao owner, Connection connection, long who)
