@@ -7,6 +7,11 @@ package org.jfzr.feature;
 import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
@@ -123,7 +128,7 @@ public final class Phase9WireCardCollection {
     require(request.i(0) >= 0 && request.i(0) < grades.length);
     String grade = grades[request.i(0)];
     if (op == 0x1CDC) {
-      return confirm(connection, acct, grade, null);
+      return confirm(connection, acct, grade, null, ctx.now);
     }
 
     int total = 0;
@@ -169,10 +174,32 @@ public final class Phase9WireCardCollection {
       return collectOrConfirmCards(ctx, connection, request, acct, op);
     }
     if (op == 0x9077) {
-      return confirm(connection, acct, null, request.oid(0));
+      return confirm(connection, acct, null, request.oid(0), ctx.now);
     }
 
     require(op == 0xB5E2);
+    return redrawCard(ctx, connection, request, acct);
+  }
+
+  private static int redrawCard(
+      Phase9Expansion ctx, Connection connection, Phase9Wire.Request request, long acct)
+      throws SQLException {
+    long oidCard = request.oid(0);
+    int redrawCount;
+    String expirationTime;
+    try (var findPending =
+        connection.prepareStatement(
+            "SELECT redraw_count,expiration_time FROM account_login_redraw_card"
+                + " WHERE account_id=? AND oid_card=?")) {
+      findPending.setLong(1, acct);
+      findPending.setLong(2, oidCard);
+      try (var rows = findPending.executeQuery()) {
+        require(rows.next());
+        redrawCount = rows.getInt(1);
+        expirationTime = rows.getString(2);
+      }
+    }
+    require(redrawCount < 5 && isNotExpired(expirationTime, ctx.now));
     ctx.add(connection, "points", -1);
     String id =
         Phase9Expansion.text(connection, "SELECT Id FROM RandomCardInfo ORDER BY random() LIMIT 1");
@@ -180,12 +207,61 @@ public final class Phase9WireCardCollection {
         exec(
                 connection,
                 "UPDATE account_login_redraw_card SET card_hash=?,redraw_count=redraw_count+1 WHERE"
-                    + " account_id=? AND oid_card=? AND redraw_count<5 AND expiration_time IS NULL",
+                    + " account_id=? AND oid_card=? AND redraw_count<5",
                 OpcodeHash.hash(id),
                 acct,
-                request.oid(0))
+                oidCard)
             == 1);
     return 1;
+  }
+
+  private static boolean isNotExpired(String rawExpiration, long nowEpochSec) {
+    if (rawExpiration == null || rawExpiration.isBlank()) {
+      return true;
+    }
+    String trimmed = rawExpiration.trim();
+    if (isDecimalInteger(trimmed)) {
+      try {
+        return Long.parseLong(trimmed) > nowEpochSec;
+      } catch (NumberFormatException overflow) {
+        return false;
+      }
+    }
+    Instant expiry = parseExpirationInstant(trimmed);
+    return expiry != null && expiry.isAfter(Instant.ofEpochSecond(nowEpochSec));
+  }
+
+  private static boolean isDecimalInteger(String text) {
+    int start = text.startsWith("-") ? 1 : 0;
+    if (start >= text.length()) {
+      return false;
+    }
+    for (int i = start; i < text.length(); i++) {
+      if (!Character.isDigit(text.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static Instant parseExpirationInstant(String text) {
+    try {
+      if (text.endsWith("Z") || text.endsWith("z")) {
+        return Instant.parse(text);
+      }
+      String normalized = text.replace(' ', 'T');
+      int tIndex = normalized.indexOf('T');
+      if (tIndex > 0 && hasOffsetSuffix(normalized, tIndex + 1)) {
+        return OffsetDateTime.parse(normalized).toInstant();
+      }
+      return LocalDateTime.parse(normalized).toInstant(ZoneOffset.UTC);
+    } catch (DateTimeParseException invalid) {
+      return null;
+    }
+  }
+
+  private static boolean hasOffsetSuffix(String text, int fromIndex) {
+    return text.indexOf('+', fromIndex) >= 0 || text.indexOf('-', fromIndex) >= 0;
   }
 
   private static int makeCard(
@@ -218,16 +294,19 @@ public final class Phase9WireCardCollection {
   }
 
   private static void collectKnownCards(
-      ResultSet rows, Map<Long, String> cards, Map<Long, String> ids) throws SQLException {
+      ResultSet rows, Map<Long, String> cards, Map<Long, String> ids, long nowEpochSec)
+      throws SQLException {
     while (rows.next()) {
       String id = cards.get(rows.getLong(2));
-      if (id != null) {
+      if (id != null && isNotExpired(rows.getString(3), nowEpochSec)) {
         ids.put(rows.getLong(1), id);
       }
     }
   }
 
-  static int confirm(Connection connection, long acct, String grade, Long oid) throws SQLException {
+  static int confirm(
+      Connection connection, long acct, String grade, Long oid, long nowEpochSec)
+      throws SQLException {
     Map<Long, String> cards = new HashMap<>();
     Map<Long, String> ids = new LinkedHashMap<>();
     try (var findRandomCardInfo =
@@ -245,13 +324,13 @@ public final class Phase9WireCardCollection {
     }
     try (var findAccountLoginRedrawCard =
         connection.prepareStatement(
-            "SELECT oid_card,card_hash FROM account_login_redraw_card WHERE account_id=? AND"
-                + " expiration_time IS NULL AND (? IS NULL OR oid_card=?)")) {
+            "SELECT oid_card,card_hash,expiration_time FROM account_login_redraw_card"
+                + " WHERE account_id=? AND (? IS NULL OR oid_card=?)")) {
       findAccountLoginRedrawCard.setLong(1, acct);
       findAccountLoginRedrawCard.setObject(2, oid);
       findAccountLoginRedrawCard.setObject(3, oid);
       try (var rows = findAccountLoginRedrawCard.executeQuery()) {
-        collectKnownCards(rows, cards, ids);
+        collectKnownCards(rows, cards, ids, nowEpochSec);
       }
     }
     require(!ids.isEmpty());
