@@ -33,6 +33,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 /** Targeted regression suite for {@link P12AttendanceRouletteService}. */
@@ -84,8 +85,17 @@ public final class P12AttendanceRouletteRegression {
 
   private static Map<String, Object> call(
       P12AttendanceRouletteService service, P12WaveStateDao dao, int characterId, int opcode) {
+    return callWithBody(service, dao, characterId, opcode, EMPTY);
+  }
+
+  private static Map<String, Object> callWithBody(
+      P12AttendanceRouletteService service,
+      P12WaveStateDao dao,
+      int characterId,
+      int opcode,
+      byte[] body) {
     Map<String, Object> overrides = new LinkedHashMap<>();
-    boolean handled = service.handle(dao, characterId, opcode, new Packet(opcode, EMPTY), overrides);
+    boolean handled = service.handle(dao, characterId, opcode, new Packet(opcode, body), overrides);
     check(handled, "opcode handled: 0x" + Integer.toHexString(opcode));
     return overrides;
   }
@@ -712,6 +722,7 @@ public final class P12AttendanceRouletteRegression {
           scalarInt(db, "SELECT total_days FROM p12_attendance_roulette WHERE character_id=" + actorId) == 1,
           "expired next-day rejection preserves roulette state row");
       assertStockUnchanged(db, actorId, goldAfterActive, itemsAfterActive, "expired on next day");
+      verifyQueries(service, dao, actorId, 0, 0, 0, "expired event window read-only queries return zeros");
     } finally {
       deleteDbFiles(dbPath);
     }
@@ -791,6 +802,125 @@ public final class P12AttendanceRouletteRegression {
     }
   }
 
+  private static void assertRegularRejected(
+      P12AttendanceRouletteService service,
+      P12WaveStateDao dao,
+      int actorId,
+      byte[] body,
+      String phase) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    boolean rejected = false;
+    try {
+      service.handle(
+          dao,
+          actorId,
+          P12EventSessionService.OP_EVENT_ATTENDANCE,
+          new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, body),
+          overrides);
+    } catch (BusinessRejectionException expected) {
+      rejected = true;
+    }
+    check(rejected, phase + " throws BusinessRejectionException");
+    check(
+        !overrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        phase + " does not set STOCK_GOLD_SYNC_KEY");
+    check(
+        !overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        phase + " does not set STOCK_INVENTORY_SYNC_KEY");
+  }
+
+  private static void assertAttendanceTablesAbsent(Database db, String phase) throws SQLException {
+    check(
+        scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+        phase + " does not create p12_attendance_roulette");
+    check(
+        scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette_reward_log'") == 0,
+        phase + " does not create p12_attendance_roulette_reward_log");
+  }
+
+  private static void verifyRegularAndRouletteUnifiedKeyAndWindowGate(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("roulette-unified-key.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 7, 1), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 9201;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long now = clock.millis();
+
+      // 1. Unconfigured window: 0x4D29 empty and unregistered eventId both reject without DDL.
+      assertRegularRejected(service, dao, actorId, EMPTY, "0x4D29 unconfigured empty");
+      assertRegularRejected(
+          service, dao, actorId, RoleListBuilder.wstr("UNREGISTERED_EVT"), "0x4D29 unregistered eventId");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_event_config'") == 0,
+          "0x4D29 unconfigured does not create p12_event_config");
+      assertAttendanceTablesAbsent(db, "0x4D29 unconfigured");
+      assertStockUnchanged(db, actorId, 1000, 0, "0x4D29 unconfigured");
+
+      // 2. Disabled / expired DEFAULT window: 0x4D29 rejects without DDL.
+      P12AttendanceRouletteService.configureEventWindow(dao, false, 0L, 0L);
+      assertRegularRejected(service, dao, actorId, EMPTY, "0x4D29 disabled window");
+      assertAttendanceTablesAbsent(db, "0x4D29 disabled window");
+
+      P12AttendanceRouletteService.configureEventWindow(dao, true, now - 120_000L, now - 60_000L);
+      assertRegularRejected(service, dao, actorId, EMPTY, "0x4D29 expired window");
+      assertAttendanceTablesAbsent(db, "0x4D29 expired window");
+      assertStockUnchanged(db, actorId, 1000, 0, "0x4D29 expired window");
+
+      // 3. Active DEFAULT window: unregistered custom eventId still rejected; empty 0x4D29 succeeds.
+      P12AttendanceRouletteService.configureEventWindow(dao, true, now - 60_000L, now + 3 * 86_400_000L);
+      assertRegularRejected(
+          service, dao, actorId, RoleListBuilder.wstr("FORGED_EVT"), "0x4D29 forged eventId while DEFAULT active");
+      assertAttendanceTablesAbsent(db, "0x4D29 forged eventId");
+
+      Map<String, Object> day1Regular =
+          callWithBody(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY);
+      P12AttendanceRouletteService.RouletteReward day1Reward =
+          P12AttendanceRouletteService.rewardForPosition(1);
+      int goldDay1 = 1000 + (int) day1Reward.gold();
+      int itemsDay1 = day1Reward.count();
+      check(intVal(day1Regular, "Result") == P12AttendanceRouletteService.RESULT_OK, "day1 0x4D29 Result=0");
+      assertStockUnchanged(db, actorId, goldDay1, itemsDay1, "day1 0x4D29 reward");
+      verifyQueries(service, dao, actorId, 1, 1, 1, "day1 post-0x4D29 queries match");
+
+      // Same business day 0x06D8 must be deduplicated with zero stock/ledger increment.
+      Map<String, Object> day1RouletteDup =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(
+          intVal(day1RouletteDup, "Result") == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY,
+          "same-day 0x06D8 after 0x4D29 returns RESULT_ALREADY_ATTENDED_TODAY");
+      check(intVal(day1RouletteDup, "Count") == 0 && "".equals(day1RouletteDup.get("ItemId")),
+          "same-day 0x06D8 after 0x4D29 grants no reward");
+      assertStockUnchanged(db, actorId, goldDay1, itemsDay1, "same-day 0x06D8 after 0x4D29");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 1,
+          "same-day 0x06D8 after 0x4D29 keeps ledger count=1");
+
+      // 4. Reverse order on Day 2: 0x06D8 succeeds, then same-day 0x4D29 is rejected.
+      clock.advanceDays(1);
+      Map<String, Object> day2Roulette =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      P12AttendanceRouletteService.RouletteReward day2Reward =
+          P12AttendanceRouletteService.rewardForPosition(2);
+      int goldDay2 = goldDay1 + (int) day2Reward.gold();
+      int itemsDay2 = itemsDay1 + day2Reward.count();
+      check(intVal(day2Roulette, "Result") == P12AttendanceRouletteService.RESULT_OK, "day2 0x06D8 Result=0");
+      verifyQueries(service, dao, actorId, 2, 2, 2, "day2 post-0x06D8 queries match");
+      assertRegularRejected(service, dao, actorId, EMPTY, "same-day 0x4D29 after 0x06D8");
+      assertStockUnchanged(db, actorId, goldDay2, itemsDay2, "same-day 0x4D29 after 0x06D8");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 2,
+          "same-day 0x4D29 after 0x06D8 keeps ledger count=2");
+
+      // 5. Disabling DEFAULT window makes 0x1725 / 0x175A return safe zeros without deleting state.
+      P12AttendanceRouletteService.configureEventWindow(dao, false, 0L, 0L);
+      verifyQueries(service, dao, actorId, 0, 0, 0, "disabled DEFAULT window queries return zeros");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-attendance-roulette-");
     try {
@@ -801,6 +931,7 @@ public final class P12AttendanceRouletteRegression {
       verifyConcurrentSameDaySpinsGrantOnce(tempDir);
       verifyEventWindowFailClosed(tempDir);
       verifyMissingStockAndCatalogFailClosed(tempDir);
+      verifyRegularAndRouletteUnifiedKeyAndWindowGate(tempDir);
       System.out.println(
           "{\"p12AttendanceRouletteAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
