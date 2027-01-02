@@ -118,11 +118,14 @@ public final class PartyDungeonSync {
   private static final class MazeRunState {
     final ParallelMazeRules.Route route;
     final long startedAtMs;
+    final int maxStageIndex;
+    final int maxBuffSlots;
     int currentStageIndex;
     String currentSectorId;
     int stageHashByParallelMaze;
     int confirmedPoints;
     final List<String> selectedBuffs = new ArrayList<>();
+    final Set<String> visitedSectors = new LinkedHashSet<>();
     boolean bossClearedObserved;
     boolean cleared;
     double rewardRate = 1.0;
@@ -137,8 +140,25 @@ public final class PartyDungeonSync {
       this.stageHashByParallelMaze = initialStageHash;
       this.currentSectorId = initialSectorId;
       this.startedAtMs = startedAtMs;
-      if (initialBuffs != null) {
-        this.selectedBuffs.addAll(initialBuffs);
+      this.maxStageIndex = Math.max(1, route.choices().size());
+      this.maxBuffSlots = Math.min(route.maze().rules().buffs().size(), this.maxStageIndex + 1);
+      if (initialSectorId != null && !initialSectorId.isBlank()) {
+        this.visitedSectors.add(initialSectorId);
+      }
+      addBuffsCapped(initialBuffs);
+    }
+
+    void addBuffsCapped(List<String> buffs) {
+      if (buffs == null || buffs.isEmpty() || selectedBuffs.size() >= maxBuffSlots) {
+        return;
+      }
+      for (String buff : buffs) {
+        if (selectedBuffs.size() >= maxBuffSlots) {
+          break;
+        }
+        if (buff != null && !buff.isBlank() && !selectedBuffs.contains(buff)) {
+          selectedBuffs.add(buff);
+        }
       }
     }
 
@@ -406,6 +426,7 @@ public final class PartyDungeonSync {
     }
     RunSnapshot runSnap;
     MazeRunSnapshot mazeSnap;
+    boolean shouldDispatch;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
       if (run == null || run.completed || run.mazeState == null) {
@@ -413,38 +434,49 @@ public final class PartyDungeonSync {
       }
       MazeRunState ms = run.mazeState;
       ParallelMazeRules rules = ms.route.maze().rules();
-      int nextPoints = Math.min(rules.maximumPoints(), ms.confirmedPoints + gainedPoints);
-      StageGraph.Sector nextSector = selectNextMazeSector(ms.route, chosenGroupOrOptionId, nextPoints);
+      int nextPoints = saturatedAddPoints(ms.confirmedPoints, gainedPoints, rules.maximumPoints());
+      StageGraph.Sector nextSector = selectNextMazeSector(ms, chosenGroupOrOptionId, nextPoints);
       if (nextSector == null) {
         return null;
       }
+      boolean pointsChanged = nextPoints != ms.confirmedPoints;
+      boolean isNewSector = ms.visitedSectors.add(nextSector.id());
       ms.confirmedPoints = nextPoints;
-      ms.currentStageIndex++;
       ms.currentSectorId = nextSector.id();
       run.lastActivityAtNs = nowNs();
       ms.stageHashByParallelMaze = resolveStageHash(ms.route.stage(), ms.route.maze().id());
-      List<String> drawnBuffs = collectDrawnBuffs(rules.drawGroup(random));
-      for (String buff : drawnBuffs) {
-        if (!ms.selectedBuffs.contains(buff)) {
-          ms.selectedBuffs.add(buff);
+      if (isNewSector) {
+        if (ms.currentStageIndex < ms.maxStageIndex) {
+          ms.currentStageIndex++;
+        }
+        ms.addBuffsCapped(collectDrawnBuffs(rules.drawGroup(random)));
+        if (chosenGroupOrOptionId != null && rules.buffs().contains(chosenGroupOrOptionId)) {
+          ms.addBuffsCapped(List.of(chosenGroupOrOptionId));
         }
       }
-      if (chosenGroupOrOptionId != null
-          && rules.buffs().contains(chosenGroupOrOptionId)
-          && !ms.selectedBuffs.contains(chosenGroupOrOptionId)) {
-        ms.selectedBuffs.add(chosenGroupOrOptionId);
-      }
+      shouldDispatch = isNewSector || pointsChanged;
       runSnap = run.snapshot();
       mazeSnap = ms.snapshot(run);
     }
-    dispatchEvent(cb -> cb.onMazeStageAdvanced(runSnap, mazeSnap));
+    if (shouldDispatch) {
+      dispatchEvent(cb -> cb.onMazeStageAdvanced(runSnap, mazeSnap));
+    }
     return mazeSnap;
   }
 
+  private static int saturatedAddPoints(int current, int delta, int maximumPoints) {
+    int cap = Math.max(0, maximumPoints);
+    long base = Math.max(0L, current);
+    long add = Math.max(0L, delta);
+    long sum = Math.min(Integer.MAX_VALUE, base + add);
+    return (int) Math.min(cap, sum);
+  }
+
   private StageGraph.Sector selectNextMazeSector(
-      ParallelMazeRules.Route route, String chosenOption, int nextPoints) {
+      MazeRunState ms, String chosenOption, int nextPoints) {
+    ParallelMazeRules.Route route = ms.route;
     if (chosenOption == null || chosenOption.isBlank()) {
-      return route.next(nextPoints, random);
+      return selectUnvisitedOrNextSector(ms, nextPoints);
     }
     boolean bossUnlocked = nextPoints >= route.maze().openingPoints();
     if (route.boss().id().equals(chosenOption)) {
@@ -457,9 +489,26 @@ public final class PartyDungeonSync {
     }
     ParallelMazeRules rules = route.maze().rules();
     if (rules.ranks().containsKey(chosenOption) || rules.buffs().contains(chosenOption)) {
-      return route.next(nextPoints, random);
+      return selectUnvisitedOrNextSector(ms, nextPoints);
     }
     return null;
+  }
+
+  private StageGraph.Sector selectUnvisitedOrNextSector(MazeRunState ms, int nextPoints) {
+    ParallelMazeRules.Route route = ms.route;
+    if (nextPoints >= route.maze().openingPoints()) {
+      return route.boss();
+    }
+    List<StageGraph.Sector> unvisited = new ArrayList<>();
+    for (StageGraph.Sector candidate : route.choices()) {
+      if (!ms.visitedSectors.contains(candidate.id())) {
+        unvisited.add(candidate);
+      }
+    }
+    if (!unvisited.isEmpty()) {
+      return unvisited.get(random.nextInt(unvisited.size()));
+    }
+    return route.next(nextPoints, random);
   }
 
   synchronized String launchVillage(int partySerial) {
@@ -608,7 +657,7 @@ public final class PartyDungeonSync {
       ParallelMazeRules rules = ms.route.maze().rules();
       if (cleared) {
         int clearBonus = ms.route.timedOut(elapsedNanos) ? rules.latePoints() : rules.clearPoints();
-        ms.confirmedPoints = Math.min(rules.maximumPoints(), ms.confirmedPoints + clearBonus);
+        ms.confirmedPoints = saturatedAddPoints(ms.confirmedPoints, clearBonus, rules.maximumPoints());
         ms.rewardRate = ms.route.rewardRate(elapsedNanos);
       } else {
         ms.rewardRate = 0.0;
