@@ -39,12 +39,8 @@ public final class DailyGrants {
   }
 
   static LocalDate recordedDay(String time) {
-    try {
-      LocalDateTime stamp = FeaturePackets.parseExpire(time);
-      return stamp == null ? null : businessDay(stamp);
-    } catch (java.time.DateTimeException invalidDate) {
-      return null;
-    }
+    LocalDateTime stamp = FeaturePackets.parseExpire(time);
+    return stamp == null ? null : businessDay(stamp);
   }
 
   public static void accountLevel(
