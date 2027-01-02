@@ -10,7 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 
 final class L007EscapeLedgerStore {
@@ -193,22 +196,73 @@ final class L007EscapeLedgerStore {
     }
   }
 
+  static Set<Long> findEndedMatchIds(P12WaveStateDao dao, Collection<Long> matchIds) {
+    if (dao == null || matchIds == null || matchIds.isEmpty()) {
+      return Set.of();
+    }
+    return dao.runAtomic(false, conn -> {
+      if (!hasTable(conn, "minigame_match")) {
+        return Set.of();
+      }
+      Set<Long> ended = new HashSet<>();
+      try (PreparedStatement ps = conn.prepareStatement(
+          "SELECT state FROM minigame_match WHERE match_id=?")) {
+        for (Long matchId : matchIds) {
+          if (matchId != null && matchId > 0L && isMatchRowEnded(ps, matchId)) {
+            ended.add(matchId);
+          }
+        }
+      }
+      return ended;
+    });
+  }
+
+  static boolean isMatchEnded(P12WaveStateDao dao, long matchId) {
+    if (dao == null || matchId <= 0L) {
+      return false;
+    }
+    return findEndedMatchIds(dao, List.of(matchId)).contains(matchId);
+  }
+
+  private static boolean isMatchRowEnded(PreparedStatement ps, long matchId) throws SQLException {
+    ps.setLong(1, matchId);
+    try (ResultSet rs = ps.executeQuery()) {
+      return rs.next() && "ENDED".equals(rs.getString(1));
+    }
+  }
+
   private static long[] findActiveMatchRow(
       Connection conn, long matchIdHint, int characterId) throws SQLException {
-    String sql = matchIdHint > 0L
-        ? "SELECT m.match_id, m.started_at FROM minigame_match m "
-            + "JOIN minigame_player p ON p.match_id=m.match_id "
-            + "WHERE m.match_id=? AND p.character_id=? AND m.state<>'ENDED' LIMIT 1"
-        : "SELECT m.match_id, m.started_at FROM minigame_match m "
-            + "JOIN minigame_player p ON p.match_id=m.match_id "
-            + "WHERE p.character_id=? AND m.state<>'ENDED' ORDER BY m.match_id DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      if (matchIdHint > 0L) {
-        ps.setLong(1, matchIdHint);
-        ps.setInt(2, characterId);
-      } else {
-        ps.setInt(1, characterId);
+    if (matchIdHint > 0L) {
+      long[] hinted = findActiveMatchByHint(conn, matchIdHint, characterId);
+      if (hinted != null) {
+        return hinted;
       }
+    }
+    return findLatestActiveMatch(conn, characterId);
+  }
+
+  private static long[] findActiveMatchByHint(
+      Connection conn, long matchIdHint, int characterId) throws SQLException {
+    String sql = "SELECT m.match_id, m.started_at FROM minigame_match m "
+        + "JOIN minigame_player p ON p.match_id=m.match_id "
+        + "WHERE m.match_id=? AND p.character_id=? AND m.state<>'ENDED' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchIdHint);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new long[] {rs.getLong(1), rs.getLong(2)} : null;
+      }
+    }
+  }
+
+  private static long[] findLatestActiveMatch(
+      Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT m.match_id, m.started_at FROM minigame_match m "
+        + "JOIN minigame_player p ON p.match_id=m.match_id "
+        + "WHERE p.character_id=? AND m.state<>'ENDED' ORDER BY m.match_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? new long[] {rs.getLong(1), rs.getLong(2)} : null;
       }
