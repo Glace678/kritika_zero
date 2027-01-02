@@ -1,7 +1,7 @@
-// 【模块职责】在分级奖励同事务内执行角色经验累加与经验曲线升级判定。
-// 【上游入口与下游输出】StageGradedRewardStore 委派；完整库复用 CharacterProgressionDao，最小库按 character_exp_curve 更新 game_character。
+// 【模块职责】在奖励事务内累加经验，统一分级奖励、狩猎与混沌首通的等级曲线。
+// 【上游入口与下游输出】分级奖励、城镇补给、狩猎与混沌首通传入各自事件键和来源；完整库写经验账本，老库更新角色等级和经验。
 // 【线程模型与不变量】沿用外层 SQLite 写事务连接，不自行提交；返回供在线会话 ProgressionSync 推送的 Change。
-// 【安全修改指南（供人类与轻量 AI 阅读）】修改经验升级判定后运行 StageGradedRewardAtomicityRegression 与 LoopG12StageRankingEventRegression。
+// 【安全修改指南（供人类与轻量 AI 阅读）】不得混用事件键或改等级上限处的余量。改动后运行 StageGradedRewardAtomicityRegression 和 L025ChaosFirstClearLedgerTest。
 
 package org.jfzr.feature;
 
@@ -12,19 +12,19 @@ import java.sql.SQLException;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.economy.TradeModels;
 
-final class StageGradedRewardExp {
+public final class RewardExperience {
   private static final String GRADED_REWARD_SOURCE = "GRADED_REWARD";
 
-  private StageGradedRewardExp() {}
+  private RewardExperience() {}
 
-  static CharacterProgressionDao.Change applyInTx(
+  static CharacterProgressionDao.Change grantGraded(
       Connection conn, int characterId, String stageId, int tier, long expDelta)
       throws SQLException {
     String eventKey = "graded_reward:" + stageId + ":" + tier;
-    return applyInTx(conn, characterId, eventKey, GRADED_REWARD_SOURCE, expDelta);
+    return grant(conn, characterId, eventKey, GRADED_REWARD_SOURCE, expDelta);
   }
 
-  static CharacterProgressionDao.Change applyInTx(
+  public static CharacterProgressionDao.Change grant(
       Connection conn, int characterId, String eventKey, String source, long expDelta)
       throws SQLException {
     if (expDelta <= 0L || !TradeModels.columnExists(conn, "game_character", "exp")) {
@@ -92,14 +92,21 @@ final class StageGradedRewardExp {
     int maxLevel = readMaxLevel(conn);
     int level = startLevel;
     long exp = totalExp;
-    long cost = readRequiredExp(conn, level);
-    while (level < maxLevel && cost > 0L && exp >= cost) {
-      exp -= cost;
-      level++;
-      cost = readRequiredExp(conn, level);
+    String column = requiredExperienceColumn(conn);
+    if (column == null) {
+      return new long[] {level, exp};
     }
-    if (level >= maxLevel && cost > 0L) {
-      exp = Math.min(exp, cost);
+    String sql = "SELECT " + column + " FROM character_exp_curve WHERE level = ? LIMIT 1";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      long cost = levelCost(query, level);
+      while (level < maxLevel && cost > 0 && exp >= cost) {
+        exp -= cost;
+        level++;
+        cost = levelCost(query, level);
+      }
+      if (level >= maxLevel && cost > 0) {
+        exp = Math.min(exp, cost);
+      }
     }
     return new long[] {level, exp};
   }
@@ -141,20 +148,17 @@ final class StageGradedRewardExp {
     }
   }
 
-  private static long readRequiredExp(Connection conn, int level) throws SQLException {
-    String column =
-        TradeModels.columnExists(conn, "character_exp_curve", "required_exp")
-            ? "required_exp"
-            : "exp_required";
-    if (!TradeModels.columnExists(conn, "character_exp_curve", column)) {
-      return 0L;
+  private static String requiredExperienceColumn(Connection conn) throws SQLException {
+    if (TradeModels.columnExists(conn, "character_exp_curve", "required_exp")) {
+      return "required_exp";
     }
-    String sql = "SELECT " + column + " FROM character_exp_curve WHERE level = ? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, level);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
-      }
+    return TradeModels.columnExists(conn, "character_exp_curve", "exp_required") ? "exp_required" : null;
+  }
+
+  private static long levelCost(PreparedStatement query, int level) throws SQLException {
+    query.setInt(1, level);
+    try (ResultSet row = query.executeQuery()) {
+      return row.next() ? Math.max(0L, row.getLong(1)) : 0L;
     }
   }
 }

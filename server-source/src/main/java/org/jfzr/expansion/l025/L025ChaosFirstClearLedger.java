@@ -22,11 +22,13 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.RewardExperience;
 import org.jfzr.feature.StageRankingStore;
 
 public final class L025ChaosFirstClearLedger {
   public static final Set<Integer> VALID_DIFFICULTIES = Set.of(4, 109, 1009);
   public static final int MAX_FLOOR = StageRankingStore.MAX_CLEAR_SECTORS;
+  private static final String EXP_SOURCE = "L025_CHAOS_FIRST_CLEAR";
   public static final String EXP_EVENT_PREFIX = "l025:chaos_first:";
   public static final String PROGRESS_TABLE = "l025_chaos_difficulty_progress";
   public static final String CLAIM_TABLE = "l025_chaos_first_clear_claim";
@@ -278,8 +280,8 @@ public final class L025ChaosFirstClearLedger {
         L025RewardGrantHelper.grantInventoryItemStrict(
             conn, charId, reward.itemId(), reward.itemCount());
     CharacterProgressionDao.Change expChange =
-        L025RewardGrantHelper.applyExpInTx(
-            conn, charId, expEventKey(difficulty, floor), reward.expGranted());
+        RewardExperience.grant(
+            conn, charId, expEventKey(difficulty, floor), EXP_SOURCE, reward.expGranted());
     long actualExp =
         expChange != null && expChange.applied() ? expChange.amount() : reward.expGranted();
     String actualItemId = changes.isEmpty() ? "" : reward.itemId();

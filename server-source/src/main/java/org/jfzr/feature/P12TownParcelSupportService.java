@@ -446,7 +446,7 @@ final class P12TownParcelSupportService {
     }
     CharacterProgressionDao.Change expChange = null;
     if (rule.expAmount() > 0L) {
-      expChange = StageGradedRewardExp.applyInTx(
+      expChange = RewardExperience.grantGraded(
           conn, characterId, "exp_support", rule.stepIndex(), rule.expAmount());
     }
     var sync = new P12StockSaveBridge.InventorySlotSync(granted.tab(), granted.slot(), rule.rewardCount());

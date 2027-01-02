@@ -587,6 +587,9 @@ public final class AutoHuntingStateMachineRegression {
       expDb.applySchema();
       try (Connection conn = expDb.open();
           Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE RegionInfo(Id TEXT PRIMARY KEY)");
+        st.execute("INSERT INTO RegionInfo(Id) VALUES "
+            + "('AutoHunting_Gold_01_60'),('AutoHunting_EnhanceStone_01_60')");
         st.execute("INSERT INTO account(id, login) VALUES (30, 'ExpHunter'), (31, 'RollbackHunter')");
         st.execute(
             "INSERT INTO game_character(id, account_id, slot_index, name, level, exp, gold) VALUES "
@@ -603,7 +606,7 @@ public final class AutoHuntingStateMachineRegression {
       // 临界经验跨级升级与重复领奖幂等校验
       Session levelHunter = offlineSession(401, 30L, "ExpHunter");
       decodeEnterSuccess(
-          dispatch(expDb, levelHunter, OP_ENTER, encodeEnter("Region_LevelUp", 5)).get(0).body(),
+          dispatch(expDb, levelHunter, OP_ENTER, encodeEnter("AutoHunting_Gold_01_60", 5)).get(0).body(),
           401L);
       shiftStartedAt(expDb, 401, -30L * 60L);
       P12WaveStateDao dao = new P12WaveStateDao(expDb, P12WaveRouter.batchEngineFor(expDb));
@@ -638,7 +641,7 @@ public final class AutoHuntingStateMachineRegression {
       // 金币上限溢出触发整笔写事务回滚：exp、level、gold 与会话状态均无残留写入
       Session rbHunter = offlineSession(402, 31L, "RollbackHunter");
       decodeEnterSuccess(
-          dispatch(expDb, rbHunter, OP_ENTER, encodeEnter("Region_Rollback", 5)).get(0).body(),
+          dispatch(expDb, rbHunter, OP_ENTER, encodeEnter("AutoHunting_EnhanceStone_01_60", 5)).get(0).body(),
           402L);
       shiftStartedAt(expDb, 402, -30L * 60L);
       long goldBeforeRb = readGold(expDb, 402);

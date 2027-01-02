@@ -492,7 +492,7 @@ public final class StageEventLimitStore {
     }
     String expEventKey = "npc_hunting:" + active.stageKey() + ":" + active.startedAt();
     CharacterProgressionDao.Change progressionChange =
-        StageGradedRewardExp.applyInTx(conn, characterId, expEventKey, HUNTING_EXP_SOURCE, expGranted);
+        RewardExperience.grant(conn, characterId, expEventKey, HUNTING_EXP_SOURCE, expGranted);
     boolean goldUpdated = applyCharacterGoldDelta(conn, characterId, goldGranted);
     return new HuntingRewardResult(true, progressionChange, goldUpdated);
   }

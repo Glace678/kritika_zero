@@ -321,7 +321,7 @@ public final class StageGradedRewardStore {
         StageGradedRewardCatalog.grantInventoryItemStrict(
             conn, characterId, reward.itemId(), reward.itemCount());
     CharacterProgressionDao.Change expChange =
-        StageGradedRewardExp.applyInTx(conn, characterId, stageId, targetTier, reward.expGranted());
+        RewardExperience.grantGraded(conn, characterId, stageId, targetTier, reward.expGranted());
     long actualExp =
         expChange != null && expChange.applied() ? expChange.amount() : reward.expGranted();
     String actualItemId = changes.isEmpty() ? "" : reward.itemId();
