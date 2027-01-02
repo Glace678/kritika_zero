@@ -485,6 +485,16 @@ final class PartyState {
         && !session.isRevoked();
   }
 
+  boolean isActiveBoundGameSessionLocked(Session session, int expectedCharId) {
+    if (expectedCharId <= 0 || !isActiveGameSession(session)) {
+      return false;
+    }
+    String sessionId = session.id();
+    return sessionId != null
+        && sessions.get(sessionId) == session
+        && session.characterId() == expectedCharId;
+  }
+
   Session findOtherActiveSessionForChar(Session excluded, int charId) {
     if (charId <= 0) {
       return null;

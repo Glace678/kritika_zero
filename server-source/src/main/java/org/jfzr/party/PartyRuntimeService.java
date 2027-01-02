@@ -925,29 +925,47 @@ public final class PartyRuntimeService implements AutoCloseable {
       Session leader, String title, String region, int stageHash, String stageId,
       int difficulty, int maxMembers, String password, boolean autoAccept) {
     if (!PartyModels.isValidPartyInfo(title, region, password, difficulty)) {
-      state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+      if (leader != null) {
+        state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+      }
       return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
     }
+    int leaderCharId = leader == null ? -1 : leader.characterId();
     MemberProfile leaderProfile = state.resolveProfile(leader);
     PartySnapshot snap = null;
     PartySnapshot existingSnap = null;
+    ActionResult sessionFailure = null;
     synchronized (state) {
-      var existing = state.byMember.get(leader.characterId());
-      if (existing != null) {
-        existingSnap = existing.snapshot();
+      if (!state.isActiveBoundGameSessionLocked(leader, leaderCharId)) {
+        sessionFailure = new ActionResult(Status.INVALID_STATE, 9, "SESSION_INACTIVE", null);
       } else {
-        int serial = state.nextPartySerial++;
-        MutableMember lm = state.memberFromProfile(leader, leaderProfile);
-        String effectiveStageId = resolveCreateStageId(stageHash, stageId);
-        MutableParty p = new MutableParty(serial, title, region, stageHash, effectiveStageId,
-            difficulty, maxMembers, password, autoAccept, lm);
-        state.bridgeCreateRoom(p, leader.characterId());
-        state.parties.put(serial, p);
-        state.byMember.put(leader.characterId(), p);
-        state.clearPendingInvitesForChar(leader.characterId());
-        state.clearPendingJoinsForChar(leader.characterId());
-        snap = p.snapshot();
+        var existing = state.byMember.get(leaderCharId);
+        if (existing != null) {
+          existingSnap = existing.snapshot();
+        } else {
+          int serial = state.nextPartySerial++;
+          MutableMember lm = state.memberFromProfile(leader, leaderProfile);
+          String effectiveStageId = resolveCreateStageId(stageHash, stageId);
+          MutableParty p = new MutableParty(serial, title, region, stageHash, effectiveStageId,
+              difficulty, maxMembers, password, autoAccept, lm);
+          state.bridgeCreateRoom(p, leaderCharId);
+          state.parties.put(serial, p);
+          state.byMember.put(leaderCharId, p);
+          state.clearPendingInvitesForChar(leaderCharId);
+          state.clearPendingJoinsForChar(leaderCharId);
+          snap = p.snapshot();
+        }
       }
+    }
+    if (sessionFailure != null) {
+      if (leader != null) {
+        state.emitBlock(
+            leader,
+            PartyModels.OP_S2C_CREATE_PARTY_RESULT,
+            sessionFailure.code(),
+            sessionFailure.message());
+      }
+      return sessionFailure;
     }
     if (existingSnap != null) {
       state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 1, "ALREADY_IN_PARTY");
@@ -1049,52 +1067,62 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   public ActionResult respondInvite(Session invitee, int result) {
-    String key = PartyState.inviteKey(invitee);
-    MemberProfile inviteeProfile = result == 0 ? state.resolveProfile(invitee) : null;
-    InviteRecord inv;
+    int inviteeCharId = invitee == null ? -1 : invitee.characterId();
+    String key = invitee == null ? "" : PartyState.inviteKey(invitee);
+    MemberProfile inviteeProfile =
+        result == 0 && invitee != null ? state.resolveProfile(invitee) : null;
+    InviteRecord inv = null;
     PartySnapshot snap = null;
     MemberSnapshot added = null;
     ActionResult failure = null;
+    ActionResult sessionFailure = null;
     PartySnapshot timedOutWaiting = null;
     PartyDungeonSync.RunTermination staleRun = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     synchronized (state) {
-      inv = state.pendingInvites.remove(key);
-      if (inv != null) {
-        long nowNs = state.nowNs();
-        if (result != 0) {
-          MutableParty p = state.parties.get(inv.partySerial());
-          reconcile = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
-          MutableParty after = state.parties.get(inv.partySerial());
-          snap = after == null ? null : after.snapshot();
-        } else if (PartyState.isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS)) {
-          failure = new ActionResult(Status.NO_PENDING_INVITE, 1, "INVITE_EXPIRED", null);
-        } else {
-          MutableParty p = state.parties.get(inv.partySerial());
-          reconcile = reconcileLeaderIfOfflineLocked(p);
-          failure = state.validateInviteAcceptLocked(inv, invitee.characterId(), nowNs);
-          if (failure == null) {
-            p = state.parties.get(inv.partySerial());
-            timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
-            staleRun = reconcileActiveRunLocked(p, nowNs);
-            if (state.dungeonSync.hasActiveRun(p.serial)) {
-              failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
-            } else if (p.enterWaiting) {
-              failure = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
+      if (!state.isActiveBoundGameSessionLocked(invitee, inviteeCharId)) {
+        sessionFailure = new ActionResult(Status.INVALID_STATE, 9, "SESSION_INACTIVE", null);
+      } else {
+        inv = state.pendingInvites.remove(key);
+        if (inv != null) {
+          long nowNs = state.nowNs();
+          if (result != 0) {
+            MutableParty p = state.parties.get(inv.partySerial());
+            reconcile = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+            MutableParty after = state.parties.get(inv.partySerial());
+            snap = after == null ? null : after.snapshot();
+          } else if (PartyState.isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS)) {
+            failure = new ActionResult(Status.NO_PENDING_INVITE, 1, "INVITE_EXPIRED", null);
+          } else {
+            MutableParty p = state.parties.get(inv.partySerial());
+            reconcile = reconcileLeaderIfOfflineLocked(p);
+            failure = state.validateInviteAcceptLocked(inv, inviteeCharId, nowNs);
+            if (failure == null) {
+              p = state.parties.get(inv.partySerial());
+              timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
+              staleRun = reconcileActiveRunLocked(p, nowNs);
+              if (state.dungeonSync.hasActiveRun(p.serial)) {
+                failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+              } else if (p.enterWaiting) {
+                failure = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
+              }
             }
-          }
-          if (failure == null) {
-            p = state.parties.get(inv.partySerial());
-            MutableMember m = state.memberFromProfile(invitee, inviteeProfile);
-            p.members.put(m.charId, m);
-            state.byMember.put(m.charId, p);
-            state.clearPendingJoinsForChar(m.charId);
-            state.bridgeJoinRoom(p, m.charId);
-            added = m.snapshot();
-            snap = p.snapshot();
+            if (failure == null) {
+              p = state.parties.get(inv.partySerial());
+              MutableMember m = state.memberFromProfile(invitee, inviteeProfile);
+              p.members.put(m.charId, m);
+              state.byMember.put(m.charId, p);
+              state.clearPendingJoinsForChar(m.charId);
+              state.bridgeJoinRoom(p, m.charId);
+              added = m.snapshot();
+              snap = p.snapshot();
+            }
           }
         }
       }
+    }
+    if (sessionFailure != null) {
+      return sessionFailure;
     }
     state.broadcastLeaderReconcile(reconcile);
     state.dungeonSync.notifyRunTermination(staleRun);
