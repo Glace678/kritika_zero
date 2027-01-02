@@ -70,8 +70,14 @@ public final class PvpReturnRoomGuardAndResetRegression {
     int room = q2.roomSerial();
     long now = System.currentTimeMillis();
     for (int i = 0; i < 3; i++) {
-      var res = PvpMatchService.recordCombatKill(dao, room, 7101, 7102, List.of(), now + i * 10L);
+      long killTs = now + i * (PvpMatchService.DEFAULT_REVIVE_COOLDOWN_MS + 100L);
+      var res = PvpMatchService.recordCombatKill(dao, room, 7101, 7102, List.of(), killTs);
       check(res.accepted(), "排位击杀应被接受: " + i);
+      if (i < 2) {
+        check(PvpMatchService.requestRevive(
+            dao, 7102, "RankBeta", killTs + PvpMatchService.DEFAULT_REVIVE_COOLDOWN_MS).revived(),
+            "排位对手复活应成功: " + i);
+      }
     }
     check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
         "排位房结算后应为 SETTLED");
@@ -150,10 +156,12 @@ public final class PvpReturnRoomGuardAndResetRegression {
 
     startMatchWithCountdown(db, dao, room, red, blue);
     long now = System.currentTimeMillis();
-    check(PvpMatchService.recordCombatDamage(dao, room, 7301, 7302, 18000L, now - 8000L).accepted(),
+    check(PvpMatchService.recordCombatDamage(dao, room, 7301, 7302, 18000L, now - 13000L).accepted(),
         "第一局伤害应记录");
-    check(PvpMatchService.recordCombatKill(dao, room, 7301, 7302, List.of(), now - 7000L).accepted(),
+    check(PvpMatchService.recordCombatKill(dao, room, 7301, 7302, List.of(), now - 12000L).accepted(),
         "第一局击杀 1 应记录");
+    check(PvpMatchService.requestRevive(dao, 7302, "CustomBlue", now - 7000L).revived(),
+        "第一局对手复活应成功");
     var finish1 = PvpMatchService.recordCombatKill(dao, room, 7301, 7302, List.of(), now - 6000L);
     check(finish1.accepted() && finish1.settled(), "第一局达胜场分应自动结算");
 
@@ -232,7 +240,11 @@ public final class PvpReturnRoomGuardAndResetRegression {
     check("CustomBlue".equals(liveMvp2.get("MvpId")),
         "第二局进行中 OP_MVP 必须反映实时领先的 CustomBlue 而非第一局 CustomRed: " + liveMvp2);
 
-    var finish2 = PvpMatchService.recordCombatKill(dao, room, 7302, 7301, List.of(), now + 300L);
+    check(PvpMatchService.requestRevive(
+        dao, 7301, "CustomRed", now + 200L + PvpMatchService.DEFAULT_REVIVE_COOLDOWN_MS).revived(),
+        "第二局红方复活应成功");
+    var finish2 = PvpMatchService.recordCombatKill(
+        dao, room, 7302, 7301, List.of(), now + 300L + PvpMatchService.DEFAULT_REVIVE_COOLDOWN_MS);
     check(finish2.accepted() && finish2.settled(), "第二局蓝方达胜场分应自动结算");
     Map<String, Object> settledMvp2 = dispatchDecoded(db, red, PvpMatchService.OP_MVP);
     check("CustomBlue".equals(settledMvp2.get("MvpId")),

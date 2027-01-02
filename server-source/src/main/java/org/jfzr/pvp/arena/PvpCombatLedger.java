@@ -47,6 +47,9 @@ public final class PvpCombatLedger {
     if (killer == null || victim == null || killer.team() == victim.team()) {
       return CombatMutation.rejected();
     }
+    if (loadDeathAndReviveCount(conn, roomSerial, victimId)[0] > 0L) {
+      return CombatMutation.rejected();
+    }
     long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
     applyKillerStats(conn, roomSerial, killerId);
     applyVictimDeath(conn, roomSerial, victimId, ts);
@@ -74,9 +77,13 @@ public final class PvpCombatLedger {
     if (attacker == null || defender == null || attacker.team() == defender.team()) {
       return CombatMutation.rejected();
     }
+    if (loadDeathAndReviveCount(conn, roomSerial, defenderId)[0] > 0L) {
+      return CombatMutation.rejected();
+    }
     String sql = "INSERT INTO pvp_match_member_stats(room_serial,character_id,damage_dealt) "
         + "VALUES(?,?,?) ON CONFLICT(room_serial,character_id) DO UPDATE SET "
-        + "damage_dealt=damage_dealt+excluded.damage_dealt";
+        + "damage_dealt=CASE WHEN damage_dealt >= 9223372036854775807 - excluded.damage_dealt "
+        + "THEN 9223372036854775807 ELSE damage_dealt + excluded.damage_dealt END";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, attackerId);
