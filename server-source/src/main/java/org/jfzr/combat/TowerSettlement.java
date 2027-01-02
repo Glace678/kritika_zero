@@ -38,10 +38,13 @@ final class TowerSettlement {
       List<Reward> items,
       int level,
       int difficultyTier) {
-    if (items == null
+    if (id == null
+        || id.isBlank()
+        || items == null
         || items.isEmpty()
         || items.size() > 16
         || clientSession.dungeonRunId() == null
+        || clientSession.dungeonRunId().isBlank()
         || !ChaosTower.ID.equals(clientSession.currentStage())
         || !clientSession.stageRoom().combat().settlementDone()) {
       throw new IllegalStateException(
@@ -51,8 +54,11 @@ final class TowerSettlement {
     var db = ctx.database();
     Path resourceRoot = Path.of(ctx.config().effectiveResourceRoot());
     int clearedTier = difficultyTier > 0 ? difficultyTier : Math.max(1, clientSession.dungeonDifficulty());
+    String difficulty = ctx.stageLicenses().difficulty(clearedTier);
+    if (difficulty == null || difficulty.isBlank()) {
+      throw new IllegalStateException("Unmapped tower settlement difficulty tier: " + clearedTier);
+    }
     int nextUnlockedDifficulty = nextUnlockedDifficulty(resourceRoot, clearedTier);
-    String difficulty = ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty());
     long elapsed =
         clientSession.dungeonRunStartedAtMillis() > 0
             ? Math.max(0L, System.currentTimeMillis() - clientSession.dungeonRunStartedAtMillis())
@@ -206,8 +212,8 @@ final class TowerSettlement {
           return false;
         }
         if (!ChaosTower.ID.equals(rs.getString(1))
-            || !difficulty.equals(rs.getString(2))
-            || !id.equals(rs.getString(3))) {
+            || !Objects.equals(difficulty, rs.getString(2))
+            || !Objects.equals(id, rs.getString(3))) {
           throw new IllegalStateException("Tower settlement identity conflict");
         }
         tx.execute("COMMIT");
