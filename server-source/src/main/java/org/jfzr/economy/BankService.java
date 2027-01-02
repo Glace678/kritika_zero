@@ -7,8 +7,10 @@ package org.jfzr.economy;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.InventoryCapacityDao;
@@ -334,6 +336,10 @@ public final class BankService {
 
           requireBankablePity(connection, bagBefore.id());
           BankItem existing = findSlot(connection, owner, toCategory, toPage, toSlot);
+          if (existing != null) {
+            InventoryActionDao.requireBankItemUnlockedInTx(
+                connection, owner, toCategory, existing.id(), System.currentTimeMillis());
+          }
           BankItemStatusPreview beforeStatus = readItemStatus(connection, existing);
           BankItem afterBank =
               depositIntoSlot(
@@ -661,17 +667,66 @@ public final class BankService {
           var state = loadOrInit(connection, owner, category);
           requireUnlockedPage(page, state.capacity());
           var existing = readPage(connection, owner, category, page);
-          // readPage is ordered by slot. Each target is empty or already holds this same item.
-          for (int nextSlot = 0; nextSlot < existing.size(); nextSlot++) {
-            BankItem item = existing.get(nextSlot);
-            if (item.slot() != nextSlot) {
-              compactSlot(connection, owner, category, item, nextSlot);
-            }
-          }
-          var compacted = readPage(connection, owner, category, page);
+          boolean moved =
+              compactUnlockedItems(
+                  connection, owner, category, page, existing, System.currentTimeMillis());
+          var compacted = moved ? readPage(connection, owner, category, page) : existing;
           var statuses = readBankStatusMap(connection, itemIds(compacted));
           return new PageSnapshot(pageCapacity(page, state.capacity()), compacted, statuses);
         });
+  }
+
+  private static boolean compactUnlockedItems(
+      Connection connection,
+      long owner,
+      int category,
+      int page,
+      List<BankItem> existing,
+      long nowMillis)
+      throws SQLException {
+    if (existing.isEmpty()) {
+      return false;
+    }
+    Set<Long> lockedIds = activeLockedItemIdsForPage(connection, owner, category, page, nowMillis);
+    boolean[] reserved = new boolean[SLOTS_PER_PAGE];
+    for (BankItem item : existing) {
+      if (lockedIds.contains(item.id()) && item.slot() >= 0 && item.slot() < SLOTS_PER_PAGE) {
+        reserved[item.slot()] = true;
+      }
+    }
+    // readPage 按 slot 升序返回；每个未锁物品目标槽位永不大于其原槽位，逐一前移天然无唯一键冲突。
+    int nextSlot = 0;
+    boolean moved = false;
+    for (BankItem item : existing) {
+      if (lockedIds.contains(item.id())) {
+        continue;
+      }
+      while (nextSlot < SLOTS_PER_PAGE && reserved[nextSlot]) {
+        nextSlot++;
+      }
+      if (item.slot() != nextSlot) {
+        compactSlot(connection, owner, category, item, nextSlot);
+        moved = true;
+      }
+      nextSlot++;
+    }
+    return moved;
+  }
+
+  private static Set<Long> activeLockedItemIdsForPage(
+      Connection connection, long owner, int category, int page, long nowMillis)
+      throws SQLException {
+    var locks = InventoryActionDao.loadActiveBankLocks(connection, owner, category, nowMillis);
+    if (locks.isEmpty()) {
+      return Set.of();
+    }
+    var ids = new HashSet<Long>();
+    for (var lock : locks) {
+      if (lock.page() == page) {
+        ids.add(lock.bankItemId());
+      }
+    }
+    return ids;
   }
 
   public BankState expand(long characterId, int category) throws Exception {
