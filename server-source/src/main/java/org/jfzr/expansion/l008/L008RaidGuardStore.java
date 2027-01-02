@@ -15,10 +15,17 @@ public final class L008RaidGuardStore {
   public static final int DEFAULT_BOSS_HP_RATIO_BPS = 10_000;
   public static final int DEFAULT_ANTIKICK_THRESHOLD_BPS = 3_000;
   public static final long DEFAULT_MIN_CONTRIB_DAMAGE = 1_000L;
+  public static final long DEFAULT_KICK_INITIATOR_COOLDOWN_MS = 60_000L;
+  public static final long DEFAULT_KICK_TARGET_COOLDOWN_MS = 60_000L;
   public static final String PROP_MIN_CONTRIB_DAMAGE = "jfzr.l008.minContribDamage";
+  public static final String PROP_KICK_INITIATOR_COOLDOWN_MS = "jfzr.l008.kickInitiatorCooldownMs";
+  public static final String PROP_KICK_TARGET_COOLDOWN_MS = "jfzr.l008.kickTargetCooldownMs";
+  public static final String COOLDOWN_SCOPE_INITIATOR = "INITIATOR";
+  public static final String COOLDOWN_SCOPE_TARGET = "TARGET";
 
   static final String TABLE_GUARD_STATE = "l008_raid_guard_state";
   static final String TABLE_CONTRIB_ESCROW = "l008_raid_contrib_escrow";
+  static final String TABLE_KICK_COOLDOWN = "l008_raid_kick_cooldown";
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS l008_raid_guard_state ("
@@ -35,7 +42,14 @@ public final class L008RaidGuardStore {
         + "peak_damage_dealt INTEGER NOT NULL DEFAULT 0, "
         + "protected_share INTEGER NOT NULL DEFAULT 1, "
         + "updated_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (raid_serial, character_id))"
+        + "PRIMARY KEY (raid_serial, character_id))",
+    "CREATE TABLE IF NOT EXISTS l008_raid_kick_cooldown ("
+        + "raid_serial INTEGER NOT NULL, "
+        + "scope TEXT NOT NULL, "
+        + "character_id INTEGER NOT NULL, "
+        + "cooldown_until_ms INTEGER NOT NULL, "
+        + "updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (raid_serial, scope, character_id))"
   };
 
   public record GuardState(
@@ -73,6 +87,26 @@ public final class L008RaidGuardStore {
       return Math.max(1L, Long.parseLong(raw.trim()));
     } catch (NumberFormatException ignored) {
       return DEFAULT_MIN_CONTRIB_DAMAGE;
+    }
+  }
+
+  public static long configuredKickInitiatorCooldownMs() {
+    return configuredNonNegativeLong(PROP_KICK_INITIATOR_COOLDOWN_MS, DEFAULT_KICK_INITIATOR_COOLDOWN_MS);
+  }
+
+  public static long configuredKickTargetCooldownMs() {
+    return configuredNonNegativeLong(PROP_KICK_TARGET_COOLDOWN_MS, DEFAULT_KICK_TARGET_COOLDOWN_MS);
+  }
+
+  private static long configuredNonNegativeLong(String prop, long fallback) {
+    String raw = System.getProperty(prop);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      return Math.max(0L, Long.parseLong(raw.trim()));
+    } catch (NumberFormatException ignored) {
+      return fallback;
     }
   }
 
@@ -301,6 +335,21 @@ public final class L008RaidGuardStore {
     long base = totalPool / effectiveDenominator;
     long rem = totalPool % effectiveDenominator;
     return base + (memberIndex < rem ? 1L : 0L);
+  }
+
+  public static boolean isKickCooldownActiveInTx(
+      Connection conn, int raidSerial, String scope, int characterId, long nowMs) throws SQLException {
+    return L008KickCooldownStore.isActiveInTx(conn, raidSerial, scope, characterId, nowMs);
+  }
+
+  public static void recordKickCooldownInTx(
+      Connection conn, int raidSerial, String scope, int characterId, long cooldownMs, long nowMs)
+      throws SQLException {
+    L008KickCooldownStore.recordInTx(conn, raidSerial, scope, characterId, cooldownMs, nowMs);
+  }
+
+  public static void clearRaidKickCooldownsInTx(Connection conn, int raidSerial) throws SQLException {
+    L008KickCooldownStore.clearRaidInTx(conn, raidSerial);
   }
 
   static boolean hasTable(Connection conn, String tableName) throws SQLException {

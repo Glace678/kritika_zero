@@ -44,14 +44,20 @@ public final class L008AntiKickAndVoteGuardTest {
       testDelayedMembersExcludedFromVoteDenominator(dao);
       testEscrowAntiArbitrageLootCapAndLeecherFilter(dao);
       testBaselineDefensesStateCheckAndRollbackFlag(dao);
+      testFinalPhaseHardLockNotBypassedByEarlyHpReport(dao);
+      testDelayedMemberBarredAndRejectVoteNeverKicks(dao);
+      testLeaderTransferVoteRaceDoubleLayerDefense(dao, originalListener);
+      testPersistentKickCooldownDualDimensionAndRestart(dao, dbPath);
     } finally {
       RaidInstanceService.setEventListener(originalListener);
       System.clearProperty(L008AntiKickPolicyEngine.FLAG_ENABLED);
       System.clearProperty(L008TimeoutAndVoteCoordinator.PROP_DISCONNECT_GRACE_MS);
+      System.clearProperty(L008RaidGuardStore.PROP_KICK_INITIATOR_COOLDOWN_MS);
+      System.clearProperty(L008RaidGuardStore.PROP_KICK_TARGET_COOLDOWN_MS);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 8 suites passed)");
+    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 12 suites passed)");
   }
 
   private static void testBossLowHpAndSettlementHardLock(P12WaveStateDao dao) throws Exception {
@@ -312,6 +318,227 @@ public final class L008AntiKickAndVoteGuardTest {
     System.clearProperty(L008AntiKickPolicyEngine.FLAG_ENABLED);
   }
 
+  private static void testFinalPhaseHardLockNotBypassedByEarlyHpReport(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = createStartedRaid(dao, 8901, 4, wk, 3);
+    long now = 1_700_001_000_000L;
+    RaidInstanceService.recordMemberDamage(dao, raid, 8904, 8_880_000L);
+    GuardState p1 = L008RaidGuardStore.updateBossHpRatio(dao, raid, 9_000, now);
+    check(p1 != null && !p1.antikickLocked(), "DEFECT-1: P1 90% HP creates unlocked guard row");
+
+    // Advance raid to final phase (current_phase = 2 = max_phases - 1)
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_instance SET current_phase=2 WHERE raid_serial=?")) {
+        ps.setInt(1, raid);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+
+    List<Packet> notices = new ArrayList<>();
+    Map<String, Object> kick1 = intercept(
+        dao, 8901, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8904L), notices, now + 100);
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(kick1.get("Result")),
+        "DEFECT-1: 0x4701 blocked in final phase even after P1 90% HP report");
+    check(notices.size() == 1 && notices.get(0).opcode() == L008AntiKickPolicyEngine.S2C_RAID_SYSTEM_MESSAGE,
+        "DEFECT-1: 0xCD99 notice pushed on 0x4701 final-phase block");
+
+    Map<String, Object> kick2 = intercept(
+        dao, 8901, L008AntiKickPolicyEngine.OP_KICK_MEMBER_ALT, u64Bytes(8904L), notices, now + 200);
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(kick2.get("Result")),
+        "DEFECT-1: 0x7227 blocked in final phase even after P1 90% HP report");
+    check(memberCount(dao, raid) == 4, "DEFECT-1: target member preserved");
+    var escrow = L008RaidGuardStore.loadEscrow(dao, raid, 8904);
+    check(escrow != null && escrow.peakDamageDealt() == 8_880_000L,
+        "DEFECT-1: target damage escrowed on final-phase block");
+
+    // Non-final phase (current_phase = 0) at 50% HP must still allow initiating vote
+    int nonFinalRaid = createStartedRaid(dao, 8921, 4, wk, 3);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_instance SET current_phase=0 WHERE raid_serial=?")) {
+        ps.setInt(1, nonFinalRaid);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    L008RaidGuardStore.updateBossHpRatio(dao, nonFinalRaid, 5_000, now);
+    Map<String, Object> allowed = intercept(
+        dao, 8921, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8924L), null, now + 300);
+    check(Integer.valueOf(0).equals(allowed.get("Result")),
+        "DEFECT-1: non-final phase at 50% HP still allows kick vote");
+  }
+
+  private static void testDelayedMemberBarredAndRejectVoteNeverKicks(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid3 = createStartedRaid(dao, 9001, 3, wk, 3);
+    long now = 1_700_001_100_000L;
+    L008RaidGuardStore.updateBossHpRatio(dao, raid3, 9_000, now);
+
+    // A(9001) initiates kick against C(9003), then B(9002) becomes delayed
+    Map<String, Object> init3 = intercept(
+        dao, 9001, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9003L), null, now);
+    check(Integer.valueOf(0).equals(init3.get("Result")), "DEFECT-2: 3-player kick vote initiated");
+    check(RaidInstanceService.markMemberDelayed(dao, raid3, 9002, now + 10), "DEFECT-2: B marked delayed");
+
+    Map<String, Object> delayedNo = intercept(
+        dao, 9002, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0}, null, now + 20);
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(delayedNo.get("Result"))
+        && Integer.valueOf(0).equals(delayedNo.get("VoteResult")),
+        "DEFECT-2: delayed B reject vote rejected with Result=6 VoteResult=0");
+    check(memberCount(dao, raid3) == 3, "DEFECT-2: C remains member after delayed B reject vote");
+
+    Map<String, Object> delayedYes = intercept(
+        dao, 9002, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 30);
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(delayedYes.get("Result"))
+        && Integer.valueOf(0).equals(delayedYes.get("VoteResult")),
+        "DEFECT-2: delayed B approve vote rejected with Result=6 VoteResult=0");
+    check(memberCount(dao, raid3) == 3, "DEFECT-2: C remains member after delayed B approve vote");
+
+    // Delayed member directly initiating OP_KICK_MEMBER must also be rejected with Result=6
+    Map<String, Object> delayedInit = intercept(
+        dao, 9002, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9003L), null, now + 40);
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(delayedInit.get("Result")),
+        "DEFECT-2: delayed member initiating kick returns Result=6");
+
+    // 4-player raid (A=9011, B=9012, C=9013, D=9014): A kicks D, B delayed, online C votes NO
+    int raid4 = createStartedRaid(dao, 9011, 4, wk, 3);
+    L008RaidGuardStore.updateBossHpRatio(dao, raid4, 9_000, now);
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 9011, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9014L), null, now).get("Result")),
+        "DEFECT-2: 4-player kick vote initiated");
+    check(RaidInstanceService.markMemberDelayed(dao, raid4, 9012, now + 10), "DEFECT-2: B delayed in 4p");
+
+    Map<String, Object> onlineNo = intercept(
+        dao, 9013, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0}, null, now + 20);
+    int vr = ((Number) onlineNo.get("VoteResult")).intValue();
+    check(Integer.valueOf(0).equals(onlineNo.get("Result")) && (vr == 2 || vr == 0),
+        "DEFECT-2: online C reject vote yields VoteResult=2 or 0, never 1 (actual=" + vr + ")");
+    check(memberCount(dao, raid4) == 4, "DEFECT-2: D remains member after online C reject vote");
+  }
+
+  private static void testLeaderTransferVoteRaceDoubleLayerDefense(
+      P12WaveStateDao dao, RaidInstanceService.RaidEventListener originalListener) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    long now = 1_700_001_200_000L;
+
+    // Path A: With L008TimeoutAndVoteCoordinator event listener wired
+    int raidA = createStartedRaid(dao, 9101, 3, wk, 3);
+    L008RaidGuardStore.updateBossHpRatio(dao, raidA, 9_000, now);
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 9101, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9102L), null, now).get("Result")),
+        "DEFECT-3A: 9101 initiates kick vote against 9102");
+    check(voteCount(dao, raidA) == 1, "DEFECT-3A: active vote exists before leader transfer");
+
+    check(changeLeaderViaPacket(dao, 9101, 9102), "DEFECT-3A: 0xD5DC transfers leader to 9102");
+    check(voteCount(dao, raidA) == 0, "DEFECT-3A: LEADER_CHANGED auto-clears active vote targeting new leader");
+    Map<String, Object> voteAfterA = intercept(
+        dao, 9103, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 50);
+    check(!Integer.valueOf(0).equals(voteAfterA.get("Result")),
+        "DEFECT-3A: 9103 vote fails after LEADER_CHANGED cleared vote");
+    check(leaderId(dao, raidA) == 9102 && isMember(dao, raidA, 9102),
+        "DEFECT-3A: new leader 9102 remains leader and member");
+
+    // Path B: Without L008 event listener (in-tx leaderId == targetId fallback defense)
+    RaidInstanceService.setEventListener(originalListener);
+    try {
+      int raidB = createStartedRaid(dao, 9111, 3, wk, 3);
+      L008RaidGuardStore.updateBossHpRatio(dao, raidB, 9_000, now);
+      check(Integer.valueOf(0).equals(
+          intercept(dao, 9111, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9112L), null, now).get("Result")),
+          "DEFECT-3B: 9111 initiates kick vote against 9112");
+      check(changeLeaderViaPacket(dao, 9111, 9112), "DEFECT-3B: 0xD5DC transfers leader to 9112 without listener");
+      check(voteCount(dao, raidB) == 1, "DEFECT-3B: stale vote still exists without listener");
+
+      Map<String, Object> voteAfterB = intercept(
+          dao, 9113, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 50);
+      check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(voteAfterB.get("Result")),
+          "DEFECT-3B: in-tx leaderId==targetId check blocks vote with Result=6");
+      check(voteCount(dao, raidB) == 0, "DEFECT-3B: in-tx fallback clears stale vote");
+      check(leaderId(dao, raidB) == 9112 && isMember(dao, raidB, 9112),
+          "DEFECT-3B: new leader 9112 remains leader and member");
+    } finally {
+      RaidInstanceService.setEventListener(
+          L008TimeoutAndVoteCoordinator.createEventListener(dao, originalListener));
+    }
+  }
+
+  private static void testPersistentKickCooldownDualDimensionAndRestart(
+      P12WaveStateDao dao, Path dbPath) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = createStartedRaid(dao, 9201, 4, wk, 3);
+    long now = 1_700_001_300_000L;
+    L008RaidGuardStore.updateBossHpRatio(dao, raid, 9_000, now);
+
+    // A(9201) initiates kick against C(9203); B(9202) and D(9204) reject -> VoteResult=2
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 9201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9203L), null, now).get("Result")),
+        "DEFECT-4: A initiates kick against C");
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 9202, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0}, null, now + 10).get("VoteResult")),
+        "DEFECT-4: first NO vote keeps pending");
+    check(Integer.valueOf(2).equals(
+        intercept(dao, 9204, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0}, null, now + 20).get("VoteResult")),
+        "DEFECT-4: second NO vote rejects kick");
+
+    // Within 150ms: initiator cooldown blocks A->C and A->D; target cooldown blocks B->C
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+        intercept(dao, 9201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9203L), null, now + 50).get("Result")),
+        "DEFECT-4: A->C blocked within 150ms");
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+        intercept(dao, 9201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9204L), null, now + 100).get("Result")),
+        "DEFECT-4: A->D blocked by initiator cooldown within 150ms");
+    check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+        intercept(dao, 9202, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9203L), null, now + 150).get("Result")),
+        "DEFECT-4: B->C blocked by target cooldown within 150ms");
+
+    // Simulate process restart with fresh Database + P12WaveStateDao on the same SQLite file
+    try (Database restartedDb = new Database(dbPath.toString())) {
+      P12WaveStateDao restartedDao = new P12WaveStateDao(restartedDb);
+      check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+          intercept(restartedDao, 9201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9204L),
+              null, now + 30_000L).get("Result")),
+          "DEFECT-4: initiator cooldown persists across restart at now+30s");
+      check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+          intercept(restartedDao, 9202, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9203L),
+              null, now + 30_000L).get("Result")),
+          "DEFECT-4: target cooldown persists across restart at now+30s");
+      check(Integer.valueOf(0).equals(
+          intercept(restartedDao, 9201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9203L),
+              null, now + 61_000L).get("Result")),
+          "DEFECT-4: kick allowed after 60s cooldown expires at now+61s");
+    }
+
+    // Trigger DISBANDED event and verify cooldown rows for raid are purged
+    check(cooldownCount(dao, raid) > 0, "DEFECT-4: cooldown rows exist before DISBANDED");
+    L008TimeoutAndVoteCoordinator.handleRaidEvent(
+        dao, new RaidInstanceService.RaidEvent(
+            RaidInstanceService.RaidEventType.DISBANDED, raid, 9201, 0, "", now + 62_000L));
+    check(cooldownCount(dao, raid) == 0, "DEFECT-4: DISBANDED clears l008_raid_kick_cooldown for raid");
+
+    // Verify 0ms config disables throttling without code change
+    System.setProperty(L008RaidGuardStore.PROP_KICK_INITIATOR_COOLDOWN_MS, "0");
+    System.setProperty(L008RaidGuardStore.PROP_KICK_TARGET_COOLDOWN_MS, "0");
+    try {
+      int raidNoCd = createStartedRaid(dao, 9221, 4, wk, 3);
+      L008RaidGuardStore.updateBossHpRatio(dao, raidNoCd, 9_000, now);
+      check(Integer.valueOf(0).equals(
+          intercept(dao, 9221, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9223L), null, now).get("Result")),
+          "DEFECT-4: kick started with 0ms cooldown");
+      intercept(dao, 9222, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0}, null, now + 5);
+      intercept(dao, 9224, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0}, null, now + 10);
+      check(Integer.valueOf(0).equals(
+          intercept(dao, 9221, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(9223L), null, now + 20).get("Result")),
+          "DEFECT-4: 0ms cooldown allows immediate re-initiate");
+    } finally {
+      System.clearProperty(L008RaidGuardStore.PROP_KICK_INITIATOR_COOLDOWN_MS);
+      System.clearProperty(L008RaidGuardStore.PROP_KICK_TARGET_COOLDOWN_MS);
+    }
+  }
+
   private static int createStartedRaid(
       P12WaveStateDao dao, int baseCharId, int size, String weekKey, int maxPhases) {
     int raid = RaidInstanceService.createRaid(
@@ -344,12 +571,32 @@ public final class L008AntiKickAndVoteGuardTest {
     return Integer.valueOf(0).equals(ov.get("Result"));
   }
 
+  private static boolean changeLeaderViaPacket(P12WaveStateDao dao, int actorId, int newLeaderId) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, actorId, null, new Packet(RaidInstanceService.OP_CHANGE_LEADER, u64Bytes(newLeaderId)), ov);
+    return Integer.valueOf(0).equals(ov.get("Result"));
+  }
+
   private static byte[] u64Bytes(long v) {
     return new PacketWriter().u64(v).toByteArray();
   }
 
   private static long memberCount(P12WaveStateDao dao, int raidSerial) throws Exception {
     return scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidSerial);
+  }
+
+  private static boolean isMember(P12WaveStateDao dao, int raidSerial, int charId) throws Exception {
+    return scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=" + charId) > 0;
+  }
+
+  private static long leaderId(P12WaveStateDao dao, int raidSerial) throws Exception {
+    return scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raidSerial);
+  }
+
+  private static long cooldownCount(P12WaveStateDao dao, int raidSerial) throws Exception {
+    return scalarLong(dao, "SELECT COUNT(*) FROM l008_raid_kick_cooldown WHERE raid_serial=" + raidSerial);
   }
 
   private static long memberDamage(P12WaveStateDao dao, int raidSerial, int charId) throws Exception {

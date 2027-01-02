@@ -23,7 +23,20 @@ org.jfzr.pvp.RaidInstanceService.setEventListener(
     org.jfzr.expansion.l008.L008TimeoutAndVoteCoordinator.createEventListener(
         stateDao, org.jfzr.pvp.RaidInstanceService.eventListener()));
 ```
-> 说明：订阅 `LEFT` / `KICKED` / `DISBANDED` / `FAILED` / `CLEARED` 事件，在目标离队或团本结束时原子清理 `raid_kick_vote`，在已投票成员离队时剔除幽灵票。
+> 说明：订阅 `LEFT` / `KICKED` / `LEADER_CHANGED` / `DISBANDED` / `FAILED` / `CLEARED` 事件：
+> - 收到 `LEADER_CHANGED`（如 `0xD5DC` 团长移交）时，在同一写事务内自动作废针对新团长的活跃 `raid_kick_vote`；即使事件未接线，`L008AntiKickPolicyEngine.executeVoteAnswerInTx` 仍会在事务内二次复核 `meta.leaderId() == vote.targetId()` 阻断踢出新团长。
+> - 收到 `DISBANDED` / `FAILED` / `CLEARED` 时，原子清理该团本的 `raid_kick_vote` 与独立冷却表 `l008_raid_kick_cooldown`。
+> - 收到 `LEFT` / `KICKED` 时，在目标离队时清理过期投票并在已投票成员离队时剔除幽灵票。
+
+### 可选接线：`0xD5DC`（`RaidInstanceService.OP_CHANGE_LEADER`）移交团长前活跃投票前置拦截
+若次日集成窗口希望在执行 `0xD5DC` 移交团长前即主动拒绝或清理活跃投票，可在 `PartyAndRankActivity.handlePartyAndRaid` 委派 `RaidInstanceService.handlePacket` 之前按需增加前置校验：
+```java
+if (packet.opcode() == org.jfzr.pvp.RaidInstanceService.OP_CHANGE_LEADER) {
+  // 可选：在移交前调用 L008TimeoutAndVoteCoordinator.onLeaderChanged(stateDao, raidSerial, targetId)
+  // 或校验 raid_kick_vote 后决定是否直接拒绝移交；若不挂载此前置拦截，接线 2 的 LEADER_CHANGED 监听器与
+  // executeVoteAnswerInTx 事务内 leader_id 复核仍提供双层防死锁兜底。
+}
+```
 
 ## 3. 上游战斗模块 Boss HP 上报（可选 1 行回调）
 
@@ -35,7 +48,7 @@ org.jfzr.expansion.l008.L008RaidGuardStore.updateBossHpRatio(
 ```
 - `bossHpRatioBps`：万分比整数（`0..10000`，`3000` 表示 30% 血量）。
 - 一旦降至 `<= 3000` bps，自动置位 `antikick_locked = 1` 且同场战斗不可逆解锁（仅在失败重开时由 `resetOnRaidRetry` 重置）。
-- **降级兜底**：若战斗房间尚未接入上述上报，引擎自动按 `current_phase >= max_phases - 1` 触发最终阶段防踢硬锁。
+- **终局阶段硬锁（逻辑或）**：终局阶段判定（`current_phase >= max_phases - 1`）与 `l008_raid_guard_state` 残血/结算锁取逻辑或；无论 P1 是否曾上报过血量，进入终局阶段后发起或结算踢人投票均无条件返回 `Result=6`（`COND_INVALID_STATE`）并下发 `0xCD99`。
 
 ### 3.2 通关结算窗口锁（可选）
 ```java
@@ -58,6 +71,8 @@ org.jfzr.expansion.l008.L008RaidGuardStore.LootCapQuote cap =
 | `-Djfzr.l008.antikick.enabled` | `true` | 设为 `false` 立即关闭 L008 路由拦截，100% 回退至基线逻辑，且不影响存量表可读性。 |
 | `-Djfzr.l008.disconnectGraceMs` | `180000` | `0xD9CF` 服务端强制断线宽限期（毫秒），下限硬钳制为 `>= 180_000L` ms，客户端传入值一律忽略。 |
 | `-Djfzr.l008.minContribDamage` | `1000` | 托管分账有效贡献最低伤害阈值（过滤 1 伤害挂机号，呼应 `PROBE8`）。 |
+| `-Djfzr.l008.kickInitiatorCooldownMs` | `60000` | 踢人投票发起人维度冷却期（毫秒），持久化于独立表 `l008_raid_kick_cooldown`（跨重启生效）；设为 `0` 零代码关闭该维度节流。 |
+| `-Djfzr.l008.kickTargetCooldownMs` | `60000` | 踢人投票目标维度冷却期（毫秒），持久化于独立表 `l008_raid_kick_cooldown`（跨重启生效）；设为 `0` 零代码关闭该维度节流。 |
 
 ---
 
