@@ -42,7 +42,8 @@ public final class Phase9Auction {
     "economy_escrow_star_engrave",
     "economy_escrow_star_engrave_pieces",
     "economy_escrow_base_status",
-    "economy_escrow_dice_reforge"
+    "economy_escrow_dice_reforge",
+    "economy_escrow_given_name"
   };
 
   public record Listing(
