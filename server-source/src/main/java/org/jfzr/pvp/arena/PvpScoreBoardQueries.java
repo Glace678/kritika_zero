@@ -149,12 +149,12 @@ public final class PvpScoreBoardQueries {
             + "COALESCE(s.revive_count, 0), COALESCE(s.last_death_ms, 0) "
             + "FROM pvp_room_member m LEFT JOIN pvp_match_member_stats s "
             + "ON s.room_serial=m.room_serial AND s.character_id=m.character_id "
-            + "WHERE m.room_serial=? ORDER BY m.team ASC, m.score DESC, "
+            + "WHERE m.room_serial=? AND m.list_type=0 ORDER BY m.team ASC, m.score DESC, "
             + "COALESCE(s.kills, m.kills, 0) DESC, COALESCE(s.damage_dealt, 0) DESC, "
             + "m.slot_index ASC, m.character_id ASC"
         : "SELECT character_id, player_name, team, slot_index, kills, deaths, "
             + "0, 0, 0, 0, 0, score, 0, 0 FROM pvp_room_member "
-            + "WHERE room_serial=? ORDER BY team ASC, score DESC, kills DESC, slot_index ASC, character_id ASC";
+            + "WHERE room_serial=? AND list_type=0 ORDER BY team ASC, score DESC, kills DESC, slot_index ASC, character_id ASC";
     List<ScoreBoardEntry> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
