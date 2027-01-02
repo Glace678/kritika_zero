@@ -100,13 +100,45 @@ public final class StaticConvexScene {
     }
 
     private static Bounds3 boundsOf(Motion motion) {
-        Vec3 min = new Vec3(Math.nextDown(motion.support(Vec3.X.times(-1), 0).x()),
-                Math.nextDown(motion.support(Y.times(-1), 0).y()),
-                Math.nextDown(motion.support(Z.times(-1), 0).z()));
-        Vec3 max = new Vec3(Math.nextUp(motion.support(Vec3.X, 0).x()),
-                Math.nextUp(motion.support(Y, 0).y()),
-                Math.nextUp(motion.support(Z, 0).z()));
+        Vec3 min = new Vec3(
+                supportMin(motion, Vec3.X.times(-1), 0),
+                supportMin(motion, Y.times(-1), 1),
+                supportMin(motion, Z.times(-1), 2));
+        Vec3 max = new Vec3(
+                supportMax(motion, Vec3.X, 0),
+                supportMax(motion, Y, 1),
+                supportMax(motion, Z, 2));
         return new Bounds3(min, max);
+    }
+
+    private static double supportMin(Motion motion, Vec3 direction, int axis) {
+        try {
+            return clampNextDown(motion.support(direction, 0).coordinate(axis));
+        } catch (IllegalArgumentException error) {
+            if ("non-finite vector".equals(error.getMessage())) {
+                return -Double.MAX_VALUE;
+            }
+            throw error;
+        }
+    }
+
+    private static double supportMax(Motion motion, Vec3 direction, int axis) {
+        try {
+            return clampNextUp(motion.support(direction, 0).coordinate(axis));
+        } catch (IllegalArgumentException error) {
+            if ("non-finite vector".equals(error.getMessage())) {
+                return Double.MAX_VALUE;
+            }
+            throw error;
+        }
+    }
+
+    private static double clampNextDown(double value) {
+        return value == -Double.MAX_VALUE ? -Double.MAX_VALUE : Math.nextDown(value);
+    }
+
+    private static double clampNextUp(double value) {
+        return value == Double.MAX_VALUE ? Double.MAX_VALUE : Math.nextUp(value);
     }
 
     private final class NarrowSearch {

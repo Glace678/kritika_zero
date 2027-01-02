@@ -32,14 +32,28 @@ public final class Gjk {
 
     private static final int MAX_ITERATIONS = 64;
     private static final double RELATIVE_ULP_GUARD = 16.0 * Math.ulp(1.0);
+    private static final Support OVERFLOW_SUPPORT = direction -> {
+        throw new IllegalArgumentException("non-finite vector");
+    };
 
     private Gjk() {
     }
 
     public static Support difference(Convex.Motion first, Convex.Motion second, double time) {
+        if (!Double.isFinite(time)) {
+            throw new IllegalArgumentException("non-finite time");
+        }
         // Subtract world centres separately so a common large translation cancels once.
-        Vec3 centerGap = first.origin().minus(second.origin())
-                .plus(first.velocity().minus(second.velocity()).times(time));
+        double cx = (first.origin().x() - second.origin().x())
+                + (first.velocity().x() - second.velocity().x()) * time;
+        double cy = (first.origin().y() - second.origin().y())
+                + (first.velocity().y() - second.velocity().y()) * time;
+        double cz = (first.origin().z() - second.origin().z())
+                + (first.velocity().z() - second.velocity().z()) * time;
+        if (!Double.isFinite(cx) || !Double.isFinite(cy) || !Double.isFinite(cz)) {
+            return OVERFLOW_SUPPORT;
+        }
+        Vec3 centerGap = new Vec3(cx, cy, cz);
         return direction -> {
             Vec3 localFirst = first.offsetSupport(direction, time);
             Vec3 localSecond = second.offsetSupport(direction.times(-1), time);
@@ -51,7 +65,13 @@ public final class Gjk {
         if (!(tolerance > 0) || !Double.isFinite(tolerance)) {
             throw new IllegalArgumentException("invalid distance tolerance");
         }
-        Vec3 first = support.sample(Vec3.X);
+        if (support == OVERFLOW_SUPPORT) {
+            return unresolvedOverflow();
+        }
+        Vec3 first = sampleOrNull(support, Vec3.X);
+        if (first == null) {
+            return unresolvedOverflow();
+        }
         List<Vec3> candidates = new ArrayList<>(4);
         List<Vec3> visited = new ArrayList<>(MAX_ITERATIONS);
         candidates.add(first);
@@ -72,7 +92,10 @@ public final class Gjk {
                         Vec3.ZERO, projected.feature(), iteration);
             }
             Vec3 normal = point.normalized();
-            Vec3 next = support.sample(normal.times(-1));
+            Vec3 next = sampleOrNull(support, normal.times(-1));
+            if (next == null) {
+                return unresolvedOverflow();
+            }
             double gap = normal.dot(next);
             if (gap > bestLower) {
                 bestLower = gap;
@@ -96,5 +119,20 @@ public final class Gjk {
             candidates.add(next);
         }
         throw new AssertionError("unreachable GJK iteration guard");
+    }
+
+    private static Vec3 sampleOrNull(Support support, Vec3 direction) {
+        try {
+            return support.sample(direction);
+        } catch (IllegalArgumentException error) {
+            if ("non-finite vector".equals(error.getMessage())) {
+                return null;
+            }
+            throw error;
+        }
+    }
+
+    private static Result unresolvedOverflow() {
+        return new Result(State.UNRESOLVED, Double.POSITIVE_INFINITY, 0, Vec3.ZERO, List.of(), 0);
     }
 }
