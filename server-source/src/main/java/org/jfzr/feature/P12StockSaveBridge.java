@@ -10,7 +10,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
@@ -356,7 +355,7 @@ public final class P12StockSaveBridge {
     }
   }
 
-  /** Atomically charges gold and grants an adopted pet item with a unique UID in inventory. */
+  /** Atomically settles the catalog price and grants an adopted pet with a unique inventory UID. */
   public static StockActionResult adoptPetFromShopAtomic(
       P12WaveStateDao stateDao, int characterId, int itemHash) {
     return adoptPetFromShopAtomic(stateDao, characterId, itemHash, null, null, 0L, false);
@@ -370,136 +369,14 @@ public final class P12StockSaveBridge {
       Predicate<String> visibleNpcPredicate,
       long tierAttackPower,
       boolean online) {
-    if (!isEnabled() || stateDao == null || characterId <= 0) {
-      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
-    }
-    if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
-      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
-    }
-    long nowMillis = System.currentTimeMillis();
-    try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              adoptPet(
-                  connection,
-                  characterId,
-                  itemHash,
-                  nowMillis,
-                  visibleNpcId,
-                  visibleNpcPredicate,
-                  tierAttackPower,
-                  online));
-    } catch (BusinessRejectionException rejected) {
-      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
-    }
+    return StockPetCatalog.adoptInShop(stateDao, characterId, itemHash, visibleNpcId,
+        visibleNpcPredicate, tierAttackPower, online);
   }
 
-  private static StockActionResult adoptPet(
-      Connection connection,
-      int character,
-      int itemHash,
-      long now,
-      String visibleNpcId,
-      Predicate<String> visibleNpcPredicate,
-      long tierAttackPower,
-      boolean online)
-      throws SQLException {
-    if (!hasInventoryOwner(connection, character)) {
-      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
-    }
-    List<Integer> allowedShopRowIds =
-        resolveAllowedCanonicalShopsInTx(connection, visibleNpcId, visibleNpcPredicate, online);
-    return StockPetCatalog.adoptPetInTx(
-        connection, character, itemHash, now, allowedShopRowIds, tierAttackPower, online);
-  }
-
-  private static boolean hasInventoryOwner(Connection connection, int character) throws SQLException {
+  static boolean hasInventoryOwner(Connection connection, int character) throws SQLException {
     return TradeModels.tableExists(connection, "game_character")
         && TradeModels.tableExists(connection, "character_inventory")
         && StockLedgerRows.hasStockCharacter(connection, character);
-  }
-
-  private static List<Integer> resolveAllowedCanonicalShopsInTx(
-      Connection connection,
-      String visibleNpcId,
-      Predicate<String> visibleNpcPredicate,
-      boolean online)
-      throws SQLException {
-    boolean hasFixedNpc = TradeModels.tableExists(connection, "FixedNpcInfo");
-    boolean hasShopInfo = TradeModels.tableExists(connection, "ShopInfo");
-    if (!hasFixedNpc && !hasShopInfo) {
-      return null;
-    }
-    if (visibleNpcId != null) {
-      if (!hasFixedNpc || !hasShopInfo) {
-        throw new BusinessRejectionException("Missing canonical shop catalog tables");
-      }
-      int shopRowId = requireCanonicalShopRowIdInTx(connection, visibleNpcId);
-      return List.of(shopRowId);
-    }
-    if (!online) {
-      return null;
-    }
-    if (!hasFixedNpc || !hasShopInfo || visibleNpcPredicate == null) {
-      throw new BusinessRejectionException("Missing visible canonical shop NPC");
-    }
-    List<Integer> shopRowIds = new ArrayList<>();
-    String sql =
-        "SELECT f.Id, f.Shop_row_id FROM FixedNpcInfo f "
-            + "JOIN ShopInfo i ON i.row_id = f.Shop_row_id "
-            + "WHERE f.Shop_table = 'ShopInfo' AND i.IsCanonical = 1 "
-            + "ORDER BY f.row_id";
-    try (PreparedStatement query = connection.prepareStatement(sql);
-        ResultSet rows = query.executeQuery()) {
-      while (rows.next()) {
-        String npcId = rows.getString(1);
-        if (npcId != null && visibleNpcPredicate.test(npcId)) {
-          int shopRowId = rows.getInt(2);
-          if (!shopRowIds.contains(shopRowId)) {
-            shopRowIds.add(shopRowId);
-          }
-        }
-      }
-    }
-    if (shopRowIds.isEmpty()) {
-      throw new BusinessRejectionException("No visible canonical shop NPC for online session");
-    }
-    return List.copyOf(shopRowIds);
-  }
-
-  private static int requireCanonicalShopRowIdInTx(Connection connection, String npcId)
-      throws SQLException {
-    String sql =
-        "SELECT f.Shop_row_id FROM FixedNpcInfo f "
-            + "JOIN ShopInfo i ON i.row_id = f.Shop_row_id "
-            + "WHERE f.Id = ? AND f.Shop_table = 'ShopInfo' AND i.IsCanonical = 1 "
-            + "ORDER BY f.row_id LIMIT 1";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setString(1, npcId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("NPC does not host a canonical shop: " + npcId);
-        }
-        return rows.getInt(1);
-      }
-    }
-  }
-
-  private static void verifyCanonicalShopNpcIfPresentInTx(
-      Connection connection, String visibleNpcId) throws SQLException {
-    if (visibleNpcId == null) {
-      return;
-    }
-    boolean hasFixedNpc = TradeModels.tableExists(connection, "FixedNpcInfo");
-    boolean hasShopInfo = TradeModels.tableExists(connection, "ShopInfo");
-    if (!hasFixedNpc && !hasShopInfo) {
-      return;
-    }
-    if (!hasFixedNpc || !hasShopInfo) {
-      throw new BusinessRejectionException("Missing canonical shop catalog tables");
-    }
-    requireCanonicalShopRowIdInTx(connection, visibleNpcId);
   }
 
   /**
@@ -545,7 +422,7 @@ public final class P12StockSaveBridge {
                 || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
               throw new BusinessRejectionException("Missing inventory owner or stock schema");
             }
-            verifyCanonicalShopNpcIfPresentInTx(connection, visibleNpcId);
+            StockShopAccess.verifySeller(connection, visibleNpcId);
             return StockInventoryTransactions.executeInventoryBatchSaleInTx(
                 connection, characterId, items, nowMillis);
           });

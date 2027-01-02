@@ -2,6 +2,7 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,6 +27,34 @@ final class PetShopCrests {
       throw new BusinessRejectionException("Invalid gold amount in the pet shop source");
     }
     throw new BusinessRejectionException("Negative gold amount in the pet shop source");
+  }
+
+  private static final List<String> OTHER_CURRENCIES = List.of(
+      "Price_FriendPoint", "Price_GuildCoin", "Price_ImprintingCoin", "Price_WarPoint",
+      "Price_MemberSiegeCoin", "Price_DestinyPoint", "Price_MentorPoint", "Price_MenteePoint", "Price_Mileage");
+  static final String OTHER_CURRENCY_COLUMNS = String.join(", ", OTHER_CURRENCIES);
+
+  static boolean supportsOffer(ResultSet row) throws SQLException {
+    if (!zeroOrAbsent(row.getString("RequiredKirenosLevel"))) {
+      return false;
+    }
+    for (String name : OTHER_CURRENCIES) {
+      if (!zeroOrAbsent(row.getString(name))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean zeroOrAbsent(String text) {
+    if (text == null || text.isBlank()) {
+      return true;
+    }
+    try {
+      return Long.parseLong(text.trim()) == 0;
+    } catch (NumberFormatException unsupported) {
+      return false;
+    }
   }
 
   static List<Cost> read(Connection connection, long goodsRow) throws SQLException {

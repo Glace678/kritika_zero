@@ -985,23 +985,8 @@ public final class P12PetTransformBridgeRegression {
   }
 
   private static void seedProbe5Schema(Database db) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(
-          "CREATE TABLE game_character ("
-              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL,"
-              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
-              + "updated_at TEXT DEFAULT CURRENT_TIMESTAMP, delete_at TEXT)");
-      st.execute(
-          "INSERT INTO game_character(id, account_id, name, gold, dia) VALUES "
-              + "(2001, 7001, 'OwnerA', 10000, 0), (2002, 7002, 'ForeignB', 10000, 0)");
-      st.execute(
-          "CREATE TABLE character_inventory ("
-              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
-              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1,"
-              + "equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 8,"
-              + "slot_index INTEGER NOT NULL DEFAULT 0, item_serial INTEGER DEFAULT 0,"
-              + "item_serial_hi INTEGER DEFAULT 0)");
+    seedActorAndInventory(db);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(
           "CREATE TABLE p9_explore_pet_binding ("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -1032,7 +1017,7 @@ public final class P12PetTransformBridgeRegression {
     return s;
   }
 
-  private static void seedStockSchema(Database db) throws Exception {
+  private static void seedActorAndInventory(Database db) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
       st.execute(
@@ -1050,6 +1035,12 @@ public final class P12PetTransformBridgeRegression {
               + "equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 8,"
               + "slot_index INTEGER NOT NULL DEFAULT 0, item_serial INTEGER DEFAULT 0,"
               + "item_serial_hi INTEGER DEFAULT 0, expire_time TEXT)");
+    }
+  }
+
+  private static void seedStockSchema(Database db) throws Exception {
+    seedActorAndInventory(db);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(
           "CREATE TABLE p9_explore_pet_binding ("
               + "character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"

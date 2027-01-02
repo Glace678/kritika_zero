@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP095",
+  "checkpoint": "CP096",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T14:49:13.435206+00:00",
+  "utc": "2027-01-02T15:15:18.000587+00:00",
   "parents": {
-    "kritika_zero": "9a4bf97b8c7099c3bd0ae49a4b71d7803e28b997",
-    "kritika123": "f89d8f51ce908b4b310830cf18d4bd1c8cbc3abf"
+    "kritika_zero": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+    "kritika123": "54303513cf01cf667477a74590f7dc3d425787d2"
   },
   "previous_index": {
-    "server_commit": "9a4bf97b8c7099c3bd0ae49a4b71d7803e28b997",
+    "server_commit": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "4aa46c48915c17fa2697c0c0784e91ece27632a037f9685bb240aac793ef4ff4"
+    "sha256": "1b15fedabcf5938f54067a88f54ca18b60da11ca6c3b35d0bbdb2e6385252344"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,285 +19,516 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Original canonical pet shop currencies, atomic signed stock flows, legacy gold-only behavior and optional independent source viewer. M12 measurement still in progress.",
+  "scope": "Source-authored merchant cost and canonical shop visibility; normal original portable price query; first truly selected ten-peer A RSS on the new official snapshot. Per-item proof levels retained.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP095 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP096 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "9a4bf97b8c7099c3bd0ae49a4b71d7803e28b997",
+      "source_tree": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
       "groups": {
         "main": {
-          "files": 1989,
-          "sloc": 477287,
-          "physical_lines": 539546,
-          "over_450_sloc": 129,
-          "ordered_count_list_sha256": "43897e7054368d3c8f528c23318500b3c3d32d3f20f5fbfb46fa5dd918f56d87"
+          "files": 1990,
+          "sloc": 477333,
+          "physical_lines": 539600,
+          "over_450_sloc": 128,
+          "ordered_count_list_sha256": "fafc3df768bbd87b4e16fe44a78d6f5fcd433b8848427f6c17e7745323538689"
         },
         "test": {
           "files": 1427,
-          "sloc": 513171,
-          "physical_lines": 576188,
+          "sloc": 513167,
+          "physical_lines": 576183,
           "over_450_sloc": 251,
-          "ordered_count_list_sha256": "30e76e3330ee6d17b9b1a5e4cbd2b5286125014a2b1d4014ba513bc31736cd84"
+          "ordered_count_list_sha256": "dfa796279f114c34bd0c09bd05f64e4ea712795fd96fcf3ab73f24e7c2464dbe"
         }
       }
     },
-    "change_since_frozen_CP094": {
-      "main": -1,
-      "test": 5
+    "change_since_frozen_CP095": {
+      "main": 46,
+      "test": -4
     },
-    "Stage7_real_pet_shop_source_and_domain": {
-      "complete": true,
-      "utc": "2027-01-02T14:48:52.840392+00:00",
+    "Stage7_canonical_shop_and_pet": {
       "files": {
-        "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "d6b423f2175781e209b2fbe298afc66b5966e66cd1c8350f40e8fdf21b12950f",
-        "server-source/src/main/java/org/jfzr/feature/OfflinePetOffers.java": "d938e1aa8311f22e5cdc776bc208bd5f408c2f1847bad348d26ed62dbc75f17b",
-        "server-source/src/main/java/org/jfzr/feature/PetInventoryCosts.java": "46e703fa85ef8735b5511dedab68c4506f581a2a09ff43903cfbfdc93bbc06dc",
-        "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "023cabcfe025ddffb9ffb7ac1e6564510e2c19a1c56367f6b16384ed6203816a",
-        "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "c73a86196157438327167c2f61f7f2d1c2ac0c9ff42335d390f2425c9721e618"
+        "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": "d4ceff149f12f3cc8b4ef2b9dd0dd6a9c4a303d3bc85d33096e317b224bd6142",
+        "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": "9c5e127bb3abc5bb5fe57568b50afcd9329ec07edbaddef5f92105b52ee9336e",
+        "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "c3a999ab38ae03632eb6100876efdf12dc4237a99941d213af0108977dd80055",
+        "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "f6bb7ed1cdff56b1ced6b7dae4726c3542c992b6e35a914d9efe98ffbc667bfa",
+        "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": "39271835246f348b6ac332dee93e080593d3ce9004e3605ec406f18fc520c1e8",
+        "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "145341caa0c7aac30be53474bcff23d90993e3dfd8f877418d4c56d3983a2520"
       },
-      "parent": "9a4bf97b8c7099c3bd0ae49a4b71d7803e28b997",
-      "physical": {
-        "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": [
-          609,
-          345
+      "parent": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+      "scope": "Only original role-store, genuine inventory and visible merchant semantics; count both names in one sqlite_master SELECT in the same connection, preserve SQL failures and order, preserve both p9 binding schemas while sharing the actor expiry schema; never treat unsupported or corrupted shop requirements as zero.",
+      "private_proposal": {
+        "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": "9c5e127bb3abc5bb5fe57568b50afcd9329ec07edbaddef5f92105b52ee9336e",
+        "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": "d4ceff149f12f3cc8b4ef2b9dd0dd6a9c4a303d3bc85d33096e317b224bd6142",
+        "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "c3a999ab38ae03632eb6100876efdf12dc4237a99941d213af0108977dd80055",
+        "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "f6bb7ed1cdff56b1ced6b7dae4726c3542c992b6e35a914d9efe98ffbc667bfa",
+        "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": "39271835246f348b6ac332dee93e080593d3ce9004e3605ec406f18fc520c1e8",
+        "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "145341caa0c7aac30be53474bcff23d90993e3dfd8f877418d4c56d3983a2520"
+      },
+      "normal_entry_confirmed": true,
+      "build": {
+        "parent": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+        "stock_and_fresh_candidate": [
+          "f11de1328eb2ffb20b6c7b23f44939aec0b72c360bc71ba313183ac198abf40e",
+          "f752b8f8a7774e506c3ede962ad5cf58a45b604bf24d77f82893c4546872a760"
         ],
-        "server-source/src/main/java/org/jfzr/feature/OfflinePetOffers.java": [
-          0,
-          155
+        "tracked_input_count": 2037,
+        "all_other_jar_members_identical": 5787,
+        "changed_members": [
+          "org/jfzr/feature/P12StockSaveBridge$InventorySlotSync.class",
+          "org/jfzr/feature/P12StockSaveBridge$Outcome.class",
+          "org/jfzr/feature/P12StockSaveBridge$SellItemRequest.class",
+          "org/jfzr/feature/P12StockSaveBridge$StockActionResult.class",
+          "org/jfzr/feature/P12StockSaveBridge$VillageTravelSync.class",
+          "org/jfzr/feature/P12StockSaveBridge.class",
+          "org/jfzr/feature/PetShopCrests$Cost.class",
+          "org/jfzr/feature/PetShopCrests.class",
+          "org/jfzr/feature/StockPetCatalog$ActorProfile.class",
+          "org/jfzr/feature/StockPetCatalog$PetOffer.class",
+          "org/jfzr/feature/StockPetCatalog.class",
+          "org/jfzr/feature/StockShopAccess.class"
         ],
-        "server-source/src/main/java/org/jfzr/feature/PetInventoryCosts.java": [
-          221,
-          253
+        "unexpected": [],
+        "normal_build": "BUILD OK: 1990 sources, 5760 classes"
+      },
+      "private_complete": true,
+      "paired_runs": 6,
+      "paired_metadata": {
+        "A": [
+          192,
+          192,
+          192
         ],
-        "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": [
-          0,
-          83
-        ],
-        "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": [
-          440,
-          445
+        "B": [
+          96,
+          96,
+          96
         ]
       },
-      "normal_jar": "f11de1328eb2ffb20b6c7b23f44939aec0b72c360bc71ba313183ac198abf40e",
-      "matrix_sha": "385b8bace863b1acfa76f664d5fbed2549300e10f988c382c70a454af7f938fc",
-      "normal_entry": {
-        "original_source_quotes": 16,
-        "rejected": 0,
-        "settled": true,
-        "post_debit_fault_rolled_back": true,
-        "persistent_after_reopen": {
-          "gold": 1000000,
-          "remaining_token_UID_tab_count": [
-            [
-              902,
-              3,
-              9
-            ],
-            [
-              903,
-              1,
-              90
-            ]
-          ],
-          "pet_instances": [
-            [
-              "CN_PET_Nor_WarriorBaby_01_Bind"
-            ]
-          ],
-          "ledger_entries": 6,
-          "signed_units": [
-            -14,
-            14,
-            -16,
-            16,
-            -1,
-            1
-          ]
-        },
-        "log": {
-          "exit": 0,
-          "raw": "real-original.log",
-          "sha256": "b5cc628eb7430a43af667367e788077fb84c5efcfecf02682f667f8a9f078d76"
-        }
+      "three_pair_elapsed_ms": {
+        "A": [
+          104.3423,
+          85.2616,
+          91.3732
+        ],
+        "B": [
+          81.567,
+          80.5194,
+          78.7362
+        ]
       },
       "suites": {
-        "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
-          "exit": 0,
-          "raw": "actual-L147StockPetCatalogHardeningTest.log",
-          "sha256": "e82f05ff3775e5c5127e7de7aee14345db81aaeb9f7a1731a595cf9e87c14816"
-        },
-        "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
-          "exit": 0,
-          "raw": "actual-StockPetAdoptLifecycleRegression.log",
-          "sha256": "d5bc9efc894f6a29a66dd54c5f74054eb30fc9e7fe80104d45dacc4d3c5bbd08"
-        },
-        "org.jfzr.feature.PetAndServantLifecycleRegression": {
-          "exit": 0,
-          "raw": "actual-PetAndServantLifecycleRegression.log",
-          "sha256": "917d8671550fcf56b88abe1b8503c4d3439af98886b97abf7d45f4395991c5d3"
-        },
-        "org.jfzr.feature.P12PetTransformBridgeRegression": {
-          "exit": 1,
-          "raw": "actual-P12PetTransformBridgeRegression.log",
-          "sha256": "7d51214115ff59850e67d1d92bf5ab66602e26243185d754d17ef59afadb22a7"
-        },
-        "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
-          "exit": 1,
-          "raw": "actual-P12ShopHardeningRegression.log",
-          "sha256": "06658af9f49485a860b540970697e9ab0e4ac9db55fd558408738575df29262c"
-        }
-      },
-      "scope": "Source-projected original catalog + isolated owned shop-domain transaction on real SQLite; observed true XML prices, two real token UIDs and PET_TAB grant, reopen/atomic abort. Static class/shop filter supplied to domain test. Not authentication, visible original merchant, or a gameplay TCP pet purchase."
-    },
-    "shop_class_and_game_frontier": {
-      "prices": "16/16 catalog prices match both original XML files and the static read-only database, not free. 3 canonical isolated SQL settlements, same-machine 3 pairs, baseline accepted none. Two legitimate stock UIDs 14+16, 6 balanced entries, separate pet stock identity, rollback, insufficient stock and all real scoped control boundaries retained.",
-      "not_run": "A live authenticated or visible original merchant sale has not been verified by this acceptance. No fabricated current village, session ticket, allowed merchant state or stock assets were substituted for a TCP claim.",
-      "registered_regressions": {
         "A": {
           "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
             "exit": 1,
-            "failure": [
-              "Exception in thread \"main\" org.jfzr.data.dao.P12WaveStateDao$BusinessRejectionException: Unregistered pet catalog itemHash: -2025682584"
-            ],
-            "receipt": "A-L147StockPetCatalogHardeningTest.log",
-            "sha256": "adb849d29450d5056db07210da66fc7bec509b5a53d6fb385d68bba7a4c30ace"
-          },
-          "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
-            "exit": 0,
-            "failure": null,
-            "receipt": "A-StockPetAdoptLifecycleRegression.log",
-            "sha256": "488936d93e0a727bfcd3b6f0c695ab0d14071ce900934d03aec5077298a1d374"
-          },
-          "org.jfzr.feature.PetAndServantLifecycleRegression": {
-            "exit": 0,
-            "failure": null,
-            "receipt": "A-PetAndServantLifecycleRegression.log",
-            "sha256": "d993364c684bf1925ef235ff3ab4b890f87140dff070597e38392fd8c564c46a"
+            "raw": "A-L147StockPetCatalogHardeningTest.log",
+            "sha": "df5d62a5f067a5b52a35a8c44a2bd98d0840f2a93660165180103e2c12032330",
+            "reason": "Exception in thread \"main\" java.lang.AssertionError: Ԥ���׳� BusinessRejectionException ��δ�׳�: ���ܰѲ����Ļ��һ�ȼ����������㣺Price_FriendPoint"
           },
           "org.jfzr.feature.P12PetTransformBridgeRegression": {
             "exit": 1,
-            "failure": [
-              "Exception in thread \"main\" org.sqlite.SQLiteException: [SQLITE_ERROR] SQL error or missing database (table character_inventory has no column named expire_time)"
-            ],
-            "receipt": "A-P12PetTransformBridgeRegression.log",
-            "sha256": "e261e1f49798ffac4588d1ce830e50f0d7c563b3776453590d370ad1662195ae"
+            "raw": "A-P12PetTransformBridgeRegression.log",
+            "sha": "4aa4b0204cbdce14e9a3d777cf7e57141dc1b9d97f0b3f59583ef38771d02255",
+            "reason": "Exception in thread \"main\" org.sqlite.SQLiteException: [SQLITE_ERROR] SQL error or missing database (table character_inventory has no column named expire_time)"
+          },
+          "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
+            "exit": 0,
+            "raw": "A-StockPetAdoptLifecycleRegression.log",
+            "sha": "5d62de2853686e3a0a3833140e0249282668c25c7e61f7659c0e7ba1c2cd77a1",
+            "reason": null
+          },
+          "org.jfzr.feature.PetAndServantLifecycleRegression": {
+            "exit": 0,
+            "raw": "A-PetAndServantLifecycleRegression.log",
+            "sha": "76a17ef8c876907fcf6748448d00ad97615a6e96f77bd54ec51551b1d32304af",
+            "reason": null
           },
           "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
             "exit": 1,
-            "failure": [
-              "Exception in thread \"main\" java.lang.AssertionError: route handled"
-            ],
-            "receipt": "A-P12ShopHardeningRegression.log",
-            "sha256": "8e5365ee8d697b10c6d3a9a35b54f3e14a685e8957d6900ebd7d1910bc150d8f"
+            "raw": "A-P12ShopHardeningRegression.log",
+            "sha": "7726245a28dbf429e05200d406db04aba539b13380ccce903e5833b20308c9e5",
+            "reason": "Exception in thread \"main\" java.lang.AssertionError: route handled"
           }
         },
         "B": {
           "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
             "exit": 0,
-            "failure": null,
-            "receipt": "B-L147StockPetCatalogHardeningTest.log",
-            "sha256": "ce791dbc53903f91eae65556f4ad373ef2192027b086eb9455d2aa7398ef4639"
+            "raw": "B-L147StockPetCatalogHardeningTest.log",
+            "sha": "275065b002d6a14607a6f16ec107ce04a5c04d67dcd3e992daede64546336271",
+            "reason": null
+          },
+          "org.jfzr.feature.P12PetTransformBridgeRegression": {
+            "exit": 0,
+            "raw": "B-P12PetTransformBridgeRegression.log",
+            "sha": "6cdc6f808207dd9641dcbef359fd4d960a82f1544c64be196230321ac15203fa",
+            "reason": null
           },
           "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
             "exit": 0,
-            "failure": null,
-            "receipt": "B-StockPetAdoptLifecycleRegression.log",
-            "sha256": "9221eaa2b1906dd746644959e539ffea643c3413454a0d36d8a1da45e4f493a7"
+            "raw": "B-StockPetAdoptLifecycleRegression.log",
+            "sha": "ff7260ef21488742da9d18573efeb67c8c2920d3765832155157f2c3325ba721",
+            "reason": null
           },
           "org.jfzr.feature.PetAndServantLifecycleRegression": {
             "exit": 0,
-            "failure": null,
-            "receipt": "B-PetAndServantLifecycleRegression.log",
-            "sha256": "7cd5a05f8ec5b421d82c0a88db78b3347700fce62b71b84803725086c65dd7c2"
-          },
-          "org.jfzr.feature.P12PetTransformBridgeRegression": {
-            "exit": 1,
-            "failure": [
-              "Exception in thread \"main\" org.sqlite.SQLiteException: [SQLITE_ERROR] SQL error or missing database (table character_inventory has no column named expire_time)"
-            ],
-            "receipt": "B-P12PetTransformBridgeRegression.log",
-            "sha256": "c296966e06e26c969d0215bcab47f2d7135abed3d3dfee8c36af80ad032e0815"
+            "raw": "B-PetAndServantLifecycleRegression.log",
+            "sha": "073ac3624687b7fac0f283b687842782023ef87b10c120820c38426ee390edac",
+            "reason": null
           },
           "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
             "exit": 1,
-            "failure": [
-              "Exception in thread \"main\" java.lang.AssertionError: route handled"
-            ],
-            "receipt": "B-P12ShopHardeningRegression.log",
-            "sha256": "057d900d5bede2791e8d90222d0c5a2bbf39b4c75f2c5baf1b9719a9374ba0db"
+            "raw": "B-P12ShopHardeningRegression.log",
+            "sha": "3ddd91eb7fa55afedceba870d00ae8c8710a81d387d904350504e6d363e35dc8",
+            "reason": "Exception in thread \"main\" java.lang.AssertionError: route handled"
           }
         }
       },
-      "pass_fail_counts_are_not_stage_or_gate_counts": true
-    },
-    "Stage7_client_economy_sources": {
-      "complete": true,
-      "utc": "2027-01-02T14:48:29.177306+00:00",
-      "parent": "f89d8f51ce908b4b310830cf18d4bd1c8cbc3abf",
-      "files": {
-        "tools/common/p20_economy_sources.py": "a55f0579c305cf8efe077c7d833688065a946016a41e808b6dc4f6c6c4d6a268",
-        "tools/common/p20_pet_shop_sources.py": "fa71c9e4502d1c72420009e4b1979ec902642bec803cb7678b5000fca01a6ac5"
-      },
-      "real_cli": {
-        "side": "B",
-        "normal": {
-          "exit": 0,
-          "out": "real-aggregate.stdout",
-          "err": "real-aggregate.stderr",
-          "out_sha": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-          "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "source_quotes_unchanged": true,
+      "result": {
+        "complete": true,
+        "utc": "2027-01-02T15:14:55.439499+00:00",
+        "parent": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+        "files": {
+          "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": "9c5e127bb3abc5bb5fe57568b50afcd9329ec07edbaddef5f92105b52ee9336e",
+          "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": "d4ceff149f12f3cc8b4ef2b9dd0dd6a9c4a303d3bc85d33096e317b224bd6142",
+          "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "c3a999ab38ae03632eb6100876efdf12dc4237a99941d213af0108977dd80055",
+          "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "f6bb7ed1cdff56b1ced6b7dae4726c3542c992b6e35a914d9efe98ffbc667bfa",
+          "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": "39271835246f348b6ac332dee93e080593d3ce9004e3605ec406f18fc520c1e8",
+          "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "145341caa0c7aac30be53474bcff23d90993e3dfd8f877418d4c56d3983a2520"
         },
-        "prices": {
-          "exit": 0,
-          "out": "real-prices.stdout",
-          "err": "real-prices.stderr",
-          "out_sha": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b",
-          "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "physical": {
+          "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": [
+            615,
+            492
+          ],
+          "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": [
+            0,
+            100
+          ],
+          "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": [
+            83,
+            112
+          ],
+          "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": [
+            345,
+            393
+          ],
+          "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": [
+            1161,
+            1152
+          ],
+          "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": [
+            445,
+            449
+          ]
+        },
+        "scope": "Only original role-store, genuine inventory and visible merchant semantics; count both names in one sqlite_master SELECT in the same connection, preserve SQL failures and order, preserve both p9 binding schemas while sharing the actor expiry schema; never treat unsupported or corrupted shop requirements as zero.",
+        "normal_jar": "f752b8f8a7774e506c3ede962ad5cf58a45b604bf24d77f82893c4546872a760",
+        "normal_entry": {
+          "ordinary_catalog_statements": 192,
+          "catalog_metadata": 96,
+          "elapsed_ms": 81.3619,
+          "order": "[152, 179, 217]",
+          "projection_quotes": 16,
+          "quote_sha": "0881e7700ed852db8fdcc746d69fe6b9dad38d66b2adb90ecebf361065d8fee6",
+          "balanced_entries": 6,
+          "post_debit_rollback": true,
+          "raw": [
+            {
+              "exit": 0,
+              "raw": "real-access.log",
+              "sha": "bc8be6dc8af4385e64f89aad49844d9c59d2831ad381bad7c0c72c5ed4e4faaf"
+            },
+            {
+              "exit": 0,
+              "raw": "real-actual-prices.log",
+              "sha": "1998d0b43c74d72a3aef5ad6fd2d39ac58a9029a8edca7acd78b3342ae90e94d"
+            }
+          ]
+        },
+        "actual_suite": {
+          "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
+            "exit": 0,
+            "raw": "real-L147StockPetCatalogHardeningTest.log",
+            "sha": "a79280afec2cde71823b7d8e4820130eddc456e2fc03284be4ac6ca06771dc9d",
+            "reason": null
+          },
+          "org.jfzr.feature.P12PetTransformBridgeRegression": {
+            "exit": 0,
+            "raw": "real-P12PetTransformBridgeRegression.log",
+            "sha": "a6447734c61bbdc22d3569d22f5b64db9dfe1ce316376621422791463c5de63f",
+            "reason": null
+          },
+          "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
+            "exit": 0,
+            "raw": "real-StockPetAdoptLifecycleRegression.log",
+            "sha": "fe87652ac1114636bc8b36e30b9138ab08abc0dfcebc784226d8bfabed609a0a",
+            "reason": null
+          },
+          "org.jfzr.feature.PetAndServantLifecycleRegression": {
+            "exit": 0,
+            "raw": "real-PetAndServantLifecycleRegression.log",
+            "sha": "71d2e43e06ba58a23e96fb57ebd90a7d8e7a3e9f2365cb4ab7270f15be8d8b0d",
+            "reason": null
+          },
+          "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
+            "exit": 1,
+            "raw": "real-P12ShopHardeningRegression.log",
+            "sha": "05c584ecf22334291837afdf6968498c53c47018cbca2dee89bd80039fdac3a7",
+            "reason": "Exception in thread \"main\" java.lang.AssertionError: route handled"
+          }
+        },
+        "matrix_sha": "64855509f770cfd8b5f7cb0a3b7c536f31a68a8fdc234c8277e31b0305fad1e0"
+      }
+    },
+    "Stage7_real_first_party_pet_TCP": {
+      "state": "real three-port login, selection, clock and ordinary village ack",
+      "complete": false,
+      "error": "TimeoutError: timed out",
+      "settled": null,
+      "safe_events": [
+        {
+          "utc": "2027-01-02T15:12:17.039994+00:00",
+          "name": "checked current Java protocol schema",
+          "s2c": 51280,
+          "server_jar": "f11de1328eb2ffb20b6c7b23f44939aec0b72c360bc71ba313183ac198abf40e"
+        },
+        {
+          "utc": "2027-01-02T15:14:36.099358+00:00",
+          "name": "full ordinary server ready",
+          "ports": [
+            50763,
+            50764,
+            50765
+          ]
+        },
+        {
+          "utc": "2027-01-02T15:14:37.334031+00:00",
+          "name": "ordinary launcher registration, ticket and actual createRole persisted",
+          "role_id": 1
+        },
+        {
+          "utc": "2027-01-02T15:14:37.419045+00:00",
+          "name": "role offline; only original shop currency funded in isolated QA inventory",
+          "before": {
+            "gold": 0,
+            "tokens": [
+              [
+                2,
+                3,
+                0,
+                14
+              ],
+              [
+                3,
+                3,
+                1,
+                25
+              ]
+            ],
+            "pet_bag": [],
+            "pet_instances": [],
+            "ledger_lines": 0
+          }
+        },
+        {
+          "utc": "2027-01-02T15:14:38.166368+00:00",
+          "name": "real three-port login, selection, clock and ordinary village ack",
+          "town": "Ep01Stage01",
+          "official_selection_frames": 46
         }
+      ],
+      "scope": "Only normal registered disposable account, full static SQLite/real resource tree, 127.0.0.1, own user-created role. The correct catalog token is explicitly provisioned before the test while disconnected; no shop or permission is seeded. No real customer balances or sessions."
+    },
+    "Stage7_official_original_price_reader": {
+      "files": {
+        "tools/common/p20_pet_shop_sources.py": "7ac9a1d704a5cebf64a53c26eed9e1ac596cb6fc6fe512e57e9a589f3c03274f"
       },
-      "market_regression": {
-        "exit": 0,
-        "out": "registered-market.stdout",
-        "err": "registered-market.stderr",
-        "out_sha": "e6a452171b9024ea6648d738d51f006de8cf1a470574799d6e440e9fe1aaf6a0",
-        "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "parent": "54303513cf01cf667477a74590f7dc3d425787d2",
+      "scope": "Compare exact returned original 16-offer secondary-currency/crest view. Only query original cost owners then their actual item keys. Same regular CLI and read-only frozen SQLite, real returned row count on central path. Same three paired elapsed times; no M14 or global M15 claim.",
+      "private_proposal": {
+        "tools/common/p20_pet_shop_sources.py": "7ac9a1d704a5cebf64a53c26eed9e1ac596cb6fc6fe512e57e9a589f3c03274f"
       },
-      "matrix_sha": "ccee3f51f0738f11d2a7e27a2f917ef2bf0b449dbb5f761119ff0362ab0a5cfb",
-      "raw_prices": {
-        "exit": 0,
-        "out": "real-prices.stdout",
-        "err": "real-prices.stderr",
-        "out_sha": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b",
-        "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "normal_entry_confirmed": true,
+      "private_complete": true,
+      "paired_runs": 6,
+      "materialized_rows": {
+        "A": 3638,
+        "B": 38
       },
-      "scope": "User-facing real kritika_ctl.py economy-sources on the read-only static database; optional source-price coverage only. Not national-market price, trade, live/visible shelf or game entry."
+      "median_ms": {
+        "A": 109.7921,
+        "B": 45.1416
+      },
+      "pair_wins": 3,
+      "adopt": true,
+      "result": {
+        "complete": true,
+        "utc": "2027-01-02T15:12:23.456538+00:00",
+        "parent": "54303513cf01cf667477a74590f7dc3d425787d2",
+        "files": {
+          "tools/common/p20_pet_shop_sources.py": "7ac9a1d704a5cebf64a53c26eed9e1ac596cb6fc6fe512e57e9a589f3c03274f"
+        },
+        "real_cli": {
+          "out": "real-CLI.stdout",
+          "out_sha": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b",
+          "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "exit": 0
+        },
+        "real_source": {
+          "offers": 16,
+          "rows": [
+            16,
+            16,
+            6
+          ],
+          "plans": [
+            [
+              [
+                6,
+                0,
+                0,
+                "SEARCH g USING INDEX idx_SellItem_parent (_parent_table=?)"
+              ],
+              [
+                13,
+                0,
+                0,
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"
+              ],
+              [
+                25,
+                0,
+                0,
+                "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"
+              ],
+              [
+                52,
+                0,
+                0,
+                "USE TEMP B-TREE FOR ORDER BY"
+              ]
+            ],
+            [
+              [
+                4,
+                0,
+                0,
+                "SEARCH CrestInfo_ USING INDEX idx_CrestInfo__parent (_parent_table=? AND _parent_row_id=?)"
+              ],
+              [
+                80,
+                0,
+                0,
+                "USE TEMP B-TREE FOR ORDER BY"
+              ]
+            ],
+            [
+              [
+                5,
+                0,
+                0,
+                "SEARCH i USING INDEX idx_ItemInfo_Id (Id=?)"
+              ],
+              [
+                47,
+                0,
+                0,
+                "SEARCH m USING AUTOMATIC COVERING INDEX (code=?) LEFT-JOIN"
+              ],
+              [
+                67,
+                0,
+                0,
+                "USE TEMP B-TREE FOR DISTINCT"
+              ]
+            ]
+          ],
+          "sha": "5f2587cc4fc8c811fd140f98ba364b0f1ad233aed3276c19e5f10c5a429a5dce",
+          "elapsed_ms": 47.9335,
+          "calls": 5,
+          "receipt": {
+            "out": "real-source.stdout",
+            "out_sha": "0a013e76817602f079859bc4f2d34131c6378898d98d7cd4ca383fc3cbdf84dd",
+            "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "exit": 0
+          }
+        },
+        "median_ms": {
+          "A": 109.7921,
+          "B": 45.1416
+        },
+        "rows": {
+          "A": 3638,
+          "B": 38
+        },
+        "wins": 3,
+        "adopt": true,
+        "performance_threshold_met": true,
+        "multi_batch_offers": 428,
+        "scope": "Compare exact returned original 16-offer secondary-currency/crest view. Only query original cost owners then their actual item keys. Same regular CLI and read-only frozen SQLite, real returned row count on central path. Same three paired elapsed times; no M14 or global M15 claim.",
+        "matrix_sha": "1c79f8d3fe08afdb9ab3339d3a3df5ec0e01558363ed0109c6e05b3b56795b7d"
+      }
+    },
+    "M19_caption_candidate": {
+      "step": "compile A",
+      "error": "AssertionError: ('A-compile-formal', b'In file included from ../native_runtime_bridge/camera_director/../../zenith/physics/sweep.hpp:6,\\n                 from ../native_runtime_bridge/camera_director/motion_squad.hpp:8,\\n                 from zenith_camera.cpp:7:\\n../native_runtime_bridge/camera_director/../../zenith/physics/convex_distance.hpp:6:10: fatal error: convex_penetration.hpp: No such file or directory\\n    6 | #include \"convex_penetration.hpp\"\\n      |          ^~~~~~~~~~~~~~~~~~~~~~~~\\ncompilation terminated.\\r\\n')",
+      "native_cases": {},
+      "runs_observed": 0,
+      "branch_source_changed": false,
+      "formal_gate": "not claimed"
     },
     "M12_new_ordinary_six_arm": {
-      "registered": 10,
-      "official_db_backup_complete": true,
-      "fixture_sha256": "0e2764711159d139eaf2a170aed8844e31d2d4630c4244b34ce6046523d60fc6",
       "status": "measuring",
-      "refs": {
+      "complete": false,
+      "fixture_sha": "0e2764711159d139eaf2a170aed8844e31d2d4630c4244b34ce6046523d60fc6",
+      "registered": 10,
+      "freeze_refs": {
         "A": "c76e293b7c4418ee9f28afb345869eede2877633",
         "B": "76a86553a589cf3f9d52f962dd2d6271896049ed"
       },
-      "complete": false,
-      "trial_count_started": 1,
-      "observed_current": {
-        "side": "A",
-        "start": "2027-01-02T14:39:39.862476+00:00",
-        "empty": {
-          "natural_seconds": 331.0,
-          "observed_rounds": 34,
-          "last_180s_median_MiB": 125.69140625,
-          "last_180s_max_MiB": 208.15234375,
-          "all_steady_le_180_MiB": false
+      "trials": [
+        {
+          "side": "A",
+          "pair": 1,
+          "begin": "2027-01-02T14:39:39.862476+00:00",
+          "end": "2027-01-02T15:06:32.493062+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 125.69140625,
+            "last_180s_max_MiB": 208.15234375,
+            "all_steady_le_180_MiB": false
+          },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 88.6171875,
+            "last_180s_max_MiB": 163.2421875,
+            "all_steady_le_180_MiB": true
+          },
+          "unique_selected_by_server_log": 10,
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "roles_selected": 10,
+          "retained_samples_count": 3
         },
-        "selected": 4,
-        "healthy_10_session_window_measured": false
-      },
-      "scope": "A partial live observation, never a completed six-arm or M12 pass."
+        {
+          "side": "B",
+          "pair": 1,
+          "begin": "2027-01-02T15:06:36.226727+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 129.22265625,
+            "last_180s_max_MiB": 216.17578125,
+            "all_steady_le_180_MiB": false
+          },
+          "roles_selected": 3,
+          "retained_samples_count": 0
+        }
+      ],
+      "scope": "Natural 331s RSS and separate later diagnostics on a genuine image; never pool ten roles across different arms or claim candidate success from the A baseline."
     },
     "M12_existing_six_arm": {
       "medians_MiB": {
@@ -324,25 +555,25 @@
     },
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
-    "formal_limits": "Original pet stock components, not all game features or all M01–M24. No JFZR, no commercial/physical mobile hardware, credentials or original saved accounts touched.",
+    "formal_limits": "No file presence substitutes for a completed measurement. Frozen per-process M12, genuine ordinary workshop HTTP/TCP and a business-only source projection are distinct receipts. Captions timing stays on the original clock, 288 frames per fresh process; an unopened or rejected candidate is not M19.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "9a4bf97b8c7099c3bd0ae49a4b71d7803e28b997",
+          "sha": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP094.bundle",
-          "bundle_sha256": "13a8660ce849341564858c80270a5526c8074320033fded2b7ec44ae62e1f81e",
-          "remote_readback_at": "2027-01-02T14:38:41.026960+00:00"
+          "bundle": "kritika_zero-CP095.bundle",
+          "bundle_sha256": "6bc046f2c2471f3dbc5cb36eab38a3bda09f6f62649365326cae445dc34e8e79",
+          "remote_readback_at": "2027-01-02T14:49:38.249680+00:00"
         },
         "kritika123": {
-          "sha": "f89d8f51ce908b4b310830cf18d4bd1c8cbc3abf",
+          "sha": "54303513cf01cf667477a74590f7dc3d425787d2",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP094.bundle",
-          "bundle_sha256": "9b0f23f410e603921149417a38956c983ae29dad979fb5eeaca69717bd281341",
-          "remote_readback_at": "2027-01-02T14:38:25.228959+00:00"
+          "bundle": "kritika123-CP095.bundle",
+          "bundle_sha256": "ea2536460ac4ea386b43b381331ed34bab2829d2527bc362b71e4f98635ed8c8",
+          "remote_readback_at": "2027-01-02T14:49:27.938545+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP095\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP096\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -418,17 +649,17 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP094"
+      "last_fully_verified_parent_checkpoint": "CP095"
     }
   },
   "receipts": {
-    "checkpoints/CP094/kritika123-exact-status.json": {
+    "checkpoints/CP095/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "81146febfe7cfdb0422733b7f8355348cef5091579541f91a32a000b6bd2b898"
+      "sha256": "c5abb6594ccfb13060cc45a1fbc970af1a514968d36a9fc827d844e1ab089ca8"
     },
-    "checkpoints/CP094/kritika_zero-exact-status.json": {
-      "bytes": 1905,
-      "sha256": "7ac93557c1ea38e5fcd2ab12193e6d58b8e4fdcf72ba016cddbd52b5c834e888"
+    "checkpoints/CP095/kritika_zero-exact-status.json": {
+      "bytes": 1362,
+      "sha256": "f95f8d012020038f119bc29eff7ffcb1a714ed6185b302cca8c31474cecc8930"
     },
     "cp093-ten-session-snapshot/fixtures.py": {
       "bytes": 2765,
@@ -438,277 +669,309 @@
       "bytes": 11651,
       "sha256": "ad9b2a972bdf22341a23e955a783627864a2fb451212d1a1e0971df6f04f0e04"
     },
-    "cp094-original-pet-offers/independent-costs.json": {
-      "bytes": 16313,
-      "sha256": "7007b8cbb2606c092e10875a80803036ad3566ce889414e1fc640eb4c6a10f3b"
+    "cp096-caption-clock/SerialCases.cpp": {
+      "bytes": 839,
+      "sha256": "95bb0d4ccb40fc4815d895ca4150b9873f397ed4d49ca1c77b9234ec13c0b839"
     },
-    "cp094-original-pet-offers/independent.py": {
-      "bytes": 3527,
-      "sha256": "890c314791ef7a029b9398ae1388de41dea48d75bbcdfc6cb760923203edb27c"
+    "cp096-caption-clock/plan.json": {
+      "bytes": 4056,
+      "sha256": "019479d703482d2b235543de412b0f3c6776d146c34ba34ac7a56e546045c96e"
     },
-    "cp095-freeze-inputs.json": {
-      "bytes": 4353,
-      "sha256": "a01dddb717371fe106d99e7f7f4e0f645c547d2972876f0db770da5222254e1e"
+    "cp096-caption-clock/prepare.py": {
+      "bytes": 5334,
+      "sha256": "6bd851353613e37c6758b1a88a1b39e14e5699982767f9d8e8e82bd974e00c5f"
     },
-    "cp095-owned-sloc/current.json": {
+    "cp096-caption-clock/result.json": {
+      "bytes": 1870,
+      "sha256": "8d9acb311db4e5b05a430ca4c0bbdf63f0aafa71983862f5a7225a9a6b97e69d"
+    },
+    "cp096-caption-clock/verify.py": {
+      "bytes": 6994,
+      "sha256": "14a7c2e47d274772fe84de72eddf80c55b83cc76960f1c1731bfe4ac26acb29c"
+    },
+    "cp096-freeze-inputs.json": {
+      "bytes": 23981,
+      "sha256": "1b319b0e8c595e020634e6c4fa70f9e271b2e576cf036f2dce095bd72ab60e8a"
+    },
+    "cp096-ordinary-pet-tcp/ReadReceipt.java": {
+      "bytes": 473,
+      "sha256": "f50763181fe20d4dff0e0ef6f95453da027f4751ceefb4e8d111f240e292f9fa"
+    },
+    "cp096-ordinary-pet-tcp/result.json": {
+      "bytes": 2010,
+      "sha256": "4dd4f7fa5bd73c17f0a46de83628dec1092b7277057c324be3262c33c50dc1c1"
+    },
+    "cp096-ordinary-pet-tcp/run.py": {
+      "bytes": 6853,
+      "sha256": "5f232a009d1e4a3699c05483ac8ffe02613a28de53b19dcb515e67924f8349ae"
+    },
+    "cp096-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "23a0687fc4bdfc73e9f83b94926480057c4cda5089c96f77b2617c2fb3f05657"
+      "sha256": "636cc9628ed933f84976cf4c41b94f6bec9215b91e364e1eb2bc58984efccb60"
     },
-    "cp095-owned-sloc/run.py": {
+    "cp096-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "ed18977923ca4067fd1b1b0d27a4b6930e22cda3b5686c5b01a612985b7b1fdd"
+      "sha256": "88f3c6c4383581b99a6686c6ea73df67016b44ff95657f193053c56314334121"
     },
-    "cp095-pet-crest/1A-original.log": {
-      "bytes": 1243,
-      "sha256": "fe223ac07ac81baa403a905fb529a1144966681042ed7265b6ac8c60a69d6ff2"
+    "cp096-pet-price-read/1A-cli.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
     },
-    "cp095-pet-crest/1B-original.log": {
-      "bytes": 1606,
-      "sha256": "3809dc95a56447b5dafac326c52db3f7419fe2a16ab638e041d44e1c3dfc862f"
+    "cp096-pet-price-read/1A-source.stdout": {
+      "bytes": 734,
+      "sha256": "f29d8c6d49f8c7783f5a4341e73ce19de2b0d323dfefe74c14351a3f14195727"
     },
-    "cp095-pet-crest/2A-original.log": {
-      "bytes": 1243,
-      "sha256": "1b1d62df3a5efc66f10f299639f0cd710e3333be00579a07ca3dd8c188f32695"
+    "cp096-pet-price-read/1B-cli.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
     },
-    "cp095-pet-crest/2B-original.log": {
-      "bytes": 1606,
-      "sha256": "b94ea6bef6380a32afbb906267b74216f7c51b8b2550915ffff3a37d26d8f70b"
+    "cp096-pet-price-read/1B-source.stdout": {
+      "bytes": 678,
+      "sha256": "a44f9b3cd63214995f522070f01ab2440ada3fb5482f747ba41f659905342642"
     },
-    "cp095-pet-crest/3A-original.log": {
-      "bytes": 1243,
-      "sha256": "ce7635e92941c682d4a7fb060668f9956080f89bae311c600dd0f751502645cb"
+    "cp096-pet-price-read/2A-cli.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
     },
-    "cp095-pet-crest/3B-original.log": {
-      "bytes": 1606,
-      "sha256": "aef42ad2bfb65e2740fad8e9679a97e251964fa577f4745170d7d78d984a6a28"
+    "cp096-pet-price-read/2A-source.stdout": {
+      "bytes": 734,
+      "sha256": "9999dfa7e4d45c2e0b3afff4ebe0e24d0385163e7abc129832725d959a0ba7bc"
     },
-    "cp095-pet-crest/A-L147StockPetCatalogHardeningTest.log": {
-      "bytes": 1547,
-      "sha256": "adb849d29450d5056db07210da66fc7bec509b5a53d6fb385d68bba7a4c30ace"
+    "cp096-pet-price-read/2B-cli.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
     },
-    "cp095-pet-crest/A-P12PetTransformBridgeRegression.log": {
-      "bytes": 4591,
-      "sha256": "e261e1f49798ffac4588d1ce830e50f0d7c563b3776453590d370ad1662195ae"
+    "cp096-pet-price-read/2B-source.stdout": {
+      "bytes": 678,
+      "sha256": "607ab513f1a4770618af66a0ded65fb633b5d5885e89c6f0c75d18c8cfe62408"
     },
-    "cp095-pet-crest/A-P12ShopHardeningRegression.log": {
-      "bytes": 9027,
-      "sha256": "8e5365ee8d697b10c6d3a9a35b54f3e14a685e8957d6900ebd7d1910bc150d8f"
+    "cp096-pet-price-read/3A-cli.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
     },
-    "cp095-pet-crest/A-PetAndServantLifecycleRegression.log": {
-      "bytes": 905,
-      "sha256": "d993364c684bf1925ef235ff3ab4b890f87140dff070597e38392fd8c564c46a"
+    "cp096-pet-price-read/3A-source.stdout": {
+      "bytes": 734,
+      "sha256": "3ea9bc29810e90c326bef5e37b222ce9c24975b61ca0dbf3217efd3a4ab24fa2"
     },
-    "cp095-pet-crest/A-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1889,
-      "sha256": "488936d93e0a727bfcd3b6f0c695ab0d14071ce900934d03aec5077298a1d374"
+    "cp096-pet-price-read/3B-cli.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
     },
-    "cp095-pet-crest/B-L147StockPetCatalogHardeningTest.log": {
-      "bytes": 1216,
-      "sha256": "ce791dbc53903f91eae65556f4ad373ef2192027b086eb9455d2aa7398ef4639"
+    "cp096-pet-price-read/3B-source.stdout": {
+      "bytes": 678,
+      "sha256": "5ade08f4d6b7e1d1fd914b44b40d3f48b6f2a9829d45fe4a28bf89775270dfcc"
     },
-    "cp095-pet-crest/B-P12PetTransformBridgeRegression.log": {
-      "bytes": 4591,
-      "sha256": "c296966e06e26c969d0215bcab47f2d7135abed3d3dfee8c36af80ad032e0815"
+    "cp096-pet-price-read/A-428-boundary.stdout": {
+      "bytes": 818,
+      "sha256": "a1b72a70002a54d3d1d7740e6874e58f8a61612f789fd82fdefc13e18d90bc91"
     },
-    "cp095-pet-crest/B-P12ShopHardeningRegression.log": {
-      "bytes": 9026,
-      "sha256": "057d900d5bede2791e8d90222d0c5a2bbf39b4c75f2c5baf1b9719a9374ba0db"
+    "cp096-pet-price-read/B-428-boundary.stdout": {
+      "bytes": 895,
+      "sha256": "1435555f0b1a885f991ef787ae6aad8675d876f61fa6a933f79c3ff85acf3221"
     },
-    "cp095-pet-crest/B-PetAndServantLifecycleRegression.log": {
-      "bytes": 905,
-      "sha256": "7cd5a05f8ec5b421d82c0a88db78b3347700fce62b71b84803725086c65dd7c2"
+    "cp096-pet-price-read/decision.json": {
+      "bytes": 2776,
+      "sha256": "f02e2eb087d5cace3257308c112d613209216b396559dbb5e60ab42c5974e6f4"
     },
-    "cp095-pet-crest/B-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1886,
-      "sha256": "9221eaa2b1906dd746644959e539ffea643c3413454a0d36d8a1da45e4f493a7"
+    "cp096-pet-price-read/driver.log": {
+      "bytes": 1934,
+      "sha256": "eb969209c7a55022c120e5ea43f7f9506552f7658c0b629d5850a5a78e60da14"
     },
-    "cp095-pet-crest/PetShopCrests.java.in": {
-      "bytes": 3020,
-      "sha256": "023cabcfe025ddffb9ffb7ac1e6564510e2c19a1c56367f6b16384ed6203816a"
+    "cp096-pet-price-read/matrix.json": {
+      "bytes": 19784,
+      "sha256": "1c79f8d3fe08afdb9ab3339d3a3df5ec0e01558363ed0109c6e05b3b56795b7d"
     },
-    "cp095-pet-crest/PetShopOriginal.java": {
+    "cp096-pet-price-read/plan.json": {
+      "bytes": 659,
+      "sha256": "e96e5067b26b69af3bde7c7f85986d07b9831f5f8e3574dcf5db5e47af2eb375"
+    },
+    "cp096-pet-price-read/prepare.py": {
+      "bytes": 2659,
+      "sha256": "bc41d2549ae5c04e6a89d28f95e711069f0aed24302e8aa90f2a70036c1031ee"
+    },
+    "cp096-pet-price-read/real-CLI.stdout": {
+      "bytes": 7855,
+      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
+    },
+    "cp096-pet-price-read/real-source.stdout": {
+      "bytes": 678,
+      "sha256": "0a013e76817602f079859bc4f2d34131c6378898d98d7cd4ca383fc3cbdf84dd"
+    },
+    "cp096-pet-price-read/verify.py": {
+      "bytes": 5338,
+      "sha256": "b4db7e74f244e331dd2fbda344326570dcc17875b6a2f4c3d9f1d6dabf3dda42"
+    },
+    "cp096-pet-receipt/1A-access.log": {
+      "bytes": 43,
+      "sha256": "dfde840516d529dd8ea1deef192a5cd331e75267a436cc293e8f5db5ef8da6ce"
+    },
+    "cp096-pet-receipt/1A-actual-prices.log": {
+      "bytes": 1608,
+      "sha256": "e6d6af672500e1c631cb6c4021df4a9160e3d37ea25f0da351c3a4284a44ad25"
+    },
+    "cp096-pet-receipt/1B-access.log": {
+      "bytes": 41,
+      "sha256": "32993b3d9dfceb225f601363ceb42a34a2c627ce1e5e410f7ba0b0e5e00b9d09"
+    },
+    "cp096-pet-receipt/1B-actual-prices.log": {
+      "bytes": 1608,
+      "sha256": "ea2120c720d65f4978f3f16278040b38decc764ac73ca44457390b878e22152c"
+    },
+    "cp096-pet-receipt/2A-access.log": {
+      "bytes": 42,
+      "sha256": "dc7bb5b2dabd71140ea16aca951387ff5cf5e11dac431d4f23d61cd2e1858ed9"
+    },
+    "cp096-pet-receipt/2A-actual-prices.log": {
+      "bytes": 1608,
+      "sha256": "3f827dd1498113a9601d07c84db7462a4755afa9496191a50607d05d36eae2cf"
+    },
+    "cp096-pet-receipt/2B-access.log": {
+      "bytes": 41,
+      "sha256": "bb2c236294651ab990790c5170e7028b5c6aaa11af29ce9fbe9873a73c00d2a7"
+    },
+    "cp096-pet-receipt/2B-actual-prices.log": {
+      "bytes": 1608,
+      "sha256": "a7e408f465ea2d747755f43398ae8bb3a60ce6a6880003ddaa6fe90744f0fba8"
+    },
+    "cp096-pet-receipt/3A-access.log": {
+      "bytes": 42,
+      "sha256": "f8e61130e72337739e21ad49c523f6e5130e9e1138c946fcf36104c831879d10"
+    },
+    "cp096-pet-receipt/3A-actual-prices.log": {
+      "bytes": 1608,
+      "sha256": "861278425cf6a55bdb694644028b03b9e9999761c2443d2870f494502d3d4c10"
+    },
+    "cp096-pet-receipt/3B-access.log": {
+      "bytes": 41,
+      "sha256": "4550527e49d26bde220be80896297139d76dcdd059471b2f090a7a1d48908009"
+    },
+    "cp096-pet-receipt/3B-actual-prices.log": {
+      "bytes": 1608,
+      "sha256": "79c70e9ab92cc1092fda08ee43b41503bc028be9535ed83bc552c32ffaba5bc1"
+    },
+    "cp096-pet-receipt/A-L147StockPetCatalogHardeningTest.log": {
+      "bytes": 1172,
+      "sha256": "df5d62a5f067a5b52a35a8c44a2bd98d0840f2a93660165180103e2c12032330"
+    },
+    "cp096-pet-receipt/A-P12PetTransformBridgeRegression.log": {
+      "bytes": 4603,
+      "sha256": "4aa4b0204cbdce14e9a3d777cf7e57141dc1b9d97f0b3f59583ef38771d02255"
+    },
+    "cp096-pet-receipt/A-P12ShopHardeningRegression.log": {
+      "bytes": 9042,
+      "sha256": "7726245a28dbf429e05200d406db04aba539b13380ccce903e5833b20308c9e5"
+    },
+    "cp096-pet-receipt/A-PetAndServantLifecycleRegression.log": {
+      "bytes": 916,
+      "sha256": "76a17ef8c876907fcf6748448d00ad97615a6e96f77bd54ec51551b1d32304af"
+    },
+    "cp096-pet-receipt/A-StockPetAdoptLifecycleRegression.log": {
+      "bytes": 1898,
+      "sha256": "5d62de2853686e3a0a3833140e0249282668c25c7e61f7659c0e7ba1c2cd77a1"
+    },
+    "cp096-pet-receipt/B-L147StockPetCatalogHardeningTest.log": {
+      "bytes": 1232,
+      "sha256": "275065b002d6a14607a6f16ec107ce04a5c04d67dcd3e992daede64546336271"
+    },
+    "cp096-pet-receipt/B-P12PetTransformBridgeRegression.log": {
+      "bytes": 3021,
+      "sha256": "6cdc6f808207dd9641dcbef359fd4d960a82f1544c64be196230321ac15203fa"
+    },
+    "cp096-pet-receipt/B-P12ShopHardeningRegression.log": {
+      "bytes": 9045,
+      "sha256": "3ddd91eb7fa55afedceba870d00ae8c8710a81d387d904350504e6d363e35dc8"
+    },
+    "cp096-pet-receipt/B-PetAndServantLifecycleRegression.log": {
+      "bytes": 916,
+      "sha256": "073ac3624687b7fac0f283b687842782023ef87b10c120820c38426ee390edac"
+    },
+    "cp096-pet-receipt/B-StockPetAdoptLifecycleRegression.log": {
+      "bytes": 1904,
+      "sha256": "ff7260ef21488742da9d18573efeb67c8c2920d3765832155157f2c3325ba721"
+    },
+    "cp096-pet-receipt/PetShopOriginal.java": {
       "bytes": 4295,
       "sha256": "15df5dde5392638cd49081054096118183244092f12d899150dcd833d5343e37"
     },
-    "cp095-pet-crest/actual-L147StockPetCatalogHardeningTest.log": {
-      "bytes": 1218,
-      "sha256": "e82f05ff3775e5c5127e7de7aee14345db81aaeb9f7a1731a595cf9e87c14816"
+    "cp096-pet-receipt/ShopReach.java": {
+      "bytes": 2332,
+      "sha256": "7cdb5da1601ea62d5ec530c824c4d160c5160f05dd1160b3e1c064e3c8b2822d"
     },
-    "cp095-pet-crest/actual-P12PetTransformBridgeRegression.log": {
-      "bytes": 4592,
-      "sha256": "7d51214115ff59850e67d1d92bf5ab66602e26243185d754d17ef59afadb22a7"
+    "cp096-pet-receipt/build-driver.log": {
+      "bytes": 1011,
+      "sha256": "35e36c5d14d64b249edf739e6a929f70a995f6dd3a3e3f9ff9f146099f439753"
     },
-    "cp095-pet-crest/actual-P12ShopHardeningRegression.log": {
-      "bytes": 9026,
-      "sha256": "06658af9f49485a860b540970697e9ab0e4ac9db55fd558408738575df29262c"
+    "cp096-pet-receipt/build.json": {
+      "bytes": 1113,
+      "sha256": "10a48276f20b69aec61e189969b525225646e9904bb29fd00de48b293c3e5c47"
     },
-    "cp095-pet-crest/actual-PetAndServantLifecycleRegression.log": {
-      "bytes": 907,
-      "sha256": "917d8671550fcf56b88abe1b8503c4d3439af98886b97abf7d45f4395991c5d3"
-    },
-    "cp095-pet-crest/actual-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1892,
-      "sha256": "d5bc9efc894f6a29a66dd54c5f74054eb30fc9e7fe80104d45dacc4d3c5bbd08"
-    },
-    "cp095-pet-crest/await-build.py": {
-      "bytes": 509,
-      "sha256": "838fb677d714434646ff65c8274ac32742470fb7256c854ec0422e9a41bfb345"
-    },
-    "cp095-pet-crest/build-driver.log": {
-      "bytes": 767,
-      "sha256": "1f4c7db72461bf6361d8376b4ba3f4a409f2326fa0f180f2451f483b62535f98"
-    },
-    "cp095-pet-crest/build.json": {
-      "bytes": 849,
-      "sha256": "2924c4e0f98dcccd3557b47c071b4b3e0ddeeb28e85e36cb576091d6e9ebe904"
-    },
-    "cp095-pet-crest/build.py": {
+    "cp096-pet-receipt/build.py": {
       "bytes": 2570,
       "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
     },
-    "cp095-pet-crest/decision.json": {
-      "bytes": 3906,
-      "sha256": "9c8ad66565620efc63a13c912b6568cf5eb9aaf422e256e02048c4b1d1d0c333"
+    "cp096-pet-receipt/decision.json": {
+      "bytes": 4241,
+      "sha256": "16604af10c151c25b93e8cbef779467f6c6eee5fd030791693d08838d1ceea04"
     },
-    "cp095-pet-crest/durable.py": {
-      "bytes": 4276,
-      "sha256": "af99ae58e7e06352ab4137678dc7cfaa9bd0524236aa31eadad186e3a416d741"
+    "cp096-pet-receipt/git-check.log": {
+      "bytes": 314,
+      "sha256": "450c27defcebe79b271f86ffebbd9fd975151099f3b48289d59cf9faacd2a292"
     },
-    "cp095-pet-crest/final-normal-build.log": {
-      "bytes": 109,
-      "sha256": "5051ab29167f6e4be44aa92208f4f79951e2c704c40a0b35602679037d9de5c0"
+    "cp096-pet-receipt/matrix.json": {
+      "bytes": 8032,
+      "sha256": "64855509f770cfd8b5f7cb0a3b7c536f31a68a8fdc234c8277e31b0305fad1e0"
     },
-    "cp095-pet-crest/git-check.log": {
-      "bytes": 318,
-      "sha256": "2cb8b5c3c5a59daf68a8ae14a420aa8b97dfb8c059691c90c3bbf82c5826a544"
+    "cp096-pet-receipt/normal-build.log": {
+      "bytes": 146,
+      "sha256": "a21abc3539bc0f60bfa5cdbca7c35cc0429408c9485d9f73646379cfd7fe7686"
     },
-    "cp095-pet-crest/matrix.json": {
-      "bytes": 5533,
-      "sha256": "385b8bace863b1acfa76f664d5fbed2549300e10f988c382c70a454af7f938fc"
-    },
-    "cp095-pet-crest/normal-build.log": {
-      "bytes": 144,
-      "sha256": "468bc8407e25b8bb18164bc72df3a06120be433d00c0dee150f2e085c22f37e4"
-    },
-    "cp095-pet-crest/prepare.py": {
-      "bytes": 10167,
-      "sha256": "8c31bde1420cf3d8de9a777eacc689e86740edd20fd94cc5d1d8189e925df24e"
-    },
-    "cp095-pet-crest/production-plan.json": {
-      "bytes": 1595,
-      "sha256": "9e7849c767649aad75ce793d85318c4f316fa3428a3af09c31e7d094e124fd2e"
-    },
-    "cp095-pet-crest/projection.json": {
-      "bytes": 741,
-      "sha256": "05d446d1a150e33a2f0015036fbda0d8b4f3c686c97f4e074003231863d0c1ca"
-    },
-    "cp095-pet-crest/real-original.log": {
-      "bytes": 1608,
-      "sha256": "b5cc628eb7430a43af667367e788077fb84c5efcfecf02682f667f8a9f078d76"
-    },
-    "cp095-pet-crest/suites.json": {
-      "bytes": 3088,
-      "sha256": "75a2c69c19bcca1e9f9c3c90473ece122bd8bc07111ed04aa2418d047be3d76e"
-    },
-    "cp095-pet-crest/test-plan.json": {
-      "bytes": 1995,
-      "sha256": "40d58a025ab28b11d7a1c2dddc7783ad44be666015026bc698060bfb3c9207ba"
-    },
-    "cp095-pet-crest/verify-driver.log": {
-      "bytes": 3218,
-      "sha256": "930ee0642042ad8783e82977c52170583f14144535fab0e4559324b68122b8e5"
-    },
-    "cp095-pet-crest/verify.py": {
-      "bytes": 6791,
-      "sha256": "cece921865dbc96b1477677504838f69a17e82afac50cd3fafd865ffb05e8289"
-    },
-    "cp095-pet-shop-view/1A-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
-    },
-    "cp095-pet-shop-view/1A-prices.stderr": {
+    "cp096-pet-receipt/normal-rebuild.log": {
       "bytes": 111,
-      "sha256": "431052f031f1615d11790ad6dbf2453dd2fe35055d8d32b596483a2a6448c459"
+      "sha256": "9704e9444e85834415e521f67607cbcb6408622ef8ad134940f2af4321ec827f"
     },
-    "cp095-pet-shop-view/1B-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp096-pet-receipt/prepare.py": {
+      "bytes": 7782,
+      "sha256": "bacae27beda475ac7798cd9e4f530481a108815edb19e692885636d353b10d7a"
     },
-    "cp095-pet-shop-view/1B-prices.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
+    "cp096-pet-receipt/production-plan.json": {
+      "bytes": 2784,
+      "sha256": "aa454c0f25e88e2fdcf4accee9c76864914389120198ce64d9b36e2a703f736d"
     },
-    "cp095-pet-shop-view/2A-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp096-pet-receipt/real-L147StockPetCatalogHardeningTest.log": {
+      "bytes": 1233,
+      "sha256": "a79280afec2cde71823b7d8e4820130eddc456e2fc03284be4ac6ca06771dc9d"
     },
-    "cp095-pet-shop-view/2A-prices.stderr": {
-      "bytes": 111,
-      "sha256": "431052f031f1615d11790ad6dbf2453dd2fe35055d8d32b596483a2a6448c459"
+    "cp096-pet-receipt/real-P12PetTransformBridgeRegression.log": {
+      "bytes": 3026,
+      "sha256": "a6447734c61bbdc22d3569d22f5b64db9dfe1ce316376621422791463c5de63f"
     },
-    "cp095-pet-shop-view/2B-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp096-pet-receipt/real-P12ShopHardeningRegression.log": {
+      "bytes": 9043,
+      "sha256": "05c584ecf22334291837afdf6968498c53c47018cbca2dee89bd80039fdac3a7"
     },
-    "cp095-pet-shop-view/2B-prices.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
+    "cp096-pet-receipt/real-PetAndServantLifecycleRegression.log": {
+      "bytes": 913,
+      "sha256": "71d2e43e06ba58a23e96fb57ebd90a7d8e7a3e9f2365cb4ab7270f15be8d8b0d"
     },
-    "cp095-pet-shop-view/3A-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp096-pet-receipt/real-StockPetAdoptLifecycleRegression.log": {
+      "bytes": 1905,
+      "sha256": "fe87652ac1114636bc8b36e30b9138ab08abc0dfcebc784226d8bfabed609a0a"
     },
-    "cp095-pet-shop-view/3A-prices.stderr": {
-      "bytes": 111,
-      "sha256": "431052f031f1615d11790ad6dbf2453dd2fe35055d8d32b596483a2a6448c459"
+    "cp096-pet-receipt/real-access.log": {
+      "bytes": 41,
+      "sha256": "bc8be6dc8af4385e64f89aad49844d9c59d2831ad381bad7c0c72c5ed4e4faaf"
     },
-    "cp095-pet-shop-view/3B-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp096-pet-receipt/real-actual-prices.log": {
+      "bytes": 1610,
+      "sha256": "1998d0b43c74d72a3aef5ad6fd2d39ac58a9029a8edca7acd78b3342ae90e94d"
     },
-    "cp095-pet-shop-view/3B-prices.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
+    "cp096-pet-receipt/verify-driver.log": {
+      "bytes": 3664,
+      "sha256": "0e6aea6829c388bc84425ca47333dca6739fdeded22193b54b9bf0dde77d355f"
     },
-    "cp095-pet-shop-view/decision.json": {
-      "bytes": 1847,
-      "sha256": "0ab783dd853f340a0a9468223805489f2a998d35be9013a87ce7d654dc462bd8"
-    },
-    "cp095-pet-shop-view/driver.log": {
-      "bytes": 1640,
-      "sha256": "d5f4e1d217c735c6ba1fb6765914a1092906117e89f7de42e5615af00c87fe33"
-    },
-    "cp095-pet-shop-view/git-check.stderr": {
-      "bytes": 128,
-      "sha256": "1fd60cbe4ae6f171cf0edc947d9619d447bbfc6ca1c0a1896a1d8a663d2df02d"
-    },
-    "cp095-pet-shop-view/matrix.json": {
-      "bytes": 4315,
-      "sha256": "ccee3f51f0738f11d2a7e27a2f917ef2bf0b449dbb5f761119ff0362ab0a5cfb"
-    },
-    "cp095-pet-shop-view/p20_pet_shop_sources.py.in": {
-      "bytes": 2910,
-      "sha256": "fa71c9e4502d1c72420009e4b1979ec902642bec803cb7678b5000fca01a6ac5"
-    },
-    "cp095-pet-shop-view/plan.json": {
-      "bytes": 458,
-      "sha256": "84b8588722f1bf1a825d056fec81c0f9cecd856cbc4e19da8c492fc5aeb594b0"
-    },
-    "cp095-pet-shop-view/real-aggregate.stdout": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
-    },
-    "cp095-pet-shop-view/real-prices.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp095-pet-shop-view/registered-market.stdout": {
-      "bytes": 2457,
-      "sha256": "e6a452171b9024ea6648d738d51f006de8cf1a470574799d6e440e9fe1aaf6a0"
-    },
-    "cp095-pet-shop-view/verify.py": {
-      "bytes": 6075,
-      "sha256": "e37ef01f9530c65246a0f5a9f939b54288261255fbc7a82477562b8b9e218f9e"
+    "cp096-pet-receipt/verify.py": {
+      "bytes": 5605,
+      "sha256": "84b70eb80d2e64d504e82a4028b10dc3c35412a3a4b10b1162f94dcad6ca1be9"
     }
   }
 }

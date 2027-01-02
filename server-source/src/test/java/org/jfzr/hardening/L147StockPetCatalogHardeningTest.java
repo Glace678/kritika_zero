@@ -47,12 +47,10 @@ public final class L147StockPetCatalogHardeningTest {
       seedContentShopPet(db, "pet:strict", "Pet_Strict", 500);
       seedStockShopPet(db, 201, "Pet_Strict", 10, 800, "(60,70)", "(1000,9999)", "WARRIOR");
 
-      // 1. Low character level (50 < 60) must be rejected despite p12_content_shop_item entry
       assertBusinessRejection(
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, List.of(10), 2000L, true),
           "在线低等级角色不得借 p12_content_shop_item 绕过 RequiredLevelRange");
 
-      // 2. Raise level to 65, but mismatched class (ROGUE=2 vs WARRIOR) must be rejected
       executeSql(db, "UPDATE game_character SET level = 65, class_id = 2 WHERE id = 1");
       assertBusinessRejection(
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, List.of(10), 2000L, true),
@@ -88,6 +86,12 @@ public final class L147StockPetCatalogHardeningTest {
       executeSql(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,stack_count,tab)"
           + " VALUES(1,91,1,901,'Insignia',14,3),(1,92,2,902,'Insignia',25,3),(1,93,3,903,'Insignia',90,1)");
       int pet = ItemHash.of("Pet_Quoted");
+      for (String column : List.of("Price_FriendPoint", "RequiredKirenosLevel")) {
+        executeSql(db, "UPDATE SellItem SET " + column + "='not-a-number' WHERE row_id=1202");
+        assertBusinessRejection(() -> invokeAdoptPet(db, CHAR_ID, pet, List.of(10), 0, true),
+            "不能把不明的货币或等级条件当作零：" + column);
+        executeSql(db, "UPDATE SellItem SET " + column + "=NULL WHERE row_id=1202");
+      }
       StockActionResult sale = invokeAdoptPet(db, CHAR_ID, pet, List.of(10), 0, true);
       require(sale.applied() && sale.syncedSlots().size() == 3, "两格材料与宠物格均应刷新");
       require(longOrZero(db, "SELECT SUM(stack_count) FROM character_inventory WHERE tab=3") == 9,

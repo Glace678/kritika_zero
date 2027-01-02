@@ -14,6 +14,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Pattern;
+import java.util.function.Predicate;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -38,6 +40,58 @@ final class StockPetCatalog {
       List<PetShopCrests.Cost> crests) {}
 
   private record ActorProfile(int level, String classId) {}
+
+  static StockActionResult adoptInShop(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int itemHash,
+      String visibleNpcId,
+      Predicate<String> visibleNpcPredicate,
+      long tierAttackPower,
+      boolean online) {
+    if (!P12StockSaveBridge.isEnabled() || stateDao == null || characterId <= 0) {
+      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+    }
+    if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
+      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
+    }
+    long nowMillis = System.currentTimeMillis();
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              adoptPet(
+                  connection,
+                  characterId,
+                  itemHash,
+                  nowMillis,
+                  visibleNpcId,
+                  visibleNpcPredicate,
+                  tierAttackPower,
+                  online));
+    } catch (BusinessRejectionException rejected) {
+      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
+    }
+  }
+
+  private static StockActionResult adoptPet(
+      Connection connection,
+      int character,
+      int itemHash,
+      long now,
+      String visibleNpcId,
+      Predicate<String> visibleNpcPredicate,
+      long tierAttackPower,
+      boolean online)
+      throws SQLException {
+    if (!P12StockSaveBridge.hasInventoryOwner(connection, character)) {
+      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+    }
+    List<Integer> allowedShopRowIds =
+        StockShopAccess.allowed(connection, visibleNpcId, visibleNpcPredicate, online);
+    return adoptPetInTx(
+        connection, character, itemHash, now, allowedShopRowIds, tierAttackPower, online);
+  }
 
   static StockActionResult adoptPetInTx(
       Connection connection,
@@ -201,7 +255,8 @@ final class StockPetCatalog {
             + tabSelect
             + ", "
             + maxLimitSelect
-            + ", si.RequiredLevelRange, si.RequiredTierAttackPowerRange, si.VisibleClassType, si.row_id "
+            + ", si.RequiredLevelRange, si.RequiredTierAttackPowerRange, si.VisibleClassType, si.row_id, si.RequiredKirenosLevel, "
+            + PetShopCrests.OTHER_CURRENCY_COLUMNS + " "
             + "FROM SellItem si "
             + "JOIN ShopInfo s ON s.row_id = si.Shop_row_id AND s.IsCanonical = 1 "
             + "JOIN ItemInfo i ON i.Id = si.OutputItemId "
@@ -212,18 +267,8 @@ final class StockPetCatalog {
             + "AND COALESCE(si.RegisterTime, '') = '' "
             + "AND COALESCE(si.UnRegisterTime, '') = '' "
             + "AND COALESCE(si.RequiredGuildLevelRange, '') = '' "
-            + "AND COALESCE(CAST(si.RequiredKirenosLevel AS INTEGER), 0) = 0 "
             + "AND NOT EXISTS (SELECT 1 FROM SellItem l "
             + "WHERE l.RowKind = 'LIMIT' AND l.SellItemRef_row_id = si.row_id) "
-            + "AND COALESCE(CAST(si.Price_FriendPoint AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_GuildCoin AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_ImprintingCoin AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_WarPoint AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_MemberSiegeCoin AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_DestinyPoint AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_MentorPoint AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_MenteePoint AS INTEGER), 0) = 0 "
-            + "AND COALESCE(CAST(si.Price_Mileage AS INTEGER), 0) = 0 "
             + "ORDER BY si.row_id";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       if (allowedShopRowIds != null && !allowedShopRowIds.isEmpty()) {
@@ -239,6 +284,9 @@ final class StockPetCatalog {
             continue;
           }
           if (ItemHash.of(itemId) != itemHash && rowId != itemHash) {
+            continue;
+          }
+          if (!PetShopCrests.supportsOffer(rows)) {
             continue;
           }
           String levelRange = rows.getString(7);
