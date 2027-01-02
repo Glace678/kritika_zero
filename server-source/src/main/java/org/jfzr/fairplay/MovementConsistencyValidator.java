@@ -95,6 +95,11 @@ public final class MovementConsistencyValidator {
   private static final double CLOCK_EXCESS_THRESHOLD_MS = 2500.0;
   private static final double CLOCK_DEBT_DECAY_RATE = 0.15;
   private static final int CLEAN_WINDOWS_FOR_DRIFT_DECAY = 2;
+  private static final double MIN_STALL_MOVEMENT_DISTANCE = 120.0;
+  private static final double MAX_LAG_GRACE_SEC = 5.0;
+  private static final long LAG_GRACE_COOLDOWN_MS = 15_000L;
+  private static final double MAX_SHADOW_RECOVERY_SEC = 12.0;
+  private static final int SHADOW_CONFIRM_STEPS = 3;
 
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
@@ -107,6 +112,12 @@ public final class MovementConsistencyValidator {
   private long spikePrev1 = -1L, spikePrev2 = -1L;
   private double airFloor, budget, clockDebtMs, clockExcessMs;
   private int drift, reorderCount, midRollbackCount, cleanClockWindows;
+  private double stalledPlanarDistance;
+  private int stalledPacketCount;
+  private long lastLagGraceAt = -1L;
+  private Vec shadowPos;
+  private long shadowAt = -1L, shadowClient = -1L;
+  private int shadowCleanSteps;
 
   public MovementConsistencyValidator(ServerPhysicsWorld world, Bounds bounds) {
     this.world = world;
@@ -301,8 +312,140 @@ public final class MovementConsistencyValidator {
     return Signal.OK;
   }
 
+  private void clearShadowState() {
+    shadowPos = null;
+    shadowAt = -1L;
+    shadowClient = -1L;
+    shadowCleanSteps = 0;
+  }
+
+  private void advanceClientState(long at, long client, boolean hasClientTimestamp) {
+    if (hasClientTimestamp && (client > lastClient || isU32Wrap(lastClient, client))) {
+      lastClient = client;
+      lastClientAdvanceAt = at;
+      stalledPlanarDistance = 0.0;
+      stalledPacketCount = 0;
+    }
+  }
+
+  private boolean isClockConsistent(long at, long client, boolean hasClientTimestamp) {
+    if (!hasClientTimestamp) {
+      return false;
+    }
+    boolean wrapped = isU32Wrap(lastClient, client);
+    if (!wrapped && client <= lastClient) {
+      return false;
+    }
+    long serverDtMs = at - last;
+    if (serverDtMs <= 0L) {
+      return false;
+    }
+    long clientDtMs = clientAdvance(lastClient, client, wrapped);
+    long minClientDt = Math.round(serverDtMs * 0.85) - 300L;
+    long maxClientDt = Math.round(serverDtMs * 1.06) + 300L;
+    return clientDtMs > 0L && clientDtMs >= minClientDt && clientDtMs <= maxClientDt;
+  }
+
+  private boolean isLagPlausible(
+      long at,
+      long client,
+      boolean hasClientTimestamp,
+      Vec p,
+      double rawDt,
+      double d,
+      double speed) {
+    return rawDt > 2.0
+        && rawDt <= MAX_SHADOW_RECOVERY_SEC
+        && d <= speed * rawDt + 1e-6
+        && !world.blocked(accepted, p)
+        && isClockConsistent(at, client, hasClientTimestamp);
+  }
+
+  private Signal checkClientStall(long at, long client, boolean hasClientTimestamp, double d) {
+    if (!hasClientTimestamp || client != lastClient) {
+      return Signal.OK;
+    }
+    stalledPlanarDistance += d;
+    stalledPacketCount++;
+    if (lastClientAdvanceAt >= 0L
+        && at - lastClientAdvanceAt >= CLIENT_STALL_WINDOW_MS
+        && stalledPlanarDistance >= MIN_STALL_MOVEMENT_DISTANCE) {
+      return issue(CLOCK, 65, at - lastClientAdvanceAt, CLIENT_STALL_WINDOW_MS);
+    }
+    return Signal.OK;
+  }
+
+  private Signal tryShadowRecovery(
+      long at,
+      long client,
+      boolean hasClientTimestamp,
+      Vec p,
+      double ground,
+      Authority authority,
+      double speed) {
+    if (world.blocked(accepted, p)) {
+      clearShadowState();
+      return null;
+    }
+    if (shadowPos == null) {
+      shadowPos = p;
+      shadowAt = at;
+      shadowClient = client;
+      shadowCleanSteps = 0;
+      return null;
+    }
+    double stepDt = (at - shadowAt) * 0.001;
+    double stepDist = p.minus(shadowPos).planar();
+    boolean shadowClockForward =
+        !hasClientTimestamp || client > shadowClient || isU32Wrap(shadowClient, client);
+    if (stepDt <= 0.0
+        || !shadowClockForward
+        || stepDist > speed * stepDt + 1e-6
+        || world.blocked(shadowPos, p)) {
+      shadowPos = p;
+      shadowAt = at;
+      shadowClient = client;
+      shadowCleanSteps = 0;
+      return null;
+    }
+    shadowPos = p;
+    shadowAt = at;
+    shadowClient = client;
+    shadowCleanSteps++;
+    double totalDt = (at - last) * 0.001;
+    if (shadowCleanSteps < SHADOW_CONFIRM_STEPS
+        || totalDt <= 0.0
+        || totalDt > MAX_SHADOW_RECOVERY_SEC
+        || p.minus(accepted).planar() > speed * totalDt + 1e-6
+        || !isClockConsistent(at, client, hasClientTimestamp)) {
+      return null;
+    }
+    var airborne = height(at, p, ground, authority);
+    if (!airborne.allowedEvent()) {
+      clearShadowState();
+      return airborne;
+    }
+    accepted = p;
+    last = at;
+    budget = 0.0;
+    advanceClientState(at, client, hasClientTimestamp);
+    clearShadowState();
+    return Signal.OK;
+  }
+
   public Signal observe(
       long at, long client, Vec p, double ground, Authority authority, Transition authorized) {
+    return observe(at, client, true, p, ground, authority, authorized);
+  }
+
+  Signal observe(
+      long at,
+      long client,
+      boolean hasClientTimestamp,
+      Vec p,
+      double ground,
+      Authority authority,
+      Transition authorized) {
     if (at < 0 || client < 0 || authorized == null || !Double.isFinite(ground)) {
       throw new IllegalArgumentException("clock");
     }
@@ -335,12 +478,16 @@ public final class MovementConsistencyValidator {
         rollbackT2 = -1L;
         spikePrev1 = -1L;
         spikePrev2 = -1L;
+        lastLagGraceAt = -1L;
       } else {
         recordWindowClient(client, isU32Wrap(lastClient, client));
       }
       last = at;
       lastClient = client;
       lastClientAdvanceAt = at;
+      stalledPlanarDistance = 0.0;
+      stalledPacketCount = 0;
+      clearShadowState();
       accepted = p;
       budget = bucket;
       airStart = -1;
@@ -351,13 +498,35 @@ public final class MovementConsistencyValidator {
       return timing;
     }
 
-    double dt = Math.min(2, (at - last) * .001);
+    double rawDt = (at - last) * .001;
+    double dt = Math.min(2, rawDt);
     double d = p.minus(accepted).planar(), allowance = Math.min(budget, bucket) + speed * dt;
-    if (d > Math.max(speed * 1.8, allowance + speed)) {
-      return issue(DISCONTINUITY, 85, d, allowance);
-    }
-
     if (d > allowance + 1e-6) {
+      boolean lagPlausible =
+          isLagPlausible(at, client, hasClientTimestamp, p, rawDt, d, speed);
+      boolean cooldownReady =
+          lastLagGraceAt < 0L || at - lastLagGraceAt >= LAG_GRACE_COOLDOWN_MS;
+      if (lagPlausible && rawDt <= MAX_LAG_GRACE_SEC && cooldownReady) {
+        var airborne = height(at, p, ground, authority);
+        if (!airborne.allowedEvent()) {
+          return airborne;
+        }
+        budget = 0.0;
+        lastLagGraceAt = at;
+        accepted = p;
+        last = at;
+        advanceClientState(at, client, hasClientTimestamp);
+        clearShadowState();
+        return Signal.OK;
+      }
+      Signal shadowResult =
+          tryShadowRecovery(at, client, hasClientTimestamp, p, ground, authority, speed);
+      if (shadowResult != null) {
+        return shadowResult;
+      }
+      if (!lagPlausible && d > Math.max(speed * 1.8, allowance + speed)) {
+        return issue(DISCONTINUITY, 85, d, allowance);
+      }
       return issue(SPEED, 34, d, allowance);
     }
 
@@ -375,13 +544,16 @@ public final class MovementConsistencyValidator {
       return airborne;
     }
 
+    var stall = checkClientStall(at, client, hasClientTimestamp, d);
+    if (!stall.allowedEvent()) {
+      return stall;
+    }
+
     budget = Math.min(bucket, Math.max(0, allowance - d));
     accepted = p;
     last = at;
-    if (client > lastClient || isU32Wrap(lastClient, client)) {
-      lastClient = client;
-      lastClientAdvanceAt = at;
-    }
+    advanceClientState(at, client, hasClientTimestamp);
+    clearShadowState();
     return Signal.OK;
   }
 }
