@@ -137,6 +137,11 @@ public final class P12WaveStateDao {
 
   public <T> T runRead(SqlWriteWork<T> work) {
     ensureSchemaCommitted();
+    return readExisting(work);
+  }
+
+  /** Read current tables without a first-use schema write. The caller handles an absent feature. */
+  public <T> T readExisting(SqlWriteWork<T> work) {
     if (this.batchEngine != null) {
       try {
         return this.batchEngine.read(work::execute);

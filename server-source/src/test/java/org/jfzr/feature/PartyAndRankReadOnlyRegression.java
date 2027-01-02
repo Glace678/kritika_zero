@@ -112,6 +112,11 @@ public final class PartyAndRankReadOnlyRegression {
     try (Database db = new Database(dbPath.toString());
         SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 10, 2)) {
       P12WaveStateDao dao = new P12WaveStateDao(db, engine);
+      long initialTables = countTables(db);
+      check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_BATCH", 5).isEmpty()
+              && PartyAndRankActivity.queryMyActivityRank(dao, "EVENT_BATCH", 101) == null,
+          "absent leaderboard yields no batch read rows");
+      check(countTables(db) == initialTables, "empty batch leaderboard must not initialize write models");
       PartyAndRankActivity.addActivityScore(dao, "EVENT_BATCH", 10, "HeroA", 500);
       PartyAndRankActivity.addActivityScore(dao, "EVENT_BATCH", 20, "HeroB", 300);
 

@@ -1797,7 +1797,7 @@ public final class PhaseCMultiplayerRegression {
   }
 
   private static void testSetLootRuleOfflineLeaderSelfHealing() {
-    // 1. Active dungeon run: Alice revokes, Bob updates loot rule to LEADER_MASTER -> dungeonSync synced.
+    // Leader succession changes the recipient, not the rule locked for the current dungeon.
     SessionManager sm1 = new SessionManager();
     Map<Integer, List<Integer>> rx1 = new HashMap<>();
     PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(),
@@ -1811,19 +1811,29 @@ public final class PhaseCMultiplayerRegression {
     p1.respondInvite(bob1, 0);
     p1.setReady(alice1, true);
     p1.setReady(bob1, true);
+    check(p1.setLootRule(alice1, LootRule.LEADER_MASTER).status() == PartyModels.Status.OK,
+        "lootHeal1 leader sets master loot before entry");
     check(p1.startEnterWaiting(alice1, 1).status() == PartyModels.Status.OK, "lootHeal1 start run");
     rx1.clear();
     alice1.revoke();
 
-    var lootRes = p1.setLootRule(bob1, LootRule.LEADER_MASTER);
-    check(lootRes.status() == PartyModels.Status.OK && "LOOT_RULE_UPDATED".equals(lootRes.message()),
-        "lootHeal1 Bob self-heals and sets LEADER_MASTER, got " + lootRes);
+    var lootRes = p1.setLootRule(bob1, LootRule.FREE_FOR_ALL);
+    check(lootRes.status() == PartyModels.Status.INVALID_STATE && lootRes.code() == 9
+        && "RUN_IN_PROGRESS".equals(lootRes.message()),
+        "lootHeal1 Bob succeeds as leader; the active run keeps master loot, got " + lootRes);
     var snap1 = p1.getPartyInfo(serial1);
     check(snap1 != null && snap1.leaderCharId() == 2 && snap1.lootRule() == LootRule.LEADER_MASTER,
         "lootHeal1 party updated to Bob + LEADER_MASTER");
     var drop = p1.dungeonSync().assignDrop(serial1, "heal-drop-1", "Relic_Heal", 1, 2);
     check(drop != null && drop.rule() == LootRule.LEADER_MASTER && drop.ownerCharId() == 2,
         "lootHeal1 dungeonSync assigns LEADER_MASTER drop to new leader Bob, got " + drop);
+    check(!rx1.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "lootHeal1 denying the active-run rule change must not announce a new rule");
+    check(p1.dungeonSync().completeRun(serial1).completed(), "lootHeal1 complete master run");
+    var nextRule = p1.setLootRule(bob1, LootRule.FREE_FOR_ALL);
+    check(nextRule.status() == PartyModels.Status.OK && "LOOT_RULE_UPDATED".equals(nextRule.message())
+        && nextRule.party().lootRule() == LootRule.FREE_FOR_ALL,
+        "lootHeal1 Bob, the surviving leader, sets the next run's rule");
     List<Integer> bobOps = rx1.getOrDefault(2, List.of());
     int iLeave = bobOps.indexOf(PartyModels.OP_S2C_LEAVE);
     int iLead = bobOps.indexOf(PartyModels.OP_S2C_SET_LEADER);
@@ -2644,6 +2654,13 @@ public final class PhaseCMultiplayerRegression {
         events.add("abort:" + reason);
       }
     });
+    f.rxOps().values().forEach(List::clear);
+    var lootRes = f.parties().updateLootRule(f.alice(), LootRule.LEADER_MASTER);
+    check(lootRes.status() == PartyModels.Status.OK
+        && lootRes.party().lootRule() == LootRule.LEADER_MASTER,
+        "updateLootRule updates party loot rule");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "updateLootRule broadcasts 0x901F");
     f.parties().setReady(f.alice(), true);
     f.parties().setReady(f.bob(), true);
     f.parties().setReady(f.carol(), true);
@@ -2651,12 +2668,6 @@ public final class PhaseCMultiplayerRegression {
         "facade test run launched");
     f.rxOps().values().forEach(List::clear);
 
-    var lootRes = f.parties().updateLootRule(f.alice(), LootRule.LEADER_MASTER);
-    check(lootRes.status() == PartyModels.Status.OK
-        && lootRes.party().lootRule() == LootRule.LEADER_MASTER,
-        "updateLootRule updates party loot rule");
-    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
-        "updateLootRule broadcasts 0x901F");
     var drop = f.parties().dungeonSync().assignDrop(f.partySerial(), "facade-drop-1", "Relic_A", 1, 2);
     check(drop != null && drop.ownerCharId() == 1 && drop.rule() == LootRule.LEADER_MASTER,
         "loot rule synced into active dungeon run");
@@ -3239,17 +3250,17 @@ public final class PhaseCMultiplayerRegression {
     check(runSnap != null && !runSnap.memberVitals().containsKey(101)
         && runSnap.memberVitals().containsKey(102), "syncA vitals removed 101 and kept 102");
 
-    check(parties.setLootRule(bob, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
-        "syncA switch ROUND_ROBIN");
+    startNextLootRun(parties, bob, partySerial, LootRule.ROUND_ROBIN);
     for (int i = 0; i < 6; i++) {
       var d = ds.assignDrop(partySerial, "syncA-rr-" + i, "Gem_A", 1, 102);
-      check(d != null && d.ownerCharId() == 102, "syncA ROUND_ROBIN only assigns to 102");
+      check(d != null && d.rule() == LootRule.ROUND_ROBIN && d.ownerCharId() == 102,
+          "syncA ROUND_ROBIN only assigns to 102");
     }
-    check(parties.setLootRule(bob, LootRule.RANDOM).status() == PartyModels.Status.OK,
-        "syncA switch RANDOM");
+    startNextLootRun(parties, bob, partySerial, LootRule.RANDOM);
     for (int i = 0; i < 12; i++) {
       var d = ds.assignDrop(partySerial, "syncA-rand-" + i, "Gem_B", 1, 102);
-      check(d != null && d.ownerCharId() == 102, "syncA RANDOM only assigns to 102");
+      check(d != null && d.rule() == LootRule.RANDOM && d.ownerCharId() == 102,
+          "syncA RANDOM only assigns to 102");
     }
 
     // Also verify kick removes kicked member from active run drops and vitals.
@@ -3268,6 +3279,14 @@ public final class PhaseCMultiplayerRegression {
     }
     check(!ds.snapshot(partySerial).memberVitals().containsKey(103),
         "syncA kicked 103 removed from vitals");
+  }
+
+  private static void startNextLootRun(
+      PartyRuntimeService parties, Session leader, int serial, LootRule rule) {
+    check(parties.dungeonSync().completeRun(serial).completed(), "settle before selecting " + rule);
+    check(parties.setLootRule(leader, rule).status() == PartyModels.Status.OK, "idle rule " + rule);
+    parties.setReady(leader, true);
+    check(parties.startEnterWaiting(leader, 1).status() == PartyModels.Status.OK, "start " + rule);
   }
 
   private static void testRuntimeCombatOutsiderAndDepartedGuard() {
@@ -3430,12 +3449,15 @@ public final class PhaseCMultiplayerRegression {
 
     PartyDungeonSync ds = parties.dungeonSync();
     var dFfa = ds.assignDrop(partySerial, "syncC-ffa", "Item_1", 1, 101);
-    check(dFfa != null && dFfa.freeForAll() && dFfa.ownerCharId() == 0, "syncC initial drop FFA");
-    check(parties.setLootRule(alice, LootRule.LEADER_MASTER).status() == PartyModels.Status.OK,
-        "syncC runtime setLootRule LEADER_MASTER");
-    var dMaster = ds.assignDrop(partySerial, "syncC-master", "Item_2", 1, 102);
-    check(dMaster != null && !dMaster.freeForAll() && dMaster.rule() == LootRule.LEADER_MASTER
-        && dMaster.ownerCharId() == 101, "syncC runtime setLootRule takes effect immediately");
+    check(dFfa != null && dFfa.freeForAll() && dFfa.rule() == LootRule.FREE_FOR_ALL
+        && dFfa.ownerCharId() == 101, "syncC initial drop FFA");
+    var lockedRule = parties.setLootRule(alice, LootRule.LEADER_MASTER);
+    check(lockedRule.status() == PartyModels.Status.INVALID_STATE && lockedRule.code() == 9
+        && "RUN_IN_PROGRESS".equals(lockedRule.message()), "syncC active loot rule is locked");
+    var stillFree = ds.assignDrop(partySerial, "syncC-ffa-2", "Item_2", 1, 102);
+    check(stillFree != null && stillFree.freeForAll() && stillFree.rule() == LootRule.FREE_FOR_ALL
+        && stillFree.ownerCharId() == 102,
+        "syncC a denied rule change does not change the next drop");
 
     rxPackets.values().forEach(List::clear);
     var cfgBlocked = parties.changePartyInfo(
@@ -3473,6 +3495,14 @@ public final class PhaseCMultiplayerRegression {
     check(cfgOk.status() == PartyModels.Status.OK
         && "AfterComplete".equals(parties.getPartyInfo(partySerial).title()),
         "syncC changePartyInfo allowed after completeRun");
+    check(parties.setLootRule(alice, LootRule.LEADER_MASTER).status() == PartyModels.Status.OK,
+        "syncC select master loot between runs");
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "syncC start master run");
+    var dMaster = ds.assignDrop(partySerial, "syncC-master", "Item_2", 1, 102);
+    check(dMaster != null && !dMaster.freeForAll() && dMaster.rule() == LootRule.LEADER_MASTER
+        && dMaster.ownerCharId() == 101, "syncC new run honors its new rule");
   }
 
   private static void testConcurrentEnterWaitingSingleRunId() {
