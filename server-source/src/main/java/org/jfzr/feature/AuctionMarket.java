@@ -83,7 +83,7 @@ final class AuctionMarket {
     var listing = AuctionListingStore.loadListing(connection, id);
     requireEnabled();
     if (opcode == 0x9E6C) {
-      executeCancel(connection, owner, id);
+      executeCancel(connection, owner, id, now);
       return listing.stackCount();
     }
     // Require an exact full-stack match so a single-unit click is never silently expanded.
