@@ -83,7 +83,27 @@ public final class SparringRoom {
 
   public void setWall(boolean visible) {
     owner();
-    space.wall(visible);
+    if (!visible || space.hasWall()) {
+      space.wall(visible);
+      return;
+    }
+    space.wall(true);
+    if (anyActorBlockedByWall()) {
+      space.wall(false);
+      throw new IllegalStateException("cannot enable wall while an actor occupies the wall area");
+    }
+  }
+
+  private boolean anyActorBlockedByWall() {
+    if (!space.free(player.at, player.at, .28)) {
+      return true;
+    }
+    for (var m : mobs) {
+      if (!space.free(m.at, m.at, m.profile.radius())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public void walk(double vx, double vz) {
@@ -93,7 +113,11 @@ public final class SparringRoom {
 
   public void guard(boolean value) {
     owner();
-    player.guard = value;
+    if (!value || player.hp <= 0 || player.side != 0) {
+      player.guard = false;
+      return;
+    }
+    player.guard = true;
   }
 
   public boolean dodge(int side) {
