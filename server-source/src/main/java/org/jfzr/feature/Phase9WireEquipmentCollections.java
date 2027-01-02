@@ -162,9 +162,7 @@ public final class Phase9WireEquipmentCollections {
     }
     item = request.text(op == 0x2267 ? 1 : 0);
     require(item != null && !item.isBlank());
-    require(
-        one(connection, "SELECT v FROM p9_traits WHERE owner=? AND k=?", ctx.owner, "crest:" + item)
-            > 0);
+    require(hasCrestOwnership(connection, ctx.owner, item));
     if (op == 0x2267) {
       int n = ctx.materials(connection, request.list(0), "Material_Crest_*Growth*");
       ctx.add(connection, "enhance:" + item, n);
@@ -179,6 +177,40 @@ public final class Phase9WireEquipmentCollections {
     ctx.game.consume(connection, "P9_Essence", request.i(2));
     ctx.add(connection, "growth:" + item, request.i(2));
     return request.i(2);
+  }
+
+  private static boolean hasCrestOwnership(Connection connection, long owner, String crest)
+      throws SQLException {
+    if (one(
+            connection,
+            "SELECT coalesce(max(v),0) FROM p9_traits WHERE owner=? AND k=?",
+            owner,
+            "crest:" + crest)
+        > 0) {
+      return true;
+    }
+    if (one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                + " AND name IN ('game_character','p4_account_collection')")
+        < 2) {
+      return false;
+    }
+    long accountId =
+        one(
+            connection,
+            "SELECT coalesce(max(account_id),0) FROM game_character WHERE id=?",
+            owner);
+    if (accountId <= 0) {
+      return false;
+    }
+    return one(
+            connection,
+            "SELECT count(*) FROM p4_account_collection WHERE account_id=?"
+                + " AND category='CREST' AND collection_id=?",
+            accountId,
+            crest)
+        > 0;
   }
 
   private static void syncFallbackCrestToAccountCollection(
