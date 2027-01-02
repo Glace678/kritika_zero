@@ -59,7 +59,8 @@ public final class PlayerStatusCalculator {
       int honorSteps,
       boolean zenithGrowth,
       org.jfzr.feature.Phase3Gear.Revision state,
-      String p12Revision) {}
+      String p12Revision,
+      String guildSkillRevision) {}
 
   private record Cached(CacheKey key, Result result, long expiresAtEpochMs) {}
 
@@ -120,8 +121,11 @@ public final class PlayerStatusCalculator {
       int honorSteps = ZenithWeaponCurve.steps(db.solo(), equipmentSnapshot);
       boolean growth = ZenithGrowth.enabled(db.solo());
       String p12Rev = gear.p12Revision(equipmentSnapshot.characterId());
+      String guildSkillRev = available
+          ? gear.guildSkillRevision(equipmentSnapshot.characterId())
+          : "0";
       var ck = new CacheKey(calculateKey, calculateIndex, equipmentSnapshot.revision(),
-          currentFormula.version(), honorSteps, growth, rev, p12Rev);
+          currentFormula.version(), honorSteps, growth, rev, p12Rev, guildSkillRev);
       long nowMs = System.currentTimeMillis();
       var last = cached.get(equipmentSnapshot.characterId());
       if (rev != null && last != null && last.key.equals(ck) && nowMs < last.expiresAtEpochMs()) {
@@ -132,9 +136,10 @@ public final class PlayerStatusCalculator {
           currentFormula, available, honorSteps, growth, activeTitles);
       if (rev != null
           && rev.equals(org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))
-          && p12Rev.equals(gear.p12Revision(equipmentSnapshot.characterId()))) {
+          && p12Rev.equals(gear.p12Revision(equipmentSnapshot.characterId()))
+          && guildSkillRev.equals(gear.guildSkillRevision(equipmentSnapshot.characterId()))) {
         long expiresAt = StatusItemProjection.nextExpiryEpochMs(
-            db, equipmentSnapshot.characterId(), rev, activeTitles);
+            db, equipmentSnapshot.characterId(), rev, activeTitles, nowMs);
         cached.put(equipmentSnapshot.characterId(), new Cached(ck, answer, expiresAt));
         if (cached.size() > 256) {
           cached.remove(cached.keySet().iterator().next());
