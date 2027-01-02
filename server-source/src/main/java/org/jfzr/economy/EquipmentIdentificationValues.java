@@ -8,6 +8,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.zenith.ReforgeCatalystJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 
 final class EquipmentIdentificationValues {
@@ -813,8 +814,7 @@ final class EquipmentIdentificationValues {
       Base details,
       String itemId,
       String effectsSql,
-      boolean journal,
-      int opcode,
+      UnifiedGameLedgerRepository ledger,
       String errorMsg)
       throws SQLException {
     String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
@@ -847,7 +847,7 @@ final class EquipmentIdentificationValues {
           var before = new FeatureDb.InvRow(
               rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
               rows.getString(3), rows.getInt(2), false, rows.getString(7));
-          return decrementRow(connection, owner, before, journal, opcode);
+          return decrementRow(connection, owner, before, ledger);
         }
         throw new IllegalArgumentException(errorMsg);
       }
@@ -857,10 +857,23 @@ final class EquipmentIdentificationValues {
   static RewardInventory.Removed decrementRow(
       Connection connection, long owner, FeatureDb.InvRow before, boolean journal, int opcode)
       throws SQLException {
+    ReforgeCatalystJournal proof = journal ? ReforgeCatalystJournal.begin(connection, owner, before, opcode) : null;
+    return decrementRow(connection, owner, before, proof);
+  }
+
+  static RewardInventory.Removed decrementRow(
+      Connection connection, long owner, FeatureDb.InvRow before, UnifiedGameLedgerRepository ledger)
+      throws SQLException {
+    ReforgeCatalystJournal proof = ledger != null ? ReforgeCatalystJournal.begin(connection, ledger, owner, before) : null;
+    return decrementRow(connection, owner, before, proof);
+  }
+
+  private static RewardInventory.Removed decrementRow(
+      Connection connection, long owner, FeatureDb.InvRow before, ReforgeCatalystJournal proof)
+      throws SQLException {
     var after = before.count() == 1 ? null : new FeatureDb.InvRow(
         before.id(), before.slot(), before.tab(), before.itemRowId(),
         before.itemId(), before.count() - 1, false, before.optionChoice());
-    ReforgeCatalystJournal proof = journal ? ReforgeCatalystJournal.begin(connection, owner, before, opcode) : null;
     String sql = after == null
         ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
         : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?";
@@ -884,12 +897,14 @@ final class EquipmentIdentificationValues {
       rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
     }
     var catalyst = findCatalyst(connection, owner, gear, details, null, null, catalystItemId);
-    consumedOut.add(decrementRow(connection, owner, catalyst.before(), journal, opcode));
+    UnifiedGameLedgerRepository ledger =
+        journal ? ReforgeCatalystJournal.openLedger(connection, opcode) : null;
+    consumedOut.add(decrementRow(connection, owner, catalyst.before(), ledger));
     var locked = lockOptionsAndConsume(
-        connection, owner, gear, details, existing, changeOptions, lockedIndicesOut, consumedOut);
+        connection, owner, gear, details, existing, changeOptions, ledger, lockedIndicesOut, consumedOut);
     if (!protectorId.isBlank()) {
       consumedOut.add(consumeEligibleItem(
-          connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, false, 0,
+          connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, ledger,
           "Missing eligible reidentify protector"));
     }
     if (!evaluationId.isBlank()) {
@@ -929,6 +944,7 @@ final class EquipmentIdentificationValues {
       Base details,
       Map<String, Double> existing,
       Map<Integer, String> changeOptions,
+      UnifiedGameLedgerRepository ledger,
       List<Integer> lockedIndicesOut,
       List<RewardInventory.Removed> consumedOut)
       throws SQLException {
@@ -946,7 +962,7 @@ final class EquipmentIdentificationValues {
       String rawVal = entry.getValue();
       String lockItemId = target.getKey().equals(rawVal) ? null : rawVal;
       consumedOut.add(consumeEligibleItem(
-          connection, owner, gear, details, lockItemId, LOCK_EFFECTS, false, 0,
+          connection, owner, gear, details, lockItemId, LOCK_EFFECTS, ledger,
           "Missing eligible reidentify lock stone"));
       locked.put(target.getKey(), target.getValue());
       lockedIndicesOut.add(idx);
