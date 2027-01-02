@@ -237,7 +237,7 @@ public final class EnhanceSdbRecognitionRegression {
               + "(125,'Rune_Bps750','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','BonusBps','750','(0, 0)')");
       exec(
           db,
-          "INSERT INTO EnhanceInfo VALUES(1, 1.0), (2, 2.0), (3, 50.0), (4, 100.0), (5, 150.0)");
+          "INSERT INTO EnhanceInfo VALUES(1, 0.01), (2, 0.5), (3, 1.0), (4, 2500.0), (5, 15000.0)");
 
       try (Connection conn = db.open()) {
         check(
@@ -308,13 +308,13 @@ public final class EnhanceSdbRecognitionRegression {
 
         int s1 = EnhanceService.vanillaChanceBps(conn, 1);
         int s2 = EnhanceService.vanillaChanceBps(conn, 2);
-        int s50 = EnhanceService.vanillaChanceBps(conn, 3);
-        int s100 = EnhanceService.vanillaChanceBps(conn, 4);
-        int s150 = EnhanceService.vanillaChanceBps(conn, 5);
+        int s3 = EnhanceService.vanillaChanceBps(conn, 3);
+        int s4 = EnhanceService.vanillaChanceBps(conn, 4);
+        int s5 = EnhanceService.vanillaChanceBps(conn, 5);
         check(
-            s1 == 100 && s2 == 200 && s50 == 5000 && s100 == 10000 && s150 == 10000,
-            "SDB EnhanceInfo SuccessRate must follow explicit percentage units without 1.0 inversion");
-        check(s1 < s2 && s2 < s50 && s50 < s100, "SDB EnhanceInfo rates must be strictly monotonic");
+            s1 == 100 && s2 == 5000 && s3 == 10000 && s4 == 2500 && s5 == 10000,
+            "SDB EnhanceInfo SuccessRate must follow parseSdbEnhanceChanceBps decimal/bps contract");
+        check(s1 < s2 && s2 < s3, "SDB EnhanceInfo decimal rates must be strictly monotonic");
       }
     }
 
