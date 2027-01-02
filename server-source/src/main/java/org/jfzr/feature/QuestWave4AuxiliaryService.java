@@ -18,17 +18,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.QuestRuntimeDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 import org.jfzr.world.zenithboss.WorldBossQueries;
@@ -127,7 +126,7 @@ public final class QuestWave4AuxiliaryService {
     SocialBody.require(!rewardItems.isEmpty(), "quest has no accept reward items");
     verifyNotExceedingPossession(conn, characterId, rewardItems, null);
     Map<String, String> missingItems = computeMissingItems(conn, characterId, rewardItems);
-    String cycle = resolveRewardCycle(rule);
+    String cycle = resolveRewardCycle(conn, characterId, rule);
     SocialBody.require(
         insertQuestRewardReceipt(conn, characterId, questId, EVENT_REGET_ACCEPT, cycle),
         "accept reward already re-claimed");
@@ -152,17 +151,22 @@ public final class QuestWave4AuxiliaryService {
   private static List<FeatureDb.InventoryChange> requestAcceptingItemAtomic(
       Connection conn, int characterId, String questId, int[] failCode) throws SQLException {
     boolean ready = hasCharacterRow(conn, characterId)
-        && tablesExist(conn, "quest_rule_definition", "character_inventory",
-            "character_quest_reward_event");
+        && tablesExist(conn, "character_quest", "quest_rule_definition",
+            "character_inventory", "character_quest_reward_event", "ClassInfo");
     requireWithCode(ready, failCode, FAIL_INVALID_REQUEST, "quest tables or character missing");
     QuestRulesDao.Rule rule = loadQuestRule(conn, questId);
     requireWithCode(rule != null, failCode, FAIL_QUEST_NOT_FOUND, "quest definition not found");
-    verifyAcceptingItemEligibility(conn, characterId, rule, failCode);
     Map<String, String> items = resolveAcceptingItems(rule);
     requireWithCode(!items.isEmpty(), failCode, FAIL_NO_ACCEPTING_ITEM, "no accepting item defined");
+    boolean available = exists(
+        conn,
+        "SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=? AND state='AVAILABLE' LIMIT 1",
+        characterId, questId);
+    requireWithCode(available, failCode, FAIL_INVALID_REQUEST, "quest not available");
+    verifyAcceptingItemAuthoritativeEligibility(conn, characterId, rule, failCode);
     verifyNotExceedingPossession(conn, characterId, items, failCode);
     Map<String, String> missingItems = computeMissingItems(conn, characterId, items);
-    String cycle = resolveRewardCycle(rule);
+    String cycle = resolveRewardCycle(conn, characterId, rule);
     requireWithCode(
         insertQuestRewardReceipt(conn, characterId, questId, EVENT_ACCEPTING_ITEM, cycle),
         failCode, FAIL_ALREADY_CLAIMED, "accepting item already claimed");
@@ -253,156 +257,46 @@ public final class QuestWave4AuxiliaryService {
   }
 
   private static Map<String, String> resolveAcceptingItems(QuestRulesDao.Rule rule) {
-    Map<String, String> items = rule.accept().child("Items").pairs();
-    if (!items.isEmpty()) {
-      return items;
-    }
     return rule.accept().child("AcceptingItems").pairs();
   }
 
-  private static String resolveRewardCycle(QuestRulesDao.Rule rule) {
-    String category = rule.category() == null ? "" : rule.category().trim().toUpperCase(Locale.ROOT);
-    boolean dailyOrRepeatable = rule.repeatCount() > 0
-        || "DAILY".equals(category)
-        || "LIMIT_DAILY".equals(category)
-        || "REPEAT".equals(category);
-    if (dailyOrRepeatable) {
-      return DailyGrants.businessDay().toString();
+  private static String resolveRewardCycle(
+      Connection conn, int characterId, QuestRulesDao.Rule rule) throws SQLException {
+    try {
+      String cycle = QuestRuntimeDao.questRewardCycle(conn, characterId, rule);
+      if ("once".equalsIgnoreCase(cycle)) {
+        return CYCLE_ONCE;
+      }
+      if ("REPEAT".equalsIgnoreCase(rule.category())) {
+        return "REPEAT:" + cycle;
+      }
+      return cycle;
+    } catch (SQLException sqlEx) {
+      throw sqlEx;
+    } catch (Exception ex) {
+      throw new SQLException("failed to resolve quest reward cycle", ex);
     }
-    if ("WEEKLY".equals(category)) {
-      return DailyGrants.businessWeek(DailyGrants.businessDay()).toString();
-    }
-    return CYCLE_ONCE;
   }
 
-  private static void verifyAcceptingItemEligibility(
+  private static void verifyAcceptingItemAuthoritativeEligibility(
       Connection conn, int characterId, QuestRulesDao.Rule rule, int[] failCode)
       throws SQLException {
-    if (TradeModels.tableExists(conn, "character_quest")) {
-      boolean active = exists(
-          conn,
-          "SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=? "
-              + "AND state IN ('ACCEPTED','COMPLETABLE') LIMIT 1",
-          characterId, rule.id());
-      requireWithCode(!active, failCode, FAIL_INVALID_REQUEST, "quest already active");
-    }
-    boolean blockCompleted = rule.repeatCount() <= 0 || isTruth(rule.accept().value("InacceptableWhenCompleted"));
-    if (blockCompleted) {
+    if (!rule.accept().child("Licenses").pairs().isEmpty()) {
       requireWithCode(
-          !isQuestCompleted(conn, characterId, rule.id()),
-          failCode, FAIL_INVALID_REQUEST, "quest already completed");
+          TradeModels.tableExists(conn, "character_stage_license"),
+          failCode, FAIL_INVALID_REQUEST, "stage license table missing");
     }
-    verifyCharacterLevelAndClass(conn, characterId, rule, failCode);
-    verifyQuestDependencies(conn, characterId, rule.accept(), failCode);
-  }
-
-  private static void verifyCharacterLevelAndClass(
-      Connection conn, int characterId, QuestRulesDao.Rule rule, int[] failCode)
-      throws SQLException {
-    int level;
-    int classId;
-    try (PreparedStatement ps =
-        conn.prepareStatement("SELECT level, class_id FROM game_character WHERE id=? LIMIT 1")) {
-      ps.setInt(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        requireWithCode(rs.next(), failCode, FAIL_INVALID_REQUEST, "character not found");
-        level = rs.getInt(1);
-        classId = rs.getInt(2);
-      }
+    String failure;
+    try {
+      failure = QuestRuntimeDao.acceptingItemEligibilityFailure(conn, characterId, rule);
+    } catch (SQLException sqlEx) {
+      throw sqlEx;
+    } catch (Exception ex) {
+      setFailCode(failCode, FAIL_INVALID_REQUEST);
+      throw new BusinessRejectionException("accepting item eligibility check failed");
     }
-    String levelRange = rule.accept().value("Level");
-    if (levelRange != null && !levelRange.isBlank()) {
-      double[] bounds = SdbSectorReader.parseVec(levelRange);
-      boolean ok = bounds != null && bounds.length == 2 && bounds[0] <= bounds[1]
-          && level >= bounds[0] && level <= bounds[1];
-      requireWithCode(ok, failCode, FAIL_INVALID_REQUEST, "character level out of quest range");
-    } else if (rule.level() > 0) {
-      requireWithCode(level >= rule.level(), failCode, FAIL_INVALID_REQUEST, "character level too low");
-    }
-    List<String> classes = rule.accept().child("Classes").strings();
-    if (!classes.isEmpty()) {
-      String classCode = resolveClassCode(conn, classId);
-      requireWithCode(
-          classCode != null && classes.contains(classCode),
-          failCode, FAIL_INVALID_REQUEST, "character class not eligible");
-    }
-  }
-
-  private static void verifyQuestDependencies(
-      Connection conn, int characterId, QuestRulesDao.Value accept, int[] failCode)
-      throws SQLException {
-    for (String prior : accept.child("PrecedingQuests").strings()) {
-      requireWithCode(
-          isQuestCompleted(conn, characterId, prior),
-          failCode, FAIL_INVALID_REQUEST, "preceding quest not completed: " + prior);
-    }
-    List<String> anyPrior = accept.child("PrecedingQuestsTypeOr").strings();
-    if (!anyPrior.isEmpty()) {
-      boolean matched = false;
-      for (String alt : anyPrior) {
-        if (isQuestCompleted(conn, characterId, alt)) {
-          matched = true;
-          break;
-        }
-      }
-      requireWithCode(matched, failCode, FAIL_INVALID_REQUEST, "preceding quest (or) not completed");
-    }
-    for (String exclusive : accept.child("InacceptableQuests").strings()) {
-      requireWithCode(
-          !isQuestActiveOrCompleted(conn, characterId, exclusive),
-          failCode, FAIL_INVALID_REQUEST, "exclusive quest active or completed: " + exclusive);
-    }
-  }
-
-  private static String resolveClassCode(Connection conn, int classId) throws SQLException {
-    if (!TradeModels.tableExists(conn, "ClassInfo")) {
-      return null;
-    }
-    try (PreparedStatement ps =
-        conn.prepareStatement(
-            "SELECT Id FROM ClassInfo WHERE CAST(ClassType AS INTEGER)=? ORDER BY row_id LIMIT 1")) {
-      ps.setInt(1, classId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : null;
-      }
-    }
-  }
-
-  private static boolean isQuestCompleted(Connection conn, int characterId, String questId)
-      throws SQLException {
-    if (TradeModels.tableExists(conn, "character_quest")
-        && exists(
-            conn,
-            "SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=? AND state='COMPLETED' LIMIT 1",
-            characterId, questId)) {
-      return true;
-    }
-    return TradeModels.tableExists(conn, "character_quest_history")
-        && exists(
-            conn,
-            "SELECT 1 FROM character_quest_history WHERE character_id=? AND quest_id=? LIMIT 1",
-            characterId, questId);
-  }
-
-  private static boolean isQuestActiveOrCompleted(Connection conn, int characterId, String questId)
-      throws SQLException {
-    if (TradeModels.tableExists(conn, "character_quest")
-        && exists(
-            conn,
-            "SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=? "
-                + "AND state IN ('ACCEPTED','COMPLETABLE','COMPLETED') LIMIT 1",
-            characterId, questId)) {
-      return true;
-    }
-    return TradeModels.tableExists(conn, "character_quest_history")
-        && exists(
-            conn,
-            "SELECT 1 FROM character_quest_history WHERE character_id=? AND quest_id=? LIMIT 1",
-            characterId, questId);
-  }
-
-  private static boolean isTruth(String raw) {
-    return raw != null && ("true".equalsIgnoreCase(raw.trim()) || "1".equals(raw.trim()));
+    requireWithCode(
+        failure.isEmpty(), failCode, FAIL_INVALID_REQUEST, "accepting item ineligible: " + failure);
   }
 
   private static Map<String, String> computeMissingItems(
@@ -553,7 +447,7 @@ public final class QuestWave4AuxiliaryService {
   private static long readTotalItemCount(Connection conn, int characterId, String itemId)
       throws SQLException {
     try {
-      return RewardInventory.totalCount(conn, characterId, itemId);
+      return RewardInventory.totalCountIncludingAccountBank(conn, characterId, itemId);
     } catch (SQLException sqlEx) {
       throw sqlEx;
     } catch (Exception ex) {
