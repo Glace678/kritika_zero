@@ -1,6 +1,6 @@
-/* 【模块职责】提供全账号双向好友清理、短TTL黑名单可见性过滤（好友/详情/组队/城镇AOI）与防枚举滑动窗口限流脱敏守卫。
+/* 【模块职责】提供全账号双向好友/师徒清理、代际版本号防 TOCTOU 短TTL黑名单过滤（好友/详情/组队/城镇AOI）与防枚举滑动窗口限流脱敏守卫。
  * 【上游入口与下游输出】供 FriendLedger、FriendQueries、FriendPushBridge、P12TownOtherPlayerDetailService、PartyDirectoryOps、TownServiceRouter 与 FriendRequests 挂载调用；只读复用 FriendLedger.isBlockedBetweenAccounts，自举 l009_enum_rate_audit。
- * 【线程模型与不变量】并发安全（ConcurrentHashMap 缓存与按账号-操作码细粒度锁）；AOI 热路径优先读内存缓存，DB 异常安全降级不阻塞主线程；黑名单与限流拒绝回执统一不可区分。
+ * 【线程模型与不变量】并发安全（ConcurrentHashMap 缓存 + 单调递增 epoch 防事务前陈旧回填）；空连接与 DB 异常一律 Fail-Closed 隐藏目标；黑名单与限流拒绝回执统一不可区分。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改过滤或限流逻辑后执行 python3 server-source/build.py 并运行 org.jfzr.expansion.L009PrivacyPresenceFilterTest。
  */
 
@@ -18,6 +18,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 import org.jfzr.data.Database;
@@ -65,7 +66,7 @@ public final class L009PrivacyPresenceFilter {
     }
   }
 
-  private record CacheEntry(boolean blocked, long expiresAtMs) {}
+  private record CacheEntry(boolean blocked, long expiresAtMs, long epoch) {}
 
   private record RateKey(long accountId, int opcode) {}
 
@@ -75,6 +76,9 @@ public final class L009PrivacyPresenceFilter {
   private final int searchAccountLimit;
   private final int addFriendLimit;
   private final int addBlockingLimit;
+  private final AtomicLong epochSequence = new AtomicLong(0L);
+  private final AtomicLong globalResetEpoch = new AtomicLong(0L);
+  private final ConcurrentHashMap<AccountPair, Long> pairEpochs = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<AccountPair, CacheEntry> blockCache = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<RateKey, Deque<Long>> rateWindows = new ConcurrentHashMap<>();
 
@@ -108,6 +112,10 @@ public final class L009PrivacyPresenceFilter {
 
   public static void invalidateAccountPair(long accountA, long accountB) {
     DEFAULT.invalidatePair(accountA, accountB);
+  }
+
+  public static void invalidateAccountPairAfterCommit(long accountA, long accountB) {
+    DEFAULT.invalidatePairAfterCommit(accountA, accountB);
   }
 
   public static List<Long> filterVisibleAccountIds(
@@ -171,20 +179,37 @@ public final class L009PrivacyPresenceFilter {
         || targetAccountId <= 0L || actorAccountId == targetAccountId) {
       return List.of();
     }
+    // 事务提交前先递增代际版本号，阻断并发读线程将旧未拉黑结果回填进缓存。
+    bumpPairEpoch(AccountPair.of(actorAccountId, targetAccountId));
     List<Integer> affectedPeers = queryAffectedPeerCharacters(conn, actorAccountId, targetAccountId);
     deleteBidirectionalFriends(conn, actorAccountId, targetAccountId);
     deleteBidirectionalBestFriends(conn, actorAccountId, targetAccountId);
-    invalidatePair(actorAccountId, targetAccountId);
+    purgeBidirectionalMentorBindings(conn, actorAccountId, targetAccountId);
     return List.copyOf(affectedPeers);
   }
 
   public void invalidatePair(long accountA, long accountB) {
     if (accountA > 0L && accountB > 0L) {
-      blockCache.remove(AccountPair.of(accountA, accountB));
+      bumpPairEpoch(AccountPair.of(accountA, accountB));
     }
   }
 
+  public void invalidatePairAfterCommit(long accountA, long accountB) {
+    if (accountA > 0L && accountB > 0L) {
+      bumpPairEpoch(AccountPair.of(accountA, accountB));
+    }
+  }
+
+  public long currentPairEpoch(long accountA, long accountB) {
+    if (accountA <= 0L || accountB <= 0L) {
+      return globalResetEpoch.get();
+    }
+    return currentEpoch(AccountPair.of(accountA, accountB));
+  }
+
   public void clearAllState() {
+    globalResetEpoch.set(epochSequence.incrementAndGet());
+    pairEpochs.clear();
     blockCache.clear();
     rateWindows.clear();
   }
@@ -250,19 +275,19 @@ public final class L009PrivacyPresenceFilter {
         || viewerAccountId == otherAccountId) {
       return true;
     }
-    Boolean cached = readCachedBlock(viewerAccountId, otherAccountId);
+    Boolean cached = readCachedBlock(AccountPair.of(viewerAccountId, otherAccountId));
     if (cached != null) {
       return !cached;
     }
     if (db == null) {
-      return true;
+      return false;
     }
     try (Connection conn = db.open()) {
       return !isMutuallyBlockedCached(conn, viewerAccountId, otherAccountId);
     } catch (SQLException | RuntimeException failure) {
-      log.warn("[l009] town AOI block check degraded viewer={} other={}: {}",
+      log.warn("[l009] town AOI block check failed (fail-closed) viewer={} other={}: {}",
           viewerAccountId, otherAccountId, failure.getMessage());
-      return true;
+      return false;
     }
   }
 
@@ -275,61 +300,113 @@ public final class L009PrivacyPresenceFilter {
       recordRateAudit(conn, actorAccountId, targetAccountId, opcode);
       return GuardDecision.uniformReject();
     }
-    boolean checkBlock = opcode == P12FriendMentorService.OP_SEARCH_ACCOUNT
-        || opcode == P12FriendMentorService.OP_ADD_FRIEND;
-    if (checkBlock && isMutuallyBlockedCached(conn, actorAccountId, targetAccountId)) {
+    if (requiresBlockCheck(opcode) && isMutuallyBlockedCached(conn, actorAccountId, targetAccountId)) {
       return GuardDecision.uniformReject();
     }
     return GuardDecision.allow();
+  }
+
+  public boolean isBlockedInDb(Connection conn, long accountA, long accountB) {
+    if (!enabled || accountA <= 0L || accountB <= 0L || accountA == accountB) {
+      return false;
+    }
+    if (conn == null) {
+      return true;
+    }
+    try {
+      return FriendLedger.isBlockedBetweenAccounts(conn, accountA, accountB);
+    } catch (SQLException | RuntimeException failure) {
+      log.warn("[l009] block lookup failed (fail-closed) a={} b={}: {}",
+          accountA, accountB, failure.getMessage());
+      return true;
+    }
   }
 
   public boolean isMutuallyBlockedCached(Connection conn, long accountA, long accountB) {
     if (!enabled || accountA <= 0L || accountB <= 0L || accountA == accountB) {
       return false;
     }
-    Boolean cached = readCachedBlock(accountA, accountB);
+    AccountPair pair = AccountPair.of(accountA, accountB);
+    Boolean cached = readCachedBlock(pair);
     if (cached != null) {
       return cached;
     }
     if (conn == null) {
-      return false;
+      return true;
     }
+    long epochSnapshot = currentEpoch(pair);
     try {
       boolean blocked = FriendLedger.isBlockedBetweenAccounts(conn, accountA, accountB);
-      writeCachedBlock(accountA, accountB, blocked);
+      writeCachedBlock(pair, blocked, epochSnapshot);
       return blocked;
     } catch (SQLException | RuntimeException failure) {
-      log.warn("[l009] block lookup degraded a={} b={}: {}",
+      log.warn("[l009] block lookup failed (fail-closed) a={} b={}: {}",
           accountA, accountB, failure.getMessage());
-      return false;
+      return true;
     }
   }
 
-  private Boolean readCachedBlock(long accountA, long accountB) {
+  private static boolean requiresBlockCheck(int opcode) {
+    return opcode == P12FriendMentorService.OP_SEARCH_ACCOUNT
+        || opcode == P12FriendMentorService.OP_ADD_FRIEND
+        || opcode == P12FriendMentorService.OP_ADD_BEST_FRIEND
+        || opcode == P12FriendMentorService.OP_RESPONSE_ADD_FRIEND
+        || opcode == P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND
+        || opcode == P12FriendMentorService.OP_APPLY_MENTOR
+        || opcode == P12FriendMentorService.OP_REPLY_MENTOR;
+  }
+
+  private long currentEpoch(AccountPair pair) {
+    Long pairEpoch = pairEpochs.get(pair);
+    long base = globalResetEpoch.get();
+    if (pairEpoch == null) {
+      return base;
+    }
+    return Math.max(base, pairEpoch);
+  }
+
+  private long bumpPairEpoch(AccountPair pair) {
+    if (pairEpochs.size() >= MAX_MAP_ENTRIES) {
+      globalResetEpoch.set(epochSequence.incrementAndGet());
+      pairEpochs.clear();
+    }
+    long nextEpoch = epochSequence.incrementAndGet();
+    blockCache.compute(pair, (key, existing) -> {
+      pairEpochs.put(key, nextEpoch);
+      return null;
+    });
+    return nextEpoch;
+  }
+
+  private Boolean readCachedBlock(AccountPair pair) {
     if (cacheTtlMs <= 0L) {
       return null;
     }
-    AccountPair pair = AccountPair.of(accountA, accountB);
     CacheEntry entry = blockCache.get(pair);
     if (entry == null) {
       return null;
     }
-    if (clockMs.getAsLong() < entry.expiresAtMs()) {
+    if (entry.epoch() == currentEpoch(pair) && clockMs.getAsLong() < entry.expiresAtMs()) {
       return entry.blocked();
     }
     blockCache.remove(pair, entry);
     return null;
   }
 
-  private void writeCachedBlock(long accountA, long accountB, boolean blocked) {
+  private void writeCachedBlock(AccountPair pair, boolean blocked, long epochSnapshot) {
     if (cacheTtlMs <= 0L) {
       return;
     }
     if (blockCache.size() >= MAX_MAP_ENTRIES) {
       blockCache.clear();
     }
-    blockCache.put(AccountPair.of(accountA, accountB),
-        new CacheEntry(blocked, clockMs.getAsLong() + cacheTtlMs));
+    long expiresAt = clockMs.getAsLong() + cacheTtlMs;
+    blockCache.compute(pair, (key, existing) -> {
+      if (currentEpoch(key) != epochSnapshot) {
+        return existing;
+      }
+      return new CacheEntry(blocked, expiresAt, epochSnapshot);
+    });
   }
 
   private boolean tryConsumeRateQuota(long actorAccountId, int opcode) {
@@ -357,7 +434,8 @@ public final class L009PrivacyPresenceFilter {
     if (opcode == P12FriendMentorService.OP_SEARCH_ACCOUNT) {
       return searchAccountLimit;
     }
-    if (opcode == P12FriendMentorService.OP_ADD_FRIEND) {
+    if (opcode == P12FriendMentorService.OP_ADD_FRIEND
+        || opcode == P12FriendMentorService.OP_ADD_BEST_FRIEND) {
       return addFriendLimit;
     }
     if (opcode == P12FriendMentorService.OP_ADD_BLOCKING) {
@@ -445,6 +523,56 @@ public final class L009PrivacyPresenceFilter {
         + "(character_id IN (SELECT id FROM game_character WHERE account_id = ?) "
         + " AND target_login IN (SELECT login FROM account WHERE id = ?))";
     executePairUpdate(conn, bestSql, actorAccountId, targetAccountId);
+  }
+
+  private void purgeBidirectionalMentorBindings(
+      Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
+    if (!tableExists(conn, "p12_mentor_binding")) {
+      return;
+    }
+    String pairFilter =
+        "((mentor_id IN (SELECT id FROM game_character WHERE account_id = ?) "
+            + " AND apprentice_id IN (SELECT id FROM game_character WHERE account_id = ?)) OR "
+            + "(mentor_id IN (SELECT id FROM game_character WHERE account_id = ?) "
+            + " AND apprentice_id IN (SELECT id FROM game_character WHERE account_id = ?)))";
+    if (tableExists(conn, "l009_mentor_break_deny_cooldown")) {
+      String deleteCooldownSql =
+          "DELETE FROM l009_mentor_break_deny_cooldown WHERE binding_id IN ("
+              + "SELECT id FROM p12_mentor_binding WHERE " + pairFilter + ")";
+      executePairUpdate(conn, deleteCooldownSql, actorAccountId, targetAccountId);
+    }
+    if (!columnExists(conn, "p12_mentor_binding", "break_requester_id")) {
+      String minimalSql = "UPDATE p12_mentor_binding SET status = 'BROKEN' "
+          + "WHERE status IN ('ACTIVE', 'PENDING') AND " + pairFilter;
+      executePairUpdate(conn, minimalSql, actorAccountId, targetAccountId);
+      return;
+    }
+    String sql = "UPDATE p12_mentor_binding "
+        + "SET status = CASE WHEN status IN ('ACTIVE', 'PENDING') THEN 'BROKEN' ELSE status END, "
+        + "break_requester_id = 0, break_requested_at = 0, break_expires_at = 0, updated_at = ? "
+        + "WHERE (status IN ('ACTIVE', 'PENDING') OR break_requester_id <> 0) AND " + pairFilter;
+    long nowSec = clockMs.getAsLong() / 1_000L;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowSec);
+      ps.setLong(2, actorAccountId);
+      ps.setLong(3, targetAccountId);
+      ps.setLong(4, targetAccountId);
+      ps.setLong(5, actorAccountId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static boolean columnExists(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    String sql = "PRAGMA table_info(" + tableName + ")";
+    try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
   }
 
   private static void executePairUpdate(

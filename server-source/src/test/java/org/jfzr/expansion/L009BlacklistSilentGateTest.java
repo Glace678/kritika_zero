@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion;
 
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -17,11 +18,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.economy.ChatSync;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate.Action;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate.Channel;
+import org.jfzr.expansion.l009.L009BlacklistSilentGate.DirectReplyMode;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate.GateDecision;
 
 public final class L009BlacklistSilentGateTest {
@@ -50,10 +53,12 @@ public final class L009BlacklistSilentGateTest {
 
       verifyBidirectionalMainAndAltIntercept(db, gate);
       verifyWhisperSideChannelEquivalence(db, gate);
+      verifyNonExistentTargetEquivalenceAndDirectReplyMode(db, gate);
       verifyPartyNoSideEffects(db, gate);
       verifyTradeNoSlotLock(db, gate);
       verifySocialApplySilentSwallowAndZeroRows(db, gate);
       verifyAuditTableBootstrappedAndNonBlocking(db, gate);
+      verifyAuditLazyOncePerDatabaseZeroHotPathDdl(tempDir);
       verifyFailClosedOnBrokenConnection(db, gate);
       verifyDisableSwitchForRollback(db);
       System.out.println("L009BlacklistSilentGateTest OK");
@@ -180,6 +185,140 @@ public final class L009BlacklistSilentGateTest {
     check(blockedOnline.equals(unknownTarget), "blocked whisper must match unknown target");
     check(blockedOnline.whisperStatus() == ChatSync.Status.TARGET_OFFLINE, "whisper status must not expose BLOCKED");
     check(!blockedOnline.deliverToTarget() && !blockedOnline.echoToSender(), "whisper must not deliver or echo");
+    check(blockedOnline.directReplyMode() == DirectReplyMode.NONE && !blockedOnline.requiresDirectReply(),
+        "whisper intercept must not request c2s_direct_reply pseudo-ok");
+  }
+
+  private static void verifyNonExistentTargetEquivalenceAndDirectReplyMode(
+      Database db, L009BlacklistSilentGate gate) throws Exception {
+    try (Connection conn = db.open()) {
+      // Party invite: blocked vs nonexistent vs soft-deleted must be 100% indistinguishable.
+      GateDecision partyBlocked = gate.evaluatePartyInvite(conn, BOB_MAIN, List.of(BOB_MAIN), "AliceMain");
+      GateDecision partyNonExistent = gate.evaluatePartyInvite(conn, BOB_MAIN, List.of(BOB_MAIN), "GhostPlayer999");
+      GateDecision partyDeleted = gate.evaluatePartyInvite(conn, BOB_MAIN, List.of(BOB_MAIN), "BobDeleted");
+      check(partyBlocked.equals(partyNonExistent),
+          "nonexistent party invitee must return identical decision to blocked target");
+      check(partyBlocked.equals(partyDeleted),
+          "soft-deleted party invitee must return identical decision to blocked target");
+      check(partyBlocked.directReplyMode() == DirectReplyMode.PSEUDO_OK_NO_LEAK
+              && partyBlocked.directReplyOpcode() == L009BlacklistSilentGate.OP_DIRECT_REPLY_PARTY_INVITE
+              && partyBlocked.directReplyOpcode() == 57821
+              && partyBlocked.requiresDirectReply(),
+          "party invite intercept must carry c2s_direct_reply 57821 pseudo-ok mode");
+
+      // Unknown inviter / party member character ID must Fail-Closed in isCharBlockedWithAccount.
+      GateDecision unknownInviter = gate.evaluatePartyInvite(conn, 999_999, List.of(999_999), "Charlie");
+      check(unknownInviter.equals(partyBlocked),
+          "unknown inviter char ID must Fail-Closed identically to blocked party invite");
+      GateDecision unknownPartyMember = gate.evaluatePartyJoin(conn, CHARLIE_MAIN, List.of(999_999));
+      assertSilentDrop(unknownPartyMember, Channel.PARTY_JOIN);
+      check(unknownPartyMember.directReplyMode() == DirectReplyMode.PSEUDO_OK_NO_LEAK
+              && unknownPartyMember.directReplyOpcode() == 7209
+              && unknownPartyMember.requiresDirectReply(),
+          "party join intercept must carry c2s_direct_reply 7209 pseudo-ok mode");
+
+      // Trade request: blocked vs nonexistent vs soft-deleted must be 100% indistinguishable.
+      GateDecision tradeBlocked = gate.evaluateTradeRequest(conn, BOB_MAIN, "AliceMain");
+      GateDecision tradeNonExistent = gate.evaluateTradeRequest(conn, BOB_MAIN, "GhostPlayer999");
+      GateDecision tradeDeleted = gate.evaluateTradeRequest(conn, BOB_MAIN, "BobDeleted");
+      check(tradeBlocked.equals(tradeNonExistent),
+          "nonexistent trade target must return identical decision to blocked target");
+      check(tradeBlocked.equals(tradeDeleted),
+          "soft-deleted trade target must return identical decision to blocked target");
+      check(tradeBlocked.directReplyMode() == DirectReplyMode.PSEUDO_OK_NO_LEAK
+              && tradeBlocked.directReplyOpcode() == 26749
+              && tradeBlocked.requiresDirectReply(),
+          "trade request intercept must carry c2s_direct_reply 26749 pseudo-ok mode");
+
+      // Social apply by name: blocked vs nonexistent must be 100% indistinguishable.
+      GateDecision socialBlocked = gate.evaluateSocialApplyByCharName(conn, BOB_MAIN, "AliceMain");
+      GateDecision socialNonExistent = gate.evaluateSocialApplyByCharName(conn, BOB_MAIN, "GhostPlayer999");
+      check(socialBlocked.equals(socialNonExistent),
+          "nonexistent social apply target must return identical decision to blocked target");
+      check(socialBlocked.directReplyMode() == DirectReplyMode.PSEUDO_OK_NO_LEAK
+              && socialBlocked.directReplyOpcode() == 31748
+              && socialBlocked.requiresDirectReply(),
+          "social apply intercept must carry c2s_direct_reply 31748 pseudo-ok mode");
+
+      // Direct reply opcode registry helper sanity check.
+      check(L009BlacklistSilentGate.isDirectReplyOpcode(57821)
+              && L009BlacklistSilentGate.isDirectReplyOpcode(7209)
+              && L009BlacklistSilentGate.isDirectReplyOpcode(26749)
+              && L009BlacklistSilentGate.isDirectReplyOpcode(31748),
+          "all four c2s_direct_reply opcodes must be recognized");
+    }
+  }
+
+  private static void verifyAuditLazyOncePerDatabaseZeroHotPathDdl(Path tempDir) throws Exception {
+    Path freshDbPath = tempDir.resolve("l009_ddl_count.db");
+    try (Database freshDb = new Database(freshDbPath.toString())) {
+      seedSchemaAndPlayers(freshDb);
+      insertBlock(freshDb, ALICE_MAIN, "BobMain");
+      L009BlacklistSilentGate gate = new L009BlacklistSilentGate(true, true);
+
+      AtomicInteger createTableDdlCount = new AtomicInteger();
+      AtomicInteger insertCount = new AtomicInteger();
+      try (Connection rawConn = freshDb.open()) {
+        Connection countingConn = wrapCountingConnection(rawConn, createTableDdlCount, insertCount);
+        for (int i = 0; i < 5; i++) {
+          GateDecision d = gate.evaluateTradeRequest(countingConn, BOB_MAIN, "AliceMain");
+          assertSilentDrop(d, Channel.TRADE_REQUEST);
+        }
+      }
+      check(createTableDdlCount.get() == 1,
+          "expected exactly 1 lazy CREATE TABLE DDL across 5 audit writes, got " + createTableDdlCount.get());
+      check(insertCount.get() == 5,
+          "expected 5 hot-path audit INSERT statements, got " + insertCount.get());
+
+      // Pre-initialized Database instance executes 0 DDL on subsequent hot-path calls.
+      Path preInitDbPath = tempDir.resolve("l009_preinit_ddl.db");
+      try (Database preInitDb = new Database(preInitDbPath.toString())) {
+        seedSchemaAndPlayers(preInitDb);
+        insertBlock(preInitDb, ALICE_MAIN, "BobMain");
+        L009BlacklistSilentGate.ensureAuditTableInitialized(preInitDb);
+        AtomicInteger hotPathDdlCount = new AtomicInteger();
+        AtomicInteger hotPathInsertCount = new AtomicInteger();
+        try (Connection rawConn = preInitDb.open()) {
+          Connection countingConn = wrapCountingConnection(rawConn, hotPathDdlCount, hotPathInsertCount);
+          for (int i = 0; i < 4; i++) {
+            assertSilentDrop(gate.evaluateTradeRequest(countingConn, BOB_MAIN, "AliceMain"), Channel.TRADE_REQUEST);
+          }
+        }
+        check(hotPathDdlCount.get() == 0,
+            "expected 0 DDL in hot path after ensureAuditTableInitialized(db), got " + hotPathDdlCount.get());
+        check(hotPathInsertCount.get() == 4,
+            "expected 4 hot-path INSERTs after pre-init, got " + hotPathInsertCount.get());
+      }
+    }
+  }
+
+  private static Connection wrapCountingConnection(
+      Connection delegate, AtomicInteger createTableDdlCount, AtomicInteger insertCount) {
+    return (Connection) Proxy.newProxyInstance(
+        Connection.class.getClassLoader(),
+        new Class<?>[] {Connection.class},
+        (proxy, method, args) -> {
+          if ("createStatement".equals(method.getName()) && (args == null || args.length == 0)) {
+            Statement rawSt = (Statement) method.invoke(delegate, args);
+            return Proxy.newProxyInstance(
+                Statement.class.getClassLoader(),
+                new Class<?>[] {Statement.class},
+                (stProxy, stMethod, stArgs) -> {
+                  if ("execute".equals(stMethod.getName()) && stArgs != null && stArgs.length > 0
+                      && stArgs[0] instanceof String sql
+                      && sql.toUpperCase().contains("CREATE TABLE")) {
+                    createTableDdlCount.incrementAndGet();
+                  }
+                  return stMethod.invoke(rawSt, stArgs);
+                });
+          }
+          if ("prepareStatement".equals(method.getName()) && args != null && args.length > 0
+              && args[0] instanceof String sql
+              && sql.toUpperCase().contains("INSERT INTO " + L009BlacklistSilentGate.AUDIT_TABLE.toUpperCase())) {
+            insertCount.incrementAndGet();
+          }
+          return method.invoke(delegate, args);
+        });
   }
 
   private static void verifyPartyNoSideEffects(Database db, L009BlacklistSilentGate gate) {
