@@ -15,9 +15,19 @@ import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.StageLicenseRulesImporter.Source;
+import org.jfzr.data.StageLicenseRulesImporter.Input;
 
 final class StageLicenseDocument {
-  private StageLicenseDocument() {}
+  private final XMLInputFactory xml = readerFactory();
+  private final RowBatch rules;
+  private final RowBatch rewards;
+  private final RowBatch defaults;
+
+  private StageLicenseDocument(RowBatch rules, RowBatch rewards, RowBatch defaults) {
+    this.rules = rules;
+    this.rewards = rewards;
+    this.defaults = defaults;
+  }
 
   private static XMLInputFactory readerFactory() {
     var factory = XMLInputFactory.newFactory();
@@ -29,8 +39,7 @@ final class StageLicenseDocument {
     return factory;
   }
 
-  static void importStream(Connection connection, InputStream input, Source source)
-      throws Exception {
+  static void importAll(Connection connection, List<Input> changed) throws Exception {
     try (var insertRules = connection.prepareStatement("""
             INSERT OR IGNORE INTO stage_difficulty_rule(stage_id,difficulty,rule_value,source)
             VALUES(?,?,?,?)
@@ -54,19 +63,33 @@ final class StageLicenseDocument {
         var readDefaults = connection.prepareStatement("""
             SELECT class_code,stage_id,difficulty,source FROM stage_default_license
             WHERE class_code=? AND stage_id=? AND difficulty=?
-            """)) {
-      var rules = new RowBatch(insertRules, readRules, 2);
-      var rewards = new RowBatch(insertRewards, readRewards, 4);
-      var defaults = new RowBatch(insertDefaults, readDefaults, 3);
-      XMLStreamReader reader = readerFactory().createXMLStreamReader(input);
-      try {
-        parseLicenseDocument(reader, source, rules, rewards, defaults);
-        rules.flush();
-        rewards.flush();
-        defaults.flush();
-      } finally {
-        reader.close();
+            """);
+        var updateStamp = connection.prepareStatement("""
+            INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?)
+            ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp
+            """);
+        var checkStamp = connection.prepareStatement(
+            "SELECT stamp FROM gameplay_import_state WHERE source=?")) {
+      var parser = new StageLicenseDocument(new RowBatch(insertRules, readRules, 2),
+          new RowBatch(insertRewards, readRewards, 4), new RowBatch(insertDefaults, readDefaults, 3));
+      var stamps = new StageLicenseRulesImporter.StampReader();
+      for (Input input : changed) {
+        // A restore can replace the file after preflight. Persist only the bytes actually consumed.
+        String actual = stamps.importFile(parser, input);
+        StageLicenseRulesImporter.storeStamp(updateStamp, checkStamp, input, actual);
       }
+    }
+  }
+
+  void importStream(InputStream input, Source source) throws Exception {
+    XMLStreamReader reader = xml.createXMLStreamReader(input);
+    try {
+      parseLicenseDocument(reader, source, rules, rewards, defaults);
+      rules.flush();
+      rewards.flush();
+      defaults.flush();
+    } finally {
+      reader.close();
     }
   }
 
@@ -93,6 +116,9 @@ final class StageLicenseDocument {
     }
 
     void flush() throws SQLException {
+      if (entries.isEmpty()) {
+        return;
+      }
       int[] changed = insert.executeBatch();
       if (changed.length != entries.size()) {
         throw new SQLException("Incomplete static stage row batch");
@@ -100,6 +126,8 @@ final class StageLicenseDocument {
       for (int index = 0; index < changed.length; index++) {
         verify(entries.get(index), changed[index]);
       }
+      insert.clearBatch();
+      entries.clear();
     }
 
     private void verify(String[] values, int changed) throws SQLException {

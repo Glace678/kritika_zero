@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP074",
+  "checkpoint": "CP075",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T08:57:37.274687+00:00",
+  "utc": "2027-01-02T09:10:52.550027+00:00",
   "parents": {
-    "kritika_zero": "7f76499baeb04a4c751509550f0db510172ddc89",
-    "kritika123": "1f1bf74fc34914438ec26ef7282f6377cb644155"
+    "kritika_zero": "13db07793871ff783fb81929a41cd3c4ee4dcc5c",
+    "kritika123": "f6b199037a37635ed9d08c2c639873cb013472a4"
   },
   "previous_index": {
-    "server_commit": "7f76499baeb04a4c751509550f0db510172ddc89",
+    "server_commit": "13db07793871ff783fb81929a41cd3c4ee4dcc5c",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "628ea347f19099c96dda65edeaad50a944f4cfd452e7be1557c54d6096052642"
+    "sha256": "ef830a11ef76dca3f83e00f1ab61dd2c7ab27a1ab3da3515ac80baf2e2085541"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,19 +19,19 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Split the 1,725-line combined party minigame into actual domain owners, exercise 25 real SQLite tables and earned stock-backed inventory. Convert a static economy source cross-table scan into an indexed exact same-source lookup on the authentic catalog.",
+  "scope": "Reuse Stage license typed statements/factory on the genuine 605-source transaction while preserving per-file digest and rollback. Report real original-versus-runtime pricing source mismatches through the normal CLI before an unavailable optional Lua runtime could obscure them.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP074 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP075 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "7f76499baeb04a4c751509550f0db510172ddc89",
+      "source_tree": "13db07793871ff783fb81929a41cd3c4ee4dcc5c",
       "groups": {
         "main": {
           "files": 1962,
-          "sloc": 477153,
-          "physical_lines": 539163,
+          "sloc": 477180,
+          "physical_lines": 539193,
           "over_450_sloc": 132,
-          "ordered_count_list_sha256": "8f73c9d2b6610dac0ca7889651e30e733c9f452d26e2c5adc01db5a237a0e8d7"
+          "ordered_count_list_sha256": "51b5671788768286bbbe44e2490f2d4baefc54f112cb9ac04bc8afe092b1c37f"
         },
         "test": {
           "files": 1426,
@@ -42,879 +42,1047 @@
         }
       }
     },
-    "change_since_frozen_CP073": {
-      "main": 119,
+    "change_since_frozen_CP074": {
+      "main": 27,
       "test": 0
     },
-    "M03_M04_minigame_domain_split": {
-      "original_physical_source_lines": 1725,
-      "individual_production_files_after": {
-        "PartyMiniGameTimeouts": 395,
-        "PartyMiniGameService": 389,
-        "PartyMiniGameBoard": 262,
-        "PartyMiniGameLobby": 238,
-        "PartyMiniGamePackets": 408,
-        "PartyMiniGameRoster": 193
-      },
-      "forwarded_existing_public_entry_methods": [
-        "autoMatch",
-        "selectMode",
-        "setReady",
-        "handlePacket",
-        "kickPlayer",
-        "onDisconnect",
-        "cleanupStaleMatchesOnStartup",
-        "processTimeouts",
-        "startTimeoutScheduler",
-        "stopTimeoutScheduler"
-      ],
-      "JDK21_attributed_old_member_refs": 314,
-      "actual_private_source_build": {
-        "parent": "7f76499baeb04a4c751509550f0db510172ddc89",
-        "stock_and_fresh_candidate": [
-          "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1",
-          "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
-        ],
-        "tracked_input_count": 2009,
-        "all_other_jar_members_identical": 5759,
-        "changed_members": [
-          "org/jfzr/pvp/PartyMiniGameBoard$PlayerActionState.class",
-          "org/jfzr/pvp/PartyMiniGameBoard$TileRewardSpec.class",
-          "org/jfzr/pvp/PartyMiniGameBoard.class",
-          "org/jfzr/pvp/PartyMiniGameLobby.class",
-          "org/jfzr/pvp/PartyMiniGamePackets$DispatchOutcome.class",
-          "org/jfzr/pvp/PartyMiniGamePackets.class",
-          "org/jfzr/pvp/PartyMiniGameRoster$DisconnectOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameRoster.class",
-          "org/jfzr/pvp/PartyMiniGameService$ActionResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$DepartedMember.class",
-          "org/jfzr/pvp/PartyMiniGameService$DisconnectOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$DispatchOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$EndStageResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$LobbyKickEvent.class",
-          "org/jfzr/pvp/PartyMiniGameService$PlayerActionState.class",
-          "org/jfzr/pvp/PartyMiniGameService$PlayerFinalRow.class",
-          "org/jfzr/pvp/PartyMiniGameService$PlayingMatchRow.class",
-          "org/jfzr/pvp/PartyMiniGameService$RemovedMember.class",
-          "org/jfzr/pvp/PartyMiniGameService$StartMatchResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$TileRewardGrant.class",
-          "org/jfzr/pvp/PartyMiniGameService$TileRewardOutcome.class",
-          "org/jfzr/pvp/PartyMiniGameService$TileRewardSpec.class",
-          "org/jfzr/pvp/PartyMiniGameService$TimeoutSweepBatch.class",
-          "org/jfzr/pvp/PartyMiniGameService$TimeoutSweepResult.class",
-          "org/jfzr/pvp/PartyMiniGameService$TurnAdvanceEvent.class",
-          "org/jfzr/pvp/PartyMiniGameService.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts$DepartedMember.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts$LobbyKickEvent.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts$PlayingMatchRow.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts$RemovedMember.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts$TimeoutSweepBatch.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts$TurnAdvanceEvent.class",
-          "org/jfzr/pvp/PartyMiniGameTimeouts.class"
-        ],
-        "unexpected": [],
-        "normal_build": "BUILD OK: 1962 sources, 5742 classes"
-      },
-      "actual_release": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58",
-      "public_outer_and_nested_javap": {
-        "actual": {
-          "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd",
-          "classes": [
-            "org.jfzr.pvp.PartyMiniGameService",
-            "org.jfzr.pvp.PartyMiniGameService$RoomWalletSyncHook",
-            "org.jfzr.pvp.PartyMiniGameService$TileRewardPushHook",
-            "org.jfzr.pvp.PartyMiniGameService$TileRewardGrant",
-            "org.jfzr.pvp.PartyMiniGameService$TimeoutSweepResult",
-            "org.jfzr.pvp.PartyMiniGameService$StartMatchResult",
-            "org.jfzr.pvp.PartyMiniGameService$ActionResult",
-            "org.jfzr.pvp.PartyMiniGameService$PlayerFinalRow",
-            "org.jfzr.pvp.PartyMiniGameService$EndStageResult"
+    "M10_M11_genuine_stage_license_importer": {
+      "production": {
+        "complete": true,
+        "selected": true,
+        "begin": "2027-01-02T09:07:07.829180+00:00",
+        "files": {
+          "server-source/src/main/java/org/jfzr/data/StageLicenseRulesImporter.java": "aa84a0053f6720c273f2cb798b8231aa5e448f5e8b6ca0734e330920a8086a13",
+          "server-source/src/main/java/org/jfzr/data/StageLicenseDocument.java": "5705e14618f64982856a0826e440adcf014d19f4dfba7c771fc5da2c47b1e855"
+        },
+        "immutable_parent": "13db07793871ff783fb81929a41cd3c4ee4dcc5c",
+        "thresholds": "Use the original parallel full-byte preflight, path resolution and second digest over exactly the parsed stream. Reuse six SQLite row statements and the XML factory only in a single caller thread/one transaction; new parser per document, no global cache/principal/interpreter changes. Keep per-file row order, all independently checked rows, same error semantics and all-or-nothing transaction. Three paired genuine-file cold/warm subdomain runs, reduction threshold >=5%, 2/3 wins for primary cold, <=3% memory rise. Whole M10/M11 requires later full launch.",
+        "cold_ms": {
+          "A": 1352.8763,
+          "B": 1183.5713
+        },
+        "warm_ms": {
+          "A": 268.9669,
+          "B": 270.5757
+        },
+        "real_jar": "3dbe36b750afe53bfc5664d6c45c3bd79a85ae4cb5d621eb25033654c803b59f",
+        "actual_ordered_domain_tables": {
+          "stage_difficulty_rule": [
+            1162,
+            "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
           ],
-          "bytes": 13068
-        }
+          "quest_stage_license_reward": [
+            210,
+            "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+          ],
+          "stage_default_license": [
+            67,
+            "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+          ],
+          "gameplay_import_state": [
+            605,
+            "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+          ]
+        },
+        "end": "2027-01-02T09:08:00.875866+00:00"
       },
-      "preexisting_plus_new_original_method_tests": [
-        {
-          "pair": 1,
-          "side": "A",
-          "layout": "shared-accounts",
-          "measured_ms": 1962.3248,
-          "thread_allocated_bytes": 11682312,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "b36a3f05dcd5cc093d540ff64ad87df8a7093254b2fef9a0f5b2c359fbca6701"
+      "three_paired_real_XML_cold_and_warm": {
+        "complete": true,
+        "begin": "2027-01-02T09:05:07.684615+00:00",
+        "scope": "Use the original parallel full-byte preflight, path resolution and second digest over exactly the parsed stream. Reuse six SQLite row statements and the XML factory only in a single caller thread/one transaction; new parser per document, no global cache/principal/interpreter changes. Keep per-file row order, all independently checked rows, same error semantics and all-or-nothing transaction. Three paired genuine-file cold/warm subdomain runs, reduction threshold >=5%, 2/3 wins for primary cold, <=3% memory rise. Whole M10/M11 requires later full launch.",
+        "mode": "private",
+        "jars": {
+          "A": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58",
+          "B": "3dbe36b750afe53bfc5664d6c45c3bd79a85ae4cb5d621eb25033654c803b59f"
         },
-        {
-          "pair": 1,
-          "side": "A",
-          "layout": "character-only",
-          "measured_ms": 599.0325,
-          "thread_allocated_bytes": 6779544,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "98446da7de8452875b7d0c8c1769395bb4cb1da95f9798cf2d1336917662fe23"
-        },
-        {
-          "pair": 1,
-          "side": "B",
-          "layout": "shared-accounts",
-          "measured_ms": 1989.187,
-          "thread_allocated_bytes": 11811552,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "9a3c7c6ee454f96ff9cbaa76528b917c9927edf3dc7363c5bb13edf96ecaebcd"
-        },
-        {
-          "pair": 1,
-          "side": "B",
-          "layout": "character-only",
-          "measured_ms": 562.1252,
-          "thread_allocated_bytes": 6884208,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "2b29a3e9aabb13193911d1db44e1f3fabcbebf0807e5a099a8f4be6225ff3211"
-        },
-        {
-          "pair": 2,
-          "side": "B",
-          "layout": "shared-accounts",
-          "measured_ms": 1941.0096,
-          "thread_allocated_bytes": 11809752,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "70f996c33d91d8f0e38a2754ec9a62b261dcdfdfd5ffb941185cf368ea1881a6"
-        },
-        {
-          "pair": 2,
-          "side": "B",
-          "layout": "character-only",
-          "measured_ms": 609.0541,
-          "thread_allocated_bytes": 6882960,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "4887b9e2cad4a0f36a6d91cbce670efdc532a59513ef91c848cf97c0dcc32759"
-        },
-        {
-          "pair": 2,
-          "side": "A",
-          "layout": "shared-accounts",
-          "measured_ms": 1946.2407,
-          "thread_allocated_bytes": 11709336,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "d7c7667237757dfe09e3157d11387f223129540007d69d477c7a4f478d214f76"
-        },
-        {
-          "pair": 2,
-          "side": "A",
-          "layout": "character-only",
-          "measured_ms": 600.6025,
-          "thread_allocated_bytes": 6779544,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "65235f7cda681b233864766bb45ddb604de524099f3a035b1183798d46bf073d"
-        },
-        {
-          "pair": 3,
-          "side": "A",
-          "layout": "shared-accounts",
-          "measured_ms": 2112.3267,
-          "thread_allocated_bytes": 11709704,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "c2f5eb5d46e8f4edf7631a517cdd379db09c436ed4de5764f416da0f2503cb77"
-        },
-        {
-          "pair": 3,
-          "side": "A",
-          "layout": "character-only",
-          "measured_ms": 593.391,
-          "thread_allocated_bytes": 6781784,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "bacf7a5a4b0c621dce9fed3b02c80d256f4fcb2f4e553236a9664b7bccde731e"
-        },
-        {
-          "pair": 3,
-          "side": "B",
-          "layout": "shared-accounts",
-          "measured_ms": 2044.1647,
-          "thread_allocated_bytes": 11811480,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "b9473a4e18b57e3de555bb04a977e11b31590a2c1e567b35c23744715f312b5b"
-        },
-        {
-          "pair": 3,
-          "side": "B",
-          "layout": "character-only",
-          "measured_ms": 582.9542,
-          "thread_allocated_bytes": 6883624,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "f1c6185bdacef3910b0528452f6b0ed02797e62628d7350babef9bedcb7a0e65"
-        }
-      ],
-      "actual_runs": [
-        {
-          "pair": 1,
-          "side": "actual",
-          "layout": "shared-accounts",
-          "measured_ms": 2077.2267,
-          "thread_allocated_bytes": 11813968,
-          "records": {
-            "turns": 80,
-            "ranked": 16,
-            "paid": 10,
-            "ordered_turn_cash_rank_sha": "e216a927f87b36e248f58e680eeaa71263c29566dae2b92523c4d55aecc8be2d"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "ac2028418f56339993d17d7c77e323d8fdbc713f148cda7291832e6ba62c0ad9"
-        },
-        {
-          "pair": 1,
-          "side": "actual",
-          "layout": "character-only",
-          "measured_ms": 584.3354,
-          "thread_allocated_bytes": 6886736,
-          "records": {
-            "turns": 20,
-            "ranked": 4,
-            "paid": 3,
-            "ordered_turn_cash_rank_sha": "1dda920c5e1f939f9c8c29cbc5f4b32cf8652917367a6221a7c3cc7611ec350a"
-          },
-          "reopened_table_count": 25,
-          "log_sha": "0fcfa92bb4fe77cb53f9a91991728c10cd35eec7f7ede764b62370f871625ec9"
-        }
-      ],
-      "paired_medians_real_methods_ms": {
-        "shared-accounts": {
-          "A": 1962.3248,
-          "B": 1989.187
-        },
-        "character-only": {
-          "A": 599.0325,
-          "B": 582.9542
-        }
-      },
-      "semantics": "Stable public entry and existing ABI maintained; current party ID ordering, dice, reward values, source use, SQL transaction timing, normal callbacks and duration rules unchanged. Remove duplicate member reader and private empty-InventorySlot list wrapper, not client methods or business assertions. This is a readability change, not a speed claim. Cross-process table fingerprints include all 25 tables; each real wall-clock activity ledger timestamp verified against observation interval, never compared as deterministic elapsed time.",
-      "four_real_schema_controls": [
-        {
-          "side": "actual",
-          "shape": "empty",
-          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "extracted_source_shape": {
+          "paths": 605,
+          "true_XML_bytes": 77584899,
+          "ordered_file_and_raw_sha": "19a60571de3f5c37814a7a0cba74e19de96abe1aa2bef413a62ee4e164dd9921",
           "tables": {
-            "minigame_match": [
-              0,
-              "51ded04aea8e707157ecfcec929246cb09589919745244911940a48b5870cd08"
-            ],
-            "minigame_player": [
-              0,
-              "93221e658f9e57f87a306f40d15cb268b7cc989d04d4c122ea9916838d274199"
-            ],
-            "minigame_round_log": [
-              0,
-              "330def30000e48c29e2ca8615cbbbe4d95d797c804819c5e89a7072dbb95e78c"
-            ],
-            "sqlite_sequence": [
-              0,
-              "4cb1eaf14467f226196148cb5688569660cb290d414bae4c1c450b149b62befd"
-            ]
+            "StageInfo": 591,
+            "Quest": 3247
           },
-          "exit": 0
+          "admin_row_kept": [
+            "Action01_St01",
+            "HERO",
+            "-1",
+            "local-admin-domain-control"
+          ],
+          "isolated_seed_sha": "ce2c3d266263e84abd99ca10a8aad09fc5a650a6f094e97da6b9be3d9d1e630d",
+          "actual_static_db_sha": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757"
         },
-        {
-          "side": "actual",
-          "shape": "legacy",
-          "input_sha256": "910702c8496dc768c78afb211f0e097f19b3bc5a34c099fcd711c4d9cd8487ae",
-          "tables": {
-            "minigame_match": [
-              1,
-              "2114b31ac910acc34d9d0c52738323fba44e9326b5728b3018545b3e412b6233"
-            ],
-            "minigame_player": [
-              1,
-              "c2dfa2b769a3dcbc891f246bb938bbbab338d86ca82d820c0447813c673f5daf"
-            ],
-            "minigame_round_log": [
-              1,
-              "babe55bf1d76f5277414e6cfb0e03dc012ee6bfde2080e211e8327bd9ca0e212"
-            ]
-          },
-          "exit": 0
-        },
-        {
-          "side": "actual",
-          "shape": "mixed-case",
-          "input_sha256": "29a7b772799d2e8eea87ff8cf169f6f0ac26cae67607b6ae84ce5ac764770e6b",
-          "tables": {
-            "minigame_match": [
-              1,
-              "17b5680c247d5f43e873d0f603a2fd8e289b6d40051937f23c3989b5be793dff"
-            ],
-            "minigame_player": [
-              1,
-              "f014417149b3e6a324485d9765621d0d020e3f621114cc6acc47932f2ef4d4c5"
-            ],
-            "minigame_round_log": [
-              1,
-              "babe55bf1d76f5277414e6cfb0e03dc012ee6bfde2080e211e8327bd9ca0e212"
-            ]
-          },
-          "exit": 0
-        },
-        {
-          "side": "actual",
-          "shape": "partial",
-          "input_sha256": "00db675a18462bb31376efdd243f2d796cfaec15f2e0188c68b597fcff33691f",
-          "tables": {
-            "minigame_match": [
-              1,
-              "17b5680c247d5f43e873d0f603a2fd8e289b6d40051937f23c3989b5be793dff"
-            ],
-            "minigame_player": [
-              1,
-              "c2dfa2b769a3dcbc891f246bb938bbbab338d86ca82d820c0447813c673f5daf"
-            ],
-            "minigame_round_log": [
-              1,
-              "babe55bf1d76f5277414e6cfb0e03dc012ee6bfde2080e211e8327bd9ca0e212"
-            ]
-          },
-          "exit": 0
-        }
-      ],
-      "scheduler_cases": [
-        {
-          "pair": 1,
-          "side": "A",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "private-run-1-A-real-scheduler.log",
-          "sha": "412c558c7c24852a4aca01f0c4c99dc6ee6bd4487447e61fb5b5d1ba6f68e81d"
-        },
-        {
-          "pair": 1,
-          "side": "B",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "private-run-1-B-real-scheduler.log",
-          "sha": "060800de00faf768a298158f98fcf0bd5538a16c95ea22c4c822d3ec675b2057"
-        },
-        {
-          "pair": 2,
-          "side": "B",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "private-run-2-B-real-scheduler.log",
-          "sha": "df9d48a482129179ff91e9603a3553775453d6ee655f99cd682e1e9094126611"
-        },
-        {
-          "pair": 2,
-          "side": "A",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "private-run-2-A-real-scheduler.log",
-          "sha": "43911bf16d08f116aed1c5ec564ff4817c33abff041e954a69b26d5e55100c53"
-        },
-        {
-          "pair": 3,
-          "side": "A",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "private-run-3-A-real-scheduler.log",
-          "sha": "9393291ded633554cac83f739905e247758cbe3b03f98b215bd56684dda8db4d"
-        },
-        {
-          "pair": 3,
-          "side": "B",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "private-run-3-B-real-scheduler.log",
-          "sha": "27d02de5c8934ed5023709a143dcbfe11a89e2ddf05391e53761413d9641a657"
-        },
-        {
-          "pair": 1,
-          "side": "actual",
-          "exit": 0,
-          "observed_checks": 30,
-          "log": "actual-run-1-actual-real-scheduler.log",
-          "sha": "7ae789f3adddb8ad1e13652ad6dab5a2281b49675b4a57ab2be56b22d0eb1156"
-        }
-      ],
-      "explicit_scope": "Two normal positive cases from the owned lifecycle fixture only; these do not purport to be every registered suite, real TCP sessions or third-party game behavior.",
-      "true_source_item_tile": {
-        "source_projections": {
-          "ItemInfo": 2,
-          "inventory_tab_map": 1,
-          "InventoryExtendLevelInfo": 6,
-          "character_inventory": 0,
-          "character_inventory_expansion": 0
-        },
-        "six_pair_arms": [
+        "timed": [
           {
-            "side": "A",
             "pair": 1,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
+            "side": "A",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
               ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
               ]
-            ],
-            "log": "private-real-tile-1-A.log",
-            "sha": "35fddd51b12dad1166a790a294f373be50ddc407102df03aa241e409bf00d913",
-            "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1"
+            },
+            "ms": 1352.8763,
+            "main_thread_bytes": 49972448,
+            "sampled_peak_working_set_bytes": 129429504,
+            "sampled_peak_private_bytes": 177070080,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "private-1-A-cold.log",
+            "log_sha": "1e8e364e3a236b63ef59828a9bca0982ec0dca6e849592e1e2b72b31251d48c6"
           },
           {
-            "side": "B",
             "pair": 1,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
-              ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
-              ]
-            ],
-            "log": "private-real-tile-1-B.log",
-            "sha": "5044063b394de9f5aebcc47f274b0a05d881bcb0aba2c0e559094692853a08e4",
-            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
-          },
-          {
-            "side": "B",
-            "pair": 2,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
-              ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
-              ]
-            ],
-            "log": "private-real-tile-2-B.log",
-            "sha": "428124e075b0c11383d0898d25853aea92ed9b6d4e1c7764068eaf0cf63b7829",
-            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
-          },
-          {
             "side": "A",
-            "pair": 2,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
               ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
               ]
-            ],
-            "log": "private-real-tile-2-A.log",
-            "sha": "dd9a42ceb64f33d8d27539b48bcf683ae63394aefe6f205f95b85cf882449e59",
-            "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1"
+            },
+            "ms": 261.3449,
+            "main_thread_bytes": 5691624,
+            "sampled_peak_working_set_bytes": 91750400,
+            "sampled_peak_private_bytes": 140513280,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "private-1-A-warm.log",
+            "log_sha": "92a072ec46b7b5f738a27f3099b0a37621651577b2f9db55407d994dc1642f5b"
           },
           {
-            "side": "A",
-            "pair": 3,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
-              ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
-              ]
-            ],
-            "log": "private-real-tile-3-A.log",
-            "sha": "f86631d495483e7b0994cec58e46b138c25576cd4f359a289ab8e890538a8346",
-            "runtime_jar": "c35391b5fa8b97176898d6851e9349f6d9eae1d8132107356cbaedd08d961ec1"
-          },
-          {
+            "pair": 1,
             "side": "B",
-            "pair": 3,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
               ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
               ]
-            ],
-            "log": "private-real-tile-3-B.log",
-            "sha": "8e03340fb1f4395d0b59bcdcfc697777c07844987b38c12857457ff2417a6159",
-            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
+            },
+            "ms": 1180.7099,
+            "main_thread_bytes": 43312648,
+            "sampled_peak_working_set_bytes": 114847744,
+            "sampled_peak_private_bytes": 163344384,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "private-1-B-cold.log",
+            "log_sha": "89b782b07d7b27f347e6f59e12d5cd23f437542ffa5a9d42e60a1567b5394bbe"
+          },
+          {
+            "pair": 1,
+            "side": "B",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 270.5757,
+            "main_thread_bytes": 5622976,
+            "sampled_peak_working_set_bytes": 89952256,
+            "sampled_peak_private_bytes": 138256384,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "private-1-B-warm.log",
+            "log_sha": "1ae689d7bb9ecb971f078c07fc1875574b8750e11836b8e89031afb50471e6f8"
+          },
+          {
+            "pair": 2,
+            "side": "B",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1183.5713,
+            "main_thread_bytes": 43336360,
+            "sampled_peak_working_set_bytes": 134762496,
+            "sampled_peak_private_bytes": 181415936,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "private-2-B-cold.log",
+            "log_sha": "36bf42d8df19ddf4a53e0d0fc151c68a61b389f54007c6dc33ef312a06da8d95"
+          },
+          {
+            "pair": 2,
+            "side": "B",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 292.3804,
+            "main_thread_bytes": 5622504,
+            "sampled_peak_working_set_bytes": 90882048,
+            "sampled_peak_private_bytes": 140640256,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "private-2-B-warm.log",
+            "log_sha": "ab94a5949e7a461b19a636a47a7afc8b946812f979661e980867145599bac0a4"
+          },
+          {
+            "pair": 2,
+            "side": "A",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1380.4664,
+            "main_thread_bytes": 49958960,
+            "sampled_peak_working_set_bytes": 134893568,
+            "sampled_peak_private_bytes": 182890496,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "private-2-A-cold.log",
+            "log_sha": "2f4dd8de34287870801c7925900d7120cae791f5e99a3e4d858c85b58d7e88f8"
+          },
+          {
+            "pair": 2,
+            "side": "A",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 268.9669,
+            "main_thread_bytes": 5692136,
+            "sampled_peak_working_set_bytes": 90791936,
+            "sampled_peak_private_bytes": 139214848,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "private-2-A-warm.log",
+            "log_sha": "16447424193c6454e38a19006bdc5ec1a8c751f841a3cc1ab13a2add0f8afae7"
+          },
+          {
+            "pair": 3,
+            "side": "A",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1332.1274,
+            "main_thread_bytes": 49949424,
+            "sampled_peak_working_set_bytes": 133861376,
+            "sampled_peak_private_bytes": 180641792,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "private-3-A-cold.log",
+            "log_sha": "104974d1c3f2d2d07c6a5a4e113153b0d48467c0e15e63cf4ee9527d0ab79acb"
+          },
+          {
+            "pair": 3,
+            "side": "A",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 273.4304,
+            "main_thread_bytes": 5691200,
+            "sampled_peak_working_set_bytes": 89141248,
+            "sampled_peak_private_bytes": 138829824,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "private-3-A-warm.log",
+            "log_sha": "37ba633aa37722f4ab95d941855235628c2437428edf2fa436fdebd8b46d3e1b"
+          },
+          {
+            "pair": 3,
+            "side": "B",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1202.1007,
+            "main_thread_bytes": 43316104,
+            "sampled_peak_working_set_bytes": 130916352,
+            "sampled_peak_private_bytes": 178487296,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "private-3-B-cold.log",
+            "log_sha": "88586029702611ba7e6605f63b146b2c44ab1a30136088abeddf46aea2bafabb"
+          },
+          {
+            "pair": 3,
+            "side": "B",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 267.3814,
+            "main_thread_bytes": 5624192,
+            "sampled_peak_working_set_bytes": 90959872,
+            "sampled_peak_private_bytes": 140451840,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "private-3-B-warm.log",
+            "log_sha": "cd9cdb8d29b796fb86459316c38697eadda63ead9882d57fb88e5a9c9aec7633"
           }
         ],
-        "actual": [
+        "trace": [
+          {
+            "side": "A",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1461.2313,
+            "main_thread_bytes": 56791776,
+            "sampled_peak_working_set_bytes": 139390976,
+            "sampled_peak_private_bytes": 185622528,
+            "changed": 605,
+            "observed_prepares": {
+              "gameplay_import_state:read": 2,
+              "gameplay_import_state:write": 1,
+              "quest_stage_license_reward:read": 605,
+              "quest_stage_license_reward:write": 605,
+              "stage_default_license:read": 605,
+              "stage_default_license:write": 605,
+              "stage_difficulty_rule:read": 605,
+              "stage_difficulty_rule:write": 605
+            },
+            "log": "private-trace-A-cold.log",
+            "log_sha": "a43fc24c34172dc4822592df5d5864fdf0bd3f01d5d593ec567cdd14c68b8082"
+          },
+          {
+            "side": "A",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 275.1602,
+            "main_thread_bytes": 5641400,
+            "sampled_peak_working_set_bytes": 93442048,
+            "sampled_peak_private_bytes": 142184448,
+            "changed": 0,
+            "observed_prepares": {
+              "gameplay_import_state:read": 2,
+              "gameplay_import_state:write": 1
+            },
+            "log": "private-trace-A-warm.log",
+            "log_sha": "253854947097eb21a6cb105895b4e1b1d54daa0acb5c4b93728669bab98d2617"
+          },
+          {
+            "side": "B",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1224.5412,
+            "main_thread_bytes": 43258864,
+            "sampled_peak_working_set_bytes": 126758912,
+            "sampled_peak_private_bytes": 174497792,
+            "changed": 605,
+            "observed_prepares": {
+              "gameplay_import_state:read": 2,
+              "gameplay_import_state:write": 1,
+              "quest_stage_license_reward:read": 1,
+              "quest_stage_license_reward:write": 1,
+              "stage_default_license:read": 1,
+              "stage_default_license:write": 1,
+              "stage_difficulty_rule:read": 1,
+              "stage_difficulty_rule:write": 1
+            },
+            "log": "private-trace-B-cold.log",
+            "log_sha": "5f67859edeea6de601ef41f24b4eb916fa6030b8cc01768afb8bec7875a7775f"
+          },
+          {
+            "side": "B",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 288.7957,
+            "main_thread_bytes": 5570624,
+            "sampled_peak_working_set_bytes": 93179904,
+            "sampled_peak_private_bytes": 142196736,
+            "changed": 0,
+            "observed_prepares": {
+              "gameplay_import_state:read": 1
+            },
+            "log": "private-trace-B-warm.log",
+            "log_sha": "97ef240419b835077cbf9b4ec39415587cfe3a4b5ea89312a8fc1aaf2b215a6d"
+          }
+        ],
+        "rollback": [
+          {
+            "side": "A",
+            "error_propagation": {
+              "exit": 0,
+              "sha": "5350ba4a7d14b712f4fc98d0b763c9c45931926b47477ec9b8a7ae5528b9cb71"
+            },
+            "no_committed_partial_rows": true,
+            "successful_new_call": {
+              "ms": 1292.053,
+              "main_thread_bytes": 49949296,
+              "sampled_peak_working_set_bytes": 134479872,
+              "sampled_peak_private_bytes": 182288384,
+              "changed": 605,
+              "observed_prepares": {},
+              "log": "private-restored-A.log",
+              "log_sha": "f8631404e74ba7a14a350b36bd8c6a0e98f97b03d814da86a22489779087628c"
+            },
+            "final": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            }
+          },
+          {
+            "side": "B",
+            "error_propagation": {
+              "exit": 0,
+              "sha": "5cbd6f411bcc6df51a78431cfd2247deaadd3c5d9384c5054a11a7d475d75c4b"
+            },
+            "no_committed_partial_rows": true,
+            "successful_new_call": {
+              "ms": 1157.0167,
+              "main_thread_bytes": 43303840,
+              "sampled_peak_working_set_bytes": 126660608,
+              "sampled_peak_private_bytes": 176300032,
+              "changed": 605,
+              "observed_prepares": {},
+              "log": "private-restored-B.log",
+              "log_sha": "1b24e32453bc11a9a4032d307d93788b337baa6072421e1e9772d709d4774bae"
+            },
+            "final": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            }
+          }
+        ],
+        "cold_medians": {
+          "ms": {
+            "A": 1352.8763,
+            "B": 1183.5713
+          },
+          "main_thread_bytes": {
+            "A": 49958960,
+            "B": 43316104
+          },
+          "sampled_peak_working_set_bytes": {
+            "A": 133861376,
+            "B": 130916352
+          },
+          "sampled_peak_private_bytes": {
+            "A": 180641792,
+            "B": 178487296
+          }
+        },
+        "cold_wins": 3,
+        "warm_medians": {
+          "ms": {
+            "A": 268.9669,
+            "B": 270.5757
+          },
+          "main_thread_bytes": {
+            "A": 5691624,
+            "B": 5622976
+          },
+          "sampled_peak_working_set_bytes": {
+            "A": 90791936,
+            "B": 90882048
+          },
+          "sampled_peak_private_bytes": {
+            "A": 139214848,
+            "B": 140451840
+          }
+        },
+        "warm_wins": 1,
+        "eligible": true,
+        "end": "2027-01-02T09:05:46.793361+00:00"
+      },
+      "branch_jar_actual_result": {
+        "complete": true,
+        "begin": "2027-01-02T09:07:49.820630+00:00",
+        "scope": "Use the original parallel full-byte preflight, path resolution and second digest over exactly the parsed stream. Reuse six SQLite row statements and the XML factory only in a single caller thread/one transaction; new parser per document, no global cache/principal/interpreter changes. Keep per-file row order, all independently checked rows, same error semantics and all-or-nothing transaction. Three paired genuine-file cold/warm subdomain runs, reduction threshold >=5%, 2/3 wins for primary cold, <=3% memory rise. Whole M10/M11 requires later full launch.",
+        "mode": "actual",
+        "jars": {
+          "actual": "3dbe36b750afe53bfc5664d6c45c3bd79a85ae4cb5d621eb25033654c803b59f"
+        },
+        "extracted_source_shape": {
+          "paths": 605,
+          "true_XML_bytes": 77584899,
+          "ordered_file_and_raw_sha": "19a60571de3f5c37814a7a0cba74e19de96abe1aa2bef413a62ee4e164dd9921",
+          "tables": {
+            "StageInfo": 591,
+            "Quest": 3247
+          },
+          "admin_row_kept": [
+            "Action01_St01",
+            "HERO",
+            "-1",
+            "local-admin-domain-control"
+          ],
+          "isolated_seed_sha": "ce2c3d266263e84abd99ca10a8aad09fc5a650a6f094e97da6b9be3d9d1e630d",
+          "actual_static_db_sha": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757"
+        },
+        "timed": [
+          {
+            "pair": 1,
+            "side": "actual",
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 1631.968,
+            "main_thread_bytes": 43282096,
+            "sampled_peak_working_set_bytes": 134316032,
+            "sampled_peak_private_bytes": 181506048,
+            "changed": 605,
+            "observed_prepares": {},
+            "log": "actual-1-actual-cold.log",
+            "log_sha": "205c97007c6ec9790f0a772b841b9b3ec855e93af30532cad7698e3c2ffcbbab"
+          },
+          {
+            "pair": 1,
+            "side": "actual",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 282.8239,
+            "main_thread_bytes": 5622904,
+            "sampled_peak_working_set_bytes": 91000832,
+            "sampled_peak_private_bytes": 139857920,
+            "changed": 0,
+            "observed_prepares": {},
+            "log": "actual-1-actual-warm.log",
+            "log_sha": "d6ee23ac083e9f1a0a18f926895266ad5e9a7cb5e1ecb97d577e3444ca92b451"
+          }
+        ],
+        "trace": [
           {
             "side": "actual",
-            "pair": 1,
-            "bag": [
-              [
-                801,
-                1,
-                0,
-                11015,
-                "Event_Bind_EnhanceStone",
-                2,
-                0
-              ]
-            ],
-            "players": [
-              [
-                801,
-                6,
-                645,
-                2,
-                0,
-                1
+            "state": "cold",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
               ],
-              [
-                802,
-                5,
-                90,
-                0,
-                0,
-                1
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
               ]
-            ],
-            "log": "actual-real-tile-1-actual.log",
-            "sha": "d41b25bed050dcfb244df38c19e591258e622aabf70616dd47c258aeeeabf871",
-            "runtime_jar": "9bf2f121d0210d4b526f370cf65ca68fd09f6a6766746ef7bea411007079bd58"
+            },
+            "ms": 1178.6857,
+            "main_thread_bytes": 43300072,
+            "sampled_peak_working_set_bytes": 132943872,
+            "sampled_peak_private_bytes": 180686848,
+            "changed": 605,
+            "observed_prepares": {
+              "gameplay_import_state:read": 2,
+              "gameplay_import_state:write": 1,
+              "quest_stage_license_reward:read": 1,
+              "quest_stage_license_reward:write": 1,
+              "stage_default_license:read": 1,
+              "stage_default_license:write": 1,
+              "stage_difficulty_rule:read": 1,
+              "stage_difficulty_rule:write": 1
+            },
+            "log": "actual-trace-actual-cold.log",
+            "log_sha": "c7196aca2a3a56ae59cb7aeb7ade81482e2812df87ebc2aaf397fbd8af2372c0"
+          },
+          {
+            "side": "actual",
+            "state": "warm",
+            "reopened": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            },
+            "ms": 280.2012,
+            "main_thread_bytes": 5572672,
+            "sampled_peak_working_set_bytes": 91635712,
+            "sampled_peak_private_bytes": 141062144,
+            "changed": 0,
+            "observed_prepares": {
+              "gameplay_import_state:read": 1
+            },
+            "log": "actual-trace-actual-warm.log",
+            "log_sha": "2ffb11c9b9ff7fb29488e60770d9d265f0b2bb733a6b07ee0207a3d21d36c5ec"
           }
         ],
-        "scope": "Real original two matching ItemInfo rows, actual consumed-tab mapping and native capacity rows projected without reading or importing actual player accounts/inventories. Independent empty bag and two ordinary offline game actors. Not a real client or authenticated TCP test."
-      }
+        "rollback": [
+          {
+            "side": "actual",
+            "error_propagation": {
+              "exit": 0,
+              "sha": "273a977519130a517c1932dd3e575d094f64da2ca1e5926d10fb69efab6c3814"
+            },
+            "no_committed_partial_rows": true,
+            "successful_new_call": {
+              "ms": 1258.7768,
+              "main_thread_bytes": 43279408,
+              "sampled_peak_working_set_bytes": 135782400,
+              "sampled_peak_private_bytes": 183181312,
+              "changed": 605,
+              "observed_prepares": {},
+              "log": "actual-restored-actual.log",
+              "log_sha": "2c66810a8493e16223c995767f14ba2b8784ff6ab4d85a7e6f451e974e8cfa8a"
+            },
+            "final": {
+              "stage_difficulty_rule": [
+                1162,
+                "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+              ],
+              "quest_stage_license_reward": [
+                210,
+                "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+              ],
+              "stage_default_license": [
+                67,
+                "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+              ],
+              "gameplay_import_state": [
+                605,
+                "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+              ]
+            }
+          }
+        ],
+        "end": "2027-01-02T09:08:00.843050+00:00"
+      },
+      "scope": "Only the genuine stage license domain, not end-to-end startup. Same three paired authorized source and data inputs, same hash-checked and independently reopened ordered domain rows. Original path allowlist and full preflight/second digest on the actual parsed stream unchanged; one factory on one caller thread, new reader for every different document. Cold component faster in three pairs; warm median slightly slower, do not call it a warm improvement."
     },
-    "M14_M24_economy_disassembly_source_lookup": {
+    "G24_S36_market_version_boundary": {
       "complete": true,
       "selected": true,
-      "parent": "1f1bf74fc34914438ec26ef7282f6377cb644155",
+      "scope": "Do not copy or edit either source generation. The real registered comparison (original directory versus actual runtime) must refuse genuine mismatches before running Lua or creating a market input file. A separately unpacked original is only a provenance unit control, never a substitute for the actual server version. No claim of CPI, native execution or completed priced ledger here. No inputs/distributions downloaded.",
+      "server_ref": "13db07793871ff783fb81929a41cd3c4ee4dcc5c",
+      "client_ref": "f6b199037a37635ed9d08c2c639873cb013472a4",
+      "registered_6_formula_sha": {
+        "PriceTable.lua": {
+          "read_only_original": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
+          "separately_unpacked": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
+          "service_source": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
+          "registered_repo_sha256": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
+          "original_loose_same_physical_file": false,
+          "original_runtime_same_physical_file": false
+        },
+        "GetPrice.lua": {
+          "read_only_original": "8a8a2112066459713e86fc8fb6de4a2036c800da49b2358c08a2ec47c39ed961",
+          "separately_unpacked": "8a8a2112066459713e86fc8fb6de4a2036c800da49b2358c08a2ec47c39ed961",
+          "service_source": "b905c188a6a452c084316f48816bc7d90d022029e91abead68b010d9abbc3533",
+          "registered_repo_sha256": "b905c188a6a452c084316f48816bc7d90d022029e91abead68b010d9abbc3533",
+          "original_loose_same_physical_file": false,
+          "original_runtime_same_physical_file": false
+        },
+        "GetDisassembleFee.lua": {
+          "read_only_original": "b67c250440df07dd238c648784ade77e088469b140a371c2aa824782c93442b6",
+          "separately_unpacked": "b67c250440df07dd238c648784ade77e088469b140a371c2aa824782c93442b6",
+          "service_source": "b67c250440df07dd238c648784ade77e088469b140a371c2aa824782c93442b6",
+          "registered_repo_sha256": "b67c250440df07dd238c648784ade77e088469b140a371c2aa824782c93442b6",
+          "original_loose_same_physical_file": false,
+          "original_runtime_same_physical_file": false
+        },
+        "GetDisassembleOutputId.lua": {
+          "read_only_original": "0844cd4ea24c04a56c95b125e9a32c7a7f953a53d628209f0fba00d75ad840e9",
+          "separately_unpacked": "0844cd4ea24c04a56c95b125e9a32c7a7f953a53d628209f0fba00d75ad840e9",
+          "service_source": "328a58cf922b71e46ed7d5776c52afb339aeb8086be2a9460d49475f277b610a",
+          "registered_repo_sha256": "328a58cf922b71e46ed7d5776c52afb339aeb8086be2a9460d49475f277b610a",
+          "original_loose_same_physical_file": false,
+          "original_runtime_same_physical_file": false
+        },
+        "Enhance.lua": {
+          "read_only_original": "39f1574bec829718e9217e750c43ab4ba469cf7baaf6a1754c2b5d04cdb0a813",
+          "separately_unpacked": "39f1574bec829718e9217e750c43ab4ba469cf7baaf6a1754c2b5d04cdb0a813",
+          "service_source": "3184fade371b5d5c6f48a4f85076955d7a772553a871f9ce9fbee442cbd6a830",
+          "registered_repo_sha256": "3184fade371b5d5c6f48a4f85076955d7a772553a871f9ce9fbee442cbd6a830",
+          "original_loose_same_physical_file": false,
+          "original_runtime_same_physical_file": false
+        },
+        "HowMuchGold.lua": {
+          "read_only_original": "ce9b6e934e65f11189344717f84e1856d50d65660b25dac40faa90b07622bdd8",
+          "separately_unpacked": "ce9b6e934e65f11189344717f84e1856d50d65660b25dac40faa90b07622bdd8",
+          "service_source": "ce9b6e934e65f11189344717f84e1856d50d65660b25dac40faa90b07622bdd8",
+          "registered_repo_sha256": "ce9b6e934e65f11189344717f84e1856d50d65660b25dac40faa90b07622bdd8",
+          "original_loose_same_physical_file": false,
+          "original_runtime_same_physical_file": false
+        }
+      },
+      "different_names": [
+        "GetPrice.lua",
+        "GetDisassembleOutputId.lua",
+        "Enhance.lua"
+      ],
+      "complete_source_sources": 6,
+      "first_party_reader": "lupa.lua51",
+      "already_installed_in_this_CLI": false,
       "files": {
-        "tools/common/p20_economy_sources.py": "ef0b245e9c91393eb798fbe5108e104fa743724c421c266a7e7cf81078503ab2"
+        "kritika_zero": {
+          "tools/win22_market_inputs.py": "63fcfced2a512d81d7645b0e145b9cf9a96fbf85b80cdaa363abf17165b47f88"
+        },
+        "kritika123": {
+          "tools/common/p20_economy_sources.py": "cd53c78bcd7986fbf685b48b02d28bcc05c7dc365f3690e46e106039c89bab73"
+        }
       },
-      "real_static_db_sha256": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757",
-      "real_static_db_bytes": 916750336,
-      "scope": "Ordinary economy-sources provenance joins direct disassembly parent by physical row and exact original text + filename + top-level owner; no change to market/CPI model, game costs, roles or source database. Paired original CLI + component on same Win11 machine, not a whole G24 pass.",
-      "start": "2027-01-02T08:53:14.653529+00:00",
-      "runs": [
-        {
-          "side": "A",
-          "pair": 1,
-          "component_ms": 232.9568,
-          "full_cli_ms": 888.4238,
-          "cli": {
-            "ms": 888.4238,
-            "exit": 0,
-            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-            "output": "1-A.log"
-          }
-        },
+      "fixed_sha_evidence": [
         {
           "side": "B",
-          "pair": 1,
-          "component_ms": 17.183,
-          "full_cli_ms": 645.2711,
-          "cli": {
-            "ms": 645.2711,
-            "exit": 0,
-            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-            "output": "1-B.log"
-          }
+          "same_nonruntime_files": 6,
+          "different_real_runtime": [
+            "GetPrice.lua",
+            "GetDisassembleOutputId.lua",
+            "Enhance.lua"
+          ],
+          "distinct_file_missing_failed": true
         },
         {
-          "side": "B",
-          "pair": 2,
-          "component_ms": 15.8571,
-          "full_cli_ms": 662.2048,
-          "cli": {
-            "ms": 662.2048,
-            "exit": 0,
-            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-            "output": "2-B.log"
-          }
-        },
-        {
-          "side": "A",
-          "pair": 2,
-          "component_ms": 247.2605,
-          "full_cli_ms": 826.9243,
-          "cli": {
-            "ms": 826.9243,
-            "exit": 0,
-            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-            "output": "2-A.log"
-          }
-        },
-        {
-          "side": "A",
-          "pair": 3,
-          "component_ms": 247.4792,
-          "full_cli_ms": 827.3911,
-          "cli": {
-            "ms": 827.3911,
-            "exit": 0,
-            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-            "output": "3-A.log"
-          }
-        },
-        {
-          "side": "B",
-          "pair": 3,
-          "component_ms": 17.5459,
-          "full_cli_ms": 495.0174,
-          "cli": {
-            "ms": 495.0174,
-            "exit": 0,
-            "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-            "output": "3-B.log"
-          }
+          "side": "actual",
+          "same_nonruntime_files": 6,
+          "different_real_runtime": [
+            "GetPrice.lua",
+            "GetDisassembleOutputId.lua",
+            "Enhance.lua"
+          ],
+          "distinct_file_missing_failed": true
         }
       ],
-      "actual": [
+      "cli": [
         {
-          "ms": 505.3213,
-          "exit": 0,
-          "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
-          "output": "actual-from-checkout.log"
+          "side": "A",
+          "main_normal_result_sha": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+          "market_operator_exit": 1,
+          "market_operator_log_sha": "742b7289985f38f575020353fbf3318dc15b19fcd3a64c647fea3ecd92a979b3",
+          "market_builder_exit": 1,
+          "market_builder_log_sha": "2693d4183eb21f417f118a8243624acd259d2e73e99768227a1d7c25b4e25974",
+          "both_refused_no_output": true,
+          "before_hid_exact_three": true,
+          "exact_new_diagnostic": null
+        },
+        {
+          "side": "B",
+          "main_normal_result_sha": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+          "market_operator_exit": 1,
+          "market_operator_log_sha": "d267d0ca17c76cf92dd5588f1c4da9bb792d2f36d24a35f63abdec3d40e2abdc",
+          "market_builder_exit": 1,
+          "market_builder_log_sha": "8e862467e425541eb0e67e341d62b59a5e45cffd821a26b8cce85bf6879491a8",
+          "both_refused_no_output": true,
+          "before_hid_exact_three": false,
+          "exact_new_diagnostic": "Original baseline and runtime formula digests differ: GetPrice.lua, GetDisassembleOutputId.lua, Enhance.lua"
+        },
+        {
+          "side": "actual",
+          "main_normal_result_sha": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372",
+          "market_operator_exit": 1,
+          "market_operator_log_sha": "d267d0ca17c76cf92dd5588f1c4da9bb792d2f36d24a35f63abdec3d40e2abdc",
+          "market_builder_exit": 1,
+          "market_builder_log_sha": "8e862467e425541eb0e67e341d62b59a5e45cffd821a26b8cce85bf6879491a8",
+          "both_refused_no_output": true,
+          "before_hid_exact_three": false,
+          "exact_new_diagnostic": "Original baseline and runtime formula digests differ: GetPrice.lua, GetDisassembleOutputId.lua, Enhance.lua"
         }
       ],
-      "schema_sha256": {
-        "ItemDisassemblyInfo": "886435c3277870bab67935e39e2c028a7dfc7f96859a15a97ab7232fc554bb18",
-        "DisassemblyOutput": "9f411163dac0c894314c569942bccb0617482836bf877836906471ae73b3cfff"
-      },
-      "real_oracle": {
-        "outputs": 1597,
-        "exact_parent": 1597,
-        "exact_item": 1597,
-        "positive_range": 1597
-      },
-      "plans": {
-        "A": [
-          "SEARCH d USING INDEX idx_DisassemblyOutput_parent (_parent_table=?)",
-          "SCAN p LEFT-JOIN",
-          "CORRELATED SCALAR SUBQUERY 1",
-          "SEARCH i USING INDEX idx_ItemInfo_Id (Id=?)"
-        ],
-        "B": [
-          "SEARCH d USING INDEX idx_DisassemblyOutput_parent (_parent_table=?)",
-          "SEARCH p USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
-          "CORRELATED SCALAR SUBQUERY 1",
-          "SEARCH i USING INDEX idx_ItemInfo_Id (Id=?)"
-        ]
-      },
-      "mixed_source_crosscheck": {
-        "authored_child_rows": 204,
-        "expected_aggregate": {
-          "outputs": 216,
-          "exact_parent": 60,
-          "exact_item": 72,
-          "positive_range": 5
-        },
-        "cases": "same integer in two files; duplicate parents; nested rows; 64-bit limit; unnormalized zero, signs, decimals, spaces, nulls, wrong items/parents and mixed quantity ranges independently retained."
-      },
-      "medians": {
-        "component_ms": {
-          "A": 247.2605,
-          "B": 17.183
-        },
-        "full_cli_ms": {
-          "A": 827.3911,
-          "B": 645.2711
-        }
-      },
-      "wins": {
-        "component_ms": 3,
-        "full_cli_ms": 3
-      },
-      "eligible": true,
-      "end": "2027-01-02T08:53:24.267495+00:00"
+      "begin": "2027-01-02T09:09:27.081733+00:00",
+      "end": "2027-01-02T09:09:38.981590+00:00"
     },
-    "G24_scope": "Economy input relationship only: identical output; it does not establish 365/730-day CPI convergence or any live-player inflation. Other full-table scans and historical gates remain open.",
+    "G24_scope": "Three real registered source files differ from the actual runtime. Verify before pricing and before importing optional native Lua. No substitution, changing original formula files, writing a partial market input, claiming a full economy ledger, or treating two baseline copies as an independent runtime. Historical 365/730-day hard gate remains outstanding.",
     "M12_ten_authorized_actors_current": {
       "phase": "measuring",
       "completed_all": false,
@@ -924,9 +1092,10 @@
         {
           "side": "A",
           "pair": 1,
+          "stage": "default CLI plus ordinary first-party launcher endpoint; no heap flags overriden",
           "pid_started": "2027-01-02T08:39:23.144914+00:00",
           "normally_selected": 10,
-          "unique_ordinary_ten_witness": 10,
+          "unique_real_selected_witness": 10,
           "empty_331s": {
             "natural_seconds": 331.0,
             "observed_rounds": 34,
@@ -934,12 +1103,37 @@
             "last_180s_max_MiB": 232.640625,
             "all_steady_le_180_MiB": false
           },
-          "natural_ten_samples_so_far": 11,
-          "natural_ten_complete": false,
-          "final_GC_diagnostic_complete": false
+          "natural_ten_samples_so_far": 34,
+          "natural_ten": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 144.73046875,
+            "last_180s_max_MiB": 169.1953125,
+            "all_steady_le_180_MiB": true
+          },
+          "diagnostic_only": {
+            "retained_live_KiB_per_min": 0.9424325324583748,
+            "old_gen_slope_KiB_per_min": null
+          },
+          "persisted_roles_after_restart": 10,
+          "ended": "2027-01-02T09:06:23.713996+00:00"
+        },
+        {
+          "side": "B",
+          "pair": 1,
+          "stage": "default CLI plus ordinary first-party launcher endpoint; no heap flags overriden",
+          "pid_started": "2027-01-02T09:06:36.658178+00:00",
+          "normally_selected": 0,
+          "unique_real_selected_witness": null,
+          "empty_331s": null,
+          "natural_ten_samples_so_far": 0,
+          "natural_ten": null,
+          "diagnostic_only": null,
+          "persisted_roles_after_restart": null,
+          "ended": null
         }
       ],
-      "warning": "Frozen main+six genuine startup declarations vs the pinned unchanged earlier candidate, not later CP074; first A baseline observation cannot establish any leading/default-collector/ten-session gate."
+      "warning": "One baseline observation is not six-arm overall/ten-session pass. B is pinned CP069; no claim for CP075."
     },
     "M20_private_Edge_timing_after_M12": {
       "current_step": "waiting until ten-session natural RSS/retention study releases the machine",
@@ -947,25 +1141,25 @@
       "private_only": true,
       "unchanged_g54": true
     },
-    "formal_status": "IN_PROGRESS. Significant minigame production refactor physically validated; no new overall M01–M24 gate pass. No substituted benchmark, original client launch, unverified main, false full W07 or fabricated resource projection.",
+    "formal_status": "IN_PROGRESS, no new overall M01–M24 pass. Individual CPU/RSS/SQL and per-arm memory facts are not whole-game gates.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "7f76499baeb04a4c751509550f0db510172ddc89",
+          "sha": "13db07793871ff783fb81929a41cd3c4ee4dcc5c",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP073.bundle",
-          "bundle_sha256": "efc3fa9d5bcc56d15e164b36314971a2482ada24b65678021caf012a708be2b1",
-          "remote_readback_at": "2027-01-02T08:45:05.028868+00:00"
+          "bundle": "kritika_zero-CP074.bundle",
+          "bundle_sha256": "6b16bf59d07e9f0aa088b9bbea1e3ed21fab004bd2f813feaa906bc858b39fbf",
+          "remote_readback_at": "2027-01-02T08:57:52.134332+00:00"
         },
         "kritika123": {
-          "sha": "1f1bf74fc34914438ec26ef7282f6377cb644155",
+          "sha": "f6b199037a37635ed9d08c2c639873cb013472a4",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP073.bundle",
-          "bundle_sha256": "351d2715cb32a27212c0899fa00094d738ebc2be7361d06f23eeec5a27c7f119",
-          "remote_readback_at": "2027-01-02T08:44:42.422075+00:00"
+          "bundle": "kritika123-CP074.bundle",
+          "bundle_sha256": "6732d5564398bdcb3633fab128698ab1869a7a1ce3e2b7b1ad23c35552c79c49",
+          "remote_readback_at": "2027-01-02T08:57:59.813007+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP074\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP075\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -1041,17 +1235,17 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP073"
+      "last_fully_verified_parent_checkpoint": "CP074"
     }
   },
   "receipts": {
-    "checkpoints/CP073/kritika123-exact-status.json": {
+    "checkpoints/CP074/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "910ca43163a2d7e87c1f48f26a42b2c8931c963c43a99016ecffa817c45886d0"
+      "sha256": "b9402a6ce3f2978d3dc3f4cbb5cf6ffa88463abf6766435d9287cc2c273893e0"
     },
-    "checkpoints/CP073/kritika_zero-exact-status.json": {
-      "bytes": 1362,
-      "sha256": "d8d5a775c097ef45ffffa2f2d0e9ee1adee4fc8d9820126ea5e31a93e21011df"
+    "checkpoints/CP074/kritika_zero-exact-status.json": {
+      "bytes": 847,
+      "sha256": "8ecc43d954555707682065eed9e61c858b243886ec0b094cc782be8f5d44f26f"
     },
     "cp072-ten-session-endurance/preflight.json": {
       "bytes": 741,
@@ -1061,357 +1255,229 @@
       "bytes": 597,
       "sha256": "89e261961dc02f42993ac24eb9b398dfa0336685d493299d5303a4080b45ca1d"
     },
-    "cp074-economy-parent-lookup/1-A.log": {
+    "cp075-freeze-inputs.json": {
+      "bytes": 2131,
+      "sha256": "854c8c7fc38f7bca9c2fc275816a29a1eb3d5dc3853095e91f529a185795658d"
+    },
+    "cp075-market-source-diagnostics/A-market-builder.log": {
+      "bytes": 729,
+      "sha256": "2693d4183eb21f417f118a8243624acd259d2e73e99768227a1d7c25b4e25974"
+    },
+    "cp075-market-source-diagnostics/A-normal.log": {
       "bytes": 1023,
       "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp074-economy-parent-lookup/1-B.log": {
+    "cp075-market-source-diagnostics/A-user-operator.log": {
+      "bytes": 1265,
+      "sha256": "742b7289985f38f575020353fbf3318dc15b19fcd3a64c647fea3ecd92a979b3"
+    },
+    "cp075-market-source-diagnostics/B-market-builder.log": {
+      "bytes": 109,
+      "sha256": "8e862467e425541eb0e67e341d62b59a5e45cffd821a26b8cce85bf6879491a8"
+    },
+    "cp075-market-source-diagnostics/B-normal.log": {
       "bytes": 1023,
       "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp074-economy-parent-lookup/2-A.log": {
+    "cp075-market-source-diagnostics/B-user-operator.log": {
+      "bytes": 150,
+      "sha256": "d267d0ca17c76cf92dd5588f1c4da9bb792d2f36d24a35f63abdec3d40e2abdc"
+    },
+    "cp075-market-source-diagnostics/actual-market-builder.log": {
+      "bytes": 109,
+      "sha256": "8e862467e425541eb0e67e341d62b59a5e45cffd821a26b8cce85bf6879491a8"
+    },
+    "cp075-market-source-diagnostics/actual-normal.log": {
       "bytes": 1023,
       "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
     },
-    "cp074-economy-parent-lookup/2-B.log": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp075-market-source-diagnostics/actual-user-operator.log": {
+      "bytes": 150,
+      "sha256": "d267d0ca17c76cf92dd5588f1c4da9bb792d2f36d24a35f63abdec3d40e2abdc"
     },
-    "cp074-economy-parent-lookup/3-A.log": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp075-market-source-diagnostics/exercise.py": {
+      "bytes": 8651,
+      "sha256": "d5c6cdf38de0b06433aeb392a23655de5c84fe175308ff1048efb25fc4489925"
     },
-    "cp074-economy-parent-lookup/3-B.log": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp075-market-source-diagnostics/result.json": {
+      "bytes": 6742,
+      "sha256": "232bfdbedf9a1654fa029d45846ff16902df2d1aefaf3c6e9c7c06ffb100ba12"
     },
-    "cp074-economy-parent-lookup/actual-from-checkout.log": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp075-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "914779624ff674944f6e5111114c5dde27a138c66fef73bff24823c018e0567b"
     },
-    "cp074-economy-parent-lookup/exercise.py": {
-      "bytes": 7618,
-      "sha256": "5d585885d4bd44e58b3f6327be8991685586d995344cab5a7fa5395808dcbbd0"
+    "cp075-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "ca65f55b32377530ea6a03a8c3c6bdcd477b97e6dd6cbcc4a2ce86e11d8c3caf"
     },
-    "cp074-economy-parent-lookup/result.json": {
-      "bytes": 4311,
-      "sha256": "ac7a0cbc1c2ac854550350c1230fae91cb7aa6241c6293f8db211760b8b3253c"
+    "cp075-stage-importer/StageInputs.java": {
+      "bytes": 3216,
+      "sha256": "e38a3d00bc94b4db609e3eed1b8c552603d5dac02abdb10f4b9f9da1d46d5465"
     },
-    "cp074-economy-parent-lookup/warm-A.log": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp075-stage-importer/actual-1-actual-cold.log": {
+      "bytes": 318,
+      "sha256": "205c97007c6ec9790f0a772b841b9b3ec855e93af30532cad7698e3c2ffcbbab"
     },
-    "cp074-economy-parent-lookup/warm-B.log": {
-      "bytes": 1023,
-      "sha256": "0c0c072dd3be06e5d62a6fcc59595f5633c4a2da9ed5626cc494b6aaaad97372"
+    "cp075-stage-importer/actual-1-actual-warm.log": {
+      "bytes": 314,
+      "sha256": "d6ee23ac083e9f1a0a18f926895266ad5e9a7cb5e1ecb97d577e3444ca92b451"
     },
-    "cp074-freeze-inputs.json": {
-      "bytes": 1210,
-      "sha256": "0f66f7dd4e1a151f93f6e11c3d57478e2f3fa152a05f8fb11467dc46ac769f87"
+    "cp075-stage-importer/actual-build.log": {
+      "bytes": 114,
+      "sha256": "eb821799e755dfda81016ea3f35fa8c6292052562b745726d133335dc90dfff9"
     },
-    "cp074-minigame-domains/GameOwners.java": {
-      "bytes": 3268,
-      "sha256": "b71c416f4d300afb7944406e5c815f2cc54ab45d290ff5631670e4688f98e131"
-    },
-    "cp074-minigame-domains/OwnedRealTiles.java": {
-      "bytes": 3160,
-      "sha256": "067d74fda17c842f3ae8be7ae7cf6fadd62ab28efa4c2357067f205a80559151"
-    },
-    "cp074-minigame-domains/actual-exercise.json": {
-      "bytes": 13087,
-      "sha256": "4434dcbe84fc5b40459b68dbb66c597dd3d7b16eedf56b6f097f65b219ce0202"
-    },
-    "cp074-minigame-domains/actual-full-build.log": {
-      "bytes": 116,
-      "sha256": "78bf82a0110d9cda2a6676cfcfc95591a646cef5f6715a0f4256cbe0039d6d1f"
-    },
-    "cp074-minigame-domains/actual-real-tile-1-actual.log": {
-      "bytes": 326,
-      "sha256": "d41b25bed050dcfb244df38c19e591258e622aabf70616dd47c258aeeeabf871"
-    },
-    "cp074-minigame-domains/actual-real-tile-javac.log": {
+    "cp075-stage-importer/actual-javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp074-minigame-domains/actual-real-tiles.json": {
-      "bytes": 1408,
-      "sha256": "255f90d17ee33ae7f25503bd2c4b26a3b0fd359dc1d6f567715752da6910b7ff"
+    "cp075-stage-importer/actual-restored-actual.log": {
+      "bytes": 325,
+      "sha256": "2c66810a8493e16223c995767f14ba2b8784ff6ab4d85a7e6f451e974e8cfa8a"
     },
-    "cp074-minigame-domains/actual-run-1-actual-character-only.log": {
-      "bytes": 783,
-      "sha256": "0fcfa92bb4fe77cb53f9a91991728c10cd35eec7f7ede764b62370f871625ec9"
+    "cp075-stage-importer/actual-result.json": {
+      "bytes": 7158,
+      "sha256": "32c94d339d1c293a773f5b7593d33c1c3488cefb88ffdf5707859e3be1bd530c"
     },
-    "cp074-minigame-domains/actual-run-1-actual-real-scheduler.log": {
-      "bytes": 2745,
-      "sha256": "7ae789f3adddb8ad1e13652ad6dab5a2281b49675b4a57ab2be56b22d0eb1156"
+    "cp075-stage-importer/actual-rollback-actual.log": {
+      "bytes": 173,
+      "sha256": "273a977519130a517c1932dd3e575d094f64da2ca1e5926d10fb69efab6c3814"
     },
-    "cp074-minigame-domains/actual-run-1-actual-shared-accounts.log": {
-      "bytes": 2523,
-      "sha256": "ac2028418f56339993d17d7c77e323d8fdbc713f148cda7291832e6ba62c0ad9"
+    "cp075-stage-importer/actual-trace-actual-cold.log": {
+      "bytes": 616,
+      "sha256": "c7196aca2a3a56ae59cb7aeb7ade81482e2812df87ebc2aaf397fbd8af2372c0"
     },
-    "cp074-minigame-domains/actual-run-javac.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "cp075-stage-importer/actual-trace-actual-warm.log": {
+      "bytes": 353,
+      "sha256": "2ffb11c9b9ff7fb29488e60770d9d265f0b2bb733a6b07ee0207a3d21d36c5ec"
     },
-    "cp074-minigame-domains/actual-run-public-ABI-actual.log": {
-      "bytes": 13422,
-      "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd"
+    "cp075-stage-importer/adopt.py": {
+      "bytes": 2112,
+      "sha256": "801fd510ce9d79874446434a0be7aa2adabf1f28fdd3f34b369f14ccf719d90b"
     },
-    "cp074-minigame-domains/actual-run-schema-actual-empty.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "cp075-stage-importer/build.json": {
+      "bytes": 1009,
+      "sha256": "957ff5bc18865f7d8924d48cdda0cbdd1ce1fd51156bb99e30b71d142863d407"
     },
-    "cp074-minigame-domains/actual-run-schema-actual-legacy.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/actual-run-schema-actual-mixed-case.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/actual-run-schema-actual-partial.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/adopt.py": {
-      "bytes": 2863,
-      "sha256": "1a8c0f1caf31ab5bc2b8f8a03cd6a950d896291c7acd2860b47970739832f391"
-    },
-    "cp074-minigame-domains/build.json": {
-      "bytes": 2448,
-      "sha256": "9f4aaa76bd51afc87f8a157cf6bcdc95dcd366c1c62307d1fdbb315bc248611e"
-    },
-    "cp074-minigame-domains/build.py": {
+    "cp075-stage-importer/build.py": {
       "bytes": 2411,
       "sha256": "f381735a3d2716ff26a499b2d4ca66c8031a4401f3563ba3ebfe9749d3fcd8fb"
     },
-    "cp074-minigame-domains/decision.json": {
-      "bytes": 10919,
-      "sha256": "df5f96b2c0c7e0a298b374c9453cdfa3cc50050b37ad733784d70bc85b3a6928"
+    "cp075-stage-importer/decision.json": {
+      "bytes": 1856,
+      "sha256": "19ffef8dcd3c641a0b57fbd7df9d3c7b9662e82b3ce43e57b42010a44b2fdf21"
     },
-    "cp074-minigame-domains/exercise-driver2.log": {
-      "bytes": 1146,
-      "sha256": "51ecc069b78fe85e235af795658e0cc35f452341c9f291a3b308c12042a26a92"
+    "cp075-stage-importer/exercise.py": {
+      "bytes": 8712,
+      "sha256": "149ced7c918a13facc6e5ae4a62b0b577bb29e24726a3b16afa1869df1bca151"
     },
-    "cp074-minigame-domains/exercise-driver3.log": {
-      "bytes": 863,
-      "sha256": "74b0bebbc8b7e2adc2e23513dd8b41dc798685c58753a68cb41aaef2a28e8d2f"
+    "cp075-stage-importer/normal-build.log": {
+      "bytes": 149,
+      "sha256": "15371f2957e752402069f1bedd417991977b6ac3d1801607e67dc270e6eb5425"
     },
-    "cp074-minigame-domains/exercise-driver4.log": {
+    "cp075-stage-importer/prepare.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp074-minigame-domains/exercise.py": {
-      "bytes": 7314,
-      "sha256": "ec191d19a43e312037a6b45c061bdaea3837916dd848ed64c96debe0daf3be02"
+    "cp075-stage-importer/prepare.py": {
+      "bytes": 6038,
+      "sha256": "bdcd41fe9e3bc905ad004cbe60e1c71c74accf312d5255b3ca4666a70194b56c"
     },
-    "cp074-minigame-domains/members.tsv": {
-      "bytes": 28865,
-      "sha256": "cfcc5a71f5afafb5733dbae48dcca9529e5503ad36d2054119bbb4c03b82c919"
+    "cp075-stage-importer/private-1-A-cold.log": {
+      "bytes": 314,
+      "sha256": "1e8e364e3a236b63ef59828a9bca0982ec0dca6e849592e1e2b72b31251d48c6"
     },
-    "cp074-minigame-domains/normal-build.log": {
-      "bytes": 151,
-      "sha256": "ec8fe9003871d202d37089a675e7d54224e6cb2a01d2fd91719ca33a06502a5c"
+    "cp075-stage-importer/private-1-A-warm.log": {
+      "bytes": 310,
+      "sha256": "92a072ec46b7b5f738a27f3099b0a37621651577b2f9db55407d994dc1642f5b"
     },
-    "cp074-minigame-domains/prepare-attempt1.log": {
-      "bytes": 175,
-      "sha256": "bfa3a189eb1587bdff4933e70b05a203a8909f75fa8a50e05c97f59826c251b3"
+    "cp075-stage-importer/private-1-B-cold.log": {
+      "bytes": 314,
+      "sha256": "89b782b07d7b27f347e6f59e12d5cd23f437542ffa5a9d42e60a1567b5394bbe"
     },
-    "cp074-minigame-domains/prepare-revised.log": {
-      "bytes": 309,
-      "sha256": "34885d2057436cee4958a05a988dd5cd4f116588445ac06d38bd94c84dc58a6d"
+    "cp075-stage-importer/private-1-B-warm.log": {
+      "bytes": 310,
+      "sha256": "1ae689d7bb9ecb971f078c07fc1875574b8750e11836b8e89031afb50471e6f8"
     },
-    "cp074-minigame-domains/prepare-revised2.log": {
-      "bytes": 175,
-      "sha256": "21d62e599eea6a57259f74077ae9ba16f24049317650dac1e22398b4ac631244"
+    "cp075-stage-importer/private-2-A-cold.log": {
+      "bytes": 314,
+      "sha256": "2f4dd8de34287870801c7925900d7120cae791f5e99a3e4d858c85b58d7e88f8"
     },
-    "cp074-minigame-domains/prepare.py": {
-      "bytes": 7477,
-      "sha256": "8555def410ad77c07c246a60aba578086a9a76b3a73c9f5cd1cffe102d2e5e72"
+    "cp075-stage-importer/private-2-A-warm.log": {
+      "bytes": 310,
+      "sha256": "16447424193c6454e38a19006bdc5ec1a8c751f841a3cc1ab13a2add0f8afae7"
     },
-    "cp074-minigame-domains/private-exercise-javac.log": {
-      "bytes": 1375,
-      "sha256": "b60deb95017a5b5dbb4f744175b3993241deead662ea0a6d1622e98a4e45d61b"
+    "cp075-stage-importer/private-2-B-cold.log": {
+      "bytes": 314,
+      "sha256": "36bf42d8df19ddf4a53e0d0fc151c68a61b389f54007c6dc33ef312a06da8d95"
     },
-    "cp074-minigame-domains/private-exercise.json": {
-      "bytes": 58712,
-      "sha256": "712824f780bce7a9ce85b2424a113b25db365f43a0eeac83ca7bea18530a6511"
+    "cp075-stage-importer/private-2-B-warm.log": {
+      "bytes": 310,
+      "sha256": "ab94a5949e7a461b19a636a47a7afc8b946812f979661e980867145599bac0a4"
     },
-    "cp074-minigame-domains/private-javac.log": {
+    "cp075-stage-importer/private-3-A-cold.log": {
+      "bytes": 314,
+      "sha256": "104974d1c3f2d2d07c6a5a4e113153b0d48467c0e15e63cf4ee9527d0ab79acb"
+    },
+    "cp075-stage-importer/private-3-A-warm.log": {
+      "bytes": 310,
+      "sha256": "37ba633aa37722f4ab95d941855235628c2437428edf2fa436fdebd8b46d3e1b"
+    },
+    "cp075-stage-importer/private-3-B-cold.log": {
+      "bytes": 314,
+      "sha256": "88586029702611ba7e6605f63b146b2c44ab1a30136088abeddf46aea2bafabb"
+    },
+    "cp075-stage-importer/private-3-B-warm.log": {
+      "bytes": 310,
+      "sha256": "cd9cdb8d29b796fb86459316c38697eadda63ead9882d57fb88e5a9c9aec7633"
+    },
+    "cp075-stage-importer/private-javac.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp074-minigame-domains/private-real-tile-1-A.log": {
-      "bytes": 322,
-      "sha256": "35fddd51b12dad1166a790a294f373be50ddc407102df03aa241e409bf00d913"
+    "cp075-stage-importer/private-restored-A.log": {
+      "bytes": 321,
+      "sha256": "f8631404e74ba7a14a350b36bd8c6a0e98f97b03d814da86a22489779087628c"
     },
-    "cp074-minigame-domains/private-real-tile-1-B.log": {
-      "bytes": 322,
-      "sha256": "5044063b394de9f5aebcc47f274b0a05d881bcb0aba2c0e559094692853a08e4"
+    "cp075-stage-importer/private-restored-B.log": {
+      "bytes": 321,
+      "sha256": "1b24e32453bc11a9a4032d307d93788b337baa6072421e1e9772d709d4774bae"
     },
-    "cp074-minigame-domains/private-real-tile-2-A.log": {
-      "bytes": 322,
-      "sha256": "dd9a42ceb64f33d8d27539b48bcf683ae63394aefe6f205f95b85cf882449e59"
+    "cp075-stage-importer/private-result.json": {
+      "bytes": 21812,
+      "sha256": "84f9349882535a4f07f1beb78ce07de4f4e2473418a071d18d7394cada0b0499"
     },
-    "cp074-minigame-domains/private-real-tile-2-B.log": {
-      "bytes": 322,
-      "sha256": "428124e075b0c11383d0898d25853aea92ed9b6d4e1c7764068eaf0cf63b7829"
+    "cp075-stage-importer/private-rollback-A.log": {
+      "bytes": 169,
+      "sha256": "5350ba4a7d14b712f4fc98d0b763c9c45931926b47477ec9b8a7ae5528b9cb71"
     },
-    "cp074-minigame-domains/private-real-tile-3-A.log": {
-      "bytes": 322,
-      "sha256": "f86631d495483e7b0994cec58e46b138c25576cd4f359a289ab8e890538a8346"
+    "cp075-stage-importer/private-rollback-B.log": {
+      "bytes": 169,
+      "sha256": "5cbd6f411bcc6df51a78431cfd2247deaadd3c5d9384c5054a11a7d475d75c4b"
     },
-    "cp074-minigame-domains/private-real-tile-3-B.log": {
-      "bytes": 322,
-      "sha256": "8e03340fb1f4395d0b59bcdcfc697777c07844987b38c12857457ff2417a6159"
+    "cp075-stage-importer/private-trace-A-cold.log": {
+      "bytes": 624,
+      "sha256": "a43fc24c34172dc4822592df5d5864fdf0bd3f01d5d593ec567cdd14c68b8082"
     },
-    "cp074-minigame-domains/private-real-tile-javac.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "cp075-stage-importer/private-trace-A-warm.log": {
+      "bytes": 385,
+      "sha256": "253854947097eb21a6cb105895b4e1b1d54daa0acb5c4b93728669bab98d2617"
     },
-    "cp074-minigame-domains/private-real-tiles.json": {
-      "bytes": 4849,
-      "sha256": "a5cfff45ac1730dd294f17ac3b05c752481a1cd86e95aa6070a186d799295006"
+    "cp075-stage-importer/private-trace-B-cold.log": {
+      "bytes": 612,
+      "sha256": "5f67859edeea6de601ef41f24b4eb916fa6030b8cc01768afb8bec7875a7775f"
     },
-    "cp074-minigame-domains/private-run-1-A-character-only.log": {
-      "bytes": 779,
-      "sha256": "98446da7de8452875b7d0c8c1769395bb4cb1da95f9798cf2d1336917662fe23"
+    "cp075-stage-importer/private-trace-B-warm.log": {
+      "bytes": 349,
+      "sha256": "97ef240419b835077cbf9b4ec39415587cfe3a4b5ea89312a8fc1aaf2b215a6d"
     },
-    "cp074-minigame-domains/private-run-1-A-real-scheduler.log": {
-      "bytes": 2742,
-      "sha256": "412c558c7c24852a4aca01f0c4c99dc6ee6bd4487447e61fb5b5d1ba6f68e81d"
+    "cp075-stage-importer/production-plan.json": {
+      "bytes": 1328,
+      "sha256": "7ad176c36ec4839b4c7aaf2eeee154cfc18340d9cc63a4f0efd5b216113cd47f"
     },
-    "cp074-minigame-domains/private-run-1-A-shared-accounts.log": {
-      "bytes": 2519,
-      "sha256": "b36a3f05dcd5cc093d540ff64ad87df8a7093254b2fef9a0f5b2c359fbca6701"
-    },
-    "cp074-minigame-domains/private-run-1-B-character-only.log": {
-      "bytes": 779,
-      "sha256": "2b29a3e9aabb13193911d1db44e1f3fabcbebf0807e5a099a8f4be6225ff3211"
-    },
-    "cp074-minigame-domains/private-run-1-B-real-scheduler.log": {
-      "bytes": 2741,
-      "sha256": "060800de00faf768a298158f98fcf0bd5538a16c95ea22c4c822d3ec675b2057"
-    },
-    "cp074-minigame-domains/private-run-1-B-shared-accounts.log": {
-      "bytes": 2519,
-      "sha256": "9a3c7c6ee454f96ff9cbaa76528b917c9927edf3dc7363c5bb13edf96ecaebcd"
-    },
-    "cp074-minigame-domains/private-run-2-A-character-only.log": {
-      "bytes": 779,
-      "sha256": "65235f7cda681b233864766bb45ddb604de524099f3a035b1183798d46bf073d"
-    },
-    "cp074-minigame-domains/private-run-2-A-real-scheduler.log": {
-      "bytes": 2742,
-      "sha256": "43911bf16d08f116aed1c5ec564ff4817c33abff041e954a69b26d5e55100c53"
-    },
-    "cp074-minigame-domains/private-run-2-A-shared-accounts.log": {
-      "bytes": 2519,
-      "sha256": "d7c7667237757dfe09e3157d11387f223129540007d69d477c7a4f478d214f76"
-    },
-    "cp074-minigame-domains/private-run-2-B-character-only.log": {
-      "bytes": 779,
-      "sha256": "4887b9e2cad4a0f36a6d91cbce670efdc532a59513ef91c848cf97c0dcc32759"
-    },
-    "cp074-minigame-domains/private-run-2-B-real-scheduler.log": {
-      "bytes": 2741,
-      "sha256": "df9d48a482129179ff91e9603a3553775453d6ee655f99cd682e1e9094126611"
-    },
-    "cp074-minigame-domains/private-run-2-B-shared-accounts.log": {
-      "bytes": 2519,
-      "sha256": "70f996c33d91d8f0e38a2754ec9a62b261dcdfdfd5ffb941185cf368ea1881a6"
-    },
-    "cp074-minigame-domains/private-run-3-A-character-only.log": {
-      "bytes": 779,
-      "sha256": "bacf7a5a4b0c621dce9fed3b02c80d256f4fcb2f4e553236a9664b7bccde731e"
-    },
-    "cp074-minigame-domains/private-run-3-A-real-scheduler.log": {
-      "bytes": 2741,
-      "sha256": "9393291ded633554cac83f739905e247758cbe3b03f98b215bd56684dda8db4d"
-    },
-    "cp074-minigame-domains/private-run-3-A-shared-accounts.log": {
-      "bytes": 2519,
-      "sha256": "c2f5eb5d46e8f4edf7631a517cdd379db09c436ed4de5764f416da0f2503cb77"
-    },
-    "cp074-minigame-domains/private-run-3-B-character-only.log": {
-      "bytes": 779,
-      "sha256": "f1c6185bdacef3910b0528452f6b0ed02797e62628d7350babef9bedcb7a0e65"
-    },
-    "cp074-minigame-domains/private-run-3-B-real-scheduler.log": {
-      "bytes": 2741,
-      "sha256": "27d02de5c8934ed5023709a143dcbfe11a89e2ddf05391e53761413d9641a657"
-    },
-    "cp074-minigame-domains/private-run-3-B-shared-accounts.log": {
-      "bytes": 2519,
-      "sha256": "b9473a4e18b57e3de555bb04a977e11b31590a2c1e567b35c23744715f312b5b"
-    },
-    "cp074-minigame-domains/private-run-javac.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-public-ABI-A.log": {
-      "bytes": 13422,
-      "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd"
-    },
-    "cp074-minigame-domains/private-run-public-ABI-B.log": {
-      "bytes": 13422,
-      "sha256": "612aef46a8eef64fc509f996dc8c1ba2b7bd460b5c309144694a5f3697221dbd"
-    },
-    "cp074-minigame-domains/private-run-schema-A-empty.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-A-legacy.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-A-mixed-case.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-A-partial.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-B-empty.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-B-legacy.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-B-mixed-case.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/private-run-schema-B-partial.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/production-plan.json": {
-      "bytes": 10088,
-      "sha256": "1a1fa52cd65974df47077d5cefaab68e9dbb73143893b358f35359de1f48938d"
-    },
-    "cp074-minigame-domains/real-tiles.py": {
-      "bytes": 4055,
-      "sha256": "33d650bc62baec9c80d50fc7922b53727558aaf4428367849e370f6071a86d76"
-    },
-    "cp074-minigame-domains/symbols.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-minigame-domains/tile-driver1.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp074-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "110856da638f296a31c8b59a1f03c558c5bcdc11244e0f53597f86e928553396"
-    },
-    "cp074-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "847d1ad3b52fa0d87f25855fcc17bc49ebae3670893f754b4c3635bb814ebcfa"
+    "cp075-stage-importer/source-witness.json": {
+      "bytes": 135150,
+      "sha256": "3e3ff6507b4d89d52708010a51604d5312f318c9875366d9ef1824cc32c3fba1"
     }
   }
 }

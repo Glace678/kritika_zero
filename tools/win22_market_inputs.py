@@ -29,13 +29,19 @@ def unique(values, label):
     return vals.pop()
 
 
+def matching_formula_hashes(formula, comparison):
+    hashes = {name: digest(formula / name) for name in SCRIPT_NAMES}
+    different = [name for name, stamp in hashes.items() if digest(comparison / name) != stamp]
+    if different:
+        raise ValueError("Original baseline and runtime formula digests differ: " + ", ".join(different))
+    return hashes
+
+
 def run_quotes(formula, comparison, gear):
-    # Reuse the repository's accepted Lua 5.1 reader; original chunks receive its pure namespace.
+    # Refuse differing versions before depending on a Lua interpreter or sampling a price.
+    hashes = matching_formula_hashes(formula, comparison)
     from lupa.lua51 import LuaRuntime
 
-    hashes = {name: digest(formula / name) for name in SCRIPT_NAMES}
-    if any(digest(comparison / name) != value for name, value in hashes.items()):
-        raise ValueError("Original baseline and runtime formula digests differ")
     lines = [
         f"{name}\t{level}\t{grade}\t{0.8712 if level == 70 else 0.05}"
         for level, target, grade, name, count in gear
@@ -272,7 +278,10 @@ if __name__ == "__main__":
     for key in ("database", "resource", "compare-resource", "output"):
         p.add_argument("--" + key, required=True, type=Path)
     a = p.parse_args()
-    result = build(a.database, a.resource, a.compare_resource)
+    try:
+        result = build(a.database, a.resource, a.compare_resource)
+    except (OSError, ValueError) as failure:
+        p.exit(1, f"{failure}\n")
     with a.output.open("x", encoding="utf8") as out:
         json.dump(result, out, ensure_ascii=False, indent=2)
     print(

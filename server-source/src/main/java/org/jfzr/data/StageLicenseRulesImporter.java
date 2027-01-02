@@ -75,7 +75,11 @@ public final class StageLicenseRulesImporter {
     return sources;
   }
 
-  private record Input(Source owner, Path path, String stamp) {}
+  record Input(Source owner, Path path, String stamp) {
+    String key() {
+      return IMPORT_VERSION + ":" + owner.relative;
+    }
+  }
 
   private static Map<String, String> previousStamps(Connection connection) throws Exception {
     var prior = new java.util.HashMap<String, String>();
@@ -95,29 +99,27 @@ public final class StageLicenseRulesImporter {
     var sources = sourcesFor(connection, root);
     var prior = previousStamps(connection);
     var inputs = checkedInputs(root, sources.values());
-    String sql = "INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?) "
-        + "ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp";
-    int changed = 0;
-    var importer = new StampReader();
-    try (var update = connection.prepareStatement(sql);
-        var verify = connection.prepareStatement(
-            "SELECT stamp FROM gameplay_import_state WHERE source=?")) {
-      for (Input input : inputs) {
-        String key = IMPORT_VERSION + ":" + input.owner().relative;
-        if (input.stamp().equals(prior.get(key))) {
-          continue;
-        }
-        // A restore can replace a source after the parallel preflight. Stamp the stream we parse.
-        String imported = importer.importFile(connection, input);
-        update.setString(1, key);
-        update.setString(2, imported);
-        if (update.executeUpdate() != 1 || !receiptMatches(verify, key, imported)) {
-          throw new java.sql.SQLException("No import receipt stored for " + input.owner().relative);
-        }
-        changed++;
+    List<Input> changed = new ArrayList<>();
+    for (Input input : inputs) {
+      if (!input.stamp().equals(prior.get(input.key()))) {
+        changed.add(input);
       }
     }
-    return changed;
+    if (changed.isEmpty()) {
+      return 0;
+    }
+    StageLicenseDocument.importAll(connection, changed);
+    return changed.size();
+  }
+
+  static void storeStamp(java.sql.PreparedStatement update, java.sql.PreparedStatement verify,
+      Input input, String imported) throws java.sql.SQLException {
+    String key = input.key();
+    update.setString(1, key);
+    update.setString(2, imported);
+    if (update.executeUpdate() != 1 || !receiptMatches(verify, key, imported)) {
+      throw new java.sql.SQLException("No import receipt stored for " + input.owner().relative);
+    }
   }
 
   private static boolean receiptMatches(java.sql.PreparedStatement query, String key, String stamp)
@@ -205,7 +207,7 @@ public final class StageLicenseRulesImporter {
   }
 
   /** Each worker reads all file bytes using its own digest and bounded buffer. */
-  private static final class StampReader {
+  static final class StampReader {
     private final byte[] buffer = new byte[65536];
     private final MessageDigest messageDigest;
 
@@ -251,10 +253,10 @@ public final class StageLicenseRulesImporter {
       return new Input(source, sourcePath, finish(sourcePath));
     }
 
-    String importFile(Connection connection, Input input) throws Exception {
+    String importFile(StageLicenseDocument parser, Input input) throws Exception {
       begin(input.owner());
       try (var document = new java.security.DigestInputStream(Files.newInputStream(input.path()), messageDigest)) {
-        StageLicenseDocument.importStream(connection, document, input.owner());
+        parser.importStream(document, input.owner());
       }
       return finish(input.path());
     }
