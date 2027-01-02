@@ -11,7 +11,11 @@ import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
+import org.jfzr.feature.replay.ReplayBlockDecoder;
 
 public final class L034ReplayArchiveIsolationTest {
   private L034ReplayArchiveIsolationTest() {}
@@ -26,6 +30,7 @@ public final class L034ReplayArchiveIsolationTest {
       testDirectoryQuotaAndLruEviction(root, fastZstd);
       testTrailerIncludedInArchiveLimit(root);
       testSealFailureCleanupWithoutTryWithResources(root, fastZstd);
+      testConcurrentSealNoOverwrite(root, fastZstd);
       System.out.println("L034_REPLAY_ARCHIVE_ISOLATION_OK");
     } finally {
       deleteTree(root);
@@ -34,7 +39,16 @@ public final class L034ReplayArchiveIsolationTest {
 
   private static Path writeFastZstd(Path root) throws IOException {
     Path script = root.resolve("fast-zstd.sh");
-    Files.writeString(script, "#!/bin/sh\nprintf 'ZSTD_PAYLOAD_BLOCK_0123456789'\n", StandardCharsets.UTF_8);
+    String body =
+        "#!/bin/sh\n"
+            + "for arg in \"$@\"; do\n"
+            + "  if [ \"$arg\" = \"-d\" ]; then\n"
+            + "    exec tail -c +5 \"$5\"\n"
+            + "  fi\n"
+            + "done\n"
+            + "printf '\\050\\265\\057\\375'\n"
+            + "exec cat \"$6\"\n";
+    Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
     return script;
   }
@@ -43,16 +57,19 @@ public final class L034ReplayArchiveIsolationTest {
       throws IOException {
     Path counter = root.resolve(name + ".count");
     Path script = root.resolve(name + ".sh");
+    int firstTail = firstSize - 4;
+    int lastTail = lastSize - 4;
     String body =
         "#!/bin/sh\n"
             + "c=0\n"
             + "if [ -f \"" + counter + "\" ]; then c=$(cat \"" + counter + "\"); fi\n"
             + "c=$((c + 1))\n"
             + "printf '%s' \"$c\" > \"" + counter + "\"\n"
+            + "printf '\\050\\265\\057\\375'\n"
             + "if [ \"$c\" -le " + firstBlocks + " ]; then\n"
-            + "  head -c " + firstSize + " /dev/zero\n"
+            + "  head -c " + firstTail + " /dev/zero\n"
             + "else\n"
-            + "  head -c " + lastSize + " /dev/zero\n"
+            + "  head -c " + lastTail + " /dev/zero\n"
             + "fi\n";
     Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -348,6 +365,122 @@ public final class L034ReplayArchiveIsolationTest {
     assertTrue(
         countTempRecordDirs(archiveDir) == 0,
         "TOCTOU seal failure without try-with-resources must leave zero .p18-record-* dirs");
+  }
+
+  private static void testConcurrentSealNoOverwrite(Path root, Path fastZstd) throws Exception {
+    Path inRootDir = Files.createDirectory(root.resolve("concurrent-in-root"));
+    Path standaloneDir = Files.createDirectory(root.resolve("concurrent-standalone"));
+    int rounds = 200;
+    for (int i = 0; i < rounds; i++) {
+      runConcurrentSealRound(inRootDir, "race_in_root_" + i, fastZstd, true, i);
+      runConcurrentSealRound(standaloneDir, "race_standalone_" + i, fastZstd, false, i);
+    }
+    assertTrue(
+        countTempRecordDirs(inRootDir) == 0,
+        "in-root concurrent seal must leave zero .p18-record-* dirs");
+    assertTrue(
+        countTempRecordDirs(standaloneDir) == 0,
+        "standalone concurrent seal must leave zero .p18-record-* dirs");
+    expectIoException(
+        "serial duplicate openInRoot must still fail",
+        () -> MatchReplayArchiveService.openInRoot(
+            inRootDir, "race_in_root_0", fastZstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, 20, 1));
+    expectIoException(
+        "serial duplicate standalone ctor must still fail",
+        () -> new MatchReplayArchiveService(
+            standaloneDir.resolve("race_standalone_0.kd2"),
+            fastZstd,
+            MatchReplayArchiveService.Source.AUTHORIZED_MATCH,
+            20,
+            1));
+  }
+
+  private static void runConcurrentSealRound(
+      Path archiveDir, String replayId, Path fastZstd, boolean inRoot, int round) throws Exception {
+    int markerA = round * 10 + 1;
+    int markerB = round * 10 + 2;
+    MatchReplayArchiveService svcA = openArchiveForRace(archiveDir, replayId, fastZstd, inRoot);
+    MatchReplayArchiveService svcB = openArchiveForRace(archiveDir, replayId, fastZstd, inRoot);
+    svcA.append(markerSample(markerA));
+    svcB.append(markerSample(markerB));
+
+    CyclicBarrier barrier = new CyclicBarrier(2);
+    AtomicInteger successCount = new AtomicInteger();
+    AtomicInteger ioFailureCount = new AtomicInteger();
+    AtomicInteger winnerMarker = new AtomicInteger(-1);
+    AtomicReference<Path> publishedRef = new AtomicReference<>();
+    AtomicReference<Throwable> unexpected = new AtomicReference<>();
+
+    Thread tA = startSealThread(svcA, markerA, barrier, successCount, ioFailureCount, winnerMarker, publishedRef, unexpected);
+    Thread tB = startSealThread(svcB, markerB, barrier, successCount, ioFailureCount, winnerMarker, publishedRef, unexpected);
+    tA.join(10_000L);
+    tB.join(10_000L);
+
+    assertTrue(!tA.isAlive() && !tB.isAlive(), "concurrent seal threads must finish");
+    assertTrue(unexpected.get() == null, "unexpected error in concurrent seal: " + unexpected.get());
+    assertTrue(successCount.get() == 1, "exactly one concurrent seal must succeed");
+    assertTrue(ioFailureCount.get() == 1, "exactly one concurrent seal must fail with IOException");
+    Path published = publishedRef.get();
+    assertTrue(published != null && Files.isRegularFile(published, LinkOption.NOFOLLOW_LINKS), "published file missing");
+    ReplayBlockDecoder.DecodedReplay decoded = ReplayBlockDecoder.decode(published, fastZstd);
+    assertTrue(decoded.frames().length == 1, "decoded replay must contain 1 frame");
+    assertTrue(
+        decoded.frames()[0][0][0] == winnerMarker.get(),
+        "published content must match the unique winning thread");
+    assertTrue(countTempRecordDirs(archiveDir) == 0, "no temp dir leak after concurrent seal round");
+  }
+
+  private static MatchReplayArchiveService openArchiveForRace(
+      Path archiveDir, String replayId, Path fastZstd, boolean inRoot) throws IOException {
+    if (inRoot) {
+      return MatchReplayArchiveService.openInRoot(
+          archiveDir, replayId, fastZstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, 20, 1);
+    }
+    return new MatchReplayArchiveService(
+        archiveDir.resolve(replayId + ".kd2"),
+        fastZstd,
+        MatchReplayArchiveService.Source.AUTHORIZED_MATCH,
+        20,
+        1);
+  }
+
+  private static int[][] markerSample(int marker) {
+    int[][] sample = new int[1][11];
+    sample[0][0] = marker;
+    return sample;
+  }
+
+  private static Thread startSealThread(
+      MatchReplayArchiveService svc,
+      int marker,
+      CyclicBarrier barrier,
+      AtomicInteger successCount,
+      AtomicInteger ioFailureCount,
+      AtomicInteger winnerMarker,
+      AtomicReference<Path> publishedRef,
+      AtomicReference<Throwable> unexpected) {
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                barrier.await();
+                Path published = svc.seal();
+                successCount.incrementAndGet();
+                winnerMarker.set(marker);
+                publishedRef.set(published);
+              } catch (IOException expected) {
+                if (expected.getMessage() == null
+                    || !expected.getMessage().contains("new replay target required")) {
+                  unexpected.compareAndSet(null, expected);
+                } else {
+                  ioFailureCount.incrementAndGet();
+                }
+              } catch (Throwable err) {
+                unexpected.compareAndSet(null, err);
+              }
+            });
+    thread.start();
+    return thread;
   }
 
   private static long totalKd2Bytes(Path dir) throws IOException {
