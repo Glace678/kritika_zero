@@ -124,7 +124,9 @@ public final class PhaseDProgressionRegression {
     var emptyWire = NativeItemCodec.basic(1234, 9999L, 1, "RARE", 100f, 100f, Map.of(), 0L, 0L);
     var emptyDecoded = NativeItemCodec.decode(NativeItemCodec.encode(emptyWire));
     check(((List<?>) emptyDecoded.values().get("Enchants")).isEmpty(), "empty enchants preserved");
-    var liveWire = NativeItemCodec.basic(1234, 5001L, 1, "RARE", 100f, 100f, Map.of("Atk", 10f), 0L, 0L);
+    var liveWire = NativeItemCodec.basic(
+        1234, 5001L, 1, "RARE", 100f, 100f, Map.of("Atk", 10f), 0L, 0L,
+        EnchantService.loadWireEnchantsBySerial(1L, 5001L));
     byte[] bytes = NativeItemCodec.encode(liveWire);
     var decoded = NativeItemCodec.decode(bytes);
     List<?> enchants = (List<?>) decoded.values().get("Enchants");

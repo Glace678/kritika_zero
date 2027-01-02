@@ -199,6 +199,9 @@ final class EnchantWireQueries {
 
   static List<Map<String, Object>> queryWireEnchantsBySerial(
       Connection conn, long characterId, long serial) throws SQLException {
+    if (characterId <= 0L) {
+      return List.of();
+    }
     long serialLo = serial & 0xFFFFFFFFL;
     long serialHi = (serial >>> 32) & 0xFFFFFFFFL;
     boolean hasHi = TradeModels.columnExists(conn, "character_inventory", "item_serial_hi");
@@ -210,7 +213,7 @@ final class EnchantWireQueries {
             + "JOIN character_inventory v ON v.id=e.inventory_id AND v.character_id=e.character_id "
             + "WHERE (v.item_serial & 4294967295)=?"
             + (hasHi ? " AND (COALESCE(v.item_serial_hi,0) & 4294967295)=?" : "")
-            + (characterId > 0L ? " AND e.character_id=?" : "")
+            + " AND e.character_id=?"
             + " ORDER BY e.slot_index";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       int idx = 1;
@@ -218,9 +221,7 @@ final class EnchantWireQueries {
       if (hasHi) {
         ps.setLong(idx++, serialHi);
       }
-      if (characterId > 0L) {
-        ps.setLong(idx, characterId);
-      }
+      ps.setLong(idx, characterId);
       return toWireEnchants(readEnchantEntries(ps));
     }
   }

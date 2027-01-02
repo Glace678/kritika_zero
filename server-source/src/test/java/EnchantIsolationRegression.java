@@ -183,6 +183,45 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS cross-char isolation + high-32-bit equipped + 64-bit serial split");
   }
 
+  private static void testOwnerlessSerialAndNineArgFailClosed(Database db, EnchantService svc)
+      throws Exception {
+    exec(db, "INSERT INTO character_inventory("
+        + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+        + "(601,2,1,1,42,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL),"
+        + "(602,2,2,2,6042,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0,NULL)");
+    svc.applyEnchant(2L, 601L, 602L, 0, new Random(42));
+
+    Map<String, Object> nineArgWire = NativeItemCodec.basic(
+        ItemHash.of("Sword_A"), 42L, 1, "RARE", 100f, 100f, Map.of(), 0L, 0L);
+    var nineArgDecoded = NativeItemCodec.decode(NativeItemCodec.encode(nineArgWire));
+    List<?> nineArgEnchants = (List<?>) nineArgDecoded.values().get("Enchants");
+    check(nineArgEnchants.isEmpty(),
+        "9-arg NativeItemCodec.basic(42L) must fail-closed with empty enchants, got: "
+            + nineArgEnchants);
+
+    @SuppressWarnings("deprecation")
+    var ownerless = EnchantService.loadWireEnchantsBySerial(42L);
+    check(ownerless.isEmpty(),
+        "deprecated 1-arg loadWireEnchantsBySerial(42L) must fail-closed with empty list");
+    check(EnchantService.loadWireEnchantsBySerial(0L, 42L).isEmpty()
+            && EnchantService.loadWireEnchantsBySerial(-1L, 42L).isEmpty(),
+        "loadWireEnchantsBySerial with non-positive characterId must return empty list");
+    check(EnchantService.loadWireEnchantsBySerial(1L, 42L).isEmpty(),
+        "loadWireEnchantsBySerial(1L, 42L) must not leak Char 2's enchant");
+
+    var char2Enchants = EnchantService.loadWireEnchantsBySerial(2L, 42L);
+    check(char2Enchants.size() == 1,
+        "loadWireEnchantsBySerial(2L, 42L) must return Char 2's enchant, got: "
+            + char2Enchants.size());
+    @SuppressWarnings("unchecked")
+    String char2EnchId =
+        (String) ((Map<String, Object>) char2Enchants.get(0).get("Value")).get("Id");
+    check("Enchant_Attack_Rare".equals(char2EnchId),
+        "loadWireEnchantsBySerial(2L, 42L) expected Enchant_Attack_Rare, got: " + char2EnchId);
+    System.out.println("PASS ownerless 1-arg serial + 9-arg NativeItemCodec.basic fail-closed isolation");
+  }
+
   private static void assertApplyRejected(
       Database db, EnchantService svc, long charId, long targetId, long scrollId, String reason)
       throws Exception {
@@ -525,6 +564,7 @@ public final class EnchantIsolationRegression {
         InventoryItemBusiness.bind(db, new EquipmentDao(db));
         EnchantService svc = new EnchantService(db);
         testCrossCharAndHighSerialIsolation(db, svc);
+        testOwnerlessSerialAndNineArgFailClosed(db, svc);
         testAccessoriesExpiryTabsAndMarketBind(db, svc);
         testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
         testMarketEscrowSlotAndUtcExpiry(db, svc);

@@ -686,12 +686,12 @@ public final class EnchantService {
 
   @Deprecated
   public static List<Map<String, Object>> loadWireEnchantsBySerial(long itemSerial) {
-    return loadWireBySerialInternal(0L, itemSerial);
+    return List.of();
   }
 
   private static List<Map<String, Object>> loadWireBySerialInternal(long characterId, long itemSerial) {
     Database current = defaultDatabase;
-    if (current == null || itemSerial <= 0L) {
+    if (current == null || characterId <= 0L || itemSerial <= 0L) {
       return List.of();
     }
     try (Connection conn = current.open()) {

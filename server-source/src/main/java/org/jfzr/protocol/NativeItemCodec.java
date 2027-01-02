@@ -305,8 +305,6 @@ public final class NativeItemCodec {
       Map<String, Float> lookup,
       long inputBasicId,
       long localBasicId) {
-    List<Map<String, Object>> liveEnchants =
-        org.jfzr.economy.EnchantService.loadWireEnchantsBySerial(basicId);
     return basic(
         basicIndex,
         basicId,
@@ -317,7 +315,7 @@ public final class NativeItemCodec {
         lookup,
         inputBasicId,
         localBasicId,
-        liveEnchants);
+        List.of());
   }
 
   public record ItemExtensions(
