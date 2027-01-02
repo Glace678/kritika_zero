@@ -16,8 +16,6 @@ final class ReplayCompression {
   static final int MAX_RAW_BLOCK_BYTES = 1048576;
   static final int MAX_COMPRESSED_BLOCK_BYTES = 1100000;
   static final int MIN_COMPRESSED_BLOCK_BYTES = 4;
-  static final int DEFAULT_MAX_EXPANSION_RATIO = 32;
-  static final int MIN_EXPANSION_FLOOR_BYTES = 4096;
   private static final int STREAM_BUFFER_BYTES = 8192;
   private static final long PROCESS_TIMEOUT_SECONDS = 6;
 
@@ -67,16 +65,11 @@ final class ReplayCompression {
 
   byte[] decompress(byte[] compressed, int expectedRawBytes) throws IOException {
     validateDecompressArgs(compressed, expectedRawBytes);
-    long ratioLimit =
-        Math.max(
-            (long) MIN_EXPANSION_FLOOR_BYTES,
-            (long) compressed.length * DEFAULT_MAX_EXPANSION_RATIO);
-    int rawLimit = Math.min(expectedRawBytes, MAX_RAW_BLOCK_BYTES);
-    int hardLimit = (int) Math.min((long) rawLimit, ratioLimit);
+    int hardLimit = Math.min(expectedRawBytes, MAX_RAW_BLOCK_BYTES);
     Path decInput = Files.createTempFile(scratch, "dec-", ".zst");
     try {
       Files.write(decInput, compressed);
-      return runBoundedDecompress(decInput, expectedRawBytes, hardLimit, ratioLimit);
+      return runBoundedDecompress(decInput, expectedRawBytes, hardLimit);
     } finally {
       Files.deleteIfExists(decInput);
     }
@@ -97,8 +90,8 @@ final class ReplayCompression {
     }
   }
 
-  private byte[] runBoundedDecompress(
-      Path decInput, int expectedRawBytes, int hardLimit, long ratioLimit) throws IOException {
+  private byte[] runBoundedDecompress(Path decInput, int expectedRawBytes, int hardLimit)
+      throws IOException {
     var process =
         new ProcessBuilder(program.toString(), "-q", "-d", "-c", "--", decInput.toString())
             .redirectError(ProcessBuilder.Redirect.DISCARD)
@@ -107,7 +100,7 @@ final class ReplayCompression {
     var timedOut = new AtomicBoolean(false);
     startWatchdog(process, done, timedOut);
     try {
-      byte[] raw = readBoundedStream(process, hardLimit, ratioLimit, timedOut);
+      byte[] raw = readBoundedStream(process, hardLimit, timedOut);
       if (timedOut.get()) {
         throw new IOException("Zstd decompression timed out");
       }
@@ -122,8 +115,8 @@ final class ReplayCompression {
     }
   }
 
-  private static byte[] readBoundedStream(
-      Process process, int hardLimit, long ratioLimit, AtomicBoolean timedOut) throws IOException {
+  private static byte[] readBoundedStream(Process process, int hardLimit, AtomicBoolean timedOut)
+      throws IOException {
     var out = new ByteArrayOutputStream(Math.min(hardLimit, 65536));
     byte[] buf = new byte[STREAM_BUFFER_BYTES];
     long total = 0;
@@ -133,11 +126,7 @@ final class ReplayCompression {
         total += n;
         if (total > hardLimit) {
           killProcessTree(process);
-          String reason =
-              total > ratioLimit
-                  ? "zstd expansion ratio exceeded"
-                  : "zstd decompressed output exceeded limit";
-          throw new IOException(reason);
+          throw new IOException("zstd decompressed output exceeded limit");
         }
         out.write(buf, 0, n);
       }

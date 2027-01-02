@@ -44,6 +44,7 @@ public final class L034ReplayCodecSecurityTest {
       verifyDecompressionBombAndTimeout(root, validZstd, bombZstd, trailingZstd, hangZstd);
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
+      verifyHighCompressionRatioRoundTrip(root);
       verifyDecodeBlockVarintBoundaries();
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
@@ -60,6 +61,35 @@ public final class L034ReplayCodecSecurityTest {
         + "done\n"
         + "printf '\\050\\265\\057\\375'\n"
         + "exec cat \"$6\"\n";
+  }
+
+  private static String highRatioZstdScript() {
+    return "#!/bin/sh\n"
+        + "for arg in \"$@\"; do\n"
+        + "  if [ \"$arg\" = \"-d\" ]; then\n"
+        + "    tail -c +5 \"$5\" | gzip -d -c\n"
+        + "    exit $?\n"
+        + "  fi\n"
+        + "done\n"
+        + "printf '\\050\\265\\057\\375'\n"
+        + "exec gzip -9 -c \"$6\"\n";
+  }
+
+  private static Path findSystemZstd() {
+    String pathEnv = System.getenv("PATH");
+    if (pathEnv == null || pathEnv.isEmpty()) {
+      return null;
+    }
+    for (String dir : pathEnv.split(java.io.File.pathSeparator)) {
+      if (dir.isEmpty()) {
+        continue;
+      }
+      Path candidate = Path.of(dir, "zstd");
+      if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   private static Path writeStub(Path dir, String name, String content) throws IOException {
@@ -256,6 +286,99 @@ public final class L034ReplayCodecSecurityTest {
     byte[] trailingGarbage = Arrays.copyOf(validBytes, validBytes.length + 1);
     trailingGarbage[trailingGarbage.length - 1] = 0x7F;
     expectDecodeRejected(root, "trailing-garbage.kd2", trailingGarbage, validZstd);
+  }
+
+  private static void verifyHighCompressionRatioRoundTrip(Path root) throws Exception {
+    Path archiveRoot = Files.createDirectory(root.resolve("high-ratio-archives"));
+    Path highRatioStub = writeStub(root, "high-ratio-zstd.sh", highRatioZstdScript());
+    int[][][] uniformMotion = buildUniformMotionFrames(100, 16);
+    int[][][] staticFrames = buildStaticFrames(100, 16);
+    int[][][] ultraHighRatio = buildUniformMotionFrames(600, 16);
+
+    verifyHighRatioCase(archiveRoot, "stub_uniform_20hz", highRatioStub, 20, uniformMotion, 32);
+    verifyHighRatioCase(archiveRoot, "stub_static_20hz", highRatioStub, 20, staticFrames, 0);
+    verifyHighRatioCase(archiveRoot, "stub_ultra_120hz", highRatioStub, 120, ultraHighRatio, 100);
+
+    Path systemZstd = findSystemZstd();
+    if (systemZstd != null) {
+      verifyHighRatioCase(archiveRoot, "real_uniform_20hz", systemZstd, 20, uniformMotion, 32);
+      verifyHighRatioCase(archiveRoot, "real_static_20hz", systemZstd, 20, staticFrames, 0);
+      verifyHighRatioCase(archiveRoot, "real_ultra_120hz", systemZstd, 120, ultraHighRatio, 100);
+    }
+  }
+
+  private static void verifyHighRatioCase(
+      Path archiveRoot,
+      String replayId,
+      Path compressor,
+      int rate,
+      int[][][] input,
+      int minRatio)
+      throws Exception {
+    int tracks = input[0].length;
+    Path sealed;
+    try (var svc =
+        MatchReplayArchiveService.openInRoot(
+            archiveRoot,
+            replayId,
+            compressor,
+            MatchReplayArchiveService.Source.AUTHORIZED_MATCH,
+            rate,
+            tracks)) {
+      for (int[][] frame : input) {
+        svc.append(frame);
+      }
+      sealed = svc.seal();
+    }
+    ReplayBlockDecoder.DecodedReplay decoded =
+        MatchReplayArchiveService.readArchive(sealed, compressor);
+    assertTrue(
+        decoded.header().tracks() == tracks
+            && decoded.header().rate() == rate
+            && decoded.header().frames() == input.length
+            && decoded.header().blockCount() == 1,
+        "高压缩比归档头校验失败: " + replayId);
+    assertFramesEqual(input, decoded.frames());
+    if (minRatio > 0) {
+      byte[] archiveBytes = Files.readAllBytes(sealed);
+      int entryPos = (int) decoded.header().indexOffset() + 4;
+      int compressedBytes = ByteBuffer.wrap(archiveBytes).getInt(entryPos + 8);
+      int rawBytes = ByteBuffer.wrap(archiveBytes).getInt(entryPos + 12);
+      assertTrue(
+          rawBytes > 4096 && (long) rawBytes > (long) compressedBytes * minRatio,
+          "预期高压缩比未达成 (" + replayId + "): raw=" + rawBytes + " compressed=" + compressedBytes);
+    }
+  }
+
+  private static int[][][] buildUniformMotionFrames(int totalFrames, int tracks) {
+    int[][][] input = new int[totalFrames][tracks][11];
+    for (int f = 0; f < totalFrames; f++) {
+      for (int t = 0; t < tracks; t++) {
+        int[] ch = input[f][t];
+        ch[0] = f * 50;
+        ch[1] = f * 25;
+        ch[2] = f * 10;
+        ch[3] = f * 5;
+        ch[5] = 5000;
+        ch[6] = 1000;
+        ch[7] = 500;
+      }
+    }
+    return input;
+  }
+
+  private static int[][][] buildStaticFrames(int totalFrames, int tracks) {
+    int[][][] input = new int[totalFrames][tracks][11];
+    for (int f = 0; f < totalFrames; f++) {
+      for (int t = 0; t < tracks; t++) {
+        int[] ch = input[f][t];
+        ch[0] = t * 1000;
+        ch[1] = t * 500;
+        ch[5] = 5000;
+        ch[6] = 1000;
+      }
+    }
+    return input;
   }
 
   private static void verifyDecodeBlockVarintBoundaries() throws Exception {
