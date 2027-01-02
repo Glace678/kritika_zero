@@ -53,6 +53,10 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
+    if (!isOnlineTownAlive(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 12, 12);
     TargetSlot req = decodeIncreaseRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
@@ -82,6 +86,10 @@ final class BaseStatusProgressionService {
       Packet packet,
       Map<String, Object> overrides) {
     if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (!isOnlineTownAlive(clientSession)) {
       overrides.put("Result", 1);
       return;
     }
@@ -125,6 +133,10 @@ final class BaseStatusProgressionService {
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
       return;
     }
+    if (!isOnlineTownAlive(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
     ChangeRequest req = decodeChangeRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
@@ -155,6 +167,20 @@ final class BaseStatusProgressionService {
     if (result.syncedSlots() != null && !result.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, result.syncedSlots());
     }
+  }
+
+  private static boolean isOnlineTownAlive(Session clientSession) {
+    if (clientSession == null) {
+      return false;
+    }
+    if (clientSession.channel() == null) {
+      return true;
+    }
+    if (!clientSession.villageEntry() || clientSession.characterId() <= 0) {
+      return false;
+    }
+    double hp = clientSession.combatPlayerHp();
+    return Double.isNaN(hp) || hp == -1.0 || (Double.isFinite(hp) && hp > 0.0);
   }
 
   private static boolean isIsolatedCompatibilityMode(P12WaveStateDao stateDao, Session session) {
