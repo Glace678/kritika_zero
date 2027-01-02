@@ -14,7 +14,7 @@ final class GmMailOperations {
   static final long MAX_BATCH_GOLD = 10_000_000_000L;
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
-  private static final long IDEMPOTENCY_TTL_SECONDS = 2_592_000L;
+  static final long IDEMPOTENCY_TTL_SECONDS = 2_592_000L;
   private static final String IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_.:-]{1,64}$";
   private static final String REQUIRE_IDEMPOTENCY_KEY_PROP = "jfzr.p9.requireMailIdempotencyKey";
 
@@ -307,24 +307,36 @@ final class GmMailOperations {
     return sha(json(List.of(normalizedActor, owner, title, message, gold, item, qty)));
   }
 
+  private static void pruneExpiredIdempotency(Connection connection, long nowSec)
+      throws SQLException {
+    update(
+        connection,
+        "DELETE FROM p9_gm_mail_idempotency WHERE created_at < ?",
+        nowSec - IDEMPOTENCY_TTL_SECONDS);
+  }
+
   private static Map<String, Object> findIdempotentReplay(
-      Connection connection, AdminAuth.Login user, String idempotencyKey, String payloadHash)
+      Connection connection,
+      String actorKey,
+      String idempotencyKey,
+      String payloadHash,
+      long nowSec)
       throws SQLException {
     var existing =
         rows(
             connection,
-            "SELECT actor, payload_hash, batch_id, batch_milestone, audit_id, sent_count "
-                + "FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
-            idempotencyKey);
+            "SELECT payload_hash, batch_id, batch_milestone, audit_id, sent_count "
+                + "FROM p9_gm_mail_idempotency "
+                + "WHERE actor_key=? AND idempotency_key=? AND created_at >= ?",
+            actorKey,
+            idempotencyKey,
+            nowSec - IDEMPOTENCY_TTL_SECONDS);
     if (existing.isEmpty()) {
       return null;
     }
     var row = existing.getFirst();
-    String storedActor = String.valueOf(row.get("actor"));
     String storedHash = String.valueOf(row.get("payload_hash"));
-    check(
-        storedActor.equalsIgnoreCase(user.user()) && storedHash.equals(payloadHash),
-        "idempotency_key_conflict");
+    check(storedHash.equals(payloadHash), "idempotency_key_conflict");
     long batchMilestone = ((Number) row.get("batch_milestone")).longValue();
     long auditId = ((Number) row.get("audit_id")).longValue();
     int sentCount = ((Number) row.get("sent_count")).intValue();
@@ -350,6 +362,7 @@ final class GmMailOperations {
 
   private static void recordIdempotency(
       Connection connection,
+      String actorKey,
       String idempotencyKey,
       String actor,
       String payloadHash,
@@ -361,13 +374,10 @@ final class GmMailOperations {
       throws SQLException {
     update(
         connection,
-        "DELETE FROM p9_gm_mail_idempotency WHERE created_at < ?",
-        createdAt - IDEMPOTENCY_TTL_SECONDS);
-    update(
-        connection,
         "INSERT INTO p9_gm_mail_idempotency("
-            + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
-            + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            + "actor_key, idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+            + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        actorKey,
         idempotencyKey,
         actor,
         payloadHash,
@@ -391,9 +401,12 @@ final class GmMailOperations {
       String payloadHash)
       throws Exception {
     GmDataOperations.ensureSchema(connection);
+    long at = now();
+    String actorKey = GmMailQuota.actorKey(user);
+    pruneExpiredIdempotency(connection, at);
     if (idempotencyKey != null) {
       Map<String, Object> replay =
-          findIdempotentReplay(connection, user, idempotencyKey, payloadHash);
+          findIdempotentReplay(connection, actorKey, idempotencyKey, payloadHash, at);
       if (replay != null) {
         return new SendOutcome(replay, null, null);
       }
@@ -406,7 +419,6 @@ final class GmMailOperations {
     long totalQty =
         aggregateCap(qty, recipients.size(), MAX_BATCH_ITEM_QTY, "batch_item_cap_exceeded");
     String target = owner == 0 ? "all:" + recipients.size() : "char:" + owner;
-    long at = now();
     String quotaReason = checkMailQuota(connection, user, recipients.size(), totalGold, totalQty, at);
     if (quotaReason != null) {
       return new SendOutcome(
@@ -418,7 +430,6 @@ final class GmMailOperations {
     long batchMilestone = -batchToken;
     String batchId = BATCH_ID_PREFIX + batchToken;
     List<Long> mailIds = new ArrayList<>(recipients.size());
-    String actorKey = GmMailQuota.actorKey(user);
     for (long rid : recipients) {
       mailIds.add(
           insertDispatchedMail(
@@ -441,6 +452,7 @@ final class GmMailOperations {
     if (idempotencyKey != null) {
       recordIdempotency(
           connection,
+          actorKey,
           idempotencyKey,
           user.user(),
           payloadHash,
