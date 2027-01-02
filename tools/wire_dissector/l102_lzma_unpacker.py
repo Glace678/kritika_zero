@@ -43,8 +43,9 @@ EVENT_CONFIG_OPCODES: dict[int, str] = {
 EVENT_PERIOD_OPCODE = 0x8F12
 
 OP_ACCOUNT_OPTION_S2C = 0x0867
-OP_ACCOUNT_OPTION_C2S = 0x80EA
-LOBBY_PREF_OPCODES = frozenset({OP_ACCOUNT_OPTION_S2C, OP_ACCOUNT_OPTION_C2S})
+# 0x80EA (GetAccountOption) 为非压缩查询包，仅含 0/8 字节账号与 3 字节 NativeRequestEnvelope 尾部
+OP_UPDATE_ACCOUNT_OPTION_C2S = 0xF969
+LOBBY_PREF_OPCODES = frozenset({OP_ACCOUNT_OPTION_S2C, OP_UPDATE_ACCOUNT_OPTION_C2S})
 
 ERR_TRUNCATED_FRAME = "ERR_TRUNCATED_FRAME"
 ERR_INVALID_FRAME_LEN = "ERR_INVALID_FRAME_LEN"
@@ -362,13 +363,14 @@ def decode_event_config_lzma(
 
 
 def _extract_lobby_pref_envelope(opcode: int, body: bytes, stream_offset: int) -> tuple[str, bytes]:
-    if opcode == OP_ACCOUNT_OPTION_C2S:
-        if len(body) < 4:
-            raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, "0x80EA 载荷过短")
-        text_len = struct.unpack_from("<H", body, 0)[0]
-        if text_len < 2 or 2 + text_len != len(body) or body[-1] != 0:
-            raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, "0x80EA 长度或 NUL 终止符非法")
-        raw_text, trailing = body[2 : 2 + text_len - 1], b""
+    if opcode == OP_UPDATE_ACCOUNT_OPTION_C2S:
+        if len(body) < 14:
+            raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, "0xF969 载荷过短")
+        text_len = struct.unpack_from("<H", body, 8)[0]
+        text_end = 10 + text_len
+        if text_len < 2 or text_end + 3 != len(body) or body[text_end - 1] != 0:
+            raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, "0xF969 长度或 NUL 终止符非法")
+        raw_text, trailing = body[10 : text_end - 1], body[text_end:]
     else:
         if len(body) < 17:
             raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, "0x0867 载荷过短")
@@ -390,7 +392,7 @@ def decode_lobby_preference_lzma(
     max_decompress_bytes: int = DEFAULT_MAX_DECOMPRESS_BYTES,
     max_expansion_ratio: int = DEFAULT_MAX_EXPANSION_RATIO,
 ) -> LzmaDecodeResult:
-    """解析 LobbyPreferenceData / LoginProtocolCodec（0x0867 / 0x80EA）Base64 Raw LZMA。"""
+    """解析 LobbyPreferenceData / LoginProtocolCodec（0x0867 / 0xF969）Base64 Raw LZMA。"""
     try:
         envelope, trailing = _extract_lobby_pref_envelope(opcode, body, stream_offset)
         parts = envelope.split("|")

@@ -58,12 +58,18 @@ def build_event_config_body(
     return prefix + buf
 
 
-def build_lobby_pref_body(opcode: int, envelope_text: str) -> bytes:
+def build_lobby_pref_body(
+    opcode: int,
+    envelope_text: str,
+    *,
+    account_id: int = 10001,
+    c2s_trailer: bytes = b"\x01\xAB\xCD",
+) -> bytes:
     text_bytes = envelope_text.encode("ascii") + b"\x00"
-    if opcode == unpacker.OP_ACCOUNT_OPTION_C2S:
-        return struct.pack("<H", len(text_bytes)) + text_bytes
+    if opcode == unpacker.OP_UPDATE_ACCOUNT_OPTION_C2S:
+        return struct.pack("<QH", account_id, len(text_bytes)) + text_bytes + c2s_trailer
     return (
-        struct.pack("<QH", 10001, len(text_bytes))
+        struct.pack("<QH", account_id, len(text_bytes))
         + text_bytes
         + struct.pack("<BI", 1, 7)
     )
@@ -152,12 +158,14 @@ class TestL102LzmaUnpacker(unittest.TestCase):
             if frame_obj.opcode == unpacker.EVENT_PERIOD_OPCODE:
                 self.assertEqual(res.trailing_bytes, struct.pack("<I", 42))
 
-    def test_lobby_preference_0x0867_and_0x80ea_roundtrip(self) -> None:
+    def test_lobby_preference_0x0867_and_0xf969_roundtrip(self) -> None:
         json_text = '{"cameraShake":true,"bgmVolume":80,"lang":"zh-CN"}'
         raw_utf16 = json_text.encode("utf-16le")
         comp = compress_raw_lzma(raw_utf16, unpacker.LOBBY_PREF_PROPS)
         envelope = f"{base64.b64encode(comp).decode('ascii')}|{len(comp)}|{len(raw_utf16)}"
 
+        s2c_trailer = struct.pack("<BI", 1, 7)
+        c2s_trailer = b"\x05\x34\x12"
         s2c_frame = build_frame(
             unpacker.HASH_NETSTREAM,
             unpacker.OP_ACCOUNT_OPTION_S2C,
@@ -165,11 +173,19 @@ class TestL102LzmaUnpacker(unittest.TestCase):
         )
         c2s_frame = build_frame(
             unpacker.HASH_NETSTREAM,
-            unpacker.OP_ACCOUNT_OPTION_C2S,
-            build_lobby_pref_body(unpacker.OP_ACCOUNT_OPTION_C2S, envelope),
+            unpacker.OP_UPDATE_ACCOUNT_OPTION_C2S,
+            build_lobby_pref_body(
+                unpacker.OP_UPDATE_ACCOUNT_OPTION_C2S,
+                envelope,
+                account_id=424242,
+                c2s_trailer=c2s_trailer,
+            ),
         )
 
-        for raw_stream, direction in ((s2c_frame, "S2C"), (c2s_frame, "C2S")):
+        for raw_stream, direction, expected_trailer in (
+            (s2c_frame, "S2C", s2c_trailer),
+            (c2s_frame, "C2S", c2s_trailer),
+        ):
             parsed = unpacker.unpack_stream(raw_stream, catalog=self.catalog, direction=direction)
             self.assertEqual(parsed.errors, [])
             self.assertEqual(len(parsed.frames), 1)
@@ -179,6 +195,48 @@ class TestL102LzmaUnpacker(unittest.TestCase):
             self.assertTrue(res.ok)
             self.assertEqual(res.format_kind, "lobby_preference")
             self.assertEqual(res.raw_payload.decode("utf-16le"), json_text)
+            self.assertEqual(res.trailing_bytes, expected_trailer)
+
+    def test_0x80ea_get_account_option_query_is_not_lzma(self) -> None:
+        # 0x80EA 为非压缩查询包：0 字节账号 + 3 字节尾 (3B)，或 8 字节账号 + 3 字节尾 (11B)
+        query_3b = b"\x01\x12\x34"
+        query_11b = struct.pack("<Q", 10001) + b"\x02\x56\x78"
+        for body in (query_3b, query_11b):
+            self.assertIsNone(unpacker.decode_lzma_payload(0x80EA, body, stream_offset=24))
+            frame = build_frame(unpacker.HASH_NETSTREAM, 0x80EA, body)
+            parsed = unpacker.unpack_stream(frame, catalog=self.catalog, direction="C2S")
+            self.assertEqual(parsed.errors, [])
+            self.assertEqual(len(parsed.frames), 1)
+            self.assertEqual(parsed.frames[0].opcode, 0x80EA)
+            self.assertIsNone(parsed.frames[0].lzma_result)
+
+    def test_0xf969_truncated_and_invalid_trailer_rejected(self) -> None:
+        raw_utf16 = '{"bgmVolume":50}'.encode("utf-16le")
+        comp = compress_raw_lzma(raw_utf16, unpacker.LOBBY_PREF_PROPS)
+        envelope = f"{base64.b64encode(comp).decode('ascii')}|{len(comp)}|{len(raw_utf16)}"
+        text_bytes = envelope.encode("ascii") + b"\x00"
+        valid_body = build_lobby_pref_body(unpacker.OP_UPDATE_ACCOUNT_OPTION_C2S, envelope)
+
+        bad_bodies = [
+            b"\x00" * 13,  # 不足 14 字节 (8+2+1+3)
+            struct.pack("<QH", 10001, 1) + b"\x00" + b"\x01\x02\x03",  # 14 字节但 text_len < 2
+            valid_body[:-3],  # 缺失 3 字节 NativeRequestEnvelope 尾部
+            valid_body[:-1],  # 尾部截断为 2 字节
+            valid_body + b"\x99",  # 尾部多余为 4 字节
+            struct.pack("<QH", 10001, len(text_bytes)) + envelope.encode("ascii") + b"X" + b"\x01\x02\x03",  # 缺少 NUL
+        ]
+        for idx, body in enumerate(bad_bodies):
+            offset = 100 + idx * 16
+            res = unpacker.decode_lzma_payload(
+                unpacker.OP_UPDATE_ACCOUNT_OPTION_C2S, body, stream_offset=offset
+            )
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertFalse(res.ok)
+            self.assertIsNotNone(res.error)
+            assert res.error is not None
+            self.assertEqual(res.error.error_code, unpacker.ERR_LZMA_CORRUPT)
+            self.assertEqual(res.error.stream_offset, offset)
 
     def test_double_layer_0x73de_wrapping_lzma_payload(self) -> None:
         raw = b"npc-render-info-blob" * 20
