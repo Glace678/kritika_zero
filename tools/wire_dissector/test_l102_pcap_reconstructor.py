@@ -11,6 +11,7 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -467,6 +468,244 @@ class L102PcapReconstructorTests(unittest.TestCase):
             with out_jsonl.open("r", encoding="utf-8") as fp:
                 first_line = json.loads(fp.readline())
                 self.assertTrue(REQUIRED_12_FIELDS.issubset(first_line.keys()))
+
+    # ------------------------------------------------------------------
+    # 7. Snaplen Truncation Detection & Desync Isolation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _write_pcap_with_snaplen(
+        packets: list[tuple[int, bytes, int]],
+        link_type: int = rec.LINKTYPE_ETHERNET,
+    ) -> bytes:
+        buf = io.BytesIO()
+        buf.write(rec.PCAP_MAGIC_LE_US)
+        buf.write(struct.pack("<HHiiii", 2, 4, 0, 0, 65535, link_type))
+        pkt_hdr = struct.Struct("<IIII")
+        for ts_ms, raw, orig_len in packets:
+            buf.write(pkt_hdr.pack(ts_ms // 1000, (ts_ms % 1000) * 1000, len(raw), orig_len))
+            buf.write(raw)
+        return buf.getvalue()
+
+    @staticmethod
+    def _write_pcapng_custom(
+        packets: list[tuple[int, bytes, int]],
+        endian: str = "<",
+        idb_options: bytes = b"",
+        snaplen: int = 65535,
+        ts_is_bin: bool = False,
+        ts_exp: int = 6,
+        use_spb: bool = False,
+    ) -> bytes:
+        buf = io.BytesIO()
+        shb_body = struct.pack(endian + "IHHq", 0x1A2B3C4D, 1, 0, -1)
+        buf.write(fix._pcapng_block(rec.PCAPNG_SHB_TYPE, shb_body, endian))
+        idb_body = struct.pack(endian + "HHI", rec.LINKTYPE_ETHERNET, 0, snaplen) + idb_options
+        buf.write(fix._pcapng_block(rec.PCAPNG_IDB_TYPE, idb_body, endian))
+
+        for ts_ms, raw, orig_len in packets:
+            if use_spb:
+                spb_body = struct.pack(endian + "I", orig_len) + raw
+                buf.write(fix._pcapng_block(rec.PCAPNG_SPB_TYPE, spb_body, endian))
+                continue
+            if not ts_is_bin:
+                ts_raw = ts_ms * (10 ** (ts_exp - 3)) if ts_exp >= 3 else ts_ms // (10 ** (3 - ts_exp))
+            else:
+                ts_raw = (ts_ms << ts_exp) // 1000
+            ts_hi = (ts_raw >> 32) & 0xFFFFFFFF
+            ts_lo = ts_raw & 0xFFFFFFFF
+            epb_body = struct.pack(endian + "IIIII", 0, ts_hi, ts_lo, len(raw), orig_len) + raw
+            buf.write(fix._pcapng_block(rec.PCAPNG_EPB_TYPE, epb_body, endian))
+        return buf.getvalue()
+
+    def test_snaplen_truncation_pcap_pcapng_epb_spb_and_ipv6(self) -> None:
+        enc_key, dec_key = 0x11223344, 0x55667788
+        way = fix.build_who_are_you_frame(gst=2, enc_key=enc_key, dec_key=dec_key)
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+
+        s_frame1 = fix.build_wire_frame(23712, b"A" * 40, cipher=s2c_enc)  # 46 bytes
+        s_frame2 = fix.build_wire_frame(0xDC0F, b"FOLLOWING_S2C_FRAME", cipher=s2c_enc)
+        c_frame1 = fix.build_wire_frame(16916, b"PEER_C2S_OK", cipher=c2s_enc)
+
+        def build_pkts(ipv6: bool) -> list[tuple[int, bytes, int]]:
+            c_ip, s_ip = ("2001:db8::1", "2001:db8::2") if ipv6 else ("10.1.0.1", "10.1.0.2")
+            ip_fn = fix.build_ipv6_packet if ipv6 else fix.build_ipv4_packet
+            hdr_len = 14 + (40 if ipv6 else 20) + 20
+            snap = hdr_len + 26  # Capture 26 of 46 TCP payload bytes
+
+            raw_way = fix.wrap_link_layer(ip_fn(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_GAME, 50000, 100, 0, rec.TCP_ACK, way)))
+            raw_s1 = fix.wrap_link_layer(ip_fn(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_GAME, 50000, 100 + len(way), 0, rec.TCP_ACK, s_frame1)))
+            raw_s2 = fix.wrap_link_layer(ip_fn(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_GAME, 50000, 100 + len(way) + len(s_frame1), 0, rec.TCP_ACK, s_frame2)))
+            raw_c1 = fix.wrap_link_layer(ip_fn(c_ip, s_ip, fix.build_tcp_segment(50000, rec.PORT_GAME, 200, 0, rec.TCP_ACK, c_frame1)))
+            raw_fin_s = fix.wrap_link_layer(ip_fn(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_GAME, 50000, 100 + len(way) + len(s_frame1) + len(s_frame2), 0, rec.TCP_FIN | rec.TCP_ACK)))
+            raw_fin_c = fix.wrap_link_layer(ip_fn(c_ip, s_ip, fix.build_tcp_segment(50000, rec.PORT_GAME, 200 + len(c_frame1), 0, rec.TCP_FIN | rec.TCP_ACK)))
+
+            return [
+                (1000, raw_way, len(raw_way)),
+                (1010, raw_s1[:snap], len(raw_s1)),
+                (1020, raw_s2, len(raw_s2)),
+                (1030, raw_c1, len(raw_c1)),
+                (1040, raw_fin_s, len(raw_fin_s)),
+                (1050, raw_fin_c, len(raw_fin_c)),
+            ]
+
+        cases = [
+            ("pcap_ipv4", self._write_pcap_with_snaplen(build_pkts(ipv6=False))),
+            ("pcapng_epb_ipv4", self._write_pcapng_custom(build_pkts(ipv6=False), use_spb=False)),
+            ("pcapng_spb_ipv4", self._write_pcapng_custom(build_pkts(ipv6=False), snaplen=84, use_spb=True)),
+            ("pcap_ipv6", self._write_pcap_with_snaplen(build_pkts(ipv6=True))),
+        ]
+
+        for label, cap_bytes in cases:
+            with self.subTest(case=label):
+                records, stats, _ = self._run_on_bytes(cap_bytes)
+                self.assertEqual(stats.anomalies, 1)
+                self.assertEqual(len(records), 3)  # WhoAreYou + SNAPLEN_TRUNCATED + C2S frame
+                self.assertEqual(records[0]["opcode_hex"], "0x945D")
+                anom = records[1]
+                self.assertEqual(anom["error_code"], "SNAPLEN_TRUNCATED")
+                self.assertEqual(anom["dir"], "S2C")
+                self.assertEqual(anom["stream_offset"], len(way))
+                self.assertEqual(anom["expected_len"], len(s_frame1))
+                self.assertEqual(anom["captured_len"], 26)
+                c2s = records[2]
+                self.assertEqual(c2s["dir"], "C2S")
+                self.assertEqual(c2s["opcode_hex"], "0x4214")
+                self.assertEqual(bytes.fromhex(c2s["payload_hex"]), b"PEER_C2S_OK")
+                error_codes = [r.get("error_code") for r in records if "error_code" in r]
+                self.assertEqual(error_codes, ["SNAPLEN_TRUNCATED"])
+
+    def test_snaplen_truncation_edge_cases_ooo_tcp_options_and_padding(self) -> None:
+        enc_key, dec_key = 0x10203040, 0x50607080
+        way = fix.build_who_are_you_frame(gst=2, enc_key=enc_key, dec_key=dec_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+        s_frame = fix.build_wire_frame(23712, b"B" * 40, cipher=s2c_enc)  # 46 bytes
+
+        # 1) Out-of-order truncated segment: arrives before WhoAreYou, must decode WhoAreYou first
+        raw_way = fix.wrap_link_layer(fix.build_ipv4_packet("10.2.0.2", "10.2.0.1", fix.build_tcp_segment(rec.PORT_GAME, 51000, 1000, 0, rec.TCP_ACK, way)))
+        raw_s1 = fix.wrap_link_layer(fix.build_ipv4_packet("10.2.0.2", "10.2.0.1", fix.build_tcp_segment(rec.PORT_GAME, 51000, 1000 + len(way), 0, rec.TCP_ACK, s_frame)))
+        ooo_pcap = self._write_pcap_with_snaplen([
+            (1000, fix.wrap_link_layer(fix.build_ipv4_packet("10.2.0.2", "10.2.0.1", fix.build_tcp_segment(rec.PORT_GAME, 51000, 999, 0, rec.TCP_SYN))), 54),
+            (1010, raw_s1[: 14 + 20 + 20 + 26], len(raw_s1)),
+            (1020, raw_way, len(raw_way)),
+        ])
+        records, stats, _ = self._run_on_bytes(ooo_pcap)
+        self.assertEqual(stats.anomalies, 1)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["opcode_hex"], "0x945D")
+        self.assertEqual(records[1]["error_code"], "SNAPLEN_TRUNCATED")
+        self.assertEqual(records[1]["stream_offset"], len(way))
+        self.assertEqual(records[1]["expected_len"], 46)
+        self.assertEqual(records[1]["captured_len"], 26)
+
+        # 2) Truncation inside TCP options (20 <= len(tcp_buf) < data_offset < expected_tcp_len)
+        tcp_opts = b"\x01\x01\x08\x0a\x00\x00\x00\x01\x00\x00\x00\x00"  # 12 bytes -> data_offset=32
+        raw_opts = fix.wrap_link_layer(
+            fix.build_ipv4_packet(
+                "10.2.0.2", "10.2.0.1",
+                fix.build_tcp_segment(rec.PORT_GAME, 51001, 100 + len(way), 0, rec.TCP_ACK, s_frame, tcp_options=tcp_opts),
+            )
+        )
+        raw_way2 = fix.wrap_link_layer(fix.build_ipv4_packet("10.2.0.2", "10.2.0.1", fix.build_tcp_segment(rec.PORT_GAME, 51001, 100, 0, rec.TCP_ACK, way)))
+        # Truncate at 14 (Eth) + 20 (IPv4) + 24 (20B TCP base + 4B of 12B options) = 58
+        opts_pcap = self._write_pcap_with_snaplen([
+            (2000, raw_way2, len(raw_way2)),
+            (2010, raw_opts[:58], len(raw_opts)),
+            (2020, raw_opts[:20], len(raw_opts)),  # Truncated inside IP header: safely skipped
+        ])
+        records, stats, _ = self._run_on_bytes(opts_pcap)
+        self.assertEqual(stats.anomalies, 1)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[1]["error_code"], "SNAPLEN_TRUNCATED")
+        self.assertEqual(records[1]["stream_offset"], len(way))
+        self.assertEqual(records[1]["expected_len"], 46)
+        self.assertEqual(records[1]["captured_len"], 0)
+
+        # 3) Ethernet trailing padding / FCS-only snaplen cut must NOT false-alarm
+        plain_frame = fix.build_wire_frame(0x0462, b"PAD_OK")
+        padded_ip = fix.build_ipv4_packet(
+            "10.2.0.2", "10.2.0.1",
+            fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 51002, 1, 0, rec.TCP_ACK, plain_frame),
+            trailing_padding=b"\x00" * 10,
+        )
+        raw_padded = fix.wrap_link_layer(padded_ip)
+        # Cut 6 bytes of trailing padding; IP datagram remains 100% intact
+        pad_pcap = self._write_pcap_with_snaplen([(3000, raw_padded[:-6], len(raw_padded))])
+        records, stats, _ = self._run_on_bytes(pad_pcap)
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(bytes.fromhex(records[0]["payload_hex"]), b"PAD_OK")
+
+        # 4) Public iter_capture_packets still yields 3-tuples
+        pkts = list(rec.iter_capture_packets(io.BytesIO(pad_pcap)))
+        self.assertEqual(len(pkts), 1)
+        self.assertEqual(len(pkts[0]), 3)
+
+    # ------------------------------------------------------------------
+    # 8. PCAPNG IDB if_tsoffset (Option 14) & Time-Window Filtering
+    # ------------------------------------------------------------------
+
+    def test_pcapng_idb_if_tsoffset_options_and_time_window_filter(self) -> None:
+        base_offset_sec = 1_700_000_000
+        frames = [fix.build_wire_frame(0x0462, f"MSG_{i}".encode("ascii")) for i in range(4)]
+
+        def make_pkts() -> list[tuple[int, bytes, int]]:
+            seq = 100
+            out: list[tuple[int, bytes, int]] = []
+            for idx, frame in enumerate(frames):
+                raw = fix.wrap_link_layer(
+                    fix.build_ipv4_packet(
+                        "10.3.0.2", "10.3.0.1",
+                        fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 52000, seq, 0, rec.TCP_ACK, frame),
+                    )
+                )
+                seq += len(frame)
+                out.append((1000 + idx * 500, raw, len(raw)))
+            return out
+
+        def opt9(endian: str, val: int) -> bytes:
+            return struct.pack(endian + "HHB3x", 9, 1, val)
+
+        def opt14(endian: str, sec: int) -> bytes:
+            return struct.pack(endian + "HHq", 14, 8, sec)
+
+        def opt_end(endian: str) -> bytes:
+            return struct.pack(endian + "HH", 0, 0)
+
+        # Positive offset: opt9 before opt14, opt14 before opt9, opt14 only (default us), and big-endian ns
+        pos_cases = [
+            ("le_opt9_then_opt14", "<", 6, opt9("<", 6) + opt14("<", base_offset_sec) + opt_end("<")),
+            ("le_opt14_then_opt9", "<", 6, opt14("<", base_offset_sec) + opt9("<", 6) + opt_end("<")),
+            ("le_opt14_only", "<", 6, opt14("<", base_offset_sec) + opt_end("<")),
+            ("be_opt9_ns_and_opt14", ">", 9, opt9(">", 9) + opt14(">", base_offset_sec) + opt_end(">")),
+        ]
+        win_filter = rec.FilterConfig(
+            from_ms=base_offset_sec * 1000,
+            to_ms=base_offset_sec * 1000 + 10_000,
+        )
+        for label, endian, ts_exp, idb_opts in pos_cases:
+            with self.subTest(case=label):
+                cap = self._write_pcapng_custom(make_pkts(), endian=endian, idb_options=idb_opts, ts_exp=ts_exp)
+                records, _, _ = self._run_on_bytes(cap, filters=win_filter)
+                self.assertEqual(len(records), 4)
+                self.assertEqual(records[0]["ts_ms"], base_offset_sec * 1000 + 1000)
+                self.assertEqual(records[3]["ts_ms"], base_offset_sec * 1000 + 2500)
+
+        # Negative offset (signed 64-bit)
+        neg_opts = opt14("<", -3600) + opt_end("<")
+        neg_pkts = [(10_000_000, make_pkts()[0][1], make_pkts()[0][2])]
+        neg_cap = self._write_pcapng_custom(neg_pkts, endian="<", idb_options=neg_opts, ts_exp=6)
+        records, _, _ = self._run_on_bytes(neg_cap)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["ts_ms"], 10_000_000 - 3_600_000)
+
+        # Malformed option 14 (opt_len != 8): safely ignored without crashing
+        bad_opt14 = struct.pack("<HHI", 14, 4, 12345) + opt_end("<")
+        bad_cap = self._write_pcapng_custom(make_pkts()[:1], endian="<", idb_options=bad_opt14, ts_exp=6)
+        records, _, _ = self._run_on_bytes(bad_cap)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["ts_ms"], 1000)
 
 
 if __name__ == "__main__":

@@ -246,7 +246,7 @@ def _read_exact(fp: BinaryIO, size: int) -> bytes:
     return data
 
 
-def _iter_pcap(fp: BinaryIO, magic: bytes) -> Iterator[tuple[int, int, bytes]]:
+def _iter_pcap(fp: BinaryIO, magic: bytes) -> Iterator[tuple[int, int, bytes, int]]:
     if magic == PCAP_MAGIC_LE_US:
         endian, subsec_div = "<", 1_000
     elif magic == PCAP_MAGIC_BE_US:
@@ -269,16 +269,22 @@ def _iter_pcap(fp: BinaryIO, magic: bytes) -> Iterator[tuple[int, int, bytes]]:
         hdr = fp.read(16)
         if len(hdr) < 16:
             break
-        ts_sec, ts_subsec, incl_len, _ = pkt_hdr_struct.unpack(hdr)
+        ts_sec, ts_subsec, incl_len, orig_len = pkt_hdr_struct.unpack(hdr)
         raw = fp.read(incl_len)
         if len(raw) < incl_len:
             break
         ts_ms = ts_sec * 1000 + (ts_subsec // subsec_div)
-        yield ts_ms, link_type, raw
+        yield ts_ms, link_type, raw, orig_len
 
 
-def _parse_idb_tsresol(options: bytes, endian: str) -> tuple[bool, int]:
-    """Parse PCAPNG IDB option code 9 (if_tsresol). Returns (is_binary, exp)."""
+def _parse_idb_tsresol(options: bytes, endian: str) -> tuple[bool, int, int]:
+    """Parse PCAPNG IDB options 9 (if_tsresol) and 14 (if_tsoffset).
+
+    Returns (is_binary, exp, ts_offset_sec).
+    """
+    is_binary = False
+    exp = 6  # Default: 10^-6 (microseconds)
+    ts_offset_sec = 0
     pos = 0
     total = len(options)
     while pos + 4 <= total:
@@ -290,22 +296,28 @@ def _parse_idb_tsresol(options: bytes, endian: str) -> tuple[bool, int]:
             break
         if opt_code == 9 and opt_len >= 1:
             val = options[pos]
-            return ((val & 0x80) != 0, val & 0x7F)
+            is_binary = (val & 0x80) != 0
+            exp = val & 0x7F
+        elif opt_code == 14 and opt_len == 8:
+            (ts_offset_sec,) = struct.unpack_from(endian + "q", options, pos)
         pos += (opt_len + 3) & ~3
-    return (False, 6)  # Default: 10^-6 (microseconds)
+    return is_binary, exp, ts_offset_sec
 
 
-def _pcapng_ts_to_ms(ts_raw: int, is_binary: bool, exp: int) -> int:
+def _pcapng_ts_to_ms(ts_raw: int, is_binary: bool, exp: int, ts_offset_sec: int = 0) -> int:
     if not is_binary:
         if exp >= 3:
-            return ts_raw // (10 ** (exp - 3))
-        return ts_raw * (10 ** (3 - exp))
-    return (ts_raw * 1000) >> exp
+            base_ms = ts_raw // (10 ** (exp - 3))
+        else:
+            base_ms = ts_raw * (10 ** (3 - exp))
+    else:
+        base_ms = (ts_raw * 1000) >> exp
+    return base_ms + ts_offset_sec * 1000
 
 
-def _iter_pcapng(fp: BinaryIO, first4: bytes) -> Iterator[tuple[int, int, bytes]]:
+def _iter_pcapng(fp: BinaryIO, first4: bytes) -> Iterator[tuple[int, int, bytes, int]]:
     endian = "<"
-    interfaces: list[tuple[int, int, bool, int]] = []  # (link_type, snaplen, is_bin, exp)
+    interfaces: list[tuple[int, int, bool, int, int]] = []  # (link_type, snaplen, is_bin, exp, ts_offset_sec)
     last_ts_ms = 0
     pending_first = first4
 
@@ -345,24 +357,24 @@ def _iter_pcapng(fp: BinaryIO, first4: bytes) -> Iterator[tuple[int, int, bytes]
 
         if block_type == PCAPNG_IDB_TYPE and body_len >= 8:
             link_type, _, snaplen = struct.unpack_from(endian + "HHI", body, 0)
-            is_bin, exp = _parse_idb_tsresol(body[8:], endian)
-            interfaces.append((link_type, snaplen, is_bin, exp))
+            is_bin, exp, ts_offset_sec = _parse_idb_tsresol(body[8:], endian)
+            interfaces.append((link_type, snaplen, is_bin, exp, ts_offset_sec))
         elif block_type == PCAPNG_EPB_TYPE and body_len >= 20:
-            iface_id, ts_hi, ts_lo, cap_len, _ = struct.unpack_from(endian + "IIIII", body, 0)
+            iface_id, ts_hi, ts_lo, cap_len, orig_len = struct.unpack_from(endian + "IIIII", body, 0)
             if iface_id < len(interfaces) and 20 + cap_len <= body_len:
-                link_type, _, is_bin, exp = interfaces[iface_id]
-                ts_ms = _pcapng_ts_to_ms((ts_hi << 32) | ts_lo, is_bin, exp)
+                link_type, _, is_bin, exp, ts_offset_sec = interfaces[iface_id]
+                ts_ms = _pcapng_ts_to_ms((ts_hi << 32) | ts_lo, is_bin, exp, ts_offset_sec)
                 last_ts_ms = ts_ms
-                yield ts_ms, link_type, body[20 : 20 + cap_len]
+                yield ts_ms, link_type, body[20 : 20 + cap_len], orig_len
         elif block_type == PCAPNG_SPB_TYPE and body_len >= 4 and interfaces:
             (orig_len,) = struct.unpack_from(endian + "I", body, 0)
-            link_type, snaplen, _, _ = interfaces[0]
+            link_type, snaplen, _, _, _ = interfaces[0]
             cap_len = min(orig_len, snaplen if snaplen > 0 else orig_len, body_len - 4)
-            yield last_ts_ms, link_type, body[4 : 4 + cap_len]
+            yield last_ts_ms, link_type, body[4 : 4 + cap_len], orig_len
 
 
-def iter_capture_packets(fp: BinaryIO) -> Iterator[tuple[int, int, bytes]]:
-    """Auto-detect PCAP vs PCAPNG and stream (ts_ms, link_type, raw_frame)."""
+def _iter_capture_records(fp: BinaryIO) -> Iterator[tuple[int, int, bytes, int]]:
+    """Auto-detect PCAP vs PCAPNG and stream (ts_ms, link_type, raw_frame, orig_len)."""
     magic = fp.read(4)
     if len(magic) < 4:
         return
@@ -370,6 +382,12 @@ def iter_capture_packets(fp: BinaryIO) -> Iterator[tuple[int, int, bytes]]:
         yield from _iter_pcapng(fp, magic)
     else:
         yield from _iter_pcap(fp, magic)
+
+
+def iter_capture_packets(fp: BinaryIO) -> Iterator[tuple[int, int, bytes]]:
+    """Auto-detect PCAP vs PCAPNG and stream (ts_ms, link_type, raw_frame)."""
+    for ts_ms, link_type, raw, _ in _iter_capture_records(fp):
+        yield ts_ms, link_type, raw
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +405,11 @@ class TcpSegment:
     seq: int
     flags: int
     payload: bytes
+    expected_payload_len: int = -1
+
+    def __post_init__(self) -> None:
+        if self.expected_payload_len < 0:
+            self.expected_payload_len = len(self.payload)
 
 
 def _strip_link_layer(link_type: int, raw: bytes) -> tuple[int, memoryview] | None:
@@ -443,7 +466,7 @@ def _strip_link_layer(link_type: int, raw: bytes) -> tuple[int, memoryview] | No
     return None
 
 
-def _parse_ipv4(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, memoryview] | None:
+def _parse_ipv4(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, memoryview, int] | None:
     if len(buf) < 20 or (buf[0] >> 4) != 4:
         return None
     ihl = (buf[0] & 0x0F) * 4
@@ -457,12 +480,13 @@ def _parse_ipv4(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, m
     if buf[9] != 6:  # TCP only
         return None
     end = min(len(buf), total_len)
+    expected_tcp_len = total_len - ihl
     src_ip = socket.inet_ntop(socket.AF_INET, bytes(buf[12:16]))
     dst_ip = socket.inet_ntop(socket.AF_INET, bytes(buf[16:20]))
-    return src_ip, dst_ip, buf[ihl:end]
+    return src_ip, dst_ip, buf[ihl:end], expected_tcp_len
 
 
-def _parse_ipv6(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, memoryview] | None:
+def _parse_ipv6(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, memoryview, int] | None:
     if len(buf) < 40 or (buf[0] >> 4) != 6:
         return None
     payload_len = (buf[4] << 8) | buf[5]
@@ -496,13 +520,18 @@ def _parse_ipv6(buf: memoryview, stats: "ReconstructStats") -> tuple[str, str, m
             return None
     if next_hdr != 6:
         return None
+    expected_tcp_len = max(0, 40 + payload_len - off) if payload_len > 0 else (end - off)
     src_ip = socket.inet_ntop(socket.AF_INET6, bytes(buf[8:24]))
     dst_ip = socket.inet_ntop(socket.AF_INET6, bytes(buf[24:40]))
-    return src_ip, dst_ip, buf[off:end]
+    return src_ip, dst_ip, buf[off:end], expected_tcp_len
 
 
 def parse_tcp_packet(
-    ts_ms: int, link_type: int, raw: bytes, stats: "ReconstructStats"
+    ts_ms: int,
+    link_type: int,
+    raw: bytes,
+    stats: "ReconstructStats",
+    orig_len: int | None = None,
 ) -> TcpSegment | None:
     stripped = _strip_link_layer(link_type, raw)
     if stripped is None:
@@ -517,16 +546,22 @@ def parse_tcp_packet(
     if parsed_ip is None:
         return None
 
-    src_ip, dst_ip, tcp_buf = parsed_ip
+    src_ip, dst_ip, tcp_buf, expected_tcp_len = parsed_ip
     if len(tcp_buf) < 20:
         return None
     src_port, dst_port, seq = struct.unpack_from(">HHI", tcp_buf, 0)
     data_offset = ((tcp_buf[12] >> 4) & 0x0F) * 4
     flags = tcp_buf[13]
-    if data_offset < 20 or data_offset > len(tcp_buf):
+    if data_offset < 20 or data_offset > expected_tcp_len:
         return None
+    if data_offset > len(tcp_buf):
+        expected_payload_len = expected_tcp_len - data_offset
+        if expected_payload_len <= 0:
+            return None
+        return TcpSegment(ts_ms, src_ip, dst_ip, src_port, dst_port, seq, flags, b"", expected_payload_len)
     payload = bytes(tcp_buf[data_offset:])
-    return TcpSegment(ts_ms, src_ip, dst_ip, src_port, dst_port, seq, flags, payload)
+    expected_payload_len = max(len(payload), expected_tcp_len - data_offset)
+    return TcpSegment(ts_ms, src_ip, dst_ip, src_port, dst_port, seq, flags, payload, expected_payload_len)
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +633,7 @@ class HalfStream:
     def __init__(self) -> None:
         self.next_seq: int | None = None
         self.fin_seen: bool = False
-        self.ooo: list[tuple[int, int, bytes]] = []  # (seq, ts_ms, payload)
+        self.ooo: list[tuple[int, int, bytes, int, bool]] = []  # (seq, ts_ms, payload, expected_len, is_fin)
         self.ooo_bytes: int = 0
         self.frame_buf = bytearray()
         self.buf_pos: int = 0
@@ -633,11 +668,20 @@ class HalfStream:
         max_ooo_bytes: int,
         max_ooo_segments: int,
         stats: ReconstructStats,
-    ) -> tuple[bool, bool]:
-        """Ingest one TCP segment. Returns (appended_data, ooo_overflow)."""
+        expected_payload_len: int | None = None,
+    ) -> tuple[bool, bool, tuple[int, bytes, int, int] | None]:
+        """Ingest one TCP segment. Returns (appended_data, ooo_overflow, snaplen_trunc)."""
         self.last_ts_ms = ts_ms
         is_syn = (flags & TCP_SYN) != 0
         is_fin = (flags & TCP_FIN) != 0
+        if self.desynced:
+            if is_fin:
+                self.fin_seen = True
+            return False, False, None
+
+        wire_len = len(payload)
+        if expected_payload_len is not None and expected_payload_len > wire_len:
+            wire_len = expected_payload_len
 
         if is_syn:
             syn_next = (seq + 1) & 0xFFFFFFFF
@@ -645,84 +689,105 @@ class HalfStream:
                 self.next_seq = syn_next
             elif seq_diff(syn_next, self.next_seq) <= 0:
                 stats.retransmits_dropped += 1
-            if not payload:
-                return False, False
+            if wire_len == 0:
+                return False, False, None
             seq = syn_next
 
         if self.next_seq is None:
             self.next_seq = seq
 
-        if not payload:
+        if wire_len == 0:
             if is_fin and seq_diff(seq, self.next_seq) <= 0:
                 self.fin_seen = True
                 if seq == self.next_seq:
                     self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
-            return False, False
+            return False, False, None
 
         rel = seq_diff(seq, self.next_seq)
-        appended = False
         overflow = False
 
         if rel <= 0:
-            if rel + len(payload) <= 0:
+            if rel + wire_len <= 0:
                 stats.retransmits_dropped += 1
-                return False, False
+                return False, False, None
             if rel < 0:
                 stats.retransmits_dropped += 1
-                payload = payload[-rel:]
+                overlap = -rel
+                payload = payload[overlap:]
+                wire_len -= overlap
+            if wire_len > len(payload):
+                self.next_seq = (self.next_seq + wire_len) & 0xFFFFFFFF
+                if is_fin:
+                    self.fin_seen = True
+                    self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
+                return False, False, (ts_ms, payload, wire_len, len(payload))
             self.frame_buf.extend(payload)
             self.next_seq = (self.next_seq + len(payload)) & 0xFFFFFFFF
-            appended = True
             if is_fin:
                 self.fin_seen = True
                 self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
-            if self.ooo:
-                self._drain_ooo(stats)
-            return appended, False
+            snaplen_trunc = self._drain_ooo(stats) if self.ooo else None
+            return True, False, snaplen_trunc
 
         # Out-of-order segment: buffer up to bounded limit
-        self._insert_ooo(seq, ts_ms, payload)
+        self._insert_ooo(seq, ts_ms, payload, wire_len, is_fin)
+        snaplen_trunc = None
         if self.ooo_bytes > max_ooo_bytes or len(self.ooo) > max_ooo_segments:
             overflow = True
-            self._evict_ooo_gap(stats)
-        return self.available_bytes() > 0, overflow
+            snaplen_trunc = self._evict_ooo_gap(stats)
+        return self.available_bytes() > 0, overflow, snaplen_trunc
 
-    def _insert_ooo(self, seq: int, ts_ms: int, payload: bytes) -> None:
-        self.ooo.append((seq, ts_ms, payload))
+    def _insert_ooo(self, seq: int, ts_ms: int, payload: bytes, expected_len: int, is_fin: bool) -> None:
+        self.ooo.append((seq, ts_ms, payload, expected_len, is_fin))
         self.ooo_bytes += len(payload)
 
-    def _drain_ooo(self, stats: ReconstructStats) -> None:
+    def _drain_ooo(self, stats: ReconstructStats) -> tuple[int, bytes, int, int] | None:
         assert self.next_seq is not None
         self.ooo.sort(key=lambda item: seq_diff(item[0], self.next_seq))
         idx = 0
         total = len(self.ooo)
+        snaplen_trunc: tuple[int, bytes, int, int] | None = None
         while idx < total:
-            seg_seq, seg_ts, seg_data = self.ooo[idx]
+            seg_seq, seg_ts, seg_data, seg_expected, seg_fin = self.ooo[idx]
             rel = seq_diff(seg_seq, self.next_seq)
             if rel > 0:
                 break
             self.ooo_bytes -= len(seg_data)
             idx += 1
-            if rel + len(seg_data) <= 0:
+            if rel + seg_expected <= 0:
                 stats.retransmits_dropped += 1
                 continue
             if rel < 0:
                 stats.retransmits_dropped += 1
-                seg_data = seg_data[-rel:]
+                overlap = -rel
+                seg_data = seg_data[overlap:]
+                seg_expected -= overlap
+            if seg_expected > len(seg_data):
+                self.next_seq = (self.next_seq + seg_expected) & 0xFFFFFFFF
+                if seg_fin:
+                    self.fin_seen = True
+                    self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
+                self.last_ts_ms = max(self.last_ts_ms, seg_ts)
+                snaplen_trunc = (seg_ts, seg_data, seg_expected, len(seg_data))
+                break
             self.frame_buf.extend(seg_data)
             self.next_seq = (self.next_seq + len(seg_data)) & 0xFFFFFFFF
+            if seg_fin:
+                self.fin_seen = True
+                self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
             self.last_ts_ms = max(self.last_ts_ms, seg_ts)
         if idx > 0:
             del self.ooo[:idx]
+        return snaplen_trunc
 
-    def _evict_ooo_gap(self, stats: ReconstructStats) -> None:
+    def _evict_ooo_gap(self, stats: ReconstructStats) -> tuple[int, bytes, int, int] | None:
         """Advance next_seq to earliest buffered OOO segment when cap is exceeded."""
         assert self.next_seq is not None
         if not self.ooo:
-            return
+            return None
         self.ooo.sort(key=lambda item: seq_diff(item[0], self.next_seq))
         self.next_seq = self.ooo[0][0]
-        self._drain_ooo(stats)
+        return self._drain_ooo(stats)
 
 
 def _try_parse_who_are_you(frame: bytes | bytearray) -> tuple[int, int, int] | None:
@@ -880,9 +945,9 @@ class StreamingPcapReconstructor:
 
     def process_stream(self, input_fp: BinaryIO, output_fp: TextIO) -> ReconstructStats:
         buffered = io.BufferedReader(input_fp, buffer_size=1024 * 1024) if not isinstance(input_fp, io.BufferedReader) else input_fp
-        for ts_ms, link_type, raw in iter_capture_packets(buffered):
+        for ts_ms, link_type, raw, orig_len in _iter_capture_records(buffered):
             self.stats.packets_read += 1
-            seg = parse_tcp_packet(ts_ms, link_type, raw, self.stats)
+            seg = parse_tcp_packet(ts_ms, link_type, raw, self.stats, orig_len=orig_len)
             if seg is None:
                 continue
             self.stats.tcp_segments += 1
@@ -933,11 +998,11 @@ class StreamingPcapReconstructor:
             session = self._open_session(key, seg.ts_ms)
 
         session.last_activity_ms = seg.ts_ms
-        if seg.payload or (seg.flags & TCP_SYN):
+        if seg.payload or seg.expected_payload_len > 0 or (seg.flags & TCP_SYN):
             session.has_data_or_syn = True
 
         hs = session.half_stream_for(src_ep)
-        appended, ooo_overflow = hs.ingest(
+        appended, ooo_overflow, snaplen_trunc = hs.ingest(
             seg.seq,
             seg.flags,
             seg.payload,
@@ -945,6 +1010,7 @@ class StreamingPcapReconstructor:
             self.max_ooo_bytes,
             self.max_ooo_segments,
             self.stats,
+            expected_payload_len=seg.expected_payload_len,
         )
         if ooo_overflow:
             self._emit_anomaly(
@@ -959,6 +1025,24 @@ class StreamingPcapReconstructor:
 
         if appended:
             self._pump_session(session, src_ep, seg.ts_ms, output_fp)
+
+        if snaplen_trunc is not None:
+            trunc_ts, trunc_raw, expected_len, captured_len = snaplen_trunc
+            self._emit_anomaly(
+                session,
+                trunc_ts,
+                session.direction_for(src_ep),
+                "SNAPLEN_TRUNCATED",
+                hs.stream_offset + hs.available_bytes(),
+                trunc_raw,
+                output_fp,
+                extra_fields={
+                    "expected_len": expected_len,
+                    "captured_len": captured_len,
+                },
+            )
+            hs.desynced = True
+            hs.clear_buffers()
 
         if is_rst:
             self._close_session(key, "TRUNCATED_FRAME", output_fp)
@@ -1122,6 +1206,7 @@ class StreamingPcapReconstructor:
         raw_bytes: bytes,
         output_fp: TextIO,
         stream_hash: int = 0,
+        extra_fields: dict[str, int] | None = None,
     ) -> None:
         session.frame_seq += 1
         self.stats.anomalies += 1
@@ -1144,6 +1229,8 @@ class StreamingPcapReconstructor:
             "error_code": error_code,
             "stream_offset": stream_offset,
         }
+        if extra_fields:
+            record.update(extra_fields)
         self._write_if_matched(record, "Anomaly", output_fp)
 
     def _write_if_matched(self, record: dict, system_name: str, output_fp: TextIO) -> None:
