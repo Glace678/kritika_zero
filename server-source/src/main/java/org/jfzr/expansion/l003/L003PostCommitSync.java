@@ -11,6 +11,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.CombatModifiers;
 import org.jfzr.combat.SkillBlessings;
@@ -105,6 +106,20 @@ public final class L003PostCommitSync {
 
   public static SyncResult afterCommit(
       GameContext ctx, Session clientSession, SyncRequest request) {
+    return afterCommit(ctx, clientSession, request, null, null);
+  }
+
+  /**
+   * Executes post-commit cleanup, self sync, and town AOI broadcast using functional suppliers
+   * for {@code SpatialAoiGrid.Scenes} and {@code VillagePositionStream} so callers in other
+   * packages never need direct field access to {@code GameHandler.aoi} / {@code villagePositions}.
+   */
+  public static SyncResult afterCommit(
+      GameContext ctx,
+      Session clientSession,
+      SyncRequest request,
+      Supplier<SpatialAoiGrid.Scenes> aoiSupplier,
+      Supplier<VillagePositionStream> villagePositionsSupplier) {
     Objects.requireNonNull(ctx, "ctx");
     Objects.requireNonNull(clientSession, "clientSession");
     Objects.requireNonNull(request, "request");
@@ -114,13 +129,20 @@ public final class L003PostCommitSync {
       throw new IllegalArgumentException("Session has no bound character");
     }
 
+    SpatialAoiGrid.Scenes resolvedAoi =
+        aoiSupplier != null ? aoiSupplier.get() : request.aoi();
+    VillagePositionStream resolvedVillagePositions =
+        villagePositionsSupplier != null
+            ? villagePositionsSupplier.get()
+            : request.villagePositions();
+
     CombatCleanupSummary cleanup =
         clearCombatState(ctx, clientSession, cid, request.buffScheduler(), request.nowMs());
     byte[] promotedPayload = updateActorPayload(request);
     publishSelfFrames(ctx, clientSession, cid, request);
     refreshSelfEquipmentAndStatus(ctx, clientSession, cid);
     AoiBroadcastSummary aoiSummary =
-        broadcastTownAoi(ctx, clientSession, cid, request.aoi(), request.villagePositions());
+        broadcastTownAoi(ctx, clientSession, cid, resolvedAoi, resolvedVillagePositions);
 
     return new SyncResult(
         cleanup.detachedBuffs(),

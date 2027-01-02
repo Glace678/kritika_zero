@@ -49,12 +49,7 @@ public final class L003SkillMigrationEngine {
 
   public Result migrate(Request request, long lockTimeoutMs) {
     Objects.requireNonNull(request, "request");
-    if (request.characterId() <= 0L) {
-      throw new Rejected(Reason.INVALID_REQUEST, "Invalid characterId: " + request.characterId());
-    }
-    if (lockTimeoutMs < 0L) {
-      throw new Rejected(Reason.INVALID_REQUEST, "Negative lockTimeoutMs: " + lockTimeoutMs);
-    }
+    validateRequestAndTimeout(request, lockTimeoutMs);
     L003CharacterLockTable.LockLease lease =
         lockTable.tryAcquire(request.characterId(), lockTimeoutMs);
     if (lease == null) {
@@ -67,10 +62,57 @@ public final class L003SkillMigrationEngine {
     }
   }
 
+  /**
+   * Executes skill migration inside an existing caller-managed {@link WriteTxn} connection
+   * (for example inside {@code L003SafeZoneGate.executeGuarded}) to avoid nested SQLite write-lock
+   * self-deadlock ({@code SQLITE_BUSY}). Caller owns transaction commit/rollback and connection
+   * lifecycle.
+   */
+  public Result migrateInTxn(Connection conn, Request request) {
+    return migrateInTxn(conn, request, defaultLockTimeoutMs);
+  }
+
+  public Result migrateInTxn(Connection conn, Request request, long lockTimeoutMs) {
+    Objects.requireNonNull(conn, "conn");
+    Objects.requireNonNull(request, "request");
+    validateRequestAndTimeout(request, lockTimeoutMs);
+    L003CharacterLockTable.LockLease lease =
+        lockTable.tryAcquire(request.characterId(), lockTimeoutMs);
+    if (lease == null) {
+      throw new Rejected(
+          Reason.LOCK_BUSY,
+          "Concurrent migration in progress for character " + request.characterId());
+    }
+    try (lease) {
+      return executeInTxn(conn, request);
+    }
+  }
+
+  private static void validateRequestAndTimeout(Request request, long lockTimeoutMs) {
+    if (request.characterId() <= 0L) {
+      throw new Rejected(Reason.INVALID_REQUEST, "Invalid characterId: " + request.characterId());
+    }
+    if (lockTimeoutMs < 0L) {
+      throw new Rejected(Reason.INVALID_REQUEST, "Negative lockTimeoutMs: " + lockTimeoutMs);
+    }
+  }
+
   private Result executeAtomic(Request request) {
-    String changeKey = resolveChangeKey(request.voucherUid());
     try (Connection conn = db.open();
         WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+      Result result = executeInTxn(conn, request);
+      txn.commit();
+      return result;
+    } catch (Rejected rejected) {
+      throw rejected;
+    } catch (Exception failure) {
+      throw new IllegalStateException("L003 atomic skill migration failed", failure);
+    }
+  }
+
+  private Result executeInTxn(Connection conn, Request request) {
+    String changeKey = resolveChangeKey(request.voucherUid());
+    try {
       ClassTransition transition = L003SkillLedgerSupport.validateAndLoadTransition(conn, request);
       L003SkillLedgerSupport.ensureChangeKeyUnused(conn, request.characterId(), changeKey);
       L003SkillLedgerSupport.debitVoucherIfPresent(
@@ -86,7 +128,6 @@ public final class L003SkillMigrationEngine {
       InitSummary initialized =
           L003SkillStateSupport.initializeNewClassSkills(
               conn, transition, request.characterId(), changeKey);
-      txn.commit();
       return new Result(
           request.characterId(),
           transition.oldClassId(),
