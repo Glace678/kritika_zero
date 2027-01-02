@@ -183,7 +183,8 @@ final class CashShopStore {
     if (!TradeModels.tableExists(connection, "character_cash_storage")) {
       throw new BusinessRejectionException("Cash storage table unavailable");
     }
-    ensureColumn(connection, "character_cash_storage", "purchase_log_id", "INTEGER");
+    ensureColumn(
+        connection, "character_cash_storage", "purchase_log_id", "INTEGER NOT NULL DEFAULT 0");
     int level = readCharacterLevelSafe(connection, characterId);
     if (storageFull(connection, characterId, level)) {
       throw new BusinessRejectionException("Cash storage full");
@@ -193,7 +194,7 @@ final class CashShopStore {
     String sql =
         "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
             + "status,tab,slot_index,stack_count,purchase_log_id)"
-            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,NULL)";
+            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,0)";
     try (PreparedStatement insertStorage = connection.prepareStatement(sql)) {
       insertStorage.setLong(1, characterId);
       insertStorage.setLong(2, itemRowId);
@@ -653,7 +654,8 @@ final class CashShopStore {
   }
 
   private static void ensurePurchaseRefundSchema(Connection connection) throws SQLException {
-    ensureColumn(connection, "character_cash_storage", "purchase_log_id", "INTEGER");
+    ensureColumn(
+        connection, "character_cash_storage", "purchase_log_id", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(connection, "cash_purchase_log", "refund_storage_id", "INTEGER");
     ensureColumn(connection, "cash_purchase_log", "refunded_at", "INTEGER");
   }
