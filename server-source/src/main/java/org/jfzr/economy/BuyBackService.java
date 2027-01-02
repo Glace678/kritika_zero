@@ -50,11 +50,13 @@ public final class BuyBackService {
     }
 
     long total = Math.multiplyExact(n, unit);
-    boolean hasExpire = hasExpireColumn(connection);
+    ensureBoundColumn(connection);
+    boolean hasExpire = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean hasBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
     int changed =
         EconomyTransaction.change(
             connection,
-            rememberSql(hasExpire),
+            rememberSql(hasExpire, hasBound),
             vendor,
             total,
             n,
@@ -129,6 +131,7 @@ public final class BuyBackService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          ensureBoundColumn(connection);
           Sale sale = readSale(connection, owner, vendor, ticket);
           var linked = MerchantRecoveryVault.restoreAdvertised(connection, db, owner, vendor, ticket);
           if (linked != null) {
@@ -167,7 +170,8 @@ public final class BuyBackService {
       long price,
       boolean full,
       String item,
-      int misses) {}
+      int misses,
+      int bound) {}
 
   private record Serial(long high, long low) {}
 
@@ -176,7 +180,7 @@ public final class BuyBackService {
     try (var findTrack =
         connection.prepareStatement(
             "SELECT original_instance,original_tab,original_slot,serial_hi,serial_lo,amount,"
-                + "sold_for,was_full,item_id,misses FROM track2_merchant_sale "
+                + "sold_for,was_full,item_id,misses,is_bound FROM track2_merchant_sale "
                 + "WHERE owner=? AND vendor=? AND id=?"
                 + UNEXPIRED_SALE)) {
       findTrack.setLong(1, owner);
@@ -196,7 +200,8 @@ public final class BuyBackService {
             rows.getLong(7),
             rows.getInt(8) != 0,
             rows.getString(9),
-            rows.getInt(10));
+            rows.getInt(10),
+            rows.getInt(11));
       }
     }
   }
@@ -288,46 +293,53 @@ public final class BuyBackService {
 
   
 
-  private static boolean hasExpireColumn(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement();
-        var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
-      while (rows.next()) {
-        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
-          return true;
-        }
+  private static void ensureBoundColumn(Connection connection) throws SQLException {
+    if (!TradeModels.columnExists(connection, "track2_merchant_sale", "is_bound")) {
+      try (var statement = connection.createStatement()) {
+        statement.execute(
+            "ALTER TABLE track2_merchant_sale ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0 CHECK(is_bound IN(0,1))");
       }
-      return false;
     }
   }
 
-  private static String rememberSql(boolean hasExpire) {
+  private static String rememberSql(boolean hasExpire, boolean hasBound) {
     String expireExpr = hasExpire ? "v.expire_time" : "''";
     String expireFilter = hasExpire ? UNEXPIRED_INVENTORY : "";
+    String boundExpr = hasBound ? "COALESCE(v.is_bound,0)" : "0";
     return """
         INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,original_tab,original_slot,item_id,item_row_id,
-           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses)
+           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses,is_bound)
         SELECT v.character_id,?,?,v.id,v.stack_count=?,v.tab,v.slot_index,v.item_id,v.item_row_id,v.item_serial,COALESCE(v.item_serial_hi,0),
-           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0)
+           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0),%s
         FROM character_inventory v LEFT JOIN solo_enhance_blessing b ON b.character_id=v.character_id AND b.instance_id=v.id
         WHERE v.character_id=? AND v.id=? AND v.equipped=0 AND v.stack_count>=? AND v.slot_index>=0%s"""
-        .formatted(expireExpr, expireFilter);
+        .formatted(expireExpr, boundExpr, expireFilter);
   }
 
   private static void restoreInventory(
       Connection connection, long owner, long ticket, Sale sale, int slot, Serial serial)
       throws SQLException {
+    boolean hasExpire = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean hasBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    if (!hasBound && sale.bound() != 0) {
+      throw new IllegalStateException(
+          "Cannot restore bound buyback item: character_inventory.is_bound column is missing");
+    }
+    String expireCol = hasExpire ? ",expire_time" : "";
+    String boundCol = hasBound ? ",is_bound" : "";
     String sql =
-        (hasExpireColumn(connection)
-            ? """
-              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-                   stack_count,equipped,created_at,enhance_level,option_choice,expire_time,tab)
-              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,expire_time,original_tab
-              FROM track2_merchant_sale WHERE id=? AND owner=?"""
-            : """
-              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-                   stack_count,equipped,created_at,enhance_level,option_choice,tab)
-              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,original_tab
-              FROM track2_merchant_sale WHERE id=? AND owner=?""")
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,"
+            + "created_at,enhance_level,option_choice"
+            + expireCol
+            + ",tab"
+            + boundCol
+            + ") SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,"
+            + "created_at,enhance_level,option_choice"
+            + expireCol
+            + ",original_tab"
+            + boundCol
+            + " FROM track2_merchant_sale WHERE id=? AND owner=?"
             + UNEXPIRED_SALE;
     int changes =
         EconomyTransaction.change(
