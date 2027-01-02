@@ -243,22 +243,27 @@ public record ParallelMazeRules(
     return floorConfiguredStep(maze.steps(), base, minStep);
   }
 
-  /** 通关指定阶层后按规则计算下一解锁阶层上限（向下取最大合法配置阶层）。 */
+  /** 通关指定阶层后按升序配置阶层列表索引步进计算下一解锁阶层上限（夹紧至合法配置范围）。 */
   public static int nextUnlockedStep(
       StageReferences.Maze maze, int clearedStep, boolean withinTimeLimit) {
     if (maze == null || maze.steps().isEmpty()) {
       return 0;
     }
-    int minStep = Integer.MAX_VALUE;
-    for (int step : maze.steps()) {
-      if (step < minStep) {
-        minStep = step;
-      }
-    }
+    List<Integer> sortedSteps = sortedConfiguredSteps(maze.steps());
     int bonus = withinTimeLimit && maze.rules() != null ? maze.rules().bonusSteps() : 0;
-    long target = (long) Math.max(0, clearedStep) + 1L + bonus;
-    int clampedTarget = target > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) target;
-    return floorConfiguredStep(maze.steps(), clampedTarget, minStep);
+    long advance = 1L + bonus;
+    int idx = Collections.binarySearch(sortedSteps, clearedStep);
+    int baseIndex = idx >= 0 ? idx : -(idx + 1) - 1;
+    long rawNextIndex = (long) baseIndex + advance;
+    int maxIndex = sortedSteps.size() - 1;
+    int clampedIndex = (int) Math.max(0L, Math.min(maxIndex, rawNextIndex));
+    return sortedSteps.get(clampedIndex);
+  }
+
+  private static List<Integer> sortedConfiguredSteps(Set<Integer> steps) {
+    List<Integer> sorted = new ArrayList<>(steps);
+    Collections.sort(sorted);
+    return sorted;
   }
 
   private static int floorConfiguredStep(java.util.Set<Integer> steps, int target, int minStep) {
