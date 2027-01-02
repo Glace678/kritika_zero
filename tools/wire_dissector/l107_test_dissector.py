@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
+import shutil
 import struct
+import subprocess
+import tempfile
 import unittest
 
 from tools.wire_dissector.l107_container_codec import (
@@ -30,7 +34,10 @@ from tools.wire_dissector.l107_diff_reporter import (
 from tools.wire_dissector.l107_opcode_registry import OpcodeRegistry
 from tools.wire_dissector.l107_raw_lzma import (
     DEFAULT_ACCOUNT_OPTION_PROPS,
+    DEFAULT_MAX_DICTIONARY_BYTES,
     EVENT_CONFIG_FIELDS,
+    EVENT_BUFFER_TYPE_TAG,
+    EVENT_CONFIG_TYPE_TAG,
     OPCODE_ACCOUNT_OPTION,
     OPCODE_PERIOD_EVENT_INFOS,
     LzmaBombError,
@@ -190,6 +197,105 @@ class TestRawLzmaCodec(unittest.TestCase):
         self.assertEqual(decoded, DEFAULT_ACCOUNT_OPTION_PROPS)
         with self.assertRaises(RawLzmaError):
             LzmaProperties.decode(b"\x5d\x00\x40")
+
+    def test_dictionary_limit_4mib_boundary(self) -> None:
+        self.assertEqual(DEFAULT_MAX_DICTIONARY_BYTES, 4 * 1024 * 1024)
+        max_props = LzmaProperties(3, 0, 2, DEFAULT_MAX_DICTIONARY_BYTES)
+        self.assertEqual(max_props.dict_size, 4 * 1024 * 1024)
+        self.assertEqual(LzmaProperties.decode(max_props.encode()), max_props)
+        with self.assertRaises(RawLzmaError):
+            LzmaProperties(3, 0, 2, DEFAULT_MAX_DICTIONARY_BYTES + 1)
+        with self.assertRaises(RawLzmaError):
+            LzmaProperties.decode(bytes.fromhex("5d00000004"))
+        with self.assertRaises(RawLzmaError):
+            LzmaProperties.decode(struct.pack("<BI", 0x5D, DEFAULT_MAX_DICTIONARY_BYTES + 1))
+
+    def test_java_no_eos_samples_and_empty_plaintext_and_trailing_garbage(self) -> None:
+        # Deterministic Java xz-1.12.jar (useEndMarker=false) sample that previously triggered LzmaBombError
+        java_plain = bytes.fromhex(
+            "70c34cbf0f057dbad0b1ab8be48b9ecfdbbe62312756febdbda719193b594972"
+            "7bedac4f818f7627035c179b615d181b"
+        )
+        java_comp = bytes.fromhex(
+            "003830c58bf07bd662c7a49eb512f7418cd711a17de899576491ca633b55110e"
+            "db0233124c48214e2551ddcc44d8134d466032cab2ff432000"
+        )
+        self.assertEqual(
+            decompress_raw_lzma(java_comp, DEFAULT_ACCOUNT_OPTION_PROPS, len(java_plain)),
+            java_plain,
+        )
+        with self.assertRaises(RawLzmaError):
+            decompress_raw_lzma(java_comp + b"\x00", DEFAULT_ACCOUNT_OPTION_PROPS, len(java_plain))
+        with self.assertRaises(RawLzmaError):
+            decompress_raw_lzma(java_comp[:-2], DEFAULT_ACCOUNT_OPTION_PROPS, len(java_plain))
+
+        # Empty plaintext (expected_output_bytes == 0) for both Java no-EOS and Python EOS streams
+        for empty_comp in (bytes.fromhex("0000000000"), compress_raw_lzma(b"")):
+            self.assertEqual(decompress_raw_lzma(empty_comp, DEFAULT_ACCOUNT_OPTION_PROPS, 0), b"")
+            with self.assertRaises(RawLzmaError):
+                decompress_raw_lzma(empty_comp + b"\xaa", DEFAULT_ACCOUNT_OPTION_PROPS, 0)
+
+        # Wrap Java no-EOS sample into 0x0867 and 0x6C70 event config frames
+        token = f"{base64.b64encode(java_comp).decode('ascii')}|{len(java_comp)}|{len(java_plain)}".encode("utf-8")
+        body_0867 = struct.pack("<QH", 42, len(token) + 1) + token + b"\x00" + struct.pack("<BI", 0, 1)
+        self.assertEqual(decode_account_option_0867(body_0867).plaintext, java_plain)
+
+        evt_body = (
+            struct.pack(
+                "<HHHHI",
+                opcode_hash16(EVENT_CONFIG_FIELDS[0x6C70]),
+                EVENT_CONFIG_TYPE_TAG,
+                opcode_hash16("Buffer"),
+                EVENT_BUFFER_TYPE_TAG,
+                len(java_comp),
+            )
+            + java_comp
+            + struct.pack("<II", len(java_comp), len(java_plain))
+            + DEFAULT_ACCOUNT_OPTION_PROPS.encode()
+        )
+        self.assertEqual(decode_event_config(0x6C70, evt_body).plaintext, java_plain)
+
+    def test_java_xz_100_random_no_eos_streams_and_trailing_garbage(self) -> None:
+        xz_jar = Path(__file__).resolve().parents[2] / "app" / "lib" / "xz-1.12.jar"
+        if not (xz_jar.is_file() and shutil.which("java") and shutil.which("javac")):
+            self.skipTest("Java toolchain or app/lib/xz-1.12.jar unavailable")
+        java_src = (
+            "import java.io.*; import java.util.*; import org.tukaani.xz.*;\n"
+            "public class LzmaInteropCheck {\n"
+            "  public static void main(String[] a) throws Exception {\n"
+            "    Random r = new Random(20260401L); Base64.Encoder e = Base64.getEncoder();\n"
+            "    for (int i = 0; i < 100; i++) {\n"
+            "      byte[] d = new byte[1 + r.nextInt(4096)]; r.nextBytes(d);\n"
+            "      LZMA2Options o = new LZMA2Options(5); o.setNiceLen(32);\n"
+            "      o.setLcLp(3, 0); o.setPb(2); o.setDictSize(16384);\n"
+            "      ByteArrayOutputStream out = new ByteArrayOutputStream();\n"
+            "      try (LZMAOutputStream z = new LZMAOutputStream(out, o, false)) { z.write(d); }\n"
+            "      System.out.println(e.encodeToString(d) + \"|\" + e.encodeToString(out.toByteArray()));\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = Path(tmpdir) / "LzmaInteropCheck.java"
+            src_path.write_text(java_src, encoding="utf-8")
+            subprocess.run(["javac", "-cp", str(xz_jar), str(src_path)], check=True)
+            proc = subprocess.run(
+                ["java", "-cp", f"{xz_jar}:{tmpdir}", "LzmaInteropCheck"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 100)
+        for line in lines:
+            raw_b64, comp_b64 = line.split("|")
+            raw, comp = base64.b64decode(raw_b64), base64.b64decode(comp_b64)
+            self.assertEqual(
+                decompress_raw_lzma(comp, DEFAULT_ACCOUNT_OPTION_PROPS, len(raw)),
+                raw,
+            )
+            with self.assertRaises(RawLzmaError):
+                decompress_raw_lzma(comp + b"\x5a", DEFAULT_ACCOUNT_OPTION_PROPS, len(raw))
 
     def test_0867_account_option_roundtrip_and_1bit_tamper(self) -> None:
         json_a = '{"bgmVolume":80,"sfxVolume":75,"cameraShake":true,"uiScale":100,"lang":"zh-CN"}'

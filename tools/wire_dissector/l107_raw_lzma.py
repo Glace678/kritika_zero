@@ -13,6 +13,7 @@ import struct
 
 MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_DECOMPRESS_BYTES = 4 * 1024 * 1024
+DEFAULT_MAX_DICTIONARY_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_EXPANSION_RATIO = 64
 MIN_RATIO_CHECK_BYTES = 4096
 STREAM_CHUNK_BYTES = 8192
@@ -58,7 +59,7 @@ class LzmaProperties:
             and self.lp >= 0
             and self.lc + self.lp <= 4
             and 0 <= self.pb <= 4
-            and 4096 <= self.dict_size <= MAX_BYTES
+            and 4096 <= self.dict_size <= DEFAULT_MAX_DICTIONARY_BYTES
         )
         if not valid_bits:
             raise RawLzmaError(
@@ -75,7 +76,7 @@ class LzmaProperties:
         if len(raw_5b) != 5:
             raise RawLzmaError(f"LZMA properties require 5 bytes, got {len(raw_5b)}")
         prop_byte, dict_size = struct.unpack("<BI", raw_5b)
-        if prop_byte >= 225 or dict_size > MAX_BYTES:
+        if prop_byte >= 225 or dict_size > DEFAULT_MAX_DICTIONARY_BYTES:
             raise RawLzmaError(
                 f"Invalid LZMA property block: prop=0x{prop_byte:02X}, dict={dict_size}"
             )
@@ -181,15 +182,13 @@ def _check_runtime_bomb(
 def _read_bounded_stream(
     decompressor: lzma.LZMADecompressor,
     compressed: bytes,
-    expected_output_bytes: int | None,
     max_output_bytes: int,
     max_expansion_ratio: int,
 ) -> bytes:
     output = bytearray()
     pending = compressed
-    target = expected_output_bytes if expected_output_bytes is not None else max_output_bytes
     while not decompressor.eof:
-        remaining = target - len(output)
+        remaining = max_output_bytes - len(output)
         if remaining <= 0:
             break
         step = min(STREAM_CHUNK_BYTES, remaining)
@@ -205,7 +204,68 @@ def _read_bounded_stream(
     extra = b"" if decompressor.eof else decompressor.decompress(pending, max_length=1)
     if extra:
         raise LzmaBombError(
-            f"LZMA stream output exceeds allowed size {target}B (potential zip bomb)"
+            f"LZMA stream output exceeds allowed size {max_output_bytes}B (potential zip bomb)"
+        )
+    return bytes(output)
+
+
+def _probe_raw_overflow(
+    compressed: bytes,
+    props: LzmaProperties,
+    expected_output_bytes: int,
+    max_output_bytes: int,
+) -> bool:
+    probe_limit = min(expected_output_bytes + 1, max_output_bytes + 1)
+    decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=props.to_filter())
+    produced = 0
+    pending = compressed
+    try:
+        while not decompressor.eof and produced < probe_limit:
+            step = min(STREAM_CHUNK_BYTES, probe_limit - produced)
+            chunk = decompressor.decompress(pending, max_length=step)
+            pending = b""
+            produced += len(chunk)
+            if not chunk and decompressor.needs_input:
+                break
+    except lzma.LZMAError:
+        return False
+    return produced > expected_output_bytes
+
+
+def _read_sized_stream(
+    compressed: bytes,
+    props: LzmaProperties,
+    expected_output_bytes: int,
+    max_output_bytes: int,
+    max_expansion_ratio: int,
+) -> bytes:
+    header = props.encode() + struct.pack("<Q", expected_output_bytes)
+    decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+    output = bytearray()
+    pending = header + compressed
+    while not decompressor.eof:
+        remaining = expected_output_bytes - len(output)
+        step = min(STREAM_CHUNK_BYTES, remaining) if remaining > 0 else 1
+        chunk = decompressor.decompress(pending, max_length=step)
+        pending = b""
+        if chunk:
+            output.extend(chunk)
+            _check_runtime_bomb(
+                len(output), len(compressed), max_output_bytes, max_expansion_ratio
+            )
+            if len(output) > expected_output_bytes:
+                raise LzmaBombError(
+                    f"LZMA stream output exceeds allowed size {expected_output_bytes}B (potential zip bomb)"
+                )
+        if not chunk and decompressor.needs_input:
+            break
+    if not decompressor.eof or len(output) != expected_output_bytes:
+        raise RawLzmaError(
+            f"LZMA output length {len(output)}B differs from expected {expected_output_bytes}B"
+        )
+    if decompressor.unused_data:
+        raise RawLzmaError(
+            f"Unread compressed suffix: {len(decompressor.unused_data)} trailing bytes"
         )
     return bytes(output)
 
@@ -217,18 +277,29 @@ def decompress_raw_lzma(
     max_output_bytes: int = DEFAULT_MAX_DECOMPRESS_BYTES,
     max_expansion_ratio: int = DEFAULT_MAX_EXPANSION_RATIO,
 ) -> bytes:
+    if props.dict_size > DEFAULT_MAX_DICTIONARY_BYTES:
+        raise RawLzmaError(
+            f"LZMA dictionary size {props.dict_size}B exceeds limit {DEFAULT_MAX_DICTIONARY_BYTES}B"
+        )
     _validate_limits(compressed, expected_output_bytes, max_output_bytes, max_expansion_ratio)
+    if expected_output_bytes is not None:
+        try:
+            return _read_sized_stream(
+                compressed, props, expected_output_bytes, max_output_bytes, max_expansion_ratio
+            )
+        except lzma.LZMAError as exc:
+            if _probe_raw_overflow(compressed, props, expected_output_bytes, max_output_bytes):
+                raise LzmaBombError(
+                    f"LZMA stream output exceeds allowed size {expected_output_bytes}B (potential zip bomb)"
+                ) from exc
+            raise RawLzmaError(f"Cannot decode raw LZMA stream: {exc}") from exc
     decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=props.to_filter())
     try:
         plain = _read_bounded_stream(
-            decompressor, compressed, expected_output_bytes, max_output_bytes, max_expansion_ratio
+            decompressor, compressed, max_output_bytes, max_expansion_ratio
         )
     except lzma.LZMAError as exc:
         raise RawLzmaError(f"Cannot decode raw LZMA stream: {exc}") from exc
-    if expected_output_bytes is not None and len(plain) != expected_output_bytes:
-        raise RawLzmaError(
-            f"LZMA output length {len(plain)}B differs from expected {expected_output_bytes}B"
-        )
     if decompressor.unused_data:
         raise RawLzmaError(
             f"Unread compressed suffix: {len(decompressor.unused_data)} trailing bytes"
