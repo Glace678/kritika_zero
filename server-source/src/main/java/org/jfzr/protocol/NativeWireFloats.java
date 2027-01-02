@@ -14,6 +14,10 @@ final class NativeWireFloats {
     float amount;
     if (wire.reading) {
       amount = Float.intBitsToFloat((int) wire.raw(4, 0L));
+      if (!Float.isFinite(amount)) {
+        throw wire.error("Nonfinite float");
+      }
+      wire.values.put(key, amount);
     } else {
       Object currentInput = wire.input(key);
       if (!(currentInput instanceof Number number)) {
@@ -21,15 +25,12 @@ final class NativeWireFloats {
       }
 
       amount = number.floatValue();
+      if (!Float.isFinite(amount)) {
+        throw wire.error("Nonfinite float");
+      }
       wire.raw(4, (long) Float.floatToRawIntBits(amount));
     }
 
-    if (!Float.isFinite(amount)) {
-      throw wire.error("Nonfinite float");
-    }
-    if (wire.reading) {
-      wire.values.put(key, amount);
-    }
     wire.field(key, "f32", currentPosition, amount);
     return amount;
   }
@@ -39,6 +40,10 @@ final class NativeWireFloats {
     double amount;
     if (wire.reading) {
       amount = Double.longBitsToDouble(wire.raw(8, 0L));
+      if (!Double.isFinite(amount)) {
+        throw wire.error("Nonfinite double");
+      }
+      wire.values.put(key, amount);
     } else {
       Object currentInput = wire.input(key);
       if (!(currentInput instanceof Number number)) {
@@ -46,15 +51,12 @@ final class NativeWireFloats {
       }
 
       amount = number.doubleValue();
+      if (!Double.isFinite(amount)) {
+        throw wire.error("Nonfinite double");
+      }
       wire.raw(8, Double.doubleToRawLongBits(amount));
     }
 
-    if (!Double.isFinite(amount)) {
-      throw wire.error("Nonfinite double");
-    }
-    if (wire.reading) {
-      wire.values.put(key, amount);
-    }
     wire.field(key, "f64", currentPosition, amount);
     return amount;
   }
