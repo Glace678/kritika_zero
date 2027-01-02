@@ -987,10 +987,18 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           threshold);
       session.revoke();
     }
+    if (isStageLoadRoute(target) || session.isRevoked()) {
+      StageLifecycleRouter.clearEntryInProgress(session);
+    }
     if (session.isRevoked()) {
       clearConsecutiveRouteFailures(session);
       closeChannelQuietly(session);
     }
+  }
+
+  private static boolean isStageLoadRoute(Target<GameHandler> target) {
+    return target != null
+        && ("stage.load".equals(target.name()) || "stage.loaded".equals(target.name()));
   }
 
   static int maxConsecutiveRouteFailures() {
