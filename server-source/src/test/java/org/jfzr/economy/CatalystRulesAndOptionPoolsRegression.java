@@ -32,6 +32,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
     testSpecializedCategoryAndNonAddPools(tmp.resolve("pools.db"), res);
     testRouterSkipsExpiredCatalystStack(tmp.resolve("router.db"), res);
     testModifierReidentifyPoolsAndSegmentedLimits(tmp.resolve("modifiers.db"), res);
+    testAccessoryAliasesReidentifyAndWear(tmp.resolve("accessory-aliases.db"), res);
     System.out.println("ALL CATALYST SDB RULES & OPTION POOLS REGRESSION CHECKS PASSED!");
   }
 
@@ -210,7 +211,102 @@ public final class CatalystRulesAndOptionPoolsRegression {
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206") == protBefore,
           "rejected modifier reidentify must atomically roll back catalyst and protector");
     }
-    System.out.println("PASS [4/4]: 修饰重鉴定真实池模式、无保护石直落、分段保护石与 0xD73C 记账");
+    System.out.println("PASS [4/5]: 修饰重鉴定真实池模式、无保护石直落、分段保护石与 0xD73C 记账");
+  }
+
+  private static void testAccessoryAliasesReidentifyAndWear(Path dbPath, Path res) throws Exception {
+    List<String> accessories =
+        List.of("NECK", "EAR", "FINGER", "BELTACC", "BRACELET", "BELT", "NECKLACE");
+    List<String> armors = List.of("HEAD", "UPPER");
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      createSchema(db);
+      seedAccessoryAliasRows(db, accessories, armors);
+      var svc = new RepairAndOptionService(db, res);
+
+      for (int i = 0; i < accessories.size(); i++) {
+        String part = accessories.get(i);
+        long bagId = 700L + i;
+        long wornId = 800L + i;
+        svc.reidentifyBag(1L, 0, i, "Cat_Acc", 100L + i);
+        req(queryStats(db, bagId).contains("GoodOpt=50.0"),
+            "ACCESSORY catalyst should reidentify " + part);
+        double next = svc.wear(1L, wornId, RepairAndOptionService.Wear.ACCESSORY_HIT);
+        req(Math.abs(next - 99.9) < 1e-6, "ACCESSORY_HIT should wear " + part + " to 99.9");
+        expectReject(
+            () -> svc.wear(1L, wornId, RepairAndOptionService.Wear.ARMOR_HIT),
+            "ARMOR_HIT must reject accessory " + part);
+      }
+
+      // Single-part cross-alias TargetItemType=NECKLACE matches part=NECK.
+      svc.reidentifyBag(1L, 0, 0, "Cat_Necklace", 200L);
+      req(queryStats(db, 700L).contains("GoodOpt=50.0"),
+          "NECKLACE catalyst should reidentify NECK via canonical alias");
+
+      // Whitespace/case-insensitive part normalization in wear().
+      double normWear = svc.wear(1L, 899L, RepairAndOptionService.Wear.ACCESSORY_HIT);
+      req(Math.abs(normWear - 99.9) < 1e-6, "ACCESSORY_HIT should handle lowercase/padded part");
+
+      for (int i = 0; i < armors.size(); i++) {
+        String part = armors.get(i);
+        int bagSlot = accessories.size() + i;
+        long wornId = 900L + i;
+        long seed = 300L + i;
+        expectReject(
+            () -> svc.reidentifyBag(1L, 0, bagSlot, "Cat_Acc", seed),
+            "ACCESSORY catalyst must reject armor " + part);
+        expectReject(
+            () -> svc.wear(1L, wornId, RepairAndOptionService.Wear.ACCESSORY_HIT),
+            "ACCESSORY_HIT must reject armor " + part);
+        double armorNext = svc.wear(1L, wornId, RepairAndOptionService.Wear.ARMOR_HIT);
+        req(Math.abs(armorNext - 99.9) < 1e-6, "ARMOR_HIT should still wear armor " + part);
+      }
+    }
+    System.out.println("PASS [5/5]: 饰品部位别名统一校验（重鉴定 TargetItemType=ACCESSORY 与 wear ACCESSORY_HIT）");
+  }
+
+  private static void seedAccessoryAliasRows(
+      Database db, List<String> accessories, List<String> armors) throws Exception {
+    exec(db, "INSERT INTO game_character VALUES(1, 50000, 65)");
+    exec(db, "INSERT INTO equipment_level_status VALUES(60,'GoodOpt',1.0)");
+    exec(db, "INSERT INTO ItemInfo VALUES"
+        + "(70,'Cat_Acc','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ACCESSORY','(0,0)','(0,0)','(0,0)'),"
+        + "(71,'Cat_Necklace','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','NECKLACE','(0,0)','(0,0)','(0,0)'),"
+        + "(72,'Acc_TrimCase','EQUIPMENT_TAB',' neck ','','60',100.0,'true',NULL,NULL,'','','','','','','')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+        + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+        + "(750,1,0,0,7500,1,'Cat_Acc',70,'RARE',0.0,20,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(751,1,1,1,7501,1,'Cat_Necklace',71,'RARE',0.0,5,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(899,1,99,-1,8990,1,'Acc_TrimCase',72,'RARE',100.0,1,1,0,'p3:SDB-identify',NULL)");
+    exec(db, "INSERT INTO character_equipment VALUES(1, 'NECK_TRIM', 899)");
+    for (int i = 0; i < accessories.size(); i++) {
+      String part = accessories.get(i);
+      int rowId = 80 + i;
+      String itemId = "Acc_" + part;
+      exec(db, "INSERT INTO ItemInfo VALUES(" + rowId + ",'" + itemId + "','EQUIPMENT_TAB','"
+          + part + "','','60',100.0,'true',NULL,NULL,'','','','','','','')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(" + (700 + i) + ",1," + i + "," + i + "," + (7000 + i) + ",1,'" + itemId + "'," + rowId
+          + ",'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(" + (800 + i) + ",1," + (50 + i) + ",-1," + (8000 + i) + ",1,'" + itemId + "'," + rowId
+          + ",'RARE',100.0,1,1,0,'p3:SDB-identify',NULL)");
+      exec(db, "INSERT INTO character_equipment VALUES(1, '" + part + "', " + (800 + i) + ")");
+    }
+    for (int i = 0; i < armors.size(); i++) {
+      String part = armors.get(i);
+      int rowId = 90 + i;
+      int slot = accessories.size() + i;
+      String itemId = "Arm_" + part;
+      exec(db, "INSERT INTO ItemInfo VALUES(" + rowId + ",'" + itemId + "','EQUIPMENT_TAB','"
+          + part + "','','60',100.0,'true',NULL,NULL,'','','','','','','')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(" + (720 + i) + ",1," + slot + "," + slot + "," + (7200 + i) + ",1,'" + itemId + "'," + rowId
+          + ",'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(" + (900 + i) + ",1," + (60 + i) + ",-1," + (9000 + i) + ",1,'" + itemId + "'," + rowId
+          + ",'RARE',100.0,1,1,0,'p3:SDB-identify',NULL)");
+      exec(db, "INSERT INTO character_equipment VALUES(1, '" + part + "', " + (900 + i) + ")");
+    }
   }
 
   private static void seedBaseLimitRows(Database db) throws Exception {
@@ -322,6 +418,16 @@ public final class CatalystRulesAndOptionPoolsRegression {
             + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
     Files.writeString(dbDir.resolve("IdentifyOptionList.xml"),
         "<root><item><item value=\"/Database/IdentifyPools.xml\"/></item></root>");
+    var accessoryPools = new StringBuilder();
+    for (String part : List.of("NECK", "EAR", "FINGER", "BELTACC", "BRACELET", "BELT", "NECKLACE")) {
+      accessoryPools.append("<item><EquipPart value=\"").append(part)
+          .append("\"/><Grade value=\"RARE\"/><EquipCategory value=\"\"/><Id value=\"\"/>")
+          .append("<OptionDetails/><GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/>")
+          .append("<StatusCountRange value=\"(1, 1)\"/><Statuses>")
+          .append("<item><IncreaseType value=\"ADD\"/><Id value=\"GoodOpt\"/>")
+          .append("<ValueRange value=\"(50, 50)\"/><Probability value=\"1.0\"/></item>")
+          .append("</Statuses></item></GoodOptionDetails></item>");
+    }
     Files.writeString(dbDir.resolve("IdentifyPools.xml"),
         "<root><item>"
             + "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/><EquipCategory value=\"\"/><Id value=\"\"/>"
@@ -348,6 +454,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
             + "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/><EquipCategory value=\"KATANA\"/><Id value=\"\"/>"
             + "<OptionDetails/><GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
             + "<Statuses><item><IncreaseType value=\"MULTIPLY\"/><Id value=\"AttackPower\"/><ValueRange value=\"(1.5, 1.5)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
+            + accessoryPools
             + "</item></root>");
     Files.writeString(itemDir.resolve("IdentifyUnsealCostInfo.xml"),
         "<root><item><IdentifyCost><item><CostType value=\"IDENTIFY\"/><Grade value=\"RARE\"/>"

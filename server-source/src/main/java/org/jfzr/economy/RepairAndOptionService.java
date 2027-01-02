@@ -184,15 +184,17 @@ public final class RepairAndOptionService {
             throw new IllegalArgumentException("Not worn");
           }
 
-          boolean weapon = currentGear.part.equals("MAIN_WEAPON"),
-              accessory = Set.of("NECKLACE", "EARRING", "RING").contains(currentGear.part);
+          String normPart =
+              currentGear.part == null ? "" : currentGear.part.trim().toUpperCase(Locale.ROOT);
+          boolean weapon = "MAIN_WEAPON".equals(normPart);
+          boolean accessory = EquipmentIdentificationValues.isAccessoryPart(normPart);
           Wear expectedSlot;
           if (weapon) {
             expectedSlot = Wear.WEAPON_HIT;
           } else {
             expectedSlot = accessory ? Wear.ACCESSORY_HIT : Wear.ARMOR_HIT;
           }
-          if (event != (expectedSlot)) {
+          if (event != expectedSlot) {
             throw new IllegalArgumentException("Invalid wear event");
           }
 
