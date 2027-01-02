@@ -149,18 +149,59 @@ final class GmCommunityOperations {
         actor);
   }
 
-  private record MuteResult(long auditId, long charId, long until, boolean denied) {}
+  private record MuteState(long muteUntil, String updatedBy) {}
 
-  private static long loadMuteUntil(Connection connection, long charId) throws SQLException {
+  private record MuteResult(
+      long auditId, long charId, long until, boolean denied, String denyReason, String issuer) {}
+
+  private static MuteState loadMuteState(Connection connection, long charId) throws SQLException {
     var existing =
         rows(
             connection,
-            "SELECT mute_until FROM p9_character_mutes WHERE character_id=?",
+            "SELECT mute_until, updated_by FROM p9_character_mutes WHERE character_id=?",
             charId);
     if (existing.isEmpty()) {
-      return 0L;
+      return new MuteState(0L, "");
     }
-    return ((Number) existing.getFirst().get("mute_until")).longValue();
+    var row = existing.getFirst();
+    long muteUntil = ((Number) row.get("mute_until")).longValue();
+    Object rawUpdatedBy = row.get("updated_by");
+    String updatedBy = rawUpdatedBy == null ? "" : String.valueOf(rawUpdatedBy).trim();
+    return new MuteState(muteUntil, updatedBy);
+  }
+
+  private MuteResult applyMuteTransaction(
+      Connection connection, AdminAuth.Login user, long charId, long seconds) throws Exception {
+    GmDataOperations.ensureSchema(connection);
+    MuteState prev = loadMuteState(connection, charId);
+    boolean nonSuperAdmin = user.role() != AdminAuth.Role.SUPER_ADMIN;
+    if (nonSuperAdmin
+        && GmEnforcementGuards.isProtectedCharacter(connection, services.sessions(), charId)) {
+      return new MuteResult(-1L, charId, prev.muteUntil(), true, "protected_super_admin_target", "");
+    }
+    long nowTs = now();
+    long until = seconds == 0 ? 0L : nowTs + seconds;
+    String effectiveActor = user.user();
+    if (nonSuperAdmin
+        && prev.muteUntil() > nowTs
+        && !GmEnforcementGuards.canOperatorModifyEnforcement(connection, user, prev.updatedBy())) {
+      if (seconds == 0 || until <= prev.muteUntil()) {
+        return new MuteResult(
+            -1L, charId, prev.muteUntil(), true, "protected_mute_issuer", prev.updatedBy());
+      }
+      effectiveActor = prev.updatedBy();
+    }
+    persistMute(connection, charId, until, nowTs, effectiveActor);
+    long auditId =
+        services.audit().append(
+            connection,
+            user,
+            "mute",
+            "char:" + charId,
+            Map.of("mute_until", prev.muteUntil()),
+            Map.of("mute_until", until),
+            null);
+    return new MuteResult(auditId, charId, until, false, null, "");
   }
 
   Map<String, Object> muteCharacter(AdminAuth.Login user, Map<String, String> args)
@@ -171,40 +212,23 @@ final class GmCommunityOperations {
     MuteResult result =
         services.sql().write(
             true,
-            connection -> {
-              GmDataOperations.ensureSchema(connection);
-              long prev = loadMuteUntil(connection, charId);
-              if (user.role() != AdminAuth.Role.SUPER_ADMIN
-                  && GmEnforcementGuards.isProtectedCharacter(
-                      connection, services.sessions(), charId)) {
-                return new MuteResult(-1L, charId, prev, true);
-              }
-              long nowTs = now();
-              long until = seconds == 0 ? 0L : nowTs + seconds;
-              persistMute(connection, charId, until, nowTs, user.user());
-              long auditId =
-                  services.audit().append(
-                      connection,
-                      user,
-                      "mute",
-                      "char:" + charId,
-                      Map.of("mute_until", prev),
-                      Map.of("mute_until", until),
-                      null);
-              return new MuteResult(auditId, charId, until, false);
-            },
+            connection -> applyMuteTransaction(connection, user, charId, seconds),
             res -> {
               if (!res.denied()) {
                 services.tuning().applyMute(res.charId(), res.until());
               }
             });
     if (result.denied()) {
+      Map<String, Object> deniedAfter =
+          "protected_mute_issuer".equals(result.denyReason())
+              ? Map.of("denied", true, "reason", result.denyReason(), "issuer", result.issuer())
+              : Map.of("denied", true, "reason", result.denyReason());
       services.deniedAudit().record(
           user,
           "mute_denied",
           "char:" + charId,
           Map.of("mute_until", result.until()),
-          Map.of("denied", true, "reason", "protected_super_admin_target"));
+          deniedAfter);
       throw new AdminAuth.Denied(403);
     }
     return Map.of(

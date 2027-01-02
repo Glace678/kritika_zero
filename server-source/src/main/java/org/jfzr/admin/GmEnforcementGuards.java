@@ -188,6 +188,11 @@ final class GmEnforcementGuards {
 
   static boolean canOperatorUnban(Connection connection, AdminAuth.Login user, String issuer)
       throws SQLException {
+    return canOperatorModifyEnforcement(connection, user, issuer);
+  }
+
+  static boolean canOperatorModifyEnforcement(
+      Connection connection, AdminAuth.Login user, String issuer) throws SQLException {
     String normalizedIssuer = normalizeAccountKey(issuer);
     if (normalizedIssuer.isEmpty()) {
       return false;
