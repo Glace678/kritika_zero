@@ -17,7 +17,9 @@ import subprocess
 import time
 
 DEFAULT_MAX_PPS = 10_000
+DEFAULT_MAX_BURST_100MS = 10_000
 DEFAULT_MAX_BPS = 64 * 1024 * 1024
+DEFAULT_MAX_BPS_UNAUTH = DEFAULT_MAX_BPS
 DEFAULT_MAX_FRAMES_PER_READ = 4096
 DEFAULT_MAX_ACC_BYTES = 2 * 1024 * 1024
 
@@ -40,7 +42,11 @@ class SandboxConfig:
     max_pps_worldstatus: int = DEFAULT_MAX_PPS
     max_pps_gateway: int = DEFAULT_MAX_PPS
     max_pps_game: int = DEFAULT_MAX_PPS
+    max_burst_worldstatus: int = DEFAULT_MAX_BURST_100MS
+    max_burst_gateway: int = DEFAULT_MAX_BURST_100MS
+    max_burst_game: int = DEFAULT_MAX_BURST_100MS
     max_bps: int = DEFAULT_MAX_BPS
+    max_bps_unauth: int = DEFAULT_MAX_BPS_UNAUTH
     max_frames_per_read: int = DEFAULT_MAX_FRAMES_PER_READ
     max_acc_bytes: int = DEFAULT_MAX_ACC_BYTES
     heap_xms: str = "256m"
@@ -117,7 +123,11 @@ def build_jvm_properties(
         f"-Djfzr.net.maxPps.worldstatus={cfg.max_pps_worldstatus}",
         f"-Djfzr.net.maxPps.gateway={cfg.max_pps_gateway}",
         f"-Djfzr.net.maxPps.game={cfg.max_pps_game}",
+        f"-Djfzr.net.maxBurst100ms.worldstatus={cfg.max_burst_worldstatus}",
+        f"-Djfzr.net.maxBurst100ms.gateway={cfg.max_burst_gateway}",
+        f"-Djfzr.net.maxBurst100ms.game={cfg.max_burst_game}",
         f"-Djfzr.net.maxBps={cfg.max_bps}",
+        f"-Djfzr.net.maxBps.unauth={cfg.max_bps_unauth}",
         f"-Djfzr.net.maxFramesPerRead={cfg.max_frames_per_read}",
         f"-Djfzr.net.maxAccBytes={cfg.max_acc_bytes}",
         f"-Djfzr.log.dir={log_dir.as_posix()}",
@@ -205,14 +215,18 @@ class SandboxServer:
     def start(self) -> SandboxServer:
         """Prepare sandbox workspace, spawn JVM process, and wait until all 3 ports listen."""
         cmd = self.prepare()
-        self._console_fp = (self.log_dir / "console.log").open("wb")
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=self.work_dir,
-            stdout=self._console_fp,
-            stderr=subprocess.STDOUT,
-        )
-        self._await_ready()
+        try:
+            self._console_fp = (self.log_dir / "console.log").open("wb")
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=self.work_dir,
+                stdout=self._console_fp,
+                stderr=subprocess.STDOUT,
+            )
+            self._await_ready()
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def _await_ready(self) -> None:
