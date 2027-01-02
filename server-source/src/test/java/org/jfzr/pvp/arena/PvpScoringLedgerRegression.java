@@ -295,6 +295,81 @@ public final class PvpScoringLedgerRegression {
         "history loser_id must be real opponent 5302, not low-id spectator 100");
   }
 
+  private static void verifySpectatorIsolatedFromScoreBoardAndMvp(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int room = PvpMatchService.createRoom(dao, 5401, "FighterA", "SpecIso", "PARTY", "Arena01", 4, 2, false);
+    check(room > 0, "spectator isolation room created");
+    check(PvpMatchService.joinRoom(dao, room, 5402, "FighterB", 2), "FighterB joined");
+    check(PvpMatchService.joinRoom(dao, room, 50, "SeatSwitcher", 1), "SeatSwitcher joined as player");
+
+    Session fighterA = makeSession(5401, "FighterA");
+    Session seatSwitcher = makeSession(50, "SeatSwitcher");
+    Session directWatcher = makeSession(40, "DirectWatcher");
+
+    Map<String, Object> toSpec = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(PvpMatchService.OP_CHANGE_LIST_TYPE),
+        dispatchRaw(db, seatSwitcher, PvpMatchService.OP_CHANGE_LIST_TYPE,
+            new PacketWriter().u32(1).u32(0).toByteArray()).body());
+    check(((Number) toSpec.get("Result")).intValue() == 0 && ((Number) toSpec.get("Type")).intValue() == 1,
+        "SeatSwitcher moved to spectator via OP_CHANGE_LIST_TYPE: " + toSpec);
+
+    dispatchRaw(db, makeSession(5402, "FighterB"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start = dispatchDecoded(db, fighterA, PvpMatchService.OP_START_PVP);
+    check(((Number) start.get("Result")).intValue() == 0, "spectator isolation room started");
+
+    byte[] watchBody = new PacketWriter().u32(room).u16(0).u8(1).toByteArray();
+    Packet watchReply = dispatchRaw(db, directWatcher, PvpMatchService.OP_JOIN_ROOM, watchBody);
+    check(watchReply != null, "DirectWatcher joined room as spectator");
+    check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, 50) == 1, "SeatSwitcher persisted with list_type=1");
+    check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, 40) == 1, "DirectWatcher persisted with list_type=1");
+
+    for (Session viewer : List.of(fighterA, seatSwitcher, directWatcher)) {
+      List<ScoreBoardEntry> board = queryScoreBoard(db, viewer);
+      check(board.size() == 2, "ScoreBoard must only contain 2 combatants for " + viewer.account() + ": " + board);
+      check(board.stream().anyMatch(e -> e.characterId() == 5401)
+          && board.stream().anyMatch(e -> e.characterId() == 5402),
+          "ScoreBoard contains real combatants for " + viewer.account());
+      check(board.stream().noneMatch(e -> e.characterId() == 50 || e.characterId() == 40),
+          "ScoreBoard must exclude spectators for " + viewer.account() + ": " + board);
+
+      Map<String, Object> mvp = dispatchDecoded(db, viewer, PvpMatchService.OP_MVP);
+      check(((Number) mvp.get("Result")).intValue() == 0, "0-0 live OP_MVP Result=0");
+      check("FighterA".equals(mvp.get("MvpId")),
+          "0-0 live OP_MVP must select real fighter FighterA, not spectator or empty: " + mvp);
+    }
+  }
+
+  private static void verifySpectatorOnlyRoomEmptyScoreBoardAndMvp(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int room = PvpMatchService.createRoom(dao, 5410, "TempHost", "SpecOnly", "1V1", "Arena01", 2, 1, false);
+    check(room > 0, "spectator-only room created");
+    Session tempHost = makeSession(5410, "TempHost");
+    Session onlyWatcher = makeSession(60, "OnlyWatcher");
+
+    byte[] watchBody = new PacketWriter().u32(room).u16(0).u8(1).toByteArray();
+    check(dispatchRaw(db, onlyWatcher, PvpMatchService.OP_JOIN_ROOM, watchBody) != null,
+        "OnlyWatcher joined room");
+    Map<String, Object> hostToSpec = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(PvpMatchService.OP_CHANGE_LIST_TYPE),
+        dispatchRaw(db, tempHost, PvpMatchService.OP_CHANGE_LIST_TYPE,
+            new PacketWriter().u32(1).u32(0).toByteArray()).body());
+    check(((Number) hostToSpec.get("Result")).intValue() == 0,
+        "TempHost switched to spectator: " + hostToSpec);
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND list_type=0",
+        room) == 0, "room has zero combatants");
+
+    List<ScoreBoardEntry> board = queryScoreBoard(db, onlyWatcher);
+    check(board.isEmpty(), "spectator-only room OP_SCORE_BOARD must be empty: " + board);
+
+    Map<String, Object> mvp = dispatchDecoded(db, onlyWatcher, PvpMatchService.OP_MVP);
+    check(((Number) mvp.get("Result")).intValue() == 0, "spectator-only OP_MVP Result=0");
+    check("".equals(mvp.get("MvpId")), "spectator-only OP_MVP MvpId must be empty: " + mvp);
+    check(((Number) mvp.get("ClassId")).intValue() == 0, "spectator-only OP_MVP ClassId=0");
+    check(((Number) mvp.get("WinCount")).longValue() == 0L, "spectator-only OP_MVP WinCount=0");
+  }
+
   private static String queryStr(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -316,6 +391,8 @@ public final class PvpScoringLedgerRegression {
       verifyRankedMatchFullLifecycle(db, dao);
       verifyTeamSubstageWinAndMvpSelection(db, dao);
       verifySpectatorNotSelectedAsLoser(db, dao);
+      verifySpectatorIsolatedFromScoreBoardAndMvp(db, dao);
+      verifySpectatorOnlyRoomEmptyScoreBoardAndMvp(db, dao);
       System.out.println("PASS: PvpScoringLedgerRegression (ledger, ScoreBoard, MVP, Revive, RankList, anti-cheat)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
