@@ -27,6 +27,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
+import org.jfzr.redteam.guards.L084_EventLimitTxnGuard;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 import org.jfzr.session.StageRoom;
@@ -267,7 +268,7 @@ public final class StageEventLimitStore {
       long accountId = resolveAccountIdSafe(conn, clientSession, characterId);
       return accountId != UNRESOLVED_ACCOUNT_ID
           && tryConsumeEventEntryAtomic(
-              conn, accountId, characterId, clientSession, stageKey, today, thisWeek, nowMs);
+              conn, accountId, characterId, clientSession, stageKey, now, today, thisWeek, nowMs);
     });
     overrides.put("IsValidationPass", allowed);
   }
@@ -563,17 +564,22 @@ public final class StageEventLimitStore {
       int characterId,
       Session clientSession,
       String stageKey,
+      Instant now,
       String today,
       String thisWeek,
       long nowMs) throws SQLException {
     LimitRule rule = loadRule(conn, stageKey);
-    if (rule == null
-        || !rule.enabled()
-        || !meetsCharacterLevel(conn, characterId, rule.minLevel())
-        || hasActiveHuntingSession(conn, characterId, clientSession, nowMs)) {
+    if (rule == null || !rule.enabled()) {
       return false;
     }
     String canonicalKey = rule.stageKey();
+    if (clientSession != null && isTownStageName(clientSession.currentStage())) {
+      return tryReserveTownEventEntryAtomic(conn, accountId, characterId, canonicalKey, now, nowMs);
+    }
+    if (!meetsCharacterLevel(conn, characterId, rule.minLevel())
+        || hasActiveHuntingSession(conn, characterId, clientSession, nowMs)) {
+      return false;
+    }
     int dailyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_DAILY, today);
     if (rule.dailyLimit() > 0 && dailyUsed >= rule.dailyLimit()) {
       return false;
@@ -586,6 +592,27 @@ public final class StageEventLimitStore {
     incrementUsage(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek, nowMs);
     openHuntingSession(conn, characterId, canonicalKey, nowMs);
     incrementProgressionLevelAtomic(conn, characterId, "event_stage_runs", canonicalKey, 1, nowMs);
+    return true;
+  }
+
+  private static boolean tryReserveTownEventEntryAtomic(
+      Connection conn,
+      long accountId,
+      int characterId,
+      String canonicalKey,
+      Instant now,
+      long nowMs) throws SQLException {
+    L084_EventLimitTxnGuard.ReserveOutcome outcome =
+        L084_EventLimitTxnGuard.checkAndReserveEventQuotaInTxn(
+            conn, accountId, characterId, canonicalKey, now);
+    if (!outcome.allowed()) {
+      return false;
+    }
+    if (outcome.status() == L084_EventLimitTxnGuard.ReserveStatus.RESERVED
+        && !outcome.reusedTicket()) {
+      HUNTING_SOFT_REJECTS.remove(characterId);
+      incrementProgressionLevelAtomic(conn, characterId, "event_stage_runs", canonicalKey, 1, nowMs);
+    }
     return true;
   }
 
