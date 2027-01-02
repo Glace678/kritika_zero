@@ -316,6 +316,76 @@ class TestL108BandwidthProfiler(unittest.TestCase):
                 f"500k-frame streaming benchmark took {elapsed:.3f}s (> 6.0s budget)",
             )
 
+    def _run_s2c_pattern_stream(
+        self, pattern: list[bytes], total_frames: int, opcode: int = 0xA8B2
+    ) -> tuple[dict[str, object], float]:
+        """按周期模式回放 S2C 帧流并返回画像条目与全量精确相邻相似度。"""
+        profiler = profiler_mod.StreamingBandwidthProfiler()
+        pat_len = len(pattern)
+        exact_sim_sum = 0.0
+        prev_payload: bytes | None = None
+        for i in range(total_frames):
+            payload = pattern[i % pat_len]
+            profiler.ingest(i * 100.0, "S2C", profiler_mod.HASH_NETSTREAM, opcode, payload)
+            if prev_payload is not None:
+                exact_sim_sum += profiler_mod.byte_diff_similarity(prev_payload, payload)
+            prev_payload = payload
+        report = profiler.finalize()
+        entry = report["dimensions"]["by_direction_opcode"][0]
+        true_adj_sim = exact_sim_sum / (total_frames - 1) if total_frames > 1 else 0.0
+        return entry, true_adj_sim
+
+    def test_long_stream_adjacent_similarity_unbiased_and_no_false_positive(self) -> None:
+        """验证 10,000 帧长流下分层加权 adjacent_similarity 无偏且消除 66.7%/70.0% 误报。"""
+        payload_a = b"\x11" * 64
+        payload_b = b"\x22" * 64
+        payload_c = b"\x33" * 64
+        payload_p = b"\x11" * 32 + b"\x44" * 32  # 与 payload_a 存在 50% 字节位置一致
+
+        cases = [
+            ("40.0% 重复流 [A,A,A,B,C]", [payload_a, payload_a, payload_a, payload_b, payload_c], False),
+            ("66.7% 重复流 [A*7,B,C]", [payload_a] * 7 + [payload_b, payload_c], False),
+            ("70.0% 重复流 [A*8,B,C]", [payload_a] * 8 + [payload_b, payload_c], False),
+            ("50.0% 部分相似混合流 [A,A,A,P,B]", [payload_a, payload_a, payload_a, payload_p, payload_b], False),
+            ("98.0% 真实连续重复流 [A*99,B]", [payload_a] * 99 + [payload_b], True),
+        ]
+
+        for label, pattern, expect_dup_anomaly in cases:
+            with self.subTest(case=label):
+                entry, true_adj_sim = self._run_s2c_pattern_stream(pattern, total_frames=10_000)
+                reported = entry["adjacent_similarity"]
+                self.assertLess(
+                    abs(reported - true_adj_sim),
+                    0.01,
+                    f"{label}: reported={reported:.6f}, true={true_adj_sim:.6f}",
+                )
+                has_dup_anomaly = "consecutive_duplicate_s2c" in entry["anomalies"]
+                self.assertEqual(
+                    has_dup_anomaly,
+                    expect_dup_anomaly,
+                    f"{label}: expected consecutive_duplicate_s2c={expect_dup_anomaly}, anomalies={entry['anomalies']}",
+                )
+
+    def test_adjacent_similarity_edge_cases(self) -> None:
+        """验证单帧、全重复、全不重复长流下的边界行为。"""
+        payload_a = b"\xaa" * 64
+        payload_p = b"\xaa" * 32 + b"\x55" * 32
+
+        # 单帧流：total_transitions == 0 -> 0.0
+        single_entry, _ = self._run_s2c_pattern_stream([payload_a], total_frames=1)
+        self.assertEqual(single_entry["adjacent_similarity"], 0.0)
+        self.assertNotIn("consecutive_duplicate_s2c", single_entry["anomalies"])
+
+        # 全重复流：non_dup_transitions == 0 -> 精确 1.0 且触发告警
+        all_dup_entry, _ = self._run_s2c_pattern_stream([payload_a], total_frames=1_000)
+        self.assertEqual(all_dup_entry["adjacent_similarity"], 1.0)
+        self.assertIn("consecutive_duplicate_s2c", all_dup_entry["anomalies"])
+
+        # 全不重复流：dup_transitions == 0，相邻恒定 50% 相似 -> 无偏返回 0.5
+        all_diff_entry, true_diff_sim = self._run_s2c_pattern_stream([payload_a, payload_p], total_frames=2_000)
+        self.assertLess(abs(all_diff_entry["adjacent_similarity"] - true_diff_sim), 0.01)
+        self.assertNotIn("consecutive_duplicate_s2c", all_diff_entry["anomalies"])
+
 
 if __name__ == "__main__":
     unittest.main()

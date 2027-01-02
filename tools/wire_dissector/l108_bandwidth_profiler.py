@@ -280,8 +280,9 @@ class OpcodeAccumulator:
         "cur_dup_streak",
         "max_dup_streak",
         "dup_transitions",
-        "sim_sum",
-        "sim_samples",
+        "non_dup_transitions",
+        "non_dup_sim_sum",
+        "non_dup_sim_samples",
         "win_deque",
         "win_total",
         "peak_100ms_count",
@@ -309,8 +310,9 @@ class OpcodeAccumulator:
         self.cur_dup_streak = 0
         self.max_dup_streak = 0
         self.dup_transitions = 0
-        self.sim_sum = 0.0
-        self.sim_samples = 0
+        self.non_dup_transitions = 0
+        self.non_dup_sim_sum = 0.0
+        self.non_dup_sim_samples = 0
         self.win_deque: deque[list[int]] = deque()
         self.win_total = 0
         self.peak_100ms_count = 0
@@ -363,13 +365,15 @@ class OpcodeAccumulator:
                 self.cur_dup_streak += 1
                 if self.cur_dup_streak > self.max_dup_streak:
                     self.max_dup_streak = self.cur_dup_streak
-                self.sim_sum += 1.0
-                self.sim_samples += 1
             else:
                 self.cur_dup_streak = 1
-                if self.sim_samples < EXACT_SIM_LIMIT or (self.frames & (SIM_STRIDE - 1)) == 0:
-                    self.sim_sum += byte_diff_similarity(prev, payload)
-                    self.sim_samples += 1
+                self.non_dup_transitions += 1
+                if (
+                    self.non_dup_sim_samples < EXACT_SIM_LIMIT
+                    or (self.non_dup_transitions & (SIM_STRIDE - 1)) == 0
+                ):
+                    self.non_dup_sim_sum += byte_diff_similarity(prev, payload)
+                    self.non_dup_sim_samples += 1
         else:
             self.cur_dup_streak = 1
             self.max_dup_streak = 1
@@ -529,7 +533,18 @@ class StreamingBandwidthProfiler:
         op_name, domain, source_loc = self.catalog.resolve(acc.direction, acc.opcode)
         entropy = shannon_entropy_from_counts(acc.byte_hist, acc.payload_bytes)
         zero_ratio = (acc.byte_hist.get(0, 0) / acc.payload_bytes) if acc.payload_bytes > 0 else 0.0
-        adj_sim = (acc.sim_sum / acc.sim_samples) if acc.sim_samples > 0 else 0.0
+        total_transitions = acc.dup_transitions + acc.non_dup_transitions
+        if total_transitions == 0:
+            adj_sim = 0.0
+        else:
+            mean_non_dup = (
+                acc.non_dup_sim_sum / acc.non_dup_sim_samples
+                if acc.non_dup_sim_samples > 0
+                else 0.0
+            )
+            adj_sim = (
+                acc.dup_transitions + acc.non_dup_transitions * mean_non_dup
+            ) / total_transitions
         dup_ratio = (acc.dup_transitions / (acc.frames - 1)) if acc.frames > 1 else 0.0
         peak_pps = acc.peak_100ms_count * 10.0
         mean_payload = (acc.payload_bytes / acc.frames) if acc.frames > 0 else 0.0
