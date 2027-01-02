@@ -14,6 +14,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MerchantRecoveryVault;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownPurchaseJournal;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -241,20 +242,60 @@ public final class TownShopSync {
         && Set.of("false", "no", "n", "0").contains(flag.trim().toLowerCase(Locale.ROOT));
   }
 
+  private static boolean isForbiddenSellTabCode(String code) {
+    if (code == null || code.isBlank()) {
+      return false;
+    }
+    String normalized = code.trim().toUpperCase(Locale.ROOT);
+    return "QUEST_TAB".equals(normalized) || "PENDING".equals(normalized);
+  }
+
+  private static void assertSellableTab(Connection connection, int tab, String itemTab)
+      throws SQLException {
+    if (isForbiddenSellTabCode(itemTab)) {
+      throw new IllegalArgumentException("Item cannot be sold");
+    }
+    if (!TradeModels.tableExists(connection, "inventory_tab_map")
+        || !TradeModels.columnExists(connection, "inventory_tab_map", "tab_value")
+        || !TradeModels.columnExists(connection, "inventory_tab_map", "code")) {
+      if (tab == 4) {
+        throw new IllegalArgumentException("Item cannot be sold");
+      }
+      return;
+    }
+    String code = null;
+    try (var query =
+        connection.prepareStatement("SELECT code FROM inventory_tab_map WHERE tab_value=? LIMIT 1")) {
+      query.setInt(1, tab);
+      try (var rows = query.executeQuery()) {
+        code = rows.next() ? rows.getString(1) : null;
+      }
+    }
+    if (isForbiddenSellTabCode(code) || (tab == 4 && (code == null || code.isBlank()))) {
+      throw new IllegalArgumentException("Item cannot be sold");
+    }
+  }
+
+  private static String buildSellSlotSql(Connection connection) throws SQLException {
+    String expireGuard =
+        TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
+    String itemTabCol =
+        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab") ? "i.InventoryTab" : "''";
+    return "SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel"
+        + " AS INTEGER),i.CanSellTotheShop,i.Id,"
+        + itemTabCol
+        + " FROM character_inventory v JOIN ItemInfo i"
+        + " ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND"
+        + " v.slot_index=? AND v.equipped=0"
+        + expireGuard;
+  }
+
   private static Sale sellInventorySlot(
       Connection connection, Database db, long id, String vendor, int a, int b, int n, long wallet)
       throws Exception {
-    String expireGuard =
-        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
-            ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-            : "";
-    try (var findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel"
-                + " AS INTEGER),i.CanSellTotheShop,i.Id FROM character_inventory v JOIN ItemInfo i"
-                + " ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND"
-                + " v.slot_index=? AND v.equipped=0"
-                + expireGuard)) {
+    try (var findCharacterInventory = connection.prepareStatement(buildSellSlotSql(connection))) {
       findCharacterInventory.setLong(1, id);
       findCharacterInventory.setInt(2, a);
       findCharacterInventory.setInt(3, b);
@@ -262,6 +303,7 @@ public final class TownShopSync {
         if (!rows2.next() || rows2.getInt(2) < n || isUnsellableFlag(rows2.getString(7))) {
           throw new IllegalArgumentException("Item cannot be sold");
         }
+        assertSellableTab(connection, a, rows2.getString(9));
 
         long price = sellingPrice(connection, db, rows2);
         long instance = rows2.getLong(1);
@@ -294,7 +336,7 @@ public final class TownShopSync {
   private static long sellingPrice(Connection connection, Database db, ResultSet item)
       throws SQLException {
     long price = item.getLong(3);
-    if (item.wasNull() || price < 0) {
+    if (item.wasNull()) {
       if (!db.solo().enabled()) {
         throw new IllegalArgumentException("No supported canonical selling price");
       }
