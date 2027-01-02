@@ -15,7 +15,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
@@ -98,6 +102,10 @@ public final class LoadingGatePolicyRegression {
     }
 
     verifyCustomFrameAndByteLimits();
+    verifyExpiredTerminalInterceptDropsTriggerAndSubsequentFrames();
+    verifyOverflowTerminalInterceptDropsSubsequentFrames();
+    verifyCloseFlushesOutsideLockAndResetsOnExceptionAndReentry();
+    verifyNonPositiveTimeoutAndMonotonicClock();
   }
 
   private static void verifyOrderedReplayCase(ReplayCase testCase) {
@@ -166,6 +174,147 @@ public final class LoadingGatePolicyRegression {
     require(byteGate.intercept(0xF704, new byte[1]), "11B triggers overflow");
     require(byteGate.overflowed() && !byteGate.isOpen(), "byte overflow must latch");
     require(byteGate.bufferedFrames() == 0 && byteGate.bufferedBytes() == 0L, "byte overflow clears");
+  }
+
+  private static void verifyExpiredTerminalInterceptDropsTriggerAndSubsequentFrames() {
+    AtomicLong clockNanos = new AtomicLong(1_000_000_000L);
+    LoadingGate gate = new LoadingGate(500L, 16, 4096L, clockNanos::get);
+    require(gate.open("expiring-window"), "expiring-window open");
+    require(gate.intercept(0xF704, new byte[] {1, 2}), "frame before expiry buffered");
+    require(gate.bufferedFrames() == 1, "one frame buffered before expiry");
+
+    clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(501L));
+    require(
+        gate.intercept(0x4BE3, new byte[] {3, 4}),
+        "frame triggering expiration must be intercepted and dropped");
+    require(gate.expired() && !gate.isOpen(), "expiration must latch and close window");
+    require(gate.bufferedFrames() == 0 && gate.bufferedBytes() == 0L, "expiry must clear buffers");
+    require(
+        gate.intercept(0x1A66, new byte[] {5, 6}),
+        "subsequent gated frame after expiry must still be intercepted and dropped");
+    require(gate.bufferedFrames() == 0 && gate.bufferedBytes() == 0L, "dropped frame not buffered");
+    require(
+        !gate.intercept(0x0001, new byte[] {7}),
+        "non-gated opcode must remain unaffected in expired state");
+    require(!gate.open("reopen-after-expiry"), "expired gate must not reopen");
+  }
+
+  private static void verifyOverflowTerminalInterceptDropsSubsequentFrames() {
+    LoadingGate frameGate = new LoadingGate(20000L, 2, 4096L);
+    require(frameGate.open("overflow-terminal"), "overflow-terminal open");
+    require(frameGate.intercept(0xF704, new byte[] {1}), "frame 1 buffered");
+    require(frameGate.intercept(0x4BE3, new byte[] {2}), "frame 2 buffered");
+    require(frameGate.intercept(0x1A66, new byte[] {3}), "frame 3 triggers overflow");
+    require(frameGate.overflowed() && !frameGate.isOpen(), "overflow must latch");
+    require(
+        frameGate.intercept(0xAB0B, new byte[] {4, 5}),
+        "subsequent gated frame after overflow must return true");
+    require(
+        frameGate.bufferedFrames() == 0 && frameGate.bufferedBytes() == 0L,
+        "subsequent frame after overflow must not buffer");
+    require(!frameGate.open("reopen-after-overflow"), "overflowed gate must not reopen");
+  }
+
+  private static void verifyCloseFlushesOutsideLockAndResetsOnExceptionAndReentry()
+      throws Exception {
+    LoadingGate gate = new LoadingGate(20000L, 16, 4096L);
+    Session dummy = new Session("unit-close-lock", null, Stage.GAME);
+    require(gate.open("lock-and-reentry"), "open before lock-free close");
+    require(gate.intercept(0xF704, new byte[] {1, 2}), "buffer frame 1");
+    require(gate.intercept(0x4BE3, new byte[] {3, 4}), "buffer frame 2");
+
+    AtomicBoolean heldLockInSendRaw = new AtomicBoolean(false);
+    AtomicBoolean reentrantOpenSucceeded = new AtomicBoolean(false);
+    AtomicBoolean flushingSelfIntercepted = new AtomicBoolean(false);
+    AtomicBoolean otherThreadBuffered = new AtomicBoolean(false);
+    AtomicReference<Throwable> workerError = new AtomicReference<>();
+    List<Integer> flushedOps = new ArrayList<>();
+
+    int flushed =
+        gate.close(
+            dummy,
+            (s, op, body) -> {
+              if (Thread.holdsLock(gate)) {
+                heldLockInSendRaw.set(true);
+              }
+              flushedOps.add(op);
+              if (flushedOps.size() == 1) {
+                reentrantOpenSucceeded.set(gate.open("reentrant-window"));
+                flushingSelfIntercepted.set(gate.intercept(0xF704, new byte[] {9}));
+                Thread worker =
+                    new Thread(
+                        () -> {
+                          try {
+                            otherThreadBuffered.set(gate.intercept(0x1A66, new byte[] {7, 8}));
+                          } catch (Throwable t) {
+                            workerError.set(t);
+                          }
+                        });
+                worker.start();
+                try {
+                  worker.join(5000L);
+                } catch (InterruptedException ie) {
+                  Thread.currentThread().interrupt();
+                  workerError.set(ie);
+                }
+              }
+            },
+            "ready");
+
+    require(flushed == 2, "expected 2 frames flushed");
+    require(flushedOps.equals(List.of(0xF704, 0x4BE3)), "flushed order mismatch");
+    require(!heldLockInSendRaw.get(), "sender.sendRaw must not hold LoadingGate monitor");
+    require(reentrantOpenSucceeded.get(), "reentrant open during lock-free flush must succeed");
+    require(
+        !flushingSelfIntercepted.get(),
+        "flushing thread must not re-intercept old snapshot frames");
+    require(workerError.get() == null, "worker thread failed: " + workerError.get());
+    require(otherThreadBuffered.get(), "new window must intercept frames from other threads");
+    require(gate.isOpen() && gate.bufferedFrames() == 1, "new window must retain its own frame");
+    gate.discard("cleanup-reentrant");
+
+    LoadingGate failingGate = new LoadingGate(20000L, 16, 4096L);
+    require(failingGate.open("lock-test"), "open before failing sendRaw");
+    require(failingGate.intercept(0xF704, new byte[] {1, 2, 3}), "buffer before failing sendRaw");
+    boolean threw = false;
+    try {
+      failingGate.close(
+          dummy,
+          (s, op, body) -> {
+            require(!Thread.holdsLock(failingGate), "failing sendRaw must not hold monitor");
+            throw new IllegalStateException("simulated sendRaw failure");
+          },
+          "failing-close");
+    } catch (IllegalStateException expected) {
+      threw = true;
+    }
+    require(threw, "expected sendRaw exception to propagate");
+    require(!failingGate.isOpen(), "failed close must leave window closed");
+    require(readOpenedAt(failingGate) == 0L, "failed close must reset openedAt to 0");
+    require(readReason(failingGate).isEmpty(), "failed close must reset reason to empty");
+    require(
+        failingGate.bufferedFrames() == 0 && failingGate.bufferedBytes() == 0L,
+        "failed close must leave buffers empty");
+  }
+
+  private static void verifyNonPositiveTimeoutAndMonotonicClock() {
+    long[] nonPositiveTimeouts = new long[] {0L, -1L, -60_000L};
+    for (long candidate : nonPositiveTimeouts) {
+      AtomicLong clockNanos = new AtomicLong(5_000_000_000L);
+      LoadingGate gate = new LoadingGate(candidate, 16, 4096L, clockNanos::get);
+      require(gate.open("non-positive-" + candidate), "open with timeout=" + candidate);
+      require(gate.intercept(0xF704, new byte[] {1}), "buffer frame before default timeout");
+
+      clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(LoadingGate.TIMEOUT_MS));
+      require(gate.isOpen() && !gate.expired(), "exact boundary must not expire yet");
+
+      clockNanos.addAndGet(1L);
+      require(
+          gate.intercept(0x4BE3, new byte[] {2}),
+          "timeoutMs <= 0 must still enforce default timeout and drop frame");
+      require(gate.expired() && !gate.isOpen(), "timeoutMs <= 0 must expire past default timeout");
+      require(gate.bufferedFrames() == 0, "expired gate must clear buffers");
+    }
   }
 
   private static void verifyAllowedLoadingOpcodesPass(
@@ -272,7 +421,9 @@ public final class LoadingGatePolicyRegression {
       Session session = createSession(ctx, channel, actor, "timeout-disconnect");
       require(session.gate().open("stalled-load"), "open gate");
       require(session.gate().intercept(0xF704, new byte[] {7, 8, 9}), "buffer frame");
-      backdateOpenedAt(session.gate(), System.currentTimeMillis() - LoadingGate.TIMEOUT_MS - 100L);
+      backdateOpenedAt(
+          session.gate(),
+          System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(LoadingGate.TIMEOUT_MS + 100L));
 
       long beforeViolations = handler.loadingGateViolations();
       handler.onPacket(session, new Packet(OpcodeCatalog.OP_STAGE_LOAD_REQUEST, new byte[0]));
@@ -294,10 +445,22 @@ public final class LoadingGatePolicyRegression {
     }
   }
 
-  private static void backdateOpenedAt(LoadingGate gate, long timestampMs) throws Exception {
+  private static void backdateOpenedAt(LoadingGate gate, long timestampNanos) throws Exception {
     Field openedAt = LoadingGate.class.getDeclaredField("openedAt");
     openedAt.setAccessible(true);
-    openedAt.setLong(gate, timestampMs);
+    openedAt.setLong(gate, timestampNanos);
+  }
+
+  private static long readOpenedAt(LoadingGate gate) throws Exception {
+    Field openedAt = LoadingGate.class.getDeclaredField("openedAt");
+    openedAt.setAccessible(true);
+    return openedAt.getLong(gate);
+  }
+
+  private static String readReason(LoadingGate gate) throws Exception {
+    Field reason = LoadingGate.class.getDeclaredField("reason");
+    reason.setAccessible(true);
+    return (String) reason.get(gate);
   }
 
   private static Path prepareMinimalResources(Path work) throws Exception {
