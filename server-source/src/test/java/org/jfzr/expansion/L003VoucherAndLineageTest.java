@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -224,12 +225,12 @@ public final class L003VoucherAndLineageTest {
 
   private static void testSdbClassChangeItemInfoPriority(Path dbPath) throws Exception {
     try (Database db = openInitializedDb(dbPath)) {
-      exec(
+      executeSql(
           db,
           "CREATE TABLE ClassChangeItemInfo("
               + "ItemId TEXT PRIMARY KEY, VoucherType TEXT, TargetClassId TEXT, "
               + "MinLevel INTEGER, MaxLevel INTEGER)");
-      exec(
+      executeSql(
           db,
           "INSERT INTO ClassChangeItemInfo VALUES("
               + "'SDB_CUSTOM_DB_TICKET', 'TARGET', 'DOOMBLADE', 30, 60)");
@@ -393,7 +394,7 @@ public final class L003VoucherAndLineageTest {
 
       long tamperedRow =
           insertInventory(db, 501L, 2, 8, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
-      exec(db, "UPDATE character_inventory SET item_row_id = 999999 WHERE id = " + tamperedRow);
+      executeSql(db, "UPDATE character_inventory SET item_row_id = 999999 WHERE id = " + tamperedRow);
       assertRejectedZeroMutation(
           db, new Request(501L, 2, 8, tamperedRow, "DOOMBLADE"),
           L003ErrorCode.ITEM_METADATA_MISMATCH, tamperedRow, 2, 501L, classTypeOf("GLADIBERSERKER"));
@@ -423,15 +424,15 @@ public final class L003VoucherAndLineageTest {
 
   private static Database openInitializedDb(Path dbPath) throws Exception {
     Database db = new Database(dbPath.toString());
-    exec(
+    executeSql(
         db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY, class_id INTEGER NOT NULL, level INTEGER NOT NULL)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, ClassType TEXT NOT NULL, "
             + "ActionListId TEXT NOT NULL, IsCreateableClass TEXT NOT NULL)");
-    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE)");
-    exec(
+    executeSql(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE)");
+    executeSql(
         db,
         "CREATE TABLE character_inventory("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
@@ -570,12 +571,6 @@ public final class L003VoucherAndLineageTest {
     throw new IllegalArgumentException("Unknown seed class: " + classId);
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   private static void check(boolean ok, String message) {
     if (!ok) {

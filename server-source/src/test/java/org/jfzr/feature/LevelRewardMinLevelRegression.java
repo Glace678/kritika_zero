@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import static org.jfzr.testing.GameAssertions.require;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -78,7 +79,7 @@ public final class LevelRewardMinLevelRegression {
   private static void verifyLv2ClaimIdempotent(Database db) throws Exception {
     long charId = 101L;
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
-    execSql(db, "UPDATE game_character SET level=2 WHERE id=101");
+    executeSql(db, "UPDATE game_character SET level=2 WHERE id=101");
     expectIllegalArg(
         () -> LevelRewardActions.claimLevelRewardAtomic(db, charId, 1),
         "Lv.2 character must still be rejected for level=1");
@@ -111,8 +112,8 @@ public final class LevelRewardMinLevelRegression {
 
   private static void verifyLegacyLv1SaveStillAllowsLv2Claim(Database db) throws Exception {
     long legacyCharId = 102L;
-    execSql(db, "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(102,1,1000)");
-    execSql(
+    executeSql(db, "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(102,1,1000)");
+    executeSql(
         db,
         "INSERT INTO progression_reward_claim(character_id,reward_scope,reward_key,items_summary,gold_granted,claimed_at) "
             + "VALUES(102,'LEVEL_UP','lv_1','Event_Bind_EnhanceStone:1',1000,1000)");
@@ -198,12 +199,6 @@ public final class LevelRewardMinLevelRegression {
     return table;
   }
 
-  private static void execSql(Database db, String sql) throws Exception {
-    try (var conn = db.open();
-        var st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   private static long queryLong(Database db, String sql) throws Exception {
     try (var conn = db.open();

@@ -973,7 +973,7 @@ public final class PartyRuntimeService implements AutoCloseable {
           ActionResult runErr = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
           outcome = new StartEnterOutcome(null, List.of(), null, runErr, false, p.serial);
         } else if (requiresLockFreeMazeEligibility(p, parallelMazeStep)) {
-          mazeSample = new MazeSample(p.serial, p.stageId, collectMemberSessionsLocked(p));
+          mazeSample = new MazeSample(p.serial, p.stageId, PartySnapshotRead.memberSessions(state, p));
         } else {
           outcome = commitStartEnterWaitingLocked(p, leader, parallelMazeStep, nowNs, Map.of());
         }
@@ -1900,107 +1900,11 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   public PartySnapshot getPartyInfo(int partySerial) {
-    Map<Integer, MemberProfile> refreshed = null;
-    if (state.hasProfileResolver()) {
-      List<Session> memberSessions = collectMemberSessionsForParty(partySerial);
-      if (memberSessions == null) {
-        return null;
-      }
-      refreshed = resolveMemberProfiles(memberSessions);
-    }
-    PartySnapshot snap = null;
-    LeaderReconcile expired = LeaderReconcile.NONE;
-    synchronized (state) {
-      MutableParty p = state.parties.get(partySerial);
-      if (p != null) {
-        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
-        MutableParty after = state.parties.get(partySerial);
-        if (after != null) {
-          if (refreshed != null) {
-            applyRefreshedProfilesLocked(after, refreshed);
-          }
-          snap = after.snapshot();
-        }
-      }
-    }
-    state.broadcastLeaderReconcile(expired);
-    return snap;
+    return PartySnapshotRead.read(state, state.parties, partySerial);
   }
 
   public PartySnapshot getMyPartyInfo(int charId) {
-    Map<Integer, MemberProfile> refreshed = null;
-    if (state.hasProfileResolver()) {
-      List<Session> memberSessions = collectMemberSessionsForChar(charId);
-      if (memberSessions == null) {
-        return null;
-      }
-      refreshed = resolveMemberProfiles(memberSessions);
-    }
-    PartySnapshot snap = null;
-    LeaderReconcile expired = LeaderReconcile.NONE;
-    synchronized (state) {
-      MutableParty p = state.byMember.get(charId);
-      if (p != null) {
-        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
-        MutableParty after = state.byMember.get(charId);
-        if (after != null) {
-          if (refreshed != null) {
-            applyRefreshedProfilesLocked(after, refreshed);
-          }
-          snap = after.snapshot();
-        }
-      }
-    }
-    state.broadcastLeaderReconcile(expired);
-    return snap;
-  }
-
-  private List<Session> collectMemberSessionsForParty(int partySerial) {
-    synchronized (state) {
-      return collectMemberSessionsLocked(state.parties.get(partySerial));
-    }
-  }
-
-  private List<Session> collectMemberSessionsForChar(int charId) {
-    synchronized (state) {
-      return collectMemberSessionsLocked(state.byMember.get(charId));
-    }
-  }
-
-  private List<Session> collectMemberSessionsLocked(MutableParty p) {
-    if (p == null) {
-      return null;
-    }
-    List<Session> list = new ArrayList<>(p.members.size());
-    for (int memberCharId : p.members.keySet()) {
-      Session s = state.findSessionByCharId(memberCharId);
-      if (s != null) {
-        list.add(s);
-      }
-    }
-    return list;
-  }
-
-  private Map<Integer, MemberProfile> resolveMemberProfiles(List<Session> memberSessions) {
-    Map<Integer, MemberProfile> map = new LinkedHashMap<>(memberSessions.size());
-    for (Session s : memberSessions) {
-      MemberProfile profile = state.resolveProfile(s);
-      if (profile != null) {
-        map.put(s.characterId(), profile);
-      }
-    }
-    return map;
-  }
-
-  private void applyRefreshedProfilesLocked(MutableParty p, Map<Integer, MemberProfile> refreshed) {
-    for (Map.Entry<Integer, MemberProfile> entry : refreshed.entrySet()) {
-      MutableMember m = p.members.get(entry.getKey());
-      if (m != null) {
-        Session s = state.findSessionByCharId(entry.getKey());
-        String village = s == null ? null : s.currentStage();
-        m.applyProfile(entry.getValue(), village);
-      }
-    }
+    return PartySnapshotRead.read(state, state.byMember, charId);
   }
 
   public ActionResult setLootRule(Session leader, LootRule rule) {

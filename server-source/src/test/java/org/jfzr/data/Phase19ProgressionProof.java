@@ -4,6 +4,7 @@
 // 【复核】可同时对基线与候选 JAR 运行；逐项断言角色、技能点及事件明细。
 package org.jfzr.data;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -142,11 +143,6 @@ public final class Phase19ProgressionProof {
     need(!repeat.applied() && repeat.amount() == 0 && repeat.reason().equals("REPLAY"), "repeat credited");
   }
 
-  private static void setSql(Database db, String sql) throws Exception {
-    try (var connection = db.open(); var statement = connection.createStatement()) {
-      statement.execute(sql);
-    }
-  }
 
   private static long count(Database db, String sql) throws Exception {
     try (var connection = db.open();
@@ -193,17 +189,17 @@ public final class Phase19ProgressionProof {
   }
 
   private static void verifyRetry(Database store, MonsterExperienceDao dao) throws Exception {
-    setSql(store, "CREATE TRIGGER xp_fault BEFORE INSERT ON monster_exp_death"
+    executeSql(store, "CREATE TRIGGER xp_fault BEFORE INSERT ON monster_exp_death"
         + " BEGIN SELECT RAISE(ROLLBACK,'xp-receipt-write'); END");
     dbRejected(() -> dao.death(7, "ordinary", "on", "room", 7, "base", 0, false), "xp-receipt-write");
     need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 2, "rolled-back XP event survived");
-    setSql(store, "DROP TRIGGER xp_fault");
+    executeSql(store, "DROP TRIGGER xp_fault");
     pay(dao, 7, "on", "base", 0, false, 32, "GRANTED");
     var progression = new CharacterProgressionDao(store);
-    setSql(store, "CREATE TRIGGER grant_fault BEFORE INSERT ON character_exp_event"
+    executeSql(store, "CREATE TRIGGER grant_fault BEFORE INSERT ON character_exp_event"
         + " BEGIN SELECT RAISE(ROLLBACK,'standalone-grant-write'); END");
     dbRejected(() -> progression.grant(7, "quest:retry", 2, "QUEST"), "standalone-grant-write");
-    setSql(store, "DROP TRIGGER grant_fault");
+    executeSql(store, "DROP TRIGGER grant_fault");
     need(progression.grant(7, "quest:retry", 2, "QUEST").applied(), "failed standalone retry");
     need(!progression.grant(7, "quest:retry", 2, "QUEST").applied(), "standalone replay credited");
     need(count(store, "SELECT SUM(amount) FROM character_exp_event") == 84, "wrong final grant journal");
@@ -219,7 +215,7 @@ public final class Phase19ProgressionProof {
       }
       NpcClassifier.bindSources(file.getParent().toString(), store);
       var dao = new MonsterExperienceDao(store);
-      setSql(store, "CREATE TRIGGER xp_ignored BEFORE INSERT ON monster_exp_death BEGIN "
+      executeSql(store, "CREATE TRIGGER xp_ignored BEFORE INSERT ON monster_exp_death BEGIN "
           + "UPDATE game_character SET exp=999 WHERE id=7; SELECT RAISE(IGNORE); END");
       dbRejected(() -> dao.death(7, "ordinary", "on", "room", 81, "base", 0, false),
           "Monster XP death receipt was not persisted");
@@ -227,7 +223,7 @@ public final class Phase19ProgressionProof {
       need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 0, "partial grant event");
       need(count(store, "SELECT level FROM game_character WHERE id=7") == 1, "partial level-up");
       need(count(store, "SELECT exp FROM game_character WHERE id=7") == 0, "ignored trigger side effect survived");
-      setSql(store, "DROP TRIGGER xp_ignored");
+      executeSql(store, "DROP TRIGGER xp_ignored");
       pay(dao, 81, "on", "base", 0, false, 32, "GRANTED");
       need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 1, "retry receipt");
       need(count(store, "SELECT SUM(amount) FROM character_exp_event") == 32, "retry paid once");
@@ -251,7 +247,7 @@ public final class Phase19ProgressionProof {
       seedOwnedSoloQuest(store, mode);
       NpcClassifier.bindSources(file.getParent().toString(), store);
       var dao = new MonsterExperienceDao(store);
-      setSql(store, cursorTrigger(mode));
+      executeSql(store, cursorTrigger(mode));
       dbRejected(() -> dao.death(7, "ordinary", "on", "room", 99, "base", 0, false),
           "Solo quest XP cursor was not persisted");
       long initial = mode.equals("update") ? 1 : 0;
@@ -260,7 +256,7 @@ public final class Phase19ProgressionProof {
       need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 1, "partial grant event");
       need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 0, "partial death receipt");
       need(count(store, "SELECT exp FROM game_character WHERE id=7") == 0, "partial XP or trigger mutation");
-      setSql(store, "DROP TRIGGER cursor_fault");
+      executeSql(store, "DROP TRIGGER cursor_fault");
       pay(dao, 99, "on", "base", 0, false, 1532, "GRANTED");
       pay(dao, 100, "on", "base", 0, false, 32, "GRANTED");
       need(count(store, "SELECT last_event FROM solo_quest_cursor WHERE character_id=7") == 1,
@@ -276,14 +272,14 @@ public final class Phase19ProgressionProof {
   }
 
   private static void seedOwnedSoloQuest(Database store, String mode) throws Exception {
-    setSql(store, "UPDATE character_exp_curve SET required_exp=required_exp*1000");
-    setSql(store, "CREATE TABLE quest_rule_definition(quest_id PRIMARY KEY,category,level)");
-    setSql(store, "INSERT INTO quest_rule_definition VALUES('owned','MAIN',1)");
-    setSql(store, "INSERT INTO character_exp_event(character_id,event_key,amount,source) "
+    executeSql(store, "UPDATE character_exp_curve SET required_exp=required_exp*1000");
+    executeSql(store, "CREATE TABLE quest_rule_definition(quest_id PRIMARY KEY,category,level)");
+    executeSql(store, "INSERT INTO quest_rule_definition VALUES('owned','MAIN',1)");
+    executeSql(store, "INSERT INTO character_exp_event(character_id,event_key,amount,source) "
         + "VALUES(7,'quest:owned:submit',0,'quest')");
-    setSql(store, "INSERT INTO solo_quest_cursor VALUES(8,123)");
+    executeSql(store, "INSERT INTO solo_quest_cursor VALUES(8,123)");
     if (mode.equals("update")) {
-      setSql(store, "INSERT INTO solo_quest_cursor VALUES(7,0)");
+      executeSql(store, "INSERT INTO solo_quest_cursor VALUES(7,0)");
     }
   }
 
@@ -426,36 +422,36 @@ public final class Phase19ProgressionProof {
   }
 
   private static void verifyLevelMilestoneAtomicity(Database store) throws Exception {
-    setSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 100) + " WHERE id=7");
+    executeSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 100) + " WHERE id=7");
     long stonesBefore = count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7");
     expectIllegalArg(() -> LevelRewardActions.claimLevelRewardAtomic(store, 7, 2), "gold overflow 0x31BA");
     need(count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE character_id=7 AND reward_scope='LEVEL_UP'") == 0
         && count(store, "SELECT COUNT(*) FROM p8_levelup_reward WHERE character_id=7") == 0
         && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == stonesBefore,
         "gold overflow rolled back 0x31BA completely");
-    setSql(store, "UPDATE game_character SET gold=5000 WHERE id=7");
-    setSql(store, "CREATE TRIGGER p8_abort BEFORE INSERT ON p8_levelup_reward BEGIN SELECT RAISE(ABORT,'p8-fail'); END");
+    executeSql(store, "UPDATE game_character SET gold=5000 WHERE id=7");
+    executeSql(store, "CREATE TRIGGER p8_abort BEFORE INSERT ON p8_levelup_reward BEGIN SELECT RAISE(ABORT,'p8-fail'); END");
     try {
       LevelRewardActions.claimLevelRewardAtomic(store, 7, 2);
       throw new AssertionError("p8_levelup_reward failure unexpectedly committed");
     } catch (SQLException expected) {
       need(expected.getMessage().contains("p8-fail"), "unexpected SQL error");
     } finally {
-      setSql(store, "DROP TRIGGER p8_abort");
+      executeSql(store, "DROP TRIGGER p8_abort");
     }
     need(count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE character_id=7 AND reward_scope='LEVEL_UP'") == 0
         && count(store, "SELECT COUNT(*) FROM p8_levelup_reward WHERE character_id=7") == 0
         && count(store, "SELECT gold FROM game_character WHERE id=7") == 5000
         && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == stonesBefore,
         "p8_levelup_reward ABORT rolled back progression_reward_claim, gold, and items");
-    setSql(store, "CREATE TRIGGER p8_ignore BEFORE INSERT ON p8_levelup_reward BEGIN SELECT RAISE(IGNORE); END");
+    executeSql(store, "CREATE TRIGGER p8_ignore BEFORE INSERT ON p8_levelup_reward BEGIN SELECT RAISE(IGNORE); END");
     try {
       LevelRewardActions.claimLevelRewardAtomic(store, 7, 2);
       throw new AssertionError("p8_levelup_reward IGNORE unexpectedly committed");
     } catch (SQLException expected) {
       need(expected.getMessage().contains("p8_levelup_reward"), "missing ignore detection");
     } finally {
-      setSql(store, "DROP TRIGGER p8_ignore");
+      executeSql(store, "DROP TRIGGER p8_ignore");
     }
     need(count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE character_id=7 AND reward_scope='LEVEL_UP'") == 0
         && count(store, "SELECT gold FROM game_character WHERE id=7") == 5000, "p8_levelup_reward IGNORE rolled back");
@@ -467,7 +463,7 @@ public final class Phase19ProgressionProof {
         "0x31BA duplicate returns non-zero");
     need(count(store, "SELECT COUNT(*) FROM p8_levelup_reward WHERE character_id=7 AND reward_level=2") == 1
         && count(store, "SELECT gold FROM game_character WHERE id=7") == 7000, "0x31BA tables and gold consistent");
-    setSql(store, "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(7,3,1)");
+    executeSql(store, "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(7,3,1)");
     var legacyDup = LevelRewardActions.claimLevelRewardAtomic(store, 7, 3);
     need(legacyDup.resultCode() != 0 && !legacyDup.grant().newlyClaimed()
         && legacyDup.claimedLevels().equals(List.of(2, 3))
@@ -502,7 +498,7 @@ public final class Phase19ProgressionProof {
         "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB',1,'ROLE')",
         "INSERT INTO ItemInfo VALUES(5,'Event_Bind_EnhanceStone','CONSUME_TAB',99,10,'MIDDLE',0.0)");
     for (String sql : ddl) {
-      setSql(store, sql);
+      executeSql(store, sql);
     }
   }
 
@@ -551,7 +547,7 @@ public final class Phase19ProgressionProof {
           && count(store, "SELECT SUM(stack_count) FROM character_inventory WHERE character_id=7") == 1,
           "valid claim DB balances mismatch");
       org.jfzr.feature.BattlePassRewardService.unlockGrade(dao, 7, "S1", 2, true);
-      setSql(store, "INSERT INTO p12_cashshop_entitlement"
+      executeSql(store, "INSERT INTO p12_cashshop_entitlement"
           + "(character_id,product_key,quantity,expires_at,updated_at) "
           + "VALUES(7,'battle_pass:S1:1',1," + (System.currentTimeMillis() + 3_600_000L) + ",unixepoch())");
       verifyBattlePassConcurrencyAndRollback(store, dao);
@@ -590,25 +586,25 @@ public final class Phase19ProgressionProof {
       pool.shutdownNow();
     }
     need(count(store, "SELECT gold FROM game_character WHERE id=7") == 3000, "concurrent gold mismatch");
-    setSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 10) + " WHERE id=7");
+    executeSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 10) + " WHERE id=7");
     var overflow = claimBp(dao, 7, 1, 3);
     need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(overflow.get("Result"))
         && !overflow.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
         && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0,
         "gold overflow must roll back claim and item");
-    setSql(store, "UPDATE game_character SET gold=3000 WHERE id=7");
-    setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=3 WHERE Id='Event_Bind_EnhanceStone'");
+    executeSql(store, "UPDATE game_character SET gold=3000 WHERE id=7");
+    executeSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=3 WHERE Id='Event_Bind_EnhanceStone'");
     var bagFull = claimBp(dao, 7, 1, 3);
     need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(bagFull.get("Result"))
         && !bagFull.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
         && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0
         && count(store, "SELECT gold FROM game_character WHERE id=7") == 3000,
         "full inventory must roll back claim and gold");
-    setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=10 WHERE Id='Event_Bind_EnhanceStone'");
-    setSql(store, "CREATE TRIGGER bp_fault BEFORE INSERT ON progression_reward_claim "
+    executeSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=10 WHERE Id='Event_Bind_EnhanceStone'");
+    executeSql(store, "CREATE TRIGGER bp_fault BEFORE INSERT ON progression_reward_claim "
         + "BEGIN SELECT RAISE(ROLLBACK,'bp-db-fault'); END");
     dbRejected(() -> claimBp(dao, 7, 1, 3), "bp-db-fault");
-    setSql(store, "DROP TRIGGER bp_fault");
+    executeSql(store, "DROP TRIGGER bp_fault");
   }
 
   private static void verifyCrossSectorIdempotencyAndMigration() throws Exception {

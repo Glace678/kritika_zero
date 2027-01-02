@@ -4,11 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行前先执行 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py。
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -83,12 +83,6 @@ public final class L013ItemCollectionRegisterTest {
     }
   }
 
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   private static void insertItem(
       Database db,
@@ -149,19 +143,19 @@ public final class L013ItemCollectionRegisterTest {
   private static void seedSchema(Database db) throws Exception {
     db.applySchema();
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account(id,login,password_hash) VALUES(10,'acctA',''),(20,'acctB','')");
-    execSql(
+    executeSql(db, "INSERT INTO account(id,login,password_hash) VALUES(10,'acctA',''),(20,'acctB','')");
+    executeSql(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
             + "(1,10,0,'HeroA1',1,70,1000),"
             + "(2,10,1,'HeroA2',1,70,1000),"
             + "(3,20,0,'HeroB1',1,70,1000)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS p4_account_collection("
             + "account_id INTEGER NOT NULL,category TEXT NOT NULL,collection_id TEXT NOT NULL,"
             + "PRIMARY KEY(account_id,category,collection_id))");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
@@ -173,35 +167,35 @@ public final class L013ItemCollectionRegisterTest {
             + "enhance_level INTEGER NOT NULL DEFAULT 0,"
             + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
             + "option_choice TEXT,expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS p3_status_revision("
             + "character_id INTEGER PRIMARY KEY REFERENCES game_character(id) ON DELETE CASCADE,"
             + "revision INTEGER NOT NULL)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS account_vip("
             + "account_id INTEGER PRIMARY KEY,vip_point INTEGER NOT NULL DEFAULT 0,"
             + "membership_expire TEXT)");
-    execSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES(1,1),(2,1),(3,5)");
-    execSql(
+    executeSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES(1,1),(2,1),(3,5)");
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS trade_escrow_items("
             + "escrow_id INTEGER PRIMARY KEY AUTOINCREMENT,trade_id TEXT NOT NULL,"
             + "owner_id INTEGER NOT NULL,item_uid INTEGER NOT NULL,origin_uid INTEGER NOT NULL,"
             + "tab INTEGER NOT NULL,origin_slot INTEGER NOT NULL,state TEXT NOT NULL)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS auction_listings("
             + "listing_id INTEGER PRIMARY KEY AUTOINCREMENT,seller_id INTEGER NOT NULL,"
             + "item_uid INTEGER NOT NULL,origin_uid INTEGER NOT NULL,"
             + "tab INTEGER NOT NULL,origin_slot INTEGER NOT NULL,status TEXT NOT NULL)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS track2_mail("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL,"
             + "claimed INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS mail_attachments("
             + "attach_id INTEGER PRIMARY KEY AUTOINCREMENT,mail_id INTEGER NOT NULL,"
@@ -252,7 +246,7 @@ public final class L013ItemCollectionRegisterTest {
 
     // Trade-locked item rejected
     insertItem(db, 1004, 1, 0, 4, 50004, "Item_Normal1", 1, 0, 0, null);
-    execSql(db, "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,tab,origin_slot,state)"
+    executeSql(db, "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,tab,origin_slot,state)"
         + " VALUES('tr-1',1,50004,50004,0,4,'HELD')");
     RegisterResult tradeLocked =
         L013ItemCollectionRegisterHandler.handlePacket(
@@ -262,7 +256,7 @@ public final class L013ItemCollectionRegisterTest {
 
     // Auction-locked item rejected
     insertItem(db, 1005, 1, 0, 5, 50005, "Item_Normal1", 1, 0, 0, null);
-    execSql(db, "INSERT INTO auction_listings(seller_id,item_uid,origin_uid,tab,origin_slot,status)"
+    executeSql(db, "INSERT INTO auction_listings(seller_id,item_uid,origin_uid,tab,origin_slot,status)"
         + " VALUES(1,50005,50005,0,5,'ACTIVE')");
     RegisterResult auctionLocked =
         L013ItemCollectionRegisterHandler.handlePacket(
@@ -272,11 +266,11 @@ public final class L013ItemCollectionRegisterTest {
 
     // Mail-locked item rejected
     insertItem(db, 1006, 1, 0, 6, 50006, "Item_Normal1", 1, 0, 0, null);
-    execSql(
+    executeSql(
         db,
         "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted)"
             + " VALUES(77,1,9001,'Escrow','Escrow',1000,0,'Item_Normal1',1,0,0)");
-    execSql(db, "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,tab,origin_slot,state)"
+    executeSql(db, "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,tab,origin_slot,state)"
         + " VALUES(77,50006,50006,0,6,'HELD')");
     RegisterResult mailLocked =
         L013ItemCollectionRegisterHandler.handlePacket(
@@ -393,7 +387,7 @@ public final class L013ItemCollectionRegisterTest {
         "AttackPower=20.0 (12.5 + 7.5) after second registration");
 
     // Upgrade enhance level on row 1009 to +7 -> succeeds
-    execSql(db, "UPDATE character_inventory SET enhance_level=7 WHERE id=1009");
+    executeSql(db, "UPDATE character_inventory SET enhance_level=7 WHERE id=1009");
     RegisterResult okEnhance =
         L013ItemCollectionRegisterHandler.handlePacket(
             db, root, 1L, wire0xE990("Col_Enhance7", "Item_Enhance7", "PET", "", 0, 9), 0, List.of(), 2004L);
@@ -407,14 +401,14 @@ public final class L013ItemCollectionRegisterTest {
     long revBefore = Phase3Gear.revision(db, 1L).sequence();
 
     // Case A: Simulated failure when inserting p4_account_collection -> inventory & ledger must roll back
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER abort_l013_collection BEFORE INSERT ON p4_account_collection"
             + " BEGIN SELECT RAISE(ABORT,'simulated collection write failure'); END");
     RegisterResult failedCol =
         L013ItemCollectionRegisterHandler.handlePacket(
             db, root, 1L, wire0xE990("Col_Rollback", "Item_Rollback", "PET", "", 0, 20), 0, List.of(), 3000L);
-    execSql(db, "DROP TRIGGER abort_l013_collection");
+    executeSql(db, "DROP TRIGGER abort_l013_collection");
     check(!failedCol.accepted() && "transaction_failed".equals(failedCol.rejectReason()),
         "collection insert failure returns transaction_failed");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=1020") == 1,
@@ -426,14 +420,14 @@ public final class L013ItemCollectionRegisterTest {
 
     // Case B: Simulated failure during milestone payout -> inventory, collection & milestone all roll back
     var m100 = new MilestoneRule("PET_100", 100, "P9_Essence", 50);
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER abort_l013_milestone BEFORE INSERT ON p9_goods"
             + " BEGIN SELECT RAISE(ABORT,'simulated milestone payout failure'); END");
     RegisterResult failedMilestone =
         L013ItemCollectionRegisterHandler.handlePacket(
             db, root, 1L, wire0xE990("Col_Rollback", "Item_Rollback", "PET", "", 0, 20), 0, List.of(m100), 3001L);
-    execSql(db, "DROP TRIGGER abort_l013_milestone");
+    executeSql(db, "DROP TRIGGER abort_l013_milestone");
     check(!failedMilestone.accepted() && "transaction_failed".equals(failedMilestone.rejectReason()),
         "milestone failure returns transaction_failed");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=1020") == 1,

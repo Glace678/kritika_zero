@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】每次变更后通过 javac/java 运行本类全部用例并验证回滚与防篡改边界。
 package org.jfzr.economy;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
@@ -90,12 +91,12 @@ public final class CatalystRulesAndOptionPoolsRegression {
       // TargetItemType=PET 对武器 -> 拒绝
       expectReject(() -> svc.identify(1L, 101L, 202L, 16L), "PET catalyst rejected on weapon");
       // 角色等级 50 低于 LimitLevel (60,75) -> 拒绝
-      exec(db, "UPDATE game_character SET level=50 WHERE id=1");
+      executeSql(db, "UPDATE game_character SET level=50 WHERE id=1");
       expectReject(() -> svc.identify(1L, 101L, 201L, 17L), "char level 50 out of (60,75)");
       req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 1,
           "all rejected attempts keep catalyst stack intact");
       // REIDENTIFY_ALL 命中普通 OptionDetails 池
-      exec(db, "UPDATE game_character SET level=65 WHERE id=1");
+      executeSql(db, "UPDATE game_character SET level=65 WHERE id=1");
       svc.identify(1L, 101L, 203L, 18L);
       req(queryStats(db, 101L).contains("NormalOpt=12.0"),
           "REIDENTIFY_ALL rolls OptionDetails pool");
@@ -190,11 +191,11 @@ public final class CatalystRulesAndOptionPoolsRegression {
     try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
       createSchema(db);
       seedBaseLimitRows(db);
-      exec(db, "INSERT INTO ItemInfo VALUES"
+      executeSql(db, "INSERT INTO ItemInfo VALUES"
           + "(13,'Cat_NormalSingle','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
           + "(14,'Cat_GoodSingle','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_GOOD','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
           + "(15,'Prot_Limited','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)')");
-      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      executeSql(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
           + "(204,1,3,3,2004,1,'Cat_NormalSingle',13,'RARE',0.0,3,0,1,NULL,'2099-01-01 00:00:00'),"
           + "(205,1,4,4,2005,1,'Cat_GoodSingle',14,'RARE',0.0,3,0,1,NULL,'2099-01-01 00:00:00'),"
@@ -243,9 +244,9 @@ public final class CatalystRulesAndOptionPoolsRegression {
   }
 
   private static void seedBaseLimitRows(Database db) throws Exception {
-    exec(db, "INSERT INTO game_character VALUES(1, 50000, 65)");
-    exec(db, "INSERT INTO equipment_level_status VALUES(60,'AttackPower',1.0),(60,'GoodOpt',1.0),(60,'NormalOpt',1.0)");
-    exec(db, "INSERT INTO ItemInfo VALUES"
+    executeSql(db, "INSERT INTO game_character VALUES(1, 50000, 65)");
+    executeSql(db, "INSERT INTO equipment_level_status VALUES(60,'AttackPower',1.0),(60,'GoodOpt',1.0),(60,'NormalOpt',1.0)");
+    executeSql(db, "INSERT INTO ItemInfo VALUES"
         + "(1,'Wep_Rare_60','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
         + "(2,'Wep_Leg_60','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
         + "(3,'Wep_Myth_60','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
@@ -254,7 +255,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
         + "(10,'Cat_Limited','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
         + "(11,'Cat_Pet','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','PET','(0,0)','(0,0)','(0,0)'),"
         + "(12,'Cat_Normal','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
-    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    executeSql(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
         + "(101,1,0,0,1001,1,'Wep_Rare_60',1,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
         + "(102,1,1,1,1002,1,'Wep_Leg_60',2,'LEGENDARY',100.0,1,0,0,'p3:SDB-identify',NULL),"
@@ -264,19 +265,19 @@ public final class CatalystRulesAndOptionPoolsRegression {
         + "(201,1,0,0,2001,1,'Cat_Limited',10,'RARE',0.0,3,0,1,NULL,'2099-01-01 00:00:00'),"
         + "(202,1,1,1,2002,1,'Cat_Pet',11,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00'),"
         + "(203,1,2,2,2003,1,'Cat_Normal',12,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00')");
-    exec(db, "INSERT INTO equipment_instance_status VALUES(103,'STATUS','AttackPower',99.0,'p3:SDB-identify')");
+    executeSql(db, "INSERT INTO equipment_instance_status VALUES(103,'STATUS','AttackPower',99.0,'p3:SDB-identify')");
   }
 
   private static void seedPoolRows(Database db) throws Exception {
-    exec(db, "INSERT INTO game_character VALUES(1, 50000, 70)");
-    exec(db, "INSERT INTO equipment_level_status VALUES(60,'AttackPower',2.0)");
-    exec(db, "INSERT INTO ItemInfo VALUES"
+    executeSql(db, "INSERT INTO game_character VALUES(1, 50000, 70)");
+    executeSql(db, "INSERT INTO equipment_level_status VALUES(60,'AttackPower',2.0)");
+    executeSql(db, "INSERT INTO ItemInfo VALUES"
         + "(21,'Wep_Spec','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'false','AttackPower','100','SpecTable_Endgame','','','','','',''),"
         + "(22,'Wep_BadSpec','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'false',NULL,NULL,'SpecTable_Missing','','','','','',''),"
         + "(23,'Wep_Katana','EQUIPMENT_TAB','MAIN_WEAPON','KATANA','60',100.0,'true','AttackPower','100','','','','','','',''),"
         + "(24,'Wep_EmptyPool','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'true',NULL,NULL,'SpecTable_Empty','','','','','',''),"
         + "(25,'Cat_All','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
-    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+    executeSql(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
         + "(301,1,0,0,3001,1,'Wep_Spec',21,'RARE',100.0,1,0,0,NULL,NULL),"
         + "(302,1,1,1,3002,1,'Wep_BadSpec',22,'RARE',100.0,1,0,0,NULL,NULL),"
@@ -321,21 +322,21 @@ public final class CatalystRulesAndOptionPoolsRegression {
   }
 
   private static void createSchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT, level INT)");
-    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+    executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT, level INT)");
+    executeSql(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
         + "EquipInfo_EquipPart TEXT, EquipInfo_EquipCategory TEXT, ItemLevel TEXT, "
         + "EquipInfo_MaxDurability REAL, EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, "
         + "EquipInfo_Status_value TEXT, EquipInfo_SpecificIdentifyTableId TEXT, "
         + "UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
         + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
-    exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+    executeSql(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
         + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
         + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
         + "option_choice TEXT, expire_time TEXT)");
-    exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
-    exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
-    exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
-    exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+    executeSql(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+    executeSql(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+    executeSql(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+    executeSql(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
   }
 
   private static Path seedResources(Path res) throws Exception {
@@ -450,11 +451,6 @@ public final class CatalystRulesAndOptionPoolsRegression {
     return -1;
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (var c = db.open(); var st = c.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   private static long queryLong(Database db, String sql) throws Exception {
     try (var c = db.open(); var st = c.createStatement(); var rs = st.executeQuery(sql)) {

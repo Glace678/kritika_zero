@@ -6,11 +6,11 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.Statement;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -78,13 +78,13 @@ public final class P12ItemClosureRegression {
 
       // 2. Seed two characters' rows and verify strict character isolation in batch loads.
       seedP12Tables(db);
-      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(101, 1001, 2, 'SHAPE_ROUND', 'SHAPE_HEX', 'Jewel_Atk_1', 'Jewel_Crit_2', 1000)");
-      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(102, 2001, 1, 'SHAPE_ROUND', '', 'Jewel_Hp_1', '', 1000)");
-      exec(db, "INSERT INTO p12_item_star_engrave VALUES(101, 1001, 2, 1000)");
-      exec(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(101, 1001, 0, 1, 3, 1000), (101, 1001, 1, 0, 1, 1000)");
-      exec(db, "INSERT INTO p12_item_star_engrave VALUES(102, 2001, 4, 1000)");
-      exec(db, "INSERT INTO p12_dice_reforge_state VALUES(101, 1002, 0, 'EVT_OPT_ATK', 2, 1000), (101, 1002, 1, 'EVT_OPT_HP', 2, 1000)");
-      exec(db, "INSERT INTO p12_dice_reforge_state VALUES(102, 2002, 0, 'EVT_OPT_OTHER', 1, 1000)");
+      executeSql(db, "INSERT INTO p12_item_jewel_sockets VALUES(101, 1001, 2, 'SHAPE_ROUND', 'SHAPE_HEX', 'Jewel_Atk_1', 'Jewel_Crit_2', 1000)");
+      executeSql(db, "INSERT INTO p12_item_jewel_sockets VALUES(102, 2001, 1, 'SHAPE_ROUND', '', 'Jewel_Hp_1', '', 1000)");
+      executeSql(db, "INSERT INTO p12_item_star_engrave VALUES(101, 1001, 2, 1000)");
+      executeSql(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(101, 1001, 0, 1, 3, 1000), (101, 1001, 1, 0, 1, 1000)");
+      executeSql(db, "INSERT INTO p12_item_star_engrave VALUES(102, 2001, 4, 1000)");
+      executeSql(db, "INSERT INTO p12_dice_reforge_state VALUES(101, 1002, 0, 'EVT_OPT_ATK', 2, 1000), (101, 1002, 1, 'EVT_OPT_HP', 2, 1000)");
+      executeSql(db, "INSERT INTO p12_dice_reforge_state VALUES(102, 2002, 0, 'EVT_OPT_OTHER', 1, 1000)");
 
       Map<Long, JewelSocketService.ItemSocketState> sockets101 =
           JewelSocketService.loadCharacterSocketStates(dao, 101);
@@ -109,9 +109,9 @@ public final class P12ItemClosureRegression {
     Path dbPath = tempDir.resolve("wire.db");
     try (Database db = new Database(dbPath.toString())) {
       seedP12Tables(db);
-      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(301, 5001, 2, 'SHAPE_ROUND', 'SHAPE_STAR', 'Jewel_Ruby_5', 'Jewel_Sapphire_4', 2000)");
-      exec(db, "INSERT INTO p12_item_star_engrave VALUES(301, 5001, 3, 2000)");
-      exec(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(301, 5001, 0, 1, 2, 2000), (301, 5001, 1, 0, 5, 2000)");
+      executeSql(db, "INSERT INTO p12_item_jewel_sockets VALUES(301, 5001, 2, 'SHAPE_ROUND', 'SHAPE_STAR', 'Jewel_Ruby_5', 'Jewel_Sapphire_4', 2000)");
+      executeSql(db, "INSERT INTO p12_item_star_engrave VALUES(301, 5001, 3, 2000)");
+      executeSql(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(301, 5001, 0, 1, 2, 2000), (301, 5001, 1, 0, 5, 2000)");
 
       InventoryItemBusiness.bind(db, new EquipmentDao(db));
 
@@ -196,7 +196,7 @@ public final class P12ItemClosureRegression {
     try (Database db = new Database(dbPath.toString())) {
       seedStatusSchema(db);
       seedP12Tables(db);
-      exec(db, "INSERT INTO game_character(id, account_id, name, class_id, level) VALUES(401, 1, 'StatHero', 1, 10)");
+      executeSql(db, "INSERT INTO game_character(id, account_id, name, class_id, level) VALUES(401, 1, 'StatHero', 1, 10)");
 
       EquipmentSnapshot.Item weapon = new EquipmentSnapshot.Item(
           "MAIN_WEAPON", 1L, 7001L, "Weapon_Stat_01", null, ItemHash.of("Weapon_Stat_01"), 70001L,
@@ -211,9 +211,9 @@ public final class P12ItemClosureRegression {
       double baseHp = base.values().getOrDefault("MaxHp", 0.0);
 
       // Persist jewel sockets + star engrave lv1 + dice event option (AttackPower +35 from XML)
-      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(401, 7001, 2, 'SHAPE_ROUND', 'SHAPE_STAR', 'Jewel_Ruby_Stat', 'Jewel_Sapphire_Stat', 3000)");
-      exec(db, "INSERT INTO p12_item_star_engrave VALUES(401, 7001, 1, 3000)");
-      exec(db, "INSERT INTO p12_dice_reforge_state VALUES(401, 7001, 0, 'EVT_OPT_ATK_35', 1, 3000)");
+      executeSql(db, "INSERT INTO p12_item_jewel_sockets VALUES(401, 7001, 2, 'SHAPE_ROUND', 'SHAPE_STAR', 'Jewel_Ruby_Stat', 'Jewel_Sapphire_Stat', 3000)");
+      executeSql(db, "INSERT INTO p12_item_star_engrave VALUES(401, 7001, 1, 3000)");
+      executeSql(db, "INSERT INTO p12_dice_reforge_state VALUES(401, 7001, 0, 'EVT_OPT_ATK_35', 1, 3000)");
 
       PlayerStatusCalculator.Result upgraded = calc.calculate("DEFAULT", 10, worn);
       check(Math.abs(upgraded.values().get("AttackPower") - (baseAtk + 120.0 + 80.0 + 35.0)) < 0.001,
@@ -226,7 +226,7 @@ public final class P12ItemClosureRegression {
       check(Double.isFinite(PlayerStatusCalculator.zenithPower(upgraded.values())), "zenithPower remains finite");
 
       // Upgrade star engrave to lv2 at SAME timestamp (tests cache invalidation even within same ms)
-      exec(db, "UPDATE p12_item_star_engrave SET star_level = 2 WHERE character_id = 401 AND item_row_id = 7001");
+      executeSql(db, "UPDATE p12_item_star_engrave SET star_level = 2 WHERE character_id = 401 AND item_row_id = 7001");
       PlayerStatusCalculator.Result upgradedLv2 = calc.calculate("DEFAULT", 10, worn);
       check(Math.abs(upgradedLv2.values().get("AttackPower") - (baseAtk + 120.0 + 200.0 + 35.0)) < 0.001,
           "cache invalidated on star level update and reflects lv2 AttackPower(+200)");
@@ -284,8 +284,8 @@ public final class P12ItemClosureRegression {
   }
 
   private static void seedStatusSchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE IF NOT EXISTS DefaultStatusData (row_id INTEGER PRIMARY KEY AUTOINCREMENT, Key TEXT, StatusType TEXT, Range TEXT)");
-    exec(db, "INSERT INTO DefaultStatusData(Key, StatusType, Range) VALUES"
+    executeSql(db, "CREATE TABLE IF NOT EXISTS DefaultStatusData (row_id INTEGER PRIMARY KEY AUTOINCREMENT, Key TEXT, StatusType TEXT, Range TEXT)");
+    executeSql(db, "INSERT INTO DefaultStatusData(Key, StatusType, Range) VALUES"
         + "('AttackPower','Int','(0, 9999999)'),"
         + "('Armor','Float','(0, 9999999)'),"
         + "('MaxHp','Int','(1, 9999999)'),"
@@ -296,37 +296,32 @@ public final class P12ItemClosureRegression {
         + "('DamageMinus','Float','(-999999, 999999)'),"
         + "('TierAttackPower','Float','(0, 9999999)'),"
         + "('CriticalDamageRatePlusToMonster','Float','(0, 100)')");
-    exec(db, "CREATE TABLE IF NOT EXISTS game_character (id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, class_id INTEGER, level INTEGER)");
-    exec(db, "CREATE TABLE IF NOT EXISTS p3_status_revision (character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE IF NOT EXISTS account_vip (account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
-    exec(db, "CREATE TABLE IF NOT EXISTS vip_effect_status (vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
-    exec(db, "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat (character_id INTEGER, status_key TEXT, value INTEGER)");
+    executeSql(db, "CREATE TABLE IF NOT EXISTS game_character (id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, class_id INTEGER, level INTEGER)");
+    executeSql(db, "CREATE TABLE IF NOT EXISTS p3_status_revision (character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
+    executeSql(db, "CREATE TABLE IF NOT EXISTS account_vip (account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
+    executeSql(db, "CREATE TABLE IF NOT EXISTS vip_effect_status (vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+    executeSql(db, "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat (character_id INTEGER, status_key TEXT, value INTEGER)");
   }
 
   private static void seedP12Tables(Database db) throws Exception {
-    exec(db, "CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets ("
+    executeSql(db, "CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets ("
         + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, socket_count INTEGER NOT NULL DEFAULT 0, "
         + "primary_socket_shape_id TEXT NOT NULL DEFAULT '', secondary_socket_shape_id TEXT NOT NULL DEFAULT '', "
         + "primary_jewel_id TEXT NOT NULL DEFAULT '', secondary_jewel_id TEXT NOT NULL DEFAULT '', "
         + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, item_row_id))");
-    exec(db, "CREATE TABLE IF NOT EXISTS p12_item_star_engrave ("
+    executeSql(db, "CREATE TABLE IF NOT EXISTS p12_item_star_engrave ("
         + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, star_level INTEGER NOT NULL DEFAULT 0, "
         + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, item_row_id))");
-    exec(db, "CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces ("
+    executeSql(db, "CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces ("
         + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, "
         + "active INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0, "
         + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, item_row_id, piece_slot))");
-    exec(db, "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state ("
+    executeSql(db, "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state ("
         + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, "
         + "event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, "
         + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, instance_id, option_slot))");
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement stmt = conn.createStatement()) {
-      stmt.execute(sql);
-    }
-  }
 
   private static void deleteRecursively(Path dir) {
     try {

@@ -143,6 +143,7 @@ Database.executeStatements 只供自有脚本调用，沿用 SqlScript 对引号
 SqlScript 只在识别语句前三个词或触发器内分句边界时生成大写关键字；SQL 原文、引号、注释和触发器正文都不改写。PetAndServantLifecycleService 决定物品、费用和进化条件，再把同一事务交给 PetAppearanceStore 更新外观、百分比或天赋；不要从库层另开连接，也不要把旧表的基础外观和投影表的缺省策略混为一谈。
 
 ### 任务原表和物理验收入口
+PartySnapshotRead 在锁外读取角色资料，但仅对仍属于原队伍、原成员和原会话的对象应用结果。普通重建队伍时的旧资料绝不写进新队伍。
 StockShopAccess 只从本会话可见的 NPC 解析正规商店，在事务内一次核对两张登记表。无法确读的点数或等级要求不按零办理。
 原表 0 金币不等于领养免费。StockPetCatalog 解析当前角色与商店可用货单；PetShopCrests 从 SellItem 的原始子表读取实体代币及角色物品栏；PetInventoryCosts 在同一事务按 UID 扣栈，宠物新生和双分录全部同成同败。离线兼容目录由 OfflinePetOffers 负责，不供在线回退。
 宠物离开库存后的远征保留状态使用 PetExpeditionBindings.bySerial，现役表只认 ACTIVE，没有 state 的旧表不臆造结束记录。乘骑写入、解除与读取归 ServantRideStore，沿用原事务与权限判断。

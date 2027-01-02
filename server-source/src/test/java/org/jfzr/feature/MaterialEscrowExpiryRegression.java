@@ -4,6 +4,7 @@
 // 【验证】编译后运行 org.jfzr.feature.MaterialEscrowExpiryRegression，全部断言通过即 PASS。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -105,8 +106,8 @@ public final class MaterialEscrowExpiryRegression {
       registerMaterial(db, 3L, rowFailing, 5, 100L, BASE_SEC + 1000L);
 
       long failOid = scalar(db, "SELECT oid FROM p9_trades WHERE owner=3");
-      exec(db, "DELETE FROM game_character WHERE id=2");
-      exec(db, "CREATE TRIGGER tr_fail_mat_expire BEFORE DELETE ON p9_trades WHEN OLD.oid=" + failOid
+      executeSql(db, "DELETE FROM game_character WHERE id=2");
+      executeSql(db, "CREATE TRIGGER tr_fail_mat_expire BEFORE DELETE ON p9_trades WHEN OLD.oid=" + failOid
           + " BEGIN SELECT RAISE(ABORT, 'simulated transient material delete failure'); END");
       try {
         var first = Phase9Auction.settleExpiredListings(db, BASE_SEC + 1000L);
@@ -125,7 +126,7 @@ public final class MaterialEscrowExpiryRegression {
         require(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=1") == 1L,
             "healthy seller must receive return mail");
       } finally {
-        exec(db, "DROP TRIGGER IF EXISTS tr_fail_mat_expire");
+        executeSql(db, "DROP TRIGGER IF EXISTS tr_fail_mat_expire");
       }
 
       var retry = Phase9Auction.settleExpiredListings(db, BASE_SEC + 1000L);
@@ -251,11 +252,6 @@ public final class MaterialEscrowExpiryRegression {
     }
   }
 
-  private static void exec(Database db, String sql) throws SQLException {
-    try (Connection conn = db.open(); var st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   private static void require(boolean ok, String message) {
     if (!ok) {

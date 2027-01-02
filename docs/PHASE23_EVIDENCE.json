@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP096",
+  "checkpoint": "CP097",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T15:15:18.000587+00:00",
+  "utc": "2027-01-02T15:42:06.946311+00:00",
   "parents": {
-    "kritika_zero": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
-    "kritika123": "54303513cf01cf667477a74590f7dc3d425787d2"
+    "kritika_zero": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
+    "kritika123": "c4a9bd5f62b3034f4d599bcef694630c51905520"
   },
   "previous_index": {
-    "server_commit": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+    "server_commit": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "1b15fedabcf5938f54067a88f54ca18b60da11ca6c3b35d0bbdb2e6385252344"
+    "sha256": "b85a85a31340661471d579d1cc13694a1a7a253013ce19a32931d7361141f01e"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,471 +19,671 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Source-authored merchant cost and canonical shop visibility; normal original portable price query; first truly selected ten-peer A RSS on the new official snapshot. Per-item proof levels retained.",
+  "scope": "Ordinary party/profile consistency; equivalent SQLite fixtures; native subtitle selector rejection and scoped per-frame image measurements; honest normal loading-state receipt, paired natural memory windows, changes only on owned feature branches.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP096 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP097 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+      "source_tree": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
       "groups": {
         "main": {
-          "files": 1990,
-          "sloc": 477333,
-          "physical_lines": 539600,
+          "files": 1991,
+          "sloc": 477342,
+          "physical_lines": 539615,
           "over_450_sloc": 128,
-          "ordered_count_list_sha256": "fafc3df768bbd87b4e16fe44a78d6f5fcd433b8848427f6c17e7745323538689"
+          "ordered_count_list_sha256": "f1ab4f485b7da6f742e5a4b6c21caa9201e4578e85042072efc91b34f7922311"
         },
         "test": {
           "files": 1427,
-          "sloc": 513167,
-          "physical_lines": 576183,
-          "over_450_sloc": 251,
-          "ordered_count_list_sha256": "dfa796279f114c34bd0c09bd05f64e4ea712795fd96fcf3ab73f24e7c2464dbe"
+          "sloc": 513161,
+          "physical_lines": 576178,
+          "over_450_sloc": 250,
+          "ordered_count_list_sha256": "1090eab5ee32cfa3e2f8ad8aa72fcf86260988cbde09ea883bb5c38028574e82"
         }
       }
     },
-    "change_since_frozen_CP095": {
-      "main": 46,
-      "test": -4
+    "change_since_frozen_CP096": {
+      "main": 9,
+      "test": -6
     },
-    "Stage7_canonical_shop_and_pet": {
-      "files": {
-        "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": "d4ceff149f12f3cc8b4ef2b9dd0dd6a9c4a303d3bc85d33096e317b224bd6142",
-        "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": "9c5e127bb3abc5bb5fe57568b50afcd9329ec07edbaddef5f92105b52ee9336e",
-        "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "c3a999ab38ae03632eb6100876efdf12dc4237a99941d213af0108977dd80055",
-        "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "f6bb7ed1cdff56b1ced6b7dae4726c3542c992b6e35a914d9efe98ffbc667bfa",
-        "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": "39271835246f348b6ac332dee93e080593d3ce9004e3605ec406f18fc520c1e8",
-        "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "145341caa0c7aac30be53474bcff23d90993e3dfd8f877418d4c56d3983a2520"
+    "Stage7_party_snapshot": {
+      "plan.json": {
+        "scope": "Party members only. Bind a slow profile read to its original party instance, membership record and active first-party session, and preserve the existing restore/expiry/reconcile behavior, return the current group snapshot. Ordinary party group recreation and disconnection tests, not a claim about authentic TCP or a whole zero-scan gate.",
+        "selected": {
+          "server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java": "49ea5e7327403d805c92366d461ba20702024e75626a723bbf46713e05cad3d6",
+          "server-source/src/main/java/org/jfzr/party/PartySnapshotRead.java": "26f4aeb2770c392baed8d5d1b022e209621a3022a91c645c77fd0deffaf4d4dc",
+          "server-source/src/test/java/org/jfzr/party/PartyReconnectAndGraceRegression.java": "2c155d510baa669e8389bc0d91da673b7b7abff10a77f221befa6b12d1bf4e07"
+        },
+        "original": {
+          "server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java": "c4ae4cbeda3c1d972f2e05bc3e6b36887acad6af4ebcdde70f0f57271c494d74",
+          "server-source/src/main/java/org/jfzr/party/PartySnapshotRead.java": null,
+          "server-source/src/test/java/org/jfzr/party/PartyReconnectAndGraceRegression.java": "8416c47e4d36fd578cd482f6942b1638b34e37d04c504c75411d9a3284cc62ba"
+        }
       },
-      "parent": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
-      "scope": "Only original role-store, genuine inventory and visible merchant semantics; count both names in one sqlite_master SELECT in the same connection, preserve SQL failures and order, preserve both p9 binding schemas while sharing the actor expiry schema; never treat unsupported or corrupted shop requirements as zero.",
-      "private_proposal": {
-        "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": "9c5e127bb3abc5bb5fe57568b50afcd9329ec07edbaddef5f92105b52ee9336e",
-        "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": "d4ceff149f12f3cc8b4ef2b9dd0dd6a9c4a303d3bc85d33096e317b224bd6142",
-        "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "c3a999ab38ae03632eb6100876efdf12dc4237a99941d213af0108977dd80055",
-        "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "f6bb7ed1cdff56b1ced6b7dae4726c3542c992b6e35a914d9efe98ffbc667bfa",
-        "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": "39271835246f348b6ac332dee93e080593d3ce9004e3605ec406f18fc520c1e8",
-        "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "145341caa0c7aac30be53474bcff23d90993e3dfd8f877418d4c56d3983a2520"
+      "production-plan.json": {
+        "parent": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
+        "stock_relative": "cp096-pet-receipt/live-release/server.jar",
+        "stock_jar": "f752b8f8a7774e506c3ede962ad5cf58a45b604bf24d77f82893c4546872a760",
+        "old_live_delta": {},
+        "files": {
+          "server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java": {
+            "before": "c4ae4cbeda3c1d972f2e05bc3e6b36887acad6af4ebcdde70f0f57271c494d74",
+            "selected": "49ea5e7327403d805c92366d461ba20702024e75626a723bbf46713e05cad3d6"
+          },
+          "server-source/src/main/java/org/jfzr/party/PartySnapshotRead.java": {
+            "before": null,
+            "selected": "26f4aeb2770c392baed8d5d1b022e209621a3022a91c645c77fd0deffaf4d4dc"
+          },
+          "server-source/src/test/java/org/jfzr/party/PartyReconnectAndGraceRegression.java": {
+            "before": "8416c47e4d36fd578cd482f6942b1638b34e37d04c504c75411d9a3284cc62ba",
+            "selected": "2c155d510baa669e8389bc0d91da673b7b7abff10a77f221befa6b12d1bf4e07"
+          }
+        },
+        "scope": "Party members only. Bind a slow profile read to its original party instance, membership record and active first-party session, and preserve the existing restore/expiry/reconcile behavior, return the current group snapshot. Ordinary party group recreation and disconnection tests, not a claim about authentic TCP or a whole zero-scan gate.",
+        "physical": {
+          "server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java": 2054,
+          "server-source/src/main/java/org/jfzr/party/PartySnapshotRead.java": 111,
+          "server-source/src/test/java/org/jfzr/party/PartyReconnectAndGraceRegression.java": 328
+        }
       },
-      "normal_entry_confirmed": true,
-      "build": {
-        "parent": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+      "build.json": {
+        "parent": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
         "stock_and_fresh_candidate": [
-          "f11de1328eb2ffb20b6c7b23f44939aec0b72c360bc71ba313183ac198abf40e",
-          "f752b8f8a7774e506c3ede962ad5cf58a45b604bf24d77f82893c4546872a760"
+          "f752b8f8a7774e506c3ede962ad5cf58a45b604bf24d77f82893c4546872a760",
+          "262bad3f0542c1ab5ebdbd0796da4f67eef25624a556f40af13c3852e0bc5d91"
         ],
-        "tracked_input_count": 2037,
-        "all_other_jar_members_identical": 5787,
+        "tracked_input_count": 2038,
+        "all_other_jar_members_identical": 5798,
         "changed_members": [
-          "org/jfzr/feature/P12StockSaveBridge$InventorySlotSync.class",
-          "org/jfzr/feature/P12StockSaveBridge$Outcome.class",
-          "org/jfzr/feature/P12StockSaveBridge$SellItemRequest.class",
-          "org/jfzr/feature/P12StockSaveBridge$StockActionResult.class",
-          "org/jfzr/feature/P12StockSaveBridge$VillageTravelSync.class",
-          "org/jfzr/feature/P12StockSaveBridge.class",
-          "org/jfzr/feature/PetShopCrests$Cost.class",
-          "org/jfzr/feature/PetShopCrests.class",
-          "org/jfzr/feature/StockPetCatalog$ActorProfile.class",
-          "org/jfzr/feature/StockPetCatalog$PetOffer.class",
-          "org/jfzr/feature/StockPetCatalog.class",
-          "org/jfzr/feature/StockShopAccess.class"
+          "org/jfzr/party/PartyRuntimeService.class",
+          "org/jfzr/party/PartySnapshotRead$Target.class",
+          "org/jfzr/party/PartySnapshotRead$Update.class",
+          "org/jfzr/party/PartySnapshotRead.class"
         ],
         "unexpected": [],
-        "normal_build": "BUILD OK: 1990 sources, 5760 classes"
+        "normal_build": "BUILD OK: 1991 sources, 5763 classes"
       },
-      "private_complete": true,
-      "paired_runs": 6,
-      "paired_metadata": {
-        "A": [
-          192,
-          192,
-          192
-        ],
-        "B": [
-          96,
-          96,
-          96
-        ]
-      },
-      "three_pair_elapsed_ms": {
-        "A": [
-          104.3423,
-          85.2616,
-          91.3732
-        ],
-        "B": [
-          81.567,
-          80.5194,
-          78.7362
-        ]
-      },
-      "suites": {
-        "A": {
-          "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
-            "exit": 1,
-            "raw": "A-L147StockPetCatalogHardeningTest.log",
-            "sha": "df5d62a5f067a5b52a35a8c44a2bd98d0840f2a93660165180103e2c12032330",
-            "reason": "Exception in thread \"main\" java.lang.AssertionError: Ԥ���׳� BusinessRejectionException ��δ�׳�: ���ܰѲ����Ļ��һ�ȼ����������㣺Price_FriendPoint"
-          },
-          "org.jfzr.feature.P12PetTransformBridgeRegression": {
-            "exit": 1,
-            "raw": "A-P12PetTransformBridgeRegression.log",
-            "sha": "4aa4b0204cbdce14e9a3d777cf7e57141dc1b9d97f0b3f59583ef38771d02255",
-            "reason": "Exception in thread \"main\" org.sqlite.SQLiteException: [SQLITE_ERROR] SQL error or missing database (table character_inventory has no column named expire_time)"
-          },
-          "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
+      "matrix_complete": true,
+      "paired_observations": 6,
+      "suites_observed": 2,
+      "normal_result": {
+        "complete": true,
+        "parent": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
+        "files": {
+          "server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java": "49ea5e7327403d805c92366d461ba20702024e75626a723bbf46713e05cad3d6",
+          "server-source/src/main/java/org/jfzr/party/PartySnapshotRead.java": "26f4aeb2770c392baed8d5d1b022e209621a3022a91c645c77fd0deffaf4d4dc",
+          "server-source/src/test/java/org/jfzr/party/PartyReconnectAndGraceRegression.java": "2c155d510baa669e8389bc0d91da673b7b7abff10a77f221befa6b12d1bf4e07"
+        },
+        "normal_entry": {
+          "org.jfzr.party.PartyReconnectAndGraceRegression": {
             "exit": 0,
-            "raw": "A-StockPetAdoptLifecycleRegression.log",
-            "sha": "5d62de2853686e3a0a3833140e0249282668c25c7e61f7659c0e7ba1c2cd77a1",
+            "raw": "live-PartyReconnectAndGraceRegression.log",
+            "sha256": "3673889fefc7155870782550ff8b758e7f666cd7c3ef6440e82cc8b8b210df57",
             "reason": null
           },
-          "org.jfzr.feature.PetAndServantLifecycleRegression": {
+          "org.jfzr.party.PartyReconcileAndLockRegression": {
             "exit": 0,
-            "raw": "A-PetAndServantLifecycleRegression.log",
-            "sha": "76a17ef8c876907fcf6748448d00ad97615a6e96f77bd54ec51551b1d32304af",
+            "raw": "live-PartyReconcileAndLockRegression.log",
+            "sha256": "ddda89602a1be1aa7ffb47c5aa3d472be2b774caf8f7784eacf240702c7371bc",
             "reason": null
           },
-          "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
-            "exit": 1,
-            "raw": "A-P12ShopHardeningRegression.log",
-            "sha": "7726245a28dbf429e05200d406db04aba539b13380ccce903e5833b20308c9e5",
-            "reason": "Exception in thread \"main\" java.lang.AssertionError: route handled"
+          "org.jfzr.party.PartyLifecycleObserverAndMazeRegression": {
+            "exit": 0,
+            "raw": "live-PartyLifecycleObserverAndMazeRegression.log",
+            "sha256": "ed509fa41d489b810b77fd8fb48c1b66df26577a056b38b52ef0c80d2217d390",
+            "reason": null
+          },
+          "org.jfzr.party.PartyWireRegression": {
+            "exit": 0,
+            "raw": "live-PartyWireRegression.log",
+            "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8",
+            "reason": null
+          },
+          "PartyLimitsAndFrameBudgetRegression": {
+            "exit": 0,
+            "raw": "live-PartyLimitsAndFrameBudgetRegression.log",
+            "sha256": "ccb85dc27cfc6fdb9e5b7394230a78df532e4413911ca9dccc8764e9ce060ae7",
+            "reason": null
+          },
+          "PartyEnterWaitingAndDedupRegression": {
+            "exit": 0,
+            "raw": "live-PartyEnterWaitingAndDedupRegression.log",
+            "sha256": "856f0430c5d81124a018eb7dbe42aa9d7f874f09440efdb2486e7596082563a2",
+            "reason": null
           }
+        },
+        "normal_jar": "262bad3f0542c1ab5ebdbd0796da4f67eef25624a556f40af13c3852e0bc5d91",
+        "private_vs_normal_jar_equivalent": true,
+        "median_ms": {
+          "A": 220.6608,
+          "B": 157.4018
+        },
+        "live_registered_count": 6,
+        "race_before_after": [
+          1,
+          0
+        ],
+        "scope": "Party members only. Bind a slow profile read to its original party instance, membership record and active first-party session, and preserve the existing restore/expiry/reconcile behavior, return the current group snapshot. Ordinary party group recreation and disconnection tests, not a claim about authentic TCP or a whole zero-scan gate.",
+        "matrix_sha": "dbf05d7dc60325f20fbf7c19691f2e64df344e2bf55367f6a36df32fd11ba59f",
+        "end": "2027-01-02T15:17:21.828506+00:00"
+      },
+      "normal_entry_confirmed": true
+    },
+    "test_fixture_consolidation": {
+      "plan.json": {
+        "parent": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
+        "helper": "org.jfzr.testing.SqliteFixture.executeSql",
+        "scope": "Identical private test helper spelling variants only: same new connection, single new JDBC statement, execute(sql), close in reverse order, same checked SQLException. No reordering or dropping a test method, assertion, input or transaction, no changes in production. Select only source-checked programs with successful identical normal old and candidate JVM runs.",
+        "filters": {
+          "candidate": 19,
+          "not_private_unique": 0,
+          "no_main": 0,
+          "outside_private_scratch": 0,
+          "conflicting_symbol": 0
+        },
+        "files": {
+          "server-source/src/test/java/EnhancePolicyTabsEquippedVanillaRegression.java": {
+            "before": "52a5ebbe195442ddb1645d55096ca906253bbe3b96e1963494a1022aeffaee8b",
+            "selected": "b2800d63d5851a7c90fb5c87171a215434f19c431b6530f158672ce0dbb2f79c",
+            "fqcn": "EnhancePolicyTabsEquippedVanillaRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 48,
+            "physical": [
+              632,
+              628
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/data/dao/ZenithStarterWeaponRegression.java": {
+            "before": "b9d19e648814d782254d40c9a7513bb5cc23004f03aed30e53ebbf3ebe9b2b55",
+            "selected": "7cf7b03474483d66791ebb2826505bd3307f89d33ee799a041f8ee595557713e",
+            "fqcn": "org.jfzr.data.dao.ZenithStarterWeaponRegression",
+            "old_helper": "loadoutSql",
+            "actual_call_sites": 2,
+            "physical": [
+              254,
+              250
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/data/Phase19ProgressionProof.java": {
+            "before": "ec0749e23fbc4ae27771ecca9ff3430f822d060be5877c5aac7e394aa859b711",
+            "selected": "5b06df6f6fca26d5f06b34f9cf679e8cd789de84a474e5c861df086fa621a9b8",
+            "fqcn": "org.jfzr.data.Phase19ProgressionProof",
+            "old_helper": "setSql",
+            "actual_call_sites": 29,
+            "physical": [
+              743,
+              739
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/economy/BankSerialAllocatorRegression.java": {
+            "before": "09b1c405a8dff176f5467e8110b1e05443aa4d4b64e844bfe6689033f9169b2e",
+            "selected": "e8b6d0d972ae9927355642abe98dd4fa9a8ec1fca00f3b663b8d5d4cf8231eff",
+            "fqcn": "org.jfzr.economy.BankSerialAllocatorRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 17,
+            "physical": [
+              279,
+              275
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/economy/CatalystRulesAndOptionPoolsRegression.java": {
+            "before": "66dcfcfcc9cdf878fbe84b07b14465d53c56a5dca03aa865f86632c8d733efd4",
+            "selected": "fb46588291acb944effd23874e30d427ece48ad652ea71ae78bfcd8a2430f236",
+            "fqcn": "org.jfzr.economy.CatalystRulesAndOptionPoolsRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 20,
+            "physical": [
+              510,
+              506
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/expansion/L003VoucherAndLineageTest.java": {
+            "before": "adaabf7e5cac5957b857d4dcf599a3f1d1382c5a9b796d6dd11fe38fa442c2bd",
+            "selected": "4aed4948d3c0aa8d7d7ae0e5e6b01f4f060346b908bed79610c410f0794ee97c",
+            "fqcn": "org.jfzr.expansion.L003VoucherAndLineageTest",
+            "old_helper": "exec",
+            "actual_call_sites": 7,
+            "physical": [
+              594,
+              589
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/expansion/L012DeckPresetAndSynergyTest.java": {
+            "before": "84b7999a35741876c8eadaa87040b564aae3feabbcf3f0248ad6fdbdd57de008",
+            "selected": "545def8c81ce7b6b7792a77c238781d83b394b5165f04c886693dda2fb501bab",
+            "fqcn": "org.jfzr.expansion.L012DeckPresetAndSynergyTest",
+            "old_helper": "execSql",
+            "actual_call_sites": 12,
+            "physical": [
+              468,
+              463
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/expansion/L013ItemCollectionRegisterTest.java": {
+            "before": "b46e2526547d9432741bcae7de3acc44b03c4a10f9cf041ecccc32f502a754d3",
+            "selected": "317f73df8400f6ca7659bd63973a2cffc2e53b16310d92e97e5943f61f93f681",
+            "fqcn": "org.jfzr.expansion.L013ItemCollectionRegisterTest",
+            "old_helper": "execSql",
+            "actual_call_sites": 20,
+            "physical": [
+              465,
+              459
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/BaseStatusProgressionRegression.java": {
+            "before": "2da149b4a8b6d89bf5265eb824d69544303851a7244ec625ca9d5070db4ef46d",
+            "selected": "d79245d2affe47ff5ed0cd19defd54c4e675da2529b37b36196f5cb183e88aaa",
+            "fqcn": "org.jfzr.feature.BaseStatusProgressionRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 59,
+            "physical": [
+              1662,
+              1658
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/LevelRewardMinLevelRegression.java": {
+            "before": "b0c4a9a6a3b4e3c61733ef987cb8cd97746b7d37120e65034b5951f4022fd9e8",
+            "selected": "2161d48de4272c21bbaa9dad2301a58291fb423a79f3c2d526bd7b6742ecbb09",
+            "fqcn": "org.jfzr.feature.LevelRewardMinLevelRegression",
+            "old_helper": "execSql",
+            "actual_call_sites": 3,
+            "physical": [
+              233,
+              228
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/LoopG15MentorRaidOfflinePhase9Regression.java": {
+            "before": "bc592996acf5273752927f6bf637867ce380401fb0ccc49036c46c10910a14e0",
+            "selected": "4872070a024b2258f71fd0aa1e56a55741399429c6fe1fd6e87ff89d5376f681",
+            "fqcn": "org.jfzr.feature.LoopG15MentorRaidOfflinePhase9Regression",
+            "old_helper": "exec",
+            "actual_call_sites": 66,
+            "physical": [
+              2380,
+              2375
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/MaterialEscrowExpiryRegression.java": {
+            "before": "f42b4c6ff8460b3b5f38c3aef64d51ac613a57a7a00d05879ed9211ebe495baa",
+            "selected": "297db82b5d1e2c75cf20e6f829bdee50814e122cac27af5b6f91f0d5bba83fca",
+            "fqcn": "org.jfzr.feature.MaterialEscrowExpiryRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 3,
+            "physical": [
+              265,
+              261
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/P12ItemClosureRegression.java": {
+            "before": "d8b068844120361d6f1f6315c259efd8e62fe6b9c9c748a62059c18d3ac17cf2",
+            "selected": "5c1653e47b94cfd253dc728f8227d055b16c16b1387831bbec033c0a89e8bbcd",
+            "fqcn": "org.jfzr.feature.P12ItemClosureRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 26,
+            "physical": [
+              348,
+              343
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/P12TownConvenienceRegression.java": {
+            "before": "732b488d23c3ed2db6eb4902e06537e858e056e312e274653524c3b41dec8916",
+            "selected": "dec9b2e5f69e4f41e138e94834677d6132b310cc470cf9df612ab178cd5df22d",
+            "fqcn": "org.jfzr.feature.P12TownConvenienceRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 60,
+            "physical": [
+              763,
+              758
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/feature/Phase9OfflineOnlineSyncAndCapRegression.java": {
+            "before": "0a7c3c1af8c1531017b820791f929a4a5f1330a38be89775c0d201a1fec4e713",
+            "selected": "710b8f886784ceb32b529709669482c51f223bc66e1a0169f11d976afcf12505",
+            "fqcn": "org.jfzr.feature.Phase9OfflineOnlineSyncAndCapRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 19,
+            "physical": [
+              508,
+              503
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/game/MonsterExperienceSyncExceptionIsolationRegression.java": {
+            "before": "e2c89607bbc3c44be19ce2c851082dc4c2665c54771f561a1ae5f873be2c4d5a",
+            "selected": "9d54fac60e24de5f9d83b8f2482a4ae53f6d9970b710e1e37b8527e872c6b45f",
+            "fqcn": "org.jfzr.game.MonsterExperienceSyncExceptionIsolationRegression",
+            "old_helper": "exec",
+            "actual_call_sites": 2,
+            "physical": [
+              299,
+              295
+            ]
+          },
+          "server-source/src/test/java/org/jfzr/handler/BankPagePresentationRegression.java": {
+            "before": "27285904a10b7b15368f374460297354c8d48b3fecc1200ba79c8b6249c83e9b",
+            "selected": "5d79fde2f8a168daf27ad417b53865f8fbb657bb5a693701509b6f86ab41b61e",
+            "fqcn": "org.jfzr.handler.BankPagePresentationRegression",
+            "old_helper": "executeBankSql",
+            "actual_call_sites": 5,
+            "physical": [
+              436,
+              431
+            ]
+          },
+          "server-source/src/test/java/P12MinigameLoopRegression.java": {
+            "before": "2b25be9e7d1da278e39d1e87860f6254287d38420c30397d2ff7627cd22b0b17",
+            "selected": "83e85492fc57cd39ac624feae9d5fed39e494b4828ead4c10cfcfde5747281f8",
+            "fqcn": "P12MinigameLoopRegression",
+            "old_helper": "execSql",
+            "actual_call_sites": 6,
+            "physical": [
+              774,
+              770
+            ]
+          },
+          "server-source/src/test/java/PhaseEPvpRaidRegression.java": {
+            "before": "b12498fbc6636040259adfd3f63dc6fa44741402c483680e6f7ffa795807ad86",
+            "selected": "a94b1b0f80544624268bc5b3ae85101bc4b6b5eb42580e79caf631a208ae02ec",
+            "fqcn": "PhaseEPvpRaidRegression",
+            "old_helper": "withExpeditionSql",
+            "actual_call_sites": 2,
+            "physical": [
+              3220,
+              3216
+            ]
+          }
+        }
+      },
+      "matrix_complete": true,
+      "paired_observations": 0,
+      "suites_observed": 19,
+      "normal_result": {
+        "complete": true,
+        "utc": "2027-01-02T15:40:39.696483+00:00",
+        "files": {
+          "server-source/src/test/java/org/jfzr/data/dao/ZenithStarterWeaponRegression.java": "7cf7b03474483d66791ebb2826505bd3307f89d33ee799a041f8ee595557713e",
+          "server-source/src/test/java/org/jfzr/data/Phase19ProgressionProof.java": "5b06df6f6fca26d5f06b34f9cf679e8cd789de84a474e5c861df086fa621a9b8",
+          "server-source/src/test/java/org/jfzr/economy/CatalystRulesAndOptionPoolsRegression.java": "fb46588291acb944effd23874e30d427ece48ad652ea71ae78bfcd8a2430f236",
+          "server-source/src/test/java/org/jfzr/expansion/L003VoucherAndLineageTest.java": "4aed4948d3c0aa8d7d7ae0e5e6b01f4f060346b908bed79610c410f0794ee97c",
+          "server-source/src/test/java/org/jfzr/expansion/L012DeckPresetAndSynergyTest.java": "545def8c81ce7b6b7792a77c238781d83b394b5165f04c886693dda2fb501bab",
+          "server-source/src/test/java/org/jfzr/expansion/L013ItemCollectionRegisterTest.java": "317f73df8400f6ca7659bd63973a2cffc2e53b16310d92e97e5943f61f93f681",
+          "server-source/src/test/java/org/jfzr/feature/LevelRewardMinLevelRegression.java": "2161d48de4272c21bbaa9dad2301a58291fb423a79f3c2d526bd7b6742ecbb09",
+          "server-source/src/test/java/org/jfzr/feature/MaterialEscrowExpiryRegression.java": "297db82b5d1e2c75cf20e6f829bdee50814e122cac27af5b6f91f0d5bba83fca",
+          "server-source/src/test/java/org/jfzr/feature/P12ItemClosureRegression.java": "5c1653e47b94cfd253dc728f8227d055b16c16b1387831bbec033c0a89e8bbcd",
+          "server-source/src/test/java/P12MinigameLoopRegression.java": "83e85492fc57cd39ac624feae9d5fed39e494b4828ead4c10cfcfde5747281f8"
+        },
+        "stock_and_candidate_compared": 19,
+        "passing_selected_and_live": 10,
+        "retained_unselected": 9,
+        "original_call_sites": 128,
+        "physical_reduction": 46,
+        "matrix_sha": "d24cbe0b22f0a5f0f8e10b47c28bc991073f726d554cd175d607436ef8bf12cd",
+        "scope": "Identical private test helper spelling variants only: same new connection, single new JDBC statement, execute(sql), close in reverse order, same checked SQLException. No reordering or dropping a test method, assertion, input or transaction, no changes in production. Select only source-checked programs with successful identical normal old and candidate JVM runs."
+      },
+      "normal_entry_confirmed": true
+    },
+    "temporal_measurement": {
+      "plan.json": {
+        "parent": "c4a9bd5f62b3034f4d599bcef694630c51905520",
+        "files": {
+          "tools/zenith_vulkan_temporal/ribbon_history.py": {
+            "before": "61cf004dea66dd4c9bbfa1e7e9fb2fb192d52aa437cfcefe9bac65a0d75cd77e",
+            "selected": "5a4abc3541288d24579ec86dce573db61ab1443f5a5a45aa997fcb79325cca46",
+            "physical": [
+              519,
+              428
+            ]
+          },
+          "tools/zenith_vulkan_temporal/ribbon_quality.py": {
+            "before": null,
+            "selected": "70026d67e999c4b823b7c4c92c0827ca69b1ae2af02e7f1e7f05833f9d692712",
+            "physical": [
+              0,
+              137
+            ]
+          },
+          "tools/zenith_vulkan_temporal/audit_ribbon_history.py": {
+            "before": "1d41fe618fb72346164987343605cf187d80fb5fb7261cb904667097c56b3c49",
+            "selected": "fd0f1829b02f15308a973fc2d8ff2a5114f5ac84f967d95c529bc8b27b7c116b",
+            "physical": [
+              239,
+              240
+            ]
+          },
+          "tools/zenith_vulkan_temporal/test_l166_ghosting_audit.py": {
+            "before": "d817b2e212fd48e6ce178856c906ada95a4d0e669e1a5efeeca57ae672620a90",
+            "selected": "a60259435f2a2d680d423a3bb4c568db4d20927f4c99870862a523058450a6ec",
+            "physical": [
+              206,
+              224
+            ]
+          }
+        },
+        "scope": "Compute the original YCoCg neighbourhood bounds once for each actually rendered frame within its own measurement. Preserve full-frame and strict ROI masks per mode, ordered frame histories and all numeric floors. Stop false green on NaN/Infinity tolerances, invalid motion footprint and nonfinite gate metrics. A/B only measured where inputs and reports (including altered/ghosting controls) agree. Do not call original JFZR. Native ribbon+CPU optical reference, independent receipt fixtures and software validation are not GPU frame performance."
+      },
+      "captures.json": {
+        "mode": "Current owned kpu_ribbon_keys in an actual freshly built Windows PE DLL; 33 geometry samples/7 raster frames/case through the real owned Python rasterizer, three views (present, reference history, ignore depth). Not Vulkan or physical display.",
+        "source": {
+          "engine_physics_next\\zenith_motion.cpp": "1cf282ac788b36f0dccb1f5a5f5d380b390590f9f0c6dc4951621e1fee875420",
+          "zenith\\optics\\temporal_reference.py": "1a5eb36f4eb3bff90b4d3e8b618a3a0c7657c561d45a0f6bb251408ccb942109",
+          "tools\\zenith_vulkan_temporal\\ribbon_history.py": "61cf004dea66dd4c9bbfa1e7e9fb2fb192d52aa437cfcefe9bac65a0d75cd77e"
+        },
+        "dll": "306a44e35796c81f4dfe2551fe308ae5ef5d00f31ed0fcb6fba6eee4492cdedf",
+        "files": [
+          {
+            "case": 0,
+            "raw": "native-cpu-case-0.npz",
+            "sha": "8f67348982ad7a47ab81ede3db007e9b4da98329de1adc7394dc1d46ebaccfb4",
+            "arrays": {
+              "frames": "bf07e5114600e616f13554c2752c2b735a681e2934015ea93daf6be5f162b7e3",
+              "ref": "e6e31484ae397a86872f518f06774fc284ceb307235085b96d05a3673be0df98",
+              "keys": "714b93ec116ecb3f0b892f4794c459b42d137dd843d307e629af140ba564a523",
+              "points": "f5bdc41d4deff267cd391896940b16f85cc799a27963d1accd3c0b07f1379cf6",
+              "cpu-present": "f53495ea1f89c792f0a41c42ec61118f2875cf5c7165d42bb61a309b97540e85",
+              "cpu-resolve": "5b79dcb051b2fb3d9735bbc0d68aec0aee3ac6dfa50cacdcfc8b2d259b71aa99",
+              "cpu-ignore-depth": "36014ba519a962133dc4240a84a080c44a04c8859485d8e23dc4a58ffa1f39d5"
+            },
+            "shape": [
+              7,
+              52,
+              80,
+              8
+            ]
+          },
+          {
+            "case": 1,
+            "raw": "native-cpu-case-1.npz",
+            "sha": "52af4f56caf47ff65b526d78c48c53fa769599b805fb098fdccea753af59a4d2",
+            "arrays": {
+              "frames": "ca0eaba57dc970fef51c3f86dda935b1647a16891e7446cb394f9ab86f6a5ed6",
+              "ref": "7893ecd952cde63520c4840bc40a84cc31bde02244ab75d2c61657cc0e4d9bca",
+              "keys": "efb6d40db2577a479278704f2893773df2bcd07a57fa33d17b3a4d859daa6024",
+              "points": "98c39e522c7d0d2bcdb940d50a10b43a2d70dde54051fff537e534a0f74339c2",
+              "cpu-present": "ff52b5d753ebdaccecd7f3869801f939bdc02437e62912ee8ab7b73cae6cd9d1",
+              "cpu-resolve": "8e51a6aad3e138edf2dd727e97ebe17761cc105d1075840311ef3c6abd5adcd2",
+              "cpu-ignore-depth": "217af2651192f2770b47904ef3a95f895c1396fb93b382fb3e4c4b308ef60a33"
+            },
+            "shape": [
+              7,
+              52,
+              80,
+              8
+            ]
+          },
+          {
+            "case": 2,
+            "raw": "native-cpu-case-2.npz",
+            "sha": "9c1886d1b0448897c37bcaba22a97fa3801d503dded101db9b0527d173748ac4",
+            "arrays": {
+              "frames": "018b8f331509211311203e6d8a2caabb907808ae7fd53386fe01ae0e5ae3426f",
+              "ref": "46642193a49d879b62f6ad16a590e96077a491b013cf54738a269c303d97e448",
+              "keys": "08a7b1b4170b0b493e5995c24805e21bb54660d3b03b45f9e9263318d9d2debf",
+              "points": "d459ad0e1a145d97cc9745af5eccabce7cebad99f8182d335bc93b02647ae5d6",
+              "cpu-present": "f2b4689c17ea1f0037df1f02abfa2c40d34b55c00dd3b33ae0d43e5827d9e588",
+              "cpu-resolve": "358b45ce400589493d1b14d08f4b0ad3c44d7c9f46a56c1a559c8cdb90681678",
+              "cpu-ignore-depth": "33ffa34a9a78dfd385189a341fffa76a8cacfafa2a2dbdad5bafeebb3b4824b1"
+            },
+            "shape": [
+              7,
+              52,
+              80,
+              8
+            ]
+          }
+        ],
+        "acquisition_seconds": 16.437000000005355
+      },
+      "matrix_complete": false,
+      "paired_observations": 0,
+      "suites_observed": 0,
+      "normal_entry_confirmed": false
+    },
+    "M19_native_candidate": {
+      "groups": {
+        "1": {
+          "A": {
+            "p95_median": 5550.0,
+            "spikes": 20
+          },
+          "B": {
+            "p95_median": 5550.0,
+            "spikes": 10
+          }
+        },
+        "2": {
+          "A": {
+            "p95_median": 5700.0,
+            "spikes": 16
+          },
+          "B": {
+            "p95_median": 5400.0,
+            "spikes": 15
+          }
+        },
+        "3": {
+          "A": {
+            "p95_median": 5500.0,
+            "spikes": 11
+          },
+          "B": {
+            "p95_median": 5400.0,
+            "spikes": 8
+          }
+        }
+      },
+      "median_group_p95_ns": {
+        "A": 5550.0,
+        "B": 5400.0
+      },
+      "spikes_over_24": {
+        "A": 47,
+        "B": 33
+      },
+      "pair_group_wins": 2,
+      "eligible": false,
+      "native_cases": {
+        "A": {
+          "original_registered": "pass",
+          "public_sorted_shuffled_descending_shapes": 384,
+          "public_geometry_bytes": 6057976,
+          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
+          "formal_exe_sha": "15d5be8a0f3b879c98474c7faf1a0f5ec2fd81ac718dcf6b75e7815954c0f1ce"
         },
         "B": {
-          "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
-            "exit": 0,
-            "raw": "B-L147StockPetCatalogHardeningTest.log",
-            "sha": "275065b002d6a14607a6f16ec107ce04a5c04d67dcd3e992daede64546336271",
-            "reason": null
-          },
-          "org.jfzr.feature.P12PetTransformBridgeRegression": {
-            "exit": 0,
-            "raw": "B-P12PetTransformBridgeRegression.log",
-            "sha": "6cdc6f808207dd9641dcbef359fd4d960a82f1544c64be196230321ac15203fa",
-            "reason": null
-          },
-          "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
-            "exit": 0,
-            "raw": "B-StockPetAdoptLifecycleRegression.log",
-            "sha": "ff7260ef21488742da9d18573efeb67c8c2920d3765832155157f2c3325ba721",
-            "reason": null
-          },
-          "org.jfzr.feature.PetAndServantLifecycleRegression": {
-            "exit": 0,
-            "raw": "B-PetAndServantLifecycleRegression.log",
-            "sha": "073ac3624687b7fac0f283b687842782023ef87b10c120820c38426ee390edac",
-            "reason": null
-          },
-          "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
-            "exit": 1,
-            "raw": "B-P12ShopHardeningRegression.log",
-            "sha": "3ddd91eb7fa55afedceba870d00ae8c8710a81d387d904350504e6d363e35dc8",
-            "reason": "Exception in thread \"main\" java.lang.AssertionError: route handled"
-          }
+          "original_registered": "pass",
+          "public_sorted_shuffled_descending_shapes": 384,
+          "public_geometry_bytes": 6057976,
+          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
+          "formal_exe_sha": "7b9e69d5373270aafa7c52ea91dd4d157b65b7d0ad8ae296959a35b41b966dc1"
         }
       },
-      "source_quotes_unchanged": true,
-      "result": {
-        "complete": true,
-        "utc": "2027-01-02T15:14:55.439499+00:00",
-        "parent": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
-        "files": {
-          "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": "9c5e127bb3abc5bb5fe57568b50afcd9329ec07edbaddef5f92105b52ee9336e",
-          "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": "d4ceff149f12f3cc8b4ef2b9dd0dd6a9c4a303d3bc85d33096e317b224bd6142",
-          "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "c3a999ab38ae03632eb6100876efdf12dc4237a99941d213af0108977dd80055",
-          "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "f6bb7ed1cdff56b1ced6b7dae4726c3542c992b6e35a914d9efe98ffbc667bfa",
-          "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": "39271835246f348b6ac332dee93e080593d3ce9004e3605ec406f18fc520c1e8",
-          "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": "145341caa0c7aac30be53474bcff23d90993e3dfd8f877418d4c56d3983a2520"
+      "serial_membership": {
+        "A": {
+          "bytes": 147456,
+          "sha": "4b74ef01735f51b67479a517a229e520f162b49bf7b119349e77d0a13a1e1c9c"
         },
-        "physical": {
-          "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": [
-            615,
-            492
-          ],
-          "server-source/src/main/java/org/jfzr/feature/StockShopAccess.java": [
+        "B": {
+          "bytes": 147456,
+          "sha": "4b74ef01735f51b67479a517a229e520f162b49bf7b119349e77d0a13a1e1c9c"
+        }
+      },
+      "formal": "not cleared; candidate not deployed"
+    },
+    "Stage7_authenticated_pet_shop": {
+      "utc": "2027-01-02T15:16:48.094325+00:00",
+      "source_run_sha": "4dd4f7fa5bd73c17f0a46de83628dec1092b7277057c324be3262c33c50dc1c1",
+      "db_reopen": "mode=ro",
+      "owner": 1,
+      "observed_no_checkout": true,
+      "before": {
+        "gold": 0,
+        "tokens": [
+          [
+            2,
+            3,
             0,
-            100
+            14
           ],
-          "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": [
-            83,
-            112
-          ],
-          "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": [
-            345,
-            393
-          ],
-          "server-source/src/test/java/org/jfzr/feature/P12PetTransformBridgeRegression.java": [
-            1161,
-            1152
-          ],
-          "server-source/src/test/java/org/jfzr/hardening/L147StockPetCatalogHardeningTest.java": [
-            445,
-            449
+          [
+            3,
+            3,
+            1,
+            25
           ]
-        },
-        "scope": "Only original role-store, genuine inventory and visible merchant semantics; count both names in one sqlite_master SELECT in the same connection, preserve SQL failures and order, preserve both p9 binding schemas while sharing the actor expiry schema; never treat unsupported or corrupted shop requirements as zero.",
-        "normal_jar": "f752b8f8a7774e506c3ede962ad5cf58a45b604bf24d77f82893c4546872a760",
-        "normal_entry": {
-          "ordinary_catalog_statements": 192,
-          "catalog_metadata": 96,
-          "elapsed_ms": 81.3619,
-          "order": "[152, 179, 217]",
-          "projection_quotes": 16,
-          "quote_sha": "0881e7700ed852db8fdcc746d69fe6b9dad38d66b2adb90ecebf361065d8fee6",
-          "balanced_entries": 6,
-          "post_debit_rollback": true,
-          "raw": [
-            {
-              "exit": 0,
-              "raw": "real-access.log",
-              "sha": "bc8be6dc8af4385e64f89aad49844d9c59d2831ad381bad7c0c72c5ed4e4faaf"
-            },
-            {
-              "exit": 0,
-              "raw": "real-actual-prices.log",
-              "sha": "1998d0b43c74d72a3aef5ad6fd2d39ac58a9029a8edca7acd78b3342ae90e94d"
-            }
+        ],
+        "pet_bag": [],
+        "pet_instances": [],
+        "ledger_lines": 0
+      },
+      "after": {
+        "gold": 0,
+        "tokens": [
+          [
+            2,
+            3,
+            0,
+            14
+          ],
+          [
+            3,
+            3,
+            1,
+            25
           ]
-        },
-        "actual_suite": {
-          "org.jfzr.hardening.L147StockPetCatalogHardeningTest": {
-            "exit": 0,
-            "raw": "real-L147StockPetCatalogHardeningTest.log",
-            "sha": "a79280afec2cde71823b7d8e4820130eddc456e2fc03284be4ac6ca06771dc9d",
-            "reason": null
-          },
-          "org.jfzr.feature.P12PetTransformBridgeRegression": {
-            "exit": 0,
-            "raw": "real-P12PetTransformBridgeRegression.log",
-            "sha": "a6447734c61bbdc22d3569d22f5b64db9dfe1ce316376621422791463c5de63f",
-            "reason": null
-          },
-          "org.jfzr.feature.StockPetAdoptLifecycleRegression": {
-            "exit": 0,
-            "raw": "real-StockPetAdoptLifecycleRegression.log",
-            "sha": "fe87652ac1114636bc8b36e30b9138ab08abc0dfcebc784226d8bfabed609a0a",
-            "reason": null
-          },
-          "org.jfzr.feature.PetAndServantLifecycleRegression": {
-            "exit": 0,
-            "raw": "real-PetAndServantLifecycleRegression.log",
-            "sha": "71d2e43e06ba58a23e96fb57ebd90a7d8e7a3e9f2365cb4ab7270f15be8d8b0d",
-            "reason": null
-          },
-          "org.jfzr.economy.zenith.P12ShopHardeningRegression": {
-            "exit": 1,
-            "raw": "real-P12ShopHardeningRegression.log",
-            "sha": "05c584ecf22334291837afdf6968498c53c47018cbca2dee89bd80039fdac3a7",
-            "reason": "Exception in thread \"main\" java.lang.AssertionError: route handled"
+        ],
+        "pet_bag": [],
+        "pet_instances": [],
+        "ledger_lines": 0
+      },
+      "log_index_only_no_credentials": {
+        "console.log": {
+          "sha256": "b432ffb7053e40f28c7981ada4ba3f9fa7c004b8419c893185c5ba4c3a5e1648",
+          "pet_route_mentions": {
+            "0xafe6": 1,
+            "0xc850": 0,
+            "buypet": 0,
+            "buy_pet": 0,
+            "stockpet": 0
           }
         },
-        "matrix_sha": "64855509f770cfd8b5f7cb0a3b7c536f31a68a8fdc234c8277e31b0305fad1e0"
-      }
-    },
-    "Stage7_real_first_party_pet_TCP": {
-      "state": "real three-port login, selection, clock and ordinary village ack",
-      "complete": false,
-      "error": "TimeoutError: timed out",
-      "settled": null,
-      "safe_events": [
-        {
-          "utc": "2027-01-02T15:12:17.039994+00:00",
-          "name": "checked current Java protocol schema",
-          "s2c": 51280,
-          "server_jar": "f11de1328eb2ffb20b6c7b23f44939aec0b72c360bc71ba313183ac198abf40e"
-        },
-        {
-          "utc": "2027-01-02T15:14:36.099358+00:00",
-          "name": "full ordinary server ready",
-          "ports": [
-            50763,
-            50764,
-            50765
-          ]
-        },
-        {
-          "utc": "2027-01-02T15:14:37.334031+00:00",
-          "name": "ordinary launcher registration, ticket and actual createRole persisted",
-          "role_id": 1
-        },
-        {
-          "utc": "2027-01-02T15:14:37.419045+00:00",
-          "name": "role offline; only original shop currency funded in isolated QA inventory",
-          "before": {
-            "gold": 0,
-            "tokens": [
-              [
-                2,
-                3,
-                0,
-                14
-              ],
-              [
-                3,
-                3,
-                1,
-                25
-              ]
-            ],
-            "pet_bag": [],
-            "pet_instances": [],
-            "ledger_lines": 0
+        "server.log": {
+          "sha256": "75a314198934ef24191f4a6619e56e3e06dc4d1e4731a030f4d4db9c1fe99768",
+          "pet_route_mentions": {
+            "0xafe6": 1,
+            "0xc850": 0,
+            "buypet": 0,
+            "buy_pet": 0,
+            "stockpet": 0
           }
-        },
-        {
-          "utc": "2027-01-02T15:14:38.166368+00:00",
-          "name": "real three-port login, selection, clock and ordinary village ack",
-          "town": "Ep01Stage01",
-          "official_selection_frames": 46
         }
-      ],
-      "scope": "Only normal registered disposable account, full static SQLite/real resource tree, 127.0.0.1, own user-created role. The correct catalog token is explicitly provisioned before the test while disconnected; no shop or permission is seeded. No real customer balances or sessions."
-    },
-    "Stage7_official_original_price_reader": {
-      "files": {
-        "tools/common/p20_pet_shop_sources.py": "7ac9a1d704a5cebf64a53c26eed9e1ac596cb6fc6fe512e57e9a589f3c03274f"
       },
-      "parent": "54303513cf01cf667477a74590f7dc3d425787d2",
-      "scope": "Compare exact returned original 16-offer secondary-currency/crest view. Only query original cost owners then their actual item keys. Same regular CLI and read-only frozen SQLite, real returned row count on central path. Same three paired elapsed times; no M14 or global M15 claim.",
-      "private_proposal": {
-        "tools/common/p20_pet_shop_sources.py": "7ac9a1d704a5cebf64a53c26eed9e1ac596cb6fc6fe512e57e9a589f3c03274f"
-      },
-      "normal_entry_confirmed": true,
-      "private_complete": true,
-      "paired_runs": 6,
-      "materialized_rows": {
-        "A": 3638,
-        "B": 38
-      },
-      "median_ms": {
-        "A": 109.7921,
-        "B": 45.1416
-      },
-      "pair_wins": 3,
-      "adopt": true,
-      "result": {
-        "complete": true,
-        "utc": "2027-01-02T15:12:23.456538+00:00",
-        "parent": "54303513cf01cf667477a74590f7dc3d425787d2",
-        "files": {
-          "tools/common/p20_pet_shop_sources.py": "7ac9a1d704a5cebf64a53c26eed9e1ac596cb6fc6fe512e57e9a589f3c03274f"
-        },
-        "real_cli": {
-          "out": "real-CLI.stdout",
-          "out_sha": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b",
-          "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          "exit": 0
-        },
-        "real_source": {
-          "offers": 16,
-          "rows": [
-            16,
-            16,
-            6
-          ],
-          "plans": [
-            [
-              [
-                6,
-                0,
-                0,
-                "SEARCH g USING INDEX idx_SellItem_parent (_parent_table=?)"
-              ],
-              [
-                13,
-                0,
-                0,
-                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"
-              ],
-              [
-                25,
-                0,
-                0,
-                "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"
-              ],
-              [
-                52,
-                0,
-                0,
-                "USE TEMP B-TREE FOR ORDER BY"
-              ]
-            ],
-            [
-              [
-                4,
-                0,
-                0,
-                "SEARCH CrestInfo_ USING INDEX idx_CrestInfo__parent (_parent_table=? AND _parent_row_id=?)"
-              ],
-              [
-                80,
-                0,
-                0,
-                "USE TEMP B-TREE FOR ORDER BY"
-              ]
-            ],
-            [
-              [
-                5,
-                0,
-                0,
-                "SEARCH i USING INDEX idx_ItemInfo_Id (Id=?)"
-              ],
-              [
-                47,
-                0,
-                0,
-                "SEARCH m USING AUTOMATIC COVERING INDEX (code=?) LEFT-JOIN"
-              ],
-              [
-                67,
-                0,
-                0,
-                "USE TEMP B-TREE FOR DISTINCT"
-              ]
-            ]
-          ],
-          "sha": "5f2587cc4fc8c811fd140f98ba364b0f1ad233aed3276c19e5f10c5a429a5dce",
-          "elapsed_ms": 47.9335,
-          "calls": 5,
-          "receipt": {
-            "out": "real-source.stdout",
-            "out_sha": "0a013e76817602f079859bc4f2d34131c6378898d98d7cd4ca383fc3cbdf84dd",
-            "err_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "exit": 0
-          }
-        },
-        "median_ms": {
-          "A": 109.7921,
-          "B": 45.1416
-        },
-        "rows": {
-          "A": 3638,
-          "B": 38
-        },
-        "wins": 3,
-        "adopt": true,
-        "performance_threshold_met": true,
-        "multi_batch_offers": 428,
-        "scope": "Compare exact returned original 16-offer secondary-currency/crest view. Only query original cost owners then their actual item keys. Same regular CLI and read-only frozen SQLite, real returned row count on central path. Same three paired elapsed times; no M14 or global M15 claim.",
-        "matrix_sha": "1c79f8d3fe08afdb9ab3339d3a3df5ec0e01558363ed0109c6e05b3b56795b7d"
-      }
-    },
-    "M19_caption_candidate": {
-      "step": "compile A",
-      "error": "AssertionError: ('A-compile-formal', b'In file included from ../native_runtime_bridge/camera_director/../../zenith/physics/sweep.hpp:6,\\n                 from ../native_runtime_bridge/camera_director/motion_squad.hpp:8,\\n                 from zenith_camera.cpp:7:\\n../native_runtime_bridge/camera_director/../../zenith/physics/convex_distance.hpp:6:10: fatal error: convex_penetration.hpp: No such file or directory\\n    6 | #include \"convex_penetration.hpp\"\\n      |          ^~~~~~~~~~~~~~~~~~~~~~~~\\ncompilation terminated.\\r\\n')",
-      "native_cases": {},
-      "runs_observed": 0,
-      "branch_source_changed": false,
-      "formal_gate": "not claimed"
+      "scope": "Frozen disconnected QA role after the request timed out; file/owner state alone cannot prove a protocol decision, acceptance or a sale. No attempt to bypass shop visibility or authentication.",
+      "server_observation": "Owned GameHandler logged a normal scene loading gate block; no shop reply was emitted, no warehouse or currency change. Do not infer an authorization rejection message or bypass the loading gate."
     },
     "M12_new_ordinary_six_arm": {
       "status": "measuring",
       "complete": false,
       "fixture_sha": "0e2764711159d139eaf2a170aed8844e31d2d4630c4244b34ce6046523d60fc6",
-      "registered": 10,
-      "freeze_refs": {
+      "frozen": {
         "A": "c76e293b7c4418ee9f28afb345869eede2877633",
         "B": "76a86553a589cf3f9d52f962dd2d6271896049ed"
       },
@@ -511,12 +711,15 @@
           "stop_exit": 0,
           "remaining_ports": {},
           "roles_selected": 10,
-          "retained_samples_count": 3
+          "natural_empty_sample_count": 34,
+          "natural_ten_sample_count": 34,
+          "diagnostic_sample_count": 3
         },
         {
           "side": "B",
           "pair": 1,
           "begin": "2027-01-02T15:06:36.226727+00:00",
+          "end": "2027-01-02T15:33:28.801850+00:00",
           "empty_summary": {
             "natural_seconds": 331.0,
             "observed_rounds": 34,
@@ -524,11 +727,39 @@
             "last_180s_max_MiB": 216.17578125,
             "all_steady_le_180_MiB": false
           },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 119.1875,
+            "last_180s_max_MiB": 170.33203125,
+            "all_steady_le_180_MiB": true
+          },
+          "unique_selected_by_server_log": 10,
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "roles_selected": 10,
+          "natural_empty_sample_count": 34,
+          "natural_ten_sample_count": 34,
+          "diagnostic_sample_count": 3
+        },
+        {
+          "side": "B",
+          "pair": 2,
+          "begin": "2027-01-02T15:33:39.501070+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 143.3828125,
+            "last_180s_max_MiB": 235.54296875,
+            "all_steady_le_180_MiB": false
+          },
           "roles_selected": 3,
-          "retained_samples_count": 0
+          "natural_empty_sample_count": 34,
+          "natural_ten_sample_count": 0,
+          "diagnostic_sample_count": 0
         }
       ],
-      "scope": "Natural 331s RSS and separate later diagnostics on a genuine image; never pool ten roles across different arms or claim candidate success from the A baseline."
+      "scope": "Natural series only, genuine ten client selections per arm. Non-generational collector has no separately measured old-generation slope; no pass inferred."
     },
     "M12_existing_six_arm": {
       "medians_MiB": {
@@ -555,25 +786,25 @@
     },
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
-    "formal_limits": "No file presence substitutes for a completed measurement. Frozen per-process M12, genuine ordinary workshop HTTP/TCP and a business-only source projection are distinct receipts. Captions timing stays on the original clock, 288 frames per fresh process; an unopened or rejected candidate is not M19.",
+    "limitations": "Domain and scene measurement receipts are scoped. Rejected native candidate, partial natural arms and non-transacting authenticated attempt do not pass their formal gates.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "2dc6b2c359528f7620ccbcd7061edf0c4e61a9ec",
+          "sha": "e261e12b4bbce9cf7c84abdf26c0116a20c5006e",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP095.bundle",
-          "bundle_sha256": "6bc046f2c2471f3dbc5cb36eab38a3bda09f6f62649365326cae445dc34e8e79",
-          "remote_readback_at": "2027-01-02T14:49:38.249680+00:00"
+          "bundle": "kritika_zero-CP096.bundle",
+          "bundle_sha256": "ed2108a393c826be19cb61c231c167e7ec5a9a376d37519f5f92da9d6604c85b",
+          "remote_readback_at": "2027-01-02T15:15:33.624457+00:00"
         },
         "kritika123": {
-          "sha": "54303513cf01cf667477a74590f7dc3d425787d2",
+          "sha": "c4a9bd5f62b3034f4d599bcef694630c51905520",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP095.bundle",
-          "bundle_sha256": "ea2536460ac4ea386b43b381331ed34bab2829d2527bc362b71e4f98635ed8c8",
-          "remote_readback_at": "2027-01-02T14:49:27.938545+00:00"
+          "bundle": "kritika123-CP096.bundle",
+          "bundle_sha256": "49d99f111cfab7afec22f435cb19bc99130691d9fa487a0d53f5ccf39f3e23be",
+          "remote_readback_at": "2027-01-02T15:15:42.113178+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP096\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP097\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -649,17 +880,17 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP095"
+      "last_fully_verified_parent_checkpoint": "CP096"
     }
   },
   "receipts": {
-    "checkpoints/CP095/kritika123-exact-status.json": {
+    "checkpoints/CP096/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "c5abb6594ccfb13060cc45a1fbc970af1a514968d36a9fc827d844e1ab089ca8"
+      "sha256": "982641e6bbd15d3a4a4010fd29fad6fca99dfb6fcb00701a78f1166ec80c54df"
     },
-    "checkpoints/CP095/kritika_zero-exact-status.json": {
-      "bytes": 1362,
-      "sha256": "f95f8d012020038f119bc29eff7ffcb1a714ed6185b302cca8c31474cecc8930"
+    "checkpoints/CP096/kritika_zero-exact-status.json": {
+      "bytes": 1395,
+      "sha256": "1b54d4590831fcc5e9c3441e3e70a384bfcb9d9f0eda92cfa515447429e31bc4"
     },
     "cp093-ten-session-snapshot/fixtures.py": {
       "bytes": 2765,
@@ -669,33 +900,41 @@
       "bytes": 11651,
       "sha256": "ad9b2a972bdf22341a23e955a783627864a2fb451212d1a1e0971df6f04f0e04"
     },
-    "cp096-caption-clock/SerialCases.cpp": {
+    "cp096-caption-clock-r2/A-serialcases.bin": {
+      "bytes": 147456,
+      "sha256": "4b74ef01735f51b67479a517a229e520f162b49bf7b119349e77d0a13a1e1c9c"
+    },
+    "cp096-caption-clock-r2/B-serialcases.bin": {
+      "bytes": 147456,
+      "sha256": "4b74ef01735f51b67479a517a229e520f162b49bf7b119349e77d0a13a1e1c9c"
+    },
+    "cp096-caption-clock-r2/SerialCases.cpp": {
       "bytes": 839,
       "sha256": "95bb0d4ccb40fc4815d895ca4150b9873f397ed4d49ca1c77b9234ec13c0b839"
     },
-    "cp096-caption-clock/plan.json": {
-      "bytes": 4056,
-      "sha256": "019479d703482d2b235543de412b0f3c6776d146c34ba34ac7a56e546045c96e"
+    "cp096-caption-clock-r2/plan.json": {
+      "bytes": 4329,
+      "sha256": "77bdb311b609d561f4f160c7cf0d0e9297ff00a9fad0f30b565d90038456bbf9"
     },
-    "cp096-caption-clock/prepare.py": {
+    "cp096-caption-clock-r2/prepare.py": {
       "bytes": 5334,
       "sha256": "6bd851353613e37c6758b1a88a1b39e14e5699982767f9d8e8e82bd974e00c5f"
     },
-    "cp096-caption-clock/result.json": {
-      "bytes": 1870,
-      "sha256": "8d9acb311db4e5b05a430ca4c0bbdf63f0aafa71983862f5a7225a9a6b97e69d"
+    "cp096-caption-clock-r2/result.json": {
+      "bytes": 28174,
+      "sha256": "c7937d853ecf31584df87941932a22bbc658b6ff54c387588fe369e9afe53246"
     },
-    "cp096-caption-clock/verify.py": {
+    "cp096-caption-clock-r2/verify.py": {
       "bytes": 6994,
       "sha256": "14a7c2e47d274772fe84de72eddf80c55b83cc76960f1c1731bfe4ac26acb29c"
-    },
-    "cp096-freeze-inputs.json": {
-      "bytes": 23981,
-      "sha256": "1b319b0e8c595e020634e6c4fa70f9e271b2e576cf036f2dce095bd72ab60e8a"
     },
     "cp096-ordinary-pet-tcp/ReadReceipt.java": {
       "bytes": 473,
       "sha256": "f50763181fe20d4dff0e0ef6f95453da027f4751ceefb4e8d111f240e292f9fa"
+    },
+    "cp096-ordinary-pet-tcp/after-timeout-readonly-closure.json": {
+      "bytes": 1523,
+      "sha256": "bb783cf50797766ba5699e288be5fcb84b0ed867461d20dd0f9f3ed3078574e3"
     },
     "cp096-ordinary-pet-tcp/result.json": {
       "bytes": 2010,
@@ -705,273 +944,413 @@
       "bytes": 6853,
       "sha256": "5f232a009d1e4a3699c05483ac8ffe02613a28de53b19dcb515e67924f8349ae"
     },
-    "cp096-owned-sloc/current.json": {
+    "cp097-first-m12-pair.json": {
+      "bytes": 51046,
+      "sha256": "7ec634a1a5207fd8d93e48267b870f037004cc98c4167b148691634a00bcd2ce"
+    },
+    "cp097-freeze-inputs.json": {
+      "bytes": 41069,
+      "sha256": "e53109216e5b40777b6a253ad35e904a27d19c25bfdeb089225af85de770b01e"
+    },
+    "cp097-owned-fixtures/A-EnhancePolicyTabsEquippedVanillaRegression.log": {
+      "bytes": 4896,
+      "sha256": "9816e353c460a87d591124d866ffbd36249a52632ad2ac16a9123464589537d2"
+    },
+    "cp097-owned-fixtures/A-P12MinigameLoopRegression.log": {
+      "bytes": 3534,
+      "sha256": "01e707b8942730f8d9fcc0b1757f995908bebee75a9a3b59167b9dddb5fb66f1"
+    },
+    "cp097-owned-fixtures/A-PhaseEPvpRaidRegression.log": {
+      "bytes": 2279,
+      "sha256": "adfa33ee7e8db966624259f0cd8e56f833c17c6790f142162a320f6f4e8e3282"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.data.Phase19ProgressionProof.log": {
+      "bytes": 2484,
+      "sha256": "df7c55ced80c34ee7d20780bf1d8b0b0b15559663cb6fa46ff7a498de6ec8294"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.data.dao.ZenithStarterWeaponRegression.log": {
+      "bytes": 89,
+      "sha256": "2aa1e7040dc01b5fea91de22b075dd7dbac7d9f33f0346830edd86bbea40b8a3"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.economy.BankSerialAllocatorRegression.log": {
+      "bytes": 1478,
+      "sha256": "e85422952f53b3d86e39d4868815fae831fa0336945a3827bac9253799380d73"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.economy.CatalystRulesAndOptionPoolsRegression.log": {
+      "bytes": 2541,
+      "sha256": "84bfbd053a19a164bf141059c2ac24368db9863ad5ef4517435c30c10ac11dbd"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.expansion.L003VoucherAndLineageTest.log": {
+      "bytes": 1130,
+      "sha256": "638ae1f637738f943a4af40c89616d1f16afe0af19e724a69b8ae7a4350f4892"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.expansion.L012DeckPresetAndSynergyTest.log": {
+      "bytes": 270,
+      "sha256": "9a98ea07a33ed79c705ab5c9adac75b2e90cae25dd5535f738194412b9fca544"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.expansion.L013ItemCollectionRegisterTest.log": {
+      "bytes": 911,
+      "sha256": "f9d31dc583f9db2ce6df3340106a00d0a7de9b0eb3c5e8fc07d2f8548e720045"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.BaseStatusProgressionRegression.log": {
+      "bytes": 3335,
+      "sha256": "a669475d0ba80d37cff0cac8afc9ed0aa43541527afa223f14683a032ec56195"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.LevelRewardMinLevelRegression.log": {
+      "bytes": 332,
+      "sha256": "e343301490f8efe51b4babf965ba9b0f1f35fded724c98f404e1fda87323bb7a"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.LoopG15MentorRaidOfflinePhase9Regression.log": {
+      "bytes": 1253,
+      "sha256": "a0bed26c876f377f3c2951c5029c7d8d20ba79e1d8e5972d72a5e6e5b65652f7"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.MaterialEscrowExpiryRegression.log": {
+      "bytes": 3762,
+      "sha256": "464a10539e4eb4cf81f25c73e6992963a0ebdd52429fc43d0ddcb5198e906e71"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.P12ItemClosureRegression.log": {
+      "bytes": 800,
+      "sha256": "35efd1577255d2634b94485916a3605ad7f3f4e8977d320e2eef86e61d730a15"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.P12TownConvenienceRegression.log": {
+      "bytes": 3678,
+      "sha256": "89254f7ec81c93bd492b4076f21df228bc9e403abbc744233b0589ff9fd873b1"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.feature.Phase9OfflineOnlineSyncAndCapRegression.log": {
+      "bytes": 1663,
+      "sha256": "2a0f8022d9b3890751cd859d468f3d9de0935d2cd9e08dc8f4b22919ca50d6d4"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.game.MonsterExperienceSyncExceptionIsolationRegression.log": {
+      "bytes": 3376,
+      "sha256": "670dc5d3d1629bbac8a15a5692563e1fa2814296133f77d4457f087ad34c404a"
+    },
+    "cp097-owned-fixtures/A-org.jfzr.handler.BankPagePresentationRegression.log": {
+      "bytes": 283,
+      "sha256": "423f7e25961206f00c0e6556539b8ea96f0cf18d573fddae40c8761056447406"
+    },
+    "cp097-owned-fixtures/B-EnhancePolicyTabsEquippedVanillaRegression.log": {
+      "bytes": 4889,
+      "sha256": "318669bdc270907a7cf731a9a1dbac4f58a84bd7815489b9f98db65c2cd34d4e"
+    },
+    "cp097-owned-fixtures/B-P12MinigameLoopRegression.log": {
+      "bytes": 3534,
+      "sha256": "171ac24cd6030b9df2a5c962bf6db4b6fd58876ec70b936cc5af1db85693181c"
+    },
+    "cp097-owned-fixtures/B-PhaseEPvpRaidRegression.log": {
+      "bytes": 2279,
+      "sha256": "99da775b8a239fd6ca895aa709e6a9367f782bae0c2c3ff2ae197ad46a942fce"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.data.Phase19ProgressionProof.log": {
+      "bytes": 2489,
+      "sha256": "717c8e070a705b0ac3ee191349c9c857d705b7c743767123f18e2e218f7324a7"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.data.dao.ZenithStarterWeaponRegression.log": {
+      "bytes": 89,
+      "sha256": "2aa1e7040dc01b5fea91de22b075dd7dbac7d9f33f0346830edd86bbea40b8a3"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.economy.BankSerialAllocatorRegression.log": {
+      "bytes": 1477,
+      "sha256": "0be09b16aa7dea264d7df79288ea1365ab7ce9e80a7bc4cfe1ca4e6d5645cb68"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.economy.CatalystRulesAndOptionPoolsRegression.log": {
+      "bytes": 2535,
+      "sha256": "a4b9d12634630582076bc00a1deadbb4ee34246b7b29dc1c511ee7f1b2a4e135"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.expansion.L003VoucherAndLineageTest.log": {
+      "bytes": 1135,
+      "sha256": "01462f964e17d65a9f7af0f532bed453b1889b6a8ee1412684555a942c8f0f02"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.expansion.L012DeckPresetAndSynergyTest.log": {
+      "bytes": 271,
+      "sha256": "5362d5b1531bc63db9f6cd982676f642da76f2bed181ea1dad4c1d53b33e6fec"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.expansion.L013ItemCollectionRegisterTest.log": {
+      "bytes": 910,
+      "sha256": "59c39869b8316c655e0907bd1d1d6771e10609d5678dcc639497f33f60e9e58e"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.BaseStatusProgressionRegression.log": {
+      "bytes": 3335,
+      "sha256": "0559e9b362716cc1e6545fcc3247ce0a3390197704d769b6dbd83b6d75c23e89"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.LevelRewardMinLevelRegression.log": {
+      "bytes": 333,
+      "sha256": "0a5888bec8d428ec2af677c78ab6b227623c688c147574f7475cb0f46e5e6ca5"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.LoopG15MentorRaidOfflinePhase9Regression.log": {
+      "bytes": 1253,
+      "sha256": "69b2f8244071324ea0788656773dff7521add6f9a7e9154d195edd007a906208"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.MaterialEscrowExpiryRegression.log": {
+      "bytes": 3762,
+      "sha256": "068e8d6ed933fb9bdb577c2f779df73a11bb492c074c24e5c5a516d13f7b70be"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.P12ItemClosureRegression.log": {
+      "bytes": 803,
+      "sha256": "10bbc64355123a8f3f4212806912b227328b7b3754166a967142fae1b435f162"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.P12TownConvenienceRegression.log": {
+      "bytes": 3680,
+      "sha256": "abe4e547c0fe6291143be8779930ef0a15eb38ed9f3c33d14f2d30af40d3e1b2"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.feature.Phase9OfflineOnlineSyncAndCapRegression.log": {
+      "bytes": 1663,
+      "sha256": "1305e1d6e6dc8645acd3112402e6a1b74f8abf8638aa60c3da81845cb9651f4e"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.game.MonsterExperienceSyncExceptionIsolationRegression.log": {
+      "bytes": 3376,
+      "sha256": "ebaea483640eb17d01a5d370d1db5fee79f46e233926573dba00d923309f5662"
+    },
+    "cp097-owned-fixtures/B-org.jfzr.handler.BankPagePresentationRegression.log": {
+      "bytes": 283,
+      "sha256": "91f43e8594d3f5f053c6068ab16284eb5e2d34a292f1d4a84f51cb1bfaff1c3b"
+    },
+    "cp097-owned-fixtures/decision.json": {
+      "bytes": 2254,
+      "sha256": "2d344bdc6424a8a01a2b0da9c7c14a252d243759c326f1677db70af558afb1e0"
+    },
+    "cp097-owned-fixtures/live-P12MinigameLoopRegression.log": {
+      "bytes": 3550,
+      "sha256": "5f5b3616821415edabb8e989f51044f22b47bd115ef5df9e1b26edecab345574"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.data.Phase19ProgressionProof.log": {
+      "bytes": 2503,
+      "sha256": "8688f657d559bb6c3584efd46785edf94cf2142e5261b0115643855c4b96d22f"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.data.dao.ZenithStarterWeaponRegression.log": {
+      "bytes": 89,
+      "sha256": "2aa1e7040dc01b5fea91de22b075dd7dbac7d9f33f0346830edd86bbea40b8a3"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.economy.CatalystRulesAndOptionPoolsRegression.log": {
+      "bytes": 2559,
+      "sha256": "4cf4e1c3813bc668f7a2139183bf6cbc148fa866e26a188275668ebd475b6557"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.expansion.L003VoucherAndLineageTest.log": {
+      "bytes": 1145,
+      "sha256": "607fb05d604d96d72012449feb50d18ee3fd20c95c32612b6179fc02bc12d192"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.expansion.L012DeckPresetAndSynergyTest.log": {
+      "bytes": 274,
+      "sha256": "bc6fdf0b0a6fbc5c27e7d89988c26efb8c2249c3c95801b4e724150443e56483"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.expansion.L013ItemCollectionRegisterTest.log": {
+      "bytes": 914,
+      "sha256": "750fd1ba9c2691343929da2e352323f4e7e8651af0b10791fb5ca701e1694790"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.feature.LevelRewardMinLevelRegression.log": {
+      "bytes": 336,
+      "sha256": "9cb5bab2be80b06703d0670f9a24517ac74f6236edab600205ecac1318962830"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.feature.MaterialEscrowExpiryRegression.log": {
+      "bytes": 3775,
+      "sha256": "12114c4e8164be0f982b619f0acac6e7449676e07080dc219189e8b652e1b4a9"
+    },
+    "cp097-owned-fixtures/live-org.jfzr.feature.P12ItemClosureRegression.log": {
+      "bytes": 812,
+      "sha256": "10ccfab5fe9bf6e1257ebc9080568828b2f6a3e0992be17321a1ce03bc6ccdb3"
+    },
+    "cp097-owned-fixtures/matrix.json": {
+      "bytes": 22921,
+      "sha256": "d24cbe0b22f0a5f0f8e10b47c28bc991073f726d554cd175d607436ef8bf12cd"
+    },
+    "cp097-owned-fixtures/plan.json": {
+      "bytes": 9301,
+      "sha256": "ee0723fd1811a0bca243b92d6dd3bd28c495fc9f9893401dc33c4ab153670b4a"
+    },
+    "cp097-owned-fixtures/prepare.py": {
+      "bytes": 5088,
+      "sha256": "e3000ce7ced4a308b2ecf9dbefe5a5b7a38fcea786a0f42898cea62f7d172830"
+    },
+    "cp097-owned-fixtures/verify.py": {
+      "bytes": 4315,
+      "sha256": "b704b56af60aced2917888698e435769e4ebe20fcb70d2195a4c76b46d6f1088"
+    },
+    "cp097-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "636cc9628ed933f84976cf4c41b94f6bec9215b91e364e1eb2bc58984efccb60"
+      "sha256": "9b5c8292efa200063288d7dcbf43747263004323c61fff6ed719a8fc60cbf876"
     },
-    "cp096-owned-sloc/run.py": {
+    "cp097-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "88f3c6c4383581b99a6686c6ea73df67016b44ff95657f193053c56314334121"
-    },
-    "cp096-pet-price-read/1A-cli.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/1A-source.stdout": {
-      "bytes": 734,
-      "sha256": "f29d8c6d49f8c7783f5a4341e73ce19de2b0d323dfefe74c14351a3f14195727"
-    },
-    "cp096-pet-price-read/1B-cli.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/1B-source.stdout": {
-      "bytes": 678,
-      "sha256": "a44f9b3cd63214995f522070f01ab2440ada3fb5482f747ba41f659905342642"
-    },
-    "cp096-pet-price-read/2A-cli.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/2A-source.stdout": {
-      "bytes": 734,
-      "sha256": "9999dfa7e4d45c2e0b3afff4ebe0e24d0385163e7abc129832725d959a0ba7bc"
-    },
-    "cp096-pet-price-read/2B-cli.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/2B-source.stdout": {
-      "bytes": 678,
-      "sha256": "607ab513f1a4770618af66a0ded65fb633b5d5885e89c6f0c75d18c8cfe62408"
-    },
-    "cp096-pet-price-read/3A-cli.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/3A-source.stdout": {
-      "bytes": 734,
-      "sha256": "3ea9bc29810e90c326bef5e37b222ce9c24975b61ca0dbf3217efd3a4ab24fa2"
-    },
-    "cp096-pet-price-read/3B-cli.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/3B-source.stdout": {
-      "bytes": 678,
-      "sha256": "5ade08f4d6b7e1d1fd914b44b40d3f48b6f2a9829d45fe4a28bf89775270dfcc"
-    },
-    "cp096-pet-price-read/A-428-boundary.stdout": {
-      "bytes": 818,
-      "sha256": "a1b72a70002a54d3d1d7740e6874e58f8a61612f789fd82fdefc13e18d90bc91"
-    },
-    "cp096-pet-price-read/B-428-boundary.stdout": {
-      "bytes": 895,
-      "sha256": "1435555f0b1a885f991ef787ae6aad8675d876f61fa6a933f79c3ff85acf3221"
-    },
-    "cp096-pet-price-read/decision.json": {
-      "bytes": 2776,
-      "sha256": "f02e2eb087d5cace3257308c112d613209216b396559dbb5e60ab42c5974e6f4"
-    },
-    "cp096-pet-price-read/driver.log": {
-      "bytes": 1934,
-      "sha256": "eb969209c7a55022c120e5ea43f7f9506552f7658c0b629d5850a5a78e60da14"
-    },
-    "cp096-pet-price-read/matrix.json": {
-      "bytes": 19784,
-      "sha256": "1c79f8d3fe08afdb9ab3339d3a3df5ec0e01558363ed0109c6e05b3b56795b7d"
-    },
-    "cp096-pet-price-read/plan.json": {
-      "bytes": 659,
-      "sha256": "e96e5067b26b69af3bde7c7f85986d07b9831f5f8e3574dcf5db5e47af2eb375"
-    },
-    "cp096-pet-price-read/prepare.py": {
-      "bytes": 2659,
-      "sha256": "bc41d2549ae5c04e6a89d28f95e711069f0aed24302e8aa90f2a70036c1031ee"
-    },
-    "cp096-pet-price-read/real-CLI.stdout": {
-      "bytes": 7855,
-      "sha256": "86b7fcc96665c154eeef0b1182a7c364dcc3006600cd81ed20edfe4d886c5e3b"
-    },
-    "cp096-pet-price-read/real-source.stdout": {
-      "bytes": 678,
-      "sha256": "0a013e76817602f079859bc4f2d34131c6378898d98d7cd4ca383fc3cbdf84dd"
-    },
-    "cp096-pet-price-read/verify.py": {
-      "bytes": 5338,
-      "sha256": "b4db7e74f244e331dd2fbda344326570dcc17875b6a2f4c3d9f1d6dabf3dda42"
-    },
-    "cp096-pet-receipt/1A-access.log": {
-      "bytes": 43,
-      "sha256": "dfde840516d529dd8ea1deef192a5cd331e75267a436cc293e8f5db5ef8da6ce"
-    },
-    "cp096-pet-receipt/1A-actual-prices.log": {
-      "bytes": 1608,
-      "sha256": "e6d6af672500e1c631cb6c4021df4a9160e3d37ea25f0da351c3a4284a44ad25"
-    },
-    "cp096-pet-receipt/1B-access.log": {
-      "bytes": 41,
-      "sha256": "32993b3d9dfceb225f601363ceb42a34a2c627ce1e5e410f7ba0b0e5e00b9d09"
-    },
-    "cp096-pet-receipt/1B-actual-prices.log": {
-      "bytes": 1608,
-      "sha256": "ea2120c720d65f4978f3f16278040b38decc764ac73ca44457390b878e22152c"
-    },
-    "cp096-pet-receipt/2A-access.log": {
-      "bytes": 42,
-      "sha256": "dc7bb5b2dabd71140ea16aca951387ff5cf5e11dac431d4f23d61cd2e1858ed9"
-    },
-    "cp096-pet-receipt/2A-actual-prices.log": {
-      "bytes": 1608,
-      "sha256": "3f827dd1498113a9601d07c84db7462a4755afa9496191a50607d05d36eae2cf"
-    },
-    "cp096-pet-receipt/2B-access.log": {
-      "bytes": 41,
-      "sha256": "bb2c236294651ab990790c5170e7028b5c6aaa11af29ce9fbe9873a73c00d2a7"
-    },
-    "cp096-pet-receipt/2B-actual-prices.log": {
-      "bytes": 1608,
-      "sha256": "a7e408f465ea2d747755f43398ae8bb3a60ce6a6880003ddaa6fe90744f0fba8"
-    },
-    "cp096-pet-receipt/3A-access.log": {
-      "bytes": 42,
-      "sha256": "f8e61130e72337739e21ad49c523f6e5130e9e1138c946fcf36104c831879d10"
-    },
-    "cp096-pet-receipt/3A-actual-prices.log": {
-      "bytes": 1608,
-      "sha256": "861278425cf6a55bdb694644028b03b9e9999761c2443d2870f494502d3d4c10"
-    },
-    "cp096-pet-receipt/3B-access.log": {
-      "bytes": 41,
-      "sha256": "4550527e49d26bde220be80896297139d76dcdd059471b2f090a7a1d48908009"
-    },
-    "cp096-pet-receipt/3B-actual-prices.log": {
-      "bytes": 1608,
-      "sha256": "79c70e9ab92cc1092fda08ee43b41503bc028be9535ed83bc552c32ffaba5bc1"
-    },
-    "cp096-pet-receipt/A-L147StockPetCatalogHardeningTest.log": {
-      "bytes": 1172,
-      "sha256": "df5d62a5f067a5b52a35a8c44a2bd98d0840f2a93660165180103e2c12032330"
-    },
-    "cp096-pet-receipt/A-P12PetTransformBridgeRegression.log": {
-      "bytes": 4603,
-      "sha256": "4aa4b0204cbdce14e9a3d777cf7e57141dc1b9d97f0b3f59583ef38771d02255"
-    },
-    "cp096-pet-receipt/A-P12ShopHardeningRegression.log": {
-      "bytes": 9042,
-      "sha256": "7726245a28dbf429e05200d406db04aba539b13380ccce903e5833b20308c9e5"
-    },
-    "cp096-pet-receipt/A-PetAndServantLifecycleRegression.log": {
-      "bytes": 916,
-      "sha256": "76a17ef8c876907fcf6748448d00ad97615a6e96f77bd54ec51551b1d32304af"
-    },
-    "cp096-pet-receipt/A-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1898,
-      "sha256": "5d62de2853686e3a0a3833140e0249282668c25c7e61f7659c0e7ba1c2cd77a1"
-    },
-    "cp096-pet-receipt/B-L147StockPetCatalogHardeningTest.log": {
-      "bytes": 1232,
-      "sha256": "275065b002d6a14607a6f16ec107ce04a5c04d67dcd3e992daede64546336271"
-    },
-    "cp096-pet-receipt/B-P12PetTransformBridgeRegression.log": {
-      "bytes": 3021,
-      "sha256": "6cdc6f808207dd9641dcbef359fd4d960a82f1544c64be196230321ac15203fa"
-    },
-    "cp096-pet-receipt/B-P12ShopHardeningRegression.log": {
-      "bytes": 9045,
-      "sha256": "3ddd91eb7fa55afedceba870d00ae8c8710a81d387d904350504e6d363e35dc8"
-    },
-    "cp096-pet-receipt/B-PetAndServantLifecycleRegression.log": {
-      "bytes": 916,
-      "sha256": "073ac3624687b7fac0f283b687842782023ef87b10c120820c38426ee390edac"
-    },
-    "cp096-pet-receipt/B-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1904,
-      "sha256": "ff7260ef21488742da9d18573efeb67c8c2920d3765832155157f2c3325ba721"
-    },
-    "cp096-pet-receipt/PetShopOriginal.java": {
-      "bytes": 4295,
-      "sha256": "15df5dde5392638cd49081054096118183244092f12d899150dcd833d5343e37"
-    },
-    "cp096-pet-receipt/ShopReach.java": {
-      "bytes": 2332,
-      "sha256": "7cdb5da1601ea62d5ec530c824c4d160c5160f05dd1160b3e1c064e3c8b2822d"
-    },
-    "cp096-pet-receipt/build-driver.log": {
-      "bytes": 1011,
-      "sha256": "35e36c5d14d64b249edf739e6a929f70a995f6dd3a3e3f9ff9f146099f439753"
-    },
-    "cp096-pet-receipt/build.json": {
-      "bytes": 1113,
-      "sha256": "10a48276f20b69aec61e189969b525225646e9904bb29fd00de48b293c3e5c47"
-    },
-    "cp096-pet-receipt/build.py": {
-      "bytes": 2570,
-      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
-    },
-    "cp096-pet-receipt/decision.json": {
-      "bytes": 4241,
-      "sha256": "16604af10c151c25b93e8cbef779467f6c6eee5fd030791693d08838d1ceea04"
-    },
-    "cp096-pet-receipt/git-check.log": {
-      "bytes": 314,
-      "sha256": "450c27defcebe79b271f86ffebbd9fd975151099f3b48289d59cf9faacd2a292"
-    },
-    "cp096-pet-receipt/matrix.json": {
-      "bytes": 8032,
-      "sha256": "64855509f770cfd8b5f7cb0a3b7c536f31a68a8fdc234c8277e31b0305fad1e0"
-    },
-    "cp096-pet-receipt/normal-build.log": {
-      "bytes": 146,
-      "sha256": "a21abc3539bc0f60bfa5cdbca7c35cc0429408c9485d9f73646379cfd7fe7686"
-    },
-    "cp096-pet-receipt/normal-rebuild.log": {
-      "bytes": 111,
-      "sha256": "9704e9444e85834415e521f67607cbcb6408622ef8ad134940f2af4321ec827f"
-    },
-    "cp096-pet-receipt/prepare.py": {
-      "bytes": 7782,
-      "sha256": "bacae27beda475ac7798cd9e4f530481a108815edb19e692885636d353b10d7a"
-    },
-    "cp096-pet-receipt/production-plan.json": {
-      "bytes": 2784,
-      "sha256": "aa454c0f25e88e2fdcf4accee9c76864914389120198ce64d9b36e2a703f736d"
-    },
-    "cp096-pet-receipt/real-L147StockPetCatalogHardeningTest.log": {
-      "bytes": 1233,
-      "sha256": "a79280afec2cde71823b7d8e4820130eddc456e2fc03284be4ac6ca06771dc9d"
-    },
-    "cp096-pet-receipt/real-P12PetTransformBridgeRegression.log": {
-      "bytes": 3026,
-      "sha256": "a6447734c61bbdc22d3569d22f5b64db9dfe1ce316376621422791463c5de63f"
-    },
-    "cp096-pet-receipt/real-P12ShopHardeningRegression.log": {
-      "bytes": 9043,
-      "sha256": "05c584ecf22334291837afdf6968498c53c47018cbca2dee89bd80039fdac3a7"
-    },
-    "cp096-pet-receipt/real-PetAndServantLifecycleRegression.log": {
-      "bytes": 913,
-      "sha256": "71d2e43e06ba58a23e96fb57ebd90a7d8e7a3e9f2365cb4ab7270f15be8d8b0d"
-    },
-    "cp096-pet-receipt/real-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1905,
-      "sha256": "fe87652ac1114636bc8b36e30b9138ab08abc0dfcebc784226d8bfabed609a0a"
-    },
-    "cp096-pet-receipt/real-access.log": {
-      "bytes": 41,
-      "sha256": "bc8be6dc8af4385e64f89aad49844d9c59d2831ad381bad7c0c72c5ed4e4faaf"
-    },
-    "cp096-pet-receipt/real-actual-prices.log": {
-      "bytes": 1610,
-      "sha256": "1998d0b43c74d72a3aef5ad6fd2d39ac58a9029a8edca7acd78b3342ae90e94d"
-    },
-    "cp096-pet-receipt/verify-driver.log": {
-      "bytes": 3664,
-      "sha256": "0e6aea6829c388bc84425ca47333dca6739fdeded22193b54b9bf0dde77d355f"
-    },
-    "cp096-pet-receipt/verify.py": {
-      "bytes": 5605,
-      "sha256": "84b70eb80d2e64d504e82a4028b10dc3c35412a3a4b10b1162f94dcad6ca1be9"
+      "sha256": "88e9ebbea9b22512e33e9eeb7ef9e1bb13540f8edfdad4fe94d79e27cfe8fe91"
+    },
+    "cp097-party-read/1A-group-reads.log": {
+      "bytes": 89468,
+      "sha256": "031de1faf7a15893cc9c2f4adace7b0d7bfc08f6934db9246ee48d127c4b0b0f"
+    },
+    "cp097-party-read/1B-group-reads.log": {
+      "bytes": 89468,
+      "sha256": "8ef2ccbff7106e9ee88986b32174cd90dabbd54028c5cc67b05de054b332132c"
+    },
+    "cp097-party-read/2A-group-reads.log": {
+      "bytes": 89468,
+      "sha256": "0c97386cd41dc9d29afedcbcfef14e272b0598600385474e74c4310b49a47b23"
+    },
+    "cp097-party-read/2B-group-reads.log": {
+      "bytes": 89468,
+      "sha256": "982d1b587a2406d87798564b10dc1273a19e326d009fbd252516b2e1970e7523"
+    },
+    "cp097-party-read/3A-group-reads.log": {
+      "bytes": 89468,
+      "sha256": "f0dc79fc82e65291f2ecbc3293d6c3d73f5c55e361e4efcbff40297ef6aa5ddb"
+    },
+    "cp097-party-read/3B-group-reads.log": {
+      "bytes": 89468,
+      "sha256": "24b21ac566d7fe91550f01a1f8d8fd4ac379a4efbe7cc5e1d7dd53629ecd4285"
+    },
+    "cp097-party-read/A-PartyEnterWaitingAndDedupRegression.log": {
+      "bytes": 8528,
+      "sha256": "00a2de0693ed493275460a11640c1c14a4fab60bb4b5c40dcef93f22287c05c9"
+    },
+    "cp097-party-read/A-PartyLifecycleObserverAndMazeRegression.log": {
+      "bytes": 4356,
+      "sha256": "c73e6ebbfeecefab316e5b4cc5f5ef3bda326fedfc6f1e9e37c95a510754fbd1"
+    },
+    "cp097-party-read/A-PartyLimitsAndFrameBudgetRegression.log": {
+      "bytes": 34215,
+      "sha256": "996e5589f972c7d579cb3313edb126c8c28cacd5b762ef688ba61e9b78899eb5"
+    },
+    "cp097-party-read/A-PartyReconcileAndLockRegression.log": {
+      "bytes": 10347,
+      "sha256": "a642c11bb4683859b910c0387ac5640f61ddab34b61eb2e909d0cc1c6e8c5c2b"
+    },
+    "cp097-party-read/A-PartyReconnectAndGraceRegression.log": {
+      "bytes": 784,
+      "sha256": "0c5adf933fec30f74dbf9e880d5e61ca9ae41733e941c95c5db304be0436fd9b"
+    },
+    "cp097-party-read/A-PartyWireRegression.log": {
+      "bytes": 87,
+      "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8"
+    },
+    "cp097-party-read/B-PartyEnterWaitingAndDedupRegression.log": {
+      "bytes": 8528,
+      "sha256": "0dd07cc5f9d073efd3b13b0c1d7779fc35aa2a5aa8fd91ef335caebda372fed2"
+    },
+    "cp097-party-read/B-PartyLifecycleObserverAndMazeRegression.log": {
+      "bytes": 4356,
+      "sha256": "181a1ac2caff5a672ef1169dc15f3f5f756a19df9a0cec364597fa009d67b967"
+    },
+    "cp097-party-read/B-PartyLimitsAndFrameBudgetRegression.log": {
+      "bytes": 34215,
+      "sha256": "20611801cc95c0138db636fabdd581be62fddcd718a94a5aa0a113fd51aa592a"
+    },
+    "cp097-party-read/B-PartyReconcileAndLockRegression.log": {
+      "bytes": 10347,
+      "sha256": "32e9a7e23dd4c752f74fb4ba3fecd14e13fe8505062657153ec46736bfebf8dc"
+    },
+    "cp097-party-read/B-PartyReconnectAndGraceRegression.log": {
+      "bytes": 4827,
+      "sha256": "b21a98564df8c319468ec126068c4baff031597e738ff35defb9d2041bafd4c7"
+    },
+    "cp097-party-read/B-PartyWireRegression.log": {
+      "bytes": 87,
+      "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8"
+    },
+    "cp097-party-read/PartyGroupReads.java": {
+      "bytes": 2721,
+      "sha256": "5daa41bbef1ebe755d4e248defddbf88a555da0efe647b68a96acba19dab46b2"
+    },
+    "cp097-party-read/build.json": {
+      "bytes": 634,
+      "sha256": "7c2f7a5c7850061136afec26ece25ffd79ba3ad4ee4cded3e9b908be89c058f5"
+    },
+    "cp097-party-read/decision.json": {
+      "bytes": 2793,
+      "sha256": "b4782eeb426fd335a7c5b58a112a318392eedfdfd3aa0a6dea726bd6ef32f0c8"
+    },
+    "cp097-party-read/live-PartyEnterWaitingAndDedupRegression.log": {
+      "bytes": 8528,
+      "sha256": "856f0430c5d81124a018eb7dbe42aa9d7f874f09440efdb2486e7596082563a2"
+    },
+    "cp097-party-read/live-PartyLifecycleObserverAndMazeRegression.log": {
+      "bytes": 4356,
+      "sha256": "ed509fa41d489b810b77fd8fb48c1b66df26577a056b38b52ef0c80d2217d390"
+    },
+    "cp097-party-read/live-PartyLimitsAndFrameBudgetRegression.log": {
+      "bytes": 34215,
+      "sha256": "ccb85dc27cfc6fdb9e5b7394230a78df532e4413911ca9dccc8764e9ce060ae7"
+    },
+    "cp097-party-read/live-PartyReconcileAndLockRegression.log": {
+      "bytes": 10347,
+      "sha256": "ddda89602a1be1aa7ffb47c5aa3d472be2b774caf8f7784eacf240702c7371bc"
+    },
+    "cp097-party-read/live-PartyReconnectAndGraceRegression.log": {
+      "bytes": 4827,
+      "sha256": "3673889fefc7155870782550ff8b758e7f666cd7c3ef6440e82cc8b8b210df57"
+    },
+    "cp097-party-read/live-PartyWireRegression.log": {
+      "bytes": 87,
+      "sha256": "d5a61d6e665cad299686b7dc62d923a79a0f0356d9d7bd6b661d3904686492a8"
+    },
+    "cp097-party-read/live-diff-check.log": {
+      "bytes": 333,
+      "sha256": "028b4626704d5f8e1577196471eaa705cb6db01427fbde5cf31eccfd34b19303"
+    },
+    "cp097-party-read/live-normal-rebuild.log": {
+      "bytes": 110,
+      "sha256": "5d61ce189efdcd43e16189bebed78fa5c7f41e2a2e3474d222565666b2f3f308"
+    },
+    "cp097-party-read/matrix.json": {
+      "bytes": 5667,
+      "sha256": "dbf05d7dc60325f20fbf7c19691f2e64df344e2bf55367f6a36df32fd11ba59f"
+    },
+    "cp097-party-read/normal-build.log": {
+      "bytes": 145,
+      "sha256": "f33db0f319333956159deffcc7ed5dfa056c54ce5e15759d18f89a1f2d683e60"
+    },
+    "cp097-party-read/plan.json": {
+      "bytes": 1225,
+      "sha256": "303b2263127b6dbb9eae6e9deeeed5aa88516391d08450089c69cf130c939f17"
+    },
+    "cp097-party-read/prepare.py": {
+      "bytes": 8522,
+      "sha256": "b60a1946d02acef46a2807ec806b3daf45373625676a531d80b60db99cdf26db"
+    },
+    "cp097-party-read/private-build-driver.log": {
+      "bytes": 572,
+      "sha256": "d493498f5da4b1de1ac9ce0779eaa81b5dbc70e20cdddf13c35224e11c97397f"
+    },
+    "cp097-party-read/production-plan.json": {
+      "bytes": 1605,
+      "sha256": "ececa33ffb001e17c4d60535e64e81ac27418aa4caf97f81ff9f4d2e2b160232"
+    },
+    "cp097-party-read/verify.py": {
+      "bytes": 5890,
+      "sha256": "9b669af88c053a5c734e437aa4e783b7e980a0af0773aaea67110b508ebd3bb7"
+    },
+    "cp097-ribbon-metrics/cached-numpy.json": {
+      "bytes": 527,
+      "sha256": "94eb772fc8fcdd2ef00621862b54e2701b66af0e36c7005e2404eace3e3e4cda"
+    },
+    "cp097-ribbon-metrics/capture-real-native-raster-localdeps.log": {
+      "bytes": 1559,
+      "sha256": "e710d53d6c89c249276acd69b87703e24e22d0c3a485b9953ea993e225d5c75b"
+    },
+    "cp097-ribbon-metrics/capture-real-native-raster.log": {
+      "bytes": 199,
+      "sha256": "bc9caa34f3716ff8d6d6896a73cc2f84d505b0742123283fbc44f006d1af983e"
+    },
+    "cp097-ribbon-metrics/captures.json": {
+      "bytes": 3424,
+      "sha256": "2fd3c40d8f7b195045ba0180935e1396e46d63a40420b02cdcc1e9a99e79db24"
+    },
+    "cp097-ribbon-metrics/measure.py": {
+      "bytes": 4022,
+      "sha256": "13c5009b9bc8c9691cdbdf432248d66f4d86f116401fa994a28e61cbbd588729"
+    },
+    "cp097-ribbon-metrics/native-Win-motion-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp097-ribbon-metrics/plan.json": {
+      "bytes": 1769,
+      "sha256": "9a9b44c939754f96da3707296d3d9328b35615e9367234248d0d88696de57a86"
+    },
+    "cp097-ribbon-metrics/prepare.py": {
+      "bytes": 8582,
+      "sha256": "e2a52d89e790ca2f577ad2a3fcf1ee8edb1cce13691e8eaa3e4aadce8adef97f"
+    },
+    "cp097-ribbon-metrics/verify.py": {
+      "bytes": 5891,
+      "sha256": "31ac576149dc7e1220cea8e94193f24b41f8263db94cd10ffa690b8009821eba"
     }
   }
 }

@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】以 java -ea P12MinigameLoopRegression 运行全部 3 组专项回归用例。
  */
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -204,7 +205,7 @@ public final class P12MinigameLoopRegression {
         check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 0, "Case3a: no reward granted without session");
 
         // 3b) Zero-count item / empty slot -> rejected, no state mutated.
-        execSql(db, "UPDATE character_inventory SET stack_count = 0 WHERE character_id = " + CHAR_ID + " AND slot_index = 0");
+        executeSql(db, "UPDATE character_inventory SET stack_count = 0 WHERE character_id = " + CHAR_ID + " AND slot_index = 0");
         Map<String, Object> zeroToken =
             dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
         check(intField(zeroToken, "ValidateResult") != 0 && intField(zeroToken, "Result") != 0,
@@ -212,7 +213,7 @@ public final class P12MinigameLoopRegression {
         check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 0, "Case3b: no reward granted on 0-count token");
 
         // 3c) Full inventory rollback: restore token stack=3 at slot 0, fill remaining 79 slots (0..79).
-        execSql(db, "UPDATE character_inventory SET stack_count = 3 WHERE character_id = " + CHAR_ID + " AND slot_index = 0");
+        executeSql(db, "UPDATE character_inventory SET stack_count = 3 WHERE character_id = " + CHAR_ID + " AND slot_index = 0");
         fillRemainingSlots(db, CHAR_ID, 2, 80);
         Map<String, Object> fullBag =
             dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
@@ -223,7 +224,7 @@ public final class P12MinigameLoopRegression {
         check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 0, "Case3c: no reward inserted when bag full");
 
         // 3d) Wrong answer: free a slot, open quiz box, submit wrong answer -> rejected, session stays OPEN, no reward.
-        execSql(db, "DELETE FROM character_inventory WHERE character_id = " + CHAR_ID + " AND slot_index >= 2");
+        executeSql(db, "DELETE FROM character_inventory WHERE character_id = " + CHAR_ID + " AND slot_index >= 2");
         Map<String, Object> opened =
             dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
         check(intField(opened, "Result") == 0 && QUIZ_ID.equals(opened.get("QuizId")),
@@ -359,14 +360,14 @@ public final class P12MinigameLoopRegression {
         SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
       try {
         seedStockDatabase(db);
-        execSql(db, "UPDATE character_inventory SET stack_count = 4 WHERE character_id = " + CHAR_ID + " AND slot_index = 1");
+        executeSql(db, "UPDATE character_inventory SET stack_count = 4 WHERE character_id = " + CHAR_ID + " AND slot_index = 1");
         Session offlineSession = makeSession(CHAR_ID);
 
         // 6a) Expired OPEN session: answerQuiz rejects and marks EXPIRED; openQuizBox allows new box.
         Map<String, Object> open1 =
             dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
         check(intField(open1, "Result") == 0 && QUIZ_ID.equals(open1.get("QuizId")), "Case6a: first open succeeds");
-        execSql(db, "UPDATE p12_quiz_session SET updated_at = updated_at - 10000 WHERE character_id = " + CHAR_ID);
+        executeSql(db, "UPDATE p12_quiz_session SET updated_at = updated_at - 10000 WHERE character_id = " + CHAR_ID);
         Map<String, Object> expiredAnswer =
             dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, QUIZ_ANSWER));
         check(intField(expiredAnswer, "Result") != 0 && "".equals(expiredAnswer.get("QuizId")),
@@ -380,7 +381,7 @@ public final class P12MinigameLoopRegression {
             dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
         check(intField(open2, "Result") == 0 && countItem(db, CHAR_ID, QUIZ_BOX_ID) == 2,
             "Case6a: opening new box after EXPIRED succeeds (4->3->2)");
-        execSql(db, "UPDATE p12_quiz_session SET updated_at = updated_at - 10000 WHERE character_id = " + CHAR_ID);
+        executeSql(db, "UPDATE p12_quiz_session SET updated_at = updated_at - 10000 WHERE character_id = " + CHAR_ID);
         Map<String, Object> open3 =
             dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
         check(intField(open3, "Result") == 0 && countItem(db, CHAR_ID, QUIZ_BOX_ID) == 1,
@@ -731,11 +732,6 @@ public final class P12MinigameLoopRegression {
     }
   }
 
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   private static int intField(Map<String, Object> map, String key) {
     Object val = map.get(key);

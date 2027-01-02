@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】扩展 L012 规则时同步增补正反例；运行前先执行 python3 server-source/build.py。
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -61,12 +62,6 @@ public final class L012DeckPresetAndSynergyTest {
     }
   }
 
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
 
   public static void main(String[] args) throws Exception {
     L012CardSynergyCalculator.clearCache();
@@ -182,32 +177,32 @@ public final class L012DeckPresetAndSynergyTest {
   }
 
   private static void seedDatabase(Database db) throws Exception {
-    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    executeSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE p3_status_revision (character_id INTEGER PRIMARY KEY,"
             + " revision INTEGER NOT NULL DEFAULT 0)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL,"
             + " count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0,"
             + " win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0,"
             + " lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
-    execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
-    execSql(db, "INSERT INTO account VALUES (1,'hero_one'),(2,'hero_two')");
-    execSql(db, "INSERT INTO game_character VALUES (101,1,'Blader',60),(102,2,'Mage',60)");
-    execSql(
+    executeSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    executeSql(db, "INSERT INTO account VALUES (1,'hero_one'),(2,'hero_two')");
+    executeSql(db, "INSERT INTO game_character VALUES (101,1,'Blader',60),(102,2,'Mage',60)");
+    executeSql(
         db,
         "INSERT INTO RandomCardInfo VALUES"
             + " ('Card_DPS_1','RARE'),('Card_DPS_2','RARE'),('Card_DPS_3','LEGENDARY'),"
             + " ('Card_Tank_1','HIGH'),('Card_Tank_2','HIGH'),"
             + " ('Card_God_Unowned','MYTH'),('Card_ZeroCount','LOW'),"
             + " ('Card_FallbackOnly','LOW')");
-    execSql(
+    executeSql(
         db,
         "INSERT INTO account_login_card(account_id,card_id,count,level) VALUES"
             + " (1,'Card_DPS_1',3,1),(1,'Card_DPS_2',2,0),(1,'Card_DPS_3',1,0),"
@@ -316,14 +311,14 @@ public final class L012DeckPresetAndSynergyTest {
     check("Card_DPS_2".equals(legacySlots0.get(1).cardId()), "mirror slot 1 matches preset 0");
 
     // Atomic rollback test during preset switch
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER l012_abort_summary BEFORE INSERT ON p9_card_deck_summary"
             + " BEGIN SELECT RAISE(ABORT,'simulated summary error'); END");
     rejects(
         () -> L012CardDeckPresetService.switchActivePreset(db, 1L, 1, root, 205L),
         "switch rollback on summary failure");
-    execSql(db, "DROP TRIGGER l012_abort_summary");
+    executeSql(db, "DROP TRIGGER l012_abort_summary");
     check(
         L012CardDeckPresetService.activePreset(db, 1L) == 0,
         "active preset rolled back to 0 on failure");
@@ -391,7 +386,7 @@ public final class L012DeckPresetAndSynergyTest {
     checkClose(passive3.getOrDefault("CritDamage", 0.0), 15.0, "passive CritDamage w/ synergy");
 
     // Star-level gated synergy (Crimson_3Set_Star2 requires all 3 cards >= level 2)
-    execSql(
+    executeSql(
         db,
         "UPDATE account_login_card SET level=2 WHERE account_id=1"
             + " AND card_id IN ('Card_DPS_1','Card_DPS_2','Card_DPS_3')");

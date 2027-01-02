@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】先查两条独立权威来源再更新脚本；不能只凭装备强弱改初始物品。
 package org.jfzr.data.dao;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -152,11 +153,6 @@ public final class ZenithStarterWeaponRegression {
     }
   }
 
-  private static void loadoutSql(org.jfzr.data.Database db, String text) throws SQLException {
-    try (var connection = db.open(); var statement = connection.createStatement()) {
-      statement.execute(text);
-    }
-  }
 
   private static void verifyPreparedLoadout(org.jfzr.data.Database db, EquipmentDao equipment)
       throws SQLException {
@@ -181,14 +177,14 @@ public final class ZenithStarterWeaponRegression {
     loadoutSchema(db);
     var equipment = new EquipmentDao(db);
     if (!trigger.isEmpty()) {
-      loadoutSql(db, "CREATE TRIGGER unavailable_write " + trigger);
+      executeSql(db, "CREATE TRIGGER unavailable_write " + trigger);
       boolean rejected = false;
       try {
         equipment.ensureDefaults(41, 2);
       } catch (IllegalStateException failure) {
         rejected = failure.getCause() instanceof SQLException;
       } finally {
-        loadoutSql(db, "DROP TRIGGER unavailable_write");
+        executeSql(db, "DROP TRIGGER unavailable_write");
       }
       require(rejected, "ordinary incomplete equipment write must be reported");
       require(count(db, "SELECT count(*) FROM character_equipment WHERE character_id=41") == 1

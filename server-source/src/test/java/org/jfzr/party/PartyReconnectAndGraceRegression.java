@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.Status;
@@ -275,13 +276,53 @@ public final class PartyReconnectAndGraceRegression {
         "onRunAborted fired once with ALL_MEMBERS_DISCONNECTED on leader reconcile");
   }
 
+  private static void testProfileReadDoesNotCrossReformedParty() {
+    SessionManager sessions = new SessionManager();
+    Session alice = makeSession(sessions, 1, 101, "Alice", "TownA");
+    AtomicInteger level = new AtomicInteger(14);
+    AtomicBoolean holdNext = new AtomicBoolean();
+    CompletableFuture<Void> entered = new CompletableFuture<>();
+    CompletableFuture<Void> release = new CompletableFuture<>();
+    try (var parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(), stage -> true,
+        (peer, packet) -> {}, session -> {
+          int atRead = level.get();
+          if (holdNext.compareAndSet(true, false)) {
+            entered.complete(null);
+            release.orTimeout(6, TimeUnit.SECONDS).join();
+          }
+          return new PartyModels.MemberProfile("Alice", 1, atRead, 100, 100, 50, 50, 0, 0, 0, 0, 0, false);
+        })) {
+      var first = parties.createParty(alice, "First", "TownA", 101, "TownA", 2, 4, "", false);
+      check(first.status() == Status.OK && first.party().members().getFirst().level() == 14, "initial party profile");
+      holdNext.set(true);
+      var pending = CompletableFuture.supplyAsync(() -> parties.getMyPartyInfo(alice.characterId()));
+      try {
+        entered.orTimeout(6, TimeUnit.SECONDS).join();
+        check(parties.disbandParty(alice).status() == Status.OK, "old party removed during lookup");
+        level.set(84);
+        var next = parties.createParty(alice, "Second", "TownA", 101, "TownA", 2, 4, "", false);
+        check(next.status() == Status.OK && next.party().members().getFirst().level() == 84, "replacement profile");
+        release.complete(null);
+        var read = pending.orTimeout(6, TimeUnit.SECONDS).join();
+        check(read.partySerial() == next.party().partySerial(), "returns the current party");
+        check(read.members().getFirst().level() == 84, "a stale profile cannot overwrite the reformed party");
+        check(parties.getPartyInfo(first.party().partySerial()) == null, "removed serial stays absent");
+      } finally {
+        release.complete(null);
+      }
+    } finally {
+      dropSession(sessions, alice);
+    }
+  }
+
   public static void main(String[] args) {
+    testProfileReadDoesNotCrossReformedParty();
     testOnlineReconnectSurvivesPastGracePeriod();
     testTryRejoinRefreshesActorSerialAndRejectsExpired();
     testUpstreamPacketAutoRejoinsActiveRun();
     testLastOnlineMemberLeaveDisbandsAllDisconnectedParty();
     testAllMembersDisconnectTriggersOnRunAbortedOutsideLock();
     testOfflineLeaderReconcileDisbandsAllDisconnectedParty();
-    System.out.println("PASS: PartyReconnectAndGraceRegression (all 6 cases)");
+    System.out.println("PASS: PartyReconnectAndGraceRegression (all 7 cases)");
   }
 }
