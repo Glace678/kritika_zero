@@ -54,6 +54,7 @@ public final class GuildBossEndToEndRegression {
       try (Database db = new Database(dbPath.toString())) {
         try {
           verifyCrossGuildWeeklyLockAndZeroContribution(db);
+          verifyCrossWeekStayInGuildAndSameWeekHopGuard(db);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);
         }
@@ -405,6 +406,118 @@ public final class GuildBossEndToEndRegression {
     dispatchNoReply(db, hopper, GuildExpeditionService.OP_REWARD_GUILD_BOSS, new byte[0]);
     check(gold(db, 101) == hopperGoldBefore + 40_000L,
         "hopper cannot re-claim stage 2 reward");
+  }
+
+  private static void verifyCrossWeekStayInGuildAndSameWeekHopGuard(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    exec(db, "INSERT INTO account(id,login) VALUES(7,'acc_loyal_a'),(8,'acc_master_c')");
+    exec(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold,dia) VALUES"
+        + "(107,7,0,'LoyalMasterA',1,70,0,5000000,10),"
+        + "(108,8,0,'GuildMasterC',1,70,0,5000000,10)");
+    exec(db, "INSERT INTO character_protocol_identity VALUES(107,10007),(108,10008)");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) VALUES"
+        + "(780,'LoyalAegis',107,10,30,0),"
+        + "(781,'NextWeekHopB',108,10,30,0)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(107,780,'MASTER',1000),(108,781,'MASTER',1000)");
+
+    Session loyal = session(107, "acc_loyal_a");
+    Session masterB = session(108, "acc_master_c");
+    long week1Ms = 1_767_614_400_000L; // 2026-01-05T12:00:00Z
+    long week2Ms = week1Ms + 7L * 24L * 3600L * 1000L; // 2026-01-12T12:00:00Z
+    String week1Key = GuildExpeditionService.siegeCycleKey(week1Ms);
+    String week2Key = GuildExpeditionService.siegeCycleKey(week2Ms);
+    check(!week1Key.equals(week2Key), "week1 and week2 must have distinct siegeCycleKey");
+
+    // Week 1 in Guild A (780): clear and claim stages 1..5
+    for (int stage = 1; stage <= 5; stage++) {
+      var spec = GuildExpeditionService.bossStageSpec(stage);
+      Map<String, Object> summonOv = callGuildBossAt(dao, 107, loyal,
+          GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new PacketWriter().u32(stage).toByteArray(),
+          week1Ms + stage * 1000L);
+      check(((Number) summonOv.get("Result")).intValue() == 0, "week1 summon stage " + stage);
+      var kill = GuildExpeditionService.recordGuildBossBattleResult(
+          dao, 780, 107, spec.maxHp(), week1Ms + stage * 1000L + 500L);
+      check(kill.defeated(), "week1 kill stage " + stage);
+      long goldBefore = gold(db, 107);
+      Map<String, Object> claimOv = callGuildBossAt(dao, 107, loyal,
+          GuildExpeditionService.OP_REWARD_GUILD_BOSS, new PacketWriter().u32(stage).toByteArray(),
+          week1Ms + stage * 1000L + 800L);
+      check(((Number) claimOv.get("Result")).intValue() == 0, "week1 claim stage " + stage);
+      check(gold(db, 107) == goldBefore + spec.rewardGold(), "week1 reward gold stage " + stage);
+    }
+    check(queryLong(db, "SELECT max_rewarded_level FROM guild_boss_character_weekly_reward "
+        + "WHERE character_id=107 AND week_key='" + week1Key + "'") == 5L,
+        "week1 weekly table max_rewarded_level == 5");
+    check(queryLong(db, "SELECT rewarded_level FROM guild_boss_member_progress "
+        + "WHERE guild_id=780 AND character_id=107") == 5L,
+        "week1 member progress mirrored rewarded_level == 5");
+
+    // Week 2 staying in Guild A (780): summon & kill stage 1
+    Map<String, Object> w2Summon = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new PacketWriter().u32(1).toByteArray(), week2Ms);
+    check(((Number) w2Summon.get("Result")).intValue() == 0, "week2 stay-in-guild summon stage 1");
+    var w2Kill = GuildExpeditionService.recordGuildBossBattleResult(
+        dao, 780, 107, 1_000_000L, week2Ms + 500L);
+    check(w2Kill.defeated(), "week2 stay-in-guild kill stage 1");
+
+    // Query reward info in Week 2 -> RewardedLevel must be 0
+    Map<String, Object> w2InfoBefore = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_GET_GUILD_BOSS_REWARD_INFO, new byte[0], week2Ms + 800L);
+    check(Long.valueOf(0L).equals(w2InfoBefore.get("RewardedLevel")),
+        "week2 stay-in-guild RewardedLevel == 0 before claim");
+
+    // Claim Stage 1 in Week 2 -> Result=0, gold +20,000, RewardedLevel=1
+    long w2GoldBefore = gold(db, 107);
+    Map<String, Object> w2Claim1 = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_REWARD_GUILD_BOSS, new PacketWriter().u32(1).toByteArray(),
+        week2Ms + 900L);
+    check(((Number) w2Claim1.get("Result")).intValue() == 0, "week2 stay-in-guild claim stage 1 succeeds");
+    check(Long.valueOf(1L).equals(w2Claim1.get("RewardedLevel")), "week2 claim returns RewardedLevel=1");
+    check(gold(db, 107) == w2GoldBefore + 20_000L, "week2 stage 1 reward credits exactly 20,000 gold");
+    Map<String, Object> w2InfoAfter = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_GET_GUILD_BOSS_REWARD_INFO, new byte[0], week2Ms + 1000L);
+    check(Long.valueOf(1L).equals(w2InfoAfter.get("RewardedLevel")),
+        "week2 RewardedLevel updated to 1 after claim");
+    check(queryLong(db, "SELECT rewarded_level FROM guild_boss_member_progress "
+        + "WHERE guild_id=780 AND character_id=107") == 1L,
+        "week2 member progress mirror updated to 1");
+
+    // Duplicate Stage 1 claim in Week 2 is idempotently rejected
+    Map<String, Object> w2DupClaim = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_REWARD_GUILD_BOSS, new PacketWriter().u32(1).toByteArray(),
+        week2Ms + 1100L);
+    check(((Number) w2DupClaim.get("Result")).intValue() == 1, "week2 duplicate stage 1 claim rejected");
+    check(gold(db, 107) == w2GoldBefore + 20_000L, "week2 duplicate claim does not grant gold");
+
+    // Same-week hop to Guild B (781) and kill Stage 1 -> still cannot re-claim Stage 1
+    exec(db, "UPDATE guild_member SET guild_id=781, grade='NORMAL' WHERE character_id=107");
+    Map<String, Object> bSummon = callGuildBossAt(dao, 108, masterB,
+        GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new PacketWriter().u32(1).toByteArray(),
+        week2Ms + 1200L);
+    check(((Number) bSummon.get("Result")).intValue() == 0, "week2 guild B summon stage 1");
+    var bKill = GuildExpeditionService.recordGuildBossBattleResult(
+        dao, 781, 107, 1_000_000L, week2Ms + 1300L);
+    check(bKill.defeated(), "week2 guild B kill stage 1");
+    Map<String, Object> bInfo = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_GET_GUILD_BOSS_REWARD_INFO, new byte[0], week2Ms + 1400L);
+    check(Long.valueOf(1L).equals(bInfo.get("RewardedLevel")),
+        "week2 hopper sees RewardedLevel == 1 in Guild B");
+    Map<String, Object> bClaim1 = callGuildBossAt(dao, 107, loyal,
+        GuildExpeditionService.OP_REWARD_GUILD_BOSS, new PacketWriter().u32(1).toByteArray(),
+        week2Ms + 1500L);
+    check(((Number) bClaim1.get("Result")).intValue() == 1,
+        "week2 hopper cannot re-claim stage 1 in Guild B");
+    check(gold(db, 107) == w2GoldBefore + 20_000L,
+        "week2 hopper gold unchanged after rejected Guild B stage 1 claim");
+  }
+
+  private static Map<String, Object> callGuildBossAt(
+      P12WaveStateDao dao, int characterId, Session session, int opcode, byte[] body, long nowMs) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    GuildExpeditionService.handleGuildBossPacket(
+        dao, characterId, session, new Packet(opcode, body), nowMs, overrides);
+    return overrides;
   }
 
   private record DecodedBossInfos(
