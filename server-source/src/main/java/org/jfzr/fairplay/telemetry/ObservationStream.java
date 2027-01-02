@@ -67,6 +67,7 @@ public final class ObservationStream {
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
     } else {
       droppedFrames++;
+      monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
     }
     return update;
   }
