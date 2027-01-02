@@ -345,3 +345,124 @@ def test_sandbox_tempdir_isolation_and_cleanup(tmp_path: Path) -> None:
             pass
     assert seed_db.read_bytes() == before_bytes
     assert srv.tmp_ctx is not None and not Path(srv.tmp_ctx.name).exists()
+
+
+def test_update_golden_syncs_jsonl_s2c_payload_and_passes_readonly_recheck(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """合法 S2C 载荷变更后执行 --update-golden 应原子同步 .jsonl 与 .golden.json，且紧接着只读校验 PASS 且无 *.tmp 残留。"""
+    local_fixture = tmp_path / "l107_mutated.jsonl"
+    local_manifest = tmp_path / "l107_mutated.golden.json"
+    shutil.copy2(FIXTURE_PATH, local_fixture)
+    shutil.copy2(MANIFEST_PATH, local_manifest)
+
+    enc_table, dec_table = runner.load_sboxes()
+    opcodes = runner.load_opcode_names()
+    frames = runner.load_fixture(local_fixture, opcodes, dec_table)
+    expected_s2c = [f for f in frames if f.direction == "S2C"]
+
+    # 模拟服务端发生合法 S2C 载荷变更（修改第 1 帧 WorldInfo 载荷末字节）
+    actual_s2c = [
+        runner.SessionFrame(
+            index=f.index,
+            role=f.role,
+            direction=f.direction,
+            opcode=f.opcode,
+            body=(bytes([*f.body[:-1], f.body[-1] ^ 0xFF]) if idx == 0 else f.body),
+            stream_hash=f.stream_hash,
+            opcode_name=f.opcode_name,
+            mask_ranges=list(f.mask_ranges),
+        )
+        for idx, f in enumerate(expected_s2c)
+    ]
+
+    ok, report = runner.verify_or_update_golden(local_fixture, expected_s2c, actual_s2c, opcodes, update_golden=True)
+    assert ok is True
+    assert report["status"] == "UPDATED"
+    assert not list(tmp_path.glob("*.tmp"))
+    assert not (tmp_path / "l107_mutated.golden.golden.json.tmp").exists()
+
+    # 紧接着以只读模式重跑 CLI 校验必须 rc=0, status="PASS"
+    rc = runner.run_cli(["--fixture", str(local_fixture), "--mock-server"])
+    readonly_report = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert readonly_report["status"] == "PASS"
+    assert readonly_report["session_sha256"] == report["session_sha256"]
+
+    # 二进制 PCAP 发生 S2C 变更时 --update-golden 必须明确拒绝而非只写清单
+    pcap_path = tmp_path / "readonly_capture.pcap"
+    pcap_path.write_bytes(b"\x00" * 24)
+    pcap_ok, pcap_report = runner.verify_or_update_golden(pcap_path, expected_s2c, actual_s2c, opcodes, update_golden=True)
+    assert pcap_ok is False
+    assert pcap_report["status"] == "FAIL"
+    assert pcap_report["reason"] == "pcap_fixture_not_updatable_in_place"
+
+
+def _send_via_wire_peer(frame: runner.SessionFrame, body: bytes) -> tuple[int, int, bytes]:
+    import socket as _socket
+
+    cli_sock, srv_sock = _socket.socketpair()
+    try:
+        peer = object.__new__(runner.WirePeer)
+        peer.sock = cli_sock
+        peer.enc = None
+        peer.dec = None
+        peer.seq = 1
+        peer.send_frame(frame.opcode, body, frame.stream_hash, recompute_trailer=frame.has_trailer)
+        raw = srv_sock.recv(4096)
+    finally:
+        cli_sock.close()
+        srv_sock.close()
+    size, shash, op = struct.unpack_from("<HHH", raw, 0)
+    assert size == len(raw)
+    return shash, op, raw[runner.HEADER_LEN :]
+
+
+def test_patch_switch_channel_strips_stale_crc_and_emits_single_3byte_trailer() -> None:
+    """含坏 CRC 尾标或无尾标的 0xB685 经回填与 send_frame 重签后，尾标字节数严格符合契约。"""
+    base_payload = runner.wstr("local-game") + runner.wstr("tester01") + runner.wstr("old-session-key")
+    handoff = ("local-game", "tester01", "fresh-session-key-001")
+    expected_pure = runner.wstr("local-game") + runner.wstr("tester01") + runner.wstr("fresh-session-key-001")
+
+    # 1. 含坏 CRC 旧 3 字节尾标 -> 剥离旧尾标并仅追加 1 组 3 字节合法尾标
+    stale_frame = runner.SessionFrame(10, "game", "C2S", runner.OP_SWITCH_CHANNEL, base_payload + b"\x01\xde\xad", runner.HASH_NETSTREAM, has_trailer=True)
+    assert not runner.has_valid_trailer(stale_frame.opcode, stale_frame.body, stale_frame.stream_hash)
+    patched = runner._patch_switch_channel_body(stale_frame, handoff)
+    assert patched == expected_pure
+    shash, op, wire_body = _send_via_wire_peer(stale_frame, patched)
+    assert shash == runner.HASH_NETSTREAM and op == runner.OP_SWITCH_CHANNEL
+    assert len(wire_body) - len(expected_pure) == 3
+    assert runner.has_valid_trailer(op, wire_body, shash)
+
+    # 2. 无尾标输入：has_trailer=False 不附加尾标；has_trailer=True 附加 1 组 3 字节尾标
+    plain_no_tr = runner.SessionFrame(11, "game", "C2S", runner.OP_SWITCH_CHANNEL, base_payload, runner.HASH_NETSTREAM, has_trailer=False)
+    _, _, wire_no_tr = _send_via_wire_peer(plain_no_tr, runner._patch_switch_channel_body(plain_no_tr, handoff))
+    assert wire_no_tr == expected_pure
+
+    plain_with_tr = runner.SessionFrame(12, "game", "C2S", runner.OP_SWITCH_CHANNEL, base_payload, runner.HASH_NETSTREAM, has_trailer=True)
+    shash2, op2, wire_with_tr = _send_via_wire_peer(plain_with_tr, runner._patch_switch_channel_body(plain_with_tr, handoff))
+    assert len(wire_with_tr) - len(expected_pure) == 3 and runner.has_valid_trailer(op2, wire_with_tr, shash2)
+
+    # 3. 畸形尾部长度（非 0/3 字节）必须直接抛 ValueError 拒绝发送
+    malformed = runner.SessionFrame(13, "game", "C2S", runner.OP_SWITCH_CHANNEL, base_payload + b"\x01\x02", runner.HASH_NETSTREAM, has_trailer=True)
+    with pytest.raises(ValueError, match="trailing bytes"):
+        runner._patch_switch_channel_body(malformed, handoff)
+
+
+def test_sandbox_jvm_server_rate_limit_props_complete() -> None:
+    """SandboxJvmServer 必须包含全部 10 项 InboundRateLimiter 放宽属性。"""
+    props = set(runner.SANDBOX_RATE_LIMIT_PROPS)
+    expected = {
+        "-Djfzr.net.maxPps.worldstatus=10000",
+        "-Djfzr.net.maxPps.gateway=10000",
+        "-Djfzr.net.maxPps.game=10000",
+        "-Djfzr.net.maxBurst100ms.worldstatus=10000",
+        "-Djfzr.net.maxBurst100ms.gateway=10000",
+        "-Djfzr.net.maxBurst100ms.game=10000",
+        f"-Djfzr.net.maxBps={64 * 1024 * 1024}",
+        f"-Djfzr.net.maxBps.unauth={64 * 1024 * 1024}",
+        "-Djfzr.net.maxFramesPerRead=4096",
+        f"-Djfzr.net.maxAccBytes={2 * 1024 * 1024}",
+    }
+    assert expected.issubset(props)
+

@@ -439,7 +439,37 @@ def test_sandbox_launcher_flags_and_sqlite_isolation(tmp_path: Path) -> None:
         "-Djfzr.net.maxPps.worldstatus=10000",
         "-Djfzr.net.maxPps.gateway=10000",
         "-Djfzr.net.maxPps.game=10000",
+        "-Djfzr.net.maxBurst100ms.worldstatus=10000",
+        "-Djfzr.net.maxBurst100ms.gateway=10000",
+        "-Djfzr.net.maxBurst100ms.game=10000",
+        f"-Djfzr.net.maxBps={64 * 1024 * 1024}",
+        f"-Djfzr.net.maxBps.unauth={64 * 1024 * 1024}",
         "-Djfzr.net.maxFramesPerRead=4096",
+        f"-Djfzr.net.maxAccBytes={2 * 1024 * 1024}",
     )
     for flag in expected_flags:
         assert flag in joined
+
+
+def test_sandbox_launcher_early_exit_closes_console_fp(tmp_path: Path) -> None:
+    """子进程早退抛 RuntimeError 后必须立即关闭 _console_fp 避免句柄泄漏。"""
+    seed_db = tmp_path / "seed.db"
+    _create_seed_db(seed_db)
+    fake_jar = tmp_path / "broken.jar"
+    fake_jar.write_bytes(b"not-a-valid-jar")
+    fail_bin = tmp_path / "fail_java.sh"
+    fail_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fail_bin.chmod(0o755)
+    cfg = SandboxConfig(
+        jar_path=fake_jar,
+        seed_db_path=seed_db,
+        work_dir=tmp_path / "sandbox_early_exit",
+        java_bin=str(fail_bin),
+        ready_timeout_sec=5.0,
+    )
+    server = SandboxServer(cfg)
+    with pytest.raises(RuntimeError, match="exited early"):
+        server.start()
+    assert server._console_fp is None
+    assert server.proc is not None and server.proc.poll() == 1
+

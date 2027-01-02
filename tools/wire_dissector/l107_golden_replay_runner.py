@@ -644,12 +644,14 @@ def _parse_allow_switch_channel(body: bytes) -> tuple[str, str, str]:
 
 
 def _patch_switch_channel_body(frame: SessionFrame, handoff: tuple[str, str, str]) -> bytes:
-    payload = frame.body[:-3] if frame.has_trailer and has_valid_trailer(frame.opcode, frame.body, frame.stream_hash) else frame.body
-    old_ch, off = read_wstr(payload, 0)
-    old_acct, off = read_wstr(payload, off)
-    _, tail_off = read_wstr(payload, off)
+    old_ch, off = read_wstr(frame.body, 0)
+    old_acct, off = read_wstr(frame.body, off)
+    _, tail_off = read_wstr(frame.body, off)
+    tail = frame.body[tail_off:]
+    if len(tail) not in (0, 3):
+        raise ValueError(f"Invalid 0xB685 SwitchChannel trailing bytes: expected 0 or 3, got {len(tail)}")
     channel, account, transfer_key = handoff
-    return wstr(channel or old_ch) + wstr(account or old_acct) + wstr(transfer_key) + payload[tail_off:]
+    return wstr(channel or old_ch) + wstr(account or old_acct) + wstr(transfer_key)
 
 
 def replay_session(
@@ -825,6 +827,20 @@ def _recv_exact_sock(sock: socket.socket, size: int) -> bytes:
     return bytes(out)
 
 
+SANDBOX_RATE_LIMIT_PROPS = (
+    "-Djfzr.net.maxPps.worldstatus=10000",
+    "-Djfzr.net.maxPps.gateway=10000",
+    "-Djfzr.net.maxPps.game=10000",
+    "-Djfzr.net.maxBurst100ms.worldstatus=10000",
+    "-Djfzr.net.maxBurst100ms.gateway=10000",
+    "-Djfzr.net.maxBurst100ms.game=10000",
+    f"-Djfzr.net.maxBps={64 * 1024 * 1024}",
+    f"-Djfzr.net.maxBps.unauth={64 * 1024 * 1024}",
+    "-Djfzr.net.maxFramesPerRead=4096",
+    f"-Djfzr.net.maxAccBytes={2 * 1024 * 1024}",
+)
+
+
 class SandboxJvmServer:
     """Isolated temporary-directory SQLite sandbox JVM launcher (zero production DB pollution)."""
 
@@ -858,6 +874,7 @@ class SandboxJvmServer:
                 [
                     "java", "-Xms64m", "-Xmx512m", "-Dfile.encoding=UTF-8", "--enable-native-access=ALL-UNNAMED",
                     f"-Djfzr.config={cfg_path}", f"-Djfzr.log.dir={logs_dir}", f"-Djfzr.control.file={self.ctrl_path}",
+                    *SANDBOX_RATE_LIMIT_PROPS,
                     "-cp", cp, "org.jfzr.Bootstrap",
                 ],
                 cwd=work,
@@ -905,6 +922,7 @@ class SandboxJvmServer:
         finally:
             if self._log_stream is not None:
                 self._log_stream.close()
+                self._log_stream = None
             if self.tmp_ctx is not None:
                 self.tmp_ctx.cleanup()
 
@@ -938,6 +956,46 @@ def golden_manifest_path(fixture_path: Path) -> Path:
     return fixture_path.with_suffix(".golden.json")
 
 
+def _atomic_write_text(target: Path, content: str) -> None:
+    tmp_file = target.with_name(target.name + ".tmp")
+    try:
+        tmp_file.write_text(content, encoding="utf-8")
+        os.replace(tmp_file, target)
+    except BaseException:
+        if tmp_file.exists():
+            tmp_file.unlink()
+        raise
+
+
+def _sync_jsonl_s2c_payloads(fixture_path: Path, actual_s2c: list[SessionFrame]) -> None:
+    updated_lines: list[str] = []
+    s2c_idx = 0
+    for raw_line in fixture_path.read_text(encoding="utf-8").splitlines():
+        text = raw_line.strip()
+        if not text or text.startswith("#"):
+            updated_lines.append(raw_line)
+            continue
+        row = json.loads(text)
+        if str(row.get("direction", "")).upper() != "S2C":
+            updated_lines.append(raw_line)
+            continue
+        if s2c_idx >= len(actual_s2c):
+            raise ValueError(f"S2C frame count mismatch while syncing {fixture_path}")
+        act = actual_s2c[s2c_idx]
+        s2c_idx += 1
+        if "raw_hex" in row or "frame_hex" in row:
+            key = "raw_hex" if "raw_hex" in row else "frame_hex"
+            hdr = struct.pack("<HHH", HEADER_LEN + len(act.body), act.stream_hash, act.opcode)
+            row[key] = (hdr + act.body).hex()
+        else:
+            row["body_hex"] = act.body.hex()
+            row.pop("payload_hex", None)
+        updated_lines.append(json.dumps(row, ensure_ascii=False))
+    if s2c_idx != len(actual_s2c):
+        raise ValueError(f"S2C frame count mismatch while syncing {fixture_path}: updated={s2c_idx} actual={len(actual_s2c)}")
+    _atomic_write_text(fixture_path, "\n".join(updated_lines) + "\n")
+
+
 def verify_or_update_golden(
     fixture_path: Path,
     expected_s2c: list[SessionFrame],
@@ -952,9 +1010,15 @@ def verify_or_update_golden(
         structural_errors = [m for m in mismatches if m.reason not in ("payload_bit_mismatch", "length_mismatch")]
         if structural_errors:
             return False, {"status": "FAIL", "reason": "structural_integrity_failed", "mismatches": [m.__dict__ for m in structural_errors]}
-        tmp_file = manifest_path.with_suffix(".golden.json.tmp")
-        tmp_file.write_text(json.dumps(actual_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp_file, manifest_path)
+        if fixture_path.suffix.lower() in (".pcap", ".pcapng", ".cap") and mismatches:
+            return False, {
+                "status": "FAIL",
+                "reason": "pcap_fixture_not_updatable_in_place",
+                "mismatches": [m.__dict__ for m in mismatches],
+            }
+        if mismatches:
+            _sync_jsonl_s2c_payloads(fixture_path, actual_s2c)
+        _atomic_write_text(manifest_path, json.dumps(actual_manifest, indent=2, ensure_ascii=False) + "\n")
         return True, {"status": "UPDATED", "manifest": str(manifest_path), "session_sha256": actual_manifest["session_sha256"]}
     if mismatches:
         return False, {"status": "FAIL", "mismatches": [m.__dict__ for m in mismatches], "session_sha256": actual_manifest["session_sha256"]}
