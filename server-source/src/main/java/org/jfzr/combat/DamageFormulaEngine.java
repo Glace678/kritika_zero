@@ -228,14 +228,15 @@ public final class DamageFormulaEngine {
   }
 
   private static double applyIceShield(Actor inputActor, double amount) {
-    long remain = (long) inputActor.get("IceShield_RemainArmor", 0);
-    if (Math.floor(amount) < 1) {
+    double floored = Math.floor(amount);
+    if (floored < 1) {
       return 1;
     }
+    long remain = (long) inputActor.get("IceShield_RemainArmor", 0);
     if (remain <= 0L) {
       return amount;
     }
-    if (remain >= Math.floor(amount) - 1) {
+    if (remain >= floored - 1) {
       return 1;
     }
     return amount - remain;
