@@ -1949,10 +1949,27 @@ public final class LoopG11CashShopClosureRegression {
               .get("Result")).intValue() == 0
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 96200L,
           "direct 0xE2C7 player slot debits 1500");
-      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0])
-              .get("Result")).intValue() == 0
+      long beforeDirectVipBoostMs = System.currentTimeMillis();
+      Map<String, Object> directVipBoost1 =
+          dispatch(db, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
+      check(((Number) directVipBoost1.get("Result")).intValue() == 0
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 95750L,
           "direct 0x4977 VIP boost debits 450");
+      long directVipDayMs = 86_400_000L;
+      long directVipEntExp1 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement"
+              + " WHERE character_id=201 AND product_key='entitlement_4977'");
+      long directVipQuotaExp1 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='vip_boost'");
+      long directVipDelta1 = directVipEntExp1 - beforeDirectVipBoostMs;
+      check(directVipDelta1 > (29L * directVipDayMs / 10L)
+              && directVipDelta1 < 4L * directVipDayMs
+              && directVipEntExp1 == directVipQuotaExp1,
+          "direct 0x4977 empty body grants 3d instead of 30d (deltaMs=" + directVipDelta1 + ")");
+      check(((Number) directVipBoost1.get("BoostExpiredTime")).longValue()
+              == expectedAppleMicros(directVipEntExp1),
+          "direct 0x4977 empty body BoostExpiredTime matches 3d expires_at");
       dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BANK_EXPAND, new byte[0]);
       check(P12EconomyService.loadCashShopQuotaUsed(dao, 201, "bank_expand") == 1
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 95550L,
@@ -2005,6 +2022,135 @@ public final class LoopG11CashShopClosureRegression {
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
               new PacketWriter().u32(104100301).toByteArray()).get("Result")).intValue() == 0,
           "0x0353 recognizes official direct oid 104100301");
+
+      // 直购目录 0x4977 显式 oidProduct=0 续费叠加应累计扣 900 且总增量约 6 天（绝非 60 天）
+      long cashBeforeVipBoost2 = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      Map<String, Object> directVipBoost2 = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST,
+          new PacketWriter().u32(0).toByteArray());
+      check(((Number) directVipBoost2.get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeVipBoost2 - 450L,
+          "direct 0x4977 oid=0 #2 debits 450 (cumulative 900)");
+      long directVipEntExp2 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement"
+              + " WHERE character_id=201 AND product_key='entitlement_4977'");
+      long directVipQuotaExp2 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='vip_boost'");
+      long directVipTotalDelta2 = directVipEntExp2 - beforeDirectVipBoostMs;
+      check(directVipTotalDelta2 > (58L * directVipDayMs / 10L)
+              && directVipTotalDelta2 < 7L * directVipDayMs
+              && directVipEntExp2 == directVipQuotaExp2,
+          "direct 0x4977 oid=0 #2 stacks total delta to ~6d instead of 60d (deltaMs=" + directVipTotalDelta2 + ")");
+      check(((Number) directVipBoost2.get("BoostExpiredTime")).longValue()
+              == expectedAppleMicros(directVipEntExp2),
+          "direct 0x4977 oid=0 #2 BoostExpiredTime matches 6d expires_at");
+
+      // 直购目录 0x4977 显式 104100402（7 天关联档位）仍精准增加 7 天，不受父行 stockOid=104100401 影响
+      Map<String, Object> directVipBoost7d = dispatch(db, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST,
+          new PacketWriter().u32(104100402).toByteArray());
+      check(((Number) directVipBoost7d.get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeVipBoost2 - 1500L,
+          "direct 0x4977 explicit 104100402 debits 1050");
+      long directVipEntExp3 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement"
+              + " WHERE character_id=201 AND product_key='entitlement_4977'");
+      long directVipQuotaExp3 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='vip_boost'");
+      long directVipDelta7d = directVipEntExp3 - directVipEntExp2;
+      check(directVipDelta7d >= 7L * directVipDayMs - 5_000L
+              && directVipDelta7d <= 7L * directVipDayMs + 5_000L
+              && directVipEntExp3 == directVipQuotaExp3,
+          "direct 0x4977 explicit 104100402 extends by exact 7d (deltaMs=" + directVipDelta7d + ")");
+      check(((Number) directVipBoost7d.get("BoostExpiredTime")).longValue()
+              == expectedAppleMicros(directVipEntExp3),
+          "direct 0x4977 explicit 104100402 BoostExpiredTime matches stacked expires_at");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyDirectVipBoostZeroOidDurationClosure(Path dir) throws Exception {
+    Path dbPath = dir.resolve("direct_vip_boost_oid0.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+          + " vip_step INTEGER NOT NULL DEFAULT 0, membership_expire TEXT DEFAULT '',"
+          + " noble_ticket_expire TEXT DEFAULT '')");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+      exec(db, "INSERT INTO account VALUES(1,'DirectVipUser',10000,0)");
+      exec(db, "INSERT INTO game_character VALUES(201,1,'DirectVipUser',1,0,0,NULL,'now')");
+      seedOfficialDirectCatalog(db);
+
+      Session user = makeSession(201, 1L, "DirectVipUser");
+      long dayMs = 86_400_000L;
+      long beforeMs = System.currentTimeMillis();
+
+      // 1. 直购目录下 0x4977 空包体扣 450 点券，严格授予 3 天（绝非 30 天）
+      Map<String, Object> buyEmpty =
+          dispatch(db, user, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
+      check(((Number) buyEmpty.get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 9550L,
+          "direct 0x4977 empty body debits 450");
+      long entExp1 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement"
+              + " WHERE character_id=201 AND product_key='entitlement_4977'");
+      long quotaExp1 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='vip_boost'");
+      long delta1 = entExp1 - beforeMs;
+      check(delta1 > (29L * dayMs / 10L) && delta1 < 4L * dayMs && entExp1 == quotaExp1,
+          "direct 0x4977 empty body grants ~3d (deltaMs=" + delta1 + ")");
+      check(((Number) buyEmpty.get("BoostExpiredTime")).longValue() == expectedAppleMicros(entExp1),
+          "direct 0x4977 empty body BoostExpiredTime matches 3d expires_at");
+
+      // 2. 显式 oidProduct=0 续费叠加累计扣 900 点券，总增量约 6 天（绝非 60 天）
+      Map<String, Object> buyZero = dispatch(db, user, P12EconomyService.OP_CASHSHOP_VIP_BOOST,
+          new PacketWriter().u32(0).toByteArray());
+      check(((Number) buyZero.get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 9100L,
+          "direct 0x4977 oid=0 #2 debits 450 (cumulative 900)");
+      long entExp2 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement"
+              + " WHERE character_id=201 AND product_key='entitlement_4977'");
+      long quotaExp2 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='vip_boost'");
+      long totalDelta2 = entExp2 - beforeMs;
+      check(totalDelta2 > (58L * dayMs / 10L) && totalDelta2 < 7L * dayMs && entExp2 == quotaExp2,
+          "direct 0x4977 oid=0 #2 stacks total delta to ~6d (deltaMs=" + totalDelta2 + ")");
+      check(((Number) buyZero.get("BoostExpiredTime")).longValue() == expectedAppleMicros(entExp2),
+          "direct 0x4977 oid=0 #2 BoostExpiredTime matches 6d expires_at");
+
+      // 3. 显式 104100402（7 天关联档位）精准增加 7 天，不受父行 stockOid=104100401 影响
+      Map<String, Object> buy7d = dispatch(db, user, P12EconomyService.OP_CASHSHOP_VIP_BOOST,
+          new PacketWriter().u32(104100402).toByteArray());
+      check(((Number) buy7d.get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 8050L,
+          "direct 0x4977 explicit 104100402 debits 1050");
+      long entExp3 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement"
+              + " WHERE character_id=201 AND product_key='entitlement_4977'");
+      long quotaExp3 = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_quota"
+              + " WHERE character_id=201 AND quota_key='vip_boost'");
+      long delta7d = entExp3 - entExp2;
+      check(delta7d >= 7L * dayMs - 5_000L && delta7d <= 7L * dayMs + 5_000L && entExp3 == quotaExp3,
+          "direct 0x4977 explicit 104100402 extends by exact 7d (deltaMs=" + delta7d + ")");
+      check(((Number) buy7d.get("BoostExpiredTime")).longValue() == expectedAppleMicros(entExp3),
+          "direct 0x4977 explicit 104100402 BoostExpiredTime matches stacked expires_at");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
@@ -2971,6 +3117,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyIntrusionShopTieredPricingQuotaAndShelf(dir);
       verifyContractExtendAndVipStepUp(db);
       verifyDirectCatalogClosure(dir);
+      verifyDirectVipBoostZeroOidDurationClosure(dir);
       verifyStockDiscountAndWindowGuards(dir);
       verifyGachaResetCatalogGuardStockAndLedger(dir);
       verifyDirectOfferUnifiedFailClosedGuards(dir);
