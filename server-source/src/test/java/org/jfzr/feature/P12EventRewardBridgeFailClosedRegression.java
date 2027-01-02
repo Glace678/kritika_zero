@@ -201,12 +201,16 @@ public final class P12EventRewardBridgeFailClosedRegression {
       verifyOnTimeRejected(ontime, dao, P12OnTimeAndPeriodEventService.OP_END_KEEP_CONNECTION_EVENT, "evt_keep", scenario + " 0xD55C");
 
       // 6 & 7: 0x1B0B and 0x6326
+      Session parkingSession = makeSession(CHAR_ACTOR, 401, "FailActor");
+      parkingSession.setVillageEnteredAtMillisForTesting(
+          NOW_MS - P12SocialActivityEventService.MIN_PARKING_VILLAGE_STAY_MINUTES * 60_000L);
       assertThrowsRejection(
           scenario + " 0x1B0B",
           () ->
               P12SocialActivityEventService.handleParkingVillage(
                   dao,
                   CHAR_ACTOR,
+                  parkingSession,
                   new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, EMPTY),
                   new LinkedHashMap<>(),
                   NOW_MS));

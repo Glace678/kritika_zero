@@ -115,6 +115,10 @@ public final class Session {
   public void enter151Pending(boolean inputEnter151Pending) { village.enter151Pending(inputEnter151Pending); }
   public boolean villageEntry() { return village.villageEntry(); }
   public void villageEntry(boolean inputVillageEntry) { village.villageEntry(inputVillageEntry); }
+  public long villageEnteredAtMillis() { return village.villageEnteredAtMillis(); }
+  public void setVillageEnteredAtMillisForTesting(long enteredAtMillis) {
+    village.setVillageEnteredAtMillisForTesting(enteredAtMillis);
+  }
   public boolean villageASent() { return village.villageASent(); }
   public void villageASent(boolean inputVillageASent) { village.villageASent(inputVillageASent); }
   public boolean villageCSent() { return village.villageCSent(); }
