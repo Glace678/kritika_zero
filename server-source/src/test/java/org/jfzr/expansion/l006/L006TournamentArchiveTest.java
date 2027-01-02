@@ -31,20 +31,24 @@ public final class L006TournamentArchiveTest {
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("l006-tourn-archive-test-");
     Path dbPath = dir.resolve("l006_tourn.db");
-    try (Database db = new Database(dbPath.toString())) {
+    Path fallbackDbPath = dir.resolve("l006_tourn_window_fallback.db");
+    try (Database db = new Database(dbPath.toString());
+        Database fallbackDb = new Database(fallbackDbPath.toString())) {
       testEmptyDbReadOnly(db);
       testMultiRoundFreezeAndImmutability(db);
       testRenameDisconnectAndLiveTableTraceability(db);
       testHallOfFameCrossSeasonWindow(db);
       testWireCodecByteExactParity(db);
       testInputAndWireValidation(db);
+      testExpiredLatestChampionDoesNotResurrectOlder(fallbackDb);
+      testChampionLowerBoundBeforeCrownedAt(fallbackDb);
+      testCrossSeasonLatestFinalSnapshotFallback(fallbackDb);
     } finally {
-      Files.deleteIfExists(dbPath);
-      Files.deleteIfExists(Path.of(dbPath + "-wal"));
-      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      deleteDbFiles(dbPath);
+      deleteDbFiles(fallbackDbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L006TournamentArchiveTest (all 6 suites passed)");
+    System.out.println("PASS: L006TournamentArchiveTest (all 9 suites passed)");
   }
 
   private static void testEmptyDbReadOnly(Database db) throws Exception {
@@ -266,6 +270,95 @@ public final class L006TournamentArchiveTest {
     expectThrows(() -> L006TournamentWireCodec.decodeTournamentWinner(trailing), "trailing 0x9758 byte");
     byte[] unterminated = new PacketWriter().u16(1).u16(0x0041).toByteArray();
     expectThrows(() -> L006TournamentWireCodec.decodeTournamentWinner(unterminated), "unterminated wstring");
+  }
+
+  private static void testExpiredLatestChampionDoesNotResurrectOlder(Database db) {
+    long dayMs = 86_400_000L;
+    long s1Crowned = 10_000_000L;
+    long s1DisplayUntil = s1Crowned + 30L * dayMs;
+    long s2Crowned = s1Crowned + 5L * dayMs;
+    long s2DisplayUntil = s2Crowned + 14L * dayMs;
+
+    check(L006TournamentArchiveService.archiveSeasonChampion(
+        db, 1, 3001L, "S1LongWindowChamp", 3, 1, s1Crowned, s1DisplayUntil), "archive S1 long window");
+    check(L006TournamentArchiveService.archiveSeasonChampion(
+        db, 2, 3002L, "S2ShortWindowChamp", 3, 2, s2Crowned, s2DisplayUntil), "archive S2 short window");
+
+    Optional<HallOfFameEntry> activeS2 =
+        L006TournamentArchiveService.queryDisplayChampion(db, 2, s2DisplayUntil);
+    check(activeS2.isPresent() && activeS2.get().seasonId() == 2
+        && "S2ShortWindowChamp".equals(activeS2.get().winnerNameFrozen()),
+        "S2 champion active at exact display_until");
+
+    long afterS2ExpiredBeforeS1Ends = s2DisplayUntil + 1L;
+    check(afterS2ExpiredBeforeS1Ends < s1DisplayUntil, "S1 window still open when S2 expires");
+    Optional<HallOfFameEntry> expiredS2 =
+        L006TournamentArchiveService.queryDisplayChampion(db, 2, afterS2ExpiredBeforeS1Ends);
+    check(expiredS2.isEmpty(), "expired S2 must return empty and never resurrect S1 champion");
+
+    Packet expiredWinner = L006TournamentArchiveService.buildWinnerPacket(db, 2, afterS2ExpiredBeforeS1Ends);
+    check("".equals(L006TournamentWireCodec.decodeTournamentWinner(expiredWinner.body())),
+        "0x9758 returns empty string once latest season champion expires");
+    Map<String, Object> winnerOverrides = new LinkedHashMap<>();
+    L006TournamentArchiveService.populateWinnerOverrides(
+        db, 2, afterS2ExpiredBeforeS1Ends, winnerOverrides);
+    check("".equals(winnerOverrides.get("WinnerPlayerId"))
+        && Long.valueOf(0L).equals(winnerOverrides.get("TotalCount")),
+        "winner overrides cleared when latest season champion expires");
+  }
+
+  private static void testChampionLowerBoundBeforeCrownedAt(Database db) {
+    long s3Crowned = 50_000_000_000L;
+    long s3DisplayUntil = s3Crowned + 14L * 86_400_000L;
+    check(L006TournamentArchiveService.archiveSeasonChampion(
+        db, 3, 3003L, "S3FutureChamp", 3, 0, s3Crowned, s3DisplayUntil), "archive S3 champion");
+
+    Optional<HallOfFameEntry> beforeCrowned =
+        L006TournamentArchiveService.queryDisplayChampion(db, 3, s3Crowned - 1L);
+    check(beforeCrowned.isEmpty(), "nowMs < crowned_at must return empty");
+
+    Optional<HallOfFameEntry> atCrowned =
+        L006TournamentArchiveService.queryDisplayChampion(db, 3, s3Crowned);
+    check(atCrowned.isPresent() && atCrowned.get().seasonId() == 3
+        && "S3FutureChamp".equals(atCrowned.get().winnerNameFrozen()),
+        "nowMs == crowned_at is inclusive lower bound");
+  }
+
+  private static void testCrossSeasonLatestFinalSnapshotFallback(Database db) {
+    check(L006TournamentArchiveService.freezeMatchSnapshot(
+        db, 1, 1, 0, 4001L, "S1SemiRed", 4002L, "S1SemiBlue", 2, 1, 100_000L), "freeze S1 R1");
+    check(L006TournamentArchiveService.freezeMatchSnapshot(
+        db, 1, 2, 0, 4001L, "S1FinalRed", 4003L, "S1FinalBlue", 3, 2, 200_000L), "freeze S1 R2");
+
+    // Switched to Season 2 with no Season 2 snapshots yet -> fallback to Season 1 finals
+    Optional<FinalistSnapshot> fallback = L006TournamentArchiveService.queryLatestFinalSnapshot(db, 2);
+    check(fallback.isPresent() && fallback.get().seasonId() == 1
+        && fallback.get().roundNumber() == 2
+        && "S1FinalRed".equals(fallback.get().redNameFrozen())
+        && "S1FinalBlue".equals(fallback.get().blueNameFrozen()),
+        "queryLatestFinalSnapshot(db, 2) falls back to Season 1 finals snapshot");
+
+    Packet packet = L006TournamentArchiveService.buildLatestFinalPlayerIdsPacket(db, 2);
+    FinalPlayerPair pair = L006TournamentWireCodec.decodeFinalPlayerIds(packet.body());
+    check("S1FinalRed".equals(pair.redName()) && "S1FinalBlue".equals(pair.blueName()),
+        "0x8515 packet falls back to Season 1 finalists");
+
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    L006TournamentArchiveService.populateFinalPlayerIdsOverrides(db, 2, overrides);
+    check("S1FinalRed".equals(overrides.get("key"))
+        && "S1FinalBlue".equals(overrides.get("value"))
+        && Long.valueOf(2L).equals(overrides.get("TotalCount")),
+        "populateFinalPlayerIdsOverrides falls back to Season 1 finalists");
+
+    // Single-season exact query semantics remain unchanged
+    check(L006TournamentArchiveService.querySeasonSnapshots(db, 2).isEmpty(),
+        "querySeasonSnapshots(db, 2) remains strictly scoped to Season 2");
+  }
+
+  private static void deleteDbFiles(Path dbPath) throws Exception {
+    Files.deleteIfExists(dbPath);
+    Files.deleteIfExists(Path.of(dbPath + "-wal"));
+    Files.deleteIfExists(Path.of(dbPath + "-shm"));
   }
 
   private static boolean tableExists(Connection conn, String tableName) throws Exception {

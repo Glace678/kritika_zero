@@ -147,7 +147,7 @@ public final class L006TournamentArchiveService {
       return Optional.empty();
     }
     String sql = SNAPSHOT_SELECT
-        + "WHERE season_id = ? ORDER BY round_number DESC, slot_index ASC LIMIT 1";
+        + "WHERE season_id <= ? ORDER BY season_id DESC, round_number DESC, slot_index ASC LIMIT 1";
     try (Connection conn = db.open()) {
       if (!L006TournamentArchiveStore.hasTable(conn, TABLE_FINAL_SNAPSHOT)) {
         return Optional.empty();
@@ -207,15 +207,16 @@ public final class L006TournamentArchiveService {
       return Optional.empty();
     }
     String sql = HOF_SELECT
-        + "WHERE season_id <= ? AND display_until >= ? ORDER BY season_id DESC LIMIT 1";
+        + "WHERE season_id <= ? ORDER BY season_id DESC LIMIT 1";
     try (Connection conn = db.open()) {
       if (!L006TournamentArchiveStore.hasTable(conn, TABLE_HALL_OF_FAME)) {
         return Optional.empty();
       }
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, currentSeasonId);
-        ps.setLong(2, nowMs);
-        return L006TournamentArchiveStore.readSingleHallOfFame(ps);
+        Optional<HallOfFameEntry> latest = L006TournamentArchiveStore.readSingleHallOfFame(ps);
+        return latest.filter(
+            entry -> entry.crownedAt() <= nowMs && nowMs <= entry.displayUntil());
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query display champion", failure);
