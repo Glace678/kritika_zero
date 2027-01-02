@@ -89,10 +89,28 @@ public final class OrdinaryMailJournal {
       long diaAfter,
       List<EscrowedItemSpec> items)
       throws SQLException {
+    sent(connection, sender, recipient, id, gold, goldAfter, dia, diaAfter, items, Map.of());
+  }
+
+  /** Books GOLD, DIA, and escrowed items in one tx, recording partial-stack UID split lineage. */
+  public static void sent(
+      Connection connection,
+      long sender,
+      long recipient,
+      long id,
+      int gold,
+      long goldAfter,
+      long dia,
+      long diaAfter,
+      List<EscrowedItemSpec> items,
+      Map<Long, Integer> remainingByChildUid)
+      throws SQLException {
     List<EscrowedItemSpec> safeItems = items == null ? List.of() : items;
+    Map<Long, Integer> safeRemaining = remainingByChildUid == null ? Map.of() : remainingByChildUid;
     require(sender > 0L && recipient > 0L && sender != recipient && id > 0L);
     require(gold >= 0 && dia >= 0L && (gold > 0 || dia > 0L || !safeItems.isEmpty()));
-    var ledger = new UnifiedGameLedgerRepository(connection, SEND, key("send", recipient, id));
+    String sendKey = key("send", recipient, id);
+    var ledger = new UnifiedGameLedgerRepository(connection, SEND, sendKey);
     String source = UnifiedGameLedgerRepository.player(sender);
     String sink = escrow(recipient, id);
     if (gold > 0) {
@@ -101,11 +119,46 @@ public final class OrdinaryMailJournal {
     if (dia > 0L) {
       ledger.transfer(source, sink, "DIA", 0L, dia, diaAfter, dia);
     }
+    bookSentItems(connection, ledger, sendKey, source, sink, safeItems, safeRemaining);
+  }
+
+  private static void bookSentItems(
+      Connection connection,
+      UnifiedGameLedgerRepository ledger,
+      String sendKey,
+      String source,
+      String sink,
+      List<EscrowedItemSpec> safeItems,
+      Map<Long, Integer> safeRemaining)
+      throws SQLException {
+    long txId = 0L;
     for (EscrowedItemSpec spec : safeItems) {
       require(spec != null && spec.itemUid() != 0L && spec.stackCount() > 0);
+      if (spec.originUid() != 0L && spec.originUid() != spec.itemUid()) {
+        if (txId == 0L) {
+          txId = UnifiedGameLedgerRepository.scalar(
+              connection, "SELECT tx_id FROM economy_ledger_tx WHERE request_key=?", sendKey);
+        }
+        int written = UnifiedGameLedgerRepository.update(
+            connection,
+            "INSERT INTO economy_uid_split(child_uid,parent_uid,tx_id,units) VALUES(?,?,?,?)",
+            spec.itemUid(), spec.originUid(), txId, spec.stackCount());
+        require(written == 1);
+      }
+      long sourceAfter = resolveSourceAfter(safeRemaining, spec.itemUid());
       ledger.transfer(source, sink, UnifiedGameLedgerRepository.item(spec.itemId()),
-          spec.itemUid(), spec.stackCount(), 0L, spec.stackCount());
+          spec.itemUid(), spec.stackCount(), sourceAfter, spec.stackCount());
     }
+  }
+
+  private static long resolveSourceAfter(Map<Long, Integer> remainingByChildUid, long itemUid)
+      throws SQLException {
+    Integer remaining = remainingByChildUid.get(itemUid);
+    if (remaining == null) {
+      return 0L;
+    }
+    require(remaining >= 0);
+    return remaining;
   }
 
   public static String bookedEscrow(Connection connection, long recipient, Message mail)

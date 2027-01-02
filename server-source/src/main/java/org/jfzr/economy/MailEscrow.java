@@ -91,9 +91,15 @@ final class MailEscrow {
       throw new IllegalArgumentException("Invalid ordinary mail recipient");
     }
     var extracted = new ArrayList<EscrowedItemSpec>(items.size());
+    var sourceRemaining = new HashMap<Long, Integer>();
     for (AttachmentSpec spec : items) {
-      extracted.add(TradeModels.extractItemForEscrow(
-          conn, sender, spec.tab(), spec.slotIndex(), spec.count(), 0L));
+      EscrowedItemSpec item = TradeModels.extractItemForEscrow(
+          conn, sender, spec.tab(), spec.slotIndex(), spec.count(), 0L);
+      extracted.add(item);
+      if (item.originUid() != 0L && item.originUid() != item.itemUid()) {
+        sourceRemaining.put(
+            item.itemUid(), queryRemainingStack(conn, sender, item.tab(), item.originSlot()));
+      }
     }
     long goldAfter = EconomyTransaction.gold(conn, sender, -gold);
     long diaAfter = TradeModels.adjustCharacterCurrency(conn, sender, "dia", -dia);
@@ -108,9 +114,24 @@ final class MailEscrow {
     if ((gold > 0L || dia > 0L || !extracted.isEmpty()) && UnifiedGameLedgerRepository.enabled()) {
       // QUARTZ is excluded because LedgerSchema CHECK constraint only allows GOLD, DIA, and ITEM:?*.
       OrdinaryMailJournal.sent(
-          conn, sender, recipient, mailId, (int) gold, goldAfter, dia, diaAfter, extracted);
+          conn, sender, recipient, mailId, (int) gold, goldAfter, dia, diaAfter,
+          extracted, sourceRemaining);
     }
     return new SendResult(mailId, goldAfter, diaAfter, quartzAfter);
+  }
+
+  private static int queryRemainingStack(
+      Connection conn, long owner, int tab, int slotIndex) throws SQLException {
+    try (var query = conn.prepareStatement(
+        "SELECT stack_count FROM character_inventory "
+            + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0 LIMIT 1")) {
+      query.setLong(1, owner);
+      query.setInt(2, tab);
+      query.setInt(3, slotIndex);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
   }
 
   static int returnUnclaimedForCharacter(Connection conn, long recipientId) throws SQLException {
