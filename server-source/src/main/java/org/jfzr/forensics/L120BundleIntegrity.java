@@ -35,6 +35,8 @@ public final class L120BundleIntegrity {
   public static final String GENESIS_HASH = "0".repeat(64);
   public static final String DEFAULT_SCHEMA_VERSION = "l120.evidence.v1";
 
+  private static final Set<String> ALLOWED_INTEGRITY_KEYS =
+      Set.of("schemaVersion", "sectionHashes", "rootChainHash", "hmacSha256");
   private static final HexFormat LOWER_HEX = HexFormat.of();
 
   private L120BundleIntegrity() {}
@@ -124,35 +126,35 @@ public final class L120BundleIntegrity {
     if (!(rawIntegrity instanceof Map<?, ?> integrityMap)) {
       return missingIntegrityResult(hmacChecked);
     }
-    Map<String, String> declaredHashes = extractDeclaredHashes(integrityMap.get("sectionHashes"));
+    Set<String> tampered = new LinkedHashSet<>();
+    List<SectionDiff> diffs = new ArrayList<>();
+    String expectedMetaVersion = resolveSchemaVersion(root.get("meta"));
+    validateIntegrityStructure(integrityMap, expectedMetaVersion, tampered, diffs);
+    Map<String, String> declaredHashes =
+        extractDeclaredHashes(integrityMap.get("sectionHashes"), tampered, diffs);
     String declaredRootChain = asString(integrityMap.get("rootChainHash"));
-    String schemaVersion = resolveVerifySchemaVersion(integrityMap.get("schemaVersion"), root.get("meta"));
+    String declaredVersion = asString(integrityMap.get("schemaVersion"));
     String declaredHmac = asString(integrityMap.get("hmacSha256"));
+    boolean hmacKeyRequired = !hmacChecked && integrityMap.containsKey("hmacSha256");
 
     Map<String, String> actualHashes = new LinkedHashMap<>();
-    List<SectionDiff> diffs = new ArrayList<>();
     List<String> mismatchedSections = new ArrayList<>();
-    boolean missingContentSection = evaluateSections(root, declaredHashes, actualHashes, diffs, mismatchedSections);
-
+    boolean missingContentSection =
+        evaluateSections(root, declaredHashes, actualHashes, diffs, mismatchedSections);
     String actualChain = missingContentSection ? null : computeRootChainHash(actualHashes);
     String declaredChainRecomputed = computeRootChainHash(declaredHashes);
-    Set<String> tampered = new LinkedHashSet<>();
     boolean integrityValid =
         classifyTamperedSections(
-            root,
-            mismatchedSections,
-            declaredRootChain,
-            actualChain,
-            declaredChainRecomputed,
-            tampered);
+            root, mismatchedSections, declaredRootChain, actualChain, declaredChainRecomputed, tampered);
 
-    boolean hmacVerified = verifyHmacIfRequested(hmacChecked, hmacKey, declaredRootChain, schemaVersion, declaredHmac);
-    if (hmacChecked && !hmacVerified) {
-      tampered.add(INTEGRITY_SECTION);
-      diffs.add(new SectionDiff(INTEGRITY_SECTION, "valid_hmac", declaredHmac, false, "hmac_verification_failed"));
+    boolean hmacVerified =
+        evaluateHmac(
+            hmacChecked, hmacKeyRequired, hmacKey, declaredRootChain, declaredVersion, declaredHmac, tampered, diffs);
+    if (hmacKeyRequired) {
+      integrityValid = false;
     }
-    boolean valid = integrityValid && (!hmacChecked || hmacVerified);
-    String error = buildErrorMessage(valid, hmacChecked, hmacVerified, tampered);
+    boolean valid = integrityValid && !hmacKeyRequired && (!hmacChecked || hmacVerified);
+    String error = buildErrorMessage(valid, hmacChecked, hmacVerified, hmacKeyRequired, tampered);
     return new VerificationResult(
         valid,
         integrityValid,
@@ -299,6 +301,56 @@ public final class L120BundleIntegrity {
     }
   }
 
+  private static void validateIntegrityStructure(
+      Map<?, ?> integrityMap, String expectedMetaVersion, Set<String> tampered, List<SectionDiff> diffs) {
+    for (Object key : integrityMap.keySet()) {
+      if (!(key instanceof String keyName) || !ALLOWED_INTEGRITY_KEYS.contains(keyName)) {
+        recordIntegrityFailure(
+            tampered, diffs, "allowed_integrity_key", String.valueOf(key), "unknown_integrity_key");
+      }
+    }
+    validateNonEmptyStringField(integrityMap, "rootChainHash", tampered, diffs);
+    String declaredVersion = validateNonEmptyStringField(integrityMap, "schemaVersion", tampered, diffs);
+    if (integrityMap.containsKey("hmacSha256")) {
+      validateNonEmptyStringField(integrityMap, "hmacSha256", tampered, diffs);
+    }
+    if (declaredVersion != null && !constantTimeEquals(declaredVersion, expectedMetaVersion)) {
+      recordIntegrityFailure(tampered, diffs, expectedMetaVersion, declaredVersion, "schema_version_mismatch");
+    }
+  }
+
+  private static String validateNonEmptyStringField(
+      Map<?, ?> integrityMap, String fieldName, Set<String> tampered, List<SectionDiff> diffs) {
+    Object raw = integrityMap.get(fieldName);
+    if (raw instanceof String text && !text.isEmpty()) {
+      return text;
+    }
+    recordIntegrityFailure(
+        tampered, diffs, fieldName + ":non_empty_string", String.valueOf(raw), "malformed_integrity_field");
+    return null;
+  }
+
+  private static boolean evaluateHmac(
+      boolean hmacChecked,
+      boolean hmacKeyRequired,
+      byte[] hmacKey,
+      String declaredRootChain,
+      String declaredVersion,
+      String declaredHmac,
+      Set<String> tampered,
+      List<SectionDiff> diffs) {
+    if (hmacKeyRequired) {
+      recordIntegrityFailure(tampered, diffs, "hmac_key_required", declaredHmac, "hmac_key_required");
+      return false;
+    }
+    boolean hmacVerified =
+        verifyHmacIfRequested(hmacChecked, hmacKey, declaredRootChain, declaredVersion, declaredHmac);
+    if (hmacChecked && !hmacVerified) {
+      recordIntegrityFailure(tampered, diffs, "valid_hmac", declaredHmac, "hmac_verification_failed");
+    }
+    return hmacVerified;
+  }
+
   private static boolean verifyHmacIfRequested(
       boolean hmacChecked,
       byte[] hmacKey,
@@ -308,24 +360,49 @@ public final class L120BundleIntegrity {
     if (!hmacChecked) {
       return false;
     }
-    if (declaredRootChain == null || declaredHmac == null) {
+    if (declaredRootChain == null || declaredHmac == null || declaredHmac.isEmpty()) {
+      return false;
+    }
+    if (schemaVersion == null || schemaVersion.isEmpty()) {
       return false;
     }
     String expectedHmac = computeHmacSha256(hmacKey, declaredRootChain, schemaVersion);
     return constantTimeEquals(expectedHmac, declaredHmac);
   }
 
-  private static Map<String, String> extractDeclaredHashes(Object rawSectionHashes) {
+  private static Map<String, String> extractDeclaredHashes(
+      Object rawSectionHashes, Set<String> tampered, List<SectionDiff> diffs) {
     Map<String, String> hashes = new LinkedHashMap<>();
     if (!(rawSectionHashes instanceof Map<?, ?> map)) {
+      recordIntegrityFailure(
+          tampered, diffs, "section_hashes_map", String.valueOf(rawSectionHashes), "malformed_section_hash");
       return hashes;
     }
     for (Map.Entry<?, ?> entry : map.entrySet()) {
-      if (entry.getKey() instanceof String key && entry.getValue() instanceof String val) {
-        hashes.put(key, val);
+      if (!(entry.getKey() instanceof String key) || !SECTION_ORDER.contains(key)) {
+        recordIntegrityFailure(
+            tampered, diffs, "known_section_key", String.valueOf(entry.getKey()), "unknown_section_hash_key");
+        continue;
+      }
+      if (!(entry.getValue() instanceof String val) || val.isEmpty()) {
+        recordIntegrityFailure(
+            tampered, diffs, "non_empty_hash", String.valueOf(entry.getValue()), "malformed_section_hash");
+        continue;
+      }
+      hashes.put(key, val);
+    }
+    for (String section : SECTION_ORDER) {
+      if (!map.containsKey(section)) {
+        recordIntegrityFailure(tampered, diffs, section, null, "missing_section_hash_key");
       }
     }
     return hashes;
+  }
+
+  private static void recordIntegrityFailure(
+      Set<String> tampered, List<SectionDiff> diffs, String expected, String actual, String reason) {
+    tampered.add(INTEGRITY_SECTION);
+    diffs.add(new SectionDiff(INTEGRITY_SECTION, expected, actual, false, reason));
   }
 
   private static String resolveSchemaVersion(Object metaSection) {
@@ -333,13 +410,6 @@ public final class L120BundleIntegrity {
       return ver;
     }
     return DEFAULT_SCHEMA_VERSION;
-  }
-
-  private static String resolveVerifySchemaVersion(Object integrityVer, Object metaSection) {
-    if (integrityVer instanceof String ver && !ver.isEmpty()) {
-      return ver;
-    }
-    return resolveSchemaVersion(metaSection);
   }
 
   private static String asString(Object value) {
@@ -371,9 +441,12 @@ public final class L120BundleIntegrity {
   }
 
   private static String buildErrorMessage(
-      boolean valid, boolean hmacChecked, boolean hmacVerified, Set<String> tampered) {
+      boolean valid, boolean hmacChecked, boolean hmacVerified, boolean hmacKeyRequired, Set<String> tampered) {
     if (valid) {
       return "";
+    }
+    if (hmacKeyRequired) {
+      return "hmac_key_required";
     }
     if (hmacChecked && !hmacVerified) {
       return "hmac_verification_failed";
