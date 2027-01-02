@@ -28,6 +28,8 @@ public final class PvpTournamentStateMachineRegression {
     Path dir = Files.createTempDirectory("pvp-tourn-test-");
     Path dbPath = dir.resolve("tourn.db");
     Path drawDbPath = dir.resolve("tourn_draw.db");
+    Path leaveRejoinDbPath = dir.resolve("tourn_leave_rejoin.db");
+    Path staleRecoveryDbPath = dir.resolve("tourn_stale_recovery.db");
     Path legacyDbPath = dir.resolve("tourn_legacy.db");
     try {
       testSupportedOpcodesWireSchemaAlignment();
@@ -43,16 +45,26 @@ public final class PvpTournamentStateMachineRegression {
         seedWalletCharacters(drawDb);
         testFinalsDrawRematch(new P12WaveStateDao(drawDb));
       }
+      try (Database leaveDb = new Database(leaveRejoinDbPath.toString())) {
+        seedWalletCharacters(leaveDb);
+        testFinalsLeaveAndDisconnectRejoin(new P12WaveStateDao(leaveDb));
+      }
+      try (Database staleDb = new Database(staleRecoveryDbPath.toString())) {
+        seedWalletCharacters(staleDb);
+        testFinalsStaleSettledRoomAutoRecovery(new P12WaveStateDao(staleDb));
+      }
       try (Database legacyDb = new Database(legacyDbPath.toString())) {
         testLegacyTableCompatibility(legacyDb);
       }
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(drawDbPath);
+      Files.deleteIfExists(leaveRejoinDbPath);
+      Files.deleteIfExists(staleRecoveryDbPath);
       Files.deleteIfExists(legacyDbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpTournamentStateMachineRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpTournamentStateMachineRegression (all 9 suites passed)");
   }
 
   private static void seedWalletCharacters(Database db) throws Exception {
@@ -371,6 +383,109 @@ public final class PvpTournamentStateMachineRegression {
     check("SETTLED".equals(matchState(dao)), "rematch decisive win settles tournament match");
     check("WINNER".equals(entryState(dao, 1003)), "Gamma crowned WINNER on rematch");
     check("ELIMINATED".equals(entryState(dao, 1001)), "Alpha marked ELIMINATED on rematch");
+  }
+
+  private static void qualifyAlphaAndGammaForFinals(P12WaveStateDao dao, String label) throws Exception {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, 1, "REGISTRATION", now - 60_000L, now + 300_000L, 2);
+    for (int[] p : new int[][] {{1001, 0}, {1002, 1}, {1003, 2}, {1004, 3}}) {
+      String name = switch (p[0]) {
+        case 1001 -> "Alpha";
+        case 1002 -> "Beta";
+        case 1003 -> "Gamma";
+        default -> "Delta";
+      };
+      check(Integer.valueOf(0).equals(send(dao, p[0], name, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          name + " " + label + " apply");
+    }
+    playPrelimPair(dao, 1001, "Alpha", 1002, "Beta");
+    playPrelimPair(dao, 1001, "Alpha", 1002, "Beta");
+    playPrelimPair(dao, 1003, "Gamma", 1004, "Delta");
+    playPrelimPair(dao, 1003, "Gamma", 1004, "Delta");
+  }
+
+  private static void testFinalsLeaveAndDisconnectRejoin(P12WaveStateDao dao) throws Exception {
+    qualifyAlphaAndGammaForFinals(dao, "leave-rejoin");
+
+    // 1. 首位入房者在 WAITING 态调用 OP_LEAVE_ROOM，必须解绑对阵与选手房号
+    Map<String, Object> alphaJoin1 = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(alphaJoin1.get("Result")), "Alpha creates finals room 1");
+    check(Boolean.TRUE.equals(alphaJoin1.get("IsCreate")), "room 1 created");
+    int room1 = ((Number) alphaJoin1.get("RoomSerial")).intValue();
+    check(Integer.valueOf(0).equals(send(dao, 1001, "Alpha", PvpMatchService.OP_LEAVE_ROOM).get("Result")),
+        "Alpha leaves waiting finals room 1");
+    check("SETTLED".equals(roomState(dao, room1)), "empty waiting finals room 1 marked SETTLED");
+    check("PENDING".equals(matchState(dao)), "leave empty finals room resets match to PENDING");
+    check(matchRoomSerial(dao) == 0, "leave empty finals room unbinds match room_serial");
+    check(entryRoomSerial(dao, 1001) == 0 && entryRoomSerial(dao, 1003) == 0,
+        "leave empty finals room clears finalist entry room_serial");
+
+    // 2. 另一位晋级者创建新房后在 WAITING 态断线，同样必须解绑
+    Map<String, Object> gammaJoin2 = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(gammaJoin2.get("Result")), "Gamma creates finals room 2");
+    check(Boolean.TRUE.equals(gammaJoin2.get("IsCreate")), "room 2 created");
+    int room2 = ((Number) gammaJoin2.get("RoomSerial")).intValue();
+    check(room2 > 0 && room2 != room1, "room 2 is distinct from settled room 1");
+    PvpMatchService.onDisconnect(dao, 1003);
+    check("SETTLED".equals(roomState(dao, room2)), "disconnected empty finals room 2 marked SETTLED");
+    check("PENDING".equals(matchState(dao)), "disconnect empty finals room resets match to PENDING");
+    check(matchRoomSerial(dao) == 0 && entryRoomSerial(dao, 1003) == 0,
+        "disconnect empty finals room clears match and entry room_serial");
+
+    // 3. 双方重新进房、验证 PLAYING 幂等重入并正常结算
+    Map<String, Object> alphaJoin3 = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    int room3 = ((Number) alphaJoin3.get("RoomSerial")).intValue();
+    check(Integer.valueOf(0).equals(alphaJoin3.get("Result")) && Boolean.TRUE.equals(alphaJoin3.get("IsCreate"))
+        && room3 > 0 && room3 != room2, "Alpha creates fresh finals room 3 after leave/disconnect");
+    Map<String, Object> gammaJoin3 = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(gammaJoin3.get("Result")) && Integer.valueOf(room3).equals(gammaJoin3.get("RoomSerial"))
+        && Boolean.TRUE.equals(gammaJoin3.get("IsPlaying")), "Gamma joins room 3 and transitions to PLAYING");
+    Map<String, Object> alphaIdem = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(alphaIdem.get("Result")) && Boolean.FALSE.equals(alphaIdem.get("IsCreate"))
+        && Integer.valueOf(room3).equals(alphaIdem.get("RoomSerial")) && Boolean.TRUE.equals(alphaIdem.get("IsPlaying")),
+        "Alpha idempotent re-entry in PLAYING finals room preserved");
+    PvpMatchService.settleMatch(dao, room3, 1001, 1003, false);
+    check("SETTLED".equals(matchState(dao)), "rejoined finals match settles cleanly");
+    check("WINNER".equals(entryState(dao, 1001)) && "ELIMINATED".equals(entryState(dao, 1003)),
+        "Alpha crowned WINNER and Gamma ELIMINATED after leave/disconnect recovery");
+  }
+
+  private static void testFinalsStaleSettledRoomAutoRecovery(P12WaveStateDao dao) throws Exception {
+    qualifyAlphaAndGammaForFinals(dao, "stale-recovery");
+
+    Map<String, Object> firstJoin = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    int staleRoom = ((Number) firstJoin.get("RoomSerial")).intValue();
+    check(Integer.valueOf(0).equals(firstJoin.get("Result")) && staleRoom > 0, "stale-suite initial room created");
+
+    // 模拟历史脏数据：房间已 SETTLED 但 pvp_tournament_match 仍绑定旧 room_serial 且 state='IN_ROOM'
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE pvp_room SET state='SETTLED', is_playing=0 WHERE room_serial=?")) {
+      ps.setInt(1, staleRoom);
+      ps.executeUpdate();
+    }
+    check("SETTLED".equals(roomState(dao, staleRoom)) && matchRoomSerial(dao) == staleRoom,
+        "stale dirty state prepared");
+
+    // 双方重入必须自动解绑旧房并重建有效决赛房
+    Map<String, Object> recoveredAlpha = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    int freshRoom = ((Number) recoveredAlpha.get("RoomSerial")).intValue();
+    check(Integer.valueOf(0).equals(recoveredAlpha.get("Result")) && Boolean.TRUE.equals(recoveredAlpha.get("IsCreate"))
+        && freshRoom > 0 && freshRoom != staleRoom, "stale room auto-recovers by creating fresh finals room");
+    check("WAITING".equals(roomState(dao, freshRoom)) && matchRoomSerial(dao) == freshRoom
+        && entryRoomSerial(dao, 1001) == freshRoom, "recovered match and entry point to fresh room");
+    Map<String, Object> recoveredGamma = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(recoveredGamma.get("Result")) && Boolean.FALSE.equals(recoveredGamma.get("IsCreate"))
+        && Integer.valueOf(freshRoom).equals(recoveredGamma.get("RoomSerial"))
+        && Boolean.TRUE.equals(recoveredGamma.get("IsPlaying")), "Gamma joins recovered room into PLAYING");
+    check("PLAYING".equals(roomState(dao, freshRoom)), "recovered room transitioned to PLAYING");
+
+    // PLAYING 态下断线必须走弃权判负，不得误重置为 PENDING
+    PvpMatchService.onDisconnect(dao, 1003);
+    check("SETTLED".equals(roomState(dao, freshRoom)), "PLAYING disconnect settles finals room");
+    check("SETTLED".equals(matchState(dao)), "PLAYING disconnect settles finals match without PENDING reset");
+    check("WINNER".equals(entryState(dao, 1001)) && "ELIMINATED".equals(entryState(dao, 1003)),
+        "PLAYING disconnect awards forfeit win to remaining finalist");
   }
 
   private static void testSupportedOpcodesWireSchemaAlignment() {
