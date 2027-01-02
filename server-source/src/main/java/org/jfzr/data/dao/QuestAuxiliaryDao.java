@@ -348,20 +348,10 @@ public final class QuestAuxiliaryDao {
     }
   }
 
-  private static boolean hasOptionalRelation(Connection conn, String name) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view')";
-    try (var query = conn.prepareStatement(sql)) {
-      query.setString(1, name);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
   // Querying a fresh role's panel must not create either of the optional reward tables.
   public TitleMeta titleMeta(long characterId, String titleId) {
     try (Connection conn = db.open()) {
-      if (!hasOptionalRelation(conn, "character_quest_title_meta")) {
+      if (!Database.hasRelationIgnoreCase(conn, "character_quest_title_meta")) {
         return new TitleMeta(titleId, List.of(), 0L);
       }
       String sql = "SELECT event_options,expires_at FROM character_quest_title_meta "
@@ -389,7 +379,7 @@ public final class QuestAuxiliaryDao {
 
   public Map<String, String> extendedRewards(long characterId, String questId) {
     try (Connection conn = db.open()) {
-      if (!hasOptionalRelation(conn, "character_quest_reward_ext")) {
+      if (!Database.hasRelationIgnoreCase(conn, "character_quest_reward_ext")) {
         return Map.of();
       }
       String sql = "SELECT reward_key,reward_payload FROM character_quest_reward_ext "

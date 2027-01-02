@@ -45,11 +45,8 @@ public final class LocaleTextCatalog {
   }
 
   private static boolean hasTranslations(Connection connection) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='locale_text'";
-    try (var check = connection.prepareStatement(sql); var row = check.executeQuery()) {
-      if (!row.next()) {
-        return false;
-      }
+    if (!Database.hasTable(connection, "locale_text")) {
+      return false;
     }
     try (var query = connection.createStatement();
         var row = query.executeQuery("SELECT 1 FROM locale_text LIMIT 1")) {

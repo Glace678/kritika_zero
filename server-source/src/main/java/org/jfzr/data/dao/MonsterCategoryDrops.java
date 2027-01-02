@@ -7,6 +7,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -14,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.random.RandomGenerator;
+import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -267,15 +269,8 @@ final class MonsterCategoryDrops {
     }
   }
 
-  static boolean tableExists(Connection connection, String tableName) throws Exception {
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1")) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+  static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    return Database.hasRelation(connection, tableName);
   }
 
   static boolean itemExists(Connection connection, String itemId) throws Exception {

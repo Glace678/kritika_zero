@@ -47,13 +47,7 @@ final class StageStartPositions {
   }
 
   static boolean hasTable(Connection connection, String table) throws SQLException {
-    try (var query = connection.prepareStatement(
-        "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=? COLLATE NOCASE")) {
-      query.setString(1, table);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return Database.hasRelationIgnoreCase(connection, table);
   }
 
   static boolean hasColumns(Connection connection, String table, java.util.Set<String> expected)

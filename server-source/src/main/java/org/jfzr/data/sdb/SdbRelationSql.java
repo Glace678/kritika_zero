@@ -7,13 +7,12 @@ package org.jfzr.data.sdb;
 
 import static org.jfzr.data.sdb.SdbRelationLayout.CORE_TARGETS;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import org.jfzr.data.Database;
 
 final class SdbRelationSql {
   private SdbRelationSql() {}
@@ -73,13 +72,7 @@ final class SdbRelationSql {
   }
 
   static boolean tableExists(Connection connection, String name) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1";
-    try (PreparedStatement find = connection.prepareStatement(sql)) {
-      find.setString(1, name);
-      try (ResultSet rows = find.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return Database.hasRelation(connection, name);
   }
 
   static long scalar(Connection connection, String sql) throws SQLException {

@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.regex.Pattern;
+import org.jfzr.data.Database;
 
 public record StarterWeapon(int itemRow, String itemId) {
   private static final String SLOT = "MAIN_WEAPON";
@@ -71,11 +72,8 @@ public record StarterWeapon(int itemRow, String itemId) {
     if (row.code == null || row.family == null || row.family.equals(row.code)) {
       return null;
     }
-    String present = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='class_template'";
-    try (var check = connection.prepareStatement(present); var exists = check.executeQuery()) {
-      if (!exists.next()) {
-        return null;
-      }
+    if (!Database.hasTable(connection, "class_template")) {
+      return null;
     }
     String query = "SELECT t.main_weapon,t.promotions,c.DefaultEquipment_key,c.DefaultEquipment_value_key"
         + " FROM class_template t JOIN ClassInfo c ON c.Id=t.class_code"

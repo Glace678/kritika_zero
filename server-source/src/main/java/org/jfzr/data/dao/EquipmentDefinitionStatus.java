@@ -10,11 +10,13 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
+import org.jfzr.data.Database;
 
 final class EquipmentDefinitionStatus {
   static void scaleStatus(Connection connection, int scaleStatusIndex, Map<String, Float> lookup)
@@ -172,17 +174,7 @@ final class EquipmentDefinitionStatus {
     return text != null && !text.isBlank() ? Float.parseFloat(text) : amount;
   }
 
-  static boolean hasTable(Connection connection, String hasTableKey) throws Exception {
-    boolean enabled;
-    try (PreparedStatement findSqliteMaster = connection.prepareStatement(
-             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
-      findSqliteMaster.setString(1, hasTableKey);
-
-      try (ResultSet rows = findSqliteMaster.executeQuery()) {
-        enabled = rows.next();
-      }
-    }
-
-    return enabled;
+  static boolean hasTable(Connection connection, String hasTableKey) throws SQLException {
+    return Database.hasTable(connection, hasTableKey);
   }
 }
