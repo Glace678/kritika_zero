@@ -28,6 +28,9 @@ public final class L009FriendQuotaAndFrameGuard {
   public static final int MAX_WSTR_CODE_UNITS = 65_535;
   public static final int MAX_OUTBOUND_FRAME_BYTES = 65_529;
   public static final int DEFAULT_SAFE_FRAME_PAYLOAD_BYTES = 60_000;
+  public static final int FRAME_HEADER_OVERHEAD_BYTES = 6;
+  public static final int CONTAINER_HEADER_OVERHEAD_BYTES = 12;
+  public static final int ENTRY_HEADER_OVERHEAD_BYTES = 4;
   public static final String FEATURE_SWITCH_PROP = "jfzr.l009.friendGuard.enabled";
 
   private static final String KIND_BEST_FRIEND = "BEST_FRIEND";
@@ -88,14 +91,7 @@ public final class L009FriendQuotaAndFrameGuard {
       throw new IllegalArgumentException("relation kind must not be blank");
     }
     if (KIND_BEST_FRIEND.equals(kind)) {
-      String bestSql = """
-          SELECT COUNT(*)
-          FROM p12_best_friend_relation rel
-          JOIN game_character ch ON ch.id = rel.character_id AND ch.delete_at IS NULL
-          JOIN game_character actor ON actor.id = ? AND actor.delete_at IS NULL
-          WHERE ch.account_id = actor.account_id
-          """;
-      return querySingleInt(conn, bestSql, characterId, null);
+      return countActiveBestFriends(conn, characterId);
     }
     String sql = """
         SELECT COUNT(*)
@@ -126,12 +122,15 @@ public final class L009FriendQuotaAndFrameGuard {
           AND NOT EXISTS (
             SELECT 1
             FROM game_character sender
-            JOIN game_character target ON target.name = p12_friend_relation.target_name
+            JOIN game_character target
+              ON target.name = p12_friend_relation.target_name
+             AND target.delete_at IS NULL
             JOIN p12_friend_relation peer
               ON peer.character_id = target.id
              AND peer.target_name = sender.name
              AND peer.relation_type = 'FRIEND'
             WHERE sender.id = p12_friend_relation.character_id
+              AND sender.delete_at IS NULL
           )
         """;
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -246,6 +245,10 @@ public final class L009FriendQuotaAndFrameGuard {
     if (value == null) {
       throw new IllegalArgumentException("wstr value must not be null");
     }
+    if (hasInvalidWstrChar(value)) {
+      throw new IllegalArgumentException(
+          "wstr contains embedded NUL, unpaired surrogate, or Unicode noncharacter");
+    }
     int codeUnits = value.length() + 1;
     if (codeUnits > MAX_WSTR_CODE_UNITS) {
       throw new IllegalArgumentException(
@@ -271,11 +274,34 @@ public final class L009FriendQuotaAndFrameGuard {
 
   public static <T> List<List<T>> sliceEntriesWithinFrameBudget(
       List<T> entries, ToIntFunction<T> byteEstimator, int maxPayloadBytes) {
+    return sliceEntriesWithinFrameBudget(
+        entries,
+        byteEstimator,
+        maxPayloadBytes,
+        CONTAINER_HEADER_OVERHEAD_BYTES,
+        ENTRY_HEADER_OVERHEAD_BYTES);
+  }
+
+  public static <T> List<List<T>> sliceEntriesWithinFrameBudget(
+      List<T> entries,
+      ToIntFunction<T> byteEstimator,
+      int maxPayloadBytes,
+      int containerHeaderBytes,
+      int entryHeaderBytes) {
     Objects.requireNonNull(entries, "entries must not be null");
     Objects.requireNonNull(byteEstimator, "byteEstimator must not be null");
     if (maxPayloadBytes <= 0 || maxPayloadBytes > MAX_OUTBOUND_FRAME_BYTES) {
       throw new IllegalArgumentException(
           "maxPayloadBytes must be in 1.." + MAX_OUTBOUND_FRAME_BYTES + ": " + maxPayloadBytes);
+    }
+    if (containerHeaderBytes < 0 || entryHeaderBytes < 0) {
+      throw new IllegalArgumentException("header overhead bytes must be non-negative");
+    }
+    int availablePayloadBytes =
+        maxPayloadBytes - FRAME_HEADER_OVERHEAD_BYTES - containerHeaderBytes;
+    if (availablePayloadBytes <= 0) {
+      throw new IllegalArgumentException(
+          "frame budget exhausted by header overhead: " + maxPayloadBytes);
     }
     if (entries.isEmpty()) {
       return List.of();
@@ -284,8 +310,10 @@ public final class L009FriendQuotaAndFrameGuard {
     List<T> currentBatch = new ArrayList<>();
     int currentBytes = 0;
     for (T entry : entries) {
-      int entryBytes = validateEntryBytes(byteEstimator.applyAsInt(entry), maxPayloadBytes);
-      if (!currentBatch.isEmpty() && currentBytes + entryBytes > maxPayloadBytes) {
+      int entryBytes =
+          validateEntryBytes(
+              byteEstimator.applyAsInt(entry), entryHeaderBytes, availablePayloadBytes);
+      if (!currentBatch.isEmpty() && currentBytes > availablePayloadBytes - entryBytes) {
         batches.add(List.copyOf(currentBatch));
         currentBatch.clear();
         currentBytes = 0;
@@ -299,27 +327,89 @@ public final class L009FriendQuotaAndFrameGuard {
     return List.copyOf(batches);
   }
 
-  private static int validateEntryBytes(int entryBytes, int maxPayloadBytes) {
+  private static int validateEntryBytes(
+      int entryBytes, int entryHeaderBytes, int availablePayloadBytes) {
     if (entryBytes < 0) {
       throw new IllegalArgumentException("entry byte size must be non-negative: " + entryBytes);
     }
-    if (entryBytes > maxPayloadBytes) {
+    long totalEntryBytes = (long) entryBytes + entryHeaderBytes;
+    if (totalEntryBytes > availablePayloadBytes) {
       throw new IllegalArgumentException(
-          "single entry exceeds frame payload budget: " + entryBytes + " > " + maxPayloadBytes);
+          "single entry exceeds frame payload budget: "
+              + totalEntryBytes
+              + " > "
+              + availablePayloadBytes);
     }
-    return entryBytes;
+    return (int) totalEntryBytes;
   }
 
   private static boolean containsForbiddenTextChar(String value) {
+    if (hasInvalidWstrChar(value)) {
+      return true;
+    }
     return value
         .codePoints()
         .anyMatch(
             cp ->
                 Character.isISOControl(cp)
                     || Character.getType(cp) == Character.FORMAT
-                    || Character.getType(cp) == Character.SURROGATE
                     || cp == 0x2028
                     || cp == 0x2029);
+  }
+
+  private static boolean hasInvalidWstrChar(String value) {
+    int len = value.length();
+    for (int i = 0; i < len; i++) {
+      char ch = value.charAt(i);
+      if (ch == '\u0000') {
+        return true;
+      }
+      if (Character.isHighSurrogate(ch)) {
+        if (i + 1 >= len || !Character.isLowSurrogate(value.charAt(i + 1))) {
+          return true;
+        }
+        int cp = Character.toCodePoint(ch, value.charAt(++i));
+        if (isUnicodeNoncharacter(cp)) {
+          return true;
+        }
+      } else if (Character.isLowSurrogate(ch) || isUnicodeNoncharacter(ch)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isUnicodeNoncharacter(int cp) {
+    return (cp >= 0xFDD0 && cp <= 0xFDEF)
+        || (cp & 0xFFFF) == 0xFFFE
+        || (cp & 0xFFFF) == 0xFFFF;
+  }
+
+  private static int countActiveBestFriends(Connection conn, int characterId) throws SQLException {
+    if (!tableExists(conn, "p12_best_friend_relation")) {
+      return 0;
+    }
+    String accountJoin =
+        tableExists(conn, "account")
+            ? "JOIN account peerAcct ON peerAcct.login = rel.target_login AND peerAcct.banned = 0\n"
+            : "";
+    String bestSql =
+        "SELECT COUNT(*) FROM p12_best_friend_relation rel\n"
+            + "JOIN game_character ch ON ch.id = rel.character_id AND ch.delete_at IS NULL\n"
+            + "JOIN game_character actor ON actor.id = ? AND actor.delete_at IS NULL\n"
+            + accountJoin
+            + "WHERE ch.account_id = actor.account_id";
+    return querySingleInt(conn, bestSql, characterId, null);
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setString(1, tableName);
+      try (ResultSet rs = stmt.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static void requireValidTarget(String targetName) {

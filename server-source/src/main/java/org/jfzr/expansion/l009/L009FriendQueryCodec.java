@@ -53,6 +53,12 @@ public final class L009FriendQueryCodec {
           LocalDateTime.of(1400, 1, 1, 0, 0),
           LocalDateTime.of(1970, 1, 1, 0, 0));
 
+  public static final int MAX_DECODE_ENTRIES = 4_096;
+  static final int INITIAL_DECODE_CAPACITY = 64;
+  private static final int MIN_FRIEND_ENTRY_BYTES = 103;
+  private static final int MIN_APPLY_ENTRY_BYTES = 53;
+  private static final int MIN_BLOCKING_ENTRY_BYTES = 36;
+
   private L009FriendQueryCodec() {}
 
   public record DecodedFriendEntry(
@@ -222,8 +228,8 @@ public final class L009FriendQueryCodec {
   public static DecodedFriendInfos decodeFriendInfos(byte[] body) {
     PacketReader reader = new PacketReader(body);
     int result = (int) reader.u32();
-    int count = readArrayHeader(reader, TAG_FRIENDS);
-    List<DecodedFriendEntry> friends = new ArrayList<>(count);
+    int count = readArrayHeader(reader, TAG_FRIENDS, MIN_FRIEND_ENTRY_BYTES);
+    List<DecodedFriendEntry> friends = new ArrayList<>(Math.min(count, INITIAL_DECODE_CAPACITY));
     for (int i = 0; i < count; i++) {
       expectItemHeader(reader, i, TYPE_FRIEND_INFO);
       friends.add(readFriendEntry(reader));
@@ -249,8 +255,8 @@ public final class L009FriendQueryCodec {
   public static DecodedBlockingList decodeBlockingList(byte[] body) {
     PacketReader reader = new PacketReader(body);
     int result = (int) reader.u32();
-    int count = readArrayHeader(reader, TAG_BLOCKING_LISTS);
-    List<DecodedBlockingEntry> entries = new ArrayList<>(count);
+    int count = readArrayHeader(reader, TAG_BLOCKING_LISTS, MIN_BLOCKING_ENTRY_BYTES);
+    List<DecodedBlockingEntry> entries = new ArrayList<>(Math.min(count, INITIAL_DECODE_CAPACITY));
     for (int i = 0; i < count; i++) {
       expectItemHeader(reader, i, TYPE_BLOCKING_INFO);
       entries.add(readBlockingEntry(reader));
@@ -278,7 +284,31 @@ public final class L009FriendQueryCodec {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       throw new IllegalArgumentException("Unterminated wide string");
     }
+    for (int i = 0; i < raw.length - 2; i += 2) {
+      if (raw[i] == 0 && raw[i + 1] == 0) {
+        throw new IllegalArgumentException(
+            "Wide string contains embedded NUL at code unit " + (i / 2));
+      }
+    }
     return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  static int validateDecodeCount(long rawCount, PacketReader reader, int minEntryBytes) {
+    if (minEntryBytes <= 0) {
+      throw new IllegalArgumentException("minEntryBytes must be positive: " + minEntryBytes);
+    }
+    int maxPossible = reader.remaining() / minEntryBytes;
+    if (rawCount < 0L || rawCount > MAX_DECODE_ENTRIES || rawCount > maxPossible) {
+      throw new IllegalArgumentException(
+          "Invalid decode entry count: "
+              + rawCount
+              + " (max="
+              + Math.min(MAX_DECODE_ENTRIES, maxPossible)
+              + ", remaining="
+              + reader.remaining()
+              + ")");
+    }
+    return (int) rawCount;
   }
 
   private static void writeArrayContainer(
@@ -303,9 +333,9 @@ public final class L009FriendQueryCodec {
     return reader.u64();
   }
 
-  private static int readArrayHeader(PacketReader reader, int expectedTag) {
+  private static int readArrayHeader(PacketReader reader, int expectedTag, int minEntryBytes) {
     expectPair(reader, expectedTag, P12BinaryWireCodec.ARRAY_TYPE_TAG, "array");
-    return (int) reader.u32();
+    return validateDecodeCount(reader.u32(), reader, minEntryBytes);
   }
 
   private static void expectItemHeader(PacketReader reader, int index, int expectedType) {
@@ -332,8 +362,8 @@ public final class L009FriendQueryCodec {
         readWideString(reader),
         readWideString(reader),
         (int) reader.u32(),
-        reader.u8() == 1,
-        reader.u8() == 1,
+        readStrictBool(reader, "online"),
+        readStrictBool(reader, "inParty"),
         reader.u64(),
         reader.u64(),
         readDateTime(reader, TAG_LAST_UPDATE_DATE),
@@ -341,12 +371,12 @@ public final class L009FriendQueryCodec {
         reader.u64(),
         readDateTime(reader, TAG_PRESENT_SEND_DATETIME),
         reader.u64(),
-        reader.u8() == 1);
+        readStrictBool(reader, "overcome"));
   }
 
   private static List<DecodedApplyEntry> readApplyArray(PacketReader reader, int fieldTag) {
-    int count = readArrayHeader(reader, fieldTag);
-    List<DecodedApplyEntry> entries = new ArrayList<>(count);
+    int count = readArrayHeader(reader, fieldTag, MIN_APPLY_ENTRY_BYTES);
+    List<DecodedApplyEntry> entries = new ArrayList<>(Math.min(count, INITIAL_DECODE_CAPACITY));
     for (int i = 0; i < count; i++) {
       expectItemHeader(reader, i, TYPE_FRIEND_APPLY_INFO);
       entries.add(new DecodedApplyEntry(
@@ -356,10 +386,18 @@ public final class L009FriendQueryCodec {
           readWideString(reader),
           readWideString(reader),
           (int) reader.u32(),
-          reader.u8() == 1,
+          readStrictBool(reader, "overcome"),
           readDateTime(reader, TAG_DELETED_DATETIME)));
     }
     return List.copyOf(entries);
+  }
+
+  private static boolean readStrictBool(PacketReader reader, String fieldName) {
+    int raw = reader.u8();
+    if (raw != 0 && raw != 1) {
+      throw new IllegalArgumentException("Invalid boolean byte for " + fieldName + ": " + raw);
+    }
+    return raw == 1;
   }
 
   private static void requireEnd(PacketReader reader, int opcode) {

@@ -34,6 +34,10 @@ public final class L009FriendQuotaAndFrameGuardTest {
       testStrictIdentityAndMemoValidation();
       testFrameBudgetSlicingAndLegacy600Memo();
       testSafeWstrU16Boundary();
+      testHardenedWstrAndForbiddenChars();
+      testFrameBudgetHeaderOverheadBoundary();
+      testBestFriendMissingTableAndBanExclusion(conn);
+      testTtlPurgeSoftDeletedMutualPeer(conn);
       System.out.println("L009FriendQuotaAndFrameGuardTest PASS (" + passedChecks + " checks)");
     } finally {
       Files.deleteIfExists(dbPath);
@@ -282,6 +286,151 @@ public final class L009FriendQuotaAndFrameGuardTest {
     expectIllegalArgument(
         () -> L009FriendQuotaAndFrameGuard.encodeSafeWstr(overflow),
         "超过 65,535 码元的字符串应明确抛出 IllegalArgumentException");
+  }
+
+  private static void testHardenedWstrAndForbiddenChars() {
+    // 合法 UTF-16 代理对 (Emoji) 必须允许通过 encodeSafeWstr 与身份/备注校验
+    String withEmoji = "勇者\uD83D\uDE00";
+    byte[] emojiBytes = L009FriendQuotaAndFrameGuard.encodeSafeWstr(withEmoji);
+    check(emojiBytes.length == 2 + (withEmoji.length() + 1) * 2, "合法代理对 Emoji 应正常编码");
+    check(
+        withEmoji.equals(L009FriendQuotaAndFrameGuard.validateIdentityText(withEmoji)),
+        "合法代理对 Emoji 应通过身份校验");
+    check(
+        withEmoji.equals(L009FriendQuotaAndFrameGuard.validateMemoByteBudget(withEmoji)),
+        "合法代理对 Emoji 应通过备注校验");
+
+    // 拒绝内嵌 NUL、孤立高/低代理、反转代理对、Unicode 非字符
+    List<String> forbiddenSamples =
+        List.of(
+            "ab\u0000cd",
+            "a\uD800b",
+            "a\uD800",
+            "a\uDC00b",
+            "a\uDC00\uD800b",
+            "a\uFDD0b",
+            "a\uFDEFb",
+            "a\uFFFEb",
+            "a\uFFFFb",
+            "a\uD83F\uDFFEb");
+    for (String bad : forbiddenSamples) {
+      expectIllegalArgument(
+          () -> L009FriendQuotaAndFrameGuard.encodeSafeWstr(bad),
+          "encodeSafeWstr 必须拒绝非法字符样本");
+      expectBusinessRejection(
+          () -> L009FriendQuotaAndFrameGuard.validateIdentityText(bad),
+          "invalid identity characters",
+          "validateIdentityText 必须拒绝非法字符样本");
+      expectBusinessRejection(
+          () -> L009FriendQuotaAndFrameGuard.validateMemoByteBudget(bad),
+          "invalid memo characters",
+          "validateMemoByteBudget 必须拒绝非法字符样本");
+    }
+  }
+
+  private static void testFrameBudgetHeaderOverheadBoundary() {
+    int maxBudget = L009FriendQuotaAndFrameGuard.MAX_OUTBOUND_FRAME_BYTES;
+    int overhead =
+        L009FriendQuotaAndFrameGuard.FRAME_HEADER_OVERHEAD_BYTES
+            + L009FriendQuotaAndFrameGuard.CONTAINER_HEADER_OVERHEAD_BYTES;
+    int entryHeader = L009FriendQuotaAndFrameGuard.ENTRY_HEADER_OVERHEAD_BYTES;
+    int exactSingleMax = maxBudget - overhead - entryHeader;
+
+    // 临界单条恰好容纳 (65_529 - 6 - 12 - 4 = 65_507B)
+    List<List<String>> exactFit =
+        L009FriendQuotaAndFrameGuard.sliceEntriesWithinFrameBudget(
+            List.of("fit"), item -> exactSingleMax, maxBudget);
+    check(exactFit.size() == 1 && exactFit.getFirst().size() == 1, "扣除头开销后临界单条应恰好容纳");
+
+    // 超过 1 字节即溢出必须拒绝
+    expectIllegalArgument(
+        () ->
+            L009FriendQuotaAndFrameGuard.sliceEntriesWithinFrameBudget(
+                List.of("overflow1"), item -> exactSingleMax + 1, maxBudget),
+        "逼近 65,529B 边界时单条+头开销超限必须拒绝");
+    expectIllegalArgument(
+        () ->
+            L009FriendQuotaAndFrameGuard.sliceEntriesWithinFrameBudget(
+                List.of("rawMax"), item -> maxBudget, maxBudget),
+        "未扣头开销的 65,529B 单条必须拒绝");
+
+    // 两条合计未扣头开销 <= 65,529B，但扣除头开销与每条目 4B 头后超过可用预算，必须拆成 2 片
+    int halfEntry = (maxBudget - overhead) / 2;
+    List<List<String>> splitSlices =
+        L009FriendQuotaAndFrameGuard.sliceEntriesWithinFrameBudget(
+            List.of("e1", "e2"), item -> halfEntry, maxBudget);
+    check(splitSlices.size() == 2, "逼近 65,529B 边界时扣除头开销后必须拆分为 2 片");
+
+    // 预算不足以覆盖固定头开销必须拒绝
+    expectIllegalArgument(
+        () ->
+            L009FriendQuotaAndFrameGuard.sliceEntriesWithinFrameBudget(
+                List.of("tiny"), item -> 1, overhead),
+        "预算不足以覆盖固定头开销应抛 IllegalArgumentException");
+  }
+
+  private static void testBestFriendMissingTableAndBanExclusion(Connection conn) throws Exception {
+    // 1) p12_best_friend_relation 缺表时必须返回 0 而不抛 SQLException
+    check(
+        L009FriendQuotaAndFrameGuard.countActiveByKind(conn, 1, "BEST_FRIEND") == 0,
+        "缺表 p12_best_friend_relation 时密友统计应安全返回 0");
+
+    // 2) 建表后验证排除封禁账号与软删角色
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          """
+          CREATE TABLE account (
+            id INTEGER PRIMARY KEY,
+            login TEXT NOT NULL UNIQUE,
+            banned INTEGER NOT NULL DEFAULT 0
+          )
+          """);
+      st.execute(
+          """
+          CREATE TABLE p12_best_friend_relation (
+            character_id INTEGER NOT NULL,
+            target_login TEXT NOT NULL,
+            memo TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, target_login)
+          )
+          """);
+      st.execute(
+          "INSERT INTO account(id, login, banned) VALUES "
+              + "(1001, 'OwnerLogin', 0), "
+              + "(5001, 'ActiveBestPeer', 0), "
+              + "(5002, 'BannedBestPeer', 1)");
+      st.execute(
+          "INSERT INTO p12_best_friend_relation(character_id, target_login, memo, updated_at) VALUES "
+              + "(1, 'ActiveBestPeer', '', 1700000000000), "
+              + "(1, 'BannedBestPeer', '', 1700000000000)");
+    }
+    check(
+        L009FriendQuotaAndFrameGuard.countActiveByKind(conn, 1, "BEST_FRIEND") == 1,
+        "密友统计应仅计入未封禁账号 ActiveBestPeer，排除封禁账号 BannedBestPeer");
+  }
+
+  private static void testTtlPurgeSoftDeletedMutualPeer(Connection conn) throws Exception {
+    long now = 2_000_000_000_000L;
+    long ttl = L009FriendQuotaAndFrameGuard.DEFAULT_PENDING_TTL_MILLIS;
+    long staleTime = now - ttl - 5_000L;
+
+    insertCharacter(conn, 601, 6001L, "ActivePeerA", null);
+    insertCharacter(conn, 602, 6002L, "SoftDeletedPeerB", now - 1_000L);
+    // 双向行都存在，但 602 已软删除，过期后两条都不应再被视为有效互为好友
+    insertRelation(conn, 601, "SoftDeletedPeerB", "FRIEND", "", staleTime);
+    insertRelation(conn, 602, "ActivePeerA", "FRIEND", "", staleTime);
+
+    int purged = L009FriendQuotaAndFrameGuard.purgeExpiredPendingApplies(conn, now, ttl);
+    check(purged >= 2, "软删角色关联的过期好友行应被 TTL 清理，实际清理=" + purged);
+    try (PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM p12_friend_relation "
+                    + "WHERE (character_id = 601 AND target_name = 'SoftDeletedPeerB') "
+                    + "   OR (character_id = 602 AND target_name = 'ActivePeerA')");
+        var rs = ps.executeQuery()) {
+      check(rs.next() && rs.getInt(1) == 0, "软删角色的过期双向行应全部被清除");
+    }
   }
 
   private static void insertCharacter(

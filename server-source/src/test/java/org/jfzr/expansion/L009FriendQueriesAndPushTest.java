@@ -40,6 +40,7 @@ import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -356,6 +357,159 @@ public final class L009FriendQueriesAndPushTest {
     }
   }
 
+  private void testCodecAndPartialPusherHardening() {
+    // 1) 超大 / 负数 count 畸形帧在 0x07F6 / 0x54EF / 0x5D87 / 0x3BF5 均安全拒绝
+    int[] badCounts = {0x7FFF_FFFF, 0x8000_0000, -1, L009FriendQueryCodec.MAX_DECODE_ENTRIES + 1, 10};
+    for (int badCount : badCounts) {
+      byte[] badFriends =
+          new PacketWriter()
+              .u32(0)
+              .u16(L009FriendQueryCodec.TAG_FRIENDS)
+              .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+              .u32(badCount)
+              .toByteArray();
+      expectIllegalArgument(
+          () -> L009FriendQueryCodec.decodeFriendInfos(badFriends),
+          "0x07F6 malformed count=" + badCount + " must throw IllegalArgumentException");
+
+      byte[] badApplies =
+          new PacketWriter()
+              .u32(0)
+              .u16(L009FriendQueryCodec.TAG_SENT_REQUESTS)
+              .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+              .u32(badCount)
+              .toByteArray();
+      expectIllegalArgument(
+          () -> L009FriendQueryCodec.decodeFriendApplyInfos(badApplies),
+          "0x54EF malformed count=" + badCount + " must throw IllegalArgumentException");
+
+      byte[] badBlocks =
+          new PacketWriter()
+              .u32(0)
+              .u16(L009FriendQueryCodec.TAG_BLOCKING_LISTS)
+              .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+              .u32(badCount)
+              .toByteArray();
+      expectIllegalArgument(
+          () -> L009FriendQueryCodec.decodeBlockingList(badBlocks),
+          "0x5D87 malformed count=" + badCount + " must throw IllegalArgumentException");
+
+      byte[] badPartial =
+          new PacketWriter()
+              .bytes(RoleListBuilder.wstr("Dana"))
+              .bytes(RoleListBuilder.wstr("Cloud"))
+              .u16(L009BlockListPartialPusher.TAG_BLOCK_REQUEST)
+              .u16(L009BlockListPartialPusher.TYPE_BLOCK_REQUEST)
+              .u16(L009BlockListPartialPusher.TAG_LIST_MAP)
+              .u16(P12BinaryWireCodec.MAP_TYPE_TAG)
+              .u32(badCount)
+              .toByteArray();
+      expectIllegalArgument(
+          () -> L009BlockListPartialPusher.decodeChunk(badPartial),
+          "0x3BF5 malformed count=" + badCount + " must throw IllegalArgumentException");
+    }
+
+    // 2) 0x3BF5 空黑名单 (count = 0) 必须合法通过
+    byte[] emptyPartial =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("Dana"))
+            .bytes(RoleListBuilder.wstr("Cloud"))
+            .u16(L009BlockListPartialPusher.TAG_BLOCK_REQUEST)
+            .u16(L009BlockListPartialPusher.TYPE_BLOCK_REQUEST)
+            .u16(L009BlockListPartialPusher.TAG_LIST_MAP)
+            .u16(P12BinaryWireCodec.MAP_TYPE_TAG)
+            .u32(0)
+            .toByteArray();
+    DecodedBlockListChunk emptyDecoded = L009BlockListPartialPusher.decodeChunk(emptyPartial);
+    check(
+        "Dana".equals(emptyDecoded.accountId())
+            && "Cloud".equals(emptyDecoded.playerId())
+            && emptyDecoded.entries().isEmpty(),
+        "0x3BF5 empty block list (count=0) must decode cleanly");
+
+    // 3) readWideString 拒绝内嵌 NUL (\u0000)
+    byte[] embeddedNulWstr =
+        new PacketWriter()
+            .u16(4)
+            .u16('A')
+            .u16(0)
+            .u16('B')
+            .u16(0)
+            .toByteArray();
+    expectIllegalArgument(
+        () -> L009FriendQueryCodec.readWideString(new PacketReader(embeddedNulWstr)),
+        "readWideString must reject embedded NUL");
+
+    // 4) 非法布尔值 2 在 0x07F6 与 0x54EF 必须抛出 IllegalArgumentException
+    byte[] invalidBoolFriend =
+        new PacketWriter()
+            .u32(0)
+            .u16(L009FriendQueryCodec.TAG_FRIENDS)
+            .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+            .u32(1)
+            .u16(P12BinaryWireCodec.itemTag16(0))
+            .u16(L009FriendQueryCodec.TYPE_FRIEND_INFO)
+            .u64(302L)
+            .bytes(RoleListBuilder.wstr("Snow"))
+            .bytes(RoleListBuilder.wstr(""))
+            .bytes(RoleListBuilder.wstr(""))
+            .bytes(RoleListBuilder.wstr(""))
+            .bytes(RoleListBuilder.wstr("ROGUE"))
+            .bytes(RoleListBuilder.wstr(""))
+            .u32(60)
+            .u8(2) // 非法 online 布尔值
+            .u8(0)
+            .u64(0L)
+            .u64(0L)
+            .u16(L009FriendQueryCodec.TAG_LAST_UPDATE_DATE)
+            .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+            .u64(0L)
+            .u32(0)
+            .u64(0L)
+            .u16(L009FriendQueryCodec.TAG_PRESENT_SEND_DATETIME)
+            .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+            .u64(0L)
+            .u64(0L)
+            .u8(0)
+            .u16(L009FriendQueryCodec.TAG_MY_RANK_INFO)
+            .u16(L009FriendQueryCodec.TYPE_RANK_INFO)
+            .u64(0L)
+            .u64(0L)
+            .u16(L009FriendQueryCodec.TAG_LAST_UPDATE_DATE)
+            .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+            .u64(0L)
+            .toByteArray();
+    expectIllegalArgument(
+        () -> L009FriendQueryCodec.decodeFriendInfos(invalidBoolFriend),
+        "0x07F6 boolean byte=2 must throw IllegalArgumentException");
+
+    byte[] invalidBoolApply =
+        new PacketWriter()
+            .u32(0)
+            .u16(L009FriendQueryCodec.TAG_SENT_REQUESTS)
+            .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+            .u32(1)
+            .u16(P12BinaryWireCodec.itemTag16(0))
+            .u16(L009FriendQueryCodec.TYPE_FRIEND_APPLY_INFO)
+            .u64(1L)
+            .u64(7004L)
+            .u64(304L)
+            .bytes(RoleListBuilder.wstr("Cloud"))
+            .bytes(RoleListBuilder.wstr("WARRIOR"))
+            .u32(51)
+            .u8(2) // 非法 overcome 布尔值
+            .u16(L009FriendQueryCodec.TAG_DELETED_DATETIME)
+            .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+            .u64(0L)
+            .u16(L009FriendQueryCodec.TAG_RECEIVED_REQUESTS)
+            .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+            .u32(0)
+            .toByteArray();
+    expectIllegalArgument(
+        () -> L009FriendQueryCodec.decodeFriendApplyInfos(invalidBoolApply),
+        "0x54EF boolean byte=2 must throw IllegalArgumentException");
+  }
+
   private DeliveredPacket findDelivered(int charId, int opcode) {
     for (DeliveredPacket frame : delivered) {
       if (frame.charId() == charId && frame.opcode() == opcode) {
@@ -377,6 +531,16 @@ public final class L009FriendQueriesAndPushTest {
     throw new AssertionError(message);
   }
 
+  private void expectIllegalArgument(Runnable action, String message) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      checks.incrementAndGet();
+      return;
+    }
+    throw new AssertionError(message);
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("l009-friend-push-test-");
     Database db = new Database(dir.resolve("l009.db").toString());
@@ -386,6 +550,7 @@ public final class L009FriendQueriesAndPushTest {
       suite.testThreeQueriesAndAppleMicros();
       suite.testPushBootstrapLifecycle();
       suite.testBlockListPartialPush120();
+      suite.testCodecAndPartialPusherHardening();
       System.out.println(
           "PASS: L009FriendQueriesAndPushTest assertions=" + suite.checks.get());
     } finally {

@@ -32,6 +32,7 @@ public final class L009BlockListPartialPusher {
   public static final int TAG_BLOCK_REQUEST = 9986;
   public static final int TYPE_BLOCK_REQUEST = 54829;
   public static final int TAG_LIST_MAP = 36095;
+  private static final int MIN_BLOCK_MAP_ENTRY_BYTES = 40;
 
   private L009BlockListPartialPusher() {}
 
@@ -136,8 +137,10 @@ public final class L009BlockListPartialPusher {
     String playerId = L009FriendQueryCodec.readWideString(reader);
     expectHeader(reader, TAG_BLOCK_REQUEST, TYPE_BLOCK_REQUEST, "BlockRequest");
     expectHeader(reader, TAG_LIST_MAP, P12BinaryWireCodec.MAP_TYPE_TAG, "List");
-    int count = (int) reader.u32();
-    Map<String, DecodedBlockingEntry> entries = new LinkedHashMap<>(count * 2);
+    int count =
+        L009FriendQueryCodec.validateDecodeCount(reader.u32(), reader, MIN_BLOCK_MAP_ENTRY_BYTES);
+    Map<String, DecodedBlockingEntry> entries =
+        new LinkedHashMap<>(Math.min(count, L009FriendQueryCodec.INITIAL_DECODE_CAPACITY));
     for (int i = 0; i < count; i++) {
       String key = L009FriendQueryCodec.readWideString(reader);
       expectHeader(
