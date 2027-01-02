@@ -9,12 +9,10 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import org.jfzr.data.Database;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class CharacterProgressDao {
-  private static final Logger log = LoggerFactory.getLogger(CharacterProgressDao.class);
   private final Database db;
 
   public CharacterProgressDao(Database inputDb) {
@@ -62,10 +60,9 @@ public final class CharacterProgressDao {
                     + " character_id=?"); ) {
       updateCharacterProgress.setLong(1, touchVillageOnLoginId);
       updateCharacterProgress.executeUpdate();
-    } catch (Exception failure) {
-      log.warn(
-          "[progress] \u767b\u5f55\u5237\u65b0\u57ce\u9547\u65f6\u95f4\u5931\u8d25: {}",
-          failure.getMessage());
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "登录刷新城镇时间失败: " + touchVillageOnLoginId, failure);
     }
   }
 
@@ -79,8 +76,8 @@ public final class CharacterProgressDao {
       update.setString(1, village);
       update.setLong(2, characterId);
       update.executeUpdate();
-    } catch (Exception failure) {
-      log.warn("[progress] 退出写城镇失败: {}", characterId, failure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("退出写城镇失败: " + characterId, failure);
     }
   }
 
