@@ -14,6 +14,8 @@ import org.jfzr.pvp.PvpMatchService;
 final class L006PvpAwaitingStore {
   static final String TABLE_AWAITING = "l006_pvp_awaiting_state";
 
+  private static final String COL_TOGGLE_TIMESTAMPS = "toggle_timestamps";
+
   private static final String DDL_AWAITING =
       "CREATE TABLE IF NOT EXISTS l006_pvp_awaiting_state ("
           + "character_id INTEGER PRIMARY KEY, "
@@ -22,7 +24,8 @@ final class L006PvpAwaitingStore {
           + "locked_at INTEGER NOT NULL DEFAULT 0, "
           + "last_toggle_at INTEGER NOT NULL DEFAULT 0, "
           + "toggle_window_start INTEGER NOT NULL DEFAULT 0, "
-          + "toggle_count INTEGER NOT NULL DEFAULT 0)";
+          + "toggle_count INTEGER NOT NULL DEFAULT 0, "
+          + "toggle_timestamps TEXT NOT NULL DEFAULT '')";
 
   record AwaitingRow(
       int characterId,
@@ -31,7 +34,8 @@ final class L006PvpAwaitingStore {
       long lockedAt,
       long lastToggleAt,
       long toggleWindowStart,
-      int toggleCount) {}
+      int toggleCount,
+      String toggleTimestamps) {}
 
   record TournamentEntrySnapshot(int seasonId, int characterId, String state) {}
 
@@ -40,7 +44,16 @@ final class L006PvpAwaitingStore {
   static void ensureSchema(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
       stmt.execute(DDL_AWAITING);
+      if (!hasColumn(conn, TABLE_AWAITING, COL_TOGGLE_TIMESTAMPS)) {
+        stmt.execute(
+            "ALTER TABLE l006_pvp_awaiting_state "
+                + "ADD COLUMN toggle_timestamps TEXT NOT NULL DEFAULT ''");
+      }
     }
+  }
+
+  static boolean hasCurrentSchema(Connection conn) throws SQLException {
+    return hasTable(conn, TABLE_AWAITING) && hasColumn(conn, TABLE_AWAITING, COL_TOGGLE_TIMESTAMPS);
   }
 
   static boolean hasTable(Connection conn, String tableName) throws SQLException {
@@ -132,16 +145,22 @@ final class L006PvpAwaitingStore {
     if (!hasTable(conn, TABLE_AWAITING)) {
       return null;
     }
+    boolean hasTimestamps = hasColumn(conn, TABLE_AWAITING, COL_TOGGLE_TIMESTAMPS);
     String sql =
-        "SELECT character_id, season_id, awaiting, locked_at, last_toggle_at, "
-            + "toggle_window_start, toggle_count "
-            + "FROM l006_pvp_awaiting_state WHERE character_id=? LIMIT 1";
+        hasTimestamps
+            ? "SELECT character_id, season_id, awaiting, locked_at, last_toggle_at, "
+                + "toggle_window_start, toggle_count, toggle_timestamps "
+                + "FROM l006_pvp_awaiting_state WHERE character_id=? LIMIT 1"
+            : "SELECT character_id, season_id, awaiting, locked_at, last_toggle_at, "
+                + "toggle_window_start, toggle_count "
+                + "FROM l006_pvp_awaiting_state WHERE character_id=? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
+        String timestamps = hasTimestamps ? rs.getString(8) : "";
         return new AwaitingRow(
             rs.getInt(1),
             rs.getInt(2),
@@ -149,7 +168,8 @@ final class L006PvpAwaitingStore {
             rs.getLong(4),
             rs.getLong(5),
             rs.getLong(6),
-            rs.getInt(7));
+            rs.getInt(7),
+            timestamps == null ? "" : timestamps);
       }
     }
   }
@@ -158,12 +178,13 @@ final class L006PvpAwaitingStore {
     String sql =
         "INSERT INTO l006_pvp_awaiting_state ("
             + "character_id, season_id, awaiting, locked_at, last_toggle_at, "
-            + "toggle_window_start, toggle_count) VALUES (?,?,?,?,?,?,?) "
+            + "toggle_window_start, toggle_count, toggle_timestamps) VALUES (?,?,?,?,?,?,?,?) "
             + "ON CONFLICT(character_id) DO UPDATE SET "
             + "season_id=excluded.season_id, awaiting=excluded.awaiting, "
             + "locked_at=excluded.locked_at, last_toggle_at=excluded.last_toggle_at, "
             + "toggle_window_start=excluded.toggle_window_start, "
-            + "toggle_count=excluded.toggle_count";
+            + "toggle_count=excluded.toggle_count, "
+            + "toggle_timestamps=excluded.toggle_timestamps";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, row.characterId());
       ps.setInt(2, row.seasonId());
@@ -172,11 +193,27 @@ final class L006PvpAwaitingStore {
       ps.setLong(5, row.lastToggleAt());
       ps.setLong(6, row.toggleWindowStart());
       ps.setInt(7, row.toggleCount());
+      ps.setString(8, row.toggleTimestamps() == null ? "" : row.toggleTimestamps());
       ps.executeUpdate();
     }
   }
 
-  static boolean releaseAwaitingRow(Connection conn, int characterId) throws SQLException {
+  static boolean releaseAwaitingRow(Connection conn, int characterId, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, TABLE_AWAITING)) {
+      return false;
+    }
+    String sql =
+        "UPDATE l006_pvp_awaiting_state SET awaiting=0, locked_at=0 "
+            + "WHERE character_id=? AND season_id=? AND awaiting=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, seasonId);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static boolean clearStaleAwaitingRow(Connection conn, int characterId) throws SQLException {
     if (!hasTable(conn, TABLE_AWAITING)) {
       return false;
     }

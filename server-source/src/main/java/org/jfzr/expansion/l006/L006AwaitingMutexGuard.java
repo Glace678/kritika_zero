@@ -32,7 +32,7 @@ public final class L006AwaitingMutexGuard {
   }
 
   public static boolean canInitiateTrade(P12WaveStateDao dao, int initiatorId, int targetId) {
-    return canInitiateTrade(dao, initiatorId) && canInitiateTrade(dao, targetId);
+    return checkTradeInitiation(dao, initiatorId, targetId).allowed();
   }
 
   public static boolean canEnterAutoBattle(P12WaveStateDao dao, int characterId) {
@@ -40,6 +40,9 @@ public final class L006AwaitingMutexGuard {
   }
 
   public static MutexDecision checkDungeonEntry(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return MutexDecision.block("INVALID_MUTEX_ARGUMENTS");
+    }
     if (L006PvpAwaitingService.isPvpAwaiting(dao, characterId)) {
       return MutexDecision.block("PVP_AWAITING_BLOCKS_DUNGEON");
     }
@@ -47,13 +50,30 @@ public final class L006AwaitingMutexGuard {
   }
 
   public static MutexDecision checkTradeInitiation(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return MutexDecision.block("INVALID_MUTEX_ARGUMENTS");
+    }
     if (L006PvpAwaitingService.isPvpAwaiting(dao, characterId)) {
       return MutexDecision.block("PVP_AWAITING_BLOCKS_TRADE");
     }
     return MutexDecision.allow();
   }
 
+  public static MutexDecision checkTradeInitiation(
+      P12WaveStateDao dao, int initiatorId, int targetId) {
+    if (dao == null || initiatorId <= 0 || targetId <= 0) {
+      return MutexDecision.block("INVALID_MUTEX_ARGUMENTS");
+    }
+    if (L006PvpAwaitingService.isAnyPvpAwaiting(dao, initiatorId, targetId)) {
+      return MutexDecision.block("PVP_AWAITING_BLOCKS_TRADE");
+    }
+    return MutexDecision.allow();
+  }
+
   public static MutexDecision checkAutoBattleEntry(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return MutexDecision.block("INVALID_MUTEX_ARGUMENTS");
+    }
     if (L006PvpAwaitingService.isPvpAwaiting(dao, characterId)) {
       return MutexDecision.block("PVP_AWAITING_BLOCKS_AUTOBATTLE");
     }
