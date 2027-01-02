@@ -44,6 +44,7 @@ public final class DpsKnightsRankingArchiveRegression {
       verifyStageDpsRoutes(dao);
       verifyKirenosRoutes(dao);
       verifyArchiveAndPastRoutes(dao);
+      verifyPastIntegerPaginationNoCollision(tempDir);
       verifyCombatReportDelegation(dao);
       verifyProductionUplinkAndDailyArchiveE2E(db, dao);
       verifyConcurrentThrottleSafety(dao);
@@ -396,6 +397,90 @@ public final class DpsKnightsRankingArchiveRegression {
     Map<String, Object> pastKirenos = dispatchAndEncode(
         dao, 8802, RankingPersistenceService.OP_KIRENOS_PAST, pastReq);
     check(arraySize(pastKirenos.get("Ranks")) > 0, "0xB8FA reads DailyTimer archived 2026-W51");
+  }
+
+  private static void verifyPastIntegerPaginationNoCollision(Path tempDir) throws Exception {
+    Path pageDbPath = tempDir.resolve("past_pagination.db");
+    Database pageDb = new Database(pageDbPath.toString());
+    try {
+      P12WaveStateDao pageDao = new P12WaveStateDao(pageDb);
+      seedSixtyFiveRowsForArchive(pageDao, 1_000_000L);
+      check(RankingPersistenceService.archiveCurrentSeason(pageDao, "2026-W50") == 130,
+          "archived 130 rows (65 GLOBAL + 65 KIRENOS) into 2026-W50");
+      seedSixtyFiveRowsForArchive(pageDao, 1_200_000L);
+      check(RankingPersistenceService.archiveCurrentSeason(pageDao, "2026-W51") == 130,
+          "archived 130 rows (65 GLOBAL + 65 KIRENOS) into 2026-W51");
+
+      String[] expectedSeasons = {"2026-W51", "2026-W50"};
+      for (int seasonOffset = 0; seasonOffset <= 1; seasonOffset++) {
+        String expectedSeason = expectedSeasons[seasonOffset];
+        verifyPastIntegerPagesForSeason(pageDao, seasonOffset, expectedSeason);
+      }
+
+      // Explicit invalid wide strings must still return empty instead of falling back to offset 0
+      byte[] badKeyReq = new PacketWriter().bytes(RoleListBuilder.wstr("!")).toByteArray();
+      Map<String, Object> badKeyResp = dispatchAndEncode(
+          pageDao, 5001, RankingPersistenceService.OP_PAST_DPS, badKeyReq);
+      check(Long.valueOf(0L).equals(badKeyResp.get("MaxPage")), "explicit invalid key MaxPage=0");
+      check(arraySize(badKeyResp.get("Ranks")) == 0, "explicit invalid key Ranks empty");
+    } finally {
+      pageDb.close();
+      Files.deleteIfExists(pageDbPath);
+    }
+  }
+
+  private static void seedSixtyFiveRowsForArchive(P12WaveStateDao dao, long baseDps) {
+    for (int i = 0; i < 65; i++) {
+      int cls = i < 40 ? 1 : 2;
+      RankingPersistenceService.recordDps(
+          dao, 5001 + i, "PastGlobal" + i, cls, 80,
+          RankingPersistenceService.STAGE_GROUP_GLOBAL, "PastGuild",
+          baseDps - (i * 1_000L), 20_000L + i, (i % 2 == 0));
+      RankingPersistenceService.recordDps(
+          dao, 6001 + i, "PastKnight" + i, 3, 85,
+          RankingPersistenceService.STAGE_GROUP_KIRENOS, "PastOrder",
+          baseDps - (i * 1_000L), 25_000L + i, (i % 3 == 0));
+    }
+  }
+
+  private static void verifyPastIntegerPagesForSeason(
+      P12WaveStateDao dao, int seasonOffset, String expectedSeason) {
+    for (int page = 1; page <= 7; page++) {
+      int expectedSize = page < 7 ? 10 : 5;
+      byte[] body12All = new PacketWriter().u32(page).u32(seasonOffset).u32(0).toByteArray();
+      assertPastPage(dao, RankingPersistenceService.OP_PAST_DPS, body12All,
+          page, 7L, 65L, expectedSize, expectedSeason, "0xEDAE 12B class=0");
+      assertPastPage(dao, RankingPersistenceService.OP_KIRENOS_PAST, body12All,
+          page, 7L, 65L, expectedSize, expectedSeason, "0xB8FA 12B class=0");
+
+      byte[] body12Cls1 = new PacketWriter().u32(page).u32(seasonOffset).u32(1).toByteArray();
+      int clampedCls1Page = Math.min(page, 4);
+      assertPastPage(dao, RankingPersistenceService.OP_PAST_DPS, body12Cls1,
+          clampedCls1Page, 4L, 40L, 10, expectedSeason, "0xEDAE 12B class=1");
+      assertPastPage(dao, RankingPersistenceService.OP_KIRENOS_PAST, body12Cls1,
+          page, 7L, 65L, expectedSize, expectedSeason, "0xB8FA 12B class=1");
+    }
+
+    for (int page = 2; page <= 3; page++) {
+      byte[] body8 = new PacketWriter().u32(page).u32(seasonOffset).toByteArray();
+      assertPastPage(dao, RankingPersistenceService.OP_PAST_DPS, body8,
+          page, 7L, 65L, 10, expectedSeason, "0xEDAE 8B");
+      assertPastPage(dao, RankingPersistenceService.OP_KIRENOS_PAST, body8,
+          page, 7L, 65L, 10, expectedSeason, "0xB8FA 8B");
+    }
+  }
+
+  private static void assertPastPage(
+      P12WaveStateDao dao, int opcode, byte[] body, int expectedPage,
+      long expectedMaxPage, long expectedTotal, int expectedSize,
+      String expectedSeason, String tag) {
+    Map<String, Object> ov = dispatchAndEncode(dao, 5001, opcode, body);
+    String ctx = tag + " season=" + expectedSeason + " page=" + expectedPage;
+    check(Long.valueOf(expectedMaxPage).equals(ov.get("MaxPage")), ctx + " MaxPage");
+    check(Long.valueOf(expectedTotal).equals(ov.get("TotalCount")), ctx + " TotalCount");
+    check(Long.valueOf(expectedPage).equals(ov.get("PageIndex")), ctx + " PageIndex");
+    check(arraySize(ov.get("Ranks")) == expectedSize, ctx + " Ranks size");
+    check(expectedSeason.equals(ov.get("SeasonKey")), ctx + " SeasonKey");
   }
 
   private static void verifyConcurrentThrottleSafety(P12WaveStateDao dao) throws Exception {
