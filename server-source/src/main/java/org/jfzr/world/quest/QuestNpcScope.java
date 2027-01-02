@@ -57,6 +57,10 @@ public final class QuestNpcScope {
       if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
         return STAGE;
       }
+      if (type.equals("ID") && goal.value("Key").indexOf('|') >= 0
+          && (!isSupportedAlternativeGoal(goal) || hasAmbiguousAlternative(rule, goal))) {
+        return TYPE;
+      }
       if (isNpcAttributeType(type) && hasInvalidExplicitAttributeStages(goal)) {
         return STAGE;
       }
@@ -211,25 +215,71 @@ public final class QuestNpcScope {
     return chosen;
   }
 
-  private static Alternative authoredAlternative(Value goal, String stage, String target) {
+  private static boolean isSupportedAlternativeGoal(Value goal) {
+    if (goal == null || !goal.name().equals("item") || !goal.type().equals(NPC)
+        || goal.children().size() != 4
+        || !goal.child("Type").type().equals(TYPE) || !goal.value("Type").equals("ID")
+        || !goal.child("Key").type().equals("wstring")
+        || !goal.child("Value").type().equals("uint32") || !goal.value("Value").equals("1")) {
+      return false;
+    }
     var stages = goal.child(STAGE);
     var names = stages.strings();
-    var key = goal.value("Key");
-    if (!goal.name().equals("item") || !goal.type().equals(NPC) || goal.children().size() != 4
-        || !goal.child("Type").type().equals(TYPE) || !goal.value("Type").equals("ID")
-        || !goal.child("Key").type().equals("wstring") || key.indexOf('|') < 0
-        || !goal.child("Value").type().equals("uint32") || !goal.value("Value").equals("1")
-        || !stages.type().equals("array") || !names.contains(stage)
-        || names.size() != stages.children().size() || names.stream().anyMatch(name -> !npcId(name))) {
-      return new Alternative(null, null);
+    if (!stages.type().equals("array") || names.isEmpty()
+        || names.size() != stages.children().size()
+        || !names.stream().allMatch(QuestNpcScope::npcId)) {
+      return false;
     }
     for (Value item : stages.children()) {
       if (!item.name().equals("item") || !item.type().equals("wstring") || !item.children().isEmpty()) {
-        return new Alternative(null, null);
+        return false;
       }
     }
+    var key = goal.value("Key");
+    if (key.indexOf('|') < 0) {
+      return false;
+    }
     var keys = java.util.Arrays.asList(key.split("\\|", -1));
-    if (!keys.contains(target) || keys.stream().anyMatch(name -> !npcId(name))) {
+    return keys.size() >= 2 && keys.stream().allMatch(QuestNpcScope::npcId);
+  }
+
+  private static boolean hasAmbiguousAlternative(Rule rule, Value goal) {
+    if (rule == null || !isSupportedAlternativeGoal(goal)) {
+      return false;
+    }
+    var goalStages = goal.child(STAGE).strings();
+    var goalKeys = java.util.Arrays.asList(goal.value("Key").split("\\|", -1));
+    int matches = 0;
+    for (Value other : rule.complete().child("NpcConditions").children()) {
+      if (!isSupportedAlternativeGoal(other)) {
+        continue;
+      }
+      var otherStages = other.child(STAGE).strings();
+      var otherKeys = java.util.Arrays.asList(other.value("Key").split("\\|", -1));
+      if (sharesAny(goalStages, otherStages) && sharesAny(goalKeys, otherKeys) && ++matches > 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean sharesAny(java.util.List<String> left, java.util.List<String> right) {
+    for (String item : left) {
+      if (right.contains(item)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Alternative authoredAlternative(Value goal, String stage, String target) {
+    if (!isSupportedAlternativeGoal(goal)) {
+      return new Alternative(null, null);
+    }
+    var names = goal.child(STAGE).strings();
+    var key = goal.value("Key");
+    var keys = java.util.Arrays.asList(key.split("\\|", -1));
+    if (!names.contains(stage) || !keys.contains(target)) {
       return new Alternative(null, null);
     }
     return new Alternative(key, String.join("|", names));
