@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -24,10 +25,26 @@ public final class PvpWirePayloads {
   public static final int OP_S2C_SCORE_CHANGED = 0xE131;
   public static final int SCORE_BOARD_PLAYER_TYPE16 = OpcodeHash.hash16("PvpScoreBoardPlayerInfo");
   public static final int PVP_RANK_INFO_TYPE16 = OpcodeHash.hash16("PvpRankInfo");
-  public static final int PVP_RECORD_INFO_TYPE16 = OpcodeHash.hash16("PvpRecordInfo");
+  public static final int PVP_RECORD_INFO_TYPE16 = OpcodeHash.hash16("Apple::PvpRecordInfo");
 
-  public record PvpModeRecord(
-      String mode, int wins, int losses, int draws, int rating, int maxStreak) {}
+  public record PvpModeRecord(int modeKey, int wins, int losses) {}
+
+  public static int modeKeyFor(String mode) {
+    if (mode == null || mode.isBlank()) {
+      return 0;
+    }
+    String normalized = mode.trim().toUpperCase(Locale.ROOT);
+    return switch (normalized) {
+      case "RANKED", "ALL", "OVERALL" -> 0;
+      case "1V1", "RANKED_1V1" -> 1;
+      case "DEATHMATCH", "FREE_FOR_ALL", "FFA" -> 2;
+      case "TEAM", "3V3", "RANKED_TEAM" -> 3;
+      case "PARTY", "2V2" -> 4;
+      case "TOURNAMENT_PRELIM" -> 5;
+      case "TOURNAMENT_FINALS" -> 6;
+      default -> 0x10000 | (OpcodeHash.hash16(normalized) & 0xFFFF);
+    };
+  }
 
   private PvpWirePayloads() {}
 
@@ -69,15 +86,27 @@ public final class PvpWirePayloads {
     if (records == null || records.isEmpty()) {
       return ContainerPayload.mapOf(List.of(), 0, PVP_RECORD_INFO_TYPE16);
     }
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(records.size());
+    LinkedHashMap<Integer, PvpModeRecord> aggregated = new LinkedHashMap<>();
     for (PvpModeRecord record : records) {
-      byte[] key = RoleListBuilder.wstr(record.mode() == null ? "" : record.mode());
+      if (record == null) {
+        continue;
+      }
+      int wins = Math.max(0, record.wins());
+      int losses = Math.max(0, record.losses());
+      aggregated.merge(
+          record.modeKey(),
+          new PvpModeRecord(record.modeKey(), wins, losses),
+          (a, b) -> new PvpModeRecord(
+              a.modeKey(),
+              (int) Math.min(Integer.MAX_VALUE, (long) a.wins() + b.wins()),
+              (int) Math.min(Integer.MAX_VALUE, (long) a.losses() + b.losses())));
+    }
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(aggregated.size());
+    for (PvpModeRecord record : aggregated.values()) {
+      byte[] key = new PacketWriter().u32(Integer.toUnsignedLong(record.modeKey())).toByteArray();
       byte[] value = new PacketWriter()
-          .u32(Math.max(0, record.wins()))
-          .u32(Math.max(0, record.losses()))
-          .u32(Math.max(0, record.draws()))
-          .u32(Math.max(0, record.rating()))
-          .u32(Math.max(0, record.maxStreak()))
+          .u32(record.wins())
+          .u32(record.losses())
           .toByteArray();
       entries.add(Map.entry(key, value));
     }
@@ -196,20 +225,17 @@ public final class PvpWirePayloads {
     return List.copyOf(rows);
   }
 
-  private static Map<String, PvpModeRecord> readRecordMap(PacketReader reader, int fieldTag) {
+  private static Map<Integer, PvpModeRecord> readRecordMap(PacketReader reader, int fieldTag) {
     expectHeader(reader, fieldTag, P12BinaryWireCodec.MAP_TYPE_TAG, "PvpRecordInfos");
     int count = (int) reader.u32();
-    LinkedHashMap<String, PvpModeRecord> records = new LinkedHashMap<>(count);
+    LinkedHashMap<Integer, PvpModeRecord> records = new LinkedHashMap<>(count);
     for (int i = 0; i < count; i++) {
-      String mode = readWideString(reader);
+      int modeKey = (int) reader.u32();
       expectHeader(reader, P12BinaryWireCodec.mapValueTag16(i), PVP_RECORD_INFO_TYPE16,
           "PvpRecordInfos[" + i + "]");
       int wins = (int) reader.u32();
       int losses = (int) reader.u32();
-      int draws = (int) reader.u32();
-      int rating = (int) reader.u32();
-      int maxStreak = (int) reader.u32();
-      records.put(mode, new PvpModeRecord(mode, wins, losses, draws, rating, maxStreak));
+      records.put(modeKey, new PvpModeRecord(modeKey, wins, losses));
     }
     return Map.copyOf(records);
   }

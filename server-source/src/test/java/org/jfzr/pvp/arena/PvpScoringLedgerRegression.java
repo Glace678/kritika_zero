@@ -17,8 +17,10 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.PvpMatchService.PvpRankRow;
@@ -94,7 +96,7 @@ public final class PvpScoringLedgerRegression {
     Map<String, Object> emptyRank = dispatchDecoded(db, ghost, PvpMatchService.OP_RANK_LIST);
     check(((List<PvpRankRow>) emptyRank.get("TopRankList")).isEmpty(), "empty TopRankList");
     check(((List<PvpRankRow>) emptyRank.get("MyRankList")).isEmpty(), "empty MyRankList");
-    check(((Map<String, PvpModeRecord>) emptyRank.get("PvpRecordInfos")).isEmpty(),
+    check(((Map<Integer, PvpModeRecord>) emptyRank.get("PvpRecordInfos")).isEmpty(),
         "empty PvpRecordInfos");
     check(((Number) emptyRank.get("ListCount")).intValue() == 0, "empty ListCount=0");
     check(((Number) emptyRank.get("PvpRankUpdataTime")).longValue() == 0L, "empty updateTime=0");
@@ -208,18 +210,26 @@ public final class PvpScoringLedgerRegression {
     check(Boolean.TRUE.equals(mvpReply.get("IsRankedGame")), "OP_MVP IsRankedGame=true");
 
     // Query OP_RANK_LIST for Alpha -> populated TopRankList, MyRankList, PvpRecordInfos, UpdateTime
-    Map<String, Object> alphaRank = dispatchDecoded(db, alpha, PvpMatchService.OP_RANK_LIST);
+    Packet alphaRankPacket = dispatchRaw(db, alpha, PvpMatchService.OP_RANK_LIST, EMPTY);
+    check(alphaRankPacket != null, "OP_RANK_LIST reply expected for Alpha");
+    verifyRankListNativeWireContract(alphaRankPacket.body(), 2);
+    Map<String, Object> alphaRank = PvpWirePayloads.decodeRankListReply(alphaRankPacket.body());
     List<PvpRankRow> topList = (List<PvpRankRow>) alphaRank.get("TopRankList");
     List<PvpRankRow> myList = (List<PvpRankRow>) alphaRank.get("MyRankList");
-    Map<String, PvpModeRecord> recMap = (Map<String, PvpModeRecord>) alphaRank.get("PvpRecordInfos");
+    Map<Integer, PvpModeRecord> recMap = (Map<Integer, PvpModeRecord>) alphaRank.get("PvpRecordInfos");
+    int rankedKey = PvpWirePayloads.modeKeyFor("RANKED");
+    int oneVOneKey = PvpWirePayloads.modeKeyFor("RANKED_1V1");
     check(topList.size() == 2 && topList.getFirst().characterId() == 5101
         && topList.getFirst().rank() == 1 && topList.getFirst().rating() == kill3.settlement().winnerAfter(),
         "TopRankList ordered with Alpha #1: " + topList);
     check(myList.size() == 1 && myList.getFirst().characterId() == 5101 && myList.getFirst().rank() == 1,
         "MyRankList contains Alpha #1: " + myList);
-    check(recMap.containsKey("RANKED") && recMap.get("RANKED").wins() == 1
-        && recMap.get("RANKED").losses() == 0 && recMap.get("RANKED").maxStreak() == 1,
-        "PvpRecordInfos contains accurate RANKED stats: " + recMap);
+    check(recMap.containsKey(rankedKey) && recMap.get(rankedKey).wins() == 1
+        && recMap.get(rankedKey).losses() == 0,
+        "PvpRecordInfos contains accurate RANKED(0) stats: " + recMap);
+    check(recMap.containsKey(oneVOneKey) && recMap.get(oneVOneKey).wins() == 1
+        && recMap.get(oneVOneKey).losses() == 0,
+        "PvpRecordInfos contains accurate RANKED_1V1(1) stats: " + recMap);
     check(((Number) alphaRank.get("ListCount")).intValue() == 2, "ListCount=2");
     check(((Number) alphaRank.get("PvpRankUpdataTime")).longValue() > 0L, "PvpRankUpdataTime > 0");
 
@@ -227,7 +237,7 @@ public final class PvpScoringLedgerRegression {
     Map<String, Object> bystanderRank = dispatchDecoded(db, bystander, PvpMatchService.OP_RANK_LIST);
     check(((List<PvpRankRow>) bystanderRank.get("TopRankList")).size() == 2, "bystander sees top 2");
     check(((List<PvpRankRow>) bystanderRank.get("MyRankList")).isEmpty(), "bystander MyRankList empty");
-    check(((Map<String, PvpModeRecord>) bystanderRank.get("PvpRecordInfos")).isEmpty(),
+    check(((Map<Integer, PvpModeRecord>) bystanderRank.get("PvpRecordInfos")).isEmpty(),
         "bystander PvpRecordInfos empty");
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_player_rating WHERE character_id=?", 5103) == 0,
         "read-only OP_RANK_LIST did not create row for bystander");
@@ -295,6 +305,112 @@ public final class PvpScoringLedgerRegression {
         "history loser_id must be real opponent 5302, not low-id spectator 100");
   }
 
+  private static void skipRawRankArray(PacketReader reader, int expectedFieldTag, String label) {
+    int fieldTag = reader.u16();
+    int arrayType = reader.u16();
+    check(fieldTag == expectedFieldTag && arrayType == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        label + " raw header mismatch: tag=" + fieldTag + " type=" + arrayType);
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      int itemTag = reader.u16();
+      int itemType = reader.u16();
+      check(itemTag == P12BinaryWireCodec.itemTag16(i)
+          && itemType == PvpWirePayloads.PVP_RANK_INFO_TYPE16,
+          label + "[" + i + "] raw item header mismatch");
+      reader.u32(); // rank
+      reader.u64(); // characterId
+      skipWideString(reader); // playerName
+      reader.u32(); // rating
+      reader.u32(); // wins
+      reader.u32(); // losses
+      reader.u32(); // draws
+      reader.u32(); // streak
+      reader.u32(); // gradeNumber
+      skipWideString(reader); // tier
+    }
+  }
+
+  private static void skipWideString(PacketReader reader) {
+    int codeUnits = reader.u16();
+    check(codeUnits >= 1 && codeUnits * 2 <= reader.remaining(), "valid raw wstr length");
+    reader.bytes(codeUnits * 2);
+  }
+
+  private static void verifyRankListNativeWireContract(byte[] body, int expectedMinEntries) {
+    int expectedType16 = OpcodeHash.hash16("Apple::PvpRecordInfo");
+    check(expectedType16 == 34545, "hash16(Apple::PvpRecordInfo) must be 34545");
+    PacketReader reader = new PacketReader(body);
+    reader.u32(); // Result
+    skipRawRankArray(reader, 21731, "TopRankList");
+    skipRawRankArray(reader, 15353, "MyRankList");
+    reader.u32(); // ListCount
+
+    int fieldTag = reader.u16();
+    int mapType = reader.u16();
+    check(fieldTag == 53545, "PvpRecordInfos fieldTag must be 53545, got " + fieldTag);
+    check(mapType == 52878, "PvpRecordInfos mapType must be 52878, got " + mapType);
+    int count = (int) reader.u32();
+    check(count >= expectedMinEntries,
+        "PvpRecordInfos entry count must be >= " + expectedMinEntries + ", got " + count);
+    verifyRecordMapEntries(reader, count, expectedType16);
+
+    int gradeTag = reader.u16();
+    int gradeType = reader.u16();
+    check(gradeTag == 22172 && gradeType == 21432,
+        "PvpGradeInfo header mismatch after PvpRecordInfos: " + gradeTag + ":" + gradeType);
+    reader.u32(); // PvpGradeNumber
+    reader.u32(); // BattlePoint
+    reader.u32(); // BattlePointOnline
+
+    int timeTag = reader.u16();
+    int timeType = reader.u16();
+    check(timeTag == 18285 && timeType == 30425,
+        "PvpRankUpdataTime header mismatch: " + timeTag + ":" + timeType);
+    reader.u64(); // timestamp
+    check(reader.remaining() == 0,
+        "OP_RANK_LIST trailing bytes after PvpRankUpdataTime: " + reader.remaining());
+  }
+
+  private static void verifyRecordMapEntries(PacketReader reader, int count, int expectedType16) {
+    for (int i = 0; i < count; i++) {
+      int beforeKey = reader.remaining();
+      reader.u32(); // 4-byte i32 key
+      int keyLen = beforeKey - reader.remaining();
+      check(keyLen == 4, "PvpRecordInfos[" + i + "] keyLen must be 4, got " + keyLen);
+
+      int valueTag = reader.u16();
+      int valueType16 = reader.u16();
+      check(valueTag == P12BinaryWireCodec.mapValueTag16(i),
+          "PvpRecordInfos[" + i + "] valueTag mismatch: " + valueTag);
+      check(valueType16 == 34545 && valueType16 == expectedType16,
+          "PvpRecordInfos[" + i + "] valueType16 must be 34545, got " + valueType16);
+
+      int beforeVal = reader.remaining();
+      reader.u32(); // i32 WinCount
+      reader.u32(); // i32 LoseCount
+      int valLen = beforeVal - reader.remaining();
+      check(valLen == 8, "PvpRecordInfos[" + i + "] valLen must be 8, got " + valLen);
+    }
+  }
+
+  private static void verifyRecordMapDeduplication() {
+    var payload = PvpWirePayloads.encodeRecordInfos(List.of(
+        new PvpModeRecord(1, 2, 1),
+        new PvpModeRecord(1, 3, 4),
+        new PvpModeRecord(0, 5, 5)));
+    check(payload.keyType16() == 0 && payload.valueType16() == 34545,
+        "encodeRecordInfos must use scalar keyType16=0 and valueType16=34545");
+    check(payload.mapEntries().size() == 2,
+        "duplicate modeKey entries must be deduplicated: " + payload.mapEntries().size());
+    Map.Entry<byte[], byte[]> first = payload.mapEntries().getFirst();
+    check(first.getKey().length == 4 && first.getValue().length == 8,
+        "encoded entry sizes must be 4-byte key and 8-byte value");
+    PacketReader keyReader = new PacketReader(first.getKey());
+    PacketReader valReader = new PacketReader(first.getValue());
+    check((int) keyReader.u32() == 1 && (int) valReader.u32() == 5 && (int) valReader.u32() == 5,
+        "duplicate modeKey=1 must aggregate wins=5, losses=5");
+  }
+
   private static String queryStr(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -312,6 +428,7 @@ public final class PvpScoringLedgerRegression {
     Database db = new Database(dbPath.toString());
     try {
       P12WaveStateDao dao = new P12WaveStateDao(db);
+      verifyRecordMapDeduplication();
       verifyEmptyBoardAndRankList(db);
       verifyRankedMatchFullLifecycle(db, dao);
       verifyTeamSubstageWinAndMvpSelection(db, dao);
