@@ -28,6 +28,7 @@ import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.redteam.guards.L065_StarEngraveEquipmentGuard;
 import org.jfzr.session.Session;
 
 /**
@@ -203,7 +204,8 @@ public final class StarEngraveService {
       throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
-    assertOwnsItemInTx(conn, characterId, request.itemRowId());
+    L065_StarEngraveEquipmentGuard.assertOwnsStrictEquipmentInTx(
+        conn, characterId, request.itemRowId());
     int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
     StarEngraveRuleCatalog.PieceRule pieceRule = requireLevelRule(ruleSet, currentLevel).pieceRule();
     if (request.pieceSlot() < 0 || request.pieceSlot() >= pieceRule.requiredPieces()) {
@@ -244,7 +246,8 @@ public final class StarEngraveService {
       throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
-    assertOwnsItemInTx(conn, characterId, request.itemRowId());
+    L065_StarEngraveEquipmentGuard.assertOwnsStrictEquipmentInTx(
+        conn, characterId, request.itemRowId());
     int currentLevel = StarEngraveSchema.loadStarLevel(conn, characterId, request.itemRowId());
     StarEngraveRuleCatalog.LevelRule levelRule = requireLevelRule(ruleSet, currentLevel);
     assertAllPiecesActiveInTx(
@@ -309,62 +312,6 @@ public final class StarEngraveService {
   private static boolean hasStockTables(Connection conn) throws SQLException {
     return TradeModels.tableExists(conn, "game_character")
         && TradeModels.tableExists(conn, "character_inventory");
-  }
-
-  private static void assertOwnsItemInTx(Connection conn, int characterId, long itemRowId)
-      throws SQLException {
-    String tabClause =
-        StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
-            ? " AND (tab = 0 OR equipped = 1)"
-            : "";
-    String sql =
-        "SELECT item_id FROM character_inventory "
-            + "WHERE id = ? AND character_id = ? AND stack_count = 1"
-            + tabClause
-            + unexpiredClause(conn)
-            + " LIMIT 1";
-    String itemId;
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setLong(1, itemRowId);
-      query.setInt(2, characterId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Target item not eligible for StarEngrave");
-        }
-        itemId = rows.getString(1);
-      }
-    }
-    if (itemId == null || itemId.isBlank()) {
-      throw new BusinessRejectionException("Target item id is blank");
-    }
-    assertEquipmentInItemInfo(conn, itemId);
-  }
-
-  private static void assertEquipmentInItemInfo(Connection conn, String itemId) throws SQLException {
-    if (!TradeModels.tableExists(conn, "ItemInfo")) {
-      return;
-    }
-    boolean hasTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
-    boolean hasEquipPart = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_EquipPart");
-    String predicate;
-    if (hasTab && hasEquipPart) {
-      predicate = "(InventoryTab = 'EQUIPMENT_TAB' OR COALESCE(trim(EquipInfo_EquipPart), '') <> '')";
-    } else if (hasTab) {
-      predicate = "InventoryTab = 'EQUIPMENT_TAB'";
-    } else if (hasEquipPart) {
-      predicate = "COALESCE(trim(EquipInfo_EquipPart), '') <> ''";
-    } else {
-      return;
-    }
-    String sql = "SELECT 1 FROM ItemInfo WHERE Id = ? AND " + predicate + " LIMIT 1";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setString(1, itemId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Target item is not equipment: " + itemId);
-        }
-      }
-    }
   }
 
   private static String unexpiredClause(Connection conn) throws SQLException {
