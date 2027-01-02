@@ -6,15 +6,10 @@
 
 package org.jfzr.protocol;
 
-import java.nio.charset.StandardCharsets;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -22,9 +17,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.Map.Entry;
-import org.jfzr.feature.FeaturePackets;
 import org.w3c.dom.Element;
-import org.w3c.dom.Node;
 
 import static org.jfzr.protocol.EventConfigSchema.BOOL;
 import static org.jfzr.protocol.EventConfigSchema.EVENT;
