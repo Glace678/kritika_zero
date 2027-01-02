@@ -17,6 +17,7 @@ final class AiRoomDrainRegression {
     preservesLatestObservation();
     wallClockEventsDoNotFreezeMonotonicTicks();
     forwardSkewExternalEventsDoNotFreezeManualTicks();
+    preStartForwardSkewRegistrationRebasesToFloor();
     scheduledTicksAlignToMonotonicHighWaterMark();
     rollbackEventTimestampsPreserveHoldAndCounterWindows();
     terminalActorsDoNotPoll();
@@ -186,6 +187,31 @@ final class AiRoomDrainRegression {
           "forward-skew register froze manual tickOnce: " + skewed.state());
     }
     System.out.println("AI_CLOCK_SKEW non-wall-clock forward skew does not freeze manual ticks");
+  }
+
+  static void preStartForwardSkewRegistrationRebasesToFloor() throws InterruptedException {
+    var target = new MonsterAiScheduler.TargetSnapshot(7, 100, 0, true);
+    for (long createdAtMs : new long[] {0L, 50_000L, 60_000L}) {
+      var telegraphed = new CountDownLatch(1);
+      try (var room = new MonsterAiScheduler(
+          20L,
+          1,
+          () -> target,
+          event -> {
+            if (event.serial() == 771 && event.toState() == MonsterAiBrain.State.TELEGRAPH) {
+              telegraphed.countDown();
+            }
+          },
+          null)) {
+        var mob = new MonsterAiBrain(771, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, createdAtMs);
+        room.register(mob);
+        room.start();
+        require(telegraphed.await(1500L, TimeUnit.MILLISECONDS),
+            "pre-start register with createdAtMs=" + createdAtMs
+                + " stalled after start(): state=" + mob.state());
+      }
+    }
+    System.out.println("AI_CLOCK_PRESTART pre-start forward-skew registrations rebase to floor");
   }
 
   static void scheduledTicksAlignToMonotonicHighWaterMark() throws InterruptedException {

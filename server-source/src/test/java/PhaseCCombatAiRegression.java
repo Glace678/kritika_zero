@@ -45,6 +45,7 @@ public final class PhaseCCombatAiRegression {
       AiRoomDrainRegression.preservesLatestObservation();
       AiRoomDrainRegression.wallClockEventsDoNotFreezeMonotonicTicks();
       AiRoomDrainRegression.forwardSkewExternalEventsDoNotFreezeManualTicks();
+      AiRoomDrainRegression.preStartForwardSkewRegistrationRebasesToFloor();
       AiRoomDrainRegression.scheduledTicksAlignToMonotonicHighWaterMark();
       AiRoomDrainRegression.rollbackEventTimestampsPreserveHoldAndCounterWindows();
       System.out.println("PASS ordinary AI monotonic clock and rollback guards");

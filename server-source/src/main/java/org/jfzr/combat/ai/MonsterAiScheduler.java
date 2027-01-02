@@ -297,7 +297,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     boolean alive;
     synchronized (brain) {
       long enteredMs = brain.stateEnteredMs();
-      long rebasedMs = normalizeExternalNowMs(enteredMs, true);
+      long rebasedMs = normalizeRegistrationNowMs(enteredMs);
       if (rebasedMs != enteredMs) {
         brain.rebaseClock(rebasedMs);
       }
@@ -666,6 +666,17 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     synchronized (clockLock) {
       return running.get() ? nextScheduledNowMsLocked() : mapExternalClockLocked(rawNowMs);
+    }
+  }
+
+  private long normalizeRegistrationNowMs(long rawNowMs) {
+    synchronized (clockLock) {
+      if (running.get()) {
+        long scheduledNowMs = nextScheduledNowMsLocked();
+        return rawNowMs <= scheduledNowMs ? rawNowMs : scheduledNowMs;
+      }
+      long floor = lastMonotonicMs == Long.MIN_VALUE ? 0L : lastMonotonicMs;
+      return rawNowMs > floor ? floor : rawNowMs;
     }
   }
 
