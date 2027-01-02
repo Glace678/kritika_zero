@@ -122,7 +122,10 @@ public final class DisassembleService {
     }
     consumeEquipment(connection, owner, inputs);
     if (journal != null) {
-      journal.settle(fee, wallet, rewards, grants);
+      var outcome = vault
+          ? DisassemblyJournal.RemovalOutcome.SALVAGE_VAULT
+          : DisassemblyJournal.RemovalOutcome.DESTROYED;
+      journal.settle(fee, wallet, rewards, grants, outcome);
     }
     return new Result(wallet, fee, slots, List.copyOf(grants));
   }

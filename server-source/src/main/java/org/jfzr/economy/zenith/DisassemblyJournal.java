@@ -15,10 +15,16 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.FeatureDb;
 
 public final class DisassemblyJournal {
+  public enum RemovalOutcome {
+    DESTROYED,
+    SALVAGE_VAULT
+  }
+
   private record Removed(long uid, String key) {}
 
   private final Connection connection;
@@ -50,12 +56,27 @@ public final class DisassemblyJournal {
 
   public void settle(int fee, long wallet, Map<String, Integer> expected, List<FeatureDb.InventoryChange> grants)
       throws Exception {
+    settle(fee, wallet, expected, grants, RemovalOutcome.DESTROYED);
+  }
+
+  public void settle(
+      int fee,
+      long wallet,
+      Map<String, Integer> expected,
+      List<FeatureDb.InventoryChange> grants,
+      RemovalOutcome outcome)
+      throws Exception {
+    Objects.requireNonNull(outcome, "outcome");
     if (scalar(connection, "SELECT gold FROM game_character WHERE id=?", owner) != wallet) {
       throw new IllegalArgumentException("Salvage wallet mismatch");
     }
     ledger.consume(owner, "salvage", "GOLD", 0, fee, wallet);
     for (var input : removed) {
-      StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      if (outcome == RemovalOutcome.SALVAGE_VAULT) {
+        StockIdentity.assertSalvageVaultCustody(connection, owner, input.uid(), input.key());
+      } else {
+        StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      }
       ledger.consume(owner, "salvage", item(input.key()), input.uid(), 1, 0);
     }
     var totals = new HashMap<String, Integer>();
