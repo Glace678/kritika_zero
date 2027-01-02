@@ -12,6 +12,7 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.GoldSender;
+import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -615,7 +616,7 @@ public final class EconomyPacketRouter {
       EnchantService.SlotApplyResult result) {
     int remaining = result.applyResult().remainingScrolls();
     List<FeatureDb.InvRow> inv =
-        remaining > 0 || result.wornSlot() == null
+        remaining > 0 || (!result.wardrobeWorn() && result.wornSlot() == null)
             ? new FeatureDb(ctx.database()).inventory(owner)
             : List.of();
     publishEnchantScroll(ctx, clientSession, inv, result);
@@ -652,6 +653,16 @@ public final class EconomyPacketRouter {
       int targetSlot,
       List<FeatureDb.InvRow> inv,
       EnchantService.SlotApplyResult result) {
+    if (result.wardrobeWorn()) {
+      if (WearSync.selected(ctx, clientSession)) {
+        try {
+          WearSync.publish(ctx, clientSession);
+        } catch (RuntimeException ex) {
+          log.warn("[enchant] wardrobe sync deferred after commit for char={}", owner, ex);
+        }
+      }
+      return;
+    }
     if (result.wornSlot() == null) {
       inv.stream()
           .filter(row -> row.id() == result.targetInventoryId() && !row.equipped())

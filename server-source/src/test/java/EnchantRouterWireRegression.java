@@ -19,15 +19,18 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentActionMigration;
 import org.jfzr.data.EquipmentMigration;
+import org.jfzr.data.RoleProtocolMigration;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RolePartialNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -36,6 +39,9 @@ public final class EnchantRouterWireRegression {
   private static final int OP_ENCHANT_RESULT = 0x48DF;
   private static final int OP_SET_ITEM = 0xED8C;
   private static final int OP_SET_EQUIPMENT_SLOTS = 0x4BE3;
+  private static final int OP_EQUIP_LOCATIONS = 56648;
+  private static final int OP_EQUIP_ITEMS = 48117;
+  private static final int OP_ROLE_ETC = 16326;
   private static final int[] CRC_TABLE = buildCrcTable();
 
   private static void check(boolean ok, String msg) {
@@ -108,8 +114,8 @@ public final class EnchantRouterWireRegression {
 
       testBagEnchantAndOverwrite(db, ctx, sessionA, channelA);
       testNonZeroEnchantSlotRejected(db, ctx, sessionA, channelA);
-      testWornEnchantAndExhaustedReplay(db, ctx, sessionA, channelA);
       testWornAvatarEnchant(db, ctx, sessionA, channelA);
+      testWornEnchantAndExhaustedReplay(db, ctx, sessionA, channelA);
       testExpiredAndIncompatibleRejections(db, ctx, sessionA, channelA);
       testCrossCharacterIsolation(db, ctx, sessionB, channelB);
       testMalformedFramesRejected(db, ctx, sessionA, channelA);
@@ -208,23 +214,76 @@ public final class EnchantRouterWireRegression {
   private static void testWornAvatarEnchant(
       Database db, GameContext ctx, Session session, EmbeddedChannel channel) throws Exception {
     long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104");
-    // Worn AVATAR_WEAPON at (tab=1, slot=0, id=5004) with ENCHANT_AVATAR scroll at (tab=1, slot=3, id=5104)
+    // 1. Worn AVATAR (tab=1, slot=0, id=5004) in p3_worn with ENCHANT_AVATAR scroll (tab=1, slot=3, id=5104)
     Packet avatarReq = nativePacket(OP_ENCHANT, buildEnchantPayload(1, 0, true, 1, 3, 0));
     List<Packet> replies = dispatchAndDrain(ctx, session, channel, avatarReq);
-    check(findEnchantResult(replies) == 0, "worn avatar enchant must return 0x48DF Result=0");
-    check(countOpcode(replies, OP_SET_ITEM) == 1, "worn avatar enchant must emit 1 0xED8C for scroll");
-    check(countOpcode(replies, OP_SET_EQUIPMENT_SLOTS) == 1, "worn avatar enchant must emit 1 0x4BE3");
+    check(findEnchantResult(replies) == 0, "worn avatar tab=1 enchant must return 0x48DF Result=0");
+    check(countOpcode(replies, OP_SET_ITEM) == 1, "worn avatar tab=1 enchant must emit 1 0xED8C for scroll");
+    check(countOpcode(replies, OP_SET_EQUIPMENT_SLOTS) == 0, "worn avatar tab=1 must not emit 0x4BE3");
+    check(countOpcode(replies, OP_EQUIP_LOCATIONS) == 1, "worn avatar tab=1 must emit 56648 via WearSync");
+    check(countOpcode(replies, OP_EQUIP_ITEMS) == 1, "worn avatar tab=1 must emit 48117 via WearSync");
+    check(countOpcode(replies, OP_ROLE_ETC) == 1, "worn avatar tab=1 must emit 16326 via WearSync");
     check(
         queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == scrollBefore - 1,
         "avatar enchant scroll stack must decrement by 1");
     check(
         "Enchant_Avatar_Wing".equals(queryString(db,
             "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5004 AND slot_index=0")),
-        "character_item_enchants must persist worn avatar enchant");
+        "character_item_enchants must persist worn avatar tab=1 enchant");
     check(
-        hasEncodedWornEnchant(replies, "Enchant_Avatar_Wing"),
-        "0x4BE3 frame must carry Enchant_Avatar_Wing on worn avatar");
-    System.out.println("PASS [5/10]: worn AVATAR enchant with ENCHANT_AVATAR scroll & 0x4BE3 sync");
+        hasEncodedWardrobeAvatarEnchant(
+            replies, 1, 0, "Enchant_Avatar_Wing", (1L << 32) | 9004L, Map.of(0, 0x112233, 1, 0x445566)),
+        "48117 frame must carry Enchant_Avatar_Wing, Serial, and DyePartColors on tab=1 slot=0");
+
+    // 2. Worn AVATAR_LOOK (tab=2, slot=1, id=5005) in p3_worn with last scroll (tab=1, slot=5, id=5106, stack=1)
+    Packet lookReq = nativePacket(OP_ENCHANT, buildEnchantPayload(2, 1, true, 1, 5, 0));
+    List<Packet> lookReplies = dispatchAndDrain(ctx, session, channel, lookReq);
+    check(findEnchantResult(lookReplies) == 0, "worn avatar_look tab=2 enchant must return 0x48DF Result=0");
+    check(countOpcode(lookReplies, OP_SET_ITEM) == 1, "worn avatar_look tab=2 must emit 1 empty 0xED8C for scroll");
+    check(countOpcode(lookReplies, OP_SET_EQUIPMENT_SLOTS) == 0, "worn avatar_look tab=2 must not emit 0x4BE3");
+    check(countOpcode(lookReplies, OP_EQUIP_LOCATIONS) == 1, "worn avatar_look tab=2 must emit 56648 via WearSync");
+    check(countOpcode(lookReplies, OP_EQUIP_ITEMS) == 1, "worn avatar_look tab=2 must emit 48117 via WearSync");
+    check(countOpcode(lookReplies, OP_ROLE_ETC) == 1, "worn avatar_look tab=2 must emit 16326 via WearSync");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE id=5106") == 0,
+        "last avatar scroll 5106 must be deleted when stack hits 0");
+    check(
+        "Enchant_Avatar_Wing".equals(queryString(db,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5005 AND slot_index=0")),
+        "character_item_enchants must persist worn avatar_look tab=2 enchant");
+    check(
+        hasEncodedWardrobeAvatarEnchant(
+            lookReplies, 2, 1, "Enchant_Avatar_Wing", (2L << 32) | 9005L, Map.of(0, 0xAABBCC)),
+        "48117 frame must carry Enchant_Avatar_Wing, Serial, and DyePartColors on tab=2 slot=1");
+
+    // 3. PET tab (tab=3, slot=0) and empty p3_worn slot (tab=1, slot=4) must be rejected without mutation or WearSync
+    long scrollAfterValid = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104");
+    long enchantsBeforeReject = queryLong(db, "SELECT COUNT(*) FROM character_item_enchants");
+    for (int[] invalidTarget : new int[][] {{3, 0}, {1, 4}}) {
+      List<Packet> rejectReplies =
+          dispatchAndDrain(
+              ctx,
+              session,
+              channel,
+              nativePacket(OP_ENCHANT, buildEnchantPayload(invalidTarget[0], invalidTarget[1], true, 1, 3, 0)));
+      check(
+          findEnchantResult(rejectReplies) == 1,
+          "worn tab=" + invalidTarget[0] + " slot=" + invalidTarget[1] + " must return 0x48DF Result=1");
+      check(
+          countOpcode(rejectReplies, OP_SET_ITEM) == 0
+              && countOpcode(rejectReplies, OP_SET_EQUIPMENT_SLOTS) == 0
+              && countOpcode(rejectReplies, OP_EQUIP_LOCATIONS) == 0
+              && countOpcode(rejectReplies, OP_EQUIP_ITEMS) == 0
+              && countOpcode(rejectReplies, OP_ROLE_ETC) == 0,
+          "rejected worn target tab=" + invalidTarget[0] + " must not emit inventory or WearSync frames");
+    }
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == scrollAfterValid,
+        "rejected worn pet/empty-slot enchant must not consume scroll");
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM character_item_enchants") == enchantsBeforeReject,
+        "rejected worn pet/empty-slot enchant must not mutate character_item_enchants");
+    System.out.println(
+        "PASS [5/10]: worn p3_worn AVATAR/AVATAR_LOOK enchant + WearSync 48117/Serial/Dye + PET/empty-slot rejection");
   }
 
   private static void testExpiredAndIncompatibleRejections(
@@ -424,7 +483,9 @@ public final class EnchantRouterWireRegression {
 
   private static List<Packet> dispatchAndDrain(
       GameContext ctx, Session session, EmbeddedChannel channel, Packet uplink) {
-    check(EconomyPacketRouter.tryHandle(ctx, session, uplink), "EconomyPacketRouter must handle 0x9F50");
+    try (var scope = GameBatch.forSession(ctx, session)) {
+      check(EconomyPacketRouter.tryHandle(ctx, session, uplink), "EconomyPacketRouter must handle 0x9F50");
+    }
     var out = new ArrayList<Packet>();
     for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
       try {
@@ -506,6 +567,61 @@ public final class EnchantRouterWireRegression {
   }
 
   @SuppressWarnings("unchecked")
+  private static boolean hasEncodedWardrobeAvatarEnchant(
+      List<Packet> packets,
+      int tab,
+      int slot,
+      String expectedEnchantId,
+      long expectedSerial,
+      Map<Integer, Integer> expectedDyes) {
+    for (Packet p : packets) {
+      if (p.opcode() != OP_EQUIP_ITEMS) {
+        continue;
+      }
+      Map<String, Object> decoded =
+          RolePartialNativeCodec.decode(OP_EQUIP_ITEMS, p.body()).values();
+      List<Map<String, Object>> groups = (List<Map<String, Object>>) decoded.get("EquipItems");
+      if (groups == null || tab >= groups.size()) {
+        continue;
+      }
+      List<Map<String, Object>> entries =
+          (List<Map<String, Object>>) groups.get(tab).get("Value");
+      if (entries == null || slot >= entries.size()) {
+        continue;
+      }
+      Map<String, Object> item = (Map<String, Object>) entries.get(slot).get("Item");
+      if (item == null) {
+        continue;
+      }
+      Object serial = item.get("Serial");
+      if (!(serial instanceof Number num) || num.longValue() != expectedSerial) {
+        continue;
+      }
+      List<Map<String, Object>> enchants = (List<Map<String, Object>>) item.get("Enchants");
+      if (enchants == null || !containsEnchantId(enchants, expectedEnchantId)) {
+        continue;
+      }
+      List<Map<String, Object>> dyes = (List<Map<String, Object>>) item.get("DyePartColors");
+      if (dyes == null || dyes.size() != expectedDyes.size()) {
+        continue;
+      }
+      boolean dyesMatch = true;
+      for (Map<String, Object> entry : dyes) {
+        int key = ((Number) entry.get("Key")).intValue();
+        int val = ((Number) entry.get("Value")).intValue();
+        if (!Integer.valueOf(val).equals(expectedDyes.get(key))) {
+          dyesMatch = false;
+          break;
+        }
+      }
+      if (dyesMatch) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @SuppressWarnings("unchecked")
   private static boolean containsEnchantId(List<Map<String, Object>> enchants, String expectedId) {
     for (Map<String, Object> entry : enchants) {
       Map<String, Object> val = (Map<String, Object>) entry.get("Value");
@@ -521,10 +637,25 @@ public final class EnchantRouterWireRegression {
       if (!org.jfzr.economy.TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
         st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT DEFAULT ''");
       }
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "revive_stone")) {
+        st.execute("ALTER TABLE game_character ADD COLUMN revive_stone INTEGER DEFAULT 0");
+      }
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "revive_stone_daily")) {
+        st.execute("ALTER TABLE game_character ADD COLUMN revive_stone_daily INTEGER DEFAULT 0");
+      }
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "revive_stone_pccafe")) {
+        st.execute("ALTER TABLE game_character ADD COLUMN revive_stone_pccafe INTEGER DEFAULT 0");
+      }
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "daily_time")) {
+        st.execute("ALTER TABLE game_character ADD COLUMN daily_time TEXT DEFAULT ''");
+      }
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "character_progress", "tutorial_end_at")) {
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT DEFAULT ''");
+      }
       st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
       st.execute("DELETE FROM inventory_tab_map");
       st.execute(
-          "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('AVATAR_TAB',6,'ROLE')");
+          "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('AVATAR_TAB',4,'AVATAR')");
       st.execute("DROP TABLE IF EXISTS ItemInfo");
       st.execute(
           "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
@@ -532,6 +663,7 @@ public final class EnchantRouterWireRegression {
               + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, "
               + "src_file TEXT DEFAULT '', EquipInfo_Status_key TEXT, "
               + "EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT DEFAULT '', "
+              + "EquipInfo_PetInfoId TEXT DEFAULT '', EquipInfo_EquipmentSetInfoId TEXT DEFAULT '', "
               + "UsableInfo_Params_key TEXT DEFAULT '', UsableInfo_Params_value TEXT DEFAULT '')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT, "
@@ -550,8 +682,64 @@ public final class EnchantRouterWireRegression {
           "CREATE TABLE IF NOT EXISTS equipment_instance_status("
               + "instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT DEFAULT '')");
       st.execute(
-          "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INT, Id TEXT, BaseStatusId TEXT DEFAULT '')");
+          "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INT, Id TEXT, "
+              + "BaseStatusId TEXT DEFAULT '', ActionListId TEXT DEFAULT '', "
+              + "StageDefaultActionId TEXT DEFAULT '', VillageDefaultActionId TEXT DEFAULT '', "
+              + "DefaultCustomizing_SelectedSkinColorIndex INT DEFAULT 0)");
       st.execute("INSERT OR IGNORE INTO ClassInfo(row_id,ClassType,Id,BaseStatusId) VALUES(1,1,'WARRIOR','')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Skill(row_id INTEGER PRIMARY KEY, Id TEXT, "
+              + "IsCatalapisSkill TEXT DEFAULT 'false', OwnerClassType TEXT DEFAULT '', "
+              + "UsableClassTypeList TEXT DEFAULT '', SkillDetailInfo_MinLevelToLearn TEXT DEFAULT '1')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL)");
+      st.execute(
+          "INSERT OR IGNORE INTO guild_rule VALUES('novice_leave_level','15','test'),('novice_join_level','1','test')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_novice_guild("
+              + "character_id INTEGER PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute(
+          "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES"
+              + "(1,24,0,'GeneralInfo_CN.xml'),(1001,56,1,'GeneralInfo_CN.xml')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS fatigue_rule("
+              + "id INTEGER PRIMARY KEY CHECK(id=1), base_max INTEGER NOT NULL, source TEXT NOT NULL)");
+      st.execute("INSERT OR IGNORE INTO fatigue_rule VALUES(1,70,'test')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS vip_fatigue_rule("
+              + "vip_step TEXT NOT NULL, step_level INTEGER NOT NULL, bonus INTEGER NOT NULL, "
+              + "source TEXT NOT NULL, PRIMARY KEY(vip_step,step_level))");
+      st.execute(
+          "INSERT OR IGNORE INTO vip_fatigue_rule VALUES"
+              + "('NONE',0,0,'test'),('GOLD',1,20,'test'),('PLATINUM',1,30,'test')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_fatigue("
+              + "character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, "
+              + "base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_progression("
+              + "character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_tutorial_state("
+              + "character_id INTEGER NOT NULL, tutorial_id TEXT NOT NULL, PRIMARY KEY(character_id,tutorial_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS tutorial_progress_marker("
+              + "tutorial_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ui_tutorial_notice_policy("
+              + "tutorial_id TEXT PRIMARY KEY, suppress_notice INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_equip_unlock("
+              + "character_id INTEGER NOT NULL, equip_part TEXT NOT NULL, PRIMARY KEY(character_id,equip_part))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS quest_equip_part_enum("
+              + "name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
       st.execute(
@@ -569,6 +757,8 @@ public final class EnchantRouterWireRegression {
       st.execute(
           "CREATE TABLE IF NOT EXISTS vip_level_rule(level INT, min_point INT, tier TEXT, sub INT)");
       st.execute(
+          "INSERT OR IGNORE INTO vip_level_rule VALUES(0,0,'NONE',0),(1,0,'GOLD',1),(15,0,'PLATINUM',1)");
+      st.execute(
           "CREATE TABLE IF NOT EXISTS account_vip(account_id INT, membership_expire INT, vip_point INT)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INT, status_key TEXT, value INT)");
@@ -582,6 +772,8 @@ public final class EnchantRouterWireRegression {
       st.execute(
           "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
               + "(101,10,0,'AliceHero',1,40,10000),(102,11,0,'BobHero',1,40,10000)");
+      st.execute(
+          "INSERT OR IGNORE INTO character_progression(character_id,skill_points) VALUES(101,10),(102,10)");
       st.execute(
           "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
               + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect) VALUES"
@@ -603,26 +795,76 @@ public final class EnchantRouterWireRegression {
           "INSERT INTO item_detail(equip_id,item_def_id,item_level,grade,equip_part,attack_power) VALUES"
               + "(1,'Sword_Enchant_Test',40,'RARE','MAIN_WEAPON',120.0),"
               + "(5,'Avatar_Weapon_Test',40,'RARE','AVATAR_WEAPON',0.0)");
-      st.execute(
-          "INSERT OR IGNORE INTO equipment_slot_map(slot,equip_tab,tab_index,slot_index,inventory_tab,enabled,required_unlock) VALUES"
-              + "('AVATAR_WEAPON','AVATAR',1,0,'AVATAR_TAB',1,NULL)");
+      var gearSchema =
+          Class.forName("org.jfzr.feature.GearRevisionSchema")
+              .getDeclaredMethod("schema", Connection.class);
+      gearSchema.setAccessible(true);
+      gearSchema.invoke(null, conn);
+      var prefSchema =
+          Class.forName("org.jfzr.feature.WearPreferences")
+              .getDeclaredMethod("schema", Connection.class);
+      prefSchema.setAccessible(true);
+      prefSchema.invoke(null, conn);
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
               + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
               + "(5001,101,0,0,9001,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,5,''),"
               + "(5002,101,0,-1,9002,1,'Sword_Enchant_Test',1,'RARE',100.0,1,1,0,7,''),"
               + "(5003,101,1,1,9003,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,0,'2020-01-01 00:00:00'),"
-              + "(5004,101,0,-1,9004,1,'Avatar_Weapon_Test',5,'RARE',100.0,1,1,6,0,''),"
+              + "(5004,101,0,-1,9004,1,'Avatar_Weapon_Test',5,'RARE',100.0,1,1,4,0,''),"
+              + "(5005,101,0,-1,9005,2,'Avatar_Weapon_Test',5,'RARE',100.0,1,1,4,0,''),"
               + "(5101,101,0,0,9101,0,'Enchant_Attack_Rare',2,'RARE',0.0,3,0,1,0,''),"
               + "(5102,101,1,1,9102,0,'Enchant_Crit_High',3,'HIGH',0.0,2,0,1,0,''),"
               + "(5103,101,2,2,9103,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0,'2020-01-01 00:00:00'),"
-              + "(5104,101,3,3,9104,0,'Enchant_Avatar_Wing',4,'RARE',0.0,2,0,1,0,''),"
+              + "(5104,101,3,3,9104,0,'Enchant_Avatar_Wing',4,'RARE',0.0,3,0,1,0,''),"
+              + "(5106,101,5,5,9106,0,'Enchant_Avatar_Wing',4,'RARE',0.0,1,0,1,0,''),"
               + "(6001,102,0,0,9201,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,0,'')");
       st.execute(
           "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id) VALUES"
-              + "(101,'MAIN_WEAPON',1,5002),"
-              + "(101,'AVATAR_WEAPON',5,5004)");
+              + "(101,'MAIN_WEAPON',1,5002)");
+      st.execute(
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+              + "(101,1,0,5004,1),"
+              + "(101,2,1,5005,1)");
+      var guildTables =
+          org.jfzr.data.GuildMigration.class.getDeclaredMethod("createGuildTables", java.sql.Statement.class);
+      guildTables.setAccessible(true);
+      guildTables.invoke(null, st);
+      st.execute(
+          "INSERT INTO p3_dye(instance,channel,color) VALUES"
+              + "(5004,0," + 0x112233 + "),"
+              + "(5004,1," + 0x445566 + "),"
+              + "(5005,0," + 0xAABBCC + ")");
     }
+    String resRoot = Path.of("resource-minimal").toAbsolutePath().toString();
+    RoleProtocolMigration.apply(db, resRoot);
+    attachDummyCatalog(db);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void attachDummyCatalog(Database db) throws Exception {
+    var catalogsField = org.jfzr.feature.SoloGuildProgress.class.getDeclaredField("CATALOGS");
+    catalogsField.setAccessible(true);
+    Map<Database, Object> catalogs = (Map<Database, Object>) catalogsField.get(null);
+    Class<?> catalogClass = Class.forName("org.jfzr.feature.AppearanceCatalog");
+    var ctor = catalogClass.getDeclaredConstructors()[0];
+    ctor.setAccessible(true);
+    Object[] args = new Object[ctor.getParameterCount()];
+    Class<?>[] types = ctor.getParameterTypes();
+    for (int i = 0; i < types.length; i++) {
+      if (types[i] == int.class) {
+        args[i] = 0;
+      } else if (types[i] == String.class) {
+        args[i] = "";
+      } else if (types[i] == List.class) {
+        args[i] = List.of();
+      } else if (types[i] == java.util.Set.class) {
+        args[i] = java.util.Set.of();
+      } else if (types[i] == Map.class) {
+        args[i] = Map.of();
+      }
+    }
+    catalogs.put(db, ctor.newInstance(args));
   }
 
   private static Packet nativePacket(int opcode, byte[] payload) {
