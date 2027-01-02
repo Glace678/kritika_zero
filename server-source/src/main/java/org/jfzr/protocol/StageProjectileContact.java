@@ -255,10 +255,10 @@ final class StageProjectileContact {
     }
 
     if (fromPlayer && room.soloRaid != null && "BOSS".equals(npc.actor().rank())) {
-      double ratio = room.roster.monsterHp(npcSerial) / (double) npc.maxHp();
+      double ratio = soloRaidBossHpRatio(room.roster.monsterHp(npcSerial), npc.maxHp());
       double bonus =
           room.soloRaid.phaseSupport(
-              Math.clamp(ratio, 0, 1),
+              ratio,
               Math.max(0, System.nanoTime() - room.raidStarted) / 1_000_000_000L);
       authoritativeDamage *= bonus;
       adjustment *= bonus;
@@ -274,6 +274,13 @@ final class StageProjectileContact {
     return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
         fromPlayer, exHit, npcSerial, skill, critical, back, counter, airborne, now,
         authoritativeDamage);
+  }
+
+  static double soloRaidBossHpRatio(double currentHp, long maxHp) {
+    if (currentHp < 0.0 || maxHp <= 0L) {
+      return 1.0;
+    }
+    return Math.clamp(currentHp / (double) maxHp, 0.0, 1.0);
   }
 
   static DamageFormulaEngine.Attack projectileAttack(StageCombatState room, int npcSerial,
