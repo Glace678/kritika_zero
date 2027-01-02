@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.CollectionPassiveService.Category;
 import org.jfzr.feature.CollectionPassiveService.Entry;
 
@@ -129,9 +130,16 @@ public final class EquipmentCollectionSupport {
     return entry;
   }
 
+  private static final String SERIAL_EXPR =
+      "COALESCE(NULLIF(((COALESCE(v.item_serial_hi,0)<<32) | (v.item_serial & 4294967295)),0),v.id)";
+
   private static long resolveAccountId(Connection connection, long characterId)
       throws SQLException {
-    long accountId = one(connection, "SELECT account_id FROM game_character WHERE id=?", characterId);
+    String sql =
+        hasColumn(connection, "game_character", "delete_at")
+            ? "SELECT account_id FROM game_character WHERE id=? AND delete_at IS NULL"
+            : "SELECT account_id FROM game_character WHERE id=?";
+    long accountId = one(connection, sql, characterId);
     require(accountId > 0);
     return accountId;
   }
@@ -166,17 +174,24 @@ public final class EquipmentCollectionSupport {
     if (entry.targetItems().isEmpty()) {
       return;
     }
+    if (StockIdentity.hasIdentityColumns(connection)) {
+      StringBuilder sql =
+          new StringBuilder(
+              "SELECT " + SERIAL_EXPR + " FROM character_inventory v"
+                  + " WHERE v.character_id=? AND v.item_id=? AND v.stack_count>0 AND v.equipped=0");
+      appendEligibilityFilters(connection, sql);
+      String query = sql.toString();
+      for (String itemId : entry.targetItems()) {
+        require(hasEligibleCustodyCopy(connection, query, characterId, itemId));
+      }
+      return;
+    }
     StringBuilder sql =
         new StringBuilder(
-            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " AND stack_count>0 AND equipped=0");
-    if (hasInventoryColumn(connection, "slot_index")) {
-      sql.append(" AND coalesce(slot_index, 0) >= 0");
-    }
-    if (hasInventoryColumn(connection, "expire_time")) {
-      sql.append(
-          " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))");
-    }
+            "SELECT count(*) FROM character_inventory v"
+                + " WHERE v.character_id=? AND v.item_id=? AND v.stack_count>0 AND v.equipped=0");
+    appendEligibilityFilters(connection, sql);
+    appendFallbackCustodyFilters(connection, sql);
     String query = sql.toString();
     for (String itemId : entry.targetItems()) {
       long owned = one(connection, query, characterId, itemId);
@@ -184,17 +199,116 @@ public final class EquipmentCollectionSupport {
     }
   }
 
-  private static boolean hasInventoryColumn(Connection connection, String columnName)
+  private static void appendEligibilityFilters(Connection connection, StringBuilder sql)
       throws SQLException {
-    try (PreparedStatement ps =
-            connection.prepareStatement("PRAGMA table_info(character_inventory)");
-        ResultSet rs = ps.executeQuery()) {
-      while (rs.next()) {
-        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
-          return true;
+    if (hasColumn(connection, "character_inventory", "slot_index")) {
+      sql.append(" AND v.slot_index IS NOT NULL AND v.slot_index >= 0");
+    }
+    if (hasColumn(connection, "character_inventory", "expire_time")) {
+      sql.append(
+          " AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))");
+    }
+    if (!hasColumn(connection, "character_inventory", "id")) {
+      return;
+    }
+    if (CardDeckSupport.tableExists(connection, "character_equipment")
+        && hasColumn(connection, "character_equipment", "instance_id")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM character_equipment e WHERE e.instance_id=v.id)");
+    }
+    if (CardDeckSupport.tableExists(connection, "p3_worn")
+        && hasColumn(connection, "p3_worn", "instance")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM p3_worn w WHERE w.instance=v.id)");
+    }
+  }
+
+  private static boolean hasEligibleCustodyCopy(
+      Connection connection, String query, long characterId, String itemId) throws SQLException {
+    List<Long> candidateUids = new ArrayList<>();
+    try (PreparedStatement ps = connection.prepareStatement(query)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          candidateUids.add(rs.getLong(1));
         }
       }
-      return false;
+    }
+    for (long uid : candidateUids) {
+      if (uid != 0L && StockIdentity.countActiveCustody(connection, uid) == 1L) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void appendFallbackCustodyFilters(Connection connection, StringBuilder sql)
+      throws SQLException {
+    if (!hasColumn(connection, "character_inventory", "id")) {
+      return;
+    }
+    String uidExpr = fallbackUidExpression(connection);
+    if (CardDeckSupport.tableExists(connection, "economy_auction_escrow")
+        && hasColumn(connection, "economy_auction_escrow", "item_uid")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM economy_auction_escrow t WHERE t.item_uid=")
+          .append(uidExpr).append(')');
+    }
+    if (CardDeckSupport.tableExists(connection, "auction_listings")
+        && hasColumn(connection, "auction_listings", "status")
+        && hasColumn(connection, "auction_listings", "item_uid")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM auction_listings t"
+          + " WHERE t.status='ACTIVE' AND t.item_uid=").append(uidExpr).append(')');
+    }
+    if (CardDeckSupport.tableExists(connection, "mail_attachments")
+        && hasColumn(connection, "mail_attachments", "state")
+        && hasColumn(connection, "mail_attachments", "item_uid")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM mail_attachments t"
+          + " WHERE t.state='HELD' AND t.item_uid=").append(uidExpr).append(')');
+    }
+    if (CardDeckSupport.tableExists(connection, "trade_escrow_items")
+        && hasColumn(connection, "trade_escrow_items", "state")
+        && hasColumn(connection, "trade_escrow_items", "item_uid")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM trade_escrow_items t"
+          + " WHERE t.state='HELD' AND t.item_uid=").append(uidExpr).append(')');
+    }
+    if (CardDeckSupport.tableExists(connection, "p14_salvage_recovery")
+        && hasColumn(connection, "p14_salvage_recovery", "item_serial")
+        && hasColumn(connection, "p14_salvage_recovery", "item_serial_hi")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM p14_salvage_recovery t"
+          + " WHERE ((COALESCE(t.item_serial_hi,0)<<32) | (t.item_serial & 4294967295))=")
+          .append(uidExpr).append(')');
+    }
+    if (CardDeckSupport.tableExists(connection, "track2_merchant_sale")
+        && hasColumn(connection, "track2_merchant_sale", "was_full")
+        && hasColumn(connection, "track2_merchant_sale", "serial_lo")
+        && hasColumn(connection, "track2_merchant_sale", "serial_hi")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM track2_merchant_sale t"
+          + " WHERE t.was_full=1 AND ((COALESCE(t.serial_hi,0)<<32) | (t.serial_lo & 4294967295))=")
+          .append(uidExpr).append(')');
+    }
+  }
+
+  private static String fallbackUidExpression(Connection connection) throws SQLException {
+    boolean hasLo = hasColumn(connection, "character_inventory", "item_serial");
+    boolean hasHi = hasColumn(connection, "character_inventory", "item_serial_hi");
+    if (hasLo && hasHi) {
+      return SERIAL_EXPR;
+    }
+    if (hasLo) {
+      return "COALESCE(NULLIF((v.item_serial & 4294967295),0),v.id)";
+    }
+    return "v.id";
+  }
+
+  private static boolean hasColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT 1 FROM pragma_table_info(?) WHERE lower(name)=lower(?) LIMIT 1")) {
+      ps.setString(1, tableName);
+      ps.setString(2, columnName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
