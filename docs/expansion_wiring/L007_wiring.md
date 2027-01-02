@@ -246,3 +246,29 @@ if (!l007Report.legacyBypassAlerts().isEmpty()) {
 - **邮件回退链路不变**：`L007BettingConservationEngine.bettingPoolAccount(roundId)` 继续使用 `"betting:round:" + roundId`，满足 `OrdinaryMailJournal.java:L234-L236` 正则 `betting:round:[1-9][0-9]{0,18}`，玩家钱包满额时发往 `escrow:mail:<charId>:<mailId>` 的审计验证保持 100% 兼容。
 - **表结构增量隔离**：新增表均以 `l007_betting_*` 命名，不修改 `p12_betting_round`、`p12_betting_ticket` 或 `economy_double_entry_journal` 既有列定义。
 - **验证入口**：接线完成后运行 `python3 server-source/build.py --build-dir /tmp/build-l007`、`L007BettingConservationTest` 及 `LoopG11BettingClosureRegression`。
+
+---
+
+# L007 满钱包邮件托管操作码对齐（`0xA89C`）与只读外部边界说明
+
+## 1. 变更摘要
+
+- `L007BettingLedgerSupport.disburseVoidRefundInTx`（流局退款满钱包回退）与 `L007BettingConservationEngine.disburseToCharacterOrMail`（派彩/退款满钱包回退）不再复用直接入钱包分支的 `0xAB57`（`P12EconomyService.OP_BETTING_REWARD`）账本写入器，改为经由 `L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(P12EconomyService.OP_BETTING_REWARD)` 解析对齐后的 `0xA89C` 操作码写入 `betting:round:<roundId> -> escrow:mail:<characterId>:<mailId>` 托管分录。
+- 直接入钱包派彩/退款分支继续沿用 `0xAB57` 与原有幂等键契约（`l007:bet:payout:<roundId>:<characterId>` / `l007:bet:void:<roundId>:<characterId>`），零破坏既有行为。
+- 满钱包 `"BETTING"` / `"BETTING_VOID"` 回退邮件现可通过 `OrdinaryMailJournal.bookedEscrow` 核验，支持玩家 `MailService.claim` 领取、删信以及 `MailEscrow` 角色删号清算。
+
+## 2. 只读外部边界（不在本次 L007 写锁范围内）
+
+以下共享/禁区文件问题仅作边界标注，需在后续共享文件合流窗口单独处理：
+
+1. **存量 `P12EconomyService.disburseBettingPayoutByMailInTx` 仍以 `0xAB57` 记账**：位于 `server-source/src/main/java/org/jfzr/feature/P12EconomyService.java:L46,L920-L933`，属于共享只读边界，未在本次 L007 独占分支修改。
+2. **`MailService.deliverEscrowedItem` 软删角色白名单未包含竞猜邮件类型**：位于 `server-source/src/main/java/org/jfzr/economy/MailService.java:L353-L357`，仅对 `"AUCTION"` / `"CASH_EXCHANGE"` / `"TRADE"` 放行软删角色托管退款，未包含 `"BETTING"` / `"BETTING_VOID"`，属于 Astra 禁区只读约束。
+
+## 3. 回归验证入口
+
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py --build-dir /tmp/kz-build
+java -ea -cp "/tmp/tc:/tmp/kz-build/server.jar:app/lib/*" org.jfzr.expansion.L007BettingMailEscrowRegressionTest
+java -ea -cp "/tmp/tc:/tmp/kz-build/server.jar:app/lib/*" org.jfzr.expansion.L007BettingLifecycleTest
+java -ea -cp "/tmp/tc:/tmp/kz-build/server.jar:app/lib/*" org.jfzr.expansion.l007.L007BettingConservationTest
+```

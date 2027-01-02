@@ -22,6 +22,7 @@ import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l007.L007BettingLifecycleEngine.RoundStateSnapshot;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.redteam.guards.L073_BettingEscrowGuard;
 
 final class L007BettingLedgerSupport {
   private L007BettingLedgerSupport() {}
@@ -186,10 +187,10 @@ final class L007BettingLedgerSupport {
               + ", poolBalance=" + poolBalance + ", refund=" + refundAmount);
     }
     String idemKey = L007BettingLifecycleEngine.voidRefundIdemKey(roundId, characterId);
-    var ledger =
-        new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, idemKey);
     long[] wallet = readWalletInTx(conn, characterId);
     if (refundAmount <= (long) Integer.MAX_VALUE - wallet[0]) {
+      var ledger =
+          new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, idemKey);
       long nextGold = creditWalletGoldInTx(conn, characterId, wallet[0], wallet[1], refundAmount);
       ledger.transfer(
           poolAccount,
@@ -201,8 +202,12 @@ final class L007BettingLedgerSupport {
           nextGold);
       return;
     }
+    int mailOpcode =
+        L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(
+            P12EconomyService.OP_BETTING_REWARD);
+    var mailLedger = new UnifiedGameLedgerRepository(conn, mailOpcode, idemKey);
     disburseOverflowRefundByMailInTx(
-        conn, ledger, poolAccount, poolBalance, roundId, characterId, refundAmount);
+        conn, mailLedger, poolAccount, poolBalance, roundId, characterId, refundAmount);
   }
 
   private static void disburseOverflowRefundByMailInTx(
