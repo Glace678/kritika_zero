@@ -225,29 +225,23 @@ public final class L007MiniGameModeCatalog {
     int rawNext = Math.min(config.boardTiles(), currentPosition + diceRoll);
     TileEventKind event = tileEventAt(config, rawNext);
     return switch (event) {
-      case GOAL -> evaluateGoalTile(config, elapsedMs);
+      case GOAL -> evaluateGoalTile(config);
       case OBSTACLE -> evaluateObstacleTile(config, rawNext, dodged);
-      case BOOST -> evaluateBoostTile(config, rawNext);
+      case BOOST -> evaluateBoostTile(config, rawNext, dodged);
       case COOP_SWITCH -> new TileStepOutcome(rawNext, event, 40, 60, false, false);
       case BONUS_GOLD -> new TileStepOutcome(rawNext, event, 25, 0, false, false);
       case NORMAL -> evaluateNormalTile(config, rawNext);
     };
   }
 
-  private static TileStepOutcome evaluateGoalTile(ModeConfig config, long elapsedMs) {
+  private static TileStepOutcome evaluateGoalTile(ModeConfig config) {
     int baseGoalScore = switch (config.kind()) {
       case OBSTACLE_RACE -> 120;
       case TEAM_COOP -> 100;
       case TIME_ATTACK_SPRINT -> 150;
     };
-    int finalScore = baseGoalScore;
-    if (config.kind() == ModeKind.TIME_ATTACK_SPRINT
-        && elapsedMs > 0L
-        && elapsedMs <= config.sprintThresholdMs()) {
-      finalScore = (int) Math.round(baseGoalScore * config.sprintMultiplier());
-    }
     int teamDelta = config.kind() == ModeKind.TEAM_COOP ? 80 : 0;
-    return new TileStepOutcome(config.boardTiles(), TileEventKind.GOAL, finalScore, teamDelta, false, true);
+    return new TileStepOutcome(config.boardTiles(), TileEventKind.GOAL, baseGoalScore, teamDelta, false, true);
   }
 
   private static TileStepOutcome evaluateObstacleTile(ModeConfig config, int landedPos, boolean dodged) {
@@ -263,15 +257,39 @@ public final class L007MiniGameModeCatalog {
     return new TileStepOutcome(penaltyPos, TileEventKind.OBSTACLE, scorePenalty, 0, true, false);
   }
 
-  private static TileStepOutcome evaluateBoostTile(ModeConfig config, int landedPos) {
+  private static TileStepOutcome evaluateBoostTile(ModeConfig config, int landedPos, boolean dodged) {
     int extraSteps = config.kind() == ModeKind.TEAM_COOP ? 1 : 2;
     int boostedPos = Math.min(config.boardTiles(), landedPos + extraSteps);
-    boolean reachedGoal = boostedPos >= config.boardTiles();
-    int score = config.kind() == ModeKind.TIME_ATTACK_SPRINT ? 50 : 40;
+    int boostScore = config.kind() == ModeKind.TIME_ATTACK_SPRINT ? 50 : 40;
     if (config.kind() == ModeKind.TEAM_COOP) {
-      score = 30;
+      boostScore = 30;
     }
-    return new TileStepOutcome(boostedPos, TileEventKind.BOOST, score, 0, false, reachedGoal);
+    TileEventKind landingEvent = tileEventAt(config, boostedPos);
+    return switch (landingEvent) {
+      case GOAL -> {
+        TileStepOutcome goal = evaluateGoalTile(config);
+        yield new TileStepOutcome(
+            goal.newPosition(),
+            TileEventKind.BOOST,
+            boostScore + goal.scoreDelta(),
+            goal.teamScoreDelta(),
+            false,
+            true);
+      }
+      case OBSTACLE -> {
+        TileStepOutcome obstacle = evaluateObstacleTile(config, boostedPos, dodged);
+        yield new TileStepOutcome(
+            obstacle.newPosition(),
+            TileEventKind.BOOST,
+            boostScore + obstacle.scoreDelta(),
+            0,
+            obstacle.obstacleHit(),
+            false);
+      }
+      case BONUS_GOLD -> new TileStepOutcome(boostedPos, TileEventKind.BOOST, boostScore + 25, 0, false, false);
+      case COOP_SWITCH -> new TileStepOutcome(boostedPos, TileEventKind.BOOST, boostScore + 40, 60, false, false);
+      case BOOST, NORMAL -> new TileStepOutcome(boostedPos, TileEventKind.BOOST, boostScore, 0, false, false);
+    };
   }
 
   private static TileStepOutcome evaluateNormalTile(ModeConfig config, int landedPos) {
