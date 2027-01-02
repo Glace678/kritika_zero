@@ -103,6 +103,10 @@ final class ReforgeDiceCatalog {
     return parsed;
   }
 
+  boolean hasDiceRules() {
+    return !exactRules.isEmpty() || !prefixRules.isEmpty();
+  }
+
   DiceRule matchDice(String itemId) {
     if (itemId == null || itemId.isBlank()) {
       return null;
@@ -280,9 +284,6 @@ final class ReforgeDiceCatalog {
         prefixes.add(rule);
       }
     }
-    if (exact.isEmpty() && prefixes.isEmpty()) {
-      return null;
-    }
     return new ReforgeDiceCatalog(exact, prefixes, validOptions, bonuses);
   }
 
@@ -292,14 +293,28 @@ final class ReforgeDiceCatalog {
     if (itemId.isEmpty() && itemPrefix.isEmpty()) {
       return null;
     }
+    String ruleKey = itemId.isEmpty() ? ("prefix:" + itemPrefix) : itemId;
     String materialId = readField(entry, "MaterialItemId", "ReforgeMaterialItemId", "material_item_id");
-    int materialCount = parseNonNegativeInt(readField(entry, "MaterialCount", "ReforgeMaterialCount", "material_count"), 0);
-    long goldCost = parseNonNegativeLong(readField(entry, "GoldCost", "ReforgeGoldCost", "gold_cost"), 0L);
+    String rawMaterialCount = readField(entry, "MaterialCount", "ReforgeMaterialCount", "material_count");
+    String rawGoldCost = readField(entry, "GoldCost", "ReforgeGoldCost", "gold_cost");
+    if (rawMaterialCount.isEmpty() || rawGoldCost.isEmpty()) {
+      log.warn("Rejecting dice rule {}: missing MaterialCount or GoldCost", ruleKey);
+      return null;
+    }
+    int materialCount = parseNonNegativeInt(rawMaterialCount, -1);
+    long goldCost = parseNonNegativeLong(rawGoldCost, -1L);
     int slotCount = parseNonNegativeInt(readField(entry, "OptionSlotCount", "SlotCount", "option_slot_count"), 0);
     if (materialCount < 0 || goldCost < 0L || slotCount < 1 || slotCount > MAX_SLOTS) {
+      log.warn("Rejecting dice rule {}: invalid cost or slot count", ruleKey);
+      return null;
+    }
+    boolean allowZeroCost = Boolean.parseBoolean(readField(entry, "AllowZeroCost", "allow_zero_cost"));
+    if (materialCount == 0 && goldCost == 0L && !allowZeroCost) {
+      log.warn("Rejecting dice rule {}: zero MaterialCount and GoldCost without AllowZeroCost", ruleKey);
       return null;
     }
     if (materialCount > 0 && materialId.isEmpty()) {
+      log.warn("Rejecting dice rule {}: positive MaterialCount without MaterialItemId", ruleKey);
       return null;
     }
     boolean allowLock = Boolean.parseBoolean(readField(entry, "AllowLock", "allow_lock"));
