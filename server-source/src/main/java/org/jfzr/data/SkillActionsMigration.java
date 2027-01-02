@@ -15,14 +15,12 @@ public final class SkillActionsMigration {
   private SkillActionsMigration() {}
 
   public static void apply(Database database) {
-    try (Connection connection = database.open()) {
-      MigrationTransaction.run(connection, () -> {
-        install(connection);
-        fillMissingMarkers(connection);
-      });
-    } catch (SQLException | RuntimeException failure) {
-      throw new IllegalStateException("Migrate skill actions failed", failure);
-    }
+    GameCatalogStep.SKILL_ACTION.apply(database, null);
+  }
+
+  static void restore(Connection connection) throws SQLException {
+    install(connection);
+    fillMissingMarkers(connection);
   }
 
   private static void install(Connection connection) throws SQLException {

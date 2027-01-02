@@ -14,18 +14,15 @@ public final class LauncherMigration {
   private LauncherMigration() {}
 
   public static void apply(Database database) {
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
-      connection.setAutoCommit(false);
-      statement.execute(
-          "INSERT OR IGNORE INTO gameplay_setting(key,value,source)"
-              + " VALUES('progression.experience_multiplier','3','ISSUE-081 launcher default')");
-      add(connection, "base_amount", "INTEGER");
-      add(connection, "multiplier", "INTEGER");
-      connection.commit();
-    } catch (Exception failure) {
-      throw new IllegalStateException("Launcher migration failed", failure);
-    }
+    GameCatalogStep.LAUNCHER.apply(database, null);
+  }
+
+  static void restore(Connection connection, Statement statement) throws Exception {
+    statement.execute(
+        "INSERT OR IGNORE INTO gameplay_setting(key,value,source)"
+            + " VALUES('progression.experience_multiplier','3','ISSUE-081 launcher default')");
+    add(connection, "base_amount", "INTEGER");
+    add(connection, "multiplier", "INTEGER");
   }
 
   private static void add(Connection connection, String addKey, String inputAddKey)

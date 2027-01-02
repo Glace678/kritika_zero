@@ -35,7 +35,7 @@ public final class StageCombatPowerMigration {
       "RequiredCriticalRatingList\\[(\\d+)\\]\\s*=\\s*([0-9.eE+-]+)\\s*;");
 
   public static void apply(Database database, String resourceRoot) {
-    CombatCatalogStep.POWER.apply(database, resourceRoot);
+    GameCatalogStep.POWER.apply(database, resourceRoot);
   }
 
   static void restore(Connection connection, Statement statement, Path path) throws Exception {

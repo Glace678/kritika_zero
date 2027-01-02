@@ -23,19 +23,13 @@ public final class ClassActorStatusMigration {
   private ClassActorStatusMigration() {}
 
   public static void apply(Database database, String resourcePath) {
-    Path resource = (resourcePath != null && !resourcePath.isBlank()
-        ? Path.of(resourcePath) : database.file().getParent().resolve("../../Resource"))
-        .toAbsolutePath().normalize().resolve("Common/Database");
+    GameCatalogStep.CLASS_ACTOR.apply(database, resourcePath);
+  }
 
-    try (var connection = database.open()) {
-      MigrationTransaction.run(connection, () -> {
-        ensureTables(connection);
-        for (String source : sourcePaths(connection)) {
-          importActorSource(connection, resource, source);
-        }
-      });
-    } catch (Exception failure) {
-      throw new IllegalStateException("Import class-specific actor defaults failed", failure);
+  static void restore(Connection connection, Path directory) throws Exception {
+    ensureTables(connection);
+    for (String source : sourcePaths(connection)) {
+      importActorSource(connection, directory, source);
     }
   }
 

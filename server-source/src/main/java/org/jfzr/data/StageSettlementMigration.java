@@ -23,7 +23,7 @@ public final class StageSettlementMigration {
   private StageSettlementMigration() {}
 
   public static void apply(Database database, String resourceRoot) {
-    CombatCatalogStep.SETTLEMENT.apply(database, resourceRoot);
+    GameCatalogStep.SETTLEMENT.apply(database, resourceRoot);
   }
 
   static void populate(Connection connection, Statement statement, Path root) throws Exception {

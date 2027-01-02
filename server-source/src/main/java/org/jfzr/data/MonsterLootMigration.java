@@ -28,7 +28,7 @@ public final class MonsterLootMigration {
   private MonsterLootMigration() {}
 
   public static void apply(Database database, String resourceRoot) {
-    CombatCatalogStep.MONSTER_LOOT.apply(database, resourceRoot);
+    GameCatalogStep.MONSTER_LOOT.apply(database, resourceRoot);
   }
 
   static void importIfNeeded(Connection connection, Statement statement, Path root)

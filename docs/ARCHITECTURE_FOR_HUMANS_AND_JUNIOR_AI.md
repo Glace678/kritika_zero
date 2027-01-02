@@ -35,6 +35,7 @@ SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查�
 ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。
 
 ### CP029：商城时段与真实奖励投递
+GameCatalogStep 管理已有的三段启动批次：战斗规则、职业/怪物成长、玩家默认数据。每段共用一个连接、每步单独提交；副本进度仍在成长和玩家默认数据之间运行。不要把多步合成一个事务，也不要跳过原有单项公开入口。
 P12 宠物单查与召唤页按同一持久化远征记录显示状态；详情、整页和重开库的同一只宠物不能报不同的状态。商城测试会话绑定本角色所属账号的登录名，不是角色显示名。实例仍按原规则隔离账号和角色。
 师徒解约查已生效的关系时，两种既有协议都使用 L009MentorBreakGuardStore，先检查角色所属的关系编号，再找对手；各协议的同意、拒绝和冷却分开。DatabaseSchema.tableExists 只认同名实体表；玩家和账号设置的 CompressedOption 按原始压缩字节回传，普通文本规则不变。商城回归使用 DirectPurchaseMigration.apply 真实装载商品；钱包通知不是客户端协议字段。
 GuildExpeditionService 保留旧公会接口与记录类型。GuildExpeditionRuns 管远征，GuildSiegePresence 管占城和出席，GuildBossStages / GuildBossProgress 管首领，GuildBattleSettlement 管一场战斗的一次结算。多人攻城同一事务只准备一次表，每个人仍单独核对所属公会。

@@ -48,17 +48,10 @@ public final class MonsterExperienceMigration {
   }
 
   public static void apply(Database database, String applyKey) {
-    Path root = applyKey != null && !applyKey.isBlank()
-        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
-    try (var connection = database.open(); var statement = connection.createStatement()) {
-      MigrationTransaction.run(connection,
-          () -> restoreTables(connection, statement, root.toAbsolutePath().normalize()));
-    } catch (Exception failure) {
-      throw new IllegalStateException("Import monster experience rules failed", failure);
-    }
+    GameCatalogStep.MONSTER_EXP.apply(database, applyKey);
   }
 
-  private static void restoreTables(Connection connection, Statement statement, Path root)
+  static void restoreTables(Connection connection, Statement statement, Path root)
       throws Exception {
     var state = NpcImportSchema.EXPERIENCE.inspect(statement);
     createDeathLedger(statement);

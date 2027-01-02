@@ -27,7 +27,7 @@ public final class NpcVitalMigration {
   private NpcVitalMigration() {}
 
   public static void apply(Database database, String resourceRoot) {
-    CombatCatalogStep.NPC_VITAL.apply(database, resourceRoot);
+    GameCatalogStep.NPC_VITAL.apply(database, resourceRoot);
   }
 
   static void importIfNeeded(Connection connection, Statement statement, Path root)

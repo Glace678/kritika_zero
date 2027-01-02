@@ -29,23 +29,13 @@ public final class GuildMigration {
   private GuildMigration() {}
 
   public static void apply(Database database, String applyKey) {
-    Path path =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : database.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize();
+    GameCatalogStep.GUILD.apply(database, applyKey);
+  }
 
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement()) {
-      MigrationTransaction.run(connection, () -> {
-        createGuildTables(statement);
-        loadGuildRules(connection, path);
-        reconcileNoviceGuild(statement);
-      });
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Guild migration failed", currentFailure);
-    }
+  static void restore(Connection connection, Statement statement, Path root) throws Exception {
+    createGuildTables(statement);
+    loadGuildRules(connection, root);
+    reconcileNoviceGuild(statement);
   }
 
   private record Rule(String key, String value, String source) {

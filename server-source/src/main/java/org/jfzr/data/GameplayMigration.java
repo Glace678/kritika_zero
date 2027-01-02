@@ -39,20 +39,16 @@ public final class GameplayMigration {
     InventoryStartupStep.applyAll(database);
     VipEffectsMigration.apply(database, resourceRoot);
     ConsumableMigration.apply(database, resourceRoot);
-    CombatCatalogStep.applyAll(database, resourceRoot);
+    GameCatalogStep.combat(database, resourceRoot);
     LoginProtocolMigration.apply(database, resourceRoot);
     InputCommandMigration.apply(database, resourceRoot);
     SessionValuesMigration.apply(database, resourceRoot);
     DungeonReturnMigration.apply(database);
     LoginConfigurationMigration.apply(database, resourceRoot);
     RoleProtocolMigration.apply(database, resourceRoot);
-    ClassActorStatusMigration.apply(database, resourceRoot);
-    MonsterExperienceMigration.apply(database, resourceRoot);
+    GameCatalogStep.characterGrowth(database, resourceRoot);
     StageProgressMigration.apply(database, resourceRoot);
-    SkillActionsMigration.apply(database);
-    LoginLifecycleMigration.apply(database);
-    GuildMigration.apply(database, resourceRoot);
-    LauncherMigration.apply(database);
+    GameCatalogStep.playerDefaults(database, resourceRoot);
     ensureHotQueryIndexes(database);
   }
 
