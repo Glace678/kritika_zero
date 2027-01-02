@@ -286,7 +286,7 @@ public final class L008RaidGuardStore {
     long minDmg = Math.max(1L, minDamageThreshold);
     int remaining = countEligibleMembersInTx(conn, raidSerial, minDmg);
     int escrowed = countProtectedEscrowInTx(conn, raidSerial, minDmg);
-    int denom = Math.max(remaining, escrowed);
+    int denom = countEffectiveEligibleUnionInTx(conn, raidSerial, minDmg, remaining, escrowed);
     long safeGold = Math.max(0L, goldPool);
     long safeDia = Math.max(0L, diaPool);
     long maxGold = denom > 0 ? safeGold / denom : 0L;
@@ -403,6 +403,36 @@ public final class L008RaidGuardStore {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       ps.setLong(2, minDmg);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countEffectiveEligibleUnionInTx(
+      Connection conn, int raidSerial, long minDmg, int remaining, int escrowed)
+      throws SQLException {
+    boolean hasMembers = hasTable(conn, "raid_member");
+    boolean hasEscrow = hasTable(conn, TABLE_CONTRIB_ESCROW);
+    if (!hasMembers && !hasEscrow) {
+      return 0;
+    }
+    if (!hasEscrow) {
+      return remaining;
+    }
+    if (!hasMembers) {
+      return escrowed;
+    }
+    String sql = "SELECT COUNT(*) FROM ("
+        + "SELECT character_id FROM raid_member WHERE raid_serial=? AND damage_dealt>=? "
+        + "UNION "
+        + "SELECT character_id FROM l008_raid_contrib_escrow "
+        + "WHERE raid_serial=? AND protected_share=1 AND peak_damage_dealt>=?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setLong(2, minDmg);
+      ps.setInt(3, raidSerial);
+      ps.setLong(4, minDmg);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
