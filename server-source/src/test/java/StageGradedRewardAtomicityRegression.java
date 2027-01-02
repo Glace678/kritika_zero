@@ -3,6 +3,7 @@
 // 【线程模型与不变量】隔离临时 SQLite 数据库执行，退出前关闭 P12WaveRouter 批引擎与数据库连接。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 StageGradedRewardStore/Catalog/Exp 或 P12StockSyncSender 后运行本测试。
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -10,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -22,11 +24,13 @@ import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageGradedRewardStore;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.QuestCodec;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class StageGradedRewardAtomicityRegression {
@@ -370,6 +374,201 @@ public final class StageGradedRewardAtomicityRegression {
         "checkpoint[2] records ListAccountStageLimit 0x70C4 vs 0x6040");
   }
 
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
+  private static void verifyChaosTowerIsolationAndRealStageCatalog(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character VALUES(502, 502, 10, 0)");
+      st.execute(
+          "CREATE TABLE GradedRewardInfo(StageId TEXT, Tier INT, Exp INT, ItemId TEXT, ItemCount INT)");
+      st.execute(
+          "INSERT INTO GradedRewardInfo VALUES('Ep05_Graded_Trial', 2, 750, 'Stock_GradedRelic', 1)");
+    }
+    Session chaosHero = makeSession(502, "ChaosTowerHero");
+    // Chaos Tower clear must NOT pollute ARENA_GRADED bucket
+    StageGradedRewardStore.recordGradedClear(dao, 502, "ChaosTower_Floor5", 5, 2, 25000L);
+    StageGradedRewardStore.recordGradedClear(dao, 502, "TowerOfChaos_01", 4, 2, 20000L);
+    check(
+        queryLong(
+                db,
+                "SELECT COUNT(*) FROM g12_graded_stage_progress WHERE character_id=? AND stage_id=?",
+                502,
+                StageGradedRewardStore.DEFAULT_GRADED_STAGE)
+            == 0L,
+        "ChaosTower clears do not write into ARENA_GRADED progress");
+
+    Map<String, Object> spoofArena =
+        dispatchAndDecode(
+            db,
+            chaosHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(2).toByteArray());
+    check(
+        asLong(spoofArena, "ClearedSectorCount") == 0L,
+        "ChaosTower clear cannot claim ARENA_GRADED reward");
+    Map<String, Object> spoofChaos =
+        dispatchAndDecode(
+            db,
+            chaosHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().bytes(RoleListBuilder.wstr("ChaosTower_Floor5")).u32(2).toByteArray());
+    check(
+        asLong(spoofChaos, "ClearedSectorCount") == 0L,
+        "unconfigured ChaosTower_Floor5 cannot claim graded reward");
+
+    // Stock GradedRewardInfo real StageId lookup & isolated bucket claim
+    StageGradedRewardStore.recordGradedClear(dao, 502, "Ep05_Graded_Trial", 2, 3, 18000L);
+    check(
+        queryLong(
+                db,
+                "SELECT cleared_sectors FROM g12_graded_stage_progress WHERE character_id=? AND stage_id=?",
+                502,
+                "Ep05_Graded_Trial")
+            == 2L,
+        "configured stock GradedRewardInfo stage records progress under real StageId");
+    Map<String, Object> realStageClaim =
+        dispatchAndDecode(
+            db,
+            chaosHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().bytes(RoleListBuilder.wstr("Ep05_Graded_Trial")).u32(2).toByteArray());
+    check(
+        asLong(realStageClaim, "ClearedSectorCount") == 2L,
+        "configured stock GradedRewardInfo stage grants tier 2");
+    check(
+        Long.valueOf(750L).equals(asLongMap(realStageClaim, "Exps").get("ChaosTowerHero")),
+        "stock GradedRewardInfo Exps=750 wins over ARENA_GRADED tier 2 config");
+    check(
+        Long.valueOf(1L).equals(asLongMap(realStageClaim, "SectorRewardItems").get("Stock_GradedRelic")),
+        "stock GradedRewardInfo ItemId=Stock_GradedRelic granted");
+    check(
+        StageGradedRewardStore.maxClaimedGradedTier(dao, 502, "Ep05_Graded_Trial") == 2
+            && StageGradedRewardStore.maxClaimedGradedTier(
+                    dao, 502, StageGradedRewardStore.DEFAULT_GRADED_STAGE)
+                == 0,
+        "real StageId claim remains isolated from ARENA_GRADED");
+  }
+
+  private static void verifyOnlineEnvelopeCrossCharacterAndHighWatermark(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character VALUES(503, 503, 10, 0)");
+    }
+    StageGradedRewardStore.recordGradedClear(
+        dao, 503, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 4, 2, 30000L);
+
+    // Cross-character session mismatch must be rejected
+    Session attacker = makeSession(599, "Attacker");
+    Map<String, Object> crossOverrides = new LinkedHashMap<>();
+    P12CombatStageService.handleWave1(
+        dao,
+        503,
+        attacker,
+        "StageSystem",
+        new Packet(
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(3).toByteArray()),
+        crossOverrides);
+    check(
+        Long.valueOf(0L).equals(crossOverrides.get("ClearedSectorCount")),
+        "cross-character session mismatch rejected on 0x7408");
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM g12_graded_reward_claim WHERE character_id=?", 503) == 0L,
+        "cross-character rejection leaves claim table untouched");
+
+    // Online channel requires valid 3-byte NativeRequestEnvelope trailer
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session onlineHero = new Session("graded-online-503", channel, null);
+      onlineHero.accountId(503L);
+      onlineHero.account("OnlineHero");
+      onlineHero.characterId(503);
+      onlineHero.playerSerial(5030);
+
+      // Bare unwrapped online packet rejected (suppressUnresolvedReply drops reply on live channel)
+      List<Packet> bareReplies = new ArrayList<>();
+      boolean bareHandled =
+          P12WaveRouter.dispatch(
+              db,
+              onlineHero,
+              new Packet(
+                  P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+                  new PacketWriter().u32(3).toByteArray()),
+              bareReplies::add);
+      check(
+          bareHandled && bareReplies.isEmpty(),
+          "online bare 0x7408 without 3-byte trailer rejected with suppressed reply");
+
+      // Corrupted CRC trailer rejected
+      byte[] badCrc =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+              new PacketWriter().u32(3).toByteArray(),
+              1);
+      badCrc[badCrc.length - 1] ^= 0x01;
+      List<Packet> crcReplies = new ArrayList<>();
+      boolean crcHandled =
+          P12WaveRouter.dispatch(
+              db,
+              onlineHero,
+              new Packet(P12CombatStageService.OP_REQUEST_GRADED_REWARD, badCrc),
+              crcReplies::add);
+      check(
+          crcHandled && crcReplies.isEmpty(),
+          "online 0x7408 with corrupted 3-byte trailer rejected with suppressed reply");
+      check(
+          queryLong(db, "SELECT COUNT(*) FROM g12_graded_reward_claim WHERE character_id=?", 503) == 0L
+              && dao.loadProgressionLevel(503, "graded_reward_last_tier", 0) == 0,
+          "rejected online 0x7408 packets leave claim table and graded_reward_last_tier untouched");
+
+      // Valid 3-byte trailer claims tier 3 first -> graded_reward_last_tier = 3
+      byte[] validTier3 =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+              new PacketWriter().u32(3).toByteArray(),
+              2);
+      Map<String, Object> tier3Reply =
+          dispatchAndDecode(
+              db, onlineHero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, validTier3);
+      check(asLong(tier3Reply, "ClearedSectorCount") == 3L, "online valid 3-byte trailer grants tier 3");
+      check(
+          dao.loadProgressionLevel(503, "graded_reward_last_tier", 0) == 3,
+          "graded_reward_last_tier atomically recorded as 3");
+
+      // Claiming lower tier 1 afterwards must NOT regress graded_reward_last_tier below 3
+      byte[] validTier1 =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+              new PacketWriter().u32(1).toByteArray(),
+              3);
+      Map<String, Object> tier1Reply =
+          dispatchAndDecode(
+              db, onlineHero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, validTier1);
+      check(asLong(tier1Reply, "ClearedSectorCount") == 1L, "online valid 3-byte trailer grants tier 1");
+      check(
+          dao.loadProgressionLevel(503, "graded_reward_last_tier", 0) == 3,
+          "claiming tier 1 after tier 3 preserves graded_reward_last_tier high-watermark at 3");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-graded-atomic-");
     Path dbPath = tempDir.resolve("graded.db");
@@ -387,6 +586,8 @@ public final class StageGradedRewardAtomicityRegression {
       verifyUnconfiguredTierHasNoFakeItem(db, hero);
       verifyLevelUpAndOnlineSyncOverrides(db, dao, hero);
       verifyOpcodeDivergenceCheckpoints();
+      verifyChaosTowerIsolationAndRealStageCatalog(db, dao);
+      verifyOnlineEnvelopeCrossCharacterAndHighWatermark(db, dao);
       System.out.println("{\"stageGradedRewardAtomicityAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

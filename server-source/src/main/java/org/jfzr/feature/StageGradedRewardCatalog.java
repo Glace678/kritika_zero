@@ -10,9 +10,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,11 +25,106 @@ final class StageGradedRewardCatalog {
 
   private StageGradedRewardCatalog() {}
 
+  static String normalizeConfigStageId(String rawStageId) {
+    if (rawStageId == null || rawStageId.isBlank()) {
+      return StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+    }
+    String trimmed = rawStageId.trim();
+    String upper = trimmed.toUpperCase(Locale.ROOT);
+    if (StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(upper)) {
+      return StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+    }
+    if (isMonsterWaveStage(upper)) {
+      return null;
+    }
+    return trimmed;
+  }
+
+  static String resolveClaimStageId(Connection conn, String parsedStage, Session session)
+      throws SQLException {
+    if (!parsedStage.isEmpty()) {
+      return resolveStorageStageId(conn, parsedStage);
+    }
+    String sessionStage = session == null ? null : session.currentStage();
+    String resolved = resolveStorageStageId(conn, sessionStage);
+    return resolved != null ? resolved : StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+  }
+
+  static String resolveStorageStageId(Connection conn, String rawStageId) throws SQLException {
+    if (rawStageId == null || rawStageId.isBlank()) {
+      return null;
+    }
+    String trimmed = rawStageId.trim();
+    if (StageGradedRewardStore.DEFAULT_GRADED_STAGE.equalsIgnoreCase(trimmed)) {
+      return StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+    }
+    if (hasConfiguredStage(conn, trimmed)) {
+      return trimmed;
+    }
+    return canonicalizeGradedStageId(trimmed);
+  }
+
+  static String canonicalizeGradedStageId(String rawStageId) {
+    if (rawStageId == null || rawStageId.isBlank()) {
+      return null;
+    }
+    String upper = rawStageId.trim().toUpperCase(Locale.ROOT);
+    if (StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(upper)) {
+      return StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+    }
+    if (isMonsterWaveStage(upper) || upper.contains("CHAOS") || upper.contains("TOWER")) {
+      return null;
+    }
+    if (upper.contains("ARENA") || upper.contains("GRADED") || upper.contains("INFINITE")) {
+      return StageGradedRewardStore.DEFAULT_GRADED_STAGE;
+    }
+    return null;
+  }
+
+  private static boolean isMonsterWaveStage(String upper) {
+    return upper.contains("MONSTERWAVE")
+        || upper.contains("MONSTER_WAVE")
+        || upper.startsWith("WAVE")
+        || upper.contains("_WAVE");
+  }
+
+  static boolean hasConfiguredStage(Connection conn, String stageId) throws SQLException {
+    if (stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    if (StageEventLimitStore.tableExists(conn, "g12_graded_reward_config")) {
+      String cfgSql = "SELECT 1 FROM g12_graded_reward_config WHERE stage_id = ? LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(cfgSql)) {
+        ps.setString(1, stageId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            return true;
+          }
+        }
+      }
+    }
+    if (!TradeModels.tableExists(conn, "GradedRewardInfo")
+        || !TradeModels.columnExists(conn, "GradedRewardInfo", "StageId")) {
+      return false;
+    }
+    String stockSql = "SELECT 1 FROM GradedRewardInfo WHERE StageId = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(stockSql)) {
+      ps.setString(1, stageId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   static TierReward resolveTierReward(Connection conn, String stageId, int tier)
       throws SQLException {
     TierReward configured = loadConfiguredTierReward(conn, stageId, tier);
     if (configured != null) {
       return configured;
+    }
+    TierReward stock = loadStockGradedReward(conn, stageId, tier);
+    if (stock != null) {
+      return stock;
     }
     if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)) {
       TierReward fallback =
@@ -35,10 +132,6 @@ final class StageGradedRewardCatalog {
       if (fallback != null) {
         return fallback;
       }
-    }
-    TierReward stock = loadStockGradedReward(conn, stageId, tier);
-    if (stock != null) {
-      return stock;
     }
     return new TierReward(Math.multiplyExact(StageGradedRewardStore.BASE_TIER_EXP, tier), "", 0);
   }
