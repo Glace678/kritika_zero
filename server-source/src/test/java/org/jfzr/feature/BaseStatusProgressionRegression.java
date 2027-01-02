@@ -69,6 +69,7 @@ public final class BaseStatusProgressionRegression {
         verifyCrossStatusResetCapAndSameStatusRejection(db, session);
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
         verifyInventorySlotSyncAndWire60812(tempRoot.resolve("sync.db"), resourceRoot);
+        verifyTownAliveCircuitBreakerAndBindingGuards(tempRoot.resolve("guard.db"), resourceRoot);
         P12WaveRouter.shutdownBatchEngine(db);
       }
       System.out.println("BaseStatusProgressionRegression PASS");
@@ -715,6 +716,8 @@ public final class BaseStatusProgressionRegression {
       session.accountId(acctId);
       session.selectCharacter(role);
       session.playerSerial(syncCharId);
+      session.villageEntry(true);
+      session.combatPlayerHp(100.0);
       context.sessions().claimAccountOwnership(session);
 
       // 1) Direct overrides check for multi-stack deduction (2 slots: tab=1 slot=4 depleted + tab=1 slot=5 decremented)
@@ -1386,6 +1389,8 @@ public final class BaseStatusProgressionRegression {
     session.characterId(characterId);
     session.playerSerial(characterId);
     session.account(account);
+    session.villageEntry(true);
+    session.combatPlayerHp(100.0);
     return session;
   }
 
@@ -1534,11 +1539,16 @@ public final class BaseStatusProgressionRegression {
         online.characterId(CHAR_ID);
         online.playerSerial(CHAR_ID);
         online.account("tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        ctx.sessions().claimAccountOwnership(online);
 
         // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))),
+            new Packet(
+                P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)))),
             "online 0x3028 tryHandle succeeds");
         List<Packet> incInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(incInv.size() == 1, "0x3028 emits 1 60812 frame");
@@ -1547,7 +1557,9 @@ public final class BaseStatusProgressionRegression {
         // 2. 0x3161 override by slot: partial deduction at (tab=1, slot=2: 2 -> 1)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2))),
+            new Packet(
+                P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2)))),
             "online 0x3161 slot override tryHandle succeeds");
         List<Packet> ovSlotInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(ovSlotInv.size() == 1, "0x3161 slot override emits 1 60812 frame");
@@ -1558,7 +1570,9 @@ public final class BaseStatusProgressionRegression {
             .u32(0).u16(1).u32(0).u16(0).bytes(RoleListBuilder.wstr("STONE_VIT_35")).toByteArray();
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideById)),
+            new Packet(
+                P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideById))),
             "online 0x3161 itemId override tryHandle succeeds");
         List<Packet> ovIdInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(ovIdInv.size() == 1, "0x3161 itemId override emits 1 60812 empty frame");
@@ -1567,7 +1581,9 @@ public final class BaseStatusProgressionRegression {
         // 4. 0xEF6B change: cross-slot deduction (tab=1, slot=1: 1->deleted, tab=1, slot=6: 2->1)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR"))),
+            new Packet(
+                P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR")))),
             "online 0xEF6B cross-slot tryHandle succeeds");
         List<Packet> chgInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(chgInv.size() == 2, "0xEF6B cross-slot emits 2 60812 frames");
@@ -1579,14 +1595,18 @@ public final class BaseStatusProgressionRegression {
         Map<String, Object> failOverrides = new LinkedHashMap<>();
         BaseStatusProgressionService.handleChange(
             dao, CHAR_ID, online,
-            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")),
+            new Packet(
+                P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT"))),
             failOverrides);
         check(Integer.valueOf(1).equals(failOverrides.get("Result")), "cooldown 0xEF6B fails");
         check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
             "failed 0xEF6B omits STOCK_INVENTORY_SYNC_KEY");
         drainPackets(channel);
         P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")));
+            new Packet(
+                P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT"))));
         check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
             "failed 0xEF6B emits zero 60812 frames");
       } finally {
@@ -1595,6 +1615,184 @@ public final class BaseStatusProgressionRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyTownAliveCircuitBreakerAndBindingGuards(
+      Path dbPath, Path resourceRoot) throws Exception {
+    System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedStockSchema(db);
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+
+        byte[] incSigned =
+            signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0));
+        byte[] ovrSigned =
+            signedBody(
+                P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                overrideSlotBody(0, 0, 1, 2));
+        byte[] chgSigned =
+            signedBody(
+                P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI"));
+
+        // 1) Online non-town (villageEntry = false, combatPlayerHp = 100.0)
+        Session nonTown = makeOnlineSession(CHAR_ID, "tester", channel);
+        nonTown.villageEntry(false);
+        assertAllThreeOpsRejectedWithoutSideEffects(
+            db, dao, CHAR_ID, nonTown, incSigned, ovrSigned, chgSigned, true, "online non-town");
+
+        // 2) Online dead (combatPlayerHp = 0.0 and -1.0)
+        Session deadZero = makeOnlineSession(CHAR_ID, "tester", channel);
+        deadZero.combatPlayerHp(0.0);
+        assertAllThreeOpsRejectedWithoutSideEffects(
+            db, dao, CHAR_ID, deadZero, incSigned, ovrSigned, chgSigned, true, "online dead hp=0");
+
+        Session deadNeg = makeOnlineSession(CHAR_ID, "tester", channel);
+        deadNeg.combatPlayerHp(-1.0);
+        assertAllThreeOpsRejectedWithoutSideEffects(
+            db, dao, CHAR_ID, deadNeg, incSigned, ovrSigned, chgSigned, true, "online dead hp=-1");
+
+        // 3) Circuit breaker disabled (jfzr.p12.stockSync = false)
+        String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
+        try {
+          Session onlineTownAlive = makeOnlineSession(CHAR_ID, "tester", channel);
+          assertAllThreeOpsRejectedWithoutSideEffects(
+              db,
+              dao,
+              CHAR_ID,
+              onlineTownAlive,
+              incSigned,
+              ovrSigned,
+              chgSigned,
+              true,
+              "circuit breaker disabled (online)");
+
+          Session offline = makeSession(CHAR_ID, "tester");
+          assertAllThreeOpsRejectedWithoutSideEffects(
+              db,
+              dao,
+              CHAR_ID,
+              offline,
+              increaseBody(0, 0),
+              overrideSlotBody(0, 0, 1, 2),
+              changeBody(0, 0, "AGI"),
+              true,
+              "circuit breaker disabled (offline)");
+        } finally {
+          if (prevStockSync == null) {
+            System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+          } else {
+            System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+          }
+        }
+
+        // 4) Session characterId mismatch (session bound to OTHER_CHAR_ID, service called with CHAR_ID)
+        Session mismatchedOnline = makeOnlineSession(OTHER_CHAR_ID, "other", channel);
+        assertAllThreeOpsRejectedWithoutSideEffects(
+            db,
+            dao,
+            CHAR_ID,
+            mismatchedOnline,
+            incSigned,
+            ovrSigned,
+            chgSigned,
+            false,
+            "session character mismatch (online)");
+
+        Session mismatchedOffline = makeSession(OTHER_CHAR_ID, "other");
+        assertAllThreeOpsRejectedWithoutSideEffects(
+            db,
+            dao,
+            CHAR_ID,
+            mismatchedOffline,
+            increaseBody(0, 0),
+            overrideSlotBody(0, 0, 1, 2),
+            changeBody(0, 0, "AGI"),
+            false,
+            "session character mismatch (offline)");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertAllThreeOpsRejectedWithoutSideEffects(
+      Database db,
+      P12WaveStateDao dao,
+      int characterId,
+      Session session,
+      byte[] incBody,
+      byte[] ovrBody,
+      byte[] chgBody,
+      boolean checkRouterDispatch,
+      String label)
+      throws Exception {
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long incMatBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+    long chgMatBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+    long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004");
+
+    if (checkRouterDispatch) {
+      Map<String, Object> rInc =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incBody);
+      Map<String, Object> rOvr =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrBody);
+      Map<String, Object> rChg =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgBody);
+      check(asInt(rInc.get("Result")) == 1, label + " router 0x3028 must return Result=1");
+      check(asInt(rOvr.get("Result")) == 1, label + " router 0x3161 must return Result=1");
+      check(asInt(rChg.get("Result")) == 1, label + " router 0xEF6B must return Result=1");
+    }
+
+    Map<String, Object> dInc = new LinkedHashMap<>();
+    BaseStatusProgressionService.handleIncrease(
+        dao,
+        characterId,
+        session,
+        new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incBody),
+        dInc);
+    check(Integer.valueOf(1).equals(dInc.get("Result")), label + " service 0x3028 must return Result=1");
+
+    Map<String, Object> dOvr = new LinkedHashMap<>();
+    BaseStatusProgressionService.handleOverride(
+        dao,
+        characterId,
+        session,
+        new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrBody),
+        dOvr);
+    check(Integer.valueOf(1).equals(dOvr.get("Result")), label + " service 0x3161 must return Result=1");
+
+    Map<String, Object> dChg = new LinkedHashMap<>();
+    BaseStatusProgressionService.handleChange(
+        dao,
+        characterId,
+        session,
+        new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgBody),
+        dChg);
+    check(Integer.valueOf(1).equals(dChg.get("Result")), label + " service 0xEF6B must return Result=1");
+
+    check(
+        queryLong(
+                db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'p12_base_status_state'")
+            == 0L,
+        label + " must not execute ensureBaseStatusSchema DDL");
+    check(
+        queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore,
+        label + " must not deduct gold");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == incMatBefore,
+        label + " must not deduct increase material");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == chgMatBefore,
+        label + " must not deduct change material");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == stoneBefore,
+        label + " must not deduct override stone");
   }
 
   private static GameContext openGameContext(Path dbPath, Database db) throws Exception {

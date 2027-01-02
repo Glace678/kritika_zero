@@ -49,6 +49,10 @@ final class BaseStatusProgressionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
+      overrides.put("Result", 1);
+      return;
+    }
     if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
       overrides.put("Result", 1);
       return;
@@ -81,6 +85,10 @@ final class BaseStatusProgressionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
+      overrides.put("Result", 1);
+      return;
+    }
     if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
       overrides.put("Result", 1);
       return;
@@ -118,6 +126,10 @@ final class BaseStatusProgressionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
+      overrides.put("Result", 1);
+      return;
+    }
     if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
       String statusId = P12WireDecoders.tryReadWideStringAt(packet.body(), 12);
       String safeId = statusId.isEmpty() ? "STR" : statusId;
@@ -146,6 +158,22 @@ final class BaseStatusProgressionService {
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
     }
+  }
+
+  private static boolean isEntryAllowed(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    if (stateDao == null
+        || characterId <= 0
+        || clientSession == null
+        || packet == null
+        || !P12StockSaveBridge.isEnabled()
+        || clientSession.characterId() != characterId) {
+      return false;
+    }
+    if (clientSession.channel() != null) {
+      return clientSession.villageEntry() && clientSession.combatPlayerHp() > 0.0;
+    }
+    return true;
   }
 
   private static void publishStockSync(Map<String, Object> overrides, MutationResult result) {
