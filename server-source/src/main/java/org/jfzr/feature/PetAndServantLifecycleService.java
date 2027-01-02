@@ -1830,11 +1830,17 @@ public final class PetAndServantLifecycleService {
   }
 
   public Optional<PetProjection> getPetProjection(long characterId, long petSerial) {
-    return getPet(characterId, petSerial).map(PetProjection::from);
+    return queryPetProjection(characterId, petSerial);
   }
 
   public Optional<PetProjection> getActivePetProjection(long characterId) {
-    return getActivePet(characterId).map(PetProjection::from);
+    requirePositive(characterId, "characterId");
+    try (Connection connection = db.open()) {
+      return withExpedition(connection, getActivePetInTx(connection, characterId));
+    } catch (SQLException ex) {
+      throw new LifecycleException(
+          Reason.DATABASE_ERROR, "Failed to query active pet projection for " + characterId, ex);
+    }
   }
 
   public List<PetInstance> listPets(long characterId) {
@@ -1960,13 +1966,17 @@ public final class PetAndServantLifecycleService {
     if (!tableExists(connection, TABLE_PET_INSTANCE)) {
       return Optional.empty();
     }
-    Optional<PetInstance> pet = findOwnedPet(connection, characterId, petSerial);
-    if (pet.isEmpty()) {
+    return withExpedition(connection, findOwnedPet(connection, characterId, petSerial));
+  }
+
+  private static Optional<PetProjection> withExpedition(
+      Connection connection, Optional<PetInstance> result) throws SQLException {
+    if (result.isEmpty()) {
       return Optional.empty();
     }
-    boolean onExpedition =
-        isPetInExpedition(connection, characterId, pet.get().petId(), petSerial);
-    return Optional.of(PetProjection.from(pet.get(), onExpedition));
+    PetInstance pet = result.get();
+    boolean bound = isPetInExpedition(connection, pet.characterId(), pet.petId(), pet.petSerial());
+    return Optional.of(PetProjection.from(pet, bound));
   }
 
   public List<PetProjection> listPetProjections(long characterId) {

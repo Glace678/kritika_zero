@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Set;
 
 record PetExpeditionBindings(String withoutName, String withName) {
+  private static final PetExpeditionBindings NONE = new PetExpeditionBindings("0", "0");
   private static final String SERIAL = "b.pet_serial > 0 AND b.pet_serial = p.pet_serial";
 
   static PetExpeditionBindings read(Connection connection) throws SQLException {
@@ -24,7 +25,7 @@ record PetExpeditionBindings(String withoutName, String withName) {
       }
     }
     if (fields.isEmpty()) {
-      return new PetExpeditionBindings("0", "0");
+      return NONE;
     }
     String active = fields.contains("state") ? " AND UPPER(COALESCE(b.state, '')) = 'ACTIVE'" : "";
     String plain = SERIAL;
@@ -58,6 +59,9 @@ record PetExpeditionBindings(String withoutName, String withName) {
 
   boolean contains(Connection connection, long characterId, String name, long serial)
       throws SQLException {
+    if (this == NONE) {
+      return false;
+    }
     String predicate = usable(name) ? withName : withoutName;
     String sql = "SELECT " + predicate + " FROM (SELECT ? AS character_id, ? AS pet_id, ? AS pet_serial) p";
     try (var statement = connection.prepareStatement(sql)) {

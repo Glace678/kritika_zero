@@ -419,6 +419,16 @@ public final class PetAndServantLifecycleRegression {
       require(proj1.onExpedition() && !proj1.shapeApplied(), "pet1 projection expedition+shape");
       require(!proj2.onExpedition() && proj2.shapeApplied(), "pet2 projection shapeApplied=true");
 
+      P12WaveStateDao reopenedDao = new P12WaveStateDao(reopened);
+      require(
+          P12PetTransformBridge.loadPetProjection(reopenedDao, (int) CHAR_A, PET_SERIAL_1)
+              .orElseThrow().equals(proj1),
+          "P12 detail equals the reopened expedition roster");
+      require(
+          P12PetTransformBridge.loadActivePetProjection(reopenedDao, (int) CHAR_A)
+              .orElseThrow().equals(proj2),
+          "P12 summoned detail equals the reopened roster");
+
       require(countInventoryItem(reopened, CHAR_A, FOOD_ITEM_ID) == 2, "remaining food recovered");
       require(countInventoryItem(reopened, CHAR_A, EVOLVE_MAT_1) == 1, "remaining evolve mat recovered");
       require(countInventoryItem(reopened, CHAR_A, EVOLVE_MAT_2) == 0, "consumed evolve mat recovered");

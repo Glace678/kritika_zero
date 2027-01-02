@@ -67,23 +67,23 @@ public final class LoopG11CashShopClosureRegression {
     }
   }
 
-  private static Session makeSession(int charId, long accountId, String name) {
+  private static Session makeSession(int charId, long accountId, String accountLogin) {
     Session s = new Session("g11-closure-" + charId, null, null);
     s.characterId(charId);
     s.accountId(accountId);
     s.playerSerial(charId * 10);
-    s.account(name);
+    s.account(accountLogin);
     s.villageEntry(true);
     return s;
   }
 
   private static Session makeChannelSession(
-      int charId, long accountId, String name, EmbeddedChannel channel) {
+      int charId, long accountId, String accountLogin, EmbeddedChannel channel) {
     Session s = new Session("g11-channel-" + charId, channel, null);
     s.characterId(charId);
     s.accountId(accountId);
     s.playerSerial(charId * 10);
-    s.account(name);
+    s.account(accountLogin);
     s.villageEntry(true); // CashShopSystem is a town-only workflow.
     return s;
   }
@@ -2569,8 +2569,8 @@ public final class LoopG11CashShopClosureRegression {
           + "(104100401,0,104100403,'#direct#','疾风贵族加速秘药（14天）',2100,2100)");
 
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
-      Session low = makeSession(501, 10L, "LowChar");
-      Session high = makeSession(502, 10L, "HighChar");
+      Session low = makeSession(501, 10L, "GuardAcct");
+      Session high = makeSession(502, 10L, "GuardAcct");
       byte[] nobleBody = new PacketWriter().u32(105000023).toByteArray();
       byte[] step2Body = new PacketWriter().u32(104100501).toByteArray();
       byte[] boost3dBody = new PacketWriter().u32(104100401).toByteArray();
@@ -2622,8 +2622,8 @@ public final class LoopG11CashShopClosureRegression {
 
       // 4. Cross-character same-account 0x4977 stacking: Char 101 buys 14d, Char 102 buys 3d -> +17d total
       SqliteFixture.executeSql(db, "UPDATE direct_purchase_product SET min_level=0, limit_product_count=0, sold_count=0 WHERE oid_product=104100401");
-      Session charA = makeSession(101, 20L, "StackCharA");
-      Session charB = makeSession(102, 20L, "StackCharB");
+      Session charA = makeSession(101, 20L, "StackAcct");
+      Session charB = makeSession(102, 20L, "StackAcct");
       DateTimeFormatter vipFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
       long beforeStackMs = System.currentTimeMillis();
 
