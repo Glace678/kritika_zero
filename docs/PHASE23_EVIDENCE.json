@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP102",
+  "checkpoint": "CP103",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T17:22:07.042567+00:00",
+  "utc": "2027-01-02T17:36:29.516762+00:00",
   "parents": {
-    "kritika_zero": "5ea9e99935525ae141e76468929a5671ac460586",
-    "kritika123": "9b2c0af8d718955ee1dddcbf3544a88159b14067"
+    "kritika_zero": "efb91986af1704f3c5c8ca3e89c4c08beae92456",
+    "kritika123": "71e0060f3704601ead1c55474f3422c245aea4d2"
   },
   "previous_index": {
-    "server_commit": "5ea9e99935525ae141e76468929a5671ac460586",
+    "server_commit": "efb91986af1704f3c5c8ca3e89c4c08beae92456",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "e9f65b8b0a8400d2605b14d7a6489ec87921f23adc3368408e975d02e271c5d2"
+    "sha256": "bbfea5e1666559109213b07294fb603ac2808e3fa59573122899b2b9b4e5c40e"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,132 +19,196 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Test of ordinary paid guild ownership and legitimate eligibility, unified software optics operator and six natural ten-session arms with one incomplete post-GC diagnostic and exact original receipt preserved. No change to main, user assets, permissions or original executables.",
+  "scope": "Paid-guild-to-tournament SQLite A/B progression and PvP modularization, six natural M12 arms explicitly separate from surviving live histograms, native HUD oracle and an identical-jar startup profile. No change to main, user assets, permissions or original executables.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP102 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP103 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "5ea9e99935525ae141e76468929a5671ac460586",
+      "source_tree": "efb91986af1704f3c5c8ca3e89c4c08beae92456",
       "groups": {
         "main": {
-          "files": 1993,
-          "sloc": 477392,
-          "physical_lines": 539696,
+          "files": 1997,
+          "sloc": 477428,
+          "physical_lines": 539768,
           "over_450_sloc": 128,
-          "ordered_count_list_sha256": "c440dde41b38ab8bab706b20bb9a547c1ca9f06b147df3f35659def4b7a3ffb8"
+          "ordered_count_list_sha256": "6be48f5271c7c9885bcd74eade22242444f3683334c3bd17350ce3bdab1f15c7"
         },
         "test": {
           "files": 1427,
-          "sloc": 513188,
-          "physical_lines": 576206,
+          "sloc": 513271,
+          "physical_lines": 576296,
           "over_450_sloc": 250,
-          "ordered_count_list_sha256": "f03cdb8b48c21d1b882fda1cc0c1092589d88fd1127494f988e5192dae598cc2"
+          "ordered_count_list_sha256": "15601d6c0b3663ac8b22a04245add21649296e368a922c0fd1299e8a8c764ca9"
         }
       }
     },
-    "change_since_frozen_CP101": {
-      "main": 0,
-      "test": 0
+    "change_since_frozen_CP102": {
+      "main": 36,
+      "test": 83
     },
     "PvP_tournament_qualified_guild_progression": {
-      "status": "not selected",
-      "gate_complete": false,
-      "decision": {
-        "files": {},
-        "accepted": false,
-        "scope": "Same privately built tournament/refactor plus corrected legitimate eligibility. At real stock rules 70 daily ordinary fatigue, 1 guild XP per fatigue, rank 2 at 22500 and rank 3 at 76500, exercise real business debits across deterministic simulated business dates, actual SQLite XP/level triggers, then the tournament siege entry. Self-contained test XML with the same scope rates; first guild creation 17/100 is separate owned fixture. No membership/XP/level direct grants, no lowered eligibility or network/authentication claims.",
-        "reason": "RuntimeError('M12 owner stopped; observe before doing work')"
-      },
-      "matrix.json": {
-        "complete": false,
-        "accepted": false,
-        "scope": "Same privately built tournament/refactor plus corrected legitimate eligibility. At real stock rules 70 daily ordinary fatigue, 1 guild XP per fatigue, rank 2 at 22500 and rank 3 at 76500, exercise real business debits across deterministic simulated business dates, actual SQLite XP/level triggers, then the tournament siege entry. Self-contained test XML with the same scope rates; first guild creation 17/100 is separate owned fixture. No membership/XP/level direct grants, no lowered eligibility or network/authentication claims."
-      }
-    },
-    "Unified_owned_optical_operator": {
       "status": "selected",
       "gate_complete": false,
       "decision": {
-        "accepted": true,
         "files": {
-          "tools/kritika_ctl.py": "c6f0729e922e7c20a63113e5aeeedeac35578edca3699de4703347b45b661625",
-          "tools/zenith_optics_temporal.py": "b66b1368fcc345eb491b2a411b4f830ffd156aef63fa88c9e9f51660b9919119"
+          "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": "09dd39465c5489f1b0074ef00b758d06f3059fce8172922ef437a8837b70e8d6",
+          "server-source/src/main/java/org/jfzr/pvp/PvpTournamentEntry.java": "5f4db12d4f961437cc799b5e7d13e28406dde3649f79820692789801ef7616fa",
+          "server-source/src/main/java/org/jfzr/pvp/PvpTournamentBracket.java": "226fc6276c1740760ee5883c9354e5b8e1393f2fbd5c40e584ad66447372d669",
+          "server-source/src/main/java/org/jfzr/pvp/PvpTeamSettlement.java": "639b1309a126957ee5022436da9e408d3a0a9987793b2e0187bbece4a2cae8a2",
+          "server-source/src/main/java/org/jfzr/pvp/PvpRankTier.java": "ef4eb1c68383db0ffe718ffca839853023c90c6b6f10fa687632b551efe3d68a",
+          "server-source/src/test/java/org/jfzr/pvp/PvpTournamentStateMachineRegression.java": "40dffe5fb9ef72d8c85dfe7cb252776b77a3346057cbaa103091e3b18e70c668",
+          "server-source/src/test/java/org/jfzr/data/dao/GuildMigrationStorageCases.java": "01d89c27f5a0a16fc9bc4672f4ff11d75746f19bc0e06a66efb91202d6d07e8b",
+          "server-source/src/test/java/org/jfzr/feature/GuildCatalogCommitRegression.java": "a4eddcbd3b00993654d03cb01ea917563829b7d8707ed5fa8120f8251fb914dc"
         },
-        "scope": "Route the existing owned optical program into the unified workshop as render-optics without copying its arguments or exposing its affinity/software-GL environment to the long-running caller. Both entrypoints retain real C++/GLES execution or checked failure. Move heavy scientific imports from parser/help into the commands using them.",
+        "accepted": true,
+        "scope": "Same privately built tournament/refactor plus corrected legitimate eligibility. At real stock rules 70 daily ordinary fatigue, 1 guild XP per fatigue, rank 2 at 22500 and rank 3 at 76500, exercise real business debits across deterministic simulated business dates, actual SQLite XP/level triggers, then the tournament siege entry. Self-contained test XML with the same scope rates; first guild creation 17/100 is separate owned fixture. No membership/XP/level direct grants, no lowered eligibility or network/authentication claims.",
         "aggregate": {
-          "old_unified_rejected": 3,
-          "new_native_unified": 3,
-          "live_new_run": 1,
-          "standalone_reference": {
-            "renderer": "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11-10.0.22621.6931)",
-            "errors": [
-              5.960464477539063e-08,
-              5.960464477539063e-08,
-              0.0
-            ],
-            "ghosts": [
-              0.0,
-              0.08568120002746582,
-              0.0
-            ],
-            "history_max": [
-              0.8999999761581421,
-              0.8999999761581421,
-              0.0
-            ],
-            "timer_sample_counts": [
-              30,
-              30,
-              30
-            ],
-            "face": null
+          "stock_and_candidate_jar": {
+            "A": "bb62a7323b86e7a9dc6177e5828eb18d00e73610525566e957117d6430d757f3",
+            "B": "fbd93a82d60abba3467bbfadd6b663cee26152855830df08a8285ae39d224f23"
           },
-          "root_eight_commands_preserved": true,
-          "direct_with_no_site_help_fixed": true,
-          "caller_affinity_env_path_unchanged": true,
-          "four_negative_cli_controls_exit2": true,
-          "full_face_and_original_game": false
-        }
+          "signatures": {
+            "type_count": 15,
+            "ordered_sha": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+          },
+          "rank_vectors": "RANKS|69638|2496570|2f7031d786820a91bc17e146b9970254f415fd3f63b469f0bc9d5355e2560760",
+          "ordinary_tournament_lifecycle_AB_success": 6,
+          "further_normal_affected_suites": 8,
+          "existing_guild_locale_entries": 2,
+          "normal_not_claimed": "Isolated real SQLite and owned Java handler; 1,094 simulated ordinary dates are not time spent by a real player or a network login."
+        },
+        "normal_jar": "fbd93a82d60abba3467bbfadd6b663cee26152855830df08a8285ae39d224f23"
       },
       "matrix.json": {
         "complete": true,
         "accepted": true,
-        "scope": "Route the existing owned optical program into the unified workshop as render-optics without copying its arguments or exposing its affinity/software-GL environment to the long-running caller. Both entrypoints retain real C++/GLES execution or checked failure. Move heavy scientific imports from parser/help into the commands using them.",
+        "scope": "Same privately built tournament/refactor plus corrected legitimate eligibility. At real stock rules 70 daily ordinary fatigue, 1 guild XP per fatigue, rank 2 at 22500 and rank 3 at 76500, exercise real business debits across deterministic simulated business dates, actual SQLite XP/level triggers, then the tournament siege entry. Self-contained test XML with the same scope rates; first guild creation 17/100 is separate owned fixture. No membership/XP/level direct grants, no lowered eligibility or network/authentication claims.",
         "aggregate": {
-          "old_unified_rejected": 3,
-          "new_native_unified": 3,
-          "live_new_run": 1,
-          "standalone_reference": {
-            "renderer": "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11-10.0.22621.6931)",
-            "errors": [
-              5.960464477539063e-08,
-              5.960464477539063e-08,
-              0.0
-            ],
-            "ghosts": [
-              0.0,
-              0.08568120002746582,
-              0.0
-            ],
-            "history_max": [
-              0.8999999761581421,
-              0.8999999761581421,
-              0.0
-            ],
-            "timer_sample_counts": [
-              30,
-              30,
-              30
-            ],
-            "face": null
+          "stock_and_candidate_jar": {
+            "A": "bb62a7323b86e7a9dc6177e5828eb18d00e73610525566e957117d6430d757f3",
+            "B": "fbd93a82d60abba3467bbfadd6b663cee26152855830df08a8285ae39d224f23"
           },
-          "root_eight_commands_preserved": true,
-          "direct_with_no_site_help_fixed": true,
-          "caller_affinity_env_path_unchanged": true,
-          "four_negative_cli_controls_exit2": true,
-          "full_face_and_original_game": false
+          "signatures": {
+            "type_count": 15,
+            "ordered_sha": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+          },
+          "rank_vectors": "RANKS|69638|2496570|2f7031d786820a91bc17e146b9970254f415fd3f63b469f0bc9d5355e2560760",
+          "ordinary_tournament_lifecycle_AB_success": 6,
+          "further_normal_affected_suites": 8,
+          "existing_guild_locale_entries": 2,
+          "normal_not_claimed": "Isolated real SQLite and owned Java handler; 1,094 simulated ordinary dates are not time spent by a real player or a network login."
         }
       }
+    },
+    "Native_G19_dense_commit_and_nearest_row": {
+      "status": "not selected",
+      "gate_complete": false,
+      "decision": {
+        "begin": "2027-01-02T17:27:21.570549+00:00",
+        "files": {},
+        "accepted": false,
+        "gate_M19": false,
+        "scope": "Same native renderer and independent geometry oracle. A separate live branch run is required before selecting a candidate; a gate pass is not inferred from fewer events.",
+        "result_sha": "555bc670a1f9dc5716cdf7aad41ba48bc7b938b9aa43acaa7ec5e9c32dcc0be5",
+        "comparison": {
+          "complete": null,
+          "groups": null,
+          "median_group_p95_ns": null,
+          "spikes_over_24": null,
+          "pair_group_wins": null,
+          "eligible": null,
+          "error": "AssertionError: ('A-compile-formal', b'In file included from ../native_runtime_bridge/camera_director/../../zenith/physics/sweep.hpp:6,\\n                 from ../native_runtime_bridge/camera_director/motion_squad.hpp:8,\\n                 from zenith_camera.cpp:7:\\n../native_runtime_bridge/camera_director/../../zenith/physics/convex_distance.hpp:6:10: fatal error: convex_penetration.hpp: No such file or directory\\n    6 | #include \"convex_penetration.hpp\"\\n      |          ^~~~~~~~~~~~~~~~~~~~~~~~\\ncompilation terminated.\\r\\n')",
+          "seat_oracle": null,
+          "native_cases": {},
+          "192_boundary_and_mixed_shapes": null
+        },
+        "reason": "No adoption: frozen pricing-independent G19 geometry, timing and spike controls did not all qualify, or verification failed.",
+        "end": "2027-01-02T17:36:15.885935+00:00"
+      }
+    },
+    "M12_existing_shapes_and_natural_curves": {
+      "sha": "d02e76c0119048104a9a389b415dffdd16f23c7f165e02b006923aeaa2b3c5c6",
+      "summary": {
+        "all_6_natural_arms": true,
+        "available_diagnostics": 17,
+        "absent": "3-B at 300s",
+        "150s_live_MiB": {
+          "A": [
+            72.4511,
+            72.45574,
+            72.45814
+          ],
+          "B": [
+            72.51988,
+            72.53397,
+            72.5332
+          ]
+        },
+        "quest_value_instances_150s": [
+          77519,
+          77519,
+          77519,
+          77519,
+          77519,
+          77519
+        ],
+        "median_of_steady_medians_MiB": {
+          "natural_empty": {
+            "A": {
+              "rss": 125.6914,
+              "private": 151.0938
+            },
+            "B": {
+              "rss": 129.2227,
+              "private": 149.8789
+            }
+          },
+          "natural_ten": {
+            "A": {
+              "rss": 88.6172,
+              "private": 172.4961
+            },
+            "B": {
+              "rss": 141.7539,
+              "private": 171.4297
+            }
+          }
+        }
+      },
+      "causality": "These 17 forced-GC live-class snapshots contain counts/sizes, not owner chains. The 6 observed natural-RSS comparisons failed. Similar 150s live bytes do not explain the ten-session working-set difference or establish no leak. Ordinary startup source separately shows quest index calling global, full, cache-populating parse; its lifetime and behavior need their own actual A/B tests. No old-generation slope in stock non-generational ZGC."
+    },
+    "JVM_C1_same_code_diagnostic": {
+      "complete": true,
+      "error": null,
+      "status": "finished; no default deployment or formal M10/M11 from same-candidate A/B",
+      "medians": {
+        "A": {
+          "cold": {
+            "launcher_to_ports_s": 13.429704,
+            "java_to_ports_s": 13.071579
+          },
+          "warm": {
+            "launcher_to_ports_s": 4.929215,
+            "java_to_ports_s": 4.585252,
+            "early_idle_median_mib": 373.333984375
+          }
+        },
+        "B": {
+          "cold": {
+            "launcher_to_ports_s": 18.472684,
+            "java_to_ports_s": 18.159052
+          },
+          "warm": {
+            "launcher_to_ports_s": 5.33575,
+            "java_to_ports_s": 4.97467,
+            "early_idle_median_mib": 327.8203125
+          }
+        }
+      },
+      "selected_source": "1a78b406b5936fc678be73b5f45bb22741920244",
+      "successful_owned_connections": 36,
+      "available_trials": 12,
+      "source_snapshot_sha": "60e2d21aa4760bf39148225aab90de47cd4f4f1392ae6207533c28663717ccfa"
     },
     "M12_new_ordinary_six_arm": {
       "source": "cp093-ten-session-snapshot/run.json",
@@ -416,25 +480,25 @@
     },
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
-    "limitations": "Bracket state machine and legitimate owner setup are independent of end-to-end player authentication. Windows plates-only preserves the full face check and does not prove licensed face animation. Natural RSS and missing originals remain separate from new tests.",
+    "limitations": "Simulated guild dates and SQLite tests are not player TCP. Native HUD is not original rendering hardware. Default vs C1 uses the identical first-party jar; only after sustained throughput and memory tests could any launch policy be selected. Three old natural memory pairs still fail; final third B diagnostic absent.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "5ea9e99935525ae141e76468929a5671ac460586",
+          "sha": "efb91986af1704f3c5c8ca3e89c4c08beae92456",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP101.bundle",
-          "bundle_sha256": "34f94d8a45c0d87c54509dad22376f1fe9f84de57d6cd1175581d6146cce7ea5",
-          "remote_readback_at": "2027-01-02T17:02:06.310518+00:00"
+          "bundle": "kritika_zero-CP102.bundle",
+          "bundle_sha256": "867aa59f98f93f99fafdc1b66d8bb5b89bce0003adceee22b790fdbbdd6c9dcc",
+          "remote_readback_at": "2027-01-02T17:22:20.846044+00:00"
         },
         "kritika123": {
-          "sha": "9b2c0af8d718955ee1dddcbf3544a88159b14067",
+          "sha": "71e0060f3704601ead1c55474f3422c245aea4d2",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP101.bundle",
-          "bundle_sha256": "4b084dad0ec46017f8eff784d411ea1ad521c4389a82ee3daf3ae3dc214109dd",
-          "remote_readback_at": "2027-01-02T17:01:43.823213+00:00"
+          "bundle": "kritika123-CP102.bundle",
+          "bundle_sha256": "facf5071c595c2e097322c7c39ddc645b9118d8a4c29871acbb82ea7add42a54",
+          "remote_readback_at": "2027-01-02T17:22:33.602237+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP102\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP103\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -510,41 +574,21 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP101"
+      "last_fully_verified_parent_checkpoint": "CP102"
     }
   },
   "receipts": {
-    "checkpoints/CP101/kritika123-exact-status.json": {
+    "checkpoints/CP102/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "ee08df6a4b6b8d15661e7913312bb6b7007f77f16040fc8784e43323c97d3452"
+      "sha256": "2bacfade2ab994421f5585876d396aff3fa4f852f3d9dffa58660d41e573d424"
     },
-    "checkpoints/CP101/kritika_zero-exact-status.json": {
+    "checkpoints/CP102/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "c925c28565505a071eb00c322ed985c1de555314f7495b2184261b8281d2ac10"
+      "sha256": "7a2794b5e9860f95b7e773c79fe57ec1e8d238f7419415e1a3d92b1ff16fedfa"
     },
     "cp093-ten-session-snapshot/driver.log": {
       "bytes": 1816,
       "sha256": "2ee1de6f8603619992e329be9cf48d45d11f1938a2f1196ee9f94ee452e331a6"
-    },
-    "cp101-pvp-domains/known-missing-only.json": {
-      "bytes": 2936,
-      "sha256": "a39035bbaf4d829ec9cc94cfb36a8b01615a179d8fa889ef17c14fc85fba6372"
-    },
-    "cp102-boot-current-cutoff.json": {
-      "bytes": 1499,
-      "sha256": "cb432e876d0e09fbb692e6078d1408ab6fb604b9f58168276b17c2e1f1b9f968"
-    },
-    "cp102-caption-dense-commit/SeatOracle.cpp": {
-      "bytes": 3211,
-      "sha256": "8e23f23177af1b5a42dd57fbcf44d94718e08062422096f30c7d7bbd0387b645"
-    },
-    "cp102-caption-dense-commit/plan.json": {
-      "bytes": 5059,
-      "sha256": "e18552c07eb8012968b1588ddfd1dce346a76436cb99729312b8ca9d7478cfb9"
-    },
-    "cp102-freeze-inputs.json": {
-      "bytes": 14967,
-      "sha256": "e76acac49b4d7c580b05abeff9603cf4e91e3c48d6be5d1006e3d264c5e0a8d0"
     },
     "cp102-m12-closure/interrupted-3B.json": {
       "bytes": 1756,
@@ -558,161 +602,241 @@
       "bytes": 6100,
       "sha256": "b79737533c8a1e8f764eeef45870602cae9a9a6ca520e5a660ce814e04ed307c"
     },
-    "cp102-optics-family/1A.log": {
-      "bytes": 1451,
-      "sha256": "85e1d6f6dbbed89dc832f8e2f1a8841968c3c94b5487be947f1fdd787007d02e"
+    "cp103-analyze-retained.py": {
+      "bytes": 4020,
+      "sha256": "a91881d1539880bb6888cc0856b15b6c61befbb2d524a309a563aa16ac866bb7"
     },
-    "cp102-optics-family/1B-receipt.json": {
-      "bytes": 3163,
-      "sha256": "7110c4b610381bd583504dc874cf510c1d2ea4ab404f755fb1995e8f26fa7faf"
+    "cp103-boot-current-cutoff.json": {
+      "bytes": 32337,
+      "sha256": "60e2d21aa4760bf39148225aab90de47cd4f4f1392ae6207533c28663717ccfa"
     },
-    "cp102-optics-family/1B.log": {
-      "bytes": 39,
-      "sha256": "4f45a46e44cfae3659869adaa083a60dc4aed33302c5ea96b338d84e2fae9828"
+    "cp103-caption-dense-commit/BoundaryCases.cpp": {
+      "bytes": 1962,
+      "sha256": "f6950ceaccf4790191a305ba47fd4380c7c2f7045d732abbae4cf3210db2b3cb"
     },
-    "cp102-optics-family/2A.log": {
-      "bytes": 1451,
-      "sha256": "85e1d6f6dbbed89dc832f8e2f1a8841968c3c94b5487be947f1fdd787007d02e"
+    "cp103-caption-dense-commit/SeatOracle.cpp": {
+      "bytes": 3211,
+      "sha256": "8e23f23177af1b5a42dd57fbcf44d94718e08062422096f30c7d7bbd0387b645"
     },
-    "cp102-optics-family/2B-receipt.json": {
-      "bytes": 3156,
-      "sha256": "aee37e1be128cb9e78ff7834be399acf414779000d644df6391d6686f50be71b"
+    "cp103-caption-dense-commit/SerialCases.cpp": {
+      "bytes": 839,
+      "sha256": "95bb0d4ccb40fc4815d895ca4150b9873f397ed4d49ca1c77b9234ec13c0b839"
     },
-    "cp102-optics-family/2B.log": {
-      "bytes": 39,
-      "sha256": "8cb1ad1751346186e931a8fb16ecc3aa7133d4a8358a2306007fac8466b0e9f7"
+    "cp103-caption-dense-commit/SeriesFixture.cpp": {
+      "bytes": 2536,
+      "sha256": "78e91ddea84af6c41b2c920bfc7612abbdd40c8d1919e0610b63887592586e28"
     },
-    "cp102-optics-family/3A.log": {
-      "bytes": 1451,
-      "sha256": "85e1d6f6dbbed89dc832f8e2f1a8841968c3c94b5487be947f1fdd787007d02e"
+    "cp103-caption-dense-commit/decision.json": {
+      "bytes": 1407,
+      "sha256": "aed03bd0cab17bbcacf0dfdb6c3a4451124cefe790609627403e7046c41b3028"
     },
-    "cp102-optics-family/3B-receipt.json": {
-      "bytes": 3158,
-      "sha256": "e9950788227d619cadcc52d0a74e1d4e70ba9d5d2110e7b4d4bb5439a78656c5"
+    "cp103-caption-dense-commit/driver.log": {
+      "bytes": 1318,
+      "sha256": "c0f6f4baddf5460109b17e0736447156024421f57ed5b349088e4c3c9c258557"
     },
-    "cp102-optics-family/3B.log": {
-      "bytes": 39,
-      "sha256": "7cdd28468ce865fa4766990ce1bde02c9f6662a48c4096b2c1c42df5695fe1fc"
+    "cp103-caption-dense-commit/plan.json": {
+      "bytes": 5059,
+      "sha256": "e18552c07eb8012968b1588ddfd1dce346a76436cb99729312b8ca9d7478cfb9"
     },
-    "cp102-optics-family/A-root-help.log": {
-      "bytes": 2980,
-      "sha256": "b41a129bb17a03f3f5d3e1b0bdf5b731387ae7b9c224f72d2d79b9a114d1d93b"
+    "cp103-caption-dense-commit/prepare.py": {
+      "bytes": 7506,
+      "sha256": "83e8c388e5789499f9701c3ae17a6ee88b6e14eabcc4ffd974365e10efc05b73"
     },
-    "cp102-optics-family/A-stdlib-only-optics-help.log": {
-      "bytes": 222,
-      "sha256": "e8c85e67a16a17c996dfc6db8233b048251a051b155f1e80da1ece7cb478a1a3"
+    "cp103-caption-dense-commit/result.json": {
+      "bytes": 2141,
+      "sha256": "555bc670a1f9dc5716cdf7aad41ba48bc7b938b9aa43acaa7ec5e9c32dcc0be5"
     },
-    "cp102-optics-family/B-root-help.log": {
-      "bytes": 3100,
-      "sha256": "09096e2d4ded31133bc00cd023c58f47bf00b97406d0c91e499a7f15e3f39bf2"
-    },
-    "cp102-optics-family/B-stdlib-only-optics-help.log": {
-      "bytes": 1018,
-      "sha256": "967c3f22e645f9e474046139bdbaf6aba1f9e19a62eb273b0d2a22d5f0799a67"
-    },
-    "cp102-optics-family/caller-plates.json": {
-      "bytes": 3155,
-      "sha256": "7366968de1af8c6c274d502dd2c661f767e96c16b0314f697a1ccf8f762e2ca1"
-    },
-    "cp102-optics-family/caller-restored.log": {
-      "bytes": 59,
-      "sha256": "b547924acb07ba14656e59eb5ad32a075d4d4bfc6f7d75f0b46e9b9cd091faa9"
-    },
-    "cp102-optics-family/decision.json": {
-      "bytes": 1504,
-      "sha256": "f56dbf38316b96f03125c6168d6d39f8419c7234f3a84d5a1c61d9e9d51fa588"
-    },
-    "cp102-optics-family/direct-conflict.log": {
-      "bytes": 284,
-      "sha256": "98198ca70c74d6896ba2309cd74bebaad7be8c1f57ec69845217dae37820c416"
-    },
-    "cp102-optics-family/direct-missing.log": {
-      "bytes": 308,
-      "sha256": "3cfe8c36b372b702188fe78195e951725c592067ef6cafac5e8552865a2d0a91"
-    },
-    "cp102-optics-family/driver.log": {
+    "cp103-caption-dense-commit/select-bootstrap.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp102-optics-family/live-receipt.json": {
-      "bytes": 3158,
-      "sha256": "f842363d84c5e52dc5e6eae4aea7a6f88194cc46188deffecc16eb4d4748df37"
+    "cp103-caption-dense-commit/select.py": {
+      "bytes": 3358,
+      "sha256": "d2fed8ecb44f4d473c8470c7894db68bf71835d4a49d06f43458cb2bf5624ba4"
     },
-    "cp102-optics-family/live.log": {
-      "bytes": 39,
-      "sha256": "ed2e485e3cc78f7b6c49dfa2417df013a9c3451da0d284b5cb48eb0d918a4b4d"
+    "cp103-caption-dense-commit/verify.py": {
+      "bytes": 7320,
+      "sha256": "0a0542739aee9cb942af0a8a8e6630cd78c0aa971da5b8a4b975083b49b871a6"
     },
-    "cp102-optics-family/matrix.json": {
-      "bytes": 8040,
-      "sha256": "f6288bcef12b66afe070f6e07c3e01c8fb7ab59bbd65f1fb8bca189be076f031"
+    "cp103-freeze-inputs.json": {
+      "bytes": 20958,
+      "sha256": "9393b19bab6c0dff7929f3e38887a79e6da0c8b5920e8385a91411ddf5a7d798"
     },
-    "cp102-optics-family/plan.json": {
-      "bytes": 804,
-      "sha256": "6ed329a8fcae3a076ec46d4900b26d82459c83720147b25fe2049d5b7aac0c8b"
+    "cp103-ordinary-c1-boot/_normal_entry.py": {
+      "bytes": 5622,
+      "sha256": "0e75418da875ff3af670d23eb38a5094956d4fc3ed4e778fbdb079778d1b34a8"
     },
-    "cp102-optics-family/prepare.py": {
-      "bytes": 2794,
-      "sha256": "ce82ea7a3cbc0f4c93337f5d4c59ea6de69a9d4503a4076cbd89c53191d97ec9"
+    "cp103-ordinary-c1-boot/prepare.py": {
+      "bytes": 2196,
+      "sha256": "ba17ab5696d155c9ab0662796db7de4d8fc43c12d0ecaef62abb5908d0b03942"
     },
-    "cp102-optics-family/unified-conflict.log": {
-      "bytes": 284,
-      "sha256": "98198ca70c74d6896ba2309cd74bebaad7be8c1f57ec69845217dae37820c416"
-    },
-    "cp102-optics-family/unified-missing.log": {
-      "bytes": 308,
-      "sha256": "3cfe8c36b372b702188fe78195e951725c592067ef6cafac5e8552865a2d0a91"
-    },
-    "cp102-optics-family/verify.py": {
-      "bytes": 5249,
-      "sha256": "950c5a352d04bcffa122604c2a9cc1de9bbe728a4980c92006bf3c08822b937b"
-    },
-    "cp102-ordinary-c1-boot/provenance.json": {
+    "cp103-ordinary-c1-boot/provenance.json": {
       "bytes": 567,
       "sha256": "f9f88976bdd313c33b2b77ff2d25e667a562c5191ff4ee380762b80c482889ab"
     },
-    "cp102-ordinary-c1-boot/run.py": {
-      "bytes": 7237,
-      "sha256": "b9acd45bbd30186cba38375f0e1ff4b2b8943b97016edffb7a093d9e366720f7"
+    "cp103-ordinary-c1-boot/run.py": {
+      "bytes": 7371,
+      "sha256": "4dd0cb8f44e7faa99e9462e646f3ca9d69d010a244e866092ad9252823039cea"
     },
-    "cp102-owned-sloc/current.json": {
+    "cp103-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "033f17c1abbe7cf386f01a1da39d454e0d9aead9809b262eb0476719c518f781"
+      "sha256": "455695a04b0ec9c7e10d001ad028b555dce932e9da21eca0973c994a310028c6"
     },
-    "cp102-owned-sloc/run.py": {
+    "cp103-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "bf8c1f4aa78dcb9c1b1097998b1a08929165c11069abc9e6348fc4d7dd22feb1"
+      "sha256": "c4ee0f19f41bc1c7353a31ed1874c188a19e6814873e4084ac96dfc4e9fb9387"
     },
-    "cp102-pvp-progression/decision.json": {
-      "bytes": 665,
-      "sha256": "fc62c929ee45cd751f34d4556f3da08f992783b42ba3414acbea86ec4a43b796"
+    "cp103-pvp-progression/1A-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
     },
-    "cp102-pvp-progression/driver.log": {
-      "bytes": 581,
-      "sha256": "b55ae59098ee871bfa322e9c2b33ed878fa5b15f6f1e26b99ed57e0005fe0c8f"
+    "cp103-pvp-progression/1A-tournament.log": {
+      "bytes": 14652,
+      "sha256": "b03797913851507f72aaaf20fd7f9c2bcafc6a810a18cc7009871d5ed31f1b1c"
     },
-    "cp102-pvp-progression/matrix.json": {
-      "bytes": 733,
-      "sha256": "1649fd735741ba39626b28144845f27dc64c0e0a31d2f5a30c36b2e9da7d36a5"
+    "cp103-pvp-progression/1B-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
     },
-    "cp102-pvp-progression/plan.json": {
+    "cp103-pvp-progression/1B-tournament.log": {
+      "bytes": 14653,
+      "sha256": "661ae6830177f61b23972429f7c8a3b284cd4a696922657176e65141cddbdeaa"
+    },
+    "cp103-pvp-progression/2A-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp103-pvp-progression/2A-tournament.log": {
+      "bytes": 14650,
+      "sha256": "f0427efd9d4f2e977b7aedb02063966118de558f95514ff8498143f5566bc935"
+    },
+    "cp103-pvp-progression/2B-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp103-pvp-progression/2B-tournament.log": {
+      "bytes": 14650,
+      "sha256": "a548e89f4c52375670269e60eb970ff8439dc47e4c7078cab05777dfbc555d51"
+    },
+    "cp103-pvp-progression/3A-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp103-pvp-progression/3A-tournament.log": {
+      "bytes": 14652,
+      "sha256": "e1baa74dbd36f9b201c08d3572ace1219afef6ea451450a25968b654f5c4af83"
+    },
+    "cp103-pvp-progression/3B-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp103-pvp-progression/3B-tournament.log": {
+      "bytes": 14649,
+      "sha256": "40f909e511627b61f677f4ca76434c36d2794dfd249b5f7225b51e883416d17b"
+    },
+    "cp103-pvp-progression/A-PvpMultiSeasonAndDailyRewardRegression.log": {
+      "bytes": 57154,
+      "sha256": "d12165d3a00d69b0dc0f110302aec852cfa632c3a292aad61d32d86bca03b5c1"
+    },
+    "cp103-pvp-progression/A-PvpRatingClampRegression.log": {
+      "bytes": 1165,
+      "sha256": "f1ea354eff92efd4642dd3210180ed3949964b28013638f424a9bc8a01e38fc6"
+    },
+    "cp103-pvp-progression/A-PvpRewardChannelTrialTeamRegression.log": {
+      "bytes": 2063,
+      "sha256": "33115eb56fcf30b1db96e8d7d0bb9ed04dc4ec0a53f517ca70e38ce5be485846"
+    },
+    "cp103-pvp-progression/A-PvpRoomLifecycleRegression.log": {
+      "bytes": 3103,
+      "sha256": "c37b6b6be51821220e71c22c5d8aa1b02252cde1c9d3683d5368b108a0a6ae1e"
+    },
+    "cp103-pvp-progression/A-guild-locale.log": {
+      "bytes": 422,
+      "sha256": "2f19ced8e9650e9c5fa588332fb3af64afa1b855a560c6dd9a8e6cc57829bed1"
+    },
+    "cp103-pvp-progression/B-PvpMultiSeasonAndDailyRewardRegression.log": {
+      "bytes": 57151,
+      "sha256": "ae0d248e474a5f8939c2fdd24b276a0293936aac869d00237024badc3d3f15d3"
+    },
+    "cp103-pvp-progression/B-PvpRatingClampRegression.log": {
+      "bytes": 1163,
+      "sha256": "ad54c75decb39da891023be573b3681d038c70789aa16b5607fc0e9bd178305d"
+    },
+    "cp103-pvp-progression/B-PvpRewardChannelTrialTeamRegression.log": {
+      "bytes": 2058,
+      "sha256": "cf7c1a9ad12dccaf2148ea9c7d58552f12936c850c3fe3ec8476f0b6b4e59619"
+    },
+    "cp103-pvp-progression/B-PvpRoomLifecycleRegression.log": {
+      "bytes": 3108,
+      "sha256": "b43527fa633693a20bf189cb1923cc7f76c3e0522e3ab266853d2b55e08bdf9f"
+    },
+    "cp103-pvp-progression/B-guild-locale.log": {
+      "bytes": 422,
+      "sha256": "73cd96461706687afb8f40c3303d8e4cf5743a50c76afac477f94ff4942810d1"
+    },
+    "cp103-pvp-progression/decision.json": {
+      "bytes": 2611,
+      "sha256": "9f9c82ea6b6dbe9485e86e88d52b64238eb0e1a6ea696bfc403058d4fe1d0717"
+    },
+    "cp103-pvp-progression/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp103-pvp-progression/javac.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp103-pvp-progression/live-build.log": {
+      "bytes": 115,
+      "sha256": "89349a206a4f427b19d4be3017a490e7dd4d28a02f2a8a716fe291116f5aabbc"
+    },
+    "cp103-pvp-progression/live-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp103-pvp-progression/live-tournament.log": {
+      "bytes": 14650,
+      "sha256": "97447c61811a659e14b5683ea8b461dcea18bdc223510b774578def87941e2ab"
+    },
+    "cp103-pvp-progression/matrix.json": {
+      "bytes": 8721,
+      "sha256": "dfa04cd5fcb172739428530cf9b8fdc8b0cc697748a64dc52e690d98d7a4c60b"
+    },
+    "cp103-pvp-progression/plan.json": {
       "bytes": 3138,
-      "sha256": "e4ca618eccd6f4f110f1138c358f3281277665d51057a17fb7ca4b7e5e4ca263"
+      "sha256": "c897e17dd430cd35c22bbbe95e9e4f6c92bf70ded29700a873addb793dd84912"
     },
-    "cp102-pvp-progression/prepare.py": {
-      "bytes": 5984,
-      "sha256": "6f96514b83861a6127f83690b0b9d9dc3be43cd17fb712fbe9d85e70d8513e4e"
+    "cp103-pvp-progression/prior-local/server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java": {
+      "bytes": 79131,
+      "sha256": "bf3033149d0fb1797316135b70d196075a708a075c199529385fa5265601adac"
     },
-    "cp102-pvp-progression/terminal.json": {
+    "cp103-pvp-progression/prior-local/server-source/src/test/java/org/jfzr/data/dao/GuildMigrationStorageCases.java": {
+      "bytes": 17596,
+      "sha256": "8f56dc4f5524bc1ff16b835e8849621aa7455994def76f3c13a4d455e561fc78"
+    },
+    "cp103-pvp-progression/prior-local/server-source/src/test/java/org/jfzr/feature/GuildCatalogCommitRegression.java": {
+      "bytes": 6388,
+      "sha256": "008dc47a927b1cfe9800e4f5bcf44174c9f99890ef22f3e9dc4bc60a911bc632"
+    },
+    "cp103-pvp-progression/prior-local/server-source/src/test/java/org/jfzr/pvp/PvpTournamentStateMachineRegression.java": {
+      "bytes": 34809,
+      "sha256": "6baca439f08b7e1c8ba67fb5c2bd00fc5afd790f27a9dd7054f17a52b96f6fdc"
+    },
+    "cp103-pvp-progression/terminal.json": {
       "bytes": 168,
-      "sha256": "b97fa2076b2e34f65dc0c4c176ee2bb49445960db3ca5381ad1df1b8a6cad7d0"
+      "sha256": "935596968634ec646e114f5f7beec4c0a803185b01ff7e776eac9cd19f0327e8"
     },
-    "cp102-pvp-progression/verify.py": {
-      "bytes": 5864,
-      "sha256": "1d45c594e4af2adbce240c3f8e720b22bd3476758d3977ff50b45c96b0be1854"
+    "cp103-pvp-progression/verify.py": {
+      "bytes": 5985,
+      "sha256": "122a45cf3520482dadc6b2a7bca0461a0003e091f4180e3de6bde7c50518fea1"
     },
-    "cp102-retained-arms.json": {
+    "cp103-retained-arms.json": {
       "bytes": 5534,
       "sha256": "a25565f01f7b4e6616667a90e0e6beff58864ff6674fe1e011d29d2f8b9882e6"
+    },
+    "cp103-retained-shapes.json": {
+      "bytes": 66503,
+      "sha256": "d02e76c0119048104a9a389b415dffdd16f23c7f165e02b006923aeaa2b3c5c6"
     }
   }
 }

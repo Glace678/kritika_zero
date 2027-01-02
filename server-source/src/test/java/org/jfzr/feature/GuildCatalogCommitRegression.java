@@ -30,6 +30,43 @@ public final class GuildCatalogCommitRegression {
     }
   }
 
+  /** Use the normal daily fatigue debit and guild XP trigger; do not write character membership, guild XP or level. */
+  public static void earnThirdSiegeLevel(Database db, long host, long guildId, Path source) throws Exception {
+    org.jfzr.data.SessionValuesMigration.apply(db, source.toString());
+    var rules = AppearanceCatalog.load(source);
+    try (var connection = db.open()) {
+      SoloGuildProgress.schema(connection);
+    }
+    SoloGuildProgress.configure(db, rules);
+    var noVip = new org.jfzr.data.dao.VipEffectsDao.Active(0, "", false, java.util.Map.of());
+    var service = new org.jfzr.data.dao.SessionValuesDao(db);
+    var guilds = new org.jfzr.data.dao.GuildDao(db);
+    var day = java.time.LocalDate.of(2017, 1, 1);
+    int cap = service.fatigue(host, noVip, day).baseMax();
+    int target = rules.thresholds.get(2);
+    require(target == 76500 && rules.fatigueXp == 1 && cap == 70, "authored rank 3 and ordinary daily cap");
+    try (var connection = db.open()) {
+      connection.setAutoCommit(false);
+      int remaining = target - 1;
+      while (remaining > 0) {
+        int cost = Math.min(cap, remaining);
+        require(org.jfzr.data.dao.SessionValuesDao.consumeFatigue(connection, host, noVip, day, cost),
+            "legal daily fatigue spend");
+        remaining -= cost;
+        day = day.plusDays(1);
+      }
+      connection.commit();
+      require(guilds.current(host).oid() == guildId && guilds.current(host).level() == 2,
+          "one XP below the original rank-3 boundary");
+      require(org.jfzr.data.dao.SessionValuesDao.consumeFatigue(connection, host, noVip, day, 1),
+          "final ordinary fatigue point");
+      connection.commit();
+    }
+    require(guilds.current(host).level() == 3
+        && org.jfzr.testing.SqliteFixture.longOrMinusOne(db, "SELECT xp FROM p3_guild_xp WHERE gid=?", guildId) == target,
+        "normal XP trigger reached rank 3 without a grant");
+  }
+
   private static void schema(Database db) throws SQLException {
     sql(db, "CREATE TABLE p3_guild_rule(id INTEGER PRIMARY KEY CHECK(id=1),"
          + "fatigue INTEGER NOT NULL,sp INTEGER NOT NULL,skill TEXT NOT NULL)",

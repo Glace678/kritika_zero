@@ -193,78 +193,21 @@ public final class PvpMatchService {
   }
 
   public static String tierForRating(int rating) {
-    if (rating < 1200) {
-      return "IRON";
-    }
-    if (rating < 1400) {
-      return "BRONZE";
-    }
-    if (rating < 1600) {
-      return "SILVER";
-    }
-    if (rating < 1800) {
-      return "GOLD";
-    }
-    if (rating < 2000) {
-      return "PLATINUM";
-    }
-    if (rating < 2200) {
-      return "DIAMOND";
-    }
-    return "MASTER";
+    return PvpRankTier.forRating(rating).name();
   }
 
   public static int gradeForRating(int rating) {
-    if (rating < 1200) {
-      return 1;
-    }
-    if (rating < 1400) {
-      return 2;
-    }
-    if (rating < 1600) {
-      return 3;
-    }
-    if (rating < 1800) {
-      return 4;
-    }
-    if (rating < 2000) {
-      return 5;
-    }
-    if (rating < 2200) {
-      return 6;
-    }
-    return 7;
+    return PvpRankTier.forRating(rating).ordinal() + 1;
   }
 
   public static int softResetRating(int previousRating) {
     int clamped = Math.max(0, previousRating);
     int compressed = (int) Math.round(
         SOFT_RESET_ANCHOR + (clamped - SOFT_RESET_ANCHOR) * SOFT_RESET_KEEP_RATIO);
-    int floor = softResetTierFloor(clamped);
+    int floor = PvpRankTier.forRating(clamped).resetFloor;
     return Math.max(0, Math.max(compressed, floor));
   }
 
-  private static int softResetTierFloor(int rating) {
-    if (rating >= 2200) {
-      return 1600;
-    }
-    if (rating >= 2000) {
-      return 1500;
-    }
-    if (rating >= 1800) {
-      return 1400;
-    }
-    if (rating >= 1600) {
-      return 1300;
-    }
-    if (rating >= 1400) {
-      return 1200;
-    }
-    if (rating >= 1200) {
-      return 1000;
-    }
-    return 0;
-  }
 
   public static String dayKey(long nowMs) {
     return Instant.ofEpochMilli(nowMs).atZone(ZoneOffset.UTC).toLocalDate().toString();
@@ -792,7 +735,7 @@ public final class PvpMatchService {
     List<Integer> losers = PvpRoundStore.listTeamMemberIds(conn, roomSerial, loseTeam);
     MatchSettlement settlement;
     if (winners.size() > 1 || losers.size() > 1) {
-      settlement = recordTeamResult(
+      settlement = PvpTeamSettlement.recordTeamResult(
           conn, roomSerial, mutation.ranked(), winners, losers,
           settlementWinner, mutation.loserId(), false, nowMs);
     } else {
@@ -805,158 +748,6 @@ public final class PvpMatchService {
         recipients);
   }
 
-  private static MatchSettlement recordTeamResult(
-      Connection conn, int roomSerial, boolean ranked,
-      List<Integer> rawWinners, List<Integer> rawLosers,
-      int primaryWinnerId, int primaryLoserId, boolean draw, long now) throws SQLException {
-    List<Integer> winners = orderWithPrimaryFirst(rawWinners, primaryWinnerId);
-    List<Integer> losers = orderWithPrimaryFirst(rawLosers, primaryLoserId);
-    int seasonId = PvpSeasonStore.activeSeasonId(conn);
-    boolean sameAccount = hasCrossTeamSameAccount(conn, winners, losers);
-    int leadWinner = winners.isEmpty() ? primaryWinnerId : winners.getFirst();
-    int leadLoser = losers.isEmpty() ? primaryLoserId : losers.getFirst();
-    if (ranked && sameAccount) {
-      int wRating = PvpSeasonStore.readRatingPoints(conn, seasonId, leadWinner);
-      int lRating = PvpSeasonStore.readRatingPoints(conn, seasonId, leadLoser);
-      PvpSeasonStore.markRoomSettled(conn, roomSerial, now);
-      return new MatchSettlement(0L, roomSerial, leadWinner, leadLoser, draw,
-          wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
-    }
-    Map<Integer, int[]> ratingChanges = settleTeamRatings(
-        conn, roomSerial, seasonId, ranked, winners, losers, draw, now);
-    long primaryMatchId = insertTeamMatchHistory(
-        conn, roomSerial, seasonId, winners, losers, ratingChanges, draw, now);
-    if (!sameAccount) {
-      String day = dayKey(now);
-      for (int winnerId : winners) {
-        PvpSeasonStore.recordDailyMatchProgress(conn, day, winnerId, !draw, now);
-      }
-      for (int loserId : losers) {
-        PvpSeasonStore.recordDailyMatchProgress(conn, day, loserId, false, now);
-      }
-    }
-    PvpSeasonStore.markRoomSettled(conn, roomSerial, now);
-    int[] leadW = ratingChanges.getOrDefault(leadWinner, new int[] {PracticeRating.START, PracticeRating.START});
-    int[] leadL = ratingChanges.getOrDefault(leadLoser, new int[] {PracticeRating.START, PracticeRating.START});
-    return new MatchSettlement(primaryMatchId, roomSerial, leadWinner, leadLoser, draw,
-        leadW[0], leadW[1], leadL[0], leadL[1], tierForRating(leadW[1]), tierForRating(leadL[1]));
-  }
-
-  private static Map<Integer, int[]> settleTeamRatings(
-      Connection conn, int roomSerial, int seasonId, boolean ranked,
-      List<Integer> winners, List<Integer> losers, boolean draw, long now) throws SQLException {
-    Map<Integer, int[]> changes = new java.util.LinkedHashMap<>();
-    if (!ranked) {
-      for (int id : winners) {
-        int pts = Math.max(0, PvpSeasonStore.readRatingPoints(conn, seasonId, id));
-        changes.put(id, new int[] {pts, pts});
-      }
-      for (int id : losers) {
-        int pts = Math.max(0, PvpSeasonStore.readRatingPoints(conn, seasonId, id));
-        changes.put(id, new int[] {pts, pts});
-      }
-      return changes;
-    }
-    Map<Integer, String> names = PvpRoundStore.loadParticipantNames(conn, roomSerial);
-    Map<Integer, PracticeRating> winnerOld = loadTeamRatings(conn, seasonId, winners, names, now);
-    Map<Integer, PracticeRating> loserOld = loadTeamRatings(conn, seasonId, losers, names, now);
-    PracticeRating avgWinner = averagePracticeRating(winnerOld.values());
-    PracticeRating avgLoser = averagePracticeRating(loserOld.values());
-    PracticeRating.Result wRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.WIN;
-    PracticeRating.Result lRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.LOSS;
-    int decisive = draw ? 0 : 1;
-    int tied = 1 - decisive;
-    for (int id : winners) {
-      PracticeRating oldR = winnerOld.get(id);
-      PracticeRating nextR = oldR.period(List.of(new PracticeRating.Game(avgLoser, wRes)));
-      int before = Math.max(0, (int) Math.round(oldR.points()));
-      int after = Math.max(0, (int) Math.round(nextR.points()));
-      PvpSeasonStore.applyRatingUpdate(conn, seasonId, id, nextR, after, decisive, 0, tied, now);
-      changes.put(id, new int[] {before, after});
-    }
-    for (int id : losers) {
-      PracticeRating oldR = loserOld.get(id);
-      PracticeRating nextR = oldR.period(List.of(new PracticeRating.Game(avgWinner, lRes)));
-      int before = Math.max(0, (int) Math.round(oldR.points()));
-      int after = Math.max(0, (int) Math.round(nextR.points()));
-      PvpSeasonStore.applyRatingUpdate(conn, seasonId, id, nextR, after, 0, decisive, tied, now);
-      changes.put(id, new int[] {before, after});
-    }
-    return changes;
-  }
-
-  private static Map<Integer, PracticeRating> loadTeamRatings(
-      Connection conn, int seasonId, List<Integer> members, Map<Integer, String> names, long now)
-      throws SQLException {
-    Map<Integer, PracticeRating> out = new java.util.LinkedHashMap<>();
-    for (int id : members) {
-      PvpSeasonStore.ensurePlayerRating(conn, seasonId, id, names.getOrDefault(id, ""), now);
-      out.put(id, PvpSeasonStore.loadPracticeRating(conn, seasonId, id, now));
-    }
-    return out;
-  }
-
-  private static PracticeRating averagePracticeRating(Collection<PracticeRating> ratings) {
-    if (ratings.isEmpty()) {
-      return PracticeRating.initial();
-    }
-    double sumPts = 0.0;
-    double sumDev = 0.0;
-    double sumVol = 0.0;
-    for (PracticeRating r : ratings) {
-      sumPts += r.points();
-      sumDev += r.deviation();
-      sumVol += r.volatility();
-    }
-    int count = ratings.size();
-    return new PracticeRating(sumPts / count, sumDev / count, sumVol / count);
-  }
-
-  private static long insertTeamMatchHistory(
-      Connection conn, int roomSerial, int seasonId,
-      List<Integer> winners, List<Integer> losers,
-      Map<Integer, int[]> ratingChanges, boolean draw, long now) throws SQLException {
-    int pairs = Math.max(winners.size(), losers.size());
-    long primaryMatchId = 0L;
-    for (int i = 0; i < pairs; i++) {
-      int wId = winners.get(i % winners.size());
-      int lId = losers.get(i % losers.size());
-      int[] wChange = ratingChanges.getOrDefault(wId, new int[] {PracticeRating.START, PracticeRating.START});
-      int[] lChange = ratingChanges.getOrDefault(lId, new int[] {PracticeRating.START, PracticeRating.START});
-      long matchId = PvpSeasonStore.insertMatchHistory(
-          conn, roomSerial, seasonId, wId, lId, draw,
-          wChange[0], wChange[1], lChange[0], lChange[1], now);
-      if (i == 0) {
-        primaryMatchId = matchId;
-      }
-    }
-    return primaryMatchId;
-  }
-
-  private static List<Integer> orderWithPrimaryFirst(List<Integer> members, int primaryId) {
-    java.util.ArrayList<Integer> ordered = new java.util.ArrayList<>(members.size());
-    if (primaryId > 0 && members.contains(primaryId)) {
-      ordered.add(primaryId);
-    }
-    for (int id : members) {
-      if (!ordered.contains(id)) {
-        ordered.add(id);
-      }
-    }
-    return ordered;
-  }
-
-  private static boolean hasCrossTeamSameAccount(
-      Connection conn, List<Integer> winners, List<Integer> losers) throws SQLException {
-    for (int wId : winners) {
-      for (int lId : losers) {
-        if (PvpMatchmakingStore.sameAccount(conn, wId, lId)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
 
   public static MatchSettlement settleMatch(
       P12WaveStateDao dao, int roomSerial, int winnerId, int loserId, boolean draw) {
@@ -1068,9 +859,9 @@ public final class PvpMatchService {
     }
     PvpSeasonStore.markRoomSettled(conn, roomSerial, now);
     if (!trialOrMissing && MODE_TOURN_PRELIM.equals(roomMeta.mode())) {
-      applyPrelimSettlement(conn, seasonId, winnerId, loserId, draw, now);
+      PvpTournamentBracket.applyPrelimSettlement(conn, seasonId, winnerId, loserId, draw, now);
     } else if (!trialOrMissing && MODE_TOURN_FINALS.equals(roomMeta.mode())) {
-      applyFinalsSettlement(conn, roomSerial, winnerId, loserId, draw, now);
+      PvpTournamentBracket.applyFinalsSettlement(conn, roomSerial, winnerId, loserId, draw, now);
     }
     return new MatchSettlement(matchId, roomSerial, winnerId, loserId, draw,
         wBefore, wAfter, lBefore, lAfter, tierForRating(wAfter), tierForRating(lAfter));
@@ -1370,414 +1161,37 @@ public final class PvpMatchService {
   public static boolean configureTournamentSchedule(
       P12WaveStateDao dao, int seasonId, String phase, long regStartAt, long regEndAt,
       int qualifyWinThreshold) {
-    if (dao == null || seasonId <= 0) {
-      return false;
-    }
-    String safePhase = phase == null || phase.isBlank() ? "REGISTRATION" : phase;
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      PvpTournamentStore.upsertTournamentSchedule(
-          conn, seasonId, safePhase, regStartAt, regEndAt, qualifyWinThreshold,
-          System.currentTimeMillis());
-      return true;
-    });
+    return PvpTournamentEntry.configureTournamentSchedule(dao, seasonId, phase, regStartAt, regEndAt, qualifyWinThreshold);
   }
 
   public static TournamentOpResult applyTournament(
       P12WaveStateDao dao, int seasonId, int characterId, String playerName) {
-    if (dao == null || seasonId <= 0 || characterId <= 0) {
-      return new TournamentOpResult(false, 1, TOURN_NONE, 0, "INVALID_PLAYER");
-    }
-    String safeName = playerName == null ? "" : playerName;
-    return dao.runAtomic(true, conn -> applyTournamentAtomic(conn, seasonId, characterId, safeName));
-  }
-
-  private static TournamentOpResult applyTournamentAtomic(
-      Connection conn, int seasonId, int characterId, String playerName) throws SQLException {
-    ensureSchema(conn);
-    long now = System.currentTimeMillis();
-    PvpMatchStore.TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
-    if (!isRegistrationOpen(schedule, now)) {
-      return new TournamentOpResult(false, 1, TOURN_NONE, 0, "REGISTRATION_CLOSED");
-    }
-    PvpMatchStore.TournamentEntry existing =
-        PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-    if (existing != null && !TOURN_CANCELLED.equals(existing.state())) {
-      return new TournamentOpResult(false, 1, existing.state(), existing.roomSerial(), "INVALID_STATE");
-    }
-    PvpTournamentStore.upsertTournamentEntry(conn, seasonId, characterId, playerName, TOURN_REGISTERED, now);
-    return new TournamentOpResult(true, 0, TOURN_REGISTERED, 0, "REGISTERED");
-  }
-
-  private static boolean isRegistrationOpen(PvpMatchStore.TournamentSchedule schedule, long now) {
-    if (schedule == null) {
-      return true;
-    }
-    String phase = schedule.phase();
-    if ("FINALS".equals(phase) || "ENDED".equals(phase) || "CANCELLED".equals(phase)) {
-      return false;
-    }
-    if (schedule.regStartAt() > 0L && now < schedule.regStartAt()) {
-      return false;
-    }
-    return schedule.regEndAt() <= 0L || now <= schedule.regEndAt();
+    return PvpTournamentEntry.applyTournament(dao, seasonId, characterId, playerName);
   }
 
   public static TournamentOpResult cancelApplyTournament(
       P12WaveStateDao dao, int seasonId, int characterId) {
-    if (dao == null || seasonId <= 0 || characterId <= 0) {
-      return new TournamentOpResult(false, 1, TOURN_NONE, 0, "INVALID_PLAYER");
-    }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      long now = System.currentTimeMillis();
-      boolean updated = PvpTournamentStore.updateTournamentState(
-          conn, seasonId, characterId, TOURN_REGISTERED, TOURN_CANCELLED, 0, now);
-      if (!updated) {
-        PvpMatchStore.TournamentEntry cur = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-        String state = cur == null ? TOURN_NONE : cur.state();
-        return new TournamentOpResult(false, 1, state, 0, "INVALID_STATE");
-      }
-      return new TournamentOpResult(true, 0, TOURN_CANCELLED, 0, "CANCELLED");
-    });
+    return PvpTournamentEntry.cancelApplyTournament(dao, seasonId, characterId);
   }
 
   public static TournamentOpResult joinTournamentPrelim(
       P12WaveStateDao dao, int seasonId, int characterId, String playerName) {
-    if (dao == null || seasonId <= 0 || characterId <= 0) {
-      return new TournamentOpResult(false, 1, TOURN_NONE, 0, "INVALID_PLAYER");
-    }
-    String safeName = playerName == null ? "" : playerName;
-    return dao.runAtomic(true, conn -> joinPrelimAtomic(conn, seasonId, characterId, safeName));
-  }
-
-  private static TournamentOpResult joinPrelimAtomic(
-      Connection conn, int seasonId, int characterId, String playerName) throws SQLException {
-    ensureSchema(conn);
-    PvpMatchStore.TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
-    if (schedule != null && ("FINALS".equals(schedule.phase())
-        || "ENDED".equals(schedule.phase()) || "CANCELLED".equals(schedule.phase()))) {
-      return new TournamentOpResult(false, 1, TOURN_NONE, 0, "PRELIM_CLOSED");
-    }
-    PvpMatchStore.TournamentEntry entry = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-    if (entry == null || !TOURN_REGISTERED.equals(entry.state())) {
-      String state = entry == null ? TOURN_NONE : entry.state();
-      return new TournamentOpResult(false, 1, state, 0, "NOT_REGISTERED");
-    }
-    if (PvpRoomJoinStore.hasActiveRoomOtherThan(conn, characterId, 0)
-        || PvpRoomJoinStore.isQueued(conn, characterId)) {
-      return new TournamentOpResult(false, 1, entry.state(), 0, "IN_ACTIVE_MATCH");
-    }
-    long now = System.currentTimeMillis();
-    PvpTournamentStore.updateTournamentState(
-        conn, seasonId, characterId, TOURN_REGISTERED, TOURN_PRELIM_MATCHING, 0, now);
-    long accountId = PvpMatchmakingStore.resolveAccountId(conn, characterId);
-    PvpMatchStore.TournamentEntry opponent =
-        PvpTournamentStore.findPrelimOpponent(conn, seasonId, characterId, accountId);
-    if (opponent == null) {
-      return new TournamentOpResult(true, 0, TOURN_PRELIM_MATCHING, 0, "PRELIM_MATCHING");
-    }
-    String selfName = playerName.isEmpty() ? entry.playerName() : playerName;
-    int roomSerial = PvpRoomJoinStore.insertRoom(conn,
-        "TournPrelim-" + opponent.characterId() + "-" + characterId,
-        opponent.characterId(), MODE_TOURN_PRELIM, "1V1", "Arena01", 2, 3, false, true, now);
-    PvpRoomJoinStore.upsertRoomMember(conn, roomSerial, opponent.characterId(), opponent.playerName(), 1, 0, true);
-    PvpRoomJoinStore.upsertRoomMember(conn, roomSerial, characterId, selfName, 2, 0, true);
-    PvpTournamentStore.setTournamentRoomSerial(conn, seasonId, opponent.characterId(), roomSerial, now);
-    PvpTournamentStore.setTournamentRoomSerial(conn, seasonId, characterId, roomSerial, now);
-    return new TournamentOpResult(true, 0, TOURN_PRELIM_MATCHING, roomSerial, "MATCHED");
+    return PvpTournamentEntry.joinTournamentPrelim(dao, seasonId, characterId, playerName);
   }
 
   public static TournamentOpResult cancelTournamentPrelim(
       P12WaveStateDao dao, int seasonId, int characterId) {
-    if (dao == null || seasonId <= 0 || characterId <= 0) {
-      return new TournamentOpResult(false, 1, TOURN_NONE, 0, "INVALID_PLAYER");
-    }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      PvpMatchStore.TournamentEntry entry = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-      if (entry == null || !TOURN_PRELIM_MATCHING.equals(entry.state()) || entry.roomSerial() > 0) {
-        String state = entry == null ? TOURN_NONE : entry.state();
-        return new TournamentOpResult(false, 1, state, 0, "INVALID_STATE");
-      }
-      PvpTournamentStore.updateTournamentState(
-          conn, seasonId, characterId, TOURN_PRELIM_MATCHING, TOURN_REGISTERED, 0,
-          System.currentTimeMillis());
-      return new TournamentOpResult(true, 0, TOURN_REGISTERED, 0, "REGISTERED");
-    });
+    return PvpTournamentEntry.cancelTournamentPrelim(dao, seasonId, characterId);
   }
 
   static FinalsRoomJoinResult joinTournamentFinalsRoom(
       P12WaveStateDao dao, int seasonId, int characterId, String playerName) {
-    if (dao == null || seasonId <= 0 || characterId <= 0) {
-      return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
-    }
-    String safeName = playerName == null ? "" : playerName;
-    return dao.runAtomic(true, conn -> joinFinalsRoomAtomic(conn, seasonId, characterId, safeName));
-  }
-
-  private static FinalsRoomJoinResult joinFinalsRoomAtomic(
-      Connection conn, int seasonId, int characterId, String playerName) throws SQLException {
-    ensureSchema(conn);
-    PvpMatchStore.TournamentEntry entry = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-    if (entry == null || !TOURN_QUALIFIED_FINALS.equals(entry.state())) {
-      return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
-    }
-    PvpMatchStore.TournamentMatch match =
-        PvpTournamentStore.findActiveFinalsMatchForPlayer(conn, seasonId, characterId);
-    if (match == null) {
-      return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
-    }
-    int team = match.redCharacterId() == characterId ? 1 : 2;
-    String safeName = playerName.isEmpty() ? entry.playerName() : playerName;
-    long now = System.currentTimeMillis();
-    boolean created = false;
-    int roomSerial = match.roomSerial();
-    if (roomSerial <= 0) {
-      if (PvpRoomJoinStore.hasActiveRoomOtherThan(conn, characterId, 0)
-          || PvpRoomJoinStore.isQueued(conn, characterId)) {
-        return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
-      }
-      String roomName = "TournamentFinals-R" + match.roundNumber() + "-M" + match.matchId();
-      roomSerial = PvpRoomJoinStore.insertRoom(
-          conn, roomName, characterId, MODE_TOURN_FINALS, "1V1", "Arena01", 2, 3, false, false, now);
-      PvpRoomJoinStore.upsertRoomMember(conn, roomSerial, characterId, safeName, team, team - 1, true);
-      updateMatchRoom(conn, match.matchId(), roomSerial, now);
-      PvpTournamentStore.setTournamentRoomSerial(conn, seasonId, characterId, roomSerial, now);
-      created = true;
-    } else if (!joinExistingFinalsRoom(conn, seasonId, roomSerial, characterId, safeName, team, now)) {
-      return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
-    }
-    PvpMatchViews.RoomSnapshot snapshot = PvpRoomCatalog.loadRoomSnapshot(conn, roomSerial);
-    PvpMatchStore.TournamentMatch updatedMatch = PvpTournamentStore.findFinalsMatchByRoom(conn, roomSerial);
-    return new FinalsRoomJoinResult(true, 0, created, snapshot, updatedMatch, entry.prelimWins());
-  }
-
-  private static void updateMatchRoom(Connection conn, long matchId, int roomSerial, long now)
-      throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_tournament_match SET room_serial=?, state='IN_ROOM', started_at=?, updated_at=? "
-            + "WHERE match_id=?")) {
-      ps.setInt(1, roomSerial);
-      ps.setLong(2, now);
-      ps.setLong(3, now);
-      ps.setLong(4, matchId);
-      ps.executeUpdate();
-    }
-  }
-
-  private static boolean joinExistingFinalsRoom(
-      Connection conn, int seasonId, int roomSerial, int characterId, String name, int team, long now)
-      throws SQLException {
-    List<PvpMatchStore.RoomMemberRow> members = PvpMatchStore.loadRoomMembers(conn, roomSerial);
-    for (PvpMatchStore.RoomMemberRow member : members) {
-      if (member.characterId() == characterId) {
-        return true;
-      }
-    }
-    if (PvpRoomJoinStore.hasActiveRoomOtherThan(conn, characterId, roomSerial)
-        || PvpRoomJoinStore.isQueued(conn, characterId)) {
-      return false;
-    }
-    PvpRoomJoinStore.upsertRoomMember(conn, roomSerial, characterId, name, team, team - 1, true);
-    PvpTournamentStore.setTournamentRoomSerial(conn, seasonId, characterId, roomSerial, now);
-    if (members.size() + 1 >= 2) {
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE pvp_room SET is_playing=1, state='PLAYING', updated_at=? "
-              + "WHERE room_serial=? AND state='WAITING'")) {
-        ps.setLong(1, now);
-        ps.setInt(2, roomSerial);
-        ps.executeUpdate();
-      }
-    }
-    return true;
+    return PvpTournamentEntry.joinTournamentFinalsRoom(dao, seasonId, characterId, playerName);
   }
 
   public static SeasonRewardResult claimTournamentParticipationReward(
       P12WaveStateDao dao, int seasonId, int characterId) {
-    if (dao == null || seasonId <= 0 || characterId <= 0) {
-      return new SeasonRewardResult(false, TOURN_NONE, 0L, 0L);
-    }
-    return dao.runAtomic(true, conn -> claimTournamentRewardAtomic(conn, seasonId, characterId));
-  }
-
-  private static SeasonRewardResult claimTournamentRewardAtomic(
-      Connection conn, int seasonId, int characterId) throws SQLException {
-    ensureSchema(conn);
-    PvpMatchStore.TournamentEntry entry = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-    if (entry == null || TOURN_CANCELLED.equals(entry.state()) || entry.rewardClaimed()) {
-      String state = entry == null ? TOURN_NONE : entry.state();
-      return new SeasonRewardResult(false, state, 0L, 0L);
-    }
-    if (!PvpMatchStore.hasCompletedTournamentMatch(conn, seasonId, characterId)) {
-      return new SeasonRewardResult(false, entry.state(), 0L, 0L);
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_tournament_entry SET reward_claimed=1, updated_at=? "
-            + "WHERE season_id=? AND character_id=? AND reward_claimed=0")) {
-      ps.setLong(1, System.currentTimeMillis());
-      ps.setInt(2, seasonId);
-      ps.setInt(3, characterId);
-      if (ps.executeUpdate() == 0) {
-        return new SeasonRewardResult(false, entry.state(), 0L, 0L);
-      }
-    }
-    long[] reward = tournamentRewardForState(entry.state());
-    PvpMatchStore.creditWalletIfPresent(conn, characterId, reward[0], reward[1]);
-    return new SeasonRewardResult(true, entry.state(), reward[0], reward[1]);
-  }
-
-  private static long[] tournamentRewardForState(String state) {
-    return switch (state == null ? "" : state) {
-      case TOURN_WINNER -> new long[] {20000L, 200L};
-      case TOURN_QUALIFIED_FINALS, TOURN_ELIMINATED -> new long[] {10000L, 100L};
-      default -> new long[] {5000L, 50L};
-    };
-  }
-
-  private static void applyPrelimSettlement(
-      Connection conn, int seasonId, int winnerId, int loserId, boolean draw, long now)
-      throws SQLException {
-    PvpMatchStore.TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
-    int threshold = schedule != null && schedule.qualifyWinThreshold() > 0
-        ? schedule.qualifyWinThreshold() : DEFAULT_QUALIFY_WIN_THRESHOLD;
-    updatePrelimParticipant(conn, seasonId, winnerId, draw ? 0 : 1, 0, threshold, now);
-    updatePrelimParticipant(conn, seasonId, loserId, 0, draw ? 0 : 1, threshold, now);
-    pairUnpairedFinalists(conn, seasonId, 1, now);
-  }
-
-  private static void updatePrelimParticipant(
-      Connection conn, int seasonId, int characterId, int winDelta, int lossDelta,
-      int threshold, long now) throws SQLException {
-    PvpMatchStore.TournamentEntry entry = PvpTournamentStore.loadTournamentEntry(conn, seasonId, characterId);
-    if (entry == null) {
-      return;
-    }
-    int nextWins = entry.prelimWins() + winDelta;
-    int nextLosses = entry.prelimLosses() + lossDelta;
-    boolean qualified = nextWins >= threshold;
-    String nextState = qualified ? TOURN_QUALIFIED_FINALS : TOURN_REGISTERED;
-    int nextRound = qualified ? Math.max(1, entry.finalsRound()) : entry.finalsRound();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_tournament_entry SET prelim_wins=?, prelim_losses=?, state=?, "
-            + "finals_round=?, room_serial=0, updated_at=? WHERE season_id=? AND character_id=?")) {
-      ps.setInt(1, nextWins);
-      ps.setInt(2, nextLosses);
-      ps.setString(3, nextState);
-      ps.setInt(4, nextRound);
-      ps.setLong(5, now);
-      ps.setInt(6, seasonId);
-      ps.setInt(7, characterId);
-      ps.executeUpdate();
-    }
-  }
-
-  private static void pairUnpairedFinalists(Connection conn, int seasonId, int round, long now)
-      throws SQLException {
-    List<PvpMatchStore.TournamentEntry> unpaired =
-        PvpTournamentStore.findUnpairedFinalists(conn, seasonId, round);
-    int slot = PvpTournamentStore.nextTournamentSlotIndex(conn, seasonId, round);
-    for (int i = 0; i + 1 < unpaired.size(); i += 2) {
-      PvpMatchStore.TournamentEntry red = unpaired.get(i);
-      PvpMatchStore.TournamentEntry blue = unpaired.get(i + 1);
-      PvpTournamentStore.insertTournamentMatch(
-          conn, seasonId, round, slot++, red.characterId(), red.playerName(),
-          blue.characterId(), blue.playerName(), now);
-    }
-    if (unpaired.size() >= 2) {
-      PvpTournamentStore.recordScheduleRoundAndWinner(conn, seasonId, round, 0, "", now);
-    }
-  }
-
-  private static void applyFinalsSettlement(
-      Connection conn, int roomSerial, int winnerId, int loserId, boolean draw, long now)
-      throws SQLException {
-    PvpMatchStore.TournamentMatch match = PvpTournamentStore.findFinalsMatchByRoom(conn, roomSerial);
-    if (match == null) {
-      return;
-    }
-    if (draw) {
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE pvp_tournament_match SET room_serial=0, state='PENDING', updated_at=? "
-              + "WHERE match_id=?")) {
-        ps.setLong(1, now);
-        ps.setLong(2, match.matchId());
-        ps.executeUpdate();
-      }
-      PvpTournamentStore.setTournamentRoomSerial(conn, match.seasonId(), match.redCharacterId(), 0, now);
-      PvpTournamentStore.setTournamentRoomSerial(conn, match.seasonId(), match.blueCharacterId(), 0, now);
-      return;
-    }
-    boolean redWon = match.redCharacterId() == winnerId;
-    String winnerName = redWon ? match.redPlayerName() : match.bluePlayerName();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_tournament_match SET winner_character_id=?, winner_player_name=?, "
-            + "red_wins=red_wins+?, blue_wins=blue_wins+?, state='SETTLED', updated_at=? "
-            + "WHERE match_id=?")) {
-      ps.setInt(1, winnerId);
-      ps.setString(2, winnerName);
-      ps.setInt(3, redWon ? 1 : 0);
-      ps.setInt(4, redWon ? 0 : 1);
-      ps.setLong(5, now);
-      ps.setLong(6, match.matchId());
-      ps.executeUpdate();
-    }
-    int activeContenders = countQualifiedFinalists(conn, match.seasonId());
-    int loserRank = Math.max(2, activeContenders);
-    markEliminated(conn, match.seasonId(), loserId, loserRank, now);
-    advanceOrCrownWinner(conn, match.seasonId(), match.roundNumber(), winnerId, winnerName, now);
-  }
-
-  private static int countQualifiedFinalists(Connection conn, int seasonId) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=? AND state='QUALIFIED_FINALS'")) {
-      ps.setInt(1, seasonId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
-  }
-
-  private static void markEliminated(
-      Connection conn, int seasonId, int loserId, int finalsRank, long now) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_tournament_entry SET state='ELIMINATED', finals_rank=?, room_serial=0, "
-            + "updated_at=? WHERE season_id=? AND character_id=?")) {
-      ps.setInt(1, finalsRank);
-      ps.setLong(2, now);
-      ps.setInt(3, seasonId);
-      ps.setInt(4, loserId);
-      ps.executeUpdate();
-    }
-  }
-
-  private static void advanceOrCrownWinner(
-      Connection conn, int seasonId, int round, int winnerId, String winnerName, long now)
-      throws SQLException {
-    int remaining = countQualifiedFinalists(conn, seasonId);
-    if (remaining <= 1) {
-      try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE pvp_tournament_entry SET state='WINNER', finals_rank=1, room_serial=0, "
-              + "updated_at=? WHERE season_id=? AND character_id=?")) {
-        ps.setLong(1, now);
-        ps.setInt(2, seasonId);
-        ps.setInt(3, winnerId);
-        ps.executeUpdate();
-      }
-      PvpTournamentStore.recordScheduleRoundAndWinner(conn, seasonId, round, winnerId, winnerName, now);
-      return;
-    }
-    int nextRound = round + 1;
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_tournament_entry SET finals_round=?, room_serial=0, updated_at=? "
-            + "WHERE season_id=? AND character_id=?")) {
-      ps.setInt(1, nextRound);
-      ps.setLong(2, now);
-      ps.setInt(3, seasonId);
-      ps.setInt(4, winnerId);
-      ps.executeUpdate();
-    }
-    pairUnpairedFinalists(conn, seasonId, nextRound, now);
+    return PvpTournamentEntry.claimTournamentParticipationReward(dao, seasonId, characterId);
   }
 
   public static Map<String, Object> decodeRoomReply(

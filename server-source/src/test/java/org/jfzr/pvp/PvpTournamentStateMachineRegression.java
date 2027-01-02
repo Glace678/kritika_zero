@@ -14,6 +14,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.GuildDao;
+import org.jfzr.data.dao.GuildMigrationStorageCases;
+import org.jfzr.testing.SqliteFixture;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -411,11 +416,37 @@ public final class PvpTournamentStateMachineRegression {
     check(!q1.matched() && q2.matched() && q2.roomSerial() > 0, "ranked room matched");
     assertGenericJoinRejected(dao, q2.roomSerial(), 1199, "RankedIntruder", "playing ranked");
 
-    byte[] siegeBody = new PacketWriter().u32(1).u64(9001L).u8(0).toByteArray();
-    Map<String, Object> siegeJoin = sendBody(dao, 1201, "SiegeHost", PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeBody);
-    int siegeRoom = ((Number) siegeJoin.get("RoomNumber")).intValue();
-    check(Integer.valueOf(0).equals(siegeJoin.get("Result")) && siegeRoom > 0, "siege room created: " + siegeJoin);
-    assertGenericJoinRejected(dao, siegeRoom, 1299, "SiegeIntruder", "GUILD_SIEGE");
+    testGuildRoomWithEligibleHost();
+  }
+
+  private static void testGuildRoomWithEligibleHost() throws Exception {
+    Path area = Files.createTempDirectory("tournament-owner-");
+    try (Database guildDb = new Database(area.resolve("guild.db").toString())) {
+      guildDb.applySchema();
+      var account = new AccountDao(guildDb).findOrCreate("ordinary_tournament_host", "");
+      var host = new CharacterDao(guildDb).create(account.id(), 0, "SiegeHost", 11);
+      int hostId = Math.toIntExact(host.id());
+      // Set only the fixture's starting level and wallet. Actual guild membership must come from paid creation.
+      try (var conn = guildDb.open();
+          var stmt = conn.prepareStatement("UPDATE game_character SET level=70,gold=100 WHERE id=?")) {
+        stmt.setInt(1, hostId);
+        check(stmt.executeUpdate() == 1, "existing normal role funded");
+      }
+      Path source = GuildMigrationStorageCases.installOwnedGuildRules(guildDb, area);
+      var change = new GuildDao(guildDb).create(hostId, "ArenaHost", "");
+      check(change.changed() && change.result() == 0 && change.guild().master() == hostId, "normal guild created");
+      check(SqliteFixture.longOrMinusOne(guildDb, "SELECT gold FROM game_character WHERE id=?", hostId) == 83,
+          "paid source creation fee 17");
+      org.jfzr.feature.GuildCatalogCommitRegression.earnThirdSiegeLevel(guildDb, hostId, change.guild().oid(), source);
+      var eligible = new P12WaveStateDao(guildDb);
+      byte[] body = new PacketWriter().u32(1).u64(change.guild().oid()).u8(0).toByteArray();
+      var join = sendBody(eligible, hostId, host.name(), PvpMatchService.OP_JOIN_SIEGE_ENTRY, body);
+      int room = ((Number) join.get("RoomNumber")).intValue();
+      check(Integer.valueOf(0).equals(join.get("Result")) && room > 0, "siege room created: " + join);
+      assertGenericJoinRejected(eligible, room, 1299, "SiegeIntruder", "GUILD_SIEGE");
+    } finally {
+      SqliteFixture.deleteOwnedTree(area);
+    }
   }
 
   private static void assertGenericJoinRejected(

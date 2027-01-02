@@ -43,6 +43,9 @@ public final class GuildMigrationStorageCases {
           <GuildCreatableLevel value="7"/><MaxGuildIdLength value="12"/>
           <MaxPromotion value="23"/><MaxApplicantCount value="3"/>
           <MaxNoticeTitle value="14"/><MaxNoticeContent value="61"/>
+          <MaxLevel value="3"/><XpTable><item value="0"/><item value="22500"/><item value="76500"/></XpTable>
+          <ConnectionGainGuildXp value="10"/><SpentFatigueGainGuildXp value="1"/><SpGainPerLevelUp value="2"/>
+          <Skills><item><Id value="owned-guild-skill"/></item></Skills>
           <NoviceGuild>
             <GuildId value="owned_training_guild"/><MaxGuildMember value="11"/>
             <DefaultLevel value="2"/><GuildName value="fixture-name"/>
@@ -56,10 +59,29 @@ public final class GuildMigrationStorageCases {
 
   private static void seed(Database db) throws Exception {
     sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER NOT NULL)",
-        "INSERT INTO game_character VALUES(10,5),(20,70)",
-        "CREATE TABLE locale_text(key TEXT PRIMARY KEY,zh TEXT NOT NULL)",
-        "INSERT INTO locale_text VALUES('fixture-name','name'),('fixture-master','master'),"
+        "INSERT INTO game_character VALUES(10,5),(20,70)");
+    seedOwnedLocale(db);
+  }
+
+  private static void seedOwnedLocale(Database db) throws Exception {
+    sql(db, "CREATE TABLE IF NOT EXISTS locale_text(key TEXT PRIMARY KEY,zh TEXT NOT NULL)",
+        "INSERT INTO locale_text(key,zh) VALUES('fixture-name','name'),('fixture-master','master'),"
             + "('fixture-title','title'),('fixture-notice','notice')");
+  }
+
+  /** The ordinary guild service uses these authored prices/levels; this fixture grants no guild membership. */
+  public static Path installOwnedGuildRules(Database db, Path root) throws Exception {
+    seedOwnedLocale(db);
+    Path resources = resources(root);
+    GuildMigration.apply(db, resources.toString());
+    Path directory = resources.resolve("Common/Database");
+    Files.writeString(directory.resolve("GeneralInfo_CN.xml"), "<GeneralInfo><MaxFatigue value='70'/></GeneralInfo>");
+    Files.writeString(directory.resolve("VipInfo.xml"), "<VipInfo><VipInfos/></VipInfo>");
+    Files.writeString(directory.resolve("DirectPurchaseProductInfo.xml"), "<Shop><AvatarDyeInfos/></Shop>");
+    Path dye = Files.createDirectory(directory.resolve("Item")).resolve("AvatarDyeColorInfo.xml");
+    Files.writeString(dye, "<Root><AvatarDyeColorInfo><ColorInfoList><item><key value='0'/>"
+        + "<value value='(1,1,1,1)'/></item></ColorInfoList></AvatarDyeColorInfo></Root>");
+    return resources;
   }
 
   private static void setupFault(Database db, String mode) throws Exception {
