@@ -6,6 +6,9 @@
 
 package org.jfzr.protocol;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -111,7 +114,18 @@ public final class PacketReader {
             "lenPrefixedUtf8 payload contains embedded NUL at offset " + i);
       }
     }
-    String text = new String(this.data, payloadStart, utf8Length, StandardCharsets.UTF_8);
+    String text;
+    try {
+      text =
+          StandardCharsets.UTF_8
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(this.data, payloadStart, utf8Length))
+              .toString();
+    } catch (CharacterCodingException failure) {
+      throw new IllegalArgumentException("lenPrefixedUtf8 payload contains malformed UTF-8", failure);
+    }
     this.pos = payloadStart + utf8Length;
     return text;
   }
