@@ -14,6 +14,15 @@ import org.jfzr.data.Database;
 public final class SoloGuildProgress {
   private SoloGuildProgress() {}
 
+  private static final String TABLE_ACCOUNT_ATTENDANCE = "p3_guild_account_attendance";
+  private static final String DDL_ACCOUNT_ATTENDANCE =
+      "CREATE TABLE IF NOT EXISTS "
+          + TABLE_ACCOUNT_ATTENDANCE
+          + "(account_id INTEGER NOT NULL,guild_id INTEGER NOT NULL,day TEXT NOT NULL,"
+          + "PRIMARY KEY(account_id,guild_id,day))";
+
+  private record AttendanceAccountTarget(long accountId, long guildId) {}
+
   private static final Map<Database, AppearanceCatalog> CATALOGS =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -53,6 +62,7 @@ public final class SoloGuildProgress {
       statement.execute(
           "CREATE TABLE IF NOT EXISTS p3_guild_attendance(cid INTEGER NOT NULL REFERENCES"
               + " game_character(id) ON DELETE CASCADE, day TEXT NOT NULL,PRIMARY KEY(cid,day))");
+      statement.execute(DDL_ACCOUNT_ATTENDANCE);
       String body =
           " INSERT INTO p3_guild_xp(gid,xp) SELECT g.id, (@DELTA@)*r.fatigue FROM guild_member m"
               + " JOIN game_guild g ON g.id=m.guild_id CROSS JOIN p3_guild_rule r WHERE"
@@ -125,27 +135,159 @@ public final class SoloGuildProgress {
 
   public static void attend(Database database, long cid, LocalDate businessDay) {
     String dayKey = Objects.requireNonNull(businessDay, "businessDay").toString();
+    if (database == null || cid <= 0L) {
+      return;
+    }
     var rules = catalog(database);
     if (rules == null || !database.solo().enabled()) {
       return;
     }
 
-    try (var connection = database.open();
-        var findGuildMember =
-            connection.prepareStatement(
-                "SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id AND g.novice=0"
-                    + " WHERE m.character_id=? AND NOT EXISTS(SELECT 1 FROM p3_guild_attendance"
-                    + " WHERE cid=m.character_id AND day=?)")) {
-      findGuildMember.setLong(1, cid);
-      findGuildMember.setString(2, dayKey);
-      try (var rs = findGuildMember.executeQuery()) {
-        if (!rs.next()) {
+    boolean hasAccountId;
+    boolean hasDeleteAt;
+    try (var connection = database.open()) {
+      hasAccountId = hasCharacterColumn(connection, "account_id");
+      hasDeleteAt = hasAccountId && hasCharacterColumn(connection, "delete_at");
+      if (hasAccountId) {
+        ensureAccountAttendanceSchema(connection);
+        if (!isEligibleForAccountAttendance(connection, cid, dayKey, hasDeleteAt)) {
           return;
         }
+      } else if (!isEligibleForLegacyAttendance(connection, cid, dayKey)) {
+        return;
       }
     } catch (SQLException ex) {
       throw new IllegalStateException("Guild eligibility", ex);
     }
+
+    if (hasAccountId) {
+      commitAccountAttendance(database, cid, dayKey, hasDeleteAt, rules.loginXp);
+    } else {
+      commitLegacyAttendance(database, cid, dayKey, rules.loginXp);
+    }
+  }
+
+  private static void ensureAccountAttendanceSchema(Connection connection) throws SQLException {
+    if (org.jfzr.data.dao.GuildDao.hasTable(connection, TABLE_ACCOUNT_ATTENDANCE)) {
+      return;
+    }
+    try (var statement = connection.createStatement()) {
+      statement.execute(DDL_ACCOUNT_ATTENDANCE);
+    }
+  }
+
+  private static boolean hasCharacterColumn(Connection connection, String column)
+      throws SQLException {
+    try (Statement stmt = connection.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(game_character)")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean isEligibleForAccountAttendance(
+      Connection connection, long cid, String dayKey, boolean hasDeleteAt) throws SQLException {
+    String deleteFilter = hasDeleteAt ? " AND ch.delete_at IS NULL" : "";
+    String sql =
+        "SELECT 1 FROM game_character ch JOIN guild_member m ON m.character_id=ch.id"
+            + " JOIN game_guild g ON g.id=m.guild_id AND g.novice=0"
+            + " WHERE ch.id=?" + deleteFilter + " AND ch.account_id>0"
+            + " AND NOT EXISTS(SELECT 1 FROM " + TABLE_ACCOUNT_ATTENDANCE
+            + " WHERE account_id=ch.account_id AND guild_id=m.guild_id AND day=?)";
+    try (var findGuildMember = connection.prepareStatement(sql)) {
+      findGuildMember.setLong(1, cid);
+      findGuildMember.setString(2, dayKey);
+      try (var rs = findGuildMember.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean isEligibleForLegacyAttendance(
+      Connection connection, long cid, String dayKey) throws SQLException {
+    String sql =
+        "SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id AND g.novice=0"
+            + " WHERE m.character_id=? AND NOT EXISTS(SELECT 1 FROM p3_guild_attendance"
+            + " WHERE cid=m.character_id AND day=?)";
+    try (var findGuildMember = connection.prepareStatement(sql)) {
+      findGuildMember.setLong(1, cid);
+      findGuildMember.setString(2, dayKey);
+      try (var rs = findGuildMember.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static AttendanceAccountTarget loadEligibleAccountTarget(
+      Connection connection, long cid, boolean hasDeleteAt) throws SQLException {
+    String deleteFilter = hasDeleteAt ? " AND ch.delete_at IS NULL" : "";
+    String sql =
+        "SELECT ch.account_id, m.guild_id FROM game_character ch"
+            + " JOIN guild_member m ON m.character_id=ch.id"
+            + " JOIN game_guild g ON g.id=m.guild_id AND g.novice=0"
+            + " WHERE ch.id=?" + deleteFilter + " AND ch.account_id>0 LIMIT 1";
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, cid);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new AttendanceAccountTarget(rs.getLong(1), rs.getLong(2));
+      }
+    }
+  }
+
+  private static void commitAccountAttendance(
+      Database database, long cid, String dayKey, boolean hasDeleteAt, int loginXp) {
+    try (var currentConnection = database.open();
+        var tx = new WriteTxn(currentConnection)) {
+      AttendanceAccountTarget target =
+          loadEligibleAccountTarget(currentConnection, cid, hasDeleteAt);
+      if (target == null) {
+        return;
+      }
+      if (insertAccountAttendance(currentConnection, target, dayKey)) {
+        syncLegacyAttendanceIfPresent(currentConnection, cid, dayKey);
+        addAttendanceXp(currentConnection, cid, loginXp);
+      }
+      tx.commit();
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Guild attendance", sqlFailure);
+    }
+  }
+
+  private static boolean insertAccountAttendance(
+      Connection connection, AttendanceAccountTarget target, String dayKey) throws SQLException {
+    String sql =
+        "INSERT OR IGNORE INTO " + TABLE_ACCOUNT_ATTENDANCE
+            + "(account_id,guild_id,day) VALUES(?,?,?)";
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, target.accountId());
+      insert.setLong(2, target.guildId());
+      insert.setString(3, dayKey);
+      return insert.executeUpdate() == 1;
+    }
+  }
+
+  private static void syncLegacyAttendanceIfPresent(
+      Connection connection, long cid, String dayKey) throws SQLException {
+    if (!org.jfzr.data.dao.GuildDao.hasTable(connection, "p3_guild_attendance")) {
+      return;
+    }
+    try (var insert =
+        connection.prepareStatement("INSERT OR IGNORE INTO p3_guild_attendance(cid,day) VALUES(?,?)")) {
+      insert.setLong(1, cid);
+      insert.setString(2, dayKey);
+      insert.executeUpdate();
+    }
+  }
+
+  private static void commitLegacyAttendance(
+      Database database, long cid, String dayKey, int loginXp) {
     try (var currentConnection = database.open();
         var tx = new WriteTxn(currentConnection);
         var insertP =
@@ -157,7 +299,7 @@ public final class SoloGuildProgress {
       insertP.setString(2, dayKey);
       insertP.setLong(3, cid);
       if (insertP.executeUpdate() == 1) {
-        addAttendanceXp(currentConnection, cid, rules.loginXp);
+        addAttendanceXp(currentConnection, cid, loginXp);
       }
       tx.commit();
     } catch (SQLException sqlFailure) {
