@@ -928,7 +928,7 @@ public final class GuildExpeditionService {
       return;
     }
     if (GUILD_BOSS_OPCODES.contains(op)) {
-      handleGuildBossPacket(dao, characterId, session, packet, overrides);
+      handleGuildBossPacket(dao, characterId, session, packet, System.currentTimeMillis(), overrides);
       return;
     }
     byte[] rawBody = packet.body();
@@ -3293,10 +3293,13 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static void handleGuildBossPacket(
+  public static void handleGuildBossPacket(
       P12WaveStateDao dao, int characterId, Session session, Packet packet,
-      Map<String, Object> overrides) {
-    long nowMs = System.currentTimeMillis();
+      long nowMs, Map<String, Object> overrides) {
+    if (dao == null || packet == null || overrides == null) {
+      return;
+    }
+    overrides.putIfAbsent("Result", 0);
     switch (packet.opcode()) {
       case OP_SUMMON_GUILD_BOSS ->
           handleSummonGuildBoss(dao, characterId, packet.body(), nowMs, overrides);
@@ -3307,7 +3310,7 @@ public final class GuildExpeditionService {
       case OP_START_BOSS_STAGE ->
           handleStartBossStage(dao, characterId, session, nowMs, DEFAULT_BOSS_LOCK_LEASE_MS, overrides);
       case OP_GET_GUILD_BOSS_REWARD_INFO ->
-          handleGetGuildBossRewardInfo(dao, characterId, overrides);
+          handleGetGuildBossRewardInfo(dao, characterId, nowMs, overrides);
       case OP_REWARD_GUILD_BOSS ->
           handleRewardGuildBoss(dao, characterId, packet.body(), nowMs, overrides);
       default -> overrides.put("Result", 1);
@@ -3520,21 +3523,20 @@ public final class GuildExpeditionService {
   }
 
   private static void handleGetGuildBossRewardInfo(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, long nowMs, Map<String, Object> overrides) {
     overrides.put("RewardedLevel", 0L);
     overrides.put("BossPoint", 0L);
     overrides.put("HighestClearedStageLevel", 0L);
     overrides.put("LastRewardReacquisitionable", false);
-    String weekKey = siegeCycleKey(System.currentTimeMillis());
+    String weekKey = siegeCycleKey(nowMs);
     try (Connection conn = dao.database().open()) {
       GuildActor actor = loadGuildActor(conn, characterId, "");
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
       if (actor == null || actor.novice()) {
         return;
       }
-      long rewardedLevel = 0L;
       if (PvpMatchService.hasTable(conn, "guild_boss_member_progress")) {
-        String sql = "SELECT rewarded_level, boss_point, highest_cleared_stage_level, "
+        String sql = "SELECT boss_point, highest_cleared_stage_level, "
             + "last_reward_reacquisitionable FROM guild_boss_member_progress "
             + "WHERE guild_id=? AND character_id=?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -3542,17 +3544,16 @@ public final class GuildExpeditionService {
           ps.setInt(2, characterId);
           try (ResultSet rs = ps.executeQuery()) {
             if (rs.next()) {
-              rewardedLevel = Math.max(0L, rs.getLong(1));
-              overrides.put("BossPoint", Math.max(0L, rs.getLong(2)));
-              overrides.put("HighestClearedStageLevel", Math.max(0L, rs.getLong(3)));
-              overrides.put("LastRewardReacquisitionable", rs.getInt(4) != 0);
+              overrides.put("BossPoint", Math.max(0L, rs.getLong(1)));
+              overrides.put("HighestClearedStageLevel", Math.max(0L, rs.getLong(2)));
+              overrides.put("LastRewardReacquisitionable", rs.getInt(3) != 0);
             }
           }
         }
       }
+      long rewardedLevel = 0L;
       if (PvpMatchService.hasTable(conn, "guild_boss_character_weekly_reward")) {
-        rewardedLevel = Math.max(rewardedLevel,
-            loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey));
+        rewardedLevel = loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey);
       }
       overrides.put("RewardedLevel", rewardedLevel);
     } catch (SQLException failure) {
@@ -3575,14 +3576,12 @@ public final class GuildExpeditionService {
         }
         ensureGuildBossSchema(conn);
         long[] progress = loadMemberBossProgress(conn, actor.guildId(), characterId);
-        int guildRewarded = (int) progress[0];
         int highestCleared = (int) progress[1];
         long bossPoint = progress[2];
         if (bossPoint <= 0L) {
           return false;
         }
-        int weeklyRewarded = loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey);
-        int effectiveRewarded = Math.max(guildRewarded, weeklyRewarded);
+        int effectiveRewarded = loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey);
         int nextLevel = effectiveRewarded + 1;
         if (requestedLevel > 0 && requestedLevel != nextLevel) {
           return false;
@@ -3670,14 +3669,13 @@ public final class GuildExpeditionService {
     String sql = "UPDATE guild_boss_member_progress "
         + "SET rewarded_level=?, last_reward_reacquisitionable=0, updated_at=? "
         + "WHERE guild_id=? AND character_id=? AND boss_point>0 "
-        + "AND rewarded_level<? AND highest_cleared_stage_level>=?";
+        + "AND highest_cleared_stage_level>=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, nextLevel);
       ps.setLong(2, nowMs);
       ps.setInt(3, guildId);
       ps.setInt(4, characterId);
       ps.setInt(5, nextLevel);
-      ps.setInt(6, nextLevel);
       return ps.executeUpdate() == 1;
     }
   }
