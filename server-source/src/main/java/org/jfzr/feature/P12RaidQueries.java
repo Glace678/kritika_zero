@@ -11,12 +11,14 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.util.SafePagination;
 
 public final class P12RaidQueries {
   private static final int RAID_LIST = 0xA177;
@@ -89,7 +91,7 @@ public final class P12RaidQueries {
   public static PagedRequesters listJoinRequestersReadOnly(
       P12WaveStateDao stateDao, int raidSerial, String regionId, int page, int pageSize) {
     int safePage = Math.max(1, page);
-    int safeSize = Math.max(1, Math.min(50, pageSize));
+    int safeSize = SafePagination.clampPageSize(pageSize, 1, 50);
     if (stateDao == null) {
       return new PagedRequesters(false, List.of(), safePage, 0, 0);
     }
@@ -99,9 +101,13 @@ public final class P12RaidQueries {
         return new PagedRequesters(false, List.of(), safePage, 0, 0);
       }
       int total = countRequesters(conn, raidSerial, cleanRegion);
-      int totalPages = total == 0 ? 0 : (total + safeSize - 1) / safeSize;
-      int offset = (safePage - 1) * safeSize;
-      List<JoinRequesterEntry> items = queryRequesters(conn, raidSerial, cleanRegion, safeSize, offset);
+      int totalPages = SafePagination.totalPages(total, safeSize);
+      OptionalLong safeOffset = SafePagination.offsetOneBased(safePage, safeSize, total);
+      if (safeOffset.isEmpty()) {
+        return new PagedRequesters(true, List.of(), safePage, totalPages, total);
+      }
+      List<JoinRequesterEntry> items =
+          queryRequesters(conn, raidSerial, cleanRegion, safeSize, safeOffset.getAsLong());
       return new PagedRequesters(true, List.copyOf(items), safePage, totalPages, total);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to list raid join requesters", failure);
@@ -133,7 +139,7 @@ public final class P12RaidQueries {
   }
 
   private static List<JoinRequesterEntry> queryRequesters(
-      Connection conn, int raidSerial, String regionId, int limit, int offset) throws SQLException {
+      Connection conn, int raidSerial, String regionId, int limit, long offset) throws SQLException {
     boolean bySerial = raidSerial > 0;
     boolean byRegion = !bySerial && !regionId.isEmpty();
     String where;
@@ -156,7 +162,7 @@ public final class P12RaidQueries {
         ps.setString(idx++, regionId);
       }
       ps.setInt(idx++, limit);
-      ps.setInt(idx, offset);
+      ps.setLong(idx, offset);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           items.add(new JoinRequesterEntry(
