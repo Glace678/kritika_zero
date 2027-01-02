@@ -30,10 +30,9 @@ final class RoleEquipmentFrames {
             : null;
     if (currentCharacter == null) {
       return false;
-    } else {
-      CharacterProgressDao.Progress progress = game.ctx.progress().find(currentCharacter.id());
-      return progress != null && progress.tutorialDone();
     }
+    CharacterProgressDao.Progress progress = game.ctx.progress().find(currentCharacter.id());
+    return progress != null && progress.tutorialDone();
   }
 
   static boolean sendSetEquipment(
@@ -43,30 +42,30 @@ final class RoleEquipmentFrames {
       String unusedReason) {
     if (character == null) {
       return false;
-    } else {
-      clientSession.equipmentSnapshot(game.ctx.equipment().snapshot(character.id()));
-      StagePresentationFrames.sendCapturedPacket(
-          game,
-          clientSession,
-          new ServerFrameCatalog(game.ctx).equipment(clientSession, character));
-      return true;
     }
+    clientSession.equipmentSnapshot(game.ctx.equipment().snapshot(character.id()));
+    StagePresentationFrames.sendCapturedPacket(
+        game,
+        clientSession,
+        new ServerFrameCatalog(game.ctx).equipment(clientSession, character));
+    return true;
   }
 
   static void startEquipmentWatch(GameHandler game, Session clientSession) {
-    if (!clientSession.equipmentWatchStarted()) {
-      clientSession.equipmentWatchStarted(true);
-      ScheduledFuture scheduledFuture =
-          clientSession
-              .channel()
-              .eventLoop()
-              .scheduleWithFixedDelay(
-                  () -> checkEquipment(game, clientSession),
-                  1L,
-                  Boolean.getBoolean("jfzr.p9.eco") ? 3L : 1L,
-                  TimeUnit.SECONDS);
-      clientSession.channel().closeFuture().addListener(future -> scheduledFuture.cancel(false));
+    if (clientSession.equipmentWatchStarted()) {
+      return;
     }
+    clientSession.equipmentWatchStarted(true);
+    ScheduledFuture<?> scheduledFuture =
+        clientSession
+            .channel()
+            .eventLoop()
+            .scheduleWithFixedDelay(
+                () -> checkEquipment(game, clientSession),
+                1L,
+                Boolean.getBoolean("jfzr.p9.eco") ? 3L : 1L,
+                TimeUnit.SECONDS);
+    clientSession.channel().closeFuture().addListener(future -> scheduledFuture.cancel(false));
   }
 
   static void checkEquipment(GameHandler game, Session clientSession) {
@@ -146,28 +145,30 @@ final class RoleEquipmentFrames {
   static void refreshVisibleRole(
       GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
     String knownRevision = clientSession.equipmentListRevisions().get(currentCharacter.id());
-    if (knownRevision != null) {
-      EquipmentSnapshot equipmentSnapshot = game.ctx.equipment().snapshot(currentCharacter.id());
-      if (!knownRevision.equals(equipmentSnapshot.revision())) {
-        clientSession.equipmentSnapshot(equipmentSnapshot);
+    if (knownRevision == null) {
+      return;
+    }
+    EquipmentSnapshot equipmentSnapshot = game.ctx.equipment().snapshot(currentCharacter.id());
+    if (knownRevision.equals(equipmentSnapshot.revision())) {
+      return;
+    }
+    clientSession.equipmentSnapshot(equipmentSnapshot);
 
-        try {
-          RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
-          RoleBusinessFrames.Snapshot currentSnapshot =
-              roleBusinessFrames.snapshot(clientSession.account(), currentCharacter, true);
-          game.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 48117));
-          game.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 56648));
-          clientSession
-              .equipmentListRevisions()
-              .put(currentCharacter.id(), equipmentSnapshot.revision());
-          log.info(
-              "[Equipment] list refreshed character={} revision={}",
-              currentCharacter.id(),
-              equipmentSnapshot.revision());
-        } finally {
-          clientSession.equipmentSnapshot(null);
-        }
-      }
+    try {
+      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
+      RoleBusinessFrames.Snapshot currentSnapshot =
+          roleBusinessFrames.snapshot(clientSession.account(), currentCharacter, true);
+      game.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 48117));
+      game.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 56648));
+      clientSession
+          .equipmentListRevisions()
+          .put(currentCharacter.id(), equipmentSnapshot.revision());
+      log.info(
+          "[Equipment] list refreshed character={} revision={}",
+          currentCharacter.id(),
+          equipmentSnapshot.revision());
+    } finally {
+      clientSession.equipmentSnapshot(null);
     }
   }
 
@@ -196,18 +197,20 @@ final class RoleEquipmentFrames {
 
   static void restoreInventoryAfterEntry(GameHandler game, Session clientSession) {
     int pendingInventoryRestore = clientSession.pendingInventoryRestore();
-    if (pendingInventoryRestore > 0) {
-      clientSession.pendingInventoryRestore(0);
-      if (pendingInventoryRestore == clientSession.characterId()) {
-        InventoryTemplateSender.sendAll(
-            game.ctx, game.features.db(), clientSession, (long) pendingInventoryRestore);
-        if (FeatureConfig.INV_TABLE_LOGIN) {
-          game.features.pushInventory(clientSession);
-        }
-
-        BackpackSender.sendAll(
-            game.ctx, game.features.db(), clientSession, (long) pendingInventoryRestore);
-      }
+    if (pendingInventoryRestore <= 0) {
+      return;
     }
+    clientSession.pendingInventoryRestore(0);
+    if (pendingInventoryRestore != clientSession.characterId()) {
+      return;
+    }
+    InventoryTemplateSender.sendAll(
+        game.ctx, game.features.db(), clientSession, (long) pendingInventoryRestore);
+    if (FeatureConfig.INV_TABLE_LOGIN) {
+      game.features.pushInventory(clientSession);
+    }
+
+    BackpackSender.sendAll(
+        game.ctx, game.features.db(), clientSession, (long) pendingInventoryRestore);
   }
 }
