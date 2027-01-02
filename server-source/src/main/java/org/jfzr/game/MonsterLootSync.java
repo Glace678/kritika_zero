@@ -10,9 +10,11 @@ import java.nio.ByteOrder;
 import java.sql.Connection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.MonsterLootDao;
@@ -39,6 +41,10 @@ public final class MonsterLootSync {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootSync.class);
   private static final double MAX_MONSTER_STEP_HORIZONTAL = 350.0;
   private static final double MAX_MONSTER_STEP_VERTICAL = 250.0;
+  private static final double MAX_MONSTER_BURST_HORIZONTAL = MAX_MONSTER_STEP_HORIZONTAL;
+  private static final double MAX_MONSTER_SPEED_HORIZONTAL = 900.0;
+  private static final double MAX_MONSTER_BURST_VERTICAL = MAX_MONSTER_STEP_VERTICAL;
+  private static final double MAX_MONSTER_SPEED_VERTICAL = 500.0;
   private static final double MAX_MONSTER_ANCHOR_DRIFT_HORIZONTAL = 1200.0;
   private static final double MAX_MONSTER_ANCHOR_DRIFT_VERTICAL = 300.0;
   private static final double MAX_PLAYER_BURST_HORIZONTAL = 450.0;
@@ -51,11 +57,26 @@ public final class MonsterLootSync {
   private static final Map<Session, SessionGuard> GUARDS =
       Collections.synchronizedMap(new WeakHashMap<>());
 
+  private static final class MonsterMotionState {
+    float[] lastPos;
+    long lastMs;
+    double horizontalBudget;
+    double verticalBudget;
+
+    MonsterMotionState(float[] initialPos, long nowMs) {
+      this.lastPos = initialPos.clone();
+      this.lastMs = nowMs;
+      this.horizontalBudget = MAX_MONSTER_BURST_HORIZONTAL;
+      this.verticalBudget = MAX_MONSTER_BURST_VERTICAL;
+    }
+  }
+
   private static final class SessionGuard {
     int characterId;
     String runId;
     String sectorId;
     final Map<Integer, float[]> spawnAnchors = new HashMap<>();
+    final Map<Integer, MonsterMotionState> monsterMotion = new HashMap<>();
     float[] lastPlayerPos;
     long lastPlayerMs;
     double horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
@@ -74,13 +95,15 @@ public final class MonsterLootSync {
     seedPlayerBaselineIfMissing(guard, clientSession, nowMs);
     try {
       boolean allowPlayerUpdate = isAuthorizedPlayerMovementOpcode(packet.opcode());
+      Set<Integer> seenMonsterSerials = new HashSet<>();
       for (LootPositionCodec.Position current : LootPositionCodec.read(packet.opcode(), packet.body())) {
         if (clientSession.playerSerial() > 0 && current.serial() == clientSession.playerSerial()) {
           if (allowPlayerUpdate) {
             observePlayerPosition(guard, clientSession, current.vector(), nowMs);
           }
-        } else if (clientSession.questNpcId(current.serial()) != null) {
-          observeMonsterPosition(guard, clientSession, current.serial(), current.vector());
+        } else if (clientSession.questNpcId(current.serial()) != null
+            && seenMonsterSerials.add(current.serial())) {
+          observeMonsterPosition(guard, clientSession, current.serial(), current.vector(), nowMs);
         }
       }
     } catch (IllegalArgumentException ex) {
@@ -120,6 +143,7 @@ public final class MonsterLootSync {
         continue;
       }
       float[] position = clientSession.lootPosition(serial);
+      clearMonsterGuardState(clientSession, serial);
       if (position == null) {
         log.warn("[loot] No verified position for dead actor {} {}", serial, npc);
         continue;
@@ -218,6 +242,7 @@ public final class MonsterLootSync {
         || previousRunId.equals(nextRunId)) {
       return;
     }
+    clearGuardMonstersForRun(characterId, previousRunId);
     try {
       new MonsterLootDao(context.database()).purgeRun(characterId, previousRunId);
     } catch (RuntimeException failure) {
@@ -236,6 +261,7 @@ public final class MonsterLootSync {
     if (database == null || characterId <= 0L) {
       return;
     }
+    clearGuardMonstersForRun(characterId, null);
     try {
       new MonsterLootDao(database).purgeCharacter(characterId);
     } catch (RuntimeException failure) {
@@ -339,6 +365,7 @@ public final class MonsterLootSync {
         guard.runId = runId;
         guard.sectorId = sectorId;
         guard.spawnAnchors.clear();
+        guard.monsterMotion.clear();
         guard.lastPlayerPos = null;
         guard.lastPlayerMs = 0L;
         guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
@@ -348,15 +375,42 @@ public final class MonsterLootSync {
     return guard;
   }
 
+  private static void clearMonsterGuardState(Session session, int serial) {
+    SessionGuard guard = GUARDS.get(session);
+    if (guard == null) {
+      return;
+    }
+    synchronized (guard) {
+      guard.spawnAnchors.remove(serial);
+      guard.monsterMotion.remove(serial);
+    }
+  }
+
+  private static void clearGuardMonstersForRun(long characterId, String runId) {
+    synchronized (GUARDS) {
+      for (SessionGuard guard : GUARDS.values()) {
+        synchronized (guard) {
+          if (guard.characterId == characterId
+              && (runId == null || Objects.equals(guard.runId, runId))) {
+            guard.spawnAnchors.clear();
+            guard.monsterMotion.clear();
+          }
+        }
+      }
+    }
+  }
+
   private static void recordSpawnAnchor(Session session, int serial, float[] position) {
     if (!FairPlayReportBridge.isWithinBounds(position)) {
       log.warn("[loot-position] Ignored invalid spawn anchor serial={} char={}",
           serial, session.characterId());
       return;
     }
+    long nowMs = System.currentTimeMillis();
     SessionGuard guard = guardFor(session);
     synchronized (guard) {
       guard.spawnAnchors.put(serial, position.clone());
+      guard.monsterMotion.put(serial, new MonsterMotionState(position, nowMs));
     }
     session.lootPosition(serial, position);
   }
@@ -397,37 +451,83 @@ public final class MonsterLootSync {
   }
 
   private static void observeMonsterPosition(
-      SessionGuard guard, Session session, int serial, float[] candidate) {
+      SessionGuard guard, Session session, int serial, float[] candidate, long nowMs) {
     if (!FairPlayReportBridge.isWithinBounds(candidate)) {
       log.warn("[loot-position] Rejected non-finite/out-of-bounds monster position serial={}", serial);
       return;
     }
     float[] previous = session.lootPosition(serial);
-    float[] anchor;
     synchronized (guard) {
-      anchor = guard.spawnAnchors.get(serial);
-      if (anchor == null && FairPlayReportBridge.isWithinBounds(previous)) {
-        anchor = previous.clone();
-        guard.spawnAnchors.put(serial, anchor);
+      float[] anchor = resolveMonsterAnchorLocked(guard, serial, previous);
+      if (anchor == null) {
+        log.warn("[loot-position] Rejected unanchored monster position serial={} char={}",
+            serial, session.characterId());
+        return;
       }
+      MonsterMotionState motion = resolveMonsterMotionLocked(guard, serial, previous, anchor, nowMs);
+      double stepH = planarDistance(motion.lastPos, candidate);
+      double stepV = Math.abs((double) candidate[1] - motion.lastPos[1]);
+      double driftH = planarDistance(anchor, candidate);
+      double driftV = Math.abs((double) candidate[1] - anchor[1]);
+      if (stepH > MAX_MONSTER_STEP_HORIZONTAL || stepV > MAX_MONSTER_STEP_VERTICAL
+          || driftH > MAX_MONSTER_ANCHOR_DRIFT_HORIZONTAL || driftV > MAX_MONSTER_ANCHOR_DRIFT_VERTICAL) {
+        log.warn("[loot-position] Rejected abnormal monster move serial={} stepH={} stepV={} driftH={} driftV={}",
+            serial, stepH, stepV, driftH, driftV);
+        return;
+      }
+      if (!consumeMonsterStep(motion, candidate, stepH, stepV, nowMs)) {
+        log.warn("[loot-position] Rejected monster motion budget serial={} stepH={} stepV={} budgetH={} budgetV={}",
+            serial, stepH, stepV, motion.horizontalBudget, motion.verticalBudget);
+        return;
+      }
+      session.lootPosition(serial, candidate);
     }
-    if (anchor == null) {
-      log.warn("[loot-position] Rejected unanchored monster position serial={} char={}",
-          serial, session.characterId());
-      return;
+  }
+
+  private static float[] resolveMonsterAnchorLocked(
+      SessionGuard guard, int serial, float[] previous) {
+    float[] anchor = guard.spawnAnchors.get(serial);
+    if (anchor == null && FairPlayReportBridge.isWithinBounds(previous)) {
+      anchor = previous.clone();
+      guard.spawnAnchors.put(serial, anchor);
     }
-    float[] base = FairPlayReportBridge.isWithinBounds(previous) ? previous : anchor;
-    double stepH = planarDistance(base, candidate);
-    double stepV = Math.abs((double) candidate[1] - base[1]);
-    double driftH = planarDistance(anchor, candidate);
-    double driftV = Math.abs((double) candidate[1] - anchor[1]);
-    if (stepH > MAX_MONSTER_STEP_HORIZONTAL || stepV > MAX_MONSTER_STEP_VERTICAL
-        || driftH > MAX_MONSTER_ANCHOR_DRIFT_HORIZONTAL || driftV > MAX_MONSTER_ANCHOR_DRIFT_VERTICAL) {
-      log.warn("[loot-position] Rejected abnormal monster move serial={} stepH={} stepV={} driftH={} driftV={}",
-          serial, stepH, stepV, driftH, driftV);
-      return;
+    return anchor;
+  }
+
+  private static MonsterMotionState resolveMonsterMotionLocked(
+      SessionGuard guard, int serial, float[] previous, float[] anchor, long nowMs) {
+    MonsterMotionState motion = guard.monsterMotion.get(serial);
+    if (motion == null) {
+      float[] initialPos = FairPlayReportBridge.isWithinBounds(previous) ? previous : anchor;
+      motion = new MonsterMotionState(initialPos, nowMs);
+      guard.monsterMotion.put(serial, motion);
     }
-    session.lootPosition(serial, candidate);
+    return motion;
+  }
+
+  private static boolean consumeMonsterStep(
+      MonsterMotionState motion, float[] candidate, double stepH, double stepV, long nowMs) {
+    double dtSec =
+        Math.min(MAX_MOTION_DT_SECONDS, Math.max(0.0, (nowMs - motion.lastMs) / 1000.0));
+    double nextHBudget =
+        Math.min(
+            MAX_MONSTER_BURST_HORIZONTAL,
+            motion.horizontalBudget + MAX_MONSTER_SPEED_HORIZONTAL * dtSec);
+    double nextVBudget =
+        Math.min(
+            MAX_MONSTER_BURST_VERTICAL,
+            motion.verticalBudget + MAX_MONSTER_SPEED_VERTICAL * dtSec);
+    if (!Double.isFinite(stepH)
+        || !Double.isFinite(stepV)
+        || stepH > nextHBudget
+        || stepV > nextVBudget) {
+      return false;
+    }
+    motion.horizontalBudget = Math.max(0.0, nextHBudget - stepH);
+    motion.verticalBudget = Math.max(0.0, nextVBudget - stepV);
+    motion.lastPos = candidate.clone();
+    motion.lastMs = Math.max(motion.lastMs, nowMs);
+    return true;
   }
 
   private static boolean isPickupMotionAuthorized(
