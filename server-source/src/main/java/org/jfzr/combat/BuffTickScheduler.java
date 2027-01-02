@@ -420,17 +420,21 @@ public final class BuffTickScheduler implements AutoCloseable {
       return false;
     }
     FloorKey key = new FloorKey(ownerSerial, floorSerial);
-    FloorEffect updated =
-        floors.computeIfPresent(
-            key,
-            (ignored, old) ->
-                new FloorEffect(
-                    old.ownerSerial(), old.floorSerial(), old.floorId(),
-                    posX, posY, posZ, dirX, dirY, dirZ, old.endTimeMs(), old.enabled()));
-    if (updated == null) {
+    FloorEffect old = floors.get(key);
+    if (old == null) {
       return false;
     }
-    recordFloorOwnerActivity(ownerSerial, effectiveNowMs());
+    long nowMs = effectiveNowMs();
+    if (old.endTimeMs() <= nowMs) {
+      removeFloorKey(key);
+      return false;
+    }
+    floors.put(
+        key,
+        new FloorEffect(
+            old.ownerSerial(), old.floorSerial(), old.floorId(),
+            posX, posY, posZ, dirX, dirY, dirZ, old.endTimeMs(), old.enabled()));
+    recordFloorOwnerActivity(ownerSerial, nowMs);
     return true;
   }
 

@@ -88,6 +88,7 @@ public final class P12CombatReports {
   private static final int HEAL_PREFIX_BYTES = 13;
   private static final int MAX_GAUGE_STEP = 100;
   private static final int MAX_BATCH_ENTRIES = 256;
+  public static final int MAX_ACTIVE_PROJECTILES_PER_SESSION = 512;
   private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
@@ -387,8 +388,8 @@ public final class P12CombatReports {
       case OP_HIT_EVENT_OPT -> state.hitEventOptionCount++;
       case OP_EVENT_OPT -> state.eventOptionCount++;
       case OP_FALLING_ACTORS -> state.fallingActorCount++;
-      case OP_PROJ_BOUND -> trackProjectileSerials(body, state, true);
-      case OP_DESTROY_PROJ -> trackProjectileSerials(body, state, false);
+      case OP_PROJ_BOUND -> trackProjectileSerials(body, session, state, true);
+      case OP_DESTROY_PROJ -> trackProjectileSerials(body, session, state, false);
       default -> {
         return false;
       }
@@ -755,6 +756,9 @@ public final class P12CombatReports {
     if (reader.remaining() < 36) {
       return;
     }
+    if (!isInActiveDungeon(session) || isAuthoritativelyDead(session) || state.dead) {
+      return;
+    }
     reader.u32();
     int creator = (int) reader.u32();
     int serial = (int) reader.u32();
@@ -765,6 +769,7 @@ public final class P12CombatReports {
     float[] pos = readVec3(reader);
     float[] dir = readVec3(reader);
     if (CombatReportValues.isFiniteVec3(pos) && CombatReportValues.isFiniteVec3(dir)
+        && FairPlayReportBridge.isWithinBounds(pos)
         && buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
       state.floorOpCount++;
     }
@@ -773,6 +778,9 @@ public final class P12CombatReports {
   private static void applyAddFloor(
       PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 18) {
+      return;
+    }
+    if (!isInActiveDungeon(session) || isAuthoritativelyDead(session) || state.dead) {
       return;
     }
     reader.u32();
@@ -784,7 +792,7 @@ public final class P12CombatReports {
     }
     reader.u32();
     String infoId = CombatReportValues.readWstrStrict(reader);
-    if (infoId == null || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
+    if (infoId == null || infoId.isBlank() || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
       return;
     }
     reader.u32();
@@ -799,6 +807,7 @@ public final class P12CombatReports {
     reader.bytes(13);
     float dur = CombatReportValues.readFiniteF32(reader);
     if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)
+        || !FairPlayReportBridge.isWithinBounds(pos)
         || !Float.isFinite(dur) || dur <= 0.0F) {
       return;
     }
@@ -1003,8 +1012,12 @@ public final class P12CombatReports {
     }
   }
 
-  private static void trackProjectileSerials(byte[] body, ActorReportState state, boolean add) {
+  private static void trackProjectileSerials(
+      byte[] body, Session session, ActorReportState state, boolean add) {
     if (body.length < 8) {
+      return;
+    }
+    if (add && (!isInActiveDungeon(session) || isAuthoritativelyDead(session) || state.dead)) {
       return;
     }
     PacketReader r = new PacketReader(body);
@@ -1013,6 +1026,9 @@ public final class P12CombatReports {
     for (int i = 0; i < count && r.remaining() >= 4; i++) {
       int serial = (int) r.u32();
       if (add) {
+        if (state.activeProjectiles.size() >= MAX_ACTIVE_PROJECTILES_PER_SESSION) {
+          break;
+        }
         state.activeProjectiles.add(serial);
       } else {
         state.activeProjectiles.remove(serial);
