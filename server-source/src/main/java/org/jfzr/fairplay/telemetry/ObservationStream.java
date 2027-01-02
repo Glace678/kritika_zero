@@ -59,6 +59,7 @@ public final class ObservationStream {
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
+    boolean staleOrDuplicate = filter.isStaleOrDuplicate(frame);
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
       lastEventNanos = frame.eventNanos();
@@ -67,6 +68,9 @@ public final class ObservationStream {
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
     } else {
       droppedFrames++;
+      if (!staleOrDuplicate) {
+        monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
+      }
     }
     return update;
   }

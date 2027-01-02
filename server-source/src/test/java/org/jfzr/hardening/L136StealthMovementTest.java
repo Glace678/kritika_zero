@@ -178,22 +178,22 @@ public final class L136StealthMovementTest {
       int obsAfterShortPause = FairPlayReportBridge.telemetryObservations(session);
       check(obsAfterShortPause == 6, "2.5s 短暂停顿不得清空遥测流");
 
-      // 15s 长停顿仅重锚滤波器状态，不丢弃 SequentialMonitor 已累计证据
+      // 15s 长停顿仅重锚滤波器状态，保留 SequentialMonitor 已累计证据并继续计入伴随 Window 样本
       tNanos += 15_000_000_000L;
       MotionFilter.Frame afterLongPause =
           new MotionFilter.Frame(7, tNanos, tNanos, 20.0, new Vec(65.0, 0.0, 0.0), Vec.ZERO);
       FairPlayReportBridge.recordTelemetrySample(
           session, afterLongPause, new ObservationStream.Window(15.0, 0.0, 0.0));
       check(
-          FairPlayReportBridge.telemetryObservations(session) == 6,
-          "15s 长停顿重锚后必须保留既有 SequentialMonitor 证据");
+          FairPlayReportBridge.telemetryObservations(session) == 7,
+          "15s 长停顿重锚后必须保留既有 SequentialMonitor 证据并计入当次窗口");
 
       tNanos += 100_000_000L;
       MotionFilter.Frame resumed =
           new MotionFilter.Frame(8, tNanos, tNanos, 20.0, new Vec(70.0, 0.0, 0.0), Vec.ZERO);
       FairPlayReportBridge.recordTelemetrySample(session, resumed, normalWindow);
       check(
-          FairPlayReportBridge.telemetryObservations(session) == 7,
+          FairPlayReportBridge.telemetryObservations(session) == 8,
           "长停顿重锚后后续合法帧应继续累计");
 
       // 极端跳变触发 MotionFilter ArithmeticException，必须在桥接层闭环上报 DISCONTINUITY
