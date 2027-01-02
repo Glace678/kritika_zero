@@ -19,6 +19,7 @@ import org.jfzr.physics.geometry.Convex.Motion;
  */
 public final class StaticConvexScene {
     private static final double NARROW_PHASE_SAFE_MAGNITUDE = 1e150;
+    private static final double SAFE_ROTATED_BOUND_RADIUS = 1e307;
     private static final Vec3 Y = new Vec3(0, 1, 0);
     private static final Vec3 Z = new Vec3(0, 0, 1);
 
@@ -100,13 +101,39 @@ public final class StaticConvexScene {
     }
 
     private static Bounds3 boundsOf(Motion motion) {
-        Vec3 min = new Vec3(Math.nextDown(motion.support(Vec3.X.times(-1), 0).x()),
-                Math.nextDown(motion.support(Y.times(-1), 0).y()),
-                Math.nextDown(motion.support(Z.times(-1), 0).z()));
-        Vec3 max = new Vec3(Math.nextUp(motion.support(Vec3.X, 0).x()),
-                Math.nextUp(motion.support(Y, 0).y()),
-                Math.nextUp(motion.support(Z, 0).z()));
+        Vec3 min = new Vec3(
+                supportBound(motion, Vec3.X.times(-1), 0, false),
+                supportBound(motion, Y.times(-1), 1, false),
+                supportBound(motion, Z.times(-1), 2, false));
+        Vec3 max = new Vec3(
+                supportBound(motion, Vec3.X, 0, true),
+                supportBound(motion, Y, 1, true),
+                supportBound(motion, Z, 2, true));
         return new Bounds3(min, max);
+    }
+
+    private static double supportBound(Motion motion, Vec3 direction, int axis, boolean upper) {
+        double originCoord = motion.origin().coordinate(axis);
+        double raw;
+        if (motion.initialAngle() != 0 && !(motion.shape().radius() <= SAFE_ROTATED_BOUND_RADIUS)) {
+            double radius = motion.shape().radius();
+            raw = upper ? originCoord + radius : originCoord - radius;
+        } else {
+            Vec3 offset = motion.offsetSupport(direction, 0);
+            raw = originCoord + offset.coordinate(axis);
+        }
+        double expanded = upper ? Math.nextUp(raw) : Math.nextDown(raw);
+        return clampFinite(expanded);
+    }
+
+    private static double clampFinite(double value) {
+        if (value == Double.POSITIVE_INFINITY) {
+            return Double.MAX_VALUE;
+        }
+        if (value == Double.NEGATIVE_INFINITY) {
+            return -Double.MAX_VALUE;
+        }
+        return value;
     }
 
     private final class NarrowSearch {
