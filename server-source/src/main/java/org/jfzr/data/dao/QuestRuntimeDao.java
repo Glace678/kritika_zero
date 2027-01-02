@@ -60,9 +60,32 @@ public final class QuestRuntimeDao {
     return QuestAvailabilityIndex.registerStageAvailable(this, owner, ids, everywhere);
   }
 
-  static final Set<String> KNOWN_ACCEPT_FIELDS = Set.of("Classes", "Level", "Items", "Licenses",
-      "PrecedingQuests", "PrecedingQuestsTypeOr", "InacceptableQuests", "InacceptableWhenCompleted",
-      "RepeatCount");
+  static final Set<String> KNOWN_ACCEPT_FIELDS = Set.of("Classes", "Level", "Items",
+      "AcceptingItems", "Licenses", "PrecedingQuests", "PrecedingQuestsTypeOr",
+      "InacceptableQuests", "InacceptableWhenCompleted", "RepeatCount");
+
+  public static String acceptingItemEligibilityFailure(
+      Connection connection, long characterId, QuestRulesDao.Rule rule) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
+    String unsupportedField =
+        org.jfzr.world.quest.QuestCompletionSupport.unsupportedField(rule);
+    if (!unsupportedField.isEmpty()) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|" + unsupportedField;
+    }
+    String cycle = QuestEligibilityRules.cycle(connection, characterId, rule);
+    return QuestEligibilityRules.eligibilityFailure(
+        connection, characterId, rule, false, cycle);
+  }
+
+  public static String questRewardCycle(
+      Connection connection, long characterId, QuestRulesDao.Rule rule) throws Exception {
+    if (rule == null) {
+      return "once";
+    }
+    return QuestEligibilityRules.cycle(connection, characterId, rule);
+  }
 
   public QuestRuntimeDao.Outcome accept(long acceptId, String acceptKey) {
     return QuestActionCoordinator.accept(this, acceptId, acceptKey);

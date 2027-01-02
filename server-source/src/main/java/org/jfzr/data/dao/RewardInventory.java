@@ -190,6 +190,15 @@ public final class RewardInventory {
     return Math.addExact(bagTotal, personalBankCount(connection, owner, item));
   }
 
+  public static long totalCountIncludingAccountBank(
+      Connection connection, long characterId, String item) throws Exception {
+    long baseTotal = totalCount(connection, characterId, item);
+    if (!tableExists(connection, "p8_bank_item") || !tableExists(connection, "game_character")) {
+      return baseTotal;
+    }
+    return Math.addExact(baseTotal, accountBankCount(connection, characterId, item));
+  }
+
   private static long bagTotalCount(Connection connection, long owner, String item)
       throws Exception {
     try (PreparedStatement findCharacterInventory =
@@ -212,6 +221,22 @@ public final class RewardInventory {
       findPersonalBank.setLong(1, owner);
       findPersonalBank.setString(2, item);
       try (ResultSet currentRows = findPersonalBank.executeQuery()) {
+        currentRows.next();
+        return currentRows.getLong(1);
+      }
+    }
+  }
+
+  private static long accountBankCount(Connection connection, long characterId, String item)
+      throws Exception {
+    try (PreparedStatement findAccountBank =
+        connection.prepareStatement(
+            "SELECT COALESCE(SUM(b.stack_count),0) FROM p8_bank_item b "
+                + "JOIN game_character c ON c.account_id=b.owner_id "
+                + "WHERE c.id=? AND b.category=1 AND b.item_id=?")) {
+      findAccountBank.setLong(1, characterId);
+      findAccountBank.setString(2, item);
+      try (ResultSet currentRows = findAccountBank.executeQuery()) {
         currentRows.next();
         return currentRows.getLong(1);
       }
