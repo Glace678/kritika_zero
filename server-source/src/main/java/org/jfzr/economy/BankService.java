@@ -549,6 +549,13 @@ public final class BankService {
       }
       if (fromCat == 0 && toCat >= 1) {
         requireSharedBankable(connection, source);
+        if (target != null) {
+          if (count != source.stackCount()) {
+            throw new IllegalArgumentException("Partial swap unsupported");
+          }
+          requireMoveWithinPossessionLimit(
+              connection, characterId, target, source, target.stackCount());
+        }
       } else if (fromCat >= 1 && toCat == 0) {
         if (target != null) {
           requireSharedBankable(connection, target);
