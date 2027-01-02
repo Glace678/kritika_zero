@@ -1,6 +1,6 @@
-// 【职责】验证保存箱领取合并排除限时/选项/零数量堆叠、兼容无 expire_time 旧库及单行 DML 零命中回滚。
+// 【职责】验证保存箱领取合并排除限时/选项/绑定/零数量堆叠、兼容无 expire_time/is_bound 旧库及单行 DML 零命中回滚。
 // 【上下游】隔离临时 SQLite 夹具 -> FeatureDb.claimToInventory / InventoryStorageStore / CashStorageStacks；不触碰真实存档或网络。
-// 【不变量】永久保存箱道具绝不并入限时/过期/带选项/零数量槽位，满包回滚，单行 UPDATE 影响行数非 1 整笔回滚且保存箱保持 STORED。
+// 【不变量】永久未绑定保存箱道具绝不并入限时/过期/带选项/绑定/零数量槽位，满包回滚，单行 UPDATE 影响行数非 1 整笔回滚且保存箱保持 STORED。
 // 【复核】运行本地编译并执行本回归与 InventoryCreditRegression。
 package org.jfzr.feature;
 
@@ -15,7 +15,8 @@ public final class CashStorageStacksMergeRegression {
   private static final int TAB_BAG = 1;
   private static final int CATEGORY_ACCOUNT = 1;
 
-  private record SlotSnapshot(int slot, int count, String expireTime, String optionChoice) {}
+  private record SlotSnapshot(
+      int slot, int count, String expireTime, String optionChoice, int isBound) {}
 
   private CashStorageStacksMergeRegression() {}
 
@@ -24,7 +25,7 @@ public final class CashStorageStacksMergeRegression {
     verifyModernSchemaCases(root.resolve("modern.sqlite"));
     verifyLegacySchemaWithoutExpireTime(root.resolve("legacy.sqlite"));
     System.out.println(
-        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback)");
+        "PASS CashStorageStacksMergeRegression (timed/option/bound/zero-count exclusion, full-bag, legacy DB, DML rollback)");
   }
 
   private static void verifyModernSchemaCases(Path dbPath) throws Exception {
@@ -33,6 +34,8 @@ public final class CashStorageStacksMergeRegression {
       var featureDb = new FeatureDb(db);
       verifyTimedStacksNotMerged(db, featureDb);
       verifyOptionAndZeroCountSkippedAndAscendingMerge(db, featureDb);
+      verifyBoundStackSkippedAndUnboundMerged(db, featureDb);
+      verifyFullBagWithOnlyBoundStackRejects(db, featureDb);
       verifyFullBagWithOnlyExpiredStackRejects(db, featureDb);
       verifyZeroRowUpdateRollsBackTransaction(db, featureDb);
     }
@@ -116,6 +119,81 @@ public final class CashStorageStacksMergeRegression {
         "slot 3 permanent stack must fill to cap 10");
     require(rows.get(4).slot() == 4 && rows.get(4).count() == 4,
         "overflow remainder (9 - 3 - 2 = 4) must allocate slot 4");
+  }
+
+  private static void verifyBoundStackSkippedAndUnboundMerged(
+      Database db, FeatureDb featureDb) throws Exception {
+    long characterId = 105L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("INSERT INTO game_character VALUES(105,2)");
+      sql.execute("""
+          INSERT INTO character_inventory(
+            id,character_id,slot_key,slot_index,item_serial,item_serial_hi,
+            item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time,is_bound)
+          VALUES(5101,105,0,0,7501,0,'Potion',1,'LOW',100,5,0,1,NULL,NULL,1)
+          """);
+      sql.execute("""
+          INSERT INTO character_cash_storage(
+            id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count)
+          VALUES
+            (9005,105,1,'Potion','P5','STORED','',NULL,'PURCHASE',0,3),
+            (9006,105,1,'Potion','P6','STORED','',NULL,'PURCHASE',1,4)
+          """);
+    }
+
+    var firstClaim = featureDb.claimToInventory(characterId, 9005L, CATEGORY_ACCOUNT);
+    require("OK".equals(firstClaim.code()),
+        "expected OK claim into new unbound slot, got " + firstClaim.code());
+    var afterFirst = snapshotSlots(db, characterId, true);
+    require(afterFirst.size() == 2, "expected 2 stacks after bound isolation, got " + afterFirst);
+    require(afterFirst.get(0).slot() == 0 && afterFirst.get(0).count() == 5
+        && afterFirst.get(0).isBound() == 1,
+        "bound stack must remain untouched at count 5: " + afterFirst.get(0));
+    require(afterFirst.get(1).slot() == 1 && afterFirst.get(1).count() == 3
+        && afterFirst.get(1).isBound() == 0,
+        "claimed unbound stack must land in slot 1 with is_bound=0: " + afterFirst.get(1));
+
+    var secondClaim = featureDb.claimToInventory(characterId, 9006L, CATEGORY_ACCOUNT);
+    require("OK".equals(secondClaim.code()),
+        "expected OK merge into unbound partial stack, got " + secondClaim.code());
+    var afterSecond = snapshotSlots(db, characterId, true);
+    require(afterSecond.size() == 2, "expected 2 stacks after unbound merge, got " + afterSecond);
+    require(afterSecond.get(0).slot() == 0 && afterSecond.get(0).count() == 5
+        && afterSecond.get(0).isBound() == 1,
+        "bound stack must still remain untouched at count 5: " + afterSecond.get(0));
+    require(afterSecond.get(1).slot() == 1 && afterSecond.get(1).count() == 7
+        && afterSecond.get(1).isBound() == 0,
+        "unbound partial stack must merge 3+4=7 with is_bound=0: " + afterSecond.get(1));
+  }
+
+  private static void verifyFullBagWithOnlyBoundStackRejects(
+      Database db, FeatureDb featureDb) throws Exception {
+    long characterId = 106L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("INSERT INTO game_character VALUES(106,1)");
+      sql.execute("""
+          INSERT INTO character_inventory(
+            id,character_id,slot_key,slot_index,item_serial,item_serial_hi,
+            item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time,is_bound)
+          VALUES
+            (5201,106,0,0,7601,0,'Potion',1,'LOW',100,5,0,1,NULL,NULL,1),
+            (5202,106,1,1,7602,0,'Potion',1,'LOW',100,4,0,1,NULL,NULL,1)
+          """);
+      sql.execute("""
+          INSERT INTO character_cash_storage(
+            id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count)
+          VALUES(9007,106,1,'Potion','P7','STORED','',NULL,'PURCHASE',0,3)
+          """);
+    }
+
+    var claim = featureDb.claimToInventory(characterId, 9007L, CATEGORY_ACCOUNT);
+    require("INVENTORY_FULL".equals(claim.code()),
+        "full bag with only bound stacks must return INVENTORY_FULL, got " + claim.code());
+    var rows = snapshotSlots(db, characterId, true);
+    require(rows.size() == 2 && rows.get(0).count() == 5 && rows.get(1).count() == 4,
+        "full bag rejection must leave bound stacks unchanged: " + rows);
+    require("STORED".equals(storageStatus(db, 9007L)),
+        "full bag rejection must leave cash storage STORED");
   }
 
   private static void verifyFullBagWithOnlyExpiredStackRejects(
@@ -222,7 +300,7 @@ public final class CashStorageStacksMergeRegression {
     }
   }
 
-  private static void seedBaseSchema(Database db, boolean withExpireTime) throws SQLException {
+  private static void seedBaseSchema(Database db, boolean withModernColumns) throws SQLException {
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("PRAGMA journal_mode=WAL");
       sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INT,"
@@ -234,12 +312,12 @@ public final class CashStorageStacksMergeRegression {
       sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,paid_expand_level INT)");
       sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)");
       sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,2,0,'GeneralInfo_CN.xml'),(2,8,0,'GeneralInfo_CN.xml')");
-      String expireColumn = withExpireTime ? ",expire_time TEXT" : "";
+      String modernColumns = withModernColumns ? ",expire_time TEXT,is_bound INT DEFAULT 0" : "";
       sql.execute("CREATE TABLE character_inventory("
           + "id INTEGER PRIMARY KEY,character_id INT,slot_key INT,slot_index INT,"
           + "item_serial INT,item_serial_hi INT,item_id TEXT,item_row_id INT,grade TEXT,"
           + "durability REAL,stack_count INT,equipped INT,tab INT,option_choice TEXT"
-          + expireColumn
+          + modernColumns
           + ",UNIQUE(character_id,tab,slot_index))");
       sql.execute("""
           CREATE TABLE character_cash_storage(
@@ -250,9 +328,10 @@ public final class CashStorageStacksMergeRegression {
   }
 
   private static List<SlotSnapshot> snapshotSlots(
-      Database db, long characterId, boolean withExpireTime) throws SQLException {
-    String expireExpr = withExpireTime ? "expire_time" : "NULL";
-    String sql = "SELECT slot_index,stack_count," + expireExpr + ",option_choice"
+      Database db, long characterId, boolean withModernColumns) throws SQLException {
+    String expireExpr = withModernColumns ? "expire_time" : "NULL";
+    String boundExpr = withModernColumns ? "COALESCE(is_bound,0)" : "0";
+    String sql = "SELECT slot_index,stack_count," + expireExpr + ",option_choice," + boundExpr
         + " FROM character_inventory WHERE character_id=? AND tab=? ORDER BY slot_index";
     try (var conn = db.open(); var query = conn.prepareStatement(sql)) {
       query.setLong(1, characterId);
@@ -260,7 +339,8 @@ public final class CashStorageStacksMergeRegression {
       var list = new ArrayList<SlotSnapshot>();
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          list.add(new SlotSnapshot(rows.getInt(1), rows.getInt(2), rows.getString(3), rows.getString(4)));
+          list.add(new SlotSnapshot(
+              rows.getInt(1), rows.getInt(2), rows.getString(3), rows.getString(4), rows.getInt(5)));
         }
       }
       return list;

@@ -43,6 +43,8 @@ final class CashStorageStacks {
       throws Exception {
     String expireFilter =
         hasInventoryColumn(db, "expire_time") ? " AND COALESCE(expire_time,'')=''" : "";
+    String boundFilter =
+        hasInventoryColumn(db, "is_bound") ? " AND COALESCE(is_bound,0)=0" : "";
     String sql = "SELECT id,slot_index,stack_count,"
         + " ((coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295))"
         + " FROM character_inventory WHERE character_id=?"
@@ -50,6 +52,7 @@ final class CashStorageStacks {
         + " AND slot_index<? AND stack_count>0 AND stack_count<?"
         + " AND COALESCE(option_choice,'')=''"
         + expireFilter
+        + boundFilter
         + " ORDER BY slot_index";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, characterId);
