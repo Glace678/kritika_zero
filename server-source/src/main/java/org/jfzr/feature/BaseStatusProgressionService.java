@@ -53,11 +53,15 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
+    if (!isAuthoritativeEntryAllowed(stateDao, characterId, clientSession, packet)) {
+      overrides.put("Result", 1);
+      return;
+    }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 12, 12);
     TargetSlot req = decodeIncreaseRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
@@ -85,13 +89,17 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
+    if (!isAuthoritativeEntryAllowed(stateDao, characterId, clientSession, packet)) {
+      overrides.put("Result", 1);
+      return;
+    }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
     OverrideRequest req = decodeOverrideRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     Map<String, OverrideRule> overrideRules =
         BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
-    if (req == null || baseRuleCatalog.isEmpty() || overrideRules.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty() || overrideRules.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
@@ -125,11 +133,15 @@ final class BaseStatusProgressionService {
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
       return;
     }
+    if (!isAuthoritativeEntryAllowed(stateDao, characterId, clientSession, packet)) {
+      overrides.put("Result", 1);
+      return;
+    }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
     ChangeRequest req = decodeChangeRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
@@ -155,6 +167,17 @@ final class BaseStatusProgressionService {
     if (result.syncedSlots() != null && !result.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, result.syncedSlots());
     }
+  }
+
+  private static boolean isAuthoritativeEntryAllowed(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    return stateDao != null
+        && stateDao.database() != null
+        && characterId > 0
+        && clientSession != null
+        && packet != null
+        && P12StockSaveBridge.isEnabled()
+        && clientSession.characterId() == characterId;
   }
 
   private static boolean isIsolatedCompatibilityMode(P12WaveStateDao stateDao, Session session) {

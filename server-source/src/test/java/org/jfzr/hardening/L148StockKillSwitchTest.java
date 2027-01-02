@@ -30,6 +30,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class L148StockKillSwitchTest {
@@ -37,6 +38,9 @@ public final class L148StockKillSwitchTest {
   private static final int OTHER_CHAR_ID = 9102;
   private static final String DICE_MAT = "Mat_Dice_Stone";
   private static final String BELT_TICKET = "Item_Belt_Unlock_Ticket";
+  private static final String BASE_UP_MAT = "MAT_BASE_UP";
+  private static final String BASE_CHG_MAT = "MAT_BASE_CHG";
+  private static final String BASE_STONE = "STONE_INT_40";
   private static int assertions;
 
   private L148StockKillSwitchTest() {}
@@ -116,6 +120,29 @@ public final class L148StockKillSwitchTest {
           unlockOverrides);
       check(Integer.valueOf(1).equals(unlockOverrides.get("Result")),
           "EquipSlotUnlock direct call returns Result=1 when stockSync=false");
+
+      // 1e. BaseStatusProgressionService (0x3028, 0x3161, 0xEF6B) via router dispatch
+      check(
+          dispatchBaseStatus(
+                  db, ownerSession, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, encodeBaseIncreaseBody(0, 21))
+              == 1,
+          "BaseStatus 0x3028 router dispatch returns Result=1 when stockSync=false");
+      check(
+          dispatchBaseStatus(
+                  db,
+                  ownerSession,
+                  P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                  encodeBaseOverrideBody(0, 21, 1, 13))
+              == 1,
+          "BaseStatus 0x3161 router dispatch returns Result=1 when stockSync=false");
+      check(
+          dispatchBaseStatus(
+                  db,
+                  ownerSession,
+                  P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+                  encodeBaseChangeBody(0, 21, "AGI"))
+              == 1,
+          "BaseStatus 0xEF6B router dispatch returns Result=1 when stockSync=false");
 
       assertZeroMutations(db, "stockSync=false kill-switch");
     } finally {
@@ -207,8 +234,12 @@ public final class L148StockKillSwitchTest {
     check(readGold(db, CHAR_ID) == 200000L, context + ": gold unchanged");
     check(readItemStack(db, CHAR_ID, DICE_MAT) == 10, context + ": dice materials unchanged");
     check(readItemStack(db, CHAR_ID, BELT_TICKET) == 3, context + ": unlock tickets unchanged");
+    check(readItemStack(db, CHAR_ID, BASE_UP_MAT) == 5, context + ": base increase mats unchanged");
+    check(readItemStack(db, CHAR_ID, BASE_CHG_MAT) == 3, context + ": base change mats unchanged");
+    check(readItemStack(db, CHAR_ID, BASE_STONE) == 2, context + ": base override stones unchanged");
     check(countUnlocks(db, CHAR_ID, "BELT") == 0, context + ": zero unlock rows inserted");
     check(countDiceReforgeRows(db, CHAR_ID) == 0, context + ": zero dice reforge rows inserted");
+    check(countBaseStatusRows(db, CHAR_ID) == 0, context + ": zero base status rows inserted");
   }
 
   private static int dispatchReforgeDice(Database db, Session session, byte[] body) {
@@ -249,6 +280,32 @@ public final class L148StockKillSwitchTest {
     return new PacketWriter().u32(1).u16(2).u32(tab).u16(slot).toByteArray();
   }
 
+  private static int dispatchBaseStatus(Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    check(handled && sink.size() == 1, "0x" + Integer.toHexString(opcode) + " must dispatch with 1 reply");
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+    Object result = decoded.get("Result");
+    check(result instanceof Number, "0x" + Integer.toHexString(opcode) + " reply must contain numeric Result");
+    return ((Number) result).intValue();
+  }
+
+  private static byte[] encodeBaseIncreaseBody(int tab, int slot) {
+    return new PacketWriter().u32(0).u16(1).u32(tab).u16(slot).toByteArray();
+  }
+
+  private static byte[] encodeBaseOverrideBody(
+      int targetTab, int targetSlot, int stoneTab, int stoneSlot) {
+    return new PacketWriter()
+        .u32(0).u16(1).u32(targetTab).u16(targetSlot).u32(stoneTab).u16(stoneSlot).toByteArray();
+  }
+
+  private static byte[] encodeBaseChangeBody(int tab, int slot, String statusId) {
+    return new PacketWriter()
+        .u32(0).u16(1).u32(tab).u16(slot).bytes(RoleListBuilder.wstr(statusId)).toByteArray();
+  }
+
   private static Session makeSession(int characterId, int serial, String accountName) {
     Session session = new Session("l148-test-" + characterId, null, null);
     session.characterId(characterId);
@@ -272,7 +329,17 @@ public final class L148StockKillSwitchTest {
             + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
             + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
             + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,expire_time TEXT,"
-            + "tab INTEGER NOT NULL DEFAULT 0)");
+            + "tab INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY,Id TEXT NOT NULL,src_file TEXT,"
+            + "InventoryTab TEXT,EquipInfo_EquipPart TEXT,"
+            + "EquipInfo_Status_key TEXT,EquipInfo_Status_value TEXT,EquipInfo_BaseStatusId TEXT,"
+            + "EquipInfo_MaxDurability TEXT)",
+        "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+            + "instance_id INTEGER NOT NULL,"
+            + "kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),"
+            + "status_key TEXT NOT NULL,value REAL NOT NULL,source TEXT NOT NULL,"
+            + "PRIMARY KEY(instance_id,kind,status_key))");
     executeSqlResource(db, "/equipment_slot_defaults.sql");
     executeSqlResource(db, "/quest_auxiliary_defaults.sql");
     execSql(
@@ -281,10 +348,16 @@ public final class L148StockKillSwitchTest {
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia) "
             + "VALUES(" + CHAR_ID + ",9101,0,'OwnerHero',1,60,200000,0),"
             + "(" + OTHER_CHAR_ID + ",9102,0,'OtherHero',1,60,200000,0)",
+        "INSERT INTO ItemInfo(row_id,Id,InventoryTab,EquipInfo_EquipPart,EquipInfo_BaseStatusId,EquipInfo_MaxDurability) "
+            + "VALUES(21,'WEAPON_L148_BASE','EQUIPMENT_TAB','MAIN_WEAPON','BASE_OPT_MAIN','100')",
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) "
             + "VALUES(1001," + CHAR_ID + ",19,19,9501,'Item_Dice_Mythic_01',1,1,1,0),"
             + "(2001," + CHAR_ID + ",0,0,9502,'" + DICE_MAT + "',2,10,0,1),"
-            + "(2002," + CHAR_ID + ",10,10,9503,'" + BELT_TICKET + "',10,3,0,0)");
+            + "(2002," + CHAR_ID + ",10,10,9503,'" + BELT_TICKET + "',10,3,0,0),"
+            + "(2003," + CHAR_ID + ",21,21,9504,'WEAPON_L148_BASE',21,1,0,0),"
+            + "(2004," + CHAR_ID + ",11,11,9505,'" + BASE_UP_MAT + "',22,5,0,1),"
+            + "(2005," + CHAR_ID + ",12,12,9506,'" + BASE_CHG_MAT + "',23,3,0,1),"
+            + "(2006," + CHAR_ID + ",13,13,9507,'" + BASE_STONE + "',24,2,0,1)");
   }
 
   private static void writeFixtures(Path resourceDir) throws Exception {
@@ -324,6 +397,37 @@ public final class L148StockKillSwitchTest {
             + "BELT\t40\t" + BELT_TICKET + "\t2\t50000\n";
     Files.writeString(dbDir.resolve("EventOptionInfoList.xml"), eventOptionsXml, StandardCharsets.UTF_8);
     Files.writeString(itemDir.resolve("DiceInfo.xml"), diceInfoXml, StandardCharsets.UTF_8);
+    String baseStatusXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <allm>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
+            <Statuses>
+              <item><Id value="STR"/><ValueRange value="(10,50)"/></item>
+              <item><Id value="AGI"/><ValueRange value="(12,60)"/></item>
+              <item><Id value="INT"/><ValueRange value="(12,60)"/></item>
+            </Statuses>
+            <IncreaseStep value="5"/><MaxValue value="50"/><MaxSteps value="2"/>
+            <IncreaseGoldCost value="1000"/><IncreaseMaterialItemId value="MAT_BASE_UP"/><IncreaseMaterialCount value="1"/>
+            <ChangeGoldCost value="2000"/><ChangeMaterialItemId value="MAT_BASE_CHG"/><ChangeMaterialCount value="1"/>
+            <CooldownSeconds value="3600"/>
+          </item>
+        </allm>
+        """;
+    String overrideStatusXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <allm>
+          <item type="Apple::Sdb::OverrideItemBaseStatusInfo">
+            <ItemId value="STONE_INT_40"/><StatusId value="INT"/>
+            <ValueRange value="(30,50)"/><Value value="40"/>
+            <GoldCost value="1500"/><MaterialCount value="1"/>
+          </item>
+        </allm>
+        """;
+    Files.writeString(itemDir.resolve("BaseStatusOptionInfo.xml"), baseStatusXml, StandardCharsets.UTF_8);
+    Files.writeString(itemDir.resolve("OverrideItemBaseStatusInfo.xml"), overrideStatusXml, StandardCharsets.UTF_8);
     Files.writeString(
         resourceDir.resolve(EquipSlotUnlockService.COST_TABLE_FILE),
         unlockCosts,
@@ -369,17 +473,26 @@ public final class L148StockKillSwitchTest {
   }
 
   private static int countDiceReforgeRows(Database db, int charId) throws Exception {
+    return countTableRowsForChar(db, "p12_dice_reforge_state", charId);
+  }
+
+  private static int countBaseStatusRows(Database db, int charId) throws Exception {
+    return countTableRowsForChar(db, "p12_base_status_state", charId);
+  }
+
+  private static int countTableRowsForChar(Database db, String table, int charId) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement checkTable =
             conn.prepareStatement(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p12_dice_reforge_state'")) {
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
+      checkTable.setString(1, table);
       try (ResultSet rs = checkTable.executeQuery()) {
         if (!rs.next()) {
           return 0;
         }
       }
       try (PreparedStatement ps =
-          conn.prepareStatement("SELECT COUNT(*) FROM p12_dice_reforge_state WHERE character_id = ?")) {
+          conn.prepareStatement("SELECT COUNT(*) FROM " + table + " WHERE character_id = ?")) {
         ps.setInt(1, charId);
         try (ResultSet rs = ps.executeQuery()) {
           return rs.next() ? rs.getInt(1) : 0;
