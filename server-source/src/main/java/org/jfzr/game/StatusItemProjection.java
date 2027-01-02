@@ -103,6 +103,32 @@ final class StatusItemProjection {
     }
   }
 
+  String guildSkillRevision(long characterId) throws SQLException {
+    if (characterId <= 0L) {
+      return "0";
+    }
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "guild_member")
+          || !TradeModels.tableExists(conn, "guild_skill_state")) {
+        return "0";
+      }
+      String sql = "SELECT m.guild_id, COUNT(s.skill_id), COALESCE(SUM(s.level), 0), "
+          + "COALESCE(SUM(s.buff_active), 0), COALESCE(SUM(s.expiration_time_ms), 0), "
+          + "COALESCE(MAX(s.expiration_time_ms), 0), COALESCE(MAX(s.updated_at), 0) "
+          + "FROM guild_member m LEFT JOIN guild_skill_state s ON s.guild_id = m.guild_id "
+          + "WHERE m.character_id = ? GROUP BY m.guild_id";
+      try (PreparedStatement query = conn.prepareStatement(sql)) {
+        query.setLong(1, characterId);
+        try (ResultSet rs = query.executeQuery()) {
+          return rs.next()
+              ? rs.getLong(1) + ":" + rs.getLong(2) + ":" + rs.getLong(3) + ":" + rs.getLong(4)
+                  + ":" + rs.getLong(5) + ":" + rs.getLong(6) + ":" + rs.getLong(7)
+              : "0";
+        }
+      }
+    }
+  }
+
   P12Context loadP12Context(long characterId) throws SQLException {
     if (characterId <= 0L || characterId > Integer.MAX_VALUE) {
       return P12Context.EMPTY;
@@ -252,7 +278,13 @@ final class StatusItemProjection {
 
   static long nextExpiryEpochMs(Database db, long characterId, Phase3Gear.Revision rev,
       List<TitleSelection.SelectedDetail> titles) throws Exception {
+    return nextExpiryEpochMs(db, characterId, rev, titles, System.currentTimeMillis());
+  }
+
+  static long nextExpiryEpochMs(Database db, long characterId, Phase3Gear.Revision rev,
+      List<TitleSelection.SelectedDetail> titles, long nowMs) throws Exception {
     long earliest = earliestEquippedExpiryMs(db, characterId);
+    earliest = Math.min(earliest, earliestGuildSkillExpiryMs(db, characterId, nowMs));
     for (TitleSelection.SelectedDetail detail : titles) {
       if (detail.expiresAt() > 0L) {
         earliest = Math.min(earliest, detail.expiresAt() * 1000L);
@@ -266,6 +298,30 @@ final class StatusItemProjection {
       }
     }
     return earliest;
+  }
+
+  private static long earliestGuildSkillExpiryMs(Database db, long characterId, long nowMs)
+      throws SQLException {
+    if (characterId <= 0L) {
+      return Long.MAX_VALUE;
+    }
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "guild_member")
+          || !TradeModels.tableExists(conn, "guild_skill_state")) {
+        return Long.MAX_VALUE;
+      }
+      String sql = "SELECT MIN(s.expiration_time_ms) FROM guild_member m "
+          + "JOIN guild_skill_state s ON s.guild_id = m.guild_id "
+          + "WHERE m.character_id = ? AND s.level > 0 AND s.buff_active <> 0 "
+          + "AND s.expiration_time_ms > ?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setLong(2, nowMs);
+        try (ResultSet rows = ps.executeQuery()) {
+          return rows.next() && rows.getObject(1) != null ? rows.getLong(1) : Long.MAX_VALUE;
+        }
+      }
+    }
   }
 
   private static long earliestEquippedExpiryMs(Database db, long characterId) throws Exception {
