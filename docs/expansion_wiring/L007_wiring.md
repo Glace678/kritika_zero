@@ -188,11 +188,13 @@ org.jfzr.expansion.l007.L007PartySyncLifecycleGuard.onPartyMemberLeft(new org.jf
 - 严格在 `PartyRuntimeService` 内部锁释放后执行，只读复用 `getMyPartyInfo` 与 `memberIdsOf`，不破坏锁顺序。
 - 若成员正处于 `LOBBY`，立即移除并平滑迁移宿主（`host_id`）及广播 `Leave (0xD776)`。
 - 若成员正处于 `PLAYING`，先写入 `l007_pmg_escape_ledger`（按 `DailyGrants.businessDay` 计入当日次数 + 60s 冷却），再离场并广播 `Leave (0xD776)`；若为 2 人局且留局队友已完成有效操作并达到保底时长，则自动触发保底参与档位结算。
+- **活跃对局回退与旧局惰性回收**：`L007EscapeLedgerStore.findActiveMatchRow` 在 `matchIdHint > 0` 未命中非 `ENDED` 对局时自动回退按 `character_id` 检索最新活跃局；`L007PartySyncLifecycleGuard` 优先返回最大 `matchId`，并在 `enterPartyLobby` / `onPartyMemberLeft` / `reconcileActiveMatches` 中自动调用 `untrackMatch` 回收已 `ENDED` 条目，且仅在真实命中活跃局（`resolution.matchId() > 0`）时返回 `departed=true`。
+- **巡检踢人语义边界**：若无法直调 `onPartyMemberLeft(..., true)` 而改走定时巡检 `reconcileActiveMatches`，可在踢人路径预登记 `L007PartySyncLifecycleGuard.markPartyMemberKicked(removed.charId)` 或调用 5 参重载 `reconcileActiveMatches(dao, ctx, partyService, kickedCharIds, nowMillis)` 以保留 `PARTY_KICK` 与 `0x623D` 踢出广播语义；普通 4 参巡检在无显式踢人标记时仅能从队伍快照推断离队，默认按普通退队（`kicked=false` / `PARTY_LEAVE`）处理。
 
 ## 3. 验收与回滚
 
 - **编译验证**：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py --build-dir /tmp/build-l007`
-- **回归验证**：运行 `L007PartyMiniGameLifecycleTest` 与 `PhaseEPvpRaidRegression`
+- **回归验证**：运行 `L007PartyMiniGameLifecycleTest`、`org.jfzr.expansion.L007PartySyncFallbackAndCleanupTest` 与 `PhaseEPvpRaidRegression`
 - **回滚方案**：移除上述 2 行注册代码并调用 `L007PartyMiniGameBootstrap.shutdown()`，不影响存量 `minigame_*` 表结构与原版协议。
 
 ---
