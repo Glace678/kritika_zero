@@ -742,6 +742,175 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static void testSevenDayExpirationWindow(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    // Expire registrations created by earlier tests in this suite
+    clock.epochSec += P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS + 10;
+    var initialRegs = MentorReadModel.listRegistrationsPage(dao, 1, 20);
+    check(
+        initialRegs.totalCount() == 0 && initialRegs.items().isEmpty(),
+        "prior registrations expired before 7d expiration test");
+
+    StringBuilder accValues = new StringBuilder();
+    StringBuilder charValues = new StringBuilder();
+    for (int id = 101; id <= 111; id++) {
+      if (id > 101) {
+        accValues.append(',');
+        charValues.append(',');
+      }
+      accValues.append("(").append(id).append(",'exp_m").append(id).append("','',0)");
+      charValues
+          .append("(")
+          .append(id)
+          .append(",")
+          .append(id)
+          .append(",0,'ExpMentor")
+          .append(id)
+          .append("',1,70,10000,NULL)");
+    }
+    accValues.append(",(120,'exp_p120','',0),(121,'exp_p121','',0)");
+    charValues.append(",(120,120,0,'ExpPupil120',2,25,5000,NULL),(121,121,0,'ExpPupil121',2,25,5000,NULL)");
+    exec(db, "INSERT INTO account(id,login,password_hash,banned) VALUES " + accValues);
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + charValues);
+
+    Session mentor101 = makeSession(101, 101L, "exp_m101");
+    Session pupil120 = makeSession(120, 120L, "exp_p120");
+    byte[] page1Req = new PacketWriter().u16(1).u16(20).toByteArray();
+
+    long reg101 = P12FriendMentorService.registerMentor(dao, 101L, "ExpMentor101", 1, "T101", "M101");
+    long apply101 = P12FriendMentorService.applyMentor(dao, reg101, 101L, 120L);
+
+    // 1 second before 7-day expiry: still visible and active
+    clock.epochSec += P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS - 1;
+    check(
+        MentorReadModel.listRegistrationsPage(dao, 1, 20).totalCount() == 1,
+        "registration visible 1s before 7d expiry");
+    check(
+        MentorReadModel.listAppliesPage(dao, 101L, 1, 20).totalCount() == 1
+            && MentorReadModel.listAppliesPage(dao, 120L, 1, 20).totalCount() == 1,
+        "apply visible 1s before 7d expiry");
+    check(!MentorReadModel.canBind(dao, 101L, 120L), "active pending pair blocks canBind");
+
+    // Exact boundary (updated_at + 7d == now): treated as expired
+    clock.epochSec += 1;
+    check(
+        MentorReadModel.listRegistrationsPage(dao, 1, 20).totalCount() == 0,
+        "registration expired at exact 7d boundary");
+    check(
+        MentorReadModel.listAppliesPage(dao, 101L, 1, 20).totalCount() == 0
+            && MentorReadModel.listAppliesPage(dao, 120L, 1, 20).totalCount() == 0,
+        "apply expired at exact 7d boundary");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, reg101, 101L, 121L),
+        "inactive_mentor_registration",
+        "applyMentor rejected at exact 7d boundary");
+    check(
+        !P12FriendMentorService.replyMentor(dao, 101L, apply101, true),
+        "replyMentor accept rejected at exact 7d boundary");
+
+    // 7 days + 1 second: verify wire lists 0xA2BE / 0xB2C2, applyMentor, replyMentor, and read-only safety
+    clock.epochSec += 1;
+    PacketReader regWire =
+        new PacketReader(dispatchRaw(db, mentor101, P12FriendMentorService.OP_MENTOR_REGIST_LIST, page1Req));
+    check(
+        regWire.u32() == 0L && regWire.u16() == 61792 && regWire.u16() == 14652 && regWire.u32() == 0L,
+        "0xA2BE returns 0 expired registrations");
+    PacketReader applyWireM =
+        new PacketReader(dispatchRaw(db, mentor101, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1Req));
+    check(
+        applyWireM.u32() == 0L
+            && applyWireM.u16() == 16407
+            && applyWireM.u16() == 14652
+            && applyWireM.u32() == 0L,
+        "0xB2C2 mentor view returns 0 expired applications");
+    PacketReader applyWireP =
+        new PacketReader(dispatchRaw(db, pupil120, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1Req));
+    check(
+        applyWireP.u32() == 0L
+            && applyWireP.u16() == 16407
+            && applyWireP.u16() == 14652
+            && applyWireP.u32() == 0L,
+        "0xB2C2 apprentice view returns 0 expired applications");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, reg101, 101L, 121L),
+        "inactive_mentor_registration",
+        "applyMentor by registId rejected after 7d+1s");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, 0L, 101L, 121L),
+        "inactive_mentor_registration",
+        "applyMentor by mentorId (registId=0) rejected after 7d+1s");
+    check(
+        !P12FriendMentorService.replyMentor(dao, 101L, apply101, true),
+        "replyMentor accept returns false after 7d+1s");
+    check(
+        !accepted(
+            dispatch(
+                db,
+                mentor101,
+                P12FriendMentorService.OP_REPLY_MENTOR,
+                new PacketWriter().u64(apply101).u8(1).toByteArray())),
+        "0xBF03 accept rejected for expired application");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", apply101)
+            == 1L,
+        "read-only queries and rejected accept did not mutate expired PENDING row");
+    check(
+        P12FriendMentorService.replyMentor(dao, 101L, apply101, false),
+        "replyMentor decline still cleans up expired PENDING row");
+
+    // Quota exhaustion (10 pending) -> after 7d+1s, quota freed, canBind unblocked, re-regist & re-apply succeed
+    long[] regs = new long[11];
+    for (int i = 0; i < 11; i++) {
+      long mId = 101L + i;
+      regs[i] = P12FriendMentorService.registerMentor(dao, mId, "ExpMentor" + mId, 0, "Q", "Msg");
+    }
+    for (int i = 0; i < P12FriendMentorService.MAX_PENDING_MENTOR_APPLICATIONS; i++) {
+      P12FriendMentorService.applyMentor(dao, regs[i], 101L + i, 120L);
+    }
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, regs[10], 111L, 120L),
+        "mentor_pending_limit_reached",
+        "11th active pending application rejected by quota");
+
+    clock.epochSec += P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS + 1;
+    check(
+        MentorReadModel.listAppliesPage(dao, 120L, 1, 20).totalCount() == 0,
+        "all 10 expired pending applications hidden from listAppliesPage");
+    check(
+        MentorReadModel.canBind(dao, 101L, 120L),
+        "expired pending pair no longer blocks MentorReadModel.canBind");
+
+    long reg101Refreshed =
+        P12FriendMentorService.registerMentor(dao, 101L, "ExpMentor101", 0, "Refreshed", "Open");
+    var refreshedPage = MentorReadModel.listRegistrationsPage(dao, 1, 20);
+    check(
+        refreshedPage.totalCount() == 1
+            && refreshedPage.items().size() == 1
+            && refreshedPage.items().get(0).registId() == reg101Refreshed,
+        "re-registered mentor visible with TotalCount=1");
+    long reApplyId = P12FriendMentorService.applyMentor(dao, reg101Refreshed, 101L, 120L);
+    check(reApplyId > 0, "same pair re-apply succeeds after expiry without quota or unique error");
+    check(
+        P12FriendMentorService.replyMentor(dao, 101L, reApplyId, true),
+        "mentor accepts re-application after re-registration");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", reApplyId)
+            == 1L,
+        "re-applied binding transitioned to ACTIVE");
+
+    // ACTIVE binding is unaffected by 7-day clock advance
+    clock.epochSec += P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS + 1;
+    check(!MentorReadModel.canBind(dao, 101L, 120L), "ACTIVE binding still blocks canBind after 7d");
+    check(
+        MentorReadModel.countActiveApprentices(dao, 101L) == 1,
+        "ACTIVE binding still counted after 7d");
+    var updated = P12FriendMentorService.recordMilestone(dao, reApplyId, 10);
+    check(updated.milestonePoints() == 10, "ACTIVE binding milestone update unaffected after 7d");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +925,7 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testSevenDayExpirationWindow(db, dao, clock);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

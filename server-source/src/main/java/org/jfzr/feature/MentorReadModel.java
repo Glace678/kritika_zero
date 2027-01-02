@@ -189,11 +189,15 @@ final class MentorReadModel {
 
   private static boolean hasExistingPairBinding(
       Connection conn, long mentorId, long apprenticeId) throws SQLException {
+    long applyCutoff =
+        P12FriendMentorService.applyExpireCutoff(P12FriendMentorService.nowEpochSecond());
     long existingPair =
         scalar(
             conn,
-            "SELECT COUNT(*) FROM p12_mentor_binding WHERE status IN ('PENDING','ACTIVE','GRADUATED') "
+            "SELECT COUNT(*) FROM p12_mentor_binding "
+                + "WHERE (status IN ('ACTIVE','GRADUATED') OR (status='PENDING' AND updated_at>?)) "
                 + "AND ((mentor_id=? AND apprentice_id=?) OR (mentor_id=? AND apprentice_id=?))",
+            applyCutoff,
             mentorId,
             apprenticeId,
             apprenticeId,
@@ -498,12 +502,15 @@ final class MentorReadModel {
     }
   }
 
-  static long queryActiveRegistrationId(Connection conn, long characterId) throws SQLException {
+  static long queryActiveRegistrationId(Connection conn, long characterId, long now)
+      throws SQLException {
     try (PreparedStatement ps =
         conn.prepareStatement(
-            "SELECT id FROM p12_mentor_registration WHERE character_id=? AND active=1 "
+            "SELECT id FROM p12_mentor_registration "
+                + "WHERE character_id=? AND active=1 AND updated_at>? "
                 + "ORDER BY id DESC LIMIT 1")) {
       ps.setLong(1, characterId);
+      ps.setLong(2, P12FriendMentorService.registExpireCutoff(now));
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
@@ -532,13 +539,15 @@ final class MentorReadModel {
 
   static PageResult<MentorEnrollmentRow> listRegistrationsPage(
       P12WaveStateDao stateDao, int page, int pageSize) {
+    long registCutoff =
+        P12FriendMentorService.registExpireCutoff(P12FriendMentorService.nowEpochSecond());
     return runPagedQuery(
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_registration WHERE active=1",
-        new Object[0],
-        MentorReadModel::readRegistrationsPage);
+        "SELECT COUNT(*) FROM p12_mentor_registration WHERE active=1 AND updated_at>?",
+        new Object[] {registCutoff},
+        (conn, limit, offset) -> readRegistrationsPage(conn, registCutoff, limit, offset));
   }
 
   static PageResult<MentorApplyRow> listAppliesPage(
@@ -546,13 +555,16 @@ final class MentorReadModel {
     if (stateDao == null || actorId <= 0) {
       throw new BusinessRejectionException("invalid_mentor_actor");
     }
+    long applyCutoff =
+        P12FriendMentorService.applyExpireCutoff(P12FriendMentorService.nowEpochSecond());
     return runPagedQuery(
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_binding WHERE status='PENDING' AND (mentor_id=? OR apprentice_id=?)",
-        new Object[] {actorId, actorId},
-        (conn, limit, offset) -> readAppliesPage(conn, actorId, limit, offset));
+        "SELECT COUNT(*) FROM p12_mentor_binding "
+            + "WHERE status='PENDING' AND updated_at>? AND (mentor_id=? OR apprentice_id=?)",
+        new Object[] {applyCutoff, actorId, actorId},
+        (conn, limit, offset) -> readAppliesPage(conn, actorId, applyCutoff, limit, offset));
   }
 
   static PageResult<MentorBoardRow> listBoardPage(
@@ -693,7 +705,7 @@ final class MentorReadModel {
   }
 
   private static List<MentorEnrollmentRow> readRegistrationsPage(
-      Connection conn, int pageSize, int offset) throws SQLException {
+      Connection conn, long registCutoff, int pageSize, int offset) throws SQLException {
     boolean hasClassInfo = hasClassInfoTable(conn);
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
     String classJoin =
@@ -704,12 +716,13 @@ final class MentorReadModel {
             + "r.title,r.message,COALESCE(ch.level,1),r.time_type,r.updated_at "
             + "FROM p12_mentor_registration r "
             + "LEFT JOIN game_character ch ON ch.id=r.character_id AND ch.delete_at IS NULL "
-            + classJoin + "WHERE r.active=1 " + groupBy + "ORDER BY r.id DESC LIMIT ? OFFSET ?";
-    return queryEnrollments(conn, sql, pageSize, offset);
+            + classJoin + "WHERE r.active=1 AND r.updated_at>? "
+            + groupBy + "ORDER BY r.id DESC LIMIT ? OFFSET ?";
+    return queryEnrollments(conn, sql, registCutoff, pageSize, offset);
   }
 
   private static List<MentorApplyRow> readAppliesPage(
-      Connection conn, long actorId, int pageSize, int offset) throws SQLException {
+      Connection conn, long actorId, long applyCutoff, int pageSize, int offset) throws SQLException {
     boolean hasClassInfo = hasClassInfoTable(conn);
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
     String classJoin =
@@ -725,14 +738,16 @@ final class MentorReadModel {
             + "FROM p12_mentor_binding b "
             + "LEFT JOIN p12_mentor_registration r ON r.id=b.regist_id "
             + "LEFT JOIN game_character ch ON ch.id=b.apprentice_id AND ch.delete_at IS NULL "
-            + classJoin + "WHERE b.status='PENDING' AND (b.mentor_id=? OR b.apprentice_id=?) "
+            + classJoin + "WHERE b.status='PENDING' AND b.updated_at>? "
+            + "AND (b.mentor_id=? OR b.apprentice_id=?) "
             + groupBy + "ORDER BY b.id DESC LIMIT ? OFFSET ?";
     List<MentorApplyRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, actorId);
+      ps.setLong(1, applyCutoff);
       ps.setLong(2, actorId);
-      ps.setInt(3, pageSize);
-      ps.setInt(4, offset);
+      ps.setLong(3, actorId);
+      ps.setInt(4, pageSize);
+      ps.setInt(5, offset);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           out.add(readApplyRow(rs));
