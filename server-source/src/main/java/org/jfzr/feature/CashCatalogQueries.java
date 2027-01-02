@@ -31,6 +31,11 @@ final class CashCatalogQueries {
 
   static List<IntrusionCandidate> listIntrusionCandidates(Connection connection, int limit)
       throws SQLException {
+    return listIntrusionCandidates(connection, 0L, 0, limit);
+  }
+
+  static List<IntrusionCandidate> listIntrusionCandidates(
+      Connection connection, long accountId, int roleClass, int limit) throws SQLException {
     int safeLimit = Math.max(1, limit);
     if (!TradeModels.tableExists(connection, "cash_product")) {
       return List.of();
@@ -46,10 +51,12 @@ final class CashCatalogQueries {
         ResultSet rows = statement.executeQuery()) {
       while (rows.next() && candidates.size() < safeLimit) {
         FeatureDb.Product product = readDynamicProduct(rows);
-        if (CashShopCatalogPolicy.isCatalogProductVisible(connection, product, 0L, 0, now)) {
+        if (CashShopCatalogPolicy.isCatalogProductVisible(
+            connection, product, accountId, roleClass, now)) {
+          int effectivePrice =
+              CashShopCatalogPolicy.effectivePrice(product.price(), product.discountPrice());
           candidates.add(
-              new IntrusionCandidate(
-                  product.oidProduct(), product.productId(), product.price()));
+              new IntrusionCandidate(product.oidProduct(), product.productId(), effectivePrice));
         }
       }
     }
@@ -64,8 +71,19 @@ final class CashCatalogQueries {
       + " product_type, product_tag, limit_product_count, sold_count, order_category,"
       + " limit_week, limit_time, is_buyable_vip FROM ";
 
-  static List<FeatureDb.Product> products(FeatureDb owner,
-      String category, String subcategory, boolean enabled, int limit) {
+  static List<FeatureDb.Product> products(
+      FeatureDb owner, String category, String subcategory, boolean enabled, int limit) {
+    return products(owner, category, subcategory, enabled, limit, 0L, 0);
+  }
+
+  static List<FeatureDb.Product> products(
+      FeatureDb owner,
+      String category,
+      String subcategory,
+      boolean enabled,
+      int limit,
+      long accountId,
+      int roleClass) {
     StringBuilder textBuilder =
         new StringBuilder(
             CashCatalogQueries.PRODUCT_SELECT
@@ -96,7 +114,7 @@ final class CashCatalogQueries {
         statement.setString(number++, subcategory);
       }
 
-      return readVisibleProducts(connection, statement, 0, limit);
+      return readVisibleProducts(connection, statement, 0, limit, accountId, roleClass);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("\u67e5\u8be2\u5546\u54c1\u5931\u8d25", currentFailure);
     }
@@ -173,7 +191,13 @@ final class CashCatalogQueries {
   }
 
   private static List<FeatureDb.Product> readVisibleProducts(
-      Connection connection, PreparedStatement statement, int offset, int limit) throws Exception {
+      Connection connection,
+      PreparedStatement statement,
+      int offset,
+      int limit,
+      long accountId,
+      int roleClass)
+      throws Exception {
     int safeOffset = Math.max(0, offset);
     int safeLimit = Math.max(1, limit);
     LocalDateTime now = DailyGrants.now();
@@ -182,7 +206,8 @@ final class CashCatalogQueries {
     try (ResultSet rows = statement.executeQuery()) {
       while (rows.next() && matches.size() < safeLimit) {
         FeatureDb.Product product = readProduct(rows);
-        if (!CashShopCatalogPolicy.isCatalogProductVisible(connection, product, 0L, 0, now)) {
+        if (!CashShopCatalogPolicy.isCatalogProductVisible(
+            connection, product, accountId, roleClass, now)) {
           continue;
         }
         if (skipped < safeOffset) {
@@ -195,14 +220,16 @@ final class CashCatalogQueries {
     return matches;
   }
 
-  private static int countVisibleProducts(Connection connection, PreparedStatement statement)
+  private static int countVisibleProducts(
+      Connection connection, PreparedStatement statement, long accountId, int roleClass)
       throws Exception {
     LocalDateTime now = DailyGrants.now();
     int visibleCount = 0;
     try (ResultSet rows = statement.executeQuery()) {
       while (rows.next()) {
         FeatureDb.Product product = readProduct(rows);
-        if (CashShopCatalogPolicy.isCatalogProductVisible(connection, product, 0L, 0, now)) {
+        if (CashShopCatalogPolicy.isCatalogProductVisible(
+            connection, product, accountId, roleClass, now)) {
           visibleCount++;
         }
       }
@@ -252,11 +279,19 @@ final class CashCatalogQueries {
         rows.getInt("is_buyable_vip"));
   }
 
-  static List<FeatureDb.Product> productsByCategoryId(FeatureDb owner,
+  static List<FeatureDb.Product> productsByCategoryId(
+      FeatureDb owner, int categoryId, int limit, boolean excludeNew, int offset) {
+    return productsByCategoryId(owner, categoryId, limit, excludeNew, offset, 0L, 0);
+  }
+
+  static List<FeatureDb.Product> productsByCategoryId(
+      FeatureDb owner,
       int categoryId,
       int limit,
-      boolean enabled,
-      int offset) {
+      boolean excludeNew,
+      int offset,
+      long accountId,
+      int roleClass) {
     StringBuilder textBuilder =
         new StringBuilder(
             CashCatalogQueries.PRODUCT_SELECT
@@ -266,7 +301,7 @@ final class CashCatalogQueries {
       textBuilder.append(" AND category_id=?");
     }
 
-    if (enabled) {
+    if (excludeNew) {
       textBuilder.append(" AND (is_new IS NULL OR is_new = 0)");
     }
 
@@ -279,7 +314,7 @@ final class CashCatalogQueries {
         statement.setInt(number++, categoryId);
       }
 
-      return readVisibleProducts(connection, statement, offset, limit);
+      return readVisibleProducts(connection, statement, offset, limit, accountId, roleClass);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot query cash_product by category", currentFailure);
     }
@@ -302,33 +337,44 @@ final class CashCatalogQueries {
   }
 
   static int countFeatured(FeatureDb owner) {
+    return countFeatured(owner, 0L, 0);
+  }
+
+  static int countFeatured(FeatureDb owner, long accountId, int roleClass) {
     String sql =
         CashCatalogQueries.PRODUCT_SELECT + owner.catalog() + " WHERE on_shelf=1 AND featured=1";
     try (Connection connection = owner.db.open();
         PreparedStatement statement = connection.prepareStatement(sql)) {
-      return countVisibleProducts(connection, statement);
+      return countVisibleProducts(connection, statement, accountId, roleClass);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot count featured", currentFailure);
     }
   }
 
-  static List<FeatureDb.Product> productsFeatured(FeatureDb owner,
-      int productsFeaturedIndex, int inputProductsFeaturedIndex) {
+  static List<FeatureDb.Product> productsFeatured(FeatureDb owner, int limit, int offset) {
+    return productsFeatured(owner, limit, offset, 0L, 0);
+  }
 
+  static List<FeatureDb.Product> productsFeatured(
+      FeatureDb owner, int limit, int offset, long accountId, int roleClass) {
     try (Connection connection = owner.db.open();
         PreparedStatement statement =
             connection.prepareStatement(
                 CashCatalogQueries.PRODUCT_SELECT
                     + owner.catalog()
                     + " WHERE on_shelf=1 AND featured=1 ORDER BY sort")) {
-      return readVisibleProducts(
-          connection, statement, inputProductsFeaturedIndex, productsFeaturedIndex);
+      return readVisibleProducts(connection, statement, offset, limit, accountId, roleClass);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot query featured products", currentFailure);
     }
   }
 
   static List<FeatureDb.Product> productsNew(FeatureDb owner, int limit, int offset) {
+    return productsNew(owner, limit, offset, 0L, 0);
+  }
+
+  static List<FeatureDb.Product> productsNew(
+      FeatureDb owner, int limit, int offset, long accountId, int roleClass) {
     String sql =
         CashCatalogQueries.PRODUCT_SELECT
             + owner.catalog()
@@ -336,26 +382,41 @@ final class CashCatalogQueries {
 
     try (Connection connection = owner.db.open();
         PreparedStatement statement = connection.prepareStatement(sql)) {
-      return readVisibleProducts(connection, statement, offset, limit);
+      return readVisibleProducts(connection, statement, offset, limit, accountId, roleClass);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot query cash_product by tag", currentFailure);
     }
   }
 
-  static int countByCategoryId(FeatureDb owner, int countByCategoryIdIndex) {
-    String text =
-        CashCatalogQueries.PRODUCT_SELECT
-            + owner.catalog()
-            + " WHERE on_shelf=1"
-            + (countByCategoryIdIndex > 0 ? " AND category_id=?" : "");
+  static int countByCategoryId(FeatureDb owner, int categoryId) {
+    return countByCategoryId(owner, categoryId, false, 0L, 0);
+  }
+
+  static int countByCategoryId(FeatureDb owner, int categoryId, boolean excludeNew) {
+    return countByCategoryId(owner, categoryId, excludeNew, 0L, 0);
+  }
+
+  static int countByCategoryId(
+      FeatureDb owner, int categoryId, boolean excludeNew, long accountId, int roleClass) {
+    StringBuilder textBuilder =
+        new StringBuilder(
+            CashCatalogQueries.PRODUCT_SELECT
+                + owner.catalog()
+                + " WHERE on_shelf=1");
+    if (categoryId > 0) {
+      textBuilder.append(" AND category_id=?");
+    }
+    if (excludeNew) {
+      textBuilder.append(" AND (is_new IS NULL OR is_new = 0)");
+    }
 
     try (Connection connection = owner.db.open();
-        PreparedStatement statement = connection.prepareStatement(text)) {
-      if (countByCategoryIdIndex > 0) {
-        statement.setInt(1, countByCategoryIdIndex);
+        PreparedStatement statement = connection.prepareStatement(textBuilder.toString())) {
+      if (categoryId > 0) {
+        statement.setInt(1, categoryId);
       }
 
-      return countVisibleProducts(connection, statement);
+      return countVisibleProducts(connection, statement, accountId, roleClass);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot count cash_product by category", currentFailure);
     }
