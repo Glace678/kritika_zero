@@ -15,9 +15,42 @@ import {
 } from './warroom_render.js';
 
 const MAX_SAMPLES = 40;
+const OFFLINE_WAITING_TEXT = '等待加载本地取证包';
+
+const FAIRPLAY_COLUMNS = Object.freeze([
+  ['owner', '对象'],
+  ['category', '类别'],
+  ['score', '分值'],
+  ['verdict', '建议'],
+  ['detailDisplay', '详情'],
+]);
+
+const BANS_COLUMNS = Object.freeze([
+  ['targetDisplay', '账号'],
+  ['reason', '原因'],
+  ['activeDisplay', '生效'],
+]);
+
+const TUNING_COLUMNS = Object.freeze([
+  ['key', '参数键'],
+  ['default', '当前倍率'],
+]);
+
 const $ = (sel) => document.querySelector(sel);
 
-const state = {
+function createEmptyRevisionCache() {
+  return {
+    header: -1,
+    live: -1,
+    world: -1,
+    fairplay: -1,
+    bans: -1,
+    tuning: -1,
+    telemetry: -1,
+  };
+}
+
+export const state = {
   sourceMode: 'LIVE',
   adapter: null,
   unsubscribe: null,
@@ -25,7 +58,27 @@ const state = {
   mockTick: 0,
   samples: [],
   latest: null,
+  renderedRevisions: createEmptyRevisionCache(),
 };
+
+export function resetRenderedRevisions() {
+  state.renderedRevisions = createEmptyRevisionCache();
+}
+
+function shouldRenderSection(snap, key) {
+  if (!snap || !snap.sectionRevisions || snap.sectionRevisions[key] === undefined) {
+    return true;
+  }
+  return state.renderedRevisions[key] !== snap.sectionRevisions[key];
+}
+
+function markSectionRendered(snap, key) {
+  if (snap && snap.sectionRevisions && snap.sectionRevisions[key] !== undefined) {
+    state.renderedRevisions[key] = snap.sectionRevisions[key];
+  } else {
+    state.renderedRevisions[key] = -1;
+  }
+}
 
 function pushSample(live) {
   if (!live) {
@@ -72,40 +125,63 @@ function renderStatusHeader(snap) {
   expiredBanner.hidden = snap.status !== 'SESSION_EXPIRED';
 }
 
-function renderSnapshot(snap) {
+export function renderSnapshot(snap) {
   state.latest = snap;
-  pushSample(snap.live);
-  renderStatusHeader(snap);
-  renderKpis($('#kpi-grid'), snap.live);
-  renderSparkline($('#trend-canvas'), state.samples);
-  renderWorldHeatmap(
-    $('#world-heatmap'),
-    $('#world-truncation-badge'),
-    snap.views.world,
-    snap.worldTruncated,
-  );
-  renderRestrictedOrTable(
-    $('#fairplay-panel'),
-    snap.viewStates.fairplay,
-    snap.views.fairplay,
-    [['owner', '对象'], ['category', '类别'], ['score', '分值'], ['verdict', '建议'], ['detail', '详情']],
-    '当前无 FairPlay 告警记录',
-  );
-  renderRestrictedOrTable(
-    $('#bans-panel'),
-    snap.viewStates.bans,
-    snap.views.bans,
-    [['owner', '账号'], ['reason', '原因'], ['active', '生效']],
-    '当前无封禁记录',
-  );
-  renderRestrictedOrTable(
-    $('#tuning-panel'),
-    snap.viewStates.tuning,
-    snap.views.tuning,
-    [['key', '参数键'], ['default', '当前倍率']],
-    '暂无调优参数数据',
-  );
-  renderTelemetry($('#telemetry-panel'), snap.viewStates.telemetry, snap.views.telemetry);
+  if (shouldRenderSection(snap, 'header')) {
+    renderStatusHeader(snap);
+    markSectionRendered(snap, 'header');
+  }
+  if (shouldRenderSection(snap, 'live')) {
+    if (snap.live) {
+      pushSample(snap.live);
+    }
+    renderKpis($('#kpi-grid'), snap.live);
+    renderSparkline($('#trend-canvas'), state.samples);
+    markSectionRendered(snap, 'live');
+  }
+  if (shouldRenderSection(snap, 'world')) {
+    renderWorldHeatmap(
+      $('#world-heatmap'),
+      $('#world-truncation-badge'),
+      snap.views.world,
+      snap.worldTruncated,
+    );
+    markSectionRendered(snap, 'world');
+  }
+  if (shouldRenderSection(snap, 'fairplay')) {
+    renderRestrictedOrTable(
+      $('#fairplay-panel'),
+      snap.viewStates.fairplay,
+      snap.views.fairplay,
+      FAIRPLAY_COLUMNS,
+      '当前无 FairPlay 告警记录',
+    );
+    markSectionRendered(snap, 'fairplay');
+  }
+  if (shouldRenderSection(snap, 'bans')) {
+    renderRestrictedOrTable(
+      $('#bans-panel'),
+      snap.viewStates.bans,
+      snap.views.bans,
+      BANS_COLUMNS,
+      '当前无封禁记录',
+    );
+    markSectionRendered(snap, 'bans');
+  }
+  if (shouldRenderSection(snap, 'tuning')) {
+    renderRestrictedOrTable(
+      $('#tuning-panel'),
+      snap.viewStates.tuning,
+      snap.views.tuning,
+      TUNING_COLUMNS,
+      '暂无调优参数数据',
+    );
+    markSectionRendered(snap, 'tuning');
+  }
+  if (shouldRenderSection(snap, 'telemetry')) {
+    renderTelemetry($('#telemetry-panel'), snap.viewStates.telemetry, snap.views.telemetry);
+    markSectionRendered(snap, 'telemetry');
+  }
 }
 
 function teardownCurrentMode() {
@@ -123,10 +199,11 @@ function teardownCurrentMode() {
   }
 }
 
-function enterLiveMode() {
+export function enterLiveMode() {
   teardownCurrentMode();
   state.sourceMode = 'LIVE';
   state.samples = [];
+  resetRenderedRevisions();
   updateSourceButtons('LIVE');
   $('#offline-dropzone').hidden = true;
   state.adapter = new L121LiveAdapter();
@@ -134,10 +211,11 @@ function enterLiveMode() {
   state.adapter.start();
 }
 
-function enterMockMode() {
+export function enterMockMode() {
   teardownCurrentMode();
   state.sourceMode = 'MOCK';
   state.samples = [];
+  resetRenderedRevisions();
   state.mockTick = 0;
   updateSourceButtons('MOCK');
   $('#offline-dropzone').hidden = true;
@@ -148,12 +226,15 @@ function enterMockMode() {
   }, 1500);
 }
 
-function enterOfflineMode() {
+export function enterOfflineMode() {
   teardownCurrentMode();
   state.sourceMode = 'OFFLINE';
   state.samples = [];
+  state.latest = null;
+  resetRenderedRevisions();
   updateSourceButtons('OFFLINE');
   $('#offline-dropzone').hidden = false;
+  $('#offline-error').textContent = '';
   renderStatusHeader({
     status: 'OFFLINE_READY',
     statusDetail: '请拖拽或选择本地 JSON 取证包开始只读回放',
@@ -163,9 +244,22 @@ function enterOfflineMode() {
     expiringSoon: false,
     updatedAt: null,
   });
+  renderKpis($('#kpi-grid'), null);
+  renderSparkline($('#trend-canvas'), []);
+  renderWorldHeatmap(
+    $('#world-heatmap'),
+    $('#world-truncation-badge'),
+    [],
+    false,
+    OFFLINE_WAITING_TEXT,
+  );
+  renderRestrictedOrTable($('#fairplay-panel'), null, [], FAIRPLAY_COLUMNS, OFFLINE_WAITING_TEXT);
+  renderRestrictedOrTable($('#bans-panel'), null, [], BANS_COLUMNS, OFFLINE_WAITING_TEXT);
+  renderRestrictedOrTable($('#tuning-panel'), null, [], TUNING_COLUMNS, OFFLINE_WAITING_TEXT);
+  renderTelemetry($('#telemetry-panel'), null, [], OFFLINE_WAITING_TEXT);
 }
 
-async function handleBundleFile(file) {
+export async function handleBundleFile(file) {
   if (!file) {
     return;
   }
@@ -175,6 +269,7 @@ async function handleBundleFile(file) {
     teardownCurrentMode();
     state.sourceMode = 'OFFLINE';
     state.samples = [];
+    resetRenderedRevisions();
     updateSourceButtons('OFFLINE');
     $('#offline-dropzone').hidden = false;
     $('#offline-error').textContent = '';
@@ -239,4 +334,6 @@ function boot() {
   }
 }
 
-boot();
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+  boot();
+}

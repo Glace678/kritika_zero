@@ -4,6 +4,7 @@
 // 【验证入口】在浏览器切换 MOCK / OFFLINE 模式或执行 node --test admin-console/warroom/test_warroom.mjs。
 
 import { buildCapabilityMatrix, computeWorldTruncated } from './l121_live_adapter.js';
+import { normalizeViewRows } from './warroom_contract.js';
 
 const MOCK_STAGES = [
   'village_wind_valley',
@@ -39,35 +40,45 @@ export function createMockSnapshot(tick = 0) {
     frames: 120 + ((i * 37 + tick * 5) % 480),
   }));
 
-  const fairplay = [
+  const fairplay = normalizeViewRows('fairplay', [
     {
       id: 901,
       at: Math.floor(Date.now() / 1000) - 45,
       owner: 'char_8821',
       category: 'SPEED_ANOMALY',
+      observed: 22.5,
+      allowance: 11.0,
       score: 86,
       verdict: 'REVIEW',
-      detail: '连续 4 帧位移速率超阈值 1.42x',
+      previous: '0000000000000000',
+      digest: 'mock_digest_901',
     },
     {
       id: 902,
       at: Math.floor(Date.now() / 1000) - 120,
       owner: 'char_4410',
       category: 'COOLDOWN_DRIFT',
+      observed: 14.8,
+      allowance: 10.0,
       score: 64,
       verdict: 'WATCH',
-      detail: '技能窗间隔偏离 140ms',
+      previous: 'mock_digest_901',
+      digest: 'mock_digest_902',
     },
-  ];
+  ]);
 
-  const bans = [
+  const bans = normalizeViewRows('bans', [
     {
-      owner: 'acct_3019',
+      id: 301,
+      created_at: Math.floor(Date.now() / 1000) - 3600,
+      expires_at: 0,
+      target_type: 'ACCOUNT',
+      target_value: 'acct_3019',
       reason: 'verified_packet_replay',
-      active: true,
-      at: Math.floor(Date.now() / 1000) - 3600,
+      actor: 'fairplay-auto',
+      active: 1,
     },
-  ];
+  ]);
 
   const tuning = [
     { key: 'exp_rate', default: 1.0 },
@@ -122,8 +133,8 @@ export function parseOfflineBundle(rawText, fileName = 'bundle.json') {
   }
   const live = Array.isArray(parsed.live) ? parsed.live[0] : parsed.live;
   const world = Array.isArray(parsed.world) ? parsed.world : [];
-  const fairplay = Array.isArray(parsed.fairplay) ? parsed.fairplay : [];
-  const bans = Array.isArray(parsed.bans) ? parsed.bans : [];
+  const fairplay = normalizeViewRows('fairplay', Array.isArray(parsed.fairplay) ? parsed.fairplay : []);
+  const bans = normalizeViewRows('bans', Array.isArray(parsed.bans) ? parsed.bans : []);
   const tuning = Array.isArray(parsed.tuning) ? parsed.tuning : [];
   const telemetry = Array.isArray(parsed.telemetry) ? parsed.telemetry : [];
   const role = parsed.role || 'GM_OPERATOR';
