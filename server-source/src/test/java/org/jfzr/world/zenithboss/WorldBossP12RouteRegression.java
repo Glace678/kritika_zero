@@ -117,6 +117,7 @@ public final class WorldBossP12RouteRegression {
 
       verifySettlementAndClaimScenario(context, db, inst.instanceId(), sA, sB, sD);
       verifyConvergedRoutesAndGuildTieBreakWithoutGameGuild();
+      verifyDirectClaimSupersededAndMissingTier();
       verifyScaledDamageAndEnsureWindowAt();
     } finally {
       chA.finishAndReleaseAll();
@@ -360,6 +361,99 @@ public final class WorldBossP12RouteRegression {
     } finally {
       deleteTree(tmpDir);
     }
+  }
+
+  private static void verifyDirectClaimSupersededAndMissingTier() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-direct-claim-codes-");
+    try (Database db = new Database(
+        tmpDir.resolve("direct_claim.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      WorldBossCatalog level1Catalog = buildDirectClaimCatalog();
+      Instant t0 = Instant.parse("2026-12-24T12:00:00Z");
+
+      var boss1 = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 2000L, t0, t0.plusSeconds(300), t0);
+      var kill1 = WorldBossService.recordDamage(
+          db, boss1.instanceId(), 301L, "Hero301", 30L, 1, 2000L, t0.plusSeconds(10));
+      check(kill1.applied() && kill1.killedNow(), "direct claim boss1 killed");
+
+      var boss2 = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 2000L, t0.plusSeconds(60), t0.plusSeconds(660), t0.plusSeconds(60));
+      Map<String, Object> supersededDec = decodeDirectClaim(
+          dao, 301, level1Catalog, t0.plusSeconds(120));
+      check(Long.valueOf(WorldBossQueries.ERR_WINDOW_SUPERSEDED).equals(supersededDec.get("Result")),
+          "direct 0x7C2B active boss2 with unclaimed boss1 -> Result=7, got " + supersededDec);
+      check(claimCount(db, boss1.instanceId(), 301L) == 0 && claimCount(db, boss2.instanceId(), 301L) == 0,
+          "direct 0x7C2B superseded must not write wb_reward_claims");
+
+      WorldBossService.recordDamage(
+          db, boss2.instanceId(), 301L, "Hero301", 30L, 1, 100L, t0.plusSeconds(125));
+      Map<String, Object> activeParticipantDec = decodeDirectClaim(
+          dao, 301, level1Catalog, t0.plusSeconds(130));
+      check(Long.valueOf(WorldBossQueries.ERR_NOT_FINISHED).equals(activeParticipantDec.get("Result")),
+          "direct 0x7C2B active boss2 with latest damage -> Result=3, got " + activeParticipantDec);
+      check(claimCount(db, boss2.instanceId(), 301L) == 0,
+          "direct 0x7C2B not_finished must not write wb_reward_claims");
+
+      var kill2 = WorldBossService.recordDamage(
+          db, boss2.instanceId(), 301L, "Hero301", 30L, 1, 1900L, t0.plusSeconds(135));
+      check(kill2.applied() && kill2.killedNow(), "direct claim boss2 killed");
+      var boss3 = WorldBossService.spawnInstance(
+          db, 0, 2, "WB_S", "WB_N", 2000L, t0.plusSeconds(140), t0.plusSeconds(740), t0.plusSeconds(140));
+      var kill3 = WorldBossService.recordDamage(
+          db, boss3.instanceId(), 301L, "Hero301", 30L, 1, 2000L, t0.plusSeconds(145));
+      check(kill3.applied() && kill3.killedNow(), "direct claim boss3 (level 2) killed");
+      Map<String, Object> missingTierDec = decodeDirectClaim(
+          dao, 301, level1Catalog, t0.plusSeconds(150));
+      check(Long.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(missingTierDec.get("Result")),
+          "direct 0x7C2B missing bossLevel tier -> Result=8, got " + missingTierDec);
+      check(claimCount(db, boss3.instanceId(), 301L) == 0,
+          "direct 0x7C2B catalog_unavailable must not write wb_reward_claims");
+      System.out.println("Case 4b (direct 0x7C2B active superseded, participant not_finished & missing tier): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static Map<String, Object> decodeDirectClaim(
+      P12WaveStateDao dao, int characterId, WorldBossCatalog catalog, Instant now) {
+    byte[] wire = encodeConverged(
+        dao, characterId, WorldBossQueries.OP_WB_DMG_REWARD, new byte[0], catalog, now);
+    return P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(WorldBossQueries.OP_WB_DMG_REWARD), wire);
+  }
+
+  private static WorldBossCatalog buildDirectClaimCatalog() throws Exception {
+    String xml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList><item><key value='0'/><value>
+            <Name value='s'/><Cautions value='s'/><StageId value='WB_S'/><NpcId value='WB_N'/>
+            <BackImagePath value=''/><BossImagePath value=''/>
+          </value></item></BossList>
+          <HpPerLevel><item><key value='1'/><value value='2000'/></item></HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,1)'/><FinishRewardId value='R_Main'/>
+            <DamageRewards><item><key value='0'/><value value='R_Main'/></item></DamageRewards>
+            <GuildRankRewards><item><key value='1'/><value value='R_Main'/></item></GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='R_Main'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='R_Main'/></item></PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='R_Main'/><value><key value='Item_WB_E2E'/><value value='1'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """;
+    return WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
   }
 
   private static void verifyScaledDamageAndEnsureWindowAt() throws Exception {
