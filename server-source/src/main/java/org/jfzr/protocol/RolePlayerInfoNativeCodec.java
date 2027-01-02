@@ -413,6 +413,9 @@ public final class RolePlayerInfoNativeCodec {
   }
 
   static void customHudOffsets(NativeWireCodec.Wire wire) {
+    if (!wire.reading && writeRawCustomHudOffsetsMap(wire)) {
+      return;
+    }
     wire.list(
         "CustomHudOffsets",
         52878,
@@ -429,5 +432,18 @@ public final class RolePlayerInfoNativeCodec {
           }
           entryWire.out.writeBytes(bytes);
         });
+  }
+
+  private static boolean writeRawCustomHudOffsetsMap(NativeWireCodec.Wire wire) {
+    byte[] rawMap =
+        CustomHudOffsetsCodec.extractRawMapPayload(wire.values.get("CustomHudOffsets"));
+    if (rawMap == null) {
+      return false;
+    }
+    wire.input("CustomHudOffsets");
+    int startPos = wire.position();
+    wire.out.writeBytes(rawMap);
+    wire.field("CustomHudOffsets", "raw_map", startPos, rawMap.length);
+    return true;
   }
 }
