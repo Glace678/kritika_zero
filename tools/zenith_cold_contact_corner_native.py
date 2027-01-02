@@ -131,21 +131,52 @@ def stock(path):
 
 
 def summarize(rows, stock):
-    energy = [row[6] for row in rows]
+    it = iter(rows)
+    first = next(it)
+    energy = [first[6]]
+    contact_count = first[1]
+    contact_steps = int(first[1] > 0)
+    prev_energy, prev_summed = first[6], first[7]
+    max_delta_j = fsum_max_delta_j = None
+    max_linear, max_angular, max_excursion = first[8], first[9], first[10]
+    min_y, max_y = first[11], first[12]
+    for row in it:
+        row_energy, row_summed = row[6], row[7]
+        energy.append(row_energy)
+        contact_count += row[1]
+        contact_steps += row[1] > 0
+        delta_j = row_energy - prev_energy
+        fsum_delta_j = row_summed - prev_summed
+        if max_delta_j is None or delta_j > max_delta_j:
+            max_delta_j = delta_j
+        if fsum_max_delta_j is None or fsum_delta_j > fsum_max_delta_j:
+            fsum_max_delta_j = fsum_delta_j
+        prev_energy, prev_summed = row_energy, row_summed
+        if row[8] > max_linear:
+            max_linear = row[8]
+        if row[9] > max_angular:
+            max_angular = row[9]
+        if row[10] > max_excursion:
+            max_excursion = row[10]
+        if row[11] < min_y:
+            min_y = row[11]
+        if row[12] > max_y:
+            max_y = row[12]
+    last = rows[-1]
     require(energy == stock["corner_energy_J"], "extended witness differs from earlier production fixture")
-    require(sum(row[1] for row in rows) == stock["corner_contact_count"]
-            and sum(row[1] > 0 for row in rows) == stock["corner_contact_steps"], "wrong contact totals")
-    require(gains(rows, 6) <= 0. and energy[-1] < energy[0], "unforced kinetic energy increased")
-    require(stock["corner_warm"] == rows[-1][4] and stock["corner_unresolved"] == rows[-1][3],
+    require(contact_count == stock["corner_contact_count"]
+            and contact_steps == stock["corner_contact_steps"], "wrong contact totals")
+    require(max_delta_j <= 0. and energy[-1] < energy[0], "unforced kinetic energy increased")
+    require(stock["corner_warm"] == last[4] and stock["corner_unresolved"] == last[3],
             "contact internal counters differ")
     return dict(
         body_count=20, active_participants=20, frames=5000, seconds=5000 / 120,
-        initial_j=energy[0], final_j=energy[-1], max_delta_j=gains(rows, 6), fsum_max_delta_j=gains(rows, 7),
-        max_linear_m_s=max(row[8] for row in rows), max_angular_rad_s=max(row[9] for row in rows),
-        max_excursion_m=max(row[10] for row in rows), min_y_m=min(row[11] for row in rows),
-        max_y_m=max(row[12] for row in rows), contacts=stock["corner_contact_count"],
-        contact_steps=stock["corner_contact_steps"], warm_contacts=rows[-1][4], unresolved=rows[-1][3],
-        order_rollbacks=rows[-1][5], maximum_asleep=0, gravity=False, velocity_caps=False)
+        initial_j=energy[0], final_j=energy[-1], max_delta_j=max_delta_j, fsum_max_delta_j=fsum_max_delta_j,
+        max_linear_m_s=max_linear, max_angular_rad_s=max_angular,
+        max_excursion_m=max_excursion, min_y_m=min_y,
+        max_y_m=max_y, contacts=stock["corner_contact_count"],
+        contact_steps=stock["corner_contact_steps"], warm_contacts=last[4], unresolved=last[3],
+        order_rollbacks=last[5], maximum_asleep=0, gravity=False, velocity_caps=False)
 
 
 def challenge(context):
@@ -268,9 +299,10 @@ def evaluate(context):
     require(result[0] == result[1] == result[2], "independent corner witnesses disagree")
     _, negative = verify_process(context, NEG, raw["negative"], prior, seen)
     control, digest_value, _ = read_run(negative, 2, nonce)
-    require(digest_value == raw["negative"]["raw"]["sha256"] and gains(control, 6) > 10.,
+    negative_gain = gains(control, 6)
+    require(digest_value == raw["negative"]["raw"]["sha256"] and negative_gain > 10.,
             "external work negative control missed")
-    return dict(**result[0], processes=7, negative_gain_j=gains(control, 6), cold_receipt=context.proof[BUILD],
+    return dict(**result[0], processes=7, negative_gain_j=negative_gain, cold_receipt=context.proof[BUILD],
                 scope="Linux author-created rigid body math; not original game NPC, TCP or Windows")
 
 
