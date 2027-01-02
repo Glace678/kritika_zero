@@ -85,12 +85,11 @@ final class FeatureInventoryMoves {
     }
 
     int currentNumber = 0;
+    InventoryCapacityDao capacityDao = new InventoryCapacityDao(this.db.database());
 
     for (int index = 0; index < 13; index++) {
-      List entries = itemByKey.getOrDefault(index, List.of());
-      int localNumber =
-          new InventoryCapacityDao(this.db.database())
-              .capacity((long) clientSession.characterId(), index);
+      List<InventoryDao.Item> entries = itemByKey.getOrDefault(index, List.of());
+      int localNumber = capacityDao.capacity((long) clientSession.characterId(), index);
       byte[] build =
           InventoryBuilder.build(clientSession.account(), text, index, entries, localNumber);
       if (build == null) {
@@ -129,37 +128,35 @@ final class FeatureInventoryMoves {
     }
   }
 
-  private void sendMoveResult(Session clientSession, int sendMoveResultIndex) {
+  private void sendResultFrame(
+      Session clientSession, int opcode, int resultCode, String okTag, String failTag) {
     try {
       ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(8);
 
       for (int index = 0; index < 4; index++) {
-        payloadStream.write(sendMoveResultIndex >>> 8 * index & 0xFF);
+        payloadStream.write(resultCode >>> 8 * index & 0xFF);
       }
 
       byte[] toByteArray = payloadStream.toByteArray();
-      this.packetSender.accept(clientSession, new Packet(1645, toByteArray));
-      log.info("[move] 0x066D Result={} ({}B)", sendMoveResultIndex, toByteArray.length);
+      this.packetSender.accept(clientSession, new Packet(opcode, toByteArray));
+      log.info("[move] {} Result={} ({}B)", okTag, resultCode, toByteArray.length);
     } catch (RuntimeException runtimeException) {
-      log.warn("[move] \u7ed3\u679c\u5e27\u5931\u8d25: {}", runtimeException.getMessage());
+      log.warn("[move] {}: {}", failTag, runtimeException.getMessage());
     }
   }
 
+  private void sendMoveResult(Session clientSession, int sendMoveResultIndex) {
+    this.sendResultFrame(
+        clientSession, 1645, sendMoveResultIndex, "0x066D", "\u7ed3\u679c\u5e27\u5931\u8d25");
+  }
+
   private void sendSwapResult(Session clientSession, int sendSwapResultIndex) {
-    try {
-      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(8);
-
-      for (int index = 0; index < 4; index++) {
-        payloadStream.write(sendSwapResultIndex >>> 8 * index & 0xFF);
-      }
-
-      byte[] toByteArray = payloadStream.toByteArray();
-      this.packetSender.accept(clientSession, new Packet(63630, toByteArray));
-      log.info("[move] 0xF88E Result={} ({}B)", sendSwapResultIndex, toByteArray.length);
-    } catch (RuntimeException runtimeException) {
-      log.warn(
-          "[move] \u4ea4\u6362\u7ed3\u679c\u5e27\u5931\u8d25: {}", runtimeException.getMessage());
-    }
+    this.sendResultFrame(
+        clientSession,
+        63630,
+        sendSwapResultIndex,
+        "0xF88E",
+        "\u4ea4\u6362\u7ed3\u679c\u5e27\u5931\u8d25");
   }
 
   private void sendRearrange(
