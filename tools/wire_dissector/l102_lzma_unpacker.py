@@ -265,7 +265,7 @@ def _drain_decompressor(
     pending = chunk
     while True:
         remaining = declared_raw_len - len(out)
-        step_limit = min(chunk_size, remaining + 1)
+        step_limit = min(chunk_size, remaining) if remaining > 0 else 1
         try:
             piece = decompressor.decompress(pending, max_length=step_limit)
         except lzma.LZMAError as exc:
@@ -287,19 +287,24 @@ def decompress_raw_lzma_stream(
     max_expansion_ratio: int = DEFAULT_MAX_EXPANSION_RATIO,
     chunk_size: int = STREAM_CHUNK_BYTES,
 ) -> bytes:
-    """使用 FORMAT_RAW 与 max_length 分块流式解压无头 Raw LZMA，防压缩炸弹。"""
+    """构造 13 字节 FORMAT_ALONE 定长头并分块流式解压无头 Raw LZMA，防压缩炸弹。"""
     _validate_lzma_limits(len(compressed), declared_raw_len, stream_offset, max_decompress_bytes, max_expansion_ratio)
-    decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[props.to_filter()])
+    decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+    alone_header = props.encode() + struct.pack("<Q", declared_raw_len)
     out = bytearray()
+    _drain_decompressor(decompressor, alone_header, out, declared_raw_len, chunk_size, stream_offset)
+    unread_bytes = 0
     for pos in range(0, len(compressed), chunk_size):
         chunk = compressed[pos : pos + chunk_size]
         _drain_decompressor(decompressor, chunk, out, declared_raw_len, chunk_size, stream_offset)
         if decompressor.eof:
+            unread_bytes = len(compressed) - (pos + len(chunk))
             break
-    if len(out) != declared_raw_len:
+    if not decompressor.eof or len(out) != declared_raw_len:
         raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, f"解压实际长度 {len(out)} 与声明 {declared_raw_len} 不一致")
-    if decompressor.unused_data:
-        raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, f"LZMA 末尾存在未消费尾字节 ({len(decompressor.unused_data)}B)")
+    trailing_unused = len(decompressor.unused_data) + unread_bytes
+    if trailing_unused > 0:
+        raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, f"LZMA 末尾存在未消费尾字节 ({trailing_unused}B)")
     return bytes(out)
 
 

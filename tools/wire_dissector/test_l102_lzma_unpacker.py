@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import lzma
 import struct
 import sys
@@ -261,7 +262,7 @@ class TestL102LzmaUnpacker(unittest.TestCase):
         self.assertEqual(res_ratio.errors[0].error_code, unpacker.ERR_LZMA_BOMB_LIMIT)
         self.assertEqual(res_ratio.errors[0].stream_offset, 32)
 
-        # 3) 虚报小 rawLen（绕过前检），靠流式 max_length 实时熔断
+        # 3) 虚报小 rawLen（绕过前检），FORMAT_ALONE 定长头在目标字节处精确停机并按损坏流拒绝
         body_lie = build_event_config_body(0x6C70, comp_bomb, 512, props.encode())
         res_lie = unpacker.unpack_stream(
             build_frame(unpacker.HASH_NETSTREAM, 0x6C70, body_lie),
@@ -269,7 +270,7 @@ class TestL102LzmaUnpacker(unittest.TestCase):
             base_offset=64,
         )
         self.assertEqual(len(res_lie.errors), 1)
-        self.assertEqual(res_lie.errors[0].error_code, unpacker.ERR_LZMA_BOMB_LIMIT)
+        self.assertEqual(res_lie.errors[0].error_code, unpacker.ERR_LZMA_CORRUPT)
         self.assertEqual(res_lie.errors[0].stream_offset, 64)
 
     def test_invalid_lzma_properties_blocked_before_decoder(self) -> None:
@@ -306,6 +307,53 @@ class TestL102LzmaUnpacker(unittest.TestCase):
         self.assertEqual(parsed.errors[0].stream_offset, 12)
         self.assertEqual(parsed.frames[1].opcode, 0x04CE)
         self.assertEqual(parsed.frames[1].body, b"\xDE\xAD")
+
+    def test_login_batch_frame10_0xaf4d_without_eopm_decodes_exact_length(self) -> None:
+        fixture_path = Path(__file__).resolve().parents[2] / "server-source/src/main/resources/login_batch.json"
+        frames = json.loads(fixture_path.read_text(encoding="utf-8"))
+        frame10 = frames[10]
+        self.assertEqual(frame10["op"], 0xAF4D)
+        res = unpacker.decode_lzma_payload(frame10["op"], bytes.fromhex(frame10["hex"]))
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertTrue(res.ok, f"expected ok=True, got error={res.error}")
+        self.assertEqual(len(res.raw_payload), 32768)
+        self.assertEqual(res.declared_raw_len, 32768)
+
+        # 同时核验 login_batch.json 中其余 LZMA 生产样本全部无损还原
+        for item in frames:
+            decoded = unpacker.decode_lzma_payload(item["op"], bytes.fromhex(item["hex"]))
+            if decoded is not None:
+                self.assertTrue(decoded.ok, f"op={item['opHex']} failed: {decoded.error}")
+                self.assertEqual(len(decoded.raw_payload), decoded.declared_raw_len)
+
+    def test_format_alone_eopm_and_boundary_errors(self) -> None:
+        props = unpacker.LOBBY_PREF_PROPS
+        raw = b"kritika-lzma-boundary-check-" * 64
+        comp_eopm = compress_raw_lzma(raw, props)
+
+        # 1) 带 EOPM 流在精确长度下兼容解压（含小分块）
+        self.assertEqual(
+            unpacker.decompress_raw_lzma_stream(comp_eopm, props, len(raw), chunk_size=32),
+            raw,
+        )
+
+        # 2) 声明长度偏小 / 偏大、截断流、末尾追加垃圾字节（单块与跨块）均返回 ERR_LZMA_CORRUPT
+        bad_cases = [
+            ("declared_too_small", comp_eopm, len(raw) - 1, 64),
+            ("declared_too_large", comp_eopm, len(raw) + 1, 64),
+            ("truncated_stream", comp_eopm[:-3], len(raw), 64),
+            ("trailing_garbage_same_chunk", comp_eopm + b"\x00\xFF", len(raw), 8192),
+            ("trailing_garbage_extra_chunk", comp_eopm + b"\xAA" * 40, len(raw), 16),
+        ]
+        for label, comp_bytes, decl_len, chunk_sz in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(unpacker.LzmaUnpackError) as ctx:
+                    unpacker.decompress_raw_lzma_stream(
+                        comp_bytes, props, decl_len, stream_offset=77, chunk_size=chunk_sz
+                    )
+                self.assertEqual(ctx.exception.frame_error.error_code, unpacker.ERR_LZMA_CORRUPT)
+                self.assertEqual(ctx.exception.frame_error.stream_offset, 77)
 
 
 if __name__ == "__main__":
