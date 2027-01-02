@@ -796,9 +796,7 @@ final class P12EntitlementCatalogGuard {
     boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
     if (charLimit > 0) {
       int bought = hasLog
-          ? readIntByOwnerAndKey(connection,
-              "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id = ? AND product_id = ? AND result = 'OK'",
-              characterId, offer.base().productId())
+          ? countPurchaseLog(connection, "character_id", characterId, offer.base().productId())
           : readIntByOwnerAndKey(connection,
               "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?",
               characterId, entitlementKey);
@@ -810,9 +808,8 @@ final class P12EntitlementCatalogGuard {
       if (!hasLog) {
         throw new BusinessRejectionException("Purchase log unavailable for account limit");
       }
-      int acctBought = readIntByOwnerAndKey(connection,
-          "SELECT COUNT(*) FROM cash_purchase_log WHERE account_id = ? AND product_id = ? AND result = 'OK'",
-          accountId, offer.base().productId());
+      int acctBought =
+          countPurchaseLog(connection, "account_id", accountId, offer.base().productId());
       if (acctBought >= offer.accountMaxQuantity()) {
         throw new BusinessRejectionException("Account purchase limit reached");
       }
@@ -822,7 +819,10 @@ final class P12EntitlementCatalogGuard {
   static int countPurchaseLog(
       Connection connection, String ownerColumn, long ownerId, String productId) throws SQLException {
     String sql =
-        "SELECT COUNT(*) FROM cash_purchase_log WHERE " + ownerColumn + " = ? AND product_id = ? AND result = 'OK'";
+        "SELECT COUNT(*) FROM cash_purchase_log WHERE "
+            + ownerColumn
+            + " = ? AND product_id = ? AND result = 'OK'"
+            + CashShopCatalogPolicy.unrefundedPurchaseLogPredicate(connection);
     return readIntByOwnerAndKey(connection, sql, ownerId, productId);
   }
 

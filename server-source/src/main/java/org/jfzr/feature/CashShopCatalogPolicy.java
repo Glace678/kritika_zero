@@ -119,7 +119,8 @@ final class CashShopCatalogPolicy {
     if (tsColumn == null) {
       return new CooldownResult(false, 0L, true);
     }
-    String rawLastAt = queryLatestPurchaseTimestamp(connection, tsColumn, accountId, characterId, productId);
+    String rawLastAt =
+        queryLatestPurchaseTimestamp(connection, tsColumn, cols, accountId, characterId, productId);
     if (rawLastAt == null) {
       return new CooldownResult(true, 0L, false);
     }
@@ -149,12 +150,36 @@ final class CashShopCatalogPolicy {
     return null;
   }
 
+  static String unrefundedPurchaseLogPredicate(Connection connection) throws SQLException {
+    return unrefundedPurchaseLogPredicate(loadTableColumns(connection, "cash_purchase_log"));
+  }
+
+  static String unrefundedPurchaseLogPredicate(Set<String> logCols) {
+    if (logCols == null || logCols.isEmpty()) {
+      return "";
+    }
+    StringBuilder predicate = new StringBuilder();
+    if (logCols.contains("refunded_at")) {
+      predicate.append(" AND (refunded_at IS NULL OR refunded_at <= 0)");
+    }
+    if (logCols.contains("refund_storage_id")) {
+      predicate.append(" AND (refund_storage_id IS NULL OR refund_storage_id <= 0)");
+    }
+    return predicate.toString();
+  }
+
   private static String queryLatestPurchaseTimestamp(
-      Connection connection, String tsColumn, long accountId, int characterId, String productId)
+      Connection connection,
+      String tsColumn,
+      Set<String> logCols,
+      long accountId,
+      int characterId,
+      String productId)
       throws SQLException {
     String sql =
         "SELECT " + tsColumn + " FROM cash_purchase_log"
             + " WHERE (character_id = ? OR account_id = ?) AND product_id = ? AND result = 'OK'"
+            + unrefundedPurchaseLogPredicate(logCols)
             + " ORDER BY " + tsColumn + " DESC, rowid DESC LIMIT 1";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
@@ -391,10 +416,15 @@ final class CashShopCatalogPolicy {
     if (roleLimit == 0 && accountLimit == 0) {
       return true;
     }
+    String unrefunded = unrefundedPurchaseLogPredicate(connection);
     String sql =
         "SELECT (SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=? AND product_id=?"
-            + " AND result='OK') AS role_count,(SELECT COUNT(*) FROM cash_purchase_log WHERE"
-            + " account_id=? AND product_id=? AND result='OK') AS account_count";
+            + " AND result='OK'"
+            + unrefunded
+            + ") AS role_count,(SELECT COUNT(*) FROM cash_purchase_log WHERE"
+            + " account_id=? AND product_id=? AND result='OK'"
+            + unrefunded
+            + ") AS account_count";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, characterId);
       statement.setString(2, productId);
