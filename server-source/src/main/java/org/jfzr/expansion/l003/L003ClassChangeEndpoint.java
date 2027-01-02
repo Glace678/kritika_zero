@@ -1,14 +1,17 @@
 // 【模块职责】承接 0x259A 与 0xA970 双 Opcode 转职券请求，校验后转发业务层并回发 0x2724/0x3768 确定性结果。
-// 【上游入口与下游输出】次日由 GameHandler 与 P12WaveRouter 挂载；下游调用 L003ClassChangeCodec 与 L003ClassChangeService。
-// 【线程模型与不变量】无会话可变缓存；任何解码失败、未挂载服务、未提交事务或异常必回非零错误码，绝不伪造 Result=0。
-// 【安全修改指南（供人类与轻量 AI 阅读）】修改错误码映射或分派逻辑后必须运行 L003ProtocolCodecTest。
+// 【上游入口与下游输出】次日由 GameHandler 以 ROUTE_NAME ("town.classChange") 挂载并通过函数式回调注入 AOI；下游调用 L003ClassChangeCodec 与 L003ClassChangeService。
+// 【线程模型与不变量】无会话可变缓存；任何解码失败、context==null、未挂载服务、未提交事务或异常必回非零错误码，绝不伪造 Result=0。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改错误码映射、路由名或分派逻辑后必须运行 L003ProtocolCodecTest 与 L003WiringContractTest。
 
 package org.jfzr.expansion.l003;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.aoi.SpatialAoiGrid;
+import org.jfzr.net.aoi.VillagePositionStream;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -26,12 +29,19 @@ import org.slf4j.LoggerFactory;
  * {@link L003ClassChangeService} explicitly returns a committed success result.
  */
 public final class L003ClassChangeEndpoint {
+  /** Authoritative route name aligned with {@code SceneOwnership} {@code town.} prefix (TOWN_ONLY). */
+  public static final String ROUTE_NAME = "town.classChange";
+
   private static final Logger log = LoggerFactory.getLogger(L003ClassChangeEndpoint.class);
 
   private static final AtomicReference<L003ClassChangeService> DEFAULT_SERVICE =
       new AtomicReference<>();
   private static final AtomicReference<L003ClassChangeCodec.WireSchemaVersion> DEFAULT_VERSION =
       new AtomicReference<>(L003ClassChangeCodec.WireSchemaVersion.V1_TAB_SLOT_TARGET_CLASS);
+  private static final AtomicReference<Supplier<SpatialAoiGrid.Scenes>> AOI_SUPPLIER =
+      new AtomicReference<>();
+  private static final AtomicReference<Supplier<VillagePositionStream>> VILLAGE_POSITIONS_SUPPLIER =
+      new AtomicReference<>();
 
   private final L003ClassChangeService service;
   private final L003ClassChangeCodec.WireSchemaVersion schemaVersion;
@@ -55,6 +65,35 @@ public final class L003ClassChangeEndpoint {
     DEFAULT_VERSION.set(Objects.requireNonNull(version, "version"));
   }
 
+  /**
+   * Binds read-only AOI and village-position suppliers from {@code org.jfzr.handler.GameHandler}
+   * without widening package-private {@code GameHandler.aoi} / {@code GameHandler.villagePositions}.
+   */
+  public static void bindAoiHooks(
+      Supplier<SpatialAoiGrid.Scenes> aoiSupplier,
+      Supplier<VillagePositionStream> villagePositionsSupplier) {
+    AOI_SUPPLIER.set(aoiSupplier);
+    VILLAGE_POSITIONS_SUPPLIER.set(villagePositionsSupplier);
+  }
+
+  public static Supplier<SpatialAoiGrid.Scenes> aoiSupplier() {
+    return AOI_SUPPLIER.get();
+  }
+
+  public static Supplier<VillagePositionStream> villagePositionsSupplier() {
+    return VILLAGE_POSITIONS_SUPPLIER.get();
+  }
+
+  public static SpatialAoiGrid.Scenes resolveAoi() {
+    Supplier<SpatialAoiGrid.Scenes> supplier = AOI_SUPPLIER.get();
+    return supplier == null ? null : supplier.get();
+  }
+
+  public static VillagePositionStream resolveVillagePositions() {
+    Supplier<VillagePositionStream> supplier = VILLAGE_POSITIONS_SUPPLIER.get();
+    return supplier == null ? null : supplier.get();
+  }
+
   public static boolean handles(int opcode) {
     return L003ClassChangeCodec.isSupportedRequestOpcode(opcode);
   }
@@ -70,11 +109,30 @@ public final class L003ClassChangeEndpoint {
         context, session, packet, reply -> sendReplySafely(context, session, reply));
   }
 
-  /** Static takeover entry point for {@code P12WaveRouter} before P12InventoryTransformService fallback. */
+  /**
+   * Legacy wave-router entry point.
+   *
+   * @deprecated Production takeover of {@code 0xA970} has migrated to
+   *     {@code P12WaveRouter.DIRECT_OWNED_OVERLAP} plus {@code GameHandler.buildRoutes()} under
+   *     {@link #ROUTE_NAME}. Always fails closed when {@code context == null} to prevent passing
+   *     a null {@link GameContext} into {@link L003ClassChangeService#execute}.
+   */
+  @Deprecated
   public static boolean tryHandleFromWaveRouter(
       GameContext context, Session session, Packet packet, Consumer<Packet> replySink) {
     if (packet == null || !handles(packet.opcode())) {
       return false;
+    }
+    if (context == null) {
+      log.warn(
+          "[L003] rejected wave-router class-change call with null GameContext op={}",
+          packet.opcodeHex());
+      if (replySink != null) {
+        replySink.accept(
+            L003ClassChangeCodec.encodeResultForRequest(
+                packet.opcode(), L003ClassChangeCodec.ERR_SERVICE_UNAVAILABLE));
+      }
+      return true;
     }
     L003ClassChangeEndpoint endpoint =
         new L003ClassChangeEndpoint(DEFAULT_SERVICE.get(), DEFAULT_VERSION.get());
