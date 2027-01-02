@@ -285,7 +285,7 @@ final class EnchantWireQueries {
         + (hasLimitGrade ? "COALESCE(i.UsableInfo_TargetLimitGrade,'')," : "'',")
         + (hasLimitItemLv ? "COALESCE(i.UsableInfo_TargetLimitItemLevel,'')," : "'',")
         + (hasLimitLv ? "COALESCE(i.UsableInfo_LimitLevel,'') " : "'' ")
-        + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
+        + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
         + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
   }
 

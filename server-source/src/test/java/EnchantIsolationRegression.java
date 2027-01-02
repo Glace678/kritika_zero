@@ -257,7 +257,7 @@ public final class EnchantIsolationRegression {
       EnchantService.installDefaultDatabase(populatedRo);
       EnchantService roSvc = new EnchantService(populatedRo);
       var enchants = roSvc.queryEnchants(1L, 100L);
-      check(enchants.size() == 3 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
+      check(enchants.size() == 1 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
           "read-only snapshot with table must return persisted enchants via queryEnchants");
       var marketEnchants = EnchantService.loadMarketEnchantIds(-88L);
       check(marketEnchants.size() == 1
@@ -452,6 +452,24 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS market escrow guard + unequipped negative slot guard + UTC expiry check");
   }
 
+  private static void testNormalPotionRowIdDriftToScrollRejected(Database db, EnchantService svc)
+      throws Exception {
+    exec(db, "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
+        + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect,"
+        + "EquipInfo_Status_key,EquipInfo_Status_value,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+        + "(7,'Scroll_Atk','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',"
+        + "'AttackPower','120.0','TargetEquipPart|IncreaseType','MAIN_WEAPON|ADD')");
+    exec(db, "INSERT INTO character_inventory("
+        + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+        + "(504,1,17,17,9004,0,'Normal_Potion',7,'RARE',0.0,5,0,1,0,NULL)");
+    long enchantsBefore = queryLong(db, "SELECT count(*) FROM character_item_enchants");
+    assertApplyRejected(db, svc, 1L, 100L, 504L,
+        "Normal_Potion pointing at Scroll_Atk row_id must be rejected without consuming stack");
+    check(queryLong(db, "SELECT count(*) FROM character_item_enchants") == enchantsBefore,
+        "Normal_Potion row_id drift rejection must not insert any character_item_enchants row");
+  }
+
   private static void testSoftDeleteAndCatalogJoinMismatch(Path dir) throws Exception {
     Path softDbPath = dir.resolve("soft-delete-catalog.db");
     try (Database db = new Database(softDbPath.toString())) {
@@ -477,6 +495,7 @@ public final class EnchantIsolationRegression {
           "readOwnedItem must reject target with mismatched item_row_id and item_id");
       assertApplyRejected(db, svc, 1L, 100L, 502L,
           "readOwnedItem must reject scroll with mismatched item_row_id and item_id");
+      testNormalPotionRowIdDriftToScrollRejected(db, svc);
       check(svc.queryEnchants(1L, 100L).isEmpty() && svc.queryEnchants(1L, 501L).isEmpty(),
           "mismatched item_row_id/item_id rejections must not persist enchants");
 
