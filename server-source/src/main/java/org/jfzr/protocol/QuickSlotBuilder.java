@@ -11,12 +11,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 public final class QuickSlotBuilder {
-  private static final int TAG_ENTRY = 1418910766;
   public static final String TYPE_SKILL = "SKILL";
   public static final String TYPE_ITEM = "ITEM";
-  private static final int OFF_SLOT = 0;
-  private static final int OFF_TAG = 4;
-  private static final int TAIL_LEN = 2;
 
   private QuickSlotBuilder() {}
 
