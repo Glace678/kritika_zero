@@ -296,6 +296,174 @@ class L102PcapReconstructorTests(unittest.TestCase):
         self.assertEqual(anom["stream_offset"], trunc_offset)
         self.assertEqual(anom["wire_len"], 10)
 
+    def _build_four_way_handshake_session(
+        self,
+        pkts: list[tuple[int, bytes]],
+        ts_start: int,
+        c_ip: str,
+        s_ip: str,
+        c_port: int,
+        s_port: int,
+        c_isn: int,
+        s_isn: int,
+        enc_key: int,
+        dec_key: int,
+        c2s_payload: bytes,
+    ) -> int:
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        c_frame = fix.build_wire_frame(16916, c2s_payload, cipher=c2s_enc)
+
+        def add(ts: int, src: str, dst: str, sp: int, dp: int, seq: int, ack: int, flags: int, data: bytes = b"") -> None:
+            pkts.append((ts, fix.wrap_link_layer(fix.build_ipv4_packet(src, dst, fix.build_tcp_segment(sp, dp, seq, ack, flags, data)))))
+
+        # 3-way handshake
+        add(ts_start, c_ip, s_ip, c_port, s_port, c_isn, 0, rec.TCP_SYN)
+        add(ts_start + 1, s_ip, c_ip, s_port, c_port, s_isn, (c_isn + 1) & 0xFFFFFFFF, rec.TCP_SYN | rec.TCP_ACK)
+        c_seq = (c_isn + 1) & 0xFFFFFFFF
+        s_seq = (s_isn + 1) & 0xFFFFFFFF
+        add(ts_start + 2, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_ACK)
+
+        # S2C WhoAreYou + C2S encrypted frame
+        add(ts_start + 5, s_ip, c_ip, s_port, c_port, s_seq, c_seq, rec.TCP_ACK, way)
+        s_seq = (s_seq + len(way)) & 0xFFFFFFFF
+        add(ts_start + 10, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_ACK, c_frame)
+        c_seq = (c_seq + len(c_frame)) & 0xFFFFFFFF
+
+        # Standard RFC 793 4-way teardown: C->S FIN|ACK, S->C ACK, S->C FIN|ACK, C->S final pure ACK
+        add(ts_start + 20, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_FIN | rec.TCP_ACK)
+        c_seq = (c_seq + 1) & 0xFFFFFFFF
+        add(ts_start + 21, s_ip, c_ip, s_port, c_port, s_seq, c_seq, rec.TCP_ACK)
+        add(ts_start + 22, s_ip, c_ip, s_port, c_port, s_seq, c_seq, rec.TCP_FIN | rec.TCP_ACK)
+        s_seq = (s_seq + 1) & 0xFFFFFFFF
+        add(ts_start + 23, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_ACK)
+        return ts_start + 30
+
+    def test_four_way_fin_trailing_ack_does_not_spawn_ghost_session(self) -> None:
+        c_ip, s_ip = "10.0.1.1", "10.0.1.2"
+        c_port, s_port = 55100, rec.PORT_GATEWAY
+        pkts: list[tuple[int, bytes]] = []
+        ts_next = self._build_four_way_handshake_session(
+            pkts, 1000, c_ip, s_ip, c_port, s_port,
+            c_isn=20000, s_isn=30000, enc_key=0x11112222, dec_key=0x33334444,
+            c2s_payload=b"SINGLE_SESSION_REQ",
+        )
+        # Late duplicate FIN and orphan RST after close must also not spawn ghost sessions
+        pkts.append((ts_next, fix.wrap_link_layer(fix.build_ipv4_packet(s_ip, c_ip, fix.build_tcp_segment(s_port, c_port, 30031, 20025, rec.TCP_FIN | rec.TCP_ACK)))))
+        pkts.append((ts_next + 1, fix.wrap_link_layer(fix.build_ipv4_packet(c_ip, s_ip, fix.build_tcp_segment(c_port, s_port, 20025, 30032, rec.TCP_RST)))))
+
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.sessions_total, 1)
+        self.assertEqual(stats.frames_decoded, 2)
+        self.assertEqual(stats.retransmits_dropped, 0)
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(bytes.fromhex(records[1]["payload_hex"]), b"SINGLE_SESSION_REQ")
+
+    def test_four_tuple_reuse_after_four_way_fin_lower_isn(self) -> None:
+        c_ip, s_ip = "10.0.2.1", "10.0.2.2"
+        c_port, s_port = 55200, rec.PORT_GATEWAY
+        pkts: list[tuple[int, bytes]] = []
+        ts_next = self._build_four_way_handshake_session(
+            pkts, 1000, c_ip, s_ip, c_port, s_port,
+            c_isn=500000, s_isn=600000, enc_key=0x10203040, dec_key=0x50607080,
+            c2s_payload=b"CONN1_HIGH_ISN",
+        )
+        self._build_four_way_handshake_session(
+            pkts, ts_next, c_ip, s_ip, c_port, s_port,
+            c_isn=1000, s_isn=2000, enc_key=0x90A0B0C0, dec_key=0xD0E0F001,
+            c2s_payload=b"CONN2_LOWER_ISN",
+        )
+
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.sessions_total, 2)
+        self.assertEqual(stats.frames_decoded, 4)
+        self.assertEqual(stats.retransmits_dropped, 0)
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 4)
+        sess1 = [r for r in records if r["session_id"].endswith("#1")]
+        sess2 = [r for r in records if r["session_id"].endswith("#2")]
+        self.assertEqual(len(sess1), 2)
+        self.assertEqual(len(sess2), 2)
+        self.assertEqual(bytes.fromhex(sess1[1]["payload_hex"]), b"CONN1_HIGH_ISN")
+        self.assertEqual(bytes.fromhex(sess2[1]["payload_hex"]), b"CONN2_LOWER_ISN")
+
+    def test_four_tuple_reuse_after_four_way_fin_higher_isn(self) -> None:
+        c_ip, s_ip = "10.0.3.1", "10.0.3.2"
+        c_port, s_port = 55300, rec.PORT_GATEWAY
+        pkts: list[tuple[int, bytes]] = []
+        ts_next = self._build_four_way_handshake_session(
+            pkts, 1000, c_ip, s_ip, c_port, s_port,
+            c_isn=1000, s_isn=2000, enc_key=0x12341234, dec_key=0x56785678,
+            c2s_payload=b"CONN1_LOW_ISN",
+        )
+        self._build_four_way_handshake_session(
+            pkts, ts_next, c_ip, s_ip, c_port, s_port,
+            c_isn=900000, s_isn=950000, enc_key=0xABCDABCD, dec_key=0xEFEFEFEF,
+            c2s_payload=b"CONN2_HIGHER_ISN",
+        )
+
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.sessions_total, 2)
+        self.assertEqual(stats.frames_decoded, 4)
+        self.assertEqual(stats.retransmits_dropped, 0)
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 4)
+        sess1 = [r for r in records if r["session_id"].endswith("#1")]
+        sess2 = [r for r in records if r["session_id"].endswith("#2")]
+        self.assertEqual(len(sess1), 2)
+        self.assertEqual(len(sess2), 2)
+        self.assertEqual(bytes.fromhex(sess1[1]["payload_hex"]), b"CONN1_LOW_ISN")
+        self.assertEqual(bytes.fromhex(sess2[1]["payload_hex"]), b"CONN2_HIGHER_ISN")
+
+    def test_syn_retransmit_does_not_split_session_and_fin_with_payload_preserved(self) -> None:
+        c_ip, s_ip = "10.0.4.1", "10.0.4.2"
+        c_port, s_port = 55400, rec.PORT_GATEWAY
+        enc_key, dec_key = 0x22334455, 0x66778899
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        c_frame = fix.build_wire_frame(16916, b"FIN_CARRYING_DATA", cipher=c2s_enc)
+
+        c_isn, s_isn = 10000, 20000
+        pkts: list[tuple[int, bytes]] = []
+
+        def add(ts: int, src: str, dst: str, sp: int, dp: int, seq: int, ack: int, flags: int, data: bytes = b"") -> None:
+            pkts.append((ts, fix.wrap_link_layer(fix.build_ipv4_packet(src, dst, fix.build_tcp_segment(sp, dp, seq, ack, flags, data)))))
+
+        # Initial SYN followed by duplicate SYN retransmission (same ISN)
+        add(100, c_ip, s_ip, c_port, s_port, c_isn, 0, rec.TCP_SYN)
+        add(101, c_ip, s_ip, c_port, s_port, c_isn, 0, rec.TCP_SYN)
+        add(102, s_ip, c_ip, s_port, c_port, s_isn, c_isn + 1, rec.TCP_SYN | rec.TCP_ACK)
+        c_seq, s_seq = c_isn + 1, s_isn + 1
+        add(103, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_ACK)
+        add(105, s_ip, c_ip, s_port, c_port, s_seq, c_seq, rec.TCP_ACK, way)
+        s_seq += len(way)
+        # FIN carrying final application payload
+        add(110, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_FIN | rec.TCP_ACK, c_frame)
+        c_seq += len(c_frame) + 1
+        add(111, s_ip, c_ip, s_port, c_port, s_seq, c_seq, rec.TCP_FIN | rec.TCP_ACK)
+        s_seq += 1
+        add(112, c_ip, s_ip, c_port, s_port, c_seq, s_seq, rec.TCP_ACK)
+
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.sessions_total, 1)
+        self.assertEqual(stats.retransmits_dropped, 1)
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(bytes.fromhex(records[1]["payload_hex"]), b"FIN_CARRYING_DATA")
+
     def test_heartbeat_additional_header_and_header_anomalies(self) -> None:
         enc_key, dec_key = rec.DEFAULT_SBOX_KEY, rec.DEFAULT_SBOX_KEY
         c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)

@@ -918,18 +918,24 @@ class StreamingPcapReconstructor:
         src_ep = (seg.src_ip, seg.src_port)
         dst_ep = (seg.dst_ip, seg.dst_port)
         key = self._canonical_key(src_ep, dst_ep)
-        is_new_syn = (seg.flags & TCP_SYN) != 0 and (seg.flags & TCP_ACK) == 0
+        has_syn = (seg.flags & TCP_SYN) != 0
+        is_new_syn = has_syn and (seg.flags & TCP_ACK) == 0
         is_rst = (seg.flags & TCP_RST) != 0
 
         session = self._sessions.get(key)
-        if session is not None and is_new_syn and session.has_data_or_syn:
+        if session is not None and is_new_syn:
             # New SYN on existing 4-tuple: split into a new session generation
+            # unless this is a retransmission of the active connection's initial SYN.
             hs = session.half_stream_for(src_ep)
-            if hs.next_seq is None or seq_diff((seg.seq + 1) & 0xFFFFFFFF, hs.next_seq) != 0:
+            syn_next = (seg.seq + 1) & 0xFFFFFFFF
+            is_syn_retransmit = hs.next_seq is not None and seq_diff(syn_next, hs.next_seq) == 0
+            if not is_syn_retransmit and (session.has_data_or_syn or hs.next_seq is not None):
                 self._close_session(key, "TRUNCATED_FRAME", output_fp)
                 session = None
 
         if session is None:
+            if not has_syn and not seg.payload:
+                return
             session = self._open_session(key, seg.ts_ms)
 
         session.last_activity_ms = seg.ts_ms
