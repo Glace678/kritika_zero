@@ -165,18 +165,19 @@ public final class ChaosTowerPlanFiles {
       throw new IllegalArgumentException("empty chaos tower plan");
     }
     if (characterId <= 0) {
-      return plan.floors().containsKey(requested) ? requested : -1;
+      return -1;
     }
     int minDifficulty = Collections.min(plan.floors().keySet());
     int maxDifficulty = Collections.max(plan.floors().keySet());
     int maxUnlocked = loadMaxUnlockedDifficulty(db, characterId, minDifficulty, maxDifficulty);
     int persisted = loadSelectedDifficulty(db, characterId);
     int resolved = requested;
-    if ((requested <= 0 || requested == 1)
-        && persisted > 0
-        && persisted <= maxUnlocked
-        && plan.floors().containsKey(persisted)) {
-      resolved = persisted;
+    if (requested <= 0 || requested == 1) {
+      if (persisted > 0 && persisted <= maxUnlocked && plan.floors().containsKey(persisted)) {
+        resolved = persisted;
+      } else if (minDifficulty <= maxUnlocked) {
+        resolved = minDifficulty;
+      }
     }
     if (!plan.floors().containsKey(resolved) || resolved > maxUnlocked) {
       return -1;
