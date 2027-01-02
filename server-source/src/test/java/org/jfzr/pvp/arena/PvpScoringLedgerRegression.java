@@ -152,6 +152,11 @@ public final class PvpScoringLedgerRegression {
     Map<String, Object> reviveEarly = dispatchDecoded(db, beta, PvpMatchService.OP_REVIVE);
     check(((Number) reviveEarly.get("Result")).intValue() == 1, "revive during cooldown rejected");
 
+    // Beta revives once cooldown elapses before taking damage/kill 2
+    var midRevive = PvpMatchService.requestRevive(
+        dao, 5102, "BetaRival", now - 1000L + PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS);
+    check(midRevive.revived(), "beta revived before kill 2");
+
     // Kill 2 recorded with timestamp > 5s ago so cooldown is elapsed -> revive succeeds
     var dmg2 = PvpMatchService.recordCombatDamage(dao, room, 5101, 5102, 9500L, now - 7000L);
     check(dmg2.accepted(), "damage 2 recorded");
@@ -166,7 +171,7 @@ public final class PvpScoringLedgerRegression {
     check(alphaRow.kills() == 2 && alphaRow.deaths() == 0 && alphaRow.currentStreak() == 2
         && alphaRow.maxStreak() == 2 && alphaRow.damageDealt() == 22000L && alphaRow.score() == 2,
         "alpha live ScoreBoard stats accurate: " + alphaRow);
-    check(betaRow.kills() == 0 && betaRow.deaths() == 2 && betaRow.dead() && betaRow.reviveCount() == 0,
+    check(betaRow.kills() == 0 && betaRow.deaths() == 2 && betaRow.dead() && betaRow.reviveCount() == 1,
         "beta live ScoreBoard stats accurate: " + betaRow);
 
     // Beta revives after cooldown elapsed
@@ -295,6 +300,82 @@ public final class PvpScoringLedgerRegression {
         "history loser_id must be real opponent 5302, not low-id spectator 100");
   }
 
+  private static void verifyDeadVictimRejectsKillAndDamageUntilRevive(
+      Database db, P12WaveStateDao dao) throws Exception {
+    var q1 = PvpMatchService.enqueue(dao, 5401, "AliveKiller", "RANKED_1V1");
+    var q2 = PvpMatchService.enqueue(dao, 5402, "DeadVictim", "RANKED_1V1");
+    check(!q1.matched() && q2.matched() && q2.roomSerial() > 0, "dead-victim ranked room created");
+    int room = q2.roomSerial();
+    long t0 = 1_700_000_000_000L;
+
+    var kill1 = PvpMatchService.recordCombatKill(dao, room, 5401, 5402, List.of(), t0);
+    check(kill1.accepted() && !kill1.settled() && kill1.redScore() == 1 && kill1.blueScore() == 0,
+        "initial kill on alive victim accepted");
+
+    // Repeated kills and damage within revive cooldown (5000ms) must be rejected
+    var dupKill1 = PvpMatchService.recordCombatKill(dao, room, 5401, 5402, List.of(), t0 + 100L);
+    var dupDmg1 = PvpMatchService.recordCombatDamage(dao, room, 5401, 5402, 5000L, t0 + 100L);
+    var dupKill2 = PvpMatchService.recordCombatKill(dao, room, 5401, 5402, List.of(), t0 + 200L);
+    var dupDmg2 = PvpMatchService.recordCombatDamage(dao, room, 5401, 5402, 7000L, t0 + 200L);
+    check(!dupKill1.accepted() && !dupKill2.accepted(), "kills on dead victim rejected");
+    check(!dupDmg1.accepted() && !dupDmg2.accepted(), "damage on dead victim rejected");
+
+    check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "room stays PLAYING after rejected dead-victim kills");
+    check(queryInt(db, "SELECT red_score FROM pvp_room WHERE room_serial=?", room) == 1
+        && queryInt(db, "SELECT blue_score FROM pvp_room WHERE room_serial=?", room) == 0,
+        "room score remains 1:0");
+    check(queryInt(db, "SELECT deaths FROM pvp_match_member_stats WHERE room_serial=? AND character_id=?",
+        room, 5402) == 1, "victim deaths remains 1");
+    check(queryLong(db, "SELECT last_death_ms FROM pvp_match_member_stats WHERE room_serial=? AND character_id=?",
+        room, 5402) == t0, "victim last_death_ms unchanged");
+    check(queryLong(db, "SELECT damage_dealt FROM pvp_match_member_stats WHERE room_serial=? AND character_id=?",
+        room, 5401) == 0L, "killer damage_dealt unchanged after rejected dead-victim hits");
+
+    // Once revive cooldown elapses and victim revives, damage and kills resume normally
+    var revive = PvpMatchService.requestRevive(
+        dao, 5402, "DeadVictim", t0 + PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS);
+    check(revive.revived(), "victim revived after cooldown elapsed");
+    var postDmg = PvpMatchService.recordCombatDamage(
+        dao, room, 5401, 5402, 3200L, t0 + PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS + 50L);
+    var postKill = PvpMatchService.recordCombatKill(
+        dao, room, 5401, 5402, List.of(), t0 + PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS + 100L);
+    check(postDmg.accepted() && postKill.accepted() && postKill.redScore() == 2,
+        "damage and kill accepted after victim revives");
+    check(queryLong(db, "SELECT damage_dealt FROM pvp_match_member_stats WHERE room_serial=? AND character_id=?",
+        room, 5401) == 3200L, "post-revive damage persisted");
+  }
+
+  private static void verifyDamageAccumulationSaturatesAtInt64Max(
+      Database db, P12WaveStateDao dao) throws Exception {
+    int room = PvpMatchService.createRoom(dao, 5501, "ClampAtk", "ClampRoom", "1V1", "Arena01", 2, 3, false);
+    check(room > 0 && PvpMatchService.joinRoom(dao, room, 5502, "ClampDef", 2), "clamp room ready");
+    dispatchRaw(db, makeSession(5502, "ClampDef"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start = dispatchDecoded(db, makeSession(5501, "ClampAtk"), PvpMatchService.OP_START_PVP);
+    check(((Number) start.get("Result")).intValue() == 0, "clamp room started");
+
+    long t0 = 1_700_000_100_000L;
+    var hit1 = PvpMatchService.recordCombatDamage(dao, room, 5501, 5502, Long.MAX_VALUE - 100L, t0);
+    var hit2 = PvpMatchService.recordCombatDamage(dao, room, 5501, 5502, 500L, t0 + 10L);
+    check(hit1.accepted() && hit2.accepted(), "large damage hits accepted");
+    check(queryLong(db, "SELECT damage_dealt FROM pvp_match_member_stats WHERE room_serial=? AND character_id=?",
+        room, 5501) == Long.MAX_VALUE, "damage_dealt saturated at Long.MAX_VALUE");
+    check("integer".equals(queryStr(db,
+        "SELECT typeof(damage_dealt) FROM pvp_match_member_stats WHERE room_serial=? AND character_id=?",
+        room, 5501)), "damage_dealt SQLite storage class remains integer");
+  }
+
+  private static long queryLong(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
   private static String queryStr(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -316,6 +397,8 @@ public final class PvpScoringLedgerRegression {
       verifyRankedMatchFullLifecycle(db, dao);
       verifyTeamSubstageWinAndMvpSelection(db, dao);
       verifySpectatorNotSelectedAsLoser(db, dao);
+      verifyDeadVictimRejectsKillAndDamageUntilRevive(db, dao);
+      verifyDamageAccumulationSaturatesAtInt64Max(db, dao);
       System.out.println("PASS: PvpScoringLedgerRegression (ledger, ScoreBoard, MVP, Revive, RankList, anti-cheat)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
