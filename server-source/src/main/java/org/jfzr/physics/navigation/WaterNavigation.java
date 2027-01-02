@@ -110,7 +110,7 @@ public final class WaterNavigation {
         }
         Search search = new Search(allowed, finish, policy, surfaces, budget);
         for (Triangle triangle : startTriangles) {
-            search.offer(search.createLabel(new State(triangle, start), 0.0, 0.0, null));
+            search.offer(search.createLabel(new State(triangle, start), 0.0, 0.0, null, false));
         }
         return search.run();
     }
@@ -124,14 +124,16 @@ public final class WaterNavigation {
         private final double wet;
         private final Label parent;
         private final long sequence;
+        private final boolean offEdge;
         private boolean dominated;
 
-        Label(State state, double time, double wet, Label parent, long sequence) {
+        Label(State state, double time, double wet, Label parent, long sequence, boolean offEdge) {
             this.state = state;
             this.time = time;
             this.wet = wet;
             this.parent = parent;
             this.sequence = sequence;
+            this.offEdge = offEdge;
         }
     }
 
@@ -220,7 +222,7 @@ public final class WaterNavigation {
         }
     }
 
-    private record Portal(Triangle neighbor, Point2 sample) {
+    private record Portal(Triangle neighbor, Point2 sample, boolean offEdge) {
     }
 
     private static final class Search {
@@ -247,8 +249,8 @@ public final class WaterNavigation {
                 .thenComparingLong(label -> label.sequence));
         }
 
-        Label createLabel(State state, double time, double wet, Label parent) {
-            return new Label(state, time, wet, parent, nextSequence++);
+        Label createLabel(State state, double time, double wet, Label parent, boolean offEdge) {
+            return new Label(state, time, wet, parent, nextSequence++, offEdge);
         }
 
         List<Route> run() {
@@ -260,7 +262,7 @@ public final class WaterNavigation {
                     continue;
                 }
                 if (current.state.triangle.contains(goal) && permitted(current, goal)) {
-                    completed.insert(transition(current, current.state.triangle, goal), budget.maxCompletedRoutes);
+                    completed.insert(transition(current, current.state.triangle, goal, false), budget.maxCompletedRoutes);
                 }
                 if (expansionStopped || expandedLabels >= budget.maxExpandedLabels || completedSaturated(current)) {
                     expansionStopped = true;
@@ -285,8 +287,10 @@ public final class WaterNavigation {
         private void visitNeighbors(Label current) {
             List<Portal> portals = portalCache.computeIfAbsent(current.state.triangle, this::buildPortals);
             for (Portal portal : portals) {
-                if (PathSafety.clearsWalls(mesh, current.state.position, portal.sample, policy.radius)) {
-                    offer(transition(current, portal.neighbor, portal.sample));
+                if (PathSafety.clearsWalls(mesh, current.state.position, portal.sample, policy.radius)
+                    && (!(portal.offEdge || current.offEdge)
+                        || PathSafety.segmentInDomain(mesh, current.state.position, portal.sample))) {
+                    offer(transition(current, portal.neighbor, portal.sample, portal.offEdge));
                 }
             }
         }
@@ -307,25 +311,36 @@ public final class WaterNavigation {
         }
 
         private static void appendPortalSamples(Triangle triangle, Edge edge, Triangle neighbor, List<Portal> out) {
-            Point2 midpoint = new Point2(edge.first().x() * 0.5 + edge.second().x() * 0.5,
-                edge.first().y() * 0.5 + edge.second().y() * 0.5);
-            for (Point2 sample : List.of(edge.first(), midpoint, edge.second())) {
-                // Rounded midpoint can leave the actual segment; reject rather than trust a tiny tolerance.
-                if (Planar.onSegment(sample, edge.first(), edge.second()) && triangle.contains(sample)) {
-                    out.add(new Portal(neighbor, sample));
+            Point2 first = edge.first();
+            Point2 second = edge.second();
+            Point2 midpoint = new Point2(first.x() * 0.5 + second.x() * 0.5,
+                first.y() * 0.5 + second.y() * 0.5);
+            if (Planar.onSegment(first, first, second) && triangle.contains(first)) {
+                out.add(new Portal(neighbor, first, false));
+            }
+            if (!midpoint.equals(first) && !midpoint.equals(second)) {
+                boolean onEdge = Planar.onSegment(midpoint, first, second) && triangle.contains(midpoint);
+                if (onEdge) {
+                    out.add(new Portal(neighbor, midpoint, false));
+                } else if (triangle.contains(midpoint) || neighbor.contains(midpoint)) {
+                    out.add(new Portal(neighbor, midpoint, true));
                 }
+            }
+            if (Planar.onSegment(second, first, second) && triangle.contains(second)) {
+                out.add(new Portal(neighbor, second, false));
             }
         }
 
         private boolean permitted(Label current, Point2 next) {
             return current.state.triangle.contains(next)
-                && PathSafety.clearsWalls(mesh, current.state.position, next, policy.radius);
+                && PathSafety.clearsWalls(mesh, current.state.position, next, policy.radius)
+                && (!current.offEdge || PathSafety.segmentInDomain(mesh, current.state.position, next));
         }
 
-        private Label transition(Label from, Triangle next, Point2 point) {
+        private Label transition(Label from, Triangle next, Point2 point, boolean offEdge) {
             double length = from.state.position.distance(point);
             if (length == 0.0) {
-                return createLabel(new State(next, point), from.time, from.wet, from);
+                return createLabel(new State(next, point), from.time, from.wet, from, offEdge);
             }
             Surface surface = surfaces.get(from.state.triangle);
             double time = from.time + length / surface.speed(policy.landSpeed);
@@ -336,7 +351,7 @@ public final class WaterNavigation {
             if (!Double.isFinite(time) || !Double.isFinite(wet)) {
                 throw new IllegalArgumentException("Route cost outside finite binary64 range");
             }
-            return createLabel(new State(next, point), time, wet, from);
+            return createLabel(new State(next, point), time, wet, from, offEdge);
         }
 
         void offer(Label candidate) {
