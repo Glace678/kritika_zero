@@ -418,7 +418,7 @@ public final class P12EventSessionService {
               .handleSchoolAttendance(stateDao, characterId, clientSession, packet, overrides);
           return;
         }
-        handleEvent(stateDao, characterId, opcode, packet, overrides);
+        handleEvent(stateDao, characterId, clientSession, opcode, packet, overrides);
         return;
       }
       // 两种 SimplePlayerInfo 均为单个 PlayerId 上报，非角色选择、授权或授奖命令。
@@ -443,6 +443,10 @@ public final class P12EventSessionService {
     if (opcode == OP_LOGOFF && clientSession != null) {
       clientSession.secondPasswordAuthenticated(false);
       clearSecurityKeyboardSeed(clientSession);
+      if (characterId > 0) {
+        P12OnTimeAndPeriodEventService.defaultInstance()
+            .onSessionDisconnect(stateDao, characterId, clientSession.id());
+      }
     }
     if (characterId <= 0) {
       return;
@@ -929,6 +933,7 @@ public final class P12EventSessionService {
   private static void handleEvent(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -938,8 +943,9 @@ public final class P12EventSessionService {
     if (handleEventGachaAndMinigames(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
+    String sessionToken = clientSession == null ? null : clientSession.id();
     if (P12OnTimeAndPeriodEventService.handleDefault(
-        stateDao, characterId, opcode, packet, overrides)) {
+        stateDao, characterId, opcode, packet, overrides, sessionToken)) {
       return;
     }
     throw new BusinessRejectionException(

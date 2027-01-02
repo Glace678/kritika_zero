@@ -22,8 +22,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -92,6 +98,19 @@ public final class P12LoopC11EventRegression {
       byte[] body) {
     Map<String, Object> overrides = new LinkedHashMap<>();
     boolean handled = service.handle(dao, actorId, opcode, new Packet(opcode, body), overrides);
+    check(handled, "opcode handled: 0x" + Integer.toHexString(opcode));
+    return overrides;
+  }
+
+  private static Map<String, Object> callWithSession(
+      P12OnTimeAndPeriodEventService service,
+      P12WaveStateDao dao,
+      int actorId,
+      int opcode,
+      byte[] body,
+      String sessionToken) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    boolean handled = service.handle(dao, actorId, opcode, new Packet(opcode, body), overrides, sessionToken);
     check(handled, "opcode handled: 0x" + Integer.toHexString(opcode));
     return overrides;
   }
@@ -311,22 +330,45 @@ public final class P12LoopC11EventRegression {
           wstrAndTierBody("EVT_PERIOD_1", 0)), "Result") == 1, "0x566E same CST business day rejected");
       check(queryGold(db, actorId) == 3250L, "duplicate claims did not change gold");
 
-      // 8. Cross 06:00 CST boundary -> reclaim succeeds on new business day.
+      // 8. Cross 06:00 CST boundary -> on-time requires fresh accumulation; pure period (min=0) succeeds directly.
       clock.setInstant(ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant());
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
-          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 0, "0x0AC7 next CST business day succeeds");
+          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 1, "0x0AC7 next CST business day zero-online rejected");
+      P12OnTimeAndPeriodEventService.OnTimeState stAfterRollover =
+          service.loadStateReadOnly(dao, actorId, "EVT_ONTIME_1");
+      check(stAfterRollover != null && stAfterRollover.accumulatedSeconds() == 0L,
+          "cross-day rollover reset accumulated_seconds to 0");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
+          wstrBody("EVT_ONTIME_1")), "Result") == 0, "Day 2 0x486D reactivated EVT_ONTIME_1");
+      clock.advanceSeconds(120);
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 0, "0x0AC7 next CST business day succeeds after 120s");
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
           wstrAndTierBody("EVT_PERIOD_1", 0)), "Result") == 0, "0x566E next CST business day succeeds");
       check(queryGold(db, actorId) == 5000L, "next business day gold increased");
       check(queryItemCount(db, actorId, "Event_OnTime_Box") == 5L, "next day Event_OnTime_Box == 5");
       check(queryItemCount(db, actorId, "Event_Period_Stone") == 6L, "next day Event_Period_Stone == 6");
 
-      // 9. 0x0ABE remove on-time, 0x58BC add effective, 0x920A remove effective & verify EventId.
+      // 9. 0x0ABE remove on-time, verify REMOVED blocks same-day and next-day claims, then 0x58BC/0x920A.
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_ONTIME_EVENT,
           wstrBody("EVT_ONTIME_1")), "Result") == 0, "0x0ABE removed EVT_ONTIME_1");
+      P12OnTimeAndPeriodEventService.OnTimeState stRemoved =
+          service.loadStateReadOnly(dao, actorId, "EVT_ONTIME_1");
+      check(stRemoved != null && "REMOVED".equals(stRemoved.status())
+          && stRemoved.accumulatedSeconds() == 0L && stRemoved.startedAtMs() == 0L,
+          "0x0ABE cleared accumulated_seconds and started_at_ms");
       Map<String, Object> queryAfterRemove =
           call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
       check(decodeWstrPayload(queryAfterRemove.get("RegistOnTimeEvent")).isEmpty(), "0x78AA empty after 0x0ABE");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED blocks same-day 0x0AC7");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED blocks same-day 0x566E");
+      clock.setInstant(ZonedDateTime.of(2026, 6, 3, 6, 0, 1, 0, CST).toInstant());
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED blocks next-day 0x0AC7");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED blocks next-day 0x566E");
 
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_EFFECTIVE_EVENT,
           wstrBody("EVT_EFFECTIVE_1")), "Result") == 0, "0x58BC added EVT_EFFECTIVE_1");
@@ -428,11 +470,216 @@ public final class P12LoopC11EventRegression {
     }
   }
 
+  private static void verifyOfflineLogoffDoesNotAccumulate(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-offline-logoff.db");
+    Instant day1 = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
+    MutableClock clock = new MutableClock(day1);
+    P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(clock);
+    int actorId = 8301;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 99);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EventConfigStore.configureWindow(dao, "EVT_OFFLINE", true,
+          day1.minusSeconds(60).toEpochMilli(), day1.plusSeconds(86400).toEpochMilli());
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_OFFLINE", 0, "Event_OnTime_Box", 1, 500L, 1800);
+
+      check(intVal(callWithSession(service, dao, actorId,
+          P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT, wstrBody("EVT_OFFLINE"), "S1"), "Result") == 0,
+          "offline test: S1 activated");
+      clock.advanceSeconds(600);
+      service.onSessionDisconnect(dao, actorId, "S1");
+      clock.advanceSeconds(1800);
+      check(intVal(callWithSession(service, dao, actorId,
+          P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_OFFLINE", 0), "S2"), "Result") == 1,
+          "offline test: 0x0AC7 rejected after logoff + 30m offline");
+      P12OnTimeAndPeriodEventService.OnTimeState st = service.loadStateReadOnly(dao, actorId, "EVT_OFFLINE");
+      check(st != null && "PAUSED".equals(st.status()) && st.accumulatedSeconds() == 600L,
+          "offline test: state PAUSED with accumulated_seconds == 600");
+      check(queryGold(db, actorId) == 1000L, "offline test: gold unchanged");
+      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 0L, "offline test: inventory unchanged");
+
+      // End-to-end OP_LOGOFF wiring via P12EventSessionService.handleWave5.
+      long wallNow = System.currentTimeMillis();
+      P12EventConfigStore.configureWindow(dao, "EVT_LOGOFF_WIRE", true,
+          wallNow - 60_000L, wallNow + 3_600_000L);
+      Session wireSess = new Session("sess-wire-logoff", null, null);
+      wireSess.characterId(actorId);
+      wireSess.account("LogoffTester");
+      Map<String, Object> actOut = new LinkedHashMap<>();
+      P12EventSessionService.handleWave5(dao, actorId, wireSess, "EventSystem",
+          new Packet(P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT, wstrBody("EVT_LOGOFF_WIRE")), actOut);
+      check(intVal(actOut, "Result") == 0, "handleWave5 0x486D activated EVT_LOGOFF_WIRE");
+      P12EventSessionService.handleWave5(dao, actorId, wireSess, "SessionSystem",
+          new Packet(P12EventSessionService.OP_LOGOFF, new byte[0]), new LinkedHashMap<>());
+      P12OnTimeAndPeriodEventService.OnTimeState wirePaused =
+          P12OnTimeAndPeriodEventService.defaultInstance().loadStateReadOnly(dao, actorId, "EVT_LOGOFF_WIRE");
+      check(wirePaused != null && "PAUSED".equals(wirePaused.status()) && wirePaused.startedAtMs() == 0L,
+          "handleWave5 OP_LOGOFF paused EVT_LOGOFF_WIRE");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyAbnormalDisconnectNewSessionDoesNotAccumulate(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-abnormal-disconnect.db");
+    Instant day1 = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
+    MutableClock clock = new MutableClock(day1);
+    P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(clock);
+    int actorId = 8302;
+    P12EventSessionService.clearHeartbeatStateForTest();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 99);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EventConfigStore.configureWindow(dao, "EVT_DROP", true,
+          day1.minusSeconds(60).toEpochMilli(), day1.plusSeconds(86400).toEpochMilli());
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_DROP", 0, "Event_OnTime_Box", 1, 500L, 1800);
+
+      check(intVal(callWithSession(service, dao, actorId,
+          P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT, wstrBody("EVT_DROP"), "S1"), "Result") == 0,
+          "drop test: S1 activated");
+      clock.advanceSeconds(1800);
+      check(intVal(callWithSession(service, dao, actorId,
+          P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_DROP", 0), "S2"), "Result") == 1,
+          "drop test: S2 0x0AC7 rejected without OP_LOGOFF");
+      check(queryGold(db, actorId) == 1000L, "drop test: gold unchanged");
+      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 0L, "drop test: inventory unchanged");
+    } finally {
+      P12EventSessionService.clearHeartbeatStateForTest();
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyWindowCloseToctouConcurrency(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-toctou-window.db");
+    Instant activeInstant = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
+    Instant expiredInstant = activeInstant.plusSeconds(120);
+    ThreadLocal<AtomicInteger> perThreadClockCalls = ThreadLocal.withInitial(AtomicInteger::new);
+    Clock toctouClock = new Clock() {
+      @Override
+      public ZoneId getZone() {
+        return CST;
+      }
+
+      @Override
+      public Clock withZone(ZoneId zone) {
+        return this;
+      }
+
+      @Override
+      public Instant instant() {
+        return perThreadClockCalls.get().getAndIncrement() == 0 ? activeInstant : expiredInstant;
+      }
+    };
+    P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(toctouClock);
+    int actorId = 8303;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 99);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EventConfigStore.configureWindow(dao, "EVT_TOCTOU", true,
+          activeInstant.minusSeconds(60).toEpochMilli(), activeInstant.plusSeconds(60).toEpochMilli());
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_TOCTOU", 0, "Event_Period_Stone", 1, 500L, 0);
+
+      int threads = 16;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      CountDownLatch startGate = new CountDownLatch(1);
+      List<Future<Integer>> futures = new ArrayList<>(threads);
+      int[] ops = {
+          P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
+          P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT
+      };
+      try {
+        for (int i = 0; i < threads; i++) {
+          final int op = ops[i % ops.length];
+          final String sess = "T" + i;
+          futures.add(pool.submit(() -> {
+            perThreadClockCalls.get().set(0);
+            startGate.await();
+            byte[] payload = op == P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT
+                ? wstrBody("EVT_TOCTOU") : wstrAndTierBody("EVT_TOCTOU", 0);
+            Map<String, Object> res = callWithSession(service, dao, actorId, op, payload, sess);
+            return intVal(res, "Result");
+          }));
+        }
+        startGate.countDown();
+        for (Future<Integer> future : futures) {
+          check(future.get() == 1, "TOCTOU concurrent call rejected with Result=1");
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+      check(queryCount(db, "SELECT COUNT(*) FROM p12_event_period_claim") == 0,
+          "TOCTOU concurrent test: 0 claim rows inserted");
+      check(queryGold(db, actorId) == 1000L, "TOCTOU concurrent test: gold unchanged");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyLegacySchemaMigrationAndCrossDayReset(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-legacy-migration.db");
+    Instant day1 = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
+    Instant day2 = ZonedDateTime.of(2026, 6, 2, 6, 1, 0, 0, CST).toInstant();
+    MutableClock clock = new MutableClock(day2);
+    P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(clock);
+    int actorId = 8304;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 99);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p12_event_ontime_state ("
+                + "character_id INTEGER NOT NULL, event_key TEXT NOT NULL, "
+                + "event_kind TEXT NOT NULL DEFAULT 'ONTIME', status TEXT NOT NULL DEFAULT 'ACTIVE', "
+                + "started_at_ms INTEGER NOT NULL DEFAULT 0, accumulated_seconds INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, event_key))");
+        st.execute(
+            "INSERT INTO p12_event_ontime_state "
+                + "(character_id, event_key, event_kind, status, started_at_ms, accumulated_seconds, updated_at) "
+                + "VALUES (" + actorId + ", 'EVT_LEGACY', 'ONTIME', 'ACTIVE', "
+                + day1.toEpochMilli() + ", 1800, " + day1.toEpochMilli() + ")");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EventConfigStore.configureWindow(dao, "EVT_LEGACY", true,
+          day1.minusSeconds(60).toEpochMilli(), day2.plusSeconds(86400).toEpochMilli());
+
+      // Read-only 0x78AA before migration must filter yesterday's ACTIVE row without failing.
+      Map<String, Object> roQuery =
+          call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
+      check(decodeWstrPayload(roQuery.get("RegistOnTimeEvent")).isEmpty(),
+          "legacy pre-migration 0x78AA filters yesterday's ACTIVE row");
+
+      P12OnTimeAndPeriodEventService.ensureSchema(dao);
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_LEGACY", 0, "Event_OnTime_Box", 1, 500L, 1800);
+      try (Connection conn = db.open()) {
+        check(TradeModels.columnExists(conn, "p12_event_ontime_state", "business_day_cst"),
+            "legacy migration added business_day_cst column");
+        check(TradeModels.columnExists(conn, "p12_event_ontime_state", "session_token"),
+            "legacy migration added session_token column");
+      }
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_LEGACY", 0)), "Result") == 1,
+          "legacy migration Day 2 zero-online 0x0AC7 rejected");
+      P12OnTimeAndPeriodEventService.OnTimeState st = service.loadStateReadOnly(dao, actorId, "EVT_LEGACY");
+      check(st != null && st.accumulatedSeconds() == 0L,
+          "legacy migration Day 2 reset accumulated_seconds to 0");
+      check(queryGold(db, actorId) == 1000L, "legacy migration: gold unchanged");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-c11-regression-");
     try {
       verifyFullLifecycleAndBusinessDayDedup(tempDir);
       verifyWaveRouterWireRoundTripAndRollback(tempDir);
+      verifyOfflineLogoffDoesNotAccumulate(tempDir);
+      verifyAbnormalDisconnectNewSessionDoesNotAccumulate(tempDir);
+      verifyWindowCloseToctouConcurrency(tempDir);
+      verifyLegacySchemaMigrationAndCrossDayReset(tempDir);
       System.out.println("{\"p12LoopC11EventAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(tempDir);
