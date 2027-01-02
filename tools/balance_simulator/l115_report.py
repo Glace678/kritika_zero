@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
 def _heat_badge(z_score: float) -> str:
@@ -55,31 +55,63 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             f"| {lv_sum['toughness_break_max_min_ratio']:.3f}x "
             f"| {len(lv_sum['outlier_classes'])} |"
         )
-    lines.extend(_render_lv70_heatmap(report["classes"]))
+    focus_lv = _resolve_focus_level(meta, report["classes"])
+    if focus_lv is not None:
+        lines.extend(_render_level_heatmap(report["classes"], focus_lv))
     lines.extend(_render_marginal_curves(report["marginal_curves"]))
     lines.extend(_render_anomaly_section(anomaly))
     return "\n".join(lines) + "\n"
 
 
-def _render_lv70_heatmap(classes: Sequence[Mapping[str, Any]]) -> List[str]:
+def _resolve_focus_level(
+    meta: Mapping[str, Any],
+    classes: Sequence[Mapping[str, Any]],
+) -> Optional[str]:
+    if not classes:
+        return None
+    first_levels = classes[0].get("levels")
+    if not first_levels:
+        return None
+    meta_levels = meta.get("levels") or ()
+    candidates = [str(lv) for lv in meta_levels if str(lv) in first_levels]
+    if not candidates:
+        candidates = [str(k) for k in first_levels.keys()]
+    if "70" in candidates:
+        return "70"
+    return max(candidates, key=lambda k: int(k) if k.isdigit() else -1)
+
+
+def _render_level_heatmap(
+    classes: Sequence[Mapping[str, Any]],
+    focus_level: str = "70",
+) -> List[str]:
+    if not classes:
+        return []
     lines = [
         "",
-        "## Lv.70 全 32 职业对阵热力矩阵（按 60s 持续 DPS 降序）",
+        f"## Lv.{focus_level} 全 32 职业对阵热力矩阵（按 60s 持续 DPS 降序）",
         "",
         "| 排名 | 职业分支 | 中文名 | 根职业系 | 5s 峰值 DPS | 60s 持续 DPS | 破霸体/s | 破韧次数 | Z-score | 热力标注 |",
         "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
-    ranked = sorted(classes, key=lambda c: c["levels"]["70"]["sustained_60s_dps"], reverse=True)
+    ranked = sorted(
+        classes,
+        key=lambda c: c["levels"][focus_level]["sustained_60s_dps"],
+        reverse=True,
+    )
     for idx, item in enumerate(ranked, start=1):
-        lv70 = item["levels"]["70"]
-        z_val = float(lv70["sustained_dps_z_score"])
+        lv_stats = item["levels"][focus_level]
+        z_val = float(lv_stats["sustained_dps_z_score"])
         lines.append(
             f"| {idx} | `{item['class_id']}` | {item['display_name_zh']} | `{item['root_class']}` "
-            f"| {_fmt_num(lv70['burst_5s_dps'])} | {_fmt_num(lv70['sustained_60s_dps'])} "
-            f"| {_fmt_num(lv70['toughness_break_per_sec'])} | {lv70['boss_break_count']} "
+            f"| {_fmt_num(lv_stats['burst_5s_dps'])} | {_fmt_num(lv_stats['sustained_60s_dps'])} "
+            f"| {_fmt_num(lv_stats['toughness_break_per_sec'])} | {lv_stats['boss_break_count']} "
             f"| {z_val:+.2f} | {_heat_badge(z_val)} |"
         )
     return lines
+
+
+_render_lv70_heatmap = _render_level_heatmap
 
 
 def _render_marginal_curves(curves: Mapping[str, Any]) -> List[str]:

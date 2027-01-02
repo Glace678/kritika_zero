@@ -21,7 +21,8 @@ if str(SIM_DIR) not in sys.path:
     sys.path.insert(0, str(SIM_DIR))
 
 from l115_anomaly_detector import ANOMALY_KINDS, run_injection_self_test  # noqa: E402
-from l115_class_dps_matrix import DEFAULT_BASELINE, execute_simulator  # noqa: E402
+from l115_class_dps_matrix import DEFAULT_BASELINE, execute_simulator, main  # noqa: E402
+from l115_report import render_markdown_report  # noqa: E402
 from l115_formulas import (  # noqa: E402
     Actor,
     Attack,
@@ -180,6 +181,51 @@ class TestL115ClassDpsMatrix(unittest.TestCase):
             doom = next(c for c in report["classes"] if c["class_id"] == "DOOMBLADE")
             self.assertEqual(doom["levels"]["70"]["skill_source"], "xml")
             self.assertGreater(doom["levels"]["70"]["sustained_60s_dps"], 0.0)
+
+    def test_non_lv70_levels_export_and_cli_heatmap_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "api_out"
+            report = execute_simulator(output_dir=out_dir, levels=(30, 50))
+            self.assertEqual(report["metadata"]["levels"], [30, 50])
+            json_path = out_dir / "l115_class_dps_matrix.json"
+            md_path = out_dir / "l115_class_dps_matrix.md"
+            self.assertTrue(json_path.is_file())
+            self.assertTrue(md_path.is_file())
+            parsed = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(parsed["summary"]["by_level"].keys()), {"30", "50"})
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("## Lv.50 全 32 职业对阵热力矩阵（按 60s 持续 DPS 降序）", md_text)
+            self.assertNotIn("## Lv.70 全 32 职业对阵热力矩阵", md_text)
+
+            cli_dir = Path(tmp) / "cli_out"
+            exit_code = main(["--levels", "30,50", "--output-dir", str(cli_dir)])
+            self.assertEqual(exit_code, 0)
+            self.assertTrue((cli_dir / "l115_class_dps_matrix.json").is_file())
+            cli_md = (cli_dir / "l115_class_dps_matrix.md").read_text(encoding="utf-8")
+            self.assertIn("Lv.50 全 32 职业对阵热力矩阵", cli_md)
+
+    def test_heatmap_level_selection_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            single_dir = Path(tmp) / "single"
+            execute_simulator(output_dir=single_dir, levels=(30,))
+            single_md = (single_dir / "l115_class_dps_matrix.md").read_text(encoding="utf-8")
+            self.assertIn("## Lv.30 全 32 职业对阵热力矩阵（按 60s 持续 DPS 降序）", single_md)
+
+            unordered_dir = Path(tmp) / "unordered"
+            execute_simulator(output_dir=unordered_dir, levels=(50, 30))
+            unordered_md = (unordered_dir / "l115_class_dps_matrix.md").read_text(encoding="utf-8")
+            self.assertIn("## Lv.50 全 32 职业对阵热力矩阵（按 60s 持续 DPS 降序）", unordered_md)
+
+        base_report = execute_simulator(output_dir=None, levels=(30,))
+        empty_levels_report = dict(base_report)
+        empty_levels_report["metadata"] = dict(base_report["metadata"], levels=[])
+        empty_levels_report["classes"] = [dict(c, levels={}) for c in base_report["classes"]]
+        empty_levels_md = render_markdown_report(empty_levels_report)
+        self.assertNotIn("全 32 职业对阵热力矩阵", empty_levels_md)
+
+        empty_classes_report = dict(base_report, classes=[])
+        empty_classes_md = render_markdown_report(empty_classes_report)
+        self.assertNotIn("全 32 职业对阵热力矩阵", empty_classes_md)
 
 
 if __name__ == "__main__":
