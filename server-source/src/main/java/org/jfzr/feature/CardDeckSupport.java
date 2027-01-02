@@ -328,7 +328,7 @@ public final class CardDeckSupport {
         "SELECT s.slot_index, s.card_id, c.count, c.level, c.win_count, c.draw_count, c.lose_count"
             + " FROM p9_card_deck_slot s JOIN account_login_card c"
             + " ON c.account_id=s.account_id AND c.card_id=s.card_id"
-            + " WHERE s.account_id=? ORDER BY s.slot_index";
+            + " WHERE s.account_id=? AND c.count>0 ORDER BY s.slot_index";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, accountId);
       try (ResultSet rs = ps.executeQuery()) {
