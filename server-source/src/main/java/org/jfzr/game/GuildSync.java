@@ -51,6 +51,41 @@ public final class GuildSync {
     return new GuildDao(gameContext.database()).dynamic(dynamicId);
   }
 
+  public static Map<String, Object> publicData(GuildDao.PublicSummary summary) {
+    if (summary == null) {
+      return m(
+          "OidGuild",
+          0L,
+          "GuildId",
+          "",
+          "Promotion",
+          "",
+          "GuildMasterId",
+          "",
+          "NumberOfGuildMember",
+          0L,
+          "MaxNumberOfGuildMember",
+          0L,
+          "Level",
+          0L);
+    }
+    return m(
+        "OidGuild",
+        summary.oid(),
+        "GuildId",
+        java.util.Objects.toString(summary.id(), ""),
+        "Promotion",
+        java.util.Objects.toString(summary.promotion(), ""),
+        "GuildMasterId",
+        java.util.Objects.toString(summary.masterName(), ""),
+        "NumberOfGuildMember",
+        (long) Math.max(0, summary.memberCount()),
+        "MaxNumberOfGuildMember",
+        (long) Math.max(0, summary.capacity()),
+        "Level",
+        (long) Math.max(0, summary.level()));
+  }
+
   public static Map<String, Object> publicData(GameContext gameContext, GuildDao.Guild inputGuild) {
     if (inputGuild == null) {
       return m(
