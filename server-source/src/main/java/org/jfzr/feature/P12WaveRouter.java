@@ -201,9 +201,13 @@ public final class P12WaveRouter {
             pendingReplies::add,
             postSync,
             opponentPush);
-    postSync.flush(context, clientSession);
-    for (Packet reply : pendingReplies) {
-      context.sendPacket(clientSession, reply);
+    if (!clientSession.isRevoked()
+        && context.sessions() != null
+        && context.sessions().isActiveAccountOwner(clientSession)) {
+      postSync.flush(context, clientSession);
+      for (Packet reply : pendingReplies) {
+        context.sendPacket(clientSession, reply);
+      }
     }
     AutoBattleRooms.OpponentEndPush push = opponentPush.get();
     if (push != null) {
@@ -346,7 +350,11 @@ public final class P12WaveRouter {
       return null;
     }
     for (Session candidate : context.sessions().all()) {
-      if (candidate == null || candidate == requesterSession || candidate.isRevoked()) {
+      if (candidate == null
+          || candidate == requesterSession
+          || candidate.isRevoked()
+          || !context.sessions().isActiveAccountOwner(candidate)
+          || !isGateHealthy(candidate)) {
         continue;
       }
       Channel ch = candidate.channel();
@@ -355,6 +363,11 @@ public final class P12WaveRouter {
       }
     }
     return null;
+  }
+
+  private static boolean isGateHealthy(Session session) {
+    var gate = session.gate();
+    return gate == null || (!gate.isOpen() && !gate.expired() && !gate.overflowed());
   }
   private static final String[] TOWN_PUSH_KEYS = {
     P12TownParcelSupportService.SUMMON_NPC_PUSH_KEY,
