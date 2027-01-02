@@ -173,7 +173,7 @@ L003SkillMigrationEngine.Result result = migrationEngine.migrate(request);
 3. **删除旧技能前** 读取 `last_id = COALESCE(character_skill_reset_mark.last_id, 0)`：
    - 汇总 `character_skill_spending (id > last_id)` 的 `SUM(sp_cost)` 写回 `character_progression.skill_points`。
    - 联表 `Skill` 按 `(new_level - old_level) * SkillDetailInfo_AwakeningPointToLearn` 汇总 `refundAp`，若 `> 0` 调用公开方法 `AwakeningProgressionDao.addAwakeningPoints(conn, cid, refundAp)`。
-4. 剥离非 `RoleSkill_%` 旧技能行，同步清理 `character_skill`、`character_protocol_skill`、`character_skill_event`，并清理 `character_item_quick_slot` 中与新职业默认快捷栏冲突或背包已不存在的失效条目。
+4. 剥离非 `RoleSkill_%` 旧技能行，同步清理 `character_skill`、`character_protocol_skill`、`character_skill_event`；在同一 `WriteTxn` 内按 `sqlite_schema` 表存在性安全全量删除该角色的 `character_skill_cooldown`（含共享/通用技能，无 `RoleSkill_%` 豁免）与 `character_combat_mp` 持久化快照（缺表时静默跳过且不触发建表 DDL）；并清理 `character_item_quick_slot` 中与新职业默认快捷栏冲突或背包已不存在的失效条目。
 5. 执行 CAS `UPDATE game_character SET class_id=?, updated_at=? WHERE id=? AND class_id=?`（断言影响行数 == 1），并向 `character_class_change` 插入唯一 `l003:voucher:<uid>`，借既有 `skill_reset_on_promotion` 触发器原子推进 `character_skill_reset_mark.last_id`（并读回校验水位线已推进）。
 6. 写入新职业默认/初始技能（合并 `promotion_default_skill`、`ClassInfo.InitialSkills`、`ClassInfo.DefaultSkills` 与 `promotion_default_quick_slot`），调用 `SkillGrowthDao.synchronize(conn, cid)` 与 `SkillInstanceDao.value(conn, cid, skillId, level)` 补齐免费自动成长被动与协议 OID/事件。
 7. 提交事务；任一步骤抛出异常均由 `WriteTxn.close()` 自动整笔回滚。
@@ -341,6 +341,6 @@ L003PostCommitSync.SyncResult sync =
 ```
 
 ### 执行顺序不变量
-1. **战斗态清零**：清理 `StageCombatState`（`blessings.clear()`、`casts.reset()`、`skillCooldownReadyMs.clear()`、`modifiers.clear()`）、`BuffTickScheduler.detachAll(playerSerial, true, nowMs)` 及自有 `FloorEffect`、`Phase8GameplayRouter.clearAwakeningState(cid)`、`SpecialAttackStateService.resetActiveSession(...)`。
+1. **战斗态清零**：清理 `StageCombatState`（`blessings.clear()`、`casts.reset()`、`skillCooldownReadyMs.clear()`、`modifiers.clear()`）；无论 `clientSession.stageRoom()` 是否为 `null`，均无条件执行 `clientSession.combatPlayerMp(-1.0)` 重置为未初始化哨兵（留待后续 `SkillCast.openCastWindow` 首次施法时按新职业权威 `MaxMp` 延迟水合满蓝）；在 `buffScheduler != null && playerSerial > 0` 时严格按 `buffScheduler.detachAll(playerSerial, true, nowMs)` → `clearOwnerFloors(buffScheduler, playerSerial, nowMs)` → `buffScheduler.removeActor(playerSerial)` 顺序执行（先下发 Buff 移除包并统计移除数与地面效果清理数，再清除 `actorHps` 旧职业血量上限快照，禁止将 `removeActor` 前置）；最后调用 `Phase8GameplayRouter.clearAwakeningState(cid)` 与 `SpecialAttackStateService.resetActiveSession(...)`。
 2. **本机职业/技能/快捷栏/扣券/换装与面板重推**：`ActorClassCodec.promotedClass` → `0x2465`（职业与 SP）→ `0xFE35`/`0x1AA5` → `0x187B` → `0xED8C` → `WearSync.publish`（若卸装）→ 强制 `equipmentSnapshot(ctx.equipment().snapshot(cid))` → `actorStatusPublishedRevision(null)` → `ActorEquipmentStatusSync.publish(ctx, clientSession)`（发送 `0x221A`）。
 3. **城镇 AOI 广播**：通过 `SpatialAoiGrid.Scenes.candidates(clientSession, ctx.sessions())` 筛选同村同分线可见活跃会话，对每个 `peer` 在独立 `try/catch` 中顺序发送 `0xF7C0` 销毁帧 → 新职业/新装备实体重建帧（`RoleBusinessFrames.otherPlayer`，实际协议号 `0x5EEB`，与 `TownServiceRouter` 原生城镇入场广播一致）→ `0x0F20` 位置帧，并调用 `VillagePositionStream.introduced(...)` 更新位置流订阅；单个异常断线 `peer` 失败不阻断其他 `peer` 或主玩家。
