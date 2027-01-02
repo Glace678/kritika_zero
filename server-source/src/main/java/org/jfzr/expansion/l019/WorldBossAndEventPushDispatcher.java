@@ -30,7 +30,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -75,11 +74,14 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   private final Function<Instant, Optional<WorldBossService.BossInstance>> worldBossProvider;
   private final Supplier<List<Map<String, Object>>> eventNoticeProvider;
 
-  private final AtomicBoolean started = new AtomicBoolean(false);
-  private final AtomicBoolean closed = new AtomicBoolean(false);
+  private final Object lifecycleLock = new Object();
   private final Map<Long, Long> lastGuildBossSpawnedAt = new ConcurrentHashMap<>();
   private final Object pollLock = new Object();
 
+  private boolean started;
+  private volatile boolean closed;
+  private volatile boolean guildBossBaselinePrimed;
+  private volatile boolean suppressNextGuildBossPush;
   private volatile ScheduledExecutorService scheduler;
   private volatile String lastWorldBossFingerprint;
   private volatile String lastEventNoticeDigest;
@@ -128,29 +130,72 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   }
 
   public void start() {
-    if (closed.get() || !started.compareAndSet(false, true)) {
-      return;
+    synchronized (lifecycleLock) {
+      if (closed || started) {
+        return;
+      }
+      started = true;
+      if (!guildBossBaselinePrimed) {
+        suppressNextGuildBossPush = true;
+      }
+      ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "l019-boss-event-push");
+        thread.setDaemon(true);
+        return thread;
+      });
+      this.scheduler = exec;
+      try {
+        exec.scheduleWithFixedDelay(this::safeScheduledPoll, 0L, pollIntervalMillis, TimeUnit.MILLISECONDS);
+      } catch (RuntimeException ex) {
+        this.scheduler = null;
+        started = false;
+        exec.shutdownNow();
+        throw ex;
+      }
     }
-    ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(runnable -> {
-      Thread thread = new Thread(runnable, "l019-boss-event-push");
-      thread.setDaemon(true);
-      return thread;
-    });
-    this.scheduler = exec;
-    exec.scheduleWithFixedDelay(this::safeScheduledPoll, 0L, pollIntervalMillis, TimeUnit.MILLISECONDS);
   }
 
   @Override
   public void close() {
-    if (!closed.compareAndSet(false, true)) {
-      return;
-    }
-    ScheduledExecutorService exec = this.scheduler;
-    if (exec != null) {
-      exec.shutdownNow();
+    ScheduledExecutorService exec;
+    synchronized (lifecycleLock) {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      exec = this.scheduler;
       this.scheduler = null;
     }
+    if (exec != null) {
+      exec.shutdownNow();
+    }
     detachRaidEventListener();
+  }
+
+  /** 冷启动预热当前活跃公会 Boss 的 spawned_at 基线，避免重启后重复推送历史 0xF6CC。 */
+  public boolean warmUpGuildBossBaseline() {
+    synchronized (pollLock) {
+      if (database == null) {
+        guildBossBaselinePrimed = true;
+        suppressNextGuildBossPush = false;
+        return true;
+      }
+      Optional<Map<Long, Long>> queried = queryActiveGuildBossSpawnsFromDb();
+      if (queried.isEmpty()) {
+        return false;
+      }
+      Map<Long, Long> activeSpawns = queried.get();
+      lastGuildBossSpawnedAt.keySet().retainAll(activeSpawns.keySet());
+      lastGuildBossSpawnedAt.putAll(activeSpawns);
+      guildBossBaselinePrimed = true;
+      suppressNextGuildBossPush = false;
+      return true;
+    }
+  }
+
+  /** 返回当前缓存追踪的活跃公会 Boss 数量（只读观测）。 */
+  public int trackedGuildBossCount() {
+    return lastGuildBossSpawnedAt.size();
   }
 
   public void attachRaidEventListener() {
@@ -240,6 +285,9 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
   }
 
   private void safeScheduledPoll() {
+    if (closed) {
+      return;
+    }
     try {
       pollAndDispatch(clock.instant());
     } catch (RuntimeException ex) {
@@ -270,7 +318,7 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if ("KILLED".equals(effective) || "EXPIRED".equals(effective)) {
       return effective;
     }
-    if (!"ACTIVE".equals(effective)) {
+    if (!"ACTIVE".equals(effective) && !"SCHEDULED".equals(effective)) {
       return null;
     }
     long nowSec = now.getEpochSecond();
@@ -307,7 +355,20 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if (database == null) {
       return;
     }
-    for (Map.Entry<Long, Long> entry : queryActiveGuildBossSpawnsFromDb().entrySet()) {
+    Optional<Map<Long, Long>> queried = queryActiveGuildBossSpawnsFromDb();
+    if (queried.isEmpty()) {
+      return;
+    }
+    Map<Long, Long> activeSpawns = queried.get();
+    lastGuildBossSpawnedAt.keySet().retainAll(activeSpawns.keySet());
+    if (suppressNextGuildBossPush) {
+      lastGuildBossSpawnedAt.putAll(activeSpawns);
+      suppressNextGuildBossPush = false;
+      guildBossBaselinePrimed = true;
+      return;
+    }
+    guildBossBaselinePrimed = true;
+    for (Map.Entry<Long, Long> entry : activeSpawns.entrySet()) {
       Long previous = lastGuildBossSpawnedAt.put(entry.getKey(), entry.getValue());
       if (previous == null || !previous.equals(entry.getValue())) {
         pushGuildBossSummoned(entry.getKey());
@@ -463,14 +524,14 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     return new LoginConfigurationDao(database).businessRows(EVENT_NOTICE_MESSAGE_INDEX);
   }
 
-  private Map<Long, Long> queryActiveGuildBossSpawnsFromDb() {
+  private Optional<Map<Long, Long>> queryActiveGuildBossSpawnsFromDb() {
     String sql = "SELECT guild_id, spawned_at FROM guild_boss_spawn"
         + " WHERE state='ACTIVE' AND boss_remaining_hp > 0 AND spawned_at > 0";
     try (Connection conn = database.open()) {
-      return tableExists(conn, "guild_boss_spawn") ? readLongMap(conn, sql) : Map.of();
-    } catch (SQLException ex) {
+      return Optional.of(tableExists(conn, "guild_boss_spawn") ? readLongMap(conn, sql) : Map.of());
+    } catch (SQLException | RuntimeException ex) {
       log.debug("[L019] guild_boss_spawn read-only query degraded: {}", ex.getMessage());
-      return Map.of();
+      return Optional.empty();
     }
   }
 

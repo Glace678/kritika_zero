@@ -7,6 +7,7 @@
 package org.jfzr.expansion;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +29,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -71,7 +77,9 @@ public final class L019BossRaidEventPushTest {
     test05ThreeAudienceIsolationAndPayloadCopy();
     test06PeriodicWarningAndDeduplicationWithClock();
     test07RaidEventListenerBridgeAndFaultIsolation();
-    System.out.println("PASS: L019BossRaidEventPushTest (all 7 deterministic test groups)");
+    test08GuildBossEvictionColdStartAndDbFailureProtection();
+    test09ConcurrentStartCloseLifecycleNoThreadLeak();
+    System.out.println("PASS: L019BossRaidEventPushTest (all 9 deterministic test groups)");
   }
 
   private static void test01WorldBoss0xD479ByteTable() {
@@ -514,6 +522,235 @@ public final class L019BossRaidEventPushTest {
       dispatcher.close();
       RaidInstanceService.setEventListener(savedOriginal);
     }
+  }
+
+  private static void test08GuildBossEvictionColdStartAndDbFailureProtection() throws Exception {
+    SessionManager sessions = new SessionManager();
+    Session s1 = newSession("g10", Stage.GAME, 101, true, false);
+    Session s2 = newSession("g20", Stage.GAME, 201, true, false);
+    sessions.add(s1);
+    sessions.add(s2);
+
+    Map<String, List<Packet>> received = new HashMap<>();
+    Path tmpDir = Files.createTempDirectory("l019-guild-evict-");
+    Database db = new Database(tmpDir.resolve("guild.db").toString());
+    Instant now = Instant.ofEpochSecond(1_750_000_000L);
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL)");
+        st.execute("INSERT INTO guild_member VALUES (101, 10), (201, 20)");
+        st.execute(
+            "CREATE TABLE guild_boss_spawn("
+                + "guild_id INTEGER PRIMARY KEY, state TEXT NOT NULL,"
+                + " boss_remaining_hp INTEGER NOT NULL, spawned_at INTEGER NOT NULL)");
+        st.execute("INSERT INTO guild_boss_spawn VALUES (10, 'ACTIVE', 500000, 1000)");
+      }
+
+      WorldBossAndEventPushDispatcher dispatcher =
+          new WorldBossAndEventPushDispatcher(
+              db, sessions,
+              (s, p) -> received.computeIfAbsent(s.id(), k -> new ArrayList<>()).add(p),
+              Clock.fixed(now, ZoneOffset.UTC), SERVER_ZONE, 5_000L, new long[] {300L, 60L},
+              null, null, t -> Optional.empty(), List::of);
+
+      // 1) 冷启动预热：同步历史 ACTIVE 基线，不重发 0xF6CC
+      check(dispatcher.warmUpGuildBossBaseline(), "warmUpGuildBossBaseline must succeed");
+      checkEquals(1, dispatcher.trackedGuildBossCount(), "Baseline tracks guild 10");
+      check(received.isEmpty(), "Baseline warm-up must not broadcast historical 0xF6CC");
+      dispatcher.pollAndDispatch(now);
+      check(received.isEmpty(), "Poll right after baseline must not resend guild 10");
+
+      // 2) 新公会 Boss 出现时仅推送新公会
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO guild_boss_spawn VALUES (20, 'ACTIVE', 800000, 2000)");
+      }
+      dispatcher.pollAndDispatch(now);
+      checkEquals(2, dispatcher.trackedGuildBossCount(), "Tracks guilds 10 and 20");
+      check(!received.containsKey("g10"), "Guild 10 must not receive duplicate 0xF6CC");
+      checkEquals(1, received.getOrDefault("g20", List.of()).size(), "Guild 20 receives 0xF6CC");
+      checkEquals(0xF6CC, received.get("g20").get(0).opcode(), "Guild 20 opcode is 0xF6CC");
+      received.clear();
+
+      // 3) 公会 Boss 击杀/消失后，驱逐对应条目
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE guild_boss_spawn SET state='KILLED', boss_remaining_hp=0 WHERE guild_id=10");
+        st.execute("DELETE FROM guild_boss_spawn WHERE guild_id=20");
+      }
+      dispatcher.pollAndDispatch(now);
+      checkEquals(0, dispatcher.trackedGuildBossCount(), "Inactive guilds must be evicted");
+
+      // 4) 驱逐后同一公会再次召唤（即便同 spawned_at）应重新触发推送
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE guild_boss_spawn SET state='ACTIVE', boss_remaining_hp=500000 WHERE guild_id=10");
+      }
+      dispatcher.pollAndDispatch(now);
+      checkEquals(1, dispatcher.trackedGuildBossCount(), "Re-spawned guild 10 tracked again");
+      checkEquals(1, received.getOrDefault("g10", List.of()).size(), "Re-spawned guild 10 gets 0xF6CC");
+      received.clear();
+
+      // 5) 查库异常时不得误清 lastGuildBossSpawnedAt，恢复后不得重复广播
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE guild_boss_spawn RENAME TO guild_boss_spawn_bak");
+        st.execute("CREATE TABLE guild_boss_spawn(broken INTEGER)");
+      }
+      dispatcher.pollAndDispatch(now);
+      checkEquals(1, dispatcher.trackedGuildBossCount(), "DB failure must not evict cached guilds");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TABLE guild_boss_spawn");
+        st.execute("ALTER TABLE guild_boss_spawn_bak RENAME TO guild_boss_spawn");
+      }
+      dispatcher.pollAndDispatch(now);
+      check(received.isEmpty(), "DB recovery must not duplicate 0xF6CC for existing active guild");
+
+      // 6) start() 冷启动路径自动抑制历史 ACTIVE 广播；直接 pollAndDispatch 保留原首次推送语义
+      CountDownLatch firstScheduledPoll = new CountDownLatch(1);
+      WorldBossAndEventPushDispatcher startDispatcher =
+          new WorldBossAndEventPushDispatcher(
+              db, sessions,
+              (s, p) -> received.computeIfAbsent(s.id(), k -> new ArrayList<>()).add(p),
+              Clock.fixed(now, ZoneOffset.UTC), SERVER_ZONE, 200L, new long[] {300L, 60L},
+              null, null, t -> {
+                firstScheduledPoll.countDown();
+                return Optional.empty();
+              }, List::of);
+      try {
+        startDispatcher.start();
+        check(firstScheduledPoll.await(3, TimeUnit.SECONDS), "Scheduled poll should run");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (startDispatcher.trackedGuildBossCount() < 1 && System.nanoTime() < deadline) {
+          Thread.sleep(10L);
+        }
+        checkEquals(1, startDispatcher.trackedGuildBossCount(), "start() primes guild boss baseline");
+        check(received.isEmpty(), "start() cold-start must not resend historical 0xF6CC");
+      } finally {
+        startDispatcher.close();
+      }
+
+      WorldBossAndEventPushDispatcher directDispatcher =
+          new WorldBossAndEventPushDispatcher(
+              db, sessions,
+              (s, p) -> received.computeIfAbsent(s.id(), k -> new ArrayList<>()).add(p),
+              Clock.fixed(now, ZoneOffset.UTC), SERVER_ZONE, 5_000L, new long[] {300L, 60L},
+              null, null, t -> Optional.empty(), List::of);
+      directDispatcher.pollAndDispatch(now);
+      checkEquals(
+          1,
+          received.getOrDefault("g10", List.of()).size(),
+          "Direct pollAndDispatch without warmUp/start preserves first-poll broadcast");
+    } finally {
+      deleteRecursively(tmpDir);
+    }
+  }
+
+  private static void test09ConcurrentStartCloseLifecycleNoThreadLeak() throws Exception {
+    SessionManager sessions = new SessionManager();
+    Field schedulerField = WorldBossAndEventPushDispatcher.class.getDeclaredField("scheduler");
+    schedulerField.setAccessible(true);
+
+    List<ScheduledExecutorService> observedExecutors = new CopyOnWriteArrayList<>();
+    for (int iter = 0; iter < 30; iter++) {
+      WorldBossAndEventPushDispatcher dispatcher =
+          new WorldBossAndEventPushDispatcher(
+              null, sessions, (s, p) -> {}, Clock.systemUTC(), SERVER_ZONE, 200L,
+              new long[] {300L, 60L}, gid -> Set.of(), rs -> Set.of(),
+              t -> Optional.empty(), List::of);
+
+      CyclicBarrier barrier = new CyclicBarrier(4);
+      Thread tStart1 = new Thread(() -> runAtBarrier(barrier, () -> {
+        dispatcher.start();
+        captureScheduler(schedulerField, dispatcher, observedExecutors);
+      }));
+      Thread tStart2 = new Thread(() -> runAtBarrier(barrier, () -> {
+        dispatcher.start();
+        captureScheduler(schedulerField, dispatcher, observedExecutors);
+      }));
+      Thread tClose1 = new Thread(() -> runAtBarrier(barrier, () -> {
+        captureScheduler(schedulerField, dispatcher, observedExecutors);
+        dispatcher.close();
+      }));
+      Thread tClose2 = new Thread(() -> runAtBarrier(barrier, dispatcher::close));
+
+      tStart1.start();
+      tStart2.start();
+      tClose1.start();
+      tClose2.start();
+      tStart1.join(3_000L);
+      tStart2.join(3_000L);
+      tClose1.join(3_000L);
+      tClose2.join(3_000L);
+
+      // 幂等重复 close 不抛异常
+      dispatcher.close();
+      checkEquals(null, schedulerField.get(dispatcher), "scheduler reference cleared after close");
+    }
+
+    for (ScheduledExecutorService exec : observedExecutors) {
+      check(exec.isShutdown(), "Every created scheduler must be shut down after concurrent close()");
+    }
+
+    // 验证 close() 后无残留轮询
+    AtomicInteger pollCount = new AtomicInteger();
+    CountDownLatch polled = new CountDownLatch(1);
+    WorldBossAndEventPushDispatcher steady =
+        new WorldBossAndEventPushDispatcher(
+            null, sessions, (s, p) -> {}, Clock.systemUTC(), SERVER_ZONE, 200L,
+            new long[] {300L, 60L}, gid -> Set.of(), rs -> Set.of(),
+            t -> {
+              pollCount.incrementAndGet();
+              polled.countDown();
+              return Optional.empty();
+            }, List::of);
+    steady.start();
+    check(polled.await(3, TimeUnit.SECONDS), "Steady dispatcher should execute initial poll");
+    ScheduledExecutorService steadyExec = (ScheduledExecutorService) schedulerField.get(steady);
+    check(steadyExec != null && !steadyExec.isShutdown(), "Active scheduler must be running");
+    steady.close();
+    steady.close();
+    check(steadyExec.isShutdown(), "Steady scheduler must be shut down after close()");
+    int countAfterClose = pollCount.get();
+    Thread.sleep(350L);
+    checkEquals(countAfterClose, pollCount.get(), "No residual polls may run after close()");
+
+    // 等待守护线程退出，确认无 l019-boss-event-push 线程泄漏
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    while (countAlivePushThreads() > 0 && System.nanoTime() < deadline) {
+      Thread.sleep(20L);
+    }
+    checkEquals(0, countAlivePushThreads(), "Zero l019-boss-event-push threads may remain alive");
+  }
+
+  private static void runAtBarrier(CyclicBarrier barrier, Runnable action) {
+    try {
+      barrier.await(3, TimeUnit.SECONDS);
+      action.run();
+    } catch (Exception ex) {
+      throw new RuntimeException(ex);
+    }
+  }
+
+  private static void captureScheduler(
+      Field field,
+      WorldBossAndEventPushDispatcher dispatcher,
+      List<ScheduledExecutorService> sink) {
+    try {
+      ScheduledExecutorService exec = (ScheduledExecutorService) field.get(dispatcher);
+      if (exec != null) {
+        sink.add(exec);
+      }
+    } catch (IllegalAccessException ex) {
+      throw new RuntimeException(ex);
+    }
+  }
+
+  private static int countAlivePushThreads() {
+    int count = 0;
+    for (Thread t : Thread.getAllStackTraces().keySet()) {
+      if (t.isAlive() && "l019-boss-event-push".equals(t.getName())) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static Session newSession(
