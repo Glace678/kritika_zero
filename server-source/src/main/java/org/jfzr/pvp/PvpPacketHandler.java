@@ -25,6 +25,7 @@ import org.jfzr.pvp.arena.PvpCombatLedger;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.session.Session;
+import org.jfzr.util.TextSanitizer;
 
 final class PvpPacketHandler {
   private PvpPacketHandler() {}
@@ -116,14 +117,26 @@ final class PvpPacketHandler {
       P12WaveStateDao dao, int characterId, String name, boolean isTrial,
       byte[] body, Map<String, Object> overrides) {
     BodyCursor c = new BodyCursor(body);
-    String roomName = c.nextWstr();
-    String password = c.nextWstr();
-    boolean secretFlag = c.nextBool(false);
-    String battleType = c.nextWstr();
-    String mapId = c.nextWstr();
-    int fightEndScore = (int) c.nextU32(3L);
-    int maxPlayers = (int) c.nextU32(2L);
-    c.nextBool(false); // Custom/trial rooms are always forced unranked for ranked integrity.
+    String roomName;
+    String password;
+    boolean secretFlag;
+    String battleType;
+    String mapId;
+    int fightEndScore;
+    int maxPlayers;
+    try {
+      roomName = validateRoomText(c.nextWstr());
+      password = validateRoomText(c.nextWstr());
+      secretFlag = c.nextBool(false);
+      battleType = c.nextWstr();
+      mapId = validateRoomText(c.nextWstr());
+      fightEndScore = (int) c.nextU32(3L);
+      maxPlayers = (int) c.nextU32(2L);
+      c.nextBool(false); // Custom/trial rooms are always forced unranked for ranked integrity.
+    } catch (IllegalArgumentException rejected) {
+      populateCreateRoomFailure(overrides, isTrial, "", "Arena01");
+      return;
+    }
 
     String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
     String finalType = PvpMatchService.normalizeCustomRoomMode(battleType, isTrial);
@@ -150,20 +163,37 @@ final class PvpPacketHandler {
       return PvpMatchViews.loadRoomSnapshot(conn, roomSerial);
     });
 
-    if (created != null) {
-      PvpMatchViews.populateRoomInfo(created, overrides);
-    } else {
-      overrides.put("RoomName", finalName);
-      overrides.put("RoomSerial", 0);
-      overrides.put("RoomNumber", 0L);
-      overrides.put("IsRankGame", false);
+    if (created == null) {
+      populateCreateRoomFailure(overrides, isTrial, finalName, finalMap);
+      return;
     }
+    PvpMatchViews.populateRoomInfo(created, overrides);
     if (isTrial) {
       overrides.put("StageHash", PvpMatchService.stageHashForMap(finalMap));
       overrides.put("TimeStamp", (int) (System.currentTimeMillis() / 1000L));
-      overrides.put("Result", created != null ? 0 : 1);
+      overrides.put("Result", 0);
     } else {
-      overrides.put("Result", created != null ? "SUCCESS" : "FAIL");
+      overrides.put("Result", "SUCCESS");
+    }
+  }
+
+  private static String validateRoomText(String value) {
+    return TextSanitizer.validateText(
+        value, PvpMatchService.MAX_ROOM_TEXT_CODE_POINTS, PvpMatchService.MAX_ROOM_TEXT_UTF8_BYTES);
+  }
+
+  private static void populateCreateRoomFailure(
+      Map<String, Object> overrides, boolean isTrial, String roomName, String mapId) {
+    overrides.put("RoomName", roomName);
+    overrides.put("RoomSerial", 0);
+    overrides.put("RoomNumber", 0L);
+    overrides.put("IsRankGame", false);
+    if (isTrial) {
+      overrides.put("StageHash", PvpMatchService.stageHashForMap(mapId));
+      overrides.put("TimeStamp", (int) (System.currentTimeMillis() / 1000L));
+      overrides.put("Result", 1);
+    } else {
+      overrides.put("Result", "FAIL");
     }
   }
 
@@ -172,9 +202,19 @@ final class PvpPacketHandler {
       Map<String, Object> overrides) {
     BodyCursor c = new BodyCursor(body);
     long roomNo = c.nextU32(0L);
-    String password = c.nextWstr();
-    boolean watch = c.nextBool(false);
-    int preferredTeam = c.remaining() >= 1 ? c.nextU8(0) : 0;
+    String password;
+    boolean watch;
+    int preferredTeam;
+    try {
+      password = validateRoomText(c.nextWstr());
+      watch = c.nextBool(false);
+      preferredTeam = c.remaining() >= 1 ? c.nextU8(0) : 0;
+    } catch (IllegalArgumentException rejected) {
+      overrides.put("RoomNumber", roomNo);
+      overrides.put("IsWatchPlayingRoom", false);
+      overrides.put("Result", 1);
+      return;
+    }
 
     record JoinView(PvpMatchStore.JoinOutcome outcome, PvpMatchViews.RoomSnapshot snapshot) {}
     JoinView view = dao.runAtomic(true, conn -> {
@@ -199,16 +239,25 @@ final class PvpPacketHandler {
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     BodyCursor c = new BodyCursor(body);
     int battleTypeCode = (int) c.nextU32(0L);
-    String mapId = c.nextWstr();
-    int fightEndScore = (int) c.nextU32(0L);
-    String roomName = c.nextWstr();
-    boolean hasPass = c.remaining() >= 2;
-    String password = hasPass ? c.nextWstr() : null;
+    String mapId;
+    int fightEndScore;
+    String roomName;
+    String password;
     Boolean isSecret = null;
-    if (c.remaining() >= 1) {
-      isSecret = Boolean.valueOf(c.nextBool(false));
-    } else if (hasPass) {
-      isSecret = Boolean.valueOf(!password.isEmpty());
+    try {
+      mapId = validateRoomText(c.nextWstr());
+      fightEndScore = (int) c.nextU32(0L);
+      roomName = validateRoomText(c.nextWstr());
+      boolean hasPass = c.remaining() >= 2;
+      password = hasPass ? validateRoomText(c.nextWstr()) : null;
+      if (c.remaining() >= 1) {
+        isSecret = Boolean.valueOf(c.nextBool(false));
+      } else if (hasPass) {
+        isSecret = Boolean.valueOf(!password.isEmpty());
+      }
+    } catch (IllegalArgumentException rejected) {
+      overrides.put("Result", 1);
+      return;
     }
     final Boolean secretOpt = isSecret;
     String battleType = decodeBattleTypeCode(battleTypeCode);
@@ -1051,19 +1100,36 @@ final class PvpPacketHandler {
         pos += 2;
         return "";
       }
-      if (remaining() < 2 + count * 2) {
+      int totalBytes = 2 + count * 2;
+      if (remaining() < totalBytes) {
         pos = bytes.length;
-        return "";
+        throw new IllegalArgumentException("Truncated UTF-16LE wide string");
       }
-      Object[] parsed = RoleListBuilder.readWstr(bytes, pos);
-      int consumed = parsed[1] instanceof Integer len ? len : 0;
-      if (consumed <= 0) {
-        pos = bytes.length;
-        return "";
+      int dataOffset = pos + 2;
+      int payloadBytes = count * 2;
+      if (bytes[dataOffset + payloadBytes - 2] == 0
+          && bytes[dataOffset + payloadBytes - 1] == 0) {
+        payloadBytes -= 2;
       }
-      pos += consumed;
-      String value = parsed[0] instanceof String text ? text.trim() : "";
-      return value.length() > 128 ? value.substring(0, 128) : value;
+      pos += totalBytes;
+      String decoded = TextSanitizer.decodeStrictUtf16Le(bytes, dataOffset, payloadBytes);
+      String trimmed = trimAsciiSpaces(decoded);
+      return TextSanitizer.truncateByCodePoints(
+          trimmed,
+          PvpMatchService.MAX_ROOM_TEXT_CODE_POINTS,
+          PvpMatchService.MAX_ROOM_TEXT_UTF8_BYTES);
+    }
+
+    private static String trimAsciiSpaces(String value) {
+      int start = 0;
+      int end = value.length();
+      while (start < end && value.charAt(start) == ' ') {
+        start++;
+      }
+      while (end > start && value.charAt(end - 1) == ' ') {
+        end--;
+      }
+      return start == 0 && end == value.length() ? value : value.substring(start, end);
     }
 
     long nextU32(long fallback) {

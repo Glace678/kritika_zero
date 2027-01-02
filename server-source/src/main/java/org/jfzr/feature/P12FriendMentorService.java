@@ -35,6 +35,7 @@ import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.FriendPushBridge;
 import org.jfzr.social.community.FriendRequests;
 import org.jfzr.social.community.SocialBody;
+import org.jfzr.util.TextSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -681,8 +682,8 @@ public final class P12FriendMentorService {
 
   private static String validateText(
       String raw, int maxLen, boolean requireNonBlank, String reason) {
-    SocialBody.require(raw != null && raw.length() <= maxLen, reason);
-    SocialBody.require(raw.chars().noneMatch(Character::isISOControl), reason);
+    int maxUtf8Bytes = Math.multiplyExact(maxLen, 3);
+    SocialBody.require(TextSanitizer.isValidText(raw, maxLen, maxUtf8Bytes, false), reason);
     if (requireNonBlank) {
       SocialBody.require(!raw.isBlank(), reason);
     }
@@ -748,6 +749,15 @@ public final class P12FriendMentorService {
 
   public static long registerMentor(
       P12WaveStateDao stateDao, long mentorId, String actorName, int timeType, String title, String message) {
+    String safeTitle =
+        validateText(
+            title == null ? "" : title, MAX_MENTOR_TITLE_LENGTH, false, "invalid_mentor_title");
+    String safeMessage =
+        validateText(
+            message == null ? "" : message,
+            MAX_MENTOR_MESSAGE_LENGTH,
+            false,
+            "invalid_mentor_message");
     return stateDao.runAtomic(
         true,
         conn -> {
@@ -765,8 +775,8 @@ public final class P12FriendMentorService {
               mentorId,
               actorName == null ? "" : actorName,
               timeType,
-              title == null ? "" : title,
-              message == null ? "" : message,
+              safeTitle,
+              safeMessage,
               now);
           return scalar(conn, "SELECT last_insert_rowid()");
         });
@@ -1300,6 +1310,14 @@ public final class P12FriendMentorService {
     if (parentId < 0) {
       throw new BusinessRejectionException("invalid_mentor_board_parent");
     }
+    String safeTitle =
+        validateText(
+            title == null ? "" : title,
+            MAX_MENTOR_TITLE_LENGTH,
+            parentId == 0,
+            "invalid_mentor_board_title");
+    String safeContent =
+        validateText(content, MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
     return stateDao.runAtomic(
         true,
         conn -> {
@@ -1317,8 +1335,8 @@ public final class P12FriendMentorService {
               "INSERT INTO p12_mentor_board(author_id,parent_id,title,content,created_at) VALUES(?,?,?,?,?)",
               authorId,
               parentId,
-              title == null ? "" : title,
-              content == null ? "" : content,
+              safeTitle,
+              safeContent,
               nowEpochSecond());
           return scalar(conn, "SELECT last_insert_rowid()");
         });
