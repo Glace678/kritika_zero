@@ -276,13 +276,20 @@ public final class DisassembleService {
     }
   }
 
+  private static String gradeProjection(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "grade")
+        ? "COALESCE(NULLIF(TRIM(v.grade), ''), i.Grade)"
+        : "i.Grade";
+  }
+
   private Input read(Connection connection, long owner, Slot slot, boolean pet) throws SQLException {
     if (pet) {
       return readPet(connection, owner, slot);
     }
     StringBuilder sql = new StringBuilder(
-        """
-        SELECT v.id,v.item_id,i.ItemLevel,i.Grade,i.InventoryTab,i.EquipInfo_EquipPart,i.Disassemblable
+        "SELECT v.id,v.item_id,i.ItemLevel," + gradeProjection(connection)
+            + ",i.InventoryTab,i.EquipInfo_EquipPart,i.Disassemblable\n"
+            + """
         FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
         JOIN inventory_tab_map m ON m.code=i.InventoryTab AND m.tab_value=v.tab AND m.code='EQUIPMENT_TAB' AND m.scope='ROLE'
         WHERE v.character_id=? AND v.equipped=0 AND v.stack_count=1 AND v.tab=? AND v.slot_index=?""");
@@ -326,8 +333,9 @@ public final class DisassembleService {
   }
 
   private Input readPet(Connection db, long owner, Slot slot) throws SQLException {
-    StringBuilder sql = new StringBuilder("""
-        SELECT v.id,v.item_id,i.ItemLevel,i.Grade
+    StringBuilder sql = new StringBuilder(
+        "SELECT v.id,v.item_id,i.ItemLevel," + gradeProjection(db) + "\n"
+            + """
         FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
         JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code='PET_TAB' AND m.scope='PET'
         WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.tab=6
