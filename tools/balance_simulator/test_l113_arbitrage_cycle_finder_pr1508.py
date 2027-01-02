@@ -45,6 +45,8 @@ from l113_enhance_markov import (
     solo_enhance_fee,
     solo_level_expected_attempts,
 )
+from l113_hypergraph_lp import _clear_artificial_basis, solve_lp_max
+from l113_lp_simplex import maximize
 
 
 class TestEnhanceMarkovFormulas(unittest.TestCase):
@@ -325,6 +327,86 @@ class TestCrossChannelAndScale(unittest.TestCase):
         self.assertLessEqual(arb_report.elapsed_seconds, 5.0)
         expected_roi = (500.0 - (100.0 + 101.0 + 10.0)) / (100.0 + 101.0 + 10.0)
         self.assertAlmostEqual(arb_report.cycles[0].net_roi, expected_roi, places=6)
+
+
+class TestHypergraphLpPhaseOneCleanup(unittest.TestCase):
+    """验证阶段一人工基变量清理、冗余行删除与原始约束残差校验。"""
+
+    def _assert_constraints_satisfied(
+        self,
+        constraints: list[list[float]],
+        rhs: list[float],
+        values: tuple[float, ...],
+        tol: float = 1e-9,
+    ) -> None:
+        for row, bound in zip(constraints, rhs):
+            residual = sum(c * v for c, v in zip(row, values)) - bound
+            self.assertLessEqual(residual, tol)
+        for val in values:
+            self.assertGreaterEqual(val, -tol)
+
+    def test_degenerate_negative_rhs_lp_matches_reference_simplex(self) -> None:
+        constraints = [
+            [-1.0, 1.0],
+            [-1.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+        ]
+        rhs = [-1.0, -1.0, 1.0, 3.0]
+        objective = [0.0, 1.0]
+
+        result = solve_lp_max(constraints, rhs, objective)
+        ref = maximize(constraints, rhs, objective)
+
+        self.assertEqual(result.status, "optimal")
+        self.assertEqual(ref.status, "OPTIMAL")
+        self.assertAlmostEqual(result.values[0], 1.0, places=9)
+        self.assertAlmostEqual(result.values[1], 0.0, places=9)
+        self.assertAlmostEqual(result.objective, 0.0, places=9)
+        self.assertAlmostEqual(result.objective, ref.objective, places=9)
+        self._assert_constraints_satisfied(constraints, rhs, result.values)
+
+    def test_redundant_negative_rhs_equality_and_inequality_constraints(self) -> None:
+        constraints = [
+            [-1.0, 1.0],
+            [-1.0, 1.0],
+            [-1.0, 0.0],
+            [1.0, 0.0],
+            [-2.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.0],
+        ]
+        rhs = [-1.0, -1.0, -1.0, 1.0, -2.0, 2.0, 3.0]
+        objective = [0.0, 1.0]
+
+        result = solve_lp_max(constraints, rhs, objective)
+        ref = maximize(constraints, rhs, objective)
+
+        self.assertEqual(result.status, "optimal")
+        self.assertEqual(ref.status, "OPTIMAL")
+        self.assertAlmostEqual(result.values[0], 1.0, places=9)
+        self.assertAlmostEqual(result.values[1], 0.0, places=9)
+        self.assertAlmostEqual(result.objective, 0.0, places=9)
+        self._assert_constraints_satisfied(constraints, rhs, result.values)
+
+    def test_clear_artificial_basis_drops_all_zero_redundant_row(self) -> None:
+        tableau = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ]
+        basis = [0, 2]
+        remaining_rows = _clear_artificial_basis(tableau, basis, num_rows=2, art_start=2)
+        self.assertEqual(remaining_rows, 1)
+        self.assertEqual(basis, [0])
+        self.assertEqual(len(tableau), 2)
+
+    def test_infeasible_negative_rhs_lp_returns_infeasible(self) -> None:
+        constraints = [[1.0], [-1.0]]
+        rhs = [1.0, -2.0]
+        objective = [1.0]
+        result = solve_lp_max(constraints, rhs, objective)
+        self.assertEqual(result.status, "infeasible")
 
 
 if __name__ == "__main__":
