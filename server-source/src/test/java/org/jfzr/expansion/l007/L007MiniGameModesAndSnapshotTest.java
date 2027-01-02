@@ -96,8 +96,8 @@ public final class L007MiniGameModesAndSnapshotTest {
 
     TileStepOutcome fastGoal = L007MiniGameModeCatalog.evaluateStep(sprint, 22, 3, false, 25_000L);
     TileStepOutcome slowGoal = L007MiniGameModeCatalog.evaluateStep(sprint, 22, 3, false, 40_000L);
-    check(fastGoal.reachedGoal() && fastGoal.scoreDelta() > slowGoal.scoreDelta(),
-        "Time-attack sprint goal applies multiplier when finishing under sprint threshold");
+    check(fastGoal.reachedGoal() && fastGoal.scoreDelta() == 150 && slowGoal.scoreDelta() == 150,
+        "Time-attack sprint goal tile returns base goal score; 1.5x sprint multiplier is applied once at settlement");
   }
 
   private static void testPerfectFinishPositiveAndNegativeCases() {

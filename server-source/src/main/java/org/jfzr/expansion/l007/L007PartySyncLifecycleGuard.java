@@ -68,8 +68,7 @@ public final class L007PartySyncLifecycleGuard {
     if (partyService == null || leaderCharId <= 0) {
       return PartyEntryValidation.reject("INVALID_PARTY_CONTEXT", minRequired);
     }
-    if (modeType < PartyMiniGameService.MIN_MODE_TYPE
-        || modeType > PartyMiniGameService.MAX_MODE_TYPE) {
+    if (L007MiniGameModeCatalog.findByModeType(modeType).isEmpty()) {
       return PartyEntryValidation.reject("INVALID_MODE_TYPE", minRequired);
     }
     PartySnapshot snapshot = partyService.getMyPartyInfo(leaderCharId);
