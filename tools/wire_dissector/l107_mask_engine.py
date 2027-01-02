@@ -121,6 +121,53 @@ def _find_all_4b_headers(buf: bytes, tag16: int, type16: int) -> list[int]:
         start = idx + 4
 
 
+def _find_all_type16_headers(buf: bytes, type16: int) -> list[int]:
+    needle = struct.pack("<H", type16 & 0xFFFF)
+    hits: list[int] = []
+    start = 2
+    while True:
+        idx = buf.find(needle, start)
+        if idx < 0:
+            return hits
+        hits.append(idx - 2)
+        start = idx + 2
+
+
+def _find_struct_headers(buf: bytes, rule: dict) -> list[int]:
+    type16 = int(rule["struct_type16"])
+    tag_list = rule.get("struct_tag16_list")
+    if tag_list:
+        found: set[int] = set()
+        for tag in tag_list:
+            found.update(_find_all_4b_headers(buf, int(tag), type16))
+        return sorted(found)
+    tag16 = rule.get("struct_tag16")
+    if tag16 is not None:
+        return _find_all_4b_headers(buf, int(tag16), type16)
+    return _find_all_type16_headers(buf, type16)
+
+
+def _advance_struct_field(
+    buf: bytes,
+    hdr_pos: int,
+    prefix_layout: list[str],
+    rule: dict,
+    opcode: int,
+) -> int:
+    start_pos = hdr_pos + 4
+    try:
+        return _advance_layout(buf, start_pos, prefix_layout)
+    except ValueError as exc:
+        raise MaskGuardViolation(
+            opcode=opcode,
+            rule_id=rule["rule_id"],
+            offset=start_pos,
+            length=0,
+            guard_kind=rule["guard"].get("type", "struct_field"),
+            message=str(exc),
+        ) from exc
+
+
 def _apply_value_action(
     body: bytearray,
     offset: int,
@@ -240,15 +287,14 @@ def _apply_struct_field(
     opcode: int,
     normalizer: ItemSerialNormalizer | None,
 ) -> list[MaskedSpan]:
-    tag16 = int(rule["struct_tag16"])
     type16 = int(rule["struct_type16"])
     prefix_layout = list(rule.get("after_header_layout", ()))
     target_kind = rule.get("target_kind", "scalar")
-    hits = _find_all_4b_headers(bytes(body), tag16, type16)
+    hits = _find_struct_headers(bytes(body), rule)
     spans: list[MaskedSpan] = []
     # Process in reverse offset order so canonical wstring resizing never shifts earlier hits.
     for hdr_pos in reversed(hits):
-        pos = _advance_layout(bytes(body), hdr_pos + 4, prefix_layout)
+        pos = _advance_struct_field(bytes(body), hdr_pos, prefix_layout, rule, opcode)
         if target_kind == "wstring":
             spans.append(_apply_wstring_mask(body, pos, rule, opcode))
         else:
@@ -264,13 +310,14 @@ def _apply_struct_field(
                 )
             spans.append(_apply_value_action(body, pos, width, rule, opcode, normalizer))
     if not spans and rule.get("required", False):
+        tag_desc = rule.get("struct_tag16_list", rule.get("struct_tag16"))
         raise MaskGuardViolation(
             opcode=opcode,
             rule_id=rule["rule_id"],
             offset=0,
             length=0,
             guard_kind=rule["guard"].get("type", "struct_field"),
-            message=f"required struct header tag16={tag16} type16={type16} not found",
+            message=f"required struct header tag16={tag_desc} type16={type16} not found",
         )
     spans.reverse()
     return spans
