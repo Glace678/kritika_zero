@@ -75,14 +75,9 @@ public final class BuyBackService {
             SELECT ?,kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=?""",
         ticket,
         instance);
-    snapshotCompanions(connection, ticket, instance);
-    EconomyTransaction.change(
-        connection,
-        """
-            DELETE FROM track2_merchant_sale WHERE owner=? AND id NOT IN
-            (SELECT id FROM track2_merchant_sale WHERE owner=? ORDER BY id DESC LIMIT 16)""",
-        owner,
-        owner);
+    SaleIdentity identity = readSaleIdentity(connection, ticket);
+    snapshotCompanions(connection, owner, ticket, instance, identity);
+    evictOverflowSales(connection, owner);
     return ticket;
   }
 
@@ -170,6 +165,167 @@ public final class BuyBackService {
       int misses) {}
 
   private record Serial(long high, long low) {}
+
+  private record SaleIdentity(boolean full, long fullSerial) {}
+
+  private record ExtendedSpec(
+      String snapshotTable,
+      String sourceTable,
+      String keyColumn,
+      boolean filterByOwner,
+      boolean keyBySerial,
+      String columns,
+      String ddl) {}
+
+  private static final String PENDING_TABLE = "pending_reidentify_options";
+  private static final String PENDING_SNAPSHOT = "track2_merchant_pending_reidentify";
+  private static final String PENDING_BASE_COLS =
+      "candidate_options_json,locked_indices_json,protector_item_id,"
+          + "evaluation_item_id,catalyst_item_id,created_at_ms";
+  private static final String PENDING_FULL_COLS =
+      "candidate_options_json,baseline_options_json,locked_indices_json,protector_item_id,"
+          + "evaluation_item_id,catalyst_item_id,created_at_ms";
+
+  private static final List<ExtendedSpec> EXTENDED_SPECS =
+      List.of(
+          new ExtendedSpec(
+              "track2_merchant_enchants",
+              "character_item_enchants",
+              "inventory_id",
+              false,
+              false,
+              "slot_index,enchant_id,scroll_item_id,grade,stat_key,increase_type,"
+                  + "stat_value,relative_rate,market_product_id,applied_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_enchants (
+               sale INTEGER NOT NULL REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               slot_index INTEGER NOT NULL,
+               enchant_id TEXT NOT NULL,
+               scroll_item_id TEXT NOT NULL,
+               grade TEXT NOT NULL DEFAULT '',
+               stat_key TEXT NOT NULL DEFAULT '',
+               increase_type TEXT NOT NULL DEFAULT 'PLUS',
+               stat_value REAL NOT NULL DEFAULT 0.0,
+               relative_rate REAL NOT NULL DEFAULT 0.0,
+               market_product_id INTEGER NOT NULL DEFAULT 0,
+               applied_at INTEGER NOT NULL,
+               PRIMARY KEY(sale,slot_index)
+              ) STRICT"""),
+          new ExtendedSpec(
+              "track2_merchant_jewel_sockets",
+              "p12_item_jewel_sockets",
+              "item_row_id",
+              true,
+              false,
+              "socket_count,primary_socket_shape_id,secondary_socket_shape_id,"
+                  + "primary_jewel_id,secondary_jewel_id,updated_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_jewel_sockets (
+               sale INTEGER PRIMARY KEY REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               socket_count INTEGER NOT NULL,
+               primary_socket_shape_id TEXT NOT NULL,
+               secondary_socket_shape_id TEXT NOT NULL,
+               primary_jewel_id TEXT NOT NULL,
+               secondary_jewel_id TEXT NOT NULL,
+               updated_at INTEGER NOT NULL
+              ) STRICT"""),
+          new ExtendedSpec(
+              "track2_merchant_star_engrave",
+              "p12_item_star_engrave",
+              "item_row_id",
+              true,
+              false,
+              "star_level,updated_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_star_engrave (
+               sale INTEGER PRIMARY KEY REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               star_level INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+              ) STRICT"""),
+          new ExtendedSpec(
+              "track2_merchant_star_engrave_pieces",
+              "p12_item_star_engrave_pieces",
+              "item_row_id",
+              true,
+              false,
+              "piece_slot,active,attempt_count,updated_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_star_engrave_pieces (
+               sale INTEGER NOT NULL REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               piece_slot INTEGER NOT NULL,
+               active INTEGER NOT NULL,
+               attempt_count INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY(sale,piece_slot)
+              ) STRICT"""),
+          new ExtendedSpec(
+              "track2_merchant_base_status",
+              "p12_base_status_state",
+              "instance_id",
+              true,
+              false,
+              "base_status_id,current_value,increase_steps,override_count,"
+                  + "block_expiration_ms,updated_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_base_status (
+               sale INTEGER PRIMARY KEY REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               base_status_id TEXT NOT NULL,
+               current_value REAL NOT NULL,
+               increase_steps INTEGER NOT NULL,
+               override_count INTEGER NOT NULL,
+               block_expiration_ms INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+              ) STRICT"""),
+          new ExtendedSpec(
+              "track2_merchant_dice_reforge",
+              "p12_dice_reforge_state",
+              "instance_id",
+              true,
+              false,
+              "option_slot,event_option_id,reforge_count,updated_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_dice_reforge (
+               sale INTEGER NOT NULL REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               option_slot INTEGER NOT NULL,
+               event_option_id TEXT NOT NULL,
+               reforge_count INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY(sale,option_slot)
+              ) STRICT"""),
+          new ExtendedSpec(
+              "track2_merchant_given_name",
+              "p12_equipment_given_name",
+              "item_serial",
+              true,
+              true,
+              "given_name,updated_at",
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_given_name (
+               sale INTEGER PRIMARY KEY REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               given_name TEXT NOT NULL,
+               updated_at INTEGER NOT NULL
+              ) STRICT"""),
+          new ExtendedSpec(
+              PENDING_SNAPSHOT,
+              PENDING_TABLE,
+              "instance_id",
+              true,
+              false,
+              PENDING_FULL_COLS,
+              """
+              CREATE TABLE IF NOT EXISTS track2_merchant_pending_reidentify (
+               sale INTEGER PRIMARY KEY REFERENCES track2_merchant_sale(id) ON DELETE CASCADE,
+               candidate_options_json TEXT NOT NULL,
+               baseline_options_json TEXT NOT NULL DEFAULT '',
+               locked_indices_json TEXT NOT NULL,
+               protector_item_id TEXT NOT NULL DEFAULT '',
+               evaluation_item_id TEXT NOT NULL DEFAULT '',
+               catalyst_item_id TEXT NOT NULL DEFAULT '',
+               created_at_ms INTEGER NOT NULL
+              ) STRICT"""));
+
+  private static final List<String> BASE_CHILD_TABLES =
+      List.of("track2_merchant_status", "track2_merchant_pity", "track2_merchant_dye");
 
   private static Sale readSale(Connection connection, long owner, String vendor, long ticket)
       throws SQLException {
@@ -361,10 +517,30 @@ public final class BuyBackService {
            channel INTEGER NOT NULL CHECK(channel BETWEEN 0 AND 3),
            color INTEGER NOT NULL, PRIMARY KEY(sale,channel)
           )""");
+      for (ExtendedSpec spec : EXTENDED_SPECS) {
+        statement.execute(spec.ddl());
+      }
     }
   }
 
-  private static void snapshotCompanions(Connection connection, long ticket, long instance)
+  private static SaleIdentity readSaleIdentity(Connection connection, long ticket)
+      throws SQLException {
+    try (var query =
+        connection.prepareStatement(
+            "SELECT was_full,serial_hi,serial_lo FROM track2_merchant_sale WHERE id=?")) {
+      query.setLong(1, ticket);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Sale ticket disappeared: " + ticket);
+        }
+        long fullSerial = (rows.getLong(2) << 32) | (rows.getLong(3) & 0xffffffffL);
+        return new SaleIdentity(rows.getInt(1) != 0, fullSerial);
+      }
+    }
+  }
+
+  private static void snapshotCompanions(
+      Connection connection, long owner, long ticket, long instance, SaleIdentity identity)
       throws SQLException {
     ensureCompanionTables(connection);
     if (StockIdentity.table(connection, "economy_enhance_pity")) {
@@ -385,13 +561,69 @@ public final class BuyBackService {
           ticket,
           instance);
     }
+    if (!identity.full()) {
+      return;
+    }
+    for (ExtendedSpec spec : EXTENDED_SPECS) {
+      snapshotExtendedTable(connection, spec, owner, ticket, instance, identity.fullSerial());
+    }
+  }
+
+  private static void snapshotExtendedTable(
+      Connection connection,
+      ExtendedSpec spec,
+      long owner,
+      long ticket,
+      long instance,
+      long fullSerial)
+      throws SQLException {
+    if (!StockIdentity.table(connection, spec.sourceTable())) {
+      return;
+    }
+    String cols = effectiveColumns(connection, spec);
+    long sourceKey = spec.keyBySerial() ? fullSerial : instance;
+    if (spec.filterByOwner()) {
+      EconomyTransaction.change(
+          connection,
+          "INSERT INTO "
+              + spec.snapshotTable()
+              + "(sale,"
+              + cols
+              + ") SELECT ?,"
+              + cols
+              + " FROM "
+              + spec.sourceTable()
+              + " WHERE character_id=? AND "
+              + spec.keyColumn()
+              + "=?",
+          ticket,
+          owner,
+          sourceKey);
+      return;
+    }
+    EconomyTransaction.change(
+        connection,
+        "INSERT INTO "
+            + spec.snapshotTable()
+            + "(sale,"
+            + cols
+            + ") SELECT ?,"
+            + cols
+            + " FROM "
+            + spec.sourceTable()
+            + " WHERE "
+            + spec.keyColumn()
+            + "=?",
+        ticket,
+        sourceKey);
   }
 
   private static void restoreCompanions(
-      Connection connection, long ticket, long instance, Serial serial) throws SQLException {
+      Connection connection, long owner, long ticket, long instance, Serial serial)
+      throws SQLException {
+    long fullSerial = (serial.high() << 32) | (serial.low() & 0xffffffffL);
     if (StockIdentity.table(connection, "economy_enhance_pity")) {
-      long combined = (serial.high() << 32) | (serial.low() & 0xffffffffL);
-      long restoredUid = combined != 0 ? combined : instance;
+      long restoredUid = fullSerial != 0 ? fullSerial : instance;
       EconomyTransaction.change(
           connection,
           """
@@ -409,6 +641,95 @@ public final class BuyBackService {
           SELECT ?,channel,color FROM track2_merchant_dye WHERE sale=?""",
           instance,
           ticket);
+    }
+    for (ExtendedSpec spec : EXTENDED_SPECS) {
+      restoreExtendedTable(connection, spec, owner, ticket, instance, fullSerial);
+    }
+  }
+
+  private static void restoreExtendedTable(
+      Connection connection,
+      ExtendedSpec spec,
+      long owner,
+      long ticket,
+      long instance,
+      long fullSerial)
+      throws SQLException {
+    if (!StockIdentity.table(connection, spec.sourceTable())
+        || !StockIdentity.table(connection, spec.snapshotTable())) {
+      return;
+    }
+    String cols = effectiveColumns(connection, spec);
+    long targetKey = spec.keyBySerial() ? fullSerial : instance;
+    EconomyTransaction.change(
+        connection,
+        "INSERT OR REPLACE INTO "
+            + spec.sourceTable()
+            + "(character_id,"
+            + spec.keyColumn()
+            + ","
+            + cols
+            + ") SELECT ?,?,"
+            + cols
+            + " FROM "
+            + spec.snapshotTable()
+            + " WHERE sale=?",
+        owner,
+        targetKey,
+        ticket);
+  }
+
+  private static String effectiveColumns(Connection connection, ExtendedSpec spec)
+      throws SQLException {
+    if (PENDING_TABLE.equals(spec.sourceTable())
+        && !TradeModels.columnExists(connection, PENDING_TABLE, "baseline_options_json")) {
+      return PENDING_BASE_COLS;
+    }
+    return spec.columns();
+  }
+
+  private static void evictOverflowSales(Connection connection, long owner) throws SQLException {
+    String overflowFilter =
+        "SELECT id FROM track2_merchant_sale WHERE owner=? AND id NOT IN "
+            + "(SELECT id FROM track2_merchant_sale WHERE owner=? ORDER BY id DESC LIMIT "
+            + LIMIT
+            + ")";
+    for (String table : BASE_CHILD_TABLES) {
+      deleteOverflowChildren(connection, table, overflowFilter, owner);
+    }
+    for (ExtendedSpec spec : EXTENDED_SPECS) {
+      deleteOverflowChildren(connection, spec.snapshotTable(), overflowFilter, owner);
+    }
+    EconomyTransaction.change(
+        connection,
+        "DELETE FROM track2_merchant_sale WHERE owner=? AND id NOT IN "
+            + "(SELECT id FROM track2_merchant_sale WHERE owner=? ORDER BY id DESC LIMIT "
+            + LIMIT
+            + ")",
+        owner,
+        owner);
+  }
+
+  private static void deleteOverflowChildren(
+      Connection connection, String table, String overflowFilter, long owner) throws SQLException {
+    if (!StockIdentity.table(connection, table)) {
+      return;
+    }
+    EconomyTransaction.change(
+        connection, "DELETE FROM " + table + " WHERE sale IN (" + overflowFilter + ")", owner, owner);
+  }
+
+  private static void deleteTicketChildren(Connection connection, long ticket) throws SQLException {
+    for (String table : BASE_CHILD_TABLES) {
+      if (StockIdentity.table(connection, table)) {
+        EconomyTransaction.change(connection, "DELETE FROM " + table + " WHERE sale=?", ticket);
+      }
+    }
+    for (ExtendedSpec spec : EXTENDED_SPECS) {
+      if (StockIdentity.table(connection, spec.snapshotTable())) {
+        EconomyTransaction.change(
+            connection, "DELETE FROM " + spec.snapshotTable() + " WHERE sale=?", ticket);
+      }
     }
   }
 
@@ -433,7 +754,7 @@ public final class BuyBackService {
           sale.misses());
     }
     if (sale.full()) {
-      restoreCompanions(connection, ticket, instance, serial);
+      restoreCompanions(connection, owner, ticket, instance, serial);
     }
 
     if (EconomyTransaction.change(
@@ -445,6 +766,7 @@ public final class BuyBackService {
         != 1) {
       throw new SQLException("Repurchase ledger changed");
     }
+    deleteTicketChildren(connection, ticket);
     return instance;
   }
 }
