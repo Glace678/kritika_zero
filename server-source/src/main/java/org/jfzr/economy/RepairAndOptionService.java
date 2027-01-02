@@ -233,10 +233,11 @@ public final class RepairAndOptionService {
           var changed = new ArrayList<Gear>();
           int fee = 0;
           for (var currentGear : items) {
-            fee = Math.addExact(fee, repairFee(currentGear));
-            if (currentGear.current < currentGear.max) {
-              changed.add(currentGear);
+            if (currentGear.current >= currentGear.max) {
+              continue;
             }
+            fee = Math.addExact(fee, repairFee(currentGear));
+            changed.add(currentGear);
           }
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           for (var localGear : changed) {
