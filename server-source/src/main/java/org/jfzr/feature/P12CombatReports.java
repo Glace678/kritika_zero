@@ -16,8 +16,6 @@ import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * P12 Wave 1: structured decode of the client combat report uplinks.
@@ -35,7 +33,6 @@ import org.slf4j.LoggerFactory;
  * unrouted-input behaviour for these four opcodes.
  */
 public final class P12CombatReports {
-  private static final Logger log = LoggerFactory.getLogger(P12CombatReports.class);
   public static final boolean ENABLED =
       Boolean.parseBoolean(System.getProperty("jfzr.p12.combatReport", "true"));
   public static final int OP_DAMAGE = 18750;

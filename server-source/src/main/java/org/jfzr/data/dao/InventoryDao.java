@@ -12,11 +12,8 @@ import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class InventoryDao {
-  private static final Logger log = LoggerFactory.getLogger(InventoryDao.class);
   public static final int SLOT_KEY_BASE = 21346;
   public static final int SLOT_COUNT = 32;
   private final Database db;
