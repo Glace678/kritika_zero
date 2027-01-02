@@ -246,8 +246,6 @@ public final class MerchantRecoveryVault {
     var ledger = new UnifiedGameLedgerRepository(connection, REBUY, key);
     ledger.consume(owner, ACCOUNT, "GOLD", 0, entry.price(), wallet);
     ledger.grant(owner, ACCOUNT, itemAsset, item.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", entry.ticket(), owner));
     return new BuyBackService.Restored(item.item().id(), item.item().tab(), item.item().slot(), wallet);
   }
 

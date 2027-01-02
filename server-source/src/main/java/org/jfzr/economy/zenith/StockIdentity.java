@@ -44,6 +44,9 @@ public final class StockIdentity {
       + " FROM character_inventory WHERE id=? AND character_id=?";
   private static final String CHECK_ROW = "SELECT count(*) FROM character_inventory "
       + "WHERE character_id=? AND " + SERIAL + "=? AND stack_count=? AND item_id=?";
+  private static final String CHECK_SALVAGE_VAULT = "SELECT count(*) FROM p14_salvage_recovery "
+      + "WHERE character_id=? AND uid=? AND item_id=? "
+      + "AND ((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?";
 
   private StockIdentity() {}
 
@@ -96,6 +99,15 @@ public final class StockIdentity {
     int expected = remaining > 0 ? 1 : 0;
     verify(connection, uid, expected);
     if (remaining < 0 || scalar(connection, CHECK_ROW, owner, uid, remaining, item) != expected) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+  }
+
+  public static void assertSalvageVaultCustody(
+      Connection connection, long owner, long uid, String item) throws SQLException {
+    verify(connection, uid, 1);
+    if (!table(connection, "p14_salvage_recovery")
+        || scalar(connection, CHECK_SALVAGE_VAULT, owner, uid, item, uid) != 1) {
       throw new BusinessRejectionException("Stock count or owner diverged");
     }
   }

@@ -27,6 +27,7 @@ public final class L135StockIdentityCustodyTest {
     testDuplicateCustodyRejectedAcrossAllSixExternalTables();
     testSingleCustodyInExternalTableAndAbsentZeroCheck();
     testReleasedRecordsDoNotTriggerFalsePositive();
+    testAssertSalvageVaultCustody();
     System.out.println("PASS L135StockIdentityCustodyTest checks=" + checks);
   }
 
@@ -149,6 +150,42 @@ public final class L135StockIdentityCustodyTest {
       check(StockIdentity.owned(conn, OWNER_ID, 30L) == BASE_UID, "存在已释放记录时 owned 应正常返回 UID");
       StockIdentity.verify(conn, BASE_UID, 1);
       checks++;
+    }
+  }
+
+  private static void testAssertSalvageVaultCustody() throws Exception {
+    long serialHi = BASE_UID >>> 32;
+    long serialLo = BASE_UID & 0xFFFFFFFFL;
+    try (Connection conn = openMemoryDb()) {
+      createCharacterInventory(conn);
+      exec(conn, """
+          CREATE TABLE p14_salvage_recovery(
+            ticket INTEGER PRIMARY KEY,
+            uid INTEGER NOT NULL,
+            character_id INTEGER NOT NULL,
+            item_id TEXT NOT NULL,
+            item_serial INTEGER NOT NULL,
+            item_serial_hi INTEGER
+          )
+          """);
+      exec(conn, "INSERT INTO p14_salvage_recovery(ticket, uid, character_id, item_id, item_serial, item_serial_hi) "
+          + "VALUES(1, " + BASE_UID + ", " + OWNER_ID + ", 'Blade_Vault', " + serialLo + ", " + serialHi + ")");
+
+      StockIdentity.assertSalvageVaultCustody(conn, OWNER_ID, BASE_UID, "Blade_Vault");
+      checks++;
+
+      expectRejected(() -> StockIdentity.assertSalvageVaultCustody(conn, OWNER_ID + 1, BASE_UID, "Blade_Vault"),
+          "归属角色不匹配时 assertSalvageVaultCustody 必须拒绝");
+      expectRejected(() -> StockIdentity.assertSalvageVaultCustody(conn, OWNER_ID, BASE_UID, "Blade_Other"),
+          "item_id 不匹配时 assertSalvageVaultCustody 必须拒绝");
+
+      insertInventoryRow(conn, 40L, OWNER_ID, serialLo, serialHi, "Blade_Vault", 1);
+      expectRejected(() -> StockIdentity.assertSalvageVaultCustody(conn, OWNER_ID, BASE_UID, "Blade_Vault"),
+          "背包与保险库并存时 assertSalvageVaultCustody 必须拒绝");
+
+      exec(conn, "DELETE FROM p14_salvage_recovery WHERE ticket=1");
+      expectRejected(() -> StockIdentity.assertSalvageVaultCustody(conn, OWNER_ID, BASE_UID, "Blade_Vault"),
+          "仅背包持有而不在保险库时 assertSalvageVaultCustody 必须拒绝");
     }
   }
 
