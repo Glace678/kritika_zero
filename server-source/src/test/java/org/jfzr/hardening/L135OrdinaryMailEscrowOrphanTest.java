@@ -33,6 +33,9 @@ public final class L135OrdinaryMailEscrowOrphanTest {
       testCashExchangeDiaOverflowMailCleared(conn);
       testCashExchangeEscrowCashSourceCleared(conn);
       testLegacyGoldSystemMailStillRecognized(conn);
+      testBettingRewardOpcode0xAB57Cleared(conn);
+      testBettingRewardLegacyOpcode0xA89CCleared(conn);
+      testBettingRewardForgedAssetOrSourceRejected(conn);
       testUnbookedLegacyAndGmMailReturnNull(conn);
       testInvalidOpcodeSourceOrMismatchRejected(conn);
       assertDoubleEntryBalanced(conn);
@@ -123,6 +126,86 @@ public final class L135OrdinaryMailEscrowOrphanTest {
         "原有 0x3356 金币兜底邮件仍正常识别");
     OrdinaryMailJournal.claimed(conn, seller, mail, booked, 950L, 0L);
     check(netEscrowBalance(conn, sink) == 0L, "原有 0x3356 领取后净余额归 0");
+  }
+
+  private static void testBettingRewardOpcode0xAB57Cleared(Connection conn) throws SQLException {
+    long winner = 311L;
+    long mailId = 3101L;
+    int payout = 3000;
+    String sink = "escrow:mail:" + winner + ":" + mailId;
+    var ledger = new UnifiedGameLedgerRepository(conn, 0xAB57, "bet:payout:7303:311");
+    ledger.transfer("betting:round:7303", sink, "GOLD", 0L, payout, 0L, payout);
+
+    Message mail = mailRow(mailId, payout, "", 0);
+    BookedEscrow booked = OrdinaryMailJournal.bookedEscrow(conn, winner, mail, 0L, List.of());
+    check(booked != null && sink.equals(booked.account())
+        && booked.gold() == payout && booked.dia() == 0L && booked.items().isEmpty(),
+        "0xAB57 竞猜溢出派奖邮件应返回有效 GOLD 凭证");
+
+    OrdinaryMailJournal.claimed(conn, winner, mail, booked, payout, 0L);
+    check(netEscrowBalance(conn, sink) == 0L, "0xAB57 竞猜邮件领取后 escrow:mail:* 净余额严格归 0");
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(conn, winner, mail, 0L, List.of()),
+        "0xAB57 领取后重复校验应拒绝");
+  }
+
+  private static void testBettingRewardLegacyOpcode0xA89CCleared(Connection conn) throws SQLException {
+    long winner = 312L;
+    long mailId = 3102L;
+    int payout = 2500;
+    String sink = "escrow:mail:" + winner + ":" + mailId;
+    var ledger = new UnifiedGameLedgerRepository(conn, 0xA89C, "bet:payout:legacy:7304:312");
+    ledger.transfer("betting:round:7304", sink, "GOLD", 0L, payout, 0L, payout);
+
+    Message mail = mailRow(mailId, payout, "", 0);
+    BookedEscrow booked = OrdinaryMailJournal.bookedEscrow(conn, winner, mail, 0L, List.of());
+    check(booked != null && sink.equals(booked.account())
+        && booked.gold() == payout && booked.dia() == 0L && booked.items().isEmpty(),
+        "历史 0xA89C 竞猜派奖邮件应保持向后兼容");
+
+    OrdinaryMailJournal.claimed(conn, winner, mail, booked, payout, 0L);
+    check(netEscrowBalance(conn, sink) == 0L, "历史 0xA89C 竞猜邮件领取后 escrow:mail:* 净余额严格归 0");
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(conn, winner, mail, 0L, List.of()),
+        "历史 0xA89C 领取后重复校验应拒绝");
+  }
+
+  private static void testBettingRewardForgedAssetOrSourceRejected(Connection conn) throws SQLException {
+    long owner = 313L;
+    String itemId = "Material_Accessory_01";
+
+    String forgedDiaSink = "escrow:mail:" + owner + ":3103";
+    new UnifiedGameLedgerRepository(conn, 0xAB57, "bad:ab57:dia")
+        .transfer("betting:round:7305", forgedDiaSink, "DIA", 0L, 100L, 0L, 100L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(3103L, 0, "", 0), 100L, List.of()),
+        "0xAB57 携带 DIA 资产应拒绝");
+
+    String forgedItemSink = "escrow:mail:" + owner + ":3104";
+    new UnifiedGameLedgerRepository(conn, 0xAB57, "bad:ab57:item")
+        .transfer("betting:round:7305", forgedItemSink, "ITEM:" + itemId, 903104L, 1, 0, 1);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(3104L, 0, itemId, 1), 0L, List.of(itemSpec(903104L, itemId, 1))),
+        "0xAB57 携带 ITEM:* 资产应拒绝");
+
+    String forgedCharSourceSink = "escrow:mail:" + owner + ":3105";
+    new UnifiedGameLedgerRepository(conn, 0xAB57, "bad:ab57:char-source")
+        .transfer("character:314", forgedCharSourceSink, "GOLD", 0L, 500L, 0L, 500L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(3105L, 500, "", 0), 0L, List.of()),
+        "0xAB57 非 betting:round:* (character:*) 来源应拒绝");
+
+    String forgedSystemSourceSink = "escrow:mail:" + owner + ":3106";
+    new UnifiedGameLedgerRepository(conn, 0xAB57, "bad:ab57:system-source")
+        .transfer("system:betting", forgedSystemSourceSink, "GOLD", 0L, 500L, 0L, 500L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(3106L, 500, "", 0), 0L, List.of()),
+        "0xAB57 非 betting:round:* (system:*) 来源应拒绝");
+
+    String forgedLegacyDiaSink = "escrow:mail:" + owner + ":3107";
+    new UnifiedGameLedgerRepository(conn, 0xA89C, "bad:a89c:dia")
+        .transfer("betting:round:7305", forgedLegacyDiaSink, "DIA", 0L, 100L, 0L, 100L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(3107L, 0, "", 0), 100L, List.of()),
+        "0xA89C 携带 DIA 资产应拒绝");
   }
 
   private static void testUnbookedLegacyAndGmMailReturnNull(Connection conn) throws SQLException {
