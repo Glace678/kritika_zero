@@ -817,6 +817,8 @@ final class EquipmentIdentificationValues {
       int opcode,
       String errorMsg)
       throws SQLException {
+    RepairAndOptionService.ensureNotInActiveEscrow(
+        connection, owner, gear == null ? List.of() : List.of(gear.id()));
     String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
         ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
         : "";
@@ -857,6 +859,7 @@ final class EquipmentIdentificationValues {
   static RewardInventory.Removed decrementRow(
       Connection connection, long owner, FeatureDb.InvRow before, boolean journal, int opcode)
       throws SQLException {
+    RepairAndOptionService.ensureNotInActiveEscrow(connection, owner, List.of(before.id()));
     var after = before.count() == 1 ? null : new FeatureDb.InvRow(
         before.id(), before.slot(), before.tab(), before.itemRowId(),
         before.itemId(), before.count() - 1, false, before.optionChoice());

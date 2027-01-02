@@ -179,6 +179,7 @@ public final class RepairAndOptionService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          ensureNotInActiveEscrow(connection, owner, List.of(instance));
           var currentGear = one(connection, owner, instance);
           if (currentGear.worn == null) {
             throw new IllegalArgumentException("Not worn");
@@ -229,7 +230,16 @@ public final class RepairAndOptionService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          ensureNotInActiveEscrow(
+              connection, owner, selected == null ? List.of() : List.of(selected));
           var items = repairItems(connection, owner, selected, includeBag);
+          if (selected == null && !items.isEmpty()) {
+            var targetIds = new ArrayList<Long>(items.size());
+            for (var item : items) {
+              targetIds.add(item.id);
+            }
+            ensureNotInActiveEscrow(connection, owner, targetIds);
+          }
           var changed = new ArrayList<Gear>();
           int fee = 0;
           for (var currentGear : items) {
@@ -350,7 +360,10 @@ public final class RepairAndOptionService {
       String protectorId, String evaluationId, Map<Integer, String> changeOptions,
       long seed, int opcode)
       throws SQLException {
-    Gear gear = one(connection, owner, equipmentInstance(connection, owner, 0L, tab, slot));
+    ensureNotInActiveEscrow(connection, owner, List.of());
+    long targetId = equipmentInstance(connection, owner, 0L, tab, slot);
+    ensureNotInActiveEscrow(connection, owner, List.of(targetId));
+    Gear gear = one(connection, owner, targetId);
     if (gear.worn != null) {
       throw new IllegalArgumentException("Equipped gear cannot be reforged");
     }
@@ -420,9 +433,14 @@ public final class RepairAndOptionService {
 
   private PendingConfirm confirmPendingReidentifyTx(
       Connection connection, long owner, Long instanceId, boolean confirm) throws SQLException {
+    ensureNotInActiveEscrow(
+        connection, owner, instanceId == null ? List.of() : List.of(instanceId));
     var pending = EquipmentIdentificationValues.loadPending(connection, owner, instanceId);
     if (pending == null) {
       return null;
+    }
+    if (instanceId == null || !instanceId.equals(pending.instanceId())) {
+      ensureNotInActiveEscrow(connection, owner, List.of(pending.instanceId()));
     }
     Gear gear = findOwnedGear(connection, owner, pending.instanceId());
     if (gear == null) {
@@ -522,7 +540,12 @@ public final class RepairAndOptionService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          ensureNotInActiveEscrow(
+              connection, owner, instance > 0L ? List.of(instance) : List.of());
           long target = equipmentInstance(connection, owner, instance, tab, slot);
+          if (tab != null) {
+            ensureNotInActiveEscrow(connection, owner, List.of(target));
+          }
           Gear currentGear = one(connection, owner, target);
           boolean reforge = catalyst != null;
           if (reforge && currentGear.worn != null) {
@@ -638,6 +661,130 @@ public final class RepairAndOptionService {
           CraftingService.removeUnexpiredMaterials(connection, owner, entry.getKey(), entry.getValue()));
     }
     return fee;
+  }
+
+  static void ensureNotInActiveEscrow(
+      Connection conn, long owner, Collection<Long> targetInstanceIds) throws SQLException {
+    checkActiveP12TradeEscrow(conn, owner);
+    checkActiveTradeSession(conn, owner);
+    checkHeldTradeEscrowItems(conn, owner, targetInstanceIds);
+    checkMarketEscrowedEnchants(conn, targetInstanceIds);
+  }
+
+  private static void checkActiveP12TradeEscrow(Connection conn, long owner) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_trade_escrow")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM p12_trade_escrow"
+            + " WHERE (initiator_id=? OR partner_id=?)"
+            + " AND state IN ('OPEN','LOCKED','ESCROW') LIMIT 1";
+    if (existsTwoLongs(conn, sql, owner, owner)) {
+      throw new IllegalArgumentException("Active p12 trade escrow blocks repair/option operation");
+    }
+  }
+
+  private static void checkActiveTradeSession(Connection conn, long owner) throws SQLException {
+    if (!TradeModels.tableExists(conn, "trade_sessions")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM trade_sessions"
+            + " WHERE (initiator_id=? OR partner_id=?)"
+            + " AND status IN ('OPEN','FIRST_CONFIRMED') LIMIT 1";
+    if (existsTwoLongs(conn, sql, owner, owner)) {
+      throw new IllegalArgumentException("Active trade session blocks repair/option operation");
+    }
+  }
+
+  private static void checkHeldTradeEscrowItems(
+      Connection conn, long owner, Collection<Long> targetInstanceIds) throws SQLException {
+    if (!TradeModels.tableExists(conn, "trade_escrow_items")) {
+      return;
+    }
+    String ownerSql =
+        "SELECT 1 FROM trade_escrow_items WHERE owner_id=? AND state='HELD' LIMIT 1";
+    if (existsOneLong(conn, ownerSql, owner)) {
+      throw new IllegalArgumentException("Held trade escrow item blocks repair/option operation");
+    }
+    if (targetInstanceIds == null || targetInstanceIds.isEmpty()) {
+      return;
+    }
+    boolean hasSerial = TradeModels.columnExists(conn, "character_inventory", "item_serial");
+    boolean hasSerialHi =
+        hasSerial && TradeModels.columnExists(conn, "character_inventory", "item_serial_hi");
+    String itemSql =
+        "SELECT 1 FROM trade_escrow_items"
+            + " WHERE state='HELD' AND (item_uid=? OR origin_uid=?) LIMIT 1";
+    for (Long instanceId : targetInstanceIds) {
+      if (instanceId == null || instanceId <= 0L) {
+        continue;
+      }
+      long canonicalUid = resolveCanonicalUid(conn, instanceId, hasSerial, hasSerialHi);
+      if (existsTwoLongs(conn, itemSql, instanceId, instanceId)
+          || (canonicalUid != instanceId && existsTwoLongs(conn, itemSql, canonicalUid, canonicalUid))) {
+        throw new IllegalArgumentException("Target item is held in trade escrow: " + instanceId);
+      }
+    }
+  }
+
+  private static long resolveCanonicalUid(
+      Connection conn, long instanceId, boolean hasSerial, boolean hasSerialHi)
+      throws SQLException {
+    if (!hasSerial) {
+      return instanceId;
+    }
+    String sql = hasSerialHi
+        ? "SELECT item_serial, item_serial_hi FROM character_inventory WHERE id=? LIMIT 1"
+        : "SELECT item_serial, 0 FROM character_inventory WHERE id=? LIMIT 1";
+    try (var stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, instanceId);
+      try (var rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return instanceId;
+        }
+        return TradeModels.canonicalUid(instanceId, rows.getLong(1), rows.getLong(2));
+      }
+    }
+  }
+
+  private static void checkMarketEscrowedEnchants(
+      Connection conn, Collection<Long> targetInstanceIds) throws SQLException {
+    if (targetInstanceIds == null
+        || targetInstanceIds.isEmpty()
+        || !TradeModels.tableExists(conn, "character_item_enchants")
+        || !TradeModels.columnExists(conn, "character_item_enchants", "market_product_id")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM character_item_enchants"
+            + " WHERE inventory_id=? AND market_product_id!=0 LIMIT 1";
+    for (Long instanceId : targetInstanceIds) {
+      if (instanceId != null && instanceId > 0L && existsOneLong(conn, sql, instanceId)) {
+        throw new IllegalArgumentException(
+            "Market-escrowed item blocks repair/option operation: " + instanceId);
+      }
+    }
+  }
+
+  private static boolean existsOneLong(Connection conn, String sql, long arg) throws SQLException {
+    try (var stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, arg);
+      try (var rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean existsTwoLongs(Connection conn, String sql, long arg1, long arg2)
+      throws SQLException {
+    try (var stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, arg1);
+      stmt.setLong(2, arg2);
+      try (var rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
 }
