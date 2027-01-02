@@ -282,11 +282,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         inputBuffer.skipBytes(readableBytes);
       }
     } catch (Exception readFailure) {
-      log.error(
-          "[{}] 处理数据失败: {}", new Object[] {this.session, readFailure.toString(), readFailure});
-      this.closed = true;
-      this.discardBuffered();
-      channelContext.close();
+      this.failAndClose(channelContext, readFailure, "处理数据失败");
     } finally {
       ReferenceCountUtil.release(message);
     }
@@ -406,7 +402,11 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       this.discardBuffered();
       return;
     }
-    this.pump();
+    try {
+      this.pump();
+    } catch (Exception readFailure) {
+      this.failAndClose(null, readFailure, "延迟泵处理数据失败");
+    }
   }
 
   private void updateIdleWatch(long now) {
@@ -673,6 +673,12 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       return;
     }
     super.userEventTriggered(channelContext, evt);
+  }
+
+  private void failAndClose(
+      ChannelHandlerContext channelContext, Exception failure, String closeReason) {
+    log.error("[{}] 处理数据失败: {}", new Object[] {this.session, failure.toString(), failure});
+    this.c_close(channelContext, closeReason);
   }
 
   private void c_close(String reason) {
