@@ -21,6 +21,9 @@ public final class L012CardDeckPresetService {
   public static final int MAX_PRESETS = 5;
   public static final int MAX_DECK_SLOTS = CardDeckSupport.MAX_DECK_SLOTS;
   private static final String SUMMARY_REV_TRIGGER_INSERT = "p9_rev_card_deck_summary_INSERT";
+  private static final L012CardSynergyCalculator.SynergyResult EMPTY_SYNERGY =
+      new L012CardSynergyCalculator.SynergyResult(
+          java.util.Map.of(), java.util.Map.of(), java.util.Map.of(), List.of());
 
   public record PresetSlot(
       int presetIndex,
@@ -104,6 +107,7 @@ public final class L012CardDeckPresetService {
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       ensureSchema(connection);
+      migrateLegacyDeckToPresetZeroIfNeeded(connection, accountId);
       validateZeroTrustEquip(connection, accountId, presetIndex, slotIndex, cardId);
       exec(
           connection,
@@ -137,6 +141,7 @@ public final class L012CardDeckPresetService {
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       ensureSchema(connection);
+      migrateLegacyDeckToPresetZeroIfNeeded(connection, accountId);
       int deleted =
           exec(
               connection,
@@ -167,6 +172,7 @@ public final class L012CardDeckPresetService {
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       ensureSchema(connection);
+      migrateLegacyDeckToPresetZeroIfNeeded(connection, accountId);
       validatePresetBeforeSwitch(connection, accountId, targetPresetIndex);
       exec(
           connection,
@@ -215,14 +221,12 @@ public final class L012CardDeckPresetService {
   public static L012CardSynergyCalculator.SynergyResult evaluateActiveSynergy(
       Database db, long accountId, String resourceRoot) throws SQLException {
     if (db == null || accountId <= 0) {
-      return new L012CardSynergyCalculator.SynergyResult(
-          java.util.Map.of(), java.util.Map.of(), java.util.Map.of(), List.of());
+      return EMPTY_SYNERGY;
     }
     try (Connection connection = db.open()) {
       if (!tableExists(connection, "l012_card_deck_preset_slot")
           || !tableExists(connection, "account_login_card")) {
-        return new L012CardSynergyCalculator.SynergyResult(
-            java.util.Map.of(), java.util.Map.of(), java.util.Map.of(), List.of());
+        return EMPTY_SYNERGY;
       }
       int active =
           tableExists(connection, "l012_card_deck_active_preset")
@@ -325,7 +329,7 @@ public final class L012CardDeckPresetService {
     }
     if (tableExists(connection, "p3_status_revision")
         && tableExists(connection, "game_character")
-        && !triggerExists(connection, SUMMARY_REV_TRIGGER_INSERT)) {
+        && !sqliteObjectExists(connection, "trigger", SUMMARY_REV_TRIGGER_INSERT)) {
       exec(
           connection,
           "INSERT INTO p3_status_revision(character_id,revision)"
@@ -358,22 +362,49 @@ public final class L012CardDeckPresetService {
   private static int readActivePresetOrDefault(Connection connection, long accountId)
       throws SQLException {
     String sql = "SELECT active_preset FROM l012_card_deck_active_preset WHERE account_id=?";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
+    return (int) scalarLong(connection, sql, accountId);
+  }
+
+  private static void migrateLegacyDeckToPresetZeroIfNeeded(Connection connection, long accountId)
+      throws SQLException {
+    long existing =
+        scalarLong(
+            connection,
+            "SELECT (SELECT count(*) FROM l012_card_deck_active_preset WHERE account_id=?)"
+                + " + (SELECT count(*) FROM l012_card_deck_preset_slot WHERE account_id=?)",
+            accountId,
+            accountId);
+    if (existing > 0
+        || !tableExists(connection, "account_login_card")
+        || !tableExists(connection, "RandomCardInfo")) {
+      return;
     }
+    exec(
+        connection,
+        "INSERT OR IGNORE INTO l012_card_deck_preset_slot"
+            + "(account_id,preset_index,slot_index,card_id,updated_at)"
+            + " SELECT DISTINCT p.account_id,0,p.slot_index,p.card_id,p.updated_at"
+            + " FROM p9_card_deck_slot p JOIN account_login_card c"
+            + " ON c.account_id=p.account_id AND c.card_id=p.card_id"
+            + " INNER JOIN RandomCardInfo r ON r.Id=p.card_id"
+            + " WHERE p.account_id=? AND p.slot_index>=0 AND p.slot_index<? AND c.count>0"
+            + " ORDER BY p.slot_index",
+        accountId,
+        MAX_DECK_SLOTS);
   }
 
   private static List<PresetSlot> readPresetSlots(
       Connection connection, long accountId, int presetIndex) throws SQLException {
+    if (!tableExists(connection, "RandomCardInfo")) {
+      return List.of();
+    }
     List<PresetSlot> out = new ArrayList<>();
     String sql =
-        "SELECT s.preset_index, s.slot_index, s.card_id, c.count, c.level,"
+        "SELECT DISTINCT s.preset_index, s.slot_index, s.card_id, c.count, c.level,"
             + " c.win_count, c.draw_count, c.lose_count"
             + " FROM l012_card_deck_preset_slot s JOIN account_login_card c"
             + " ON c.account_id=s.account_id AND c.card_id=s.card_id"
+            + " INNER JOIN RandomCardInfo r ON r.Id=s.card_id"
             + " WHERE s.account_id=? AND s.preset_index=? AND c.count>0"
             + " ORDER BY s.slot_index";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -432,26 +463,13 @@ public final class L012CardDeckPresetService {
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    return sqliteObjectExists(connection, "table", tableName);
   }
 
-  private static boolean triggerExists(Connection connection, String triggerName)
+  private static boolean sqliteObjectExists(Connection connection, String type, String name)
       throws SQLException {
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=? LIMIT 1")) {
-      ps.setString(1, triggerName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    String sql = "SELECT count(*) FROM sqlite_master WHERE type=? AND name=?";
+    return scalarLong(connection, sql, type, name) > 0;
   }
 
   private static void require(boolean condition, String message) {
