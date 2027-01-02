@@ -16,6 +16,7 @@ import io.netty.channel.local.LocalServerChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -29,6 +30,7 @@ import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageG12LifecycleBridge;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -729,9 +731,34 @@ public final class PracticeResetGateAndGmGuardsRegression {
     return false;
   }
 
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
   private static List<Packet> dispatch(Database db, Session session, int opcode, byte[] body) {
     List<Packet> replies = new ArrayList<>();
-    P12WaveRouter.dispatch(db, session, new Packet(opcode, body), replies::add);
+    byte[] wireBody = body;
+    if (session != null
+        && session.channel() != null
+        && (opcode == P12CombatStageService.OP_JOIN_TEST_VILLAGE
+            || opcode == P12CombatStageService.OP_JOIN_TEST_STAGE
+            || opcode == P12CombatStageService.OP_RENEW_PRACTICE)) {
+      wireBody = wrapNativeEnvelope(opcode, body, 1);
+    }
+    P12WaveRouter.dispatch(db, session, new Packet(opcode, wireBody), replies::add);
     return replies;
   }
 

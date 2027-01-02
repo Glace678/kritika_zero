@@ -18,6 +18,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -390,13 +391,31 @@ public final class RechallengeEntryTxnCleanupRegression {
     }
   }
 
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
   private static int rechallengeResult(GameContext ctx, Session session) {
     EmbeddedChannel ch = (EmbeddedChannel) session.channel();
     while (ch.readOutbound() != null) {
       // drain
     }
+    byte[] reqBody = wrapNativeEnvelope(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0], 1);
     boolean handled = P12WaveRouter.tryHandle(
-        ctx, session, new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]));
+        ctx, session, new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, reqBody));
     check(handled, "P12WaveRouter.tryHandle handled 0xBDD4");
     ByteBuf out = ch.readOutbound();
     check(out != null, "0xBDD4 emitted reply packet on EmbeddedChannel");
@@ -421,7 +440,11 @@ public final class RechallengeEntryTxnCleanupRegression {
   private static Map<String, Object> dispatchAndDecode(
       Database db, Session session, int opcode, byte[] body) {
     List<Packet> sink = new ArrayList<>();
-    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    byte[] wireBody = body;
+    if (session != null && session.channel() != null) {
+      wireBody = wrapNativeEnvelope(opcode, body, 1);
+    }
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, wireBody), sink::add);
     check(handled && sink.size() == 1, "single reply for opcode 0x" + Integer.toHexString(opcode));
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
   }

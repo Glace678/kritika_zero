@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,6 +19,7 @@ import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.game.MonsterLootSync;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -464,7 +466,10 @@ public final class StageIntrusionSummonTransformRegression {
       spawnAliveMonster(liveHero, 0, 900301, "Mob_Slime01");
 
       byte[] spoofBody =
-          new PacketWriter().bytes(RoleListBuilder.wstr("QuestBoss_999")).u8(1).toByteArray();
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_TRANSFORM_MONSTER,
+              new PacketWriter().bytes(RoleListBuilder.wstr("QuestBoss_999")).u8(1).toByteArray(),
+              1);
       Map<String, Object> spoofReply =
           dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, spoofBody);
       check(
@@ -473,7 +478,10 @@ public final class StageIntrusionSummonTransformRegression {
           "online 0xD509 rejects non-whitelisted QuestBoss_999 spoof");
 
       byte[] validBody =
-          new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_TRANSFORM_MONSTER,
+              new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray(),
+              2);
       Map<String, Object> validReply =
           dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBody);
       check(
@@ -498,7 +506,10 @@ public final class StageIntrusionSummonTransformRegression {
         liveHero.dungeonRunId("run-live-001");
 
         byte[] body =
-            new PacketWriter().bytes(RoleListBuilder.wstr("Boss_Goblin01")).u8(1).toByteArray();
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_TRANSFORM_MONSTER,
+                new PacketWriter().bytes(RoleListBuilder.wstr("Boss_Goblin01")).u8(1).toByteArray(),
+                3);
         Map<String, Object> reply =
             dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, body);
         check(
@@ -511,6 +522,23 @@ public final class StageIntrusionSummonTransformRegression {
       channel.finishAndReleaseAll();
       deleteDbFiles(liveDbPath);
     }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void deleteDbFiles(Path dbPath) throws Exception {
