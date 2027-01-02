@@ -9,15 +9,11 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
+import org.jfzr.redteam.guards.L089_ClassSkillConsistencyGuard;
 
 public final class ClassSkillDao {
   private final Database db;
@@ -71,147 +67,8 @@ public final class ClassSkillDao {
   }
 
   public void ensureInitialSkills(long ensureInitialSkillsId, String ensureInitialSkillsKey) {
-    ArrayList entries = new ArrayList<>(this.initialSkillIds(ensureInitialSkillsKey, 1));
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-    List currentEntries = this.defaultQuickSlotSkills(ensureInitialSkillsKey);
-
-    for (int index = 0; index < currentEntries.size(); index++) {
-      orderedLookup.put((String) currentEntries.get(index), index + 1);
-      if (!entries.contains(currentEntries.get(index))) {
-        entries.add((String) currentEntries.get(index));
-      }
-    }
-
-    try (Connection connection = this.db.open();
-        java.sql.Statement tx = connection.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-
-      try {
-        if (repairExistingSkills(connection, tx, ensureInitialSkillsId, entries, orderedLookup)) {
-          return;
-        }
-
-        seedInitialSkills(connection, ensureInitialSkillsId, entries, orderedLookup);
-
-        SkillGrowthDao.synchronize(connection, ensureInitialSkillsId);
-        initializeMissingDefaultSlots(connection, ensureInitialSkillsId, orderedLookup);
-        tx.execute("COMMIT");
-      } catch (Exception failure) {
-        TransactionRollback.statement(tx, failure);
-        throw failure;
-      }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Initialize character skills failed", currentFailure);
-    }
-  }
-
-  private static void repairInitialSkillRows(
-      Connection connection, long repairInitialSkillRowsId, List<String> entries) throws Exception {
-    try (PreparedStatement findCharacterQuickSlotState =
-        connection.prepareStatement(
-            "SELECT 1 FROM character_quick_slot_state WHERE character_id=? UNION ALL SELECT 1 FROM"
-                + " character_skill WHERE character_id=? AND source NOT IN"
-                + " ('initial','Skill.initial','skill-auto-growth') LIMIT 1")) {
-      findCharacterQuickSlotState.setLong(1, repairInitialSkillRowsId);
-      findCharacterQuickSlotState.setLong(2, repairInitialSkillRowsId);
-
-      try (ResultSet rows = findCharacterQuickSlotState.executeQuery()) {
-        if (rows.next()) {
-          return;
-        }
-      }
-    }
-
-    try (PreparedStatement insertCharacterSkill =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO"
-                + " character_skill(character_id,skill_id,level,source,created_at,updated_at)"
-                + " VALUES(?,?,1,'Skill.initial',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")) {
-      for (String text : entries) {
-        insertCharacterSkill.setLong(1, repairInitialSkillRowsId);
-        insertCharacterSkill.setString(2, text);
-        insertCharacterSkill.addBatch();
-      }
-
-      insertCharacterSkill.executeBatch();
-    }
-  }
-
-  private List<String> defaultQuickSlotSkills(String defaultQuickSlotSkillsKey) {
-    ArrayList entries = new ArrayList();
-
-    ArrayList currentEntries;
-    try (Connection connection = this.db.open();
-        PreparedStatement findPromotionDefaultQuickSlot =
-            connection.prepareStatement(
-                "SELECT skill_id FROM promotion_default_quick_slot WHERE class_id=? ORDER"
-                    + " BY slot"); ) {
-      findPromotionDefaultQuickSlot.setString(1, defaultQuickSlotSkillsKey);
-
-      try (ResultSet rows = findPromotionDefaultQuickSlot.executeQuery()) {
-        while (rows.next()) {
-          entries.add(rows.getString(1));
-        }
-      }
-
-      currentEntries = entries;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read default quick slots failed", failure);
-    }
-    return currentEntries;
-  }
-
-  private static void initializeMissingDefaultSlots(
-      Connection connection, long identifier, Map<String, Integer> lookup) throws Exception {
-    try (PreparedStatement findCharacterQuickSlotState =
-        connection.prepareStatement(
-            "SELECT 1 FROM character_quick_slot_state WHERE character_id=?")) {
-      findCharacterQuickSlotState.setLong(1, identifier);
-
-      try (ResultSet rows = findCharacterQuickSlotState.executeQuery()) {
-        if (rows.next()) {
-          return;
-        }
-      }
-    }
-
-    boolean enabled;
-    try (PreparedStatement findCharacterSkill =
-        connection.prepareStatement(
-            "SELECT 1 FROM character_skill WHERE character_id=? AND slot_order IS NOT NULL UNION"
-                + " ALL SELECT 1 FROM character_item_quick_slot WHERE character_id=? LIMIT 1")) {
-      findCharacterSkill.setLong(1, identifier);
-      findCharacterSkill.setLong(2, identifier);
-
-      try (ResultSet currentRows = findCharacterSkill.executeQuery()) {
-        enabled = currentRows.next();
-      }
-    }
-
-    if (!enabled) {
-      enabled = hasUserAdjustedDefaultSlots(connection, identifier, lookup);
-    }
-
-    if (!enabled) {
-      for (Entry entry : lookup.entrySet()) {
-        try (PreparedStatement updateCharacterSkill =
-            connection.prepareStatement(
-                "UPDATE character_skill SET slot_order=? WHERE character_id=? AND skill_id=? AND"
-                    + " level>0")) {
-          updateCharacterSkill.setInt(1, (Integer) entry.getValue());
-          updateCharacterSkill.setLong(2, identifier);
-          updateCharacterSkill.setString(3, (String) entry.getKey());
-          updateCharacterSkill.executeUpdate();
-        }
-      }
-    }
-
-    try (PreparedStatement insertCharacterQuickSlotState =
-        connection.prepareStatement(
-            "INSERT INTO character_quick_slot_state(character_id) VALUES(?)")) {
-      insertCharacterQuickSlotState.setLong(1, identifier);
-      insertCharacterQuickSlotState.executeUpdate();
-    }
+    L089_ClassSkillConsistencyGuard.ensureInitialSkillsConsistent(
+        this.db, ensureInitialSkillsId, ensureInitialSkillsKey);
   }
 
   public List<ClassSkillDao.Skill> listByClass(String listByClassKey) {
@@ -284,77 +141,4 @@ public final class ClassSkillDao {
 
   public static record SkillState(
       List<String> ids, List<Integer> levels, List<Integer> activeFlags) {}
-
-  private static boolean repairExistingSkills(
-      Connection connection,
-      java.sql.Statement tx,
-      long ensureInitialSkillsId,
-      List<String> entries,
-      Map<String, Integer> orderedLookup)
-      throws Exception {
-    try (PreparedStatement findCharacterSkill =
-        connection.prepareStatement("SELECT 1 FROM character_skill WHERE character_id=? LIMIT 1")) {
-      findCharacterSkill.setLong(1, ensureInitialSkillsId);
-
-      try (ResultSet rows = findCharacterSkill.executeQuery()) {
-        if (rows.next()) {
-          repairInitialSkillRows(connection, ensureInitialSkillsId, entries);
-          initializeMissingDefaultSlots(connection, ensureInitialSkillsId, orderedLookup);
-          SkillGrowthDao.synchronize(connection, ensureInitialSkillsId);
-          tx.execute("COMMIT");
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  private static void seedInitialSkills(
-      Connection connection,
-      long ensureInitialSkillsId,
-      List<String> entries,
-      Map<String, Integer> orderedLookup)
-      throws Exception {
-    try (PreparedStatement insertCharacterSkill =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO"
-                + " character_skill(character_id,skill_id,level,source,slot_order,created_at,updated_at)"
-                + " VALUES(?,?,1,'Skill.initial',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")) {
-      for (String text : entries) {
-        insertCharacterSkill.setLong(1, ensureInitialSkillsId);
-        insertCharacterSkill.setString(2, text);
-        Integer number = (Integer) orderedLookup.get(text);
-        if (number == null) {
-          insertCharacterSkill.setNull(3, 4);
-        } else {
-          insertCharacterSkill.setInt(3, number);
-        }
-
-        insertCharacterSkill.addBatch();
-      }
-
-      insertCharacterSkill.executeBatch();
-    }
-  }
-
-  private static boolean hasUserAdjustedDefaultSlots(
-      Connection connection, long identifier, Map<String, Integer> lookup) throws Exception {
-    for (String text : lookup.keySet()) {
-      try (PreparedStatement currentFindCharacterSkill =
-          connection.prepareStatement(
-              "SELECT 1 FROM character_skill WHERE character_id=? AND skill_id=? AND"
-                  + " updated_at>created_at")) {
-        currentFindCharacterSkill.setLong(1, identifier);
-        currentFindCharacterSkill.setString(2, text);
-
-        try (ResultSet localRows = currentFindCharacterSkill.executeQuery()) {
-          if (localRows.next()) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
-
 }
