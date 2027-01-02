@@ -45,7 +45,8 @@ final class Phase9Expansion {
                 + " CHECK(qty>=0),price INTEGER CHECK(price>0),expires INTEGER)",
             "p9_tickets(id INTEGER PRIMARY KEY,owner INTEGER,created INTEGER,title TEXT,content"
                 + " TEXT,category INTEGER)",
-            "p9_pet_storage(oid INTEGER PRIMARY KEY,owner INTEGER,kind TEXT,n INTEGER)",
+            "p9_pet_storage(oid INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER,kind TEXT,n"
+                + " INTEGER)",
             "p9_selection(owner INTEGER PRIMARY KEY,kind INTEGER,id TEXT,active INTEGER,expires"
                 + " INTEGER)",
             "p9_card_deck_summary(account_id INTEGER NOT NULL,stat_key TEXT NOT NULL,stat_value"
@@ -61,10 +62,93 @@ final class Phase9Expansion {
       statement.execute("CREATE TABLE IF NOT EXISTS " + sql);
     }
 
+    ensurePetStorageAutoIncrement(statement);
     statement.execute(Phase9Plants.HARVEST_TABLE_DDL);
     statement.execute(Phase9Plants.COLLECTION_REWARD_TABLE_DDL);
     statement.execute("CREATE INDEX IF NOT EXISTS p9_soul_owner ON p9_souls(owner)");
     statement.execute("CREATE INDEX IF NOT EXISTS p9_product_owner ON p9_trades(owner,expires)");
+  }
+
+  private static void ensurePetStorageAutoIncrement(Statement statement) throws SQLException {
+    Connection connection = statement.getConnection();
+    String ddl = queryTableDdl(connection, "p9_pet_storage");
+    if (ddl == null || ddl.toUpperCase(Locale.ROOT).contains("AUTOINCREMENT")) {
+      return;
+    }
+    long maxStorageOid = one(connection, "SELECT coalesce(max(oid),0) FROM p9_pet_storage");
+    long maxMailOid = queryMaxPetStorageMailOid(connection);
+    long targetSeq = Math.max(maxStorageOid, maxMailOid);
+    statement.execute("DROP TABLE IF EXISTS p9_pet_storage_mig");
+    statement.execute(
+        "CREATE TABLE p9_pet_storage_mig(oid INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER,kind"
+            + " TEXT,n INTEGER)");
+    statement.execute(
+        "INSERT INTO p9_pet_storage_mig(oid,owner,kind,n) SELECT oid,owner,kind,n FROM"
+            + " p9_pet_storage ORDER BY oid ASC");
+    statement.execute("DROP TABLE p9_pet_storage");
+    statement.execute("ALTER TABLE p9_pet_storage_mig RENAME TO p9_pet_storage");
+    if (targetSeq > 0L
+        && exec(
+                connection,
+                "UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='p9_pet_storage'",
+                targetSeq)
+            == 0) {
+      exec(
+          connection,
+          "INSERT INTO sqlite_sequence(name,seq) VALUES('p9_pet_storage',?)",
+          targetSeq);
+    }
+  }
+
+  private static String queryTableDdl(Connection connection, String table) throws SQLException {
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?")) {
+      ps.setString(1, table);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static long queryMaxPetStorageMailOid(Connection connection) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p4_mail_delivery")) {
+      return 0L;
+    }
+    long maxOid = 0L;
+    try (var ps =
+            connection.prepareStatement(
+                "SELECT source_key FROM p4_mail_delivery WHERE source_key LIKE 'pet_storage:%'");
+        var rs = ps.executeQuery()) {
+      while (rs.next()) {
+        long oid = parsePetStorageMailOid(rs.getString(1));
+        if (oid > maxOid) {
+          maxOid = oid;
+        }
+      }
+    }
+    return maxOid;
+  }
+
+  private static long parsePetStorageMailOid(String sourceKey) {
+    if (sourceKey == null) {
+      return 0L;
+    }
+    String[] parts = sourceKey.split(":");
+    if (parts.length < 3 || !"pet_storage".equals(parts[0])) {
+      return 0L;
+    }
+    String oidText = parts[2];
+    if (oidText.isEmpty() || oidText.length() > 18) {
+      return 0L;
+    }
+    for (int i = 0; i < oidText.length(); i++) {
+      char c = oidText.charAt(i);
+      if (c < '0' || c > '9') {
+        return 0L;
+      }
+    }
+    return Long.parseLong(oidText);
   }
 
   static void installRevisionTriggers(Connection connection) throws SQLException {

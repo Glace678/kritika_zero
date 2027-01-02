@@ -459,6 +459,7 @@ final class Phase9WirePetGarden {
                 ctx.owner)
             == 1);
     if (request.i(1) == 1) {
+      String mailSourceKey = resolvePetStorageMailKey(ctx, connection, oid);
       HomesteadInventoryBridge.grantSingleSourceItem(
           connection,
           ctx.game,
@@ -467,11 +468,44 @@ final class Phase9WirePetGarden {
           n,
           "MATERIAL_TAB",
           "HIGH",
-          "pet_storage:" + ctx.owner + ":" + oid,
+          mailSourceKey,
           "宠物仓库领取",
           "背包空间不足，宠物仓库物品已通过系统邮件发送。");
     }
 
     return n;
+  }
+
+  private static String resolvePetStorageMailKey(
+      Phase9Expansion ctx, Connection connection, long oid) throws SQLException {
+    String baseKey = "pet_storage:" + ctx.owner + ":" + oid;
+    if (!hasMailDeliveryReceipt(connection, ctx.owner, baseKey)) {
+      return baseKey;
+    }
+    String candidate;
+    do {
+      ctx.add(connection, "pet_storage_mail_seq", 1);
+      long seq =
+          one(
+              connection,
+              "SELECT v FROM p9_traits WHERE owner=? AND k=?",
+              ctx.owner,
+              "pet_storage_mail_seq");
+      candidate = baseKey + ":c" + seq;
+    } while (hasMailDeliveryReceipt(connection, ctx.owner, candidate));
+    return candidate;
+  }
+
+  private static boolean hasMailDeliveryReceipt(
+      Connection connection, long owner, String sourceKey) throws SQLException {
+    if (!tableExists(connection, "p4_mail_delivery")) {
+      return false;
+    }
+    return one(
+            connection,
+            "SELECT count(*) FROM p4_mail_delivery WHERE owner=? AND source_key=?",
+            owner,
+            sourceKey)
+        > 0L;
   }
 }
