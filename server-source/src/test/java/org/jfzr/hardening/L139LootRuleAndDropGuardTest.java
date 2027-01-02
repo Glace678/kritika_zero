@@ -252,11 +252,86 @@ public final class L139LootRuleAndDropGuardTest {
             + offlineKill);
   }
 
+  private static void testReturnedToVillageExcludedInRoundRobinAndRandom() {
+    // 4 人队伍下 Bob (charId=2) 主动回城 -> ROUND_ROBIN 仅在场在线顺序 [1, 3, 4] 间轮转。
+    PartyFixture rr = makeParty(4, LootRule.ROUND_ROBIN);
+    launchRun(rr);
+    PartyDungeonSync dsRr = rr.parties.dungeonSync();
+    dsRr.markMemberReturnedToVillage(rr.partySerial, 2);
+    List<Integer> rrOwners = new ArrayList<>();
+    for (int i = 0; i < 9; i++) {
+      var d = dsRr.assignDrop(rr.partySerial, "rr-ret-" + i, "Gem", 1, 1);
+      check(d != null, "rr-ret drop " + i + " assigned");
+      check(d.ownerCharId() != 2, "ROUND_ROBIN 绝不分配给已主动回城的 Bob (2)");
+      rrOwners.add(d.ownerCharId());
+    }
+    check(rrOwners.equals(List.of(1, 3, 4, 1, 3, 4, 1, 3, 4)),
+        "ROUND_ROBIN 仅在在场在线成员 [1,3,4] 间轮转，实际为 " + rrOwners);
+    check(dsRr.assignDrop(rr.partySerial, "rr-ret-0", "Gem", 1, 2) == null,
+        "已回城成员传入既有 dropId 调用 assignDrop 须在幂等查表前被拦截");
+
+    // 4 人队伍下 Carol (charId=3) 主动回城 -> RANDOM 多次分配绝不选中 3。
+    PartyFixture rnd = makeParty(4, LootRule.RANDOM);
+    launchRun(rnd);
+    PartyDungeonSync dsRnd = rnd.parties.dungeonSync();
+    dsRnd.markMemberReturnedToVillage(rnd.partySerial, 3);
+    Set<Integer> activePool = Set.of(1, 2, 4);
+    Map<Integer, Integer> counts = new HashMap<>();
+    for (int i = 0; i < 64; i++) {
+      var d = dsRnd.assignDrop(rnd.partySerial, "rnd-ret-" + i, "Crystal", 1, 1);
+      check(d != null && activePool.contains(d.ownerCharId()),
+          "RANDOM 掉落必须落在在场在线池 {1,2,4} 内，实际为 " + d);
+      counts.merge(d.ownerCharId(), 1, Integer::sum);
+    }
+    check(!counts.containsKey(3), "已主动回城的 Carol (3) 在 RANDOM 模式下应获得 0 件掉落");
+  }
+
+  private static void testReturnedToVillageLeaderMasterFreeForAllAndOfflineFallback() {
+    // LEADER_MASTER：队长 Alice (1) 主动回城 -> 回退至首位在场在线队员 Bob (2)。
+    PartyFixture lm = makeParty(4, LootRule.LEADER_MASTER);
+    launchRun(lm);
+    PartyDungeonSync dsLm = lm.parties.dungeonSync();
+    dsLm.markMemberReturnedToVillage(lm.partySerial, 1);
+    for (int i = 0; i < 5; i++) {
+      var d = dsLm.assignDrop(lm.partySerial, "lm-ret-" + i, "Crown", 1, 3);
+      check(d != null && d.ownerCharId() == 2,
+          "队长回城后 LEADER_MASTER 须回退至首位在场在线队员 Bob (2)，实际为 " + d);
+    }
+
+    // FREE_FOR_ALL：已主动回城的 Carol (3) 作为击杀者调用 assignDrop 须返回 null。
+    PartyFixture ffa = makeParty(4, LootRule.FREE_FOR_ALL);
+    launchRun(ffa);
+    PartyDungeonSync dsFfa = ffa.parties.dungeonSync();
+    dsFfa.markMemberReturnedToVillage(ffa.partySerial, 3);
+    check(dsFfa.assignDrop(ffa.partySerial, "ffa-ret-killer", "Potion", 1, 3) == null,
+        "FREE_FOR_ALL 须拒绝已回城队员 Carol (3) 作为击杀者调用 assignDrop");
+    var inDungeonKill = dsFfa.assignDrop(ffa.partySerial, "ffa-active-killer", "Potion", 1, 4);
+    check(inDungeonKill != null && inDungeonKill.ownerCharId() == 4,
+        "仍在场队员 Dave (4) 在 FREE_FOR_ALL 下正常获得掉落，实际为 " + inDungeonKill);
+
+    // 组合边界：队长 Alice (1) 主动回城 + 其余在场队员 (2, 3, 4) 全部短暂断线 -> 回退仅选在场成员而非回城队长。
+    PartyFixture mixed = makeParty(4, LootRule.LEADER_MASTER);
+    launchRun(mixed);
+    PartyDungeonSync dsMixed = mixed.parties.dungeonSync();
+    dsMixed.markMemberReturnedToVillage(mixed.partySerial, 1);
+    disconnectInRun(mixed, mixed.members.get(1));
+    disconnectInRun(mixed, mixed.members.get(2));
+    disconnectInRun(mixed, mixed.members.get(3));
+    var fallbackDrop = dsMixed.assignDrop(mixed.partySerial, "mixed-fallback-1", "Relic", 1, 3);
+    check(fallbackDrop != null && fallbackDrop.ownerCharId() == 2,
+        "其余在场队员短暂断线时须回退至在场池首位 Bob (2) 而非已回城队长 Alice (1)，实际为 "
+            + fallbackDrop);
+    check(dsMixed.assignDrop(mixed.partySerial, "mixed-ret-killer", "Relic", 1, 1) == null,
+        "组合边界下已回城队长 Alice (1) 仍被 assignDrop 拒绝");
+  }
+
   public static void main(String[] args) {
     testSetLootRuleLockedDuringActiveRun();
     testSetLootRuleLockedDuringEnterWaitingAndReconcilesTimeout();
     testRoundRobinAndRandomExcludeDisconnectedMembers();
     testLeaderMasterAndFreeForAllOnlineFallback();
-    System.out.println("PASS: L139LootRuleAndDropGuardTest (all 4 cases)");
+    testReturnedToVillageExcludedInRoundRobinAndRandom();
+    testReturnedToVillageLeaderMasterFreeForAllAndOfflineFallback();
+    System.out.println("PASS: L139LootRuleAndDropGuardTest (all 6 cases)");
   }
 }
