@@ -178,10 +178,31 @@ public final class CombatConsistencyValidator {
     if (!Double.isFinite(radius + movement) || radius < 0 || movement < 0 || latencyMs < 0) {
       throw new IllegalArgumentException("range");
     }
+    Objects.requireNonNull(origin, "origin");
+    Objects.requireNonNull(target, "target");
 
-    double distance = target.minus(origin).length(),
-        max = radius + movement * Math.min(latencyMs, 300) * .001;
+    double max = radius + movement * Math.min(latencyMs, 300) * .001;
+    double dx = target.x() - origin.x();
+    double dy = target.y() - origin.y();
+    double dz = target.z() - origin.z();
+    if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
+      return issue(RANGE, 60, Double.MAX_VALUE, max);
+    }
+
+    double distance = safeDistance(dx, dy, dz);
     return map != other || distance > max ? issue(RANGE, 60, distance, max) : Signal.OK;
+  }
+
+  private static double safeDistance(double dx, double dy, double dz) {
+    double scale = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+    if (scale == 0.0) {
+      return 0.0;
+    }
+    double sx = dx / scale;
+    double sy = dy / scale;
+    double sz = dz / scale;
+    double result = scale * Math.sqrt(sx * sx + sy * sy + sz * sz);
+    return Double.isFinite(result) ? result : Double.MAX_VALUE;
   }
 
   public static Signal health(

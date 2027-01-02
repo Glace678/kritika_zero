@@ -189,6 +189,7 @@ public final class FairPlayReportBridge {
     volatile long lastAccessMs;
     volatile long lastTouchMs;
     volatile WeakReference<Session> sessionRef;
+    volatile String telemetryAccountKey;
     MovementConsistencyValidator.Transition mobilityTransition =
         MovementConsistencyValidator.Transition.NONE;
     MovementConsistencyValidator.Authority mobilityAuthority;
@@ -217,6 +218,7 @@ public final class FairPlayReportBridge {
         if (ref == null || ref.get() != session) {
           this.sessionRef = new WeakReference<>(session);
         }
+        this.telemetryAccountKey = telemetryAccountKey(session);
       }
     }
 
@@ -320,9 +322,18 @@ public final class FairPlayReportBridge {
     if (removed == null) {
       return;
     }
+    finalizeRemovedState(removed, telemetryAccountKey(session), System.currentTimeMillis());
+  }
+
+  private static void finalizeRemovedState(
+      SessionState removed, String fallbackKey, long nowMs) {
+    if (removed == null) {
+      return;
+    }
     ObservationStream stream;
     int observations;
     boolean reviewed;
+    String accountKey;
     synchronized (removed) {
       stream = removed.telemetry;
       removed.telemetry = null;
@@ -331,16 +342,20 @@ public final class FairPlayReportBridge {
       }
       observations = stream.monitor().observations();
       reviewed = stream.monitor().review();
+      accountKey = removed.telemetryAccountKey;
     }
     if (observations <= 0) {
       return;
     }
-    long nowMs = System.currentTimeMillis();
     if (reviewed) {
       archiveReviewedMonitor(stream.monitor().snapshot(), nowMs);
     }
     if (observations < SequentialMonitor.HORIZON) {
-      retainAccountTelemetry(telemetryAccountKey(session), stream, nowMs);
+      if (accountKey == null || accountKey.isBlank()) {
+        accountKey =
+            (fallbackKey == null || fallbackKey.isBlank()) ? "session:anonymous" : fallbackKey;
+      }
+      retainAccountTelemetry(accountKey, stream, nowMs);
     }
   }
 
@@ -2010,19 +2025,29 @@ public final class FairPlayReportBridge {
       for (var entry : STATES.entrySet()) {
         SessionState state = entry.getValue();
         if (nowMs - state.lastTouchMs > idleTtlMs || state.isClosedOrCollected()) {
-          STATES.remove(entry.getKey(), state);
+          String key = entry.getKey();
+          if (STATES.remove(key, state)) {
+            finalizeRemovedState(state, "session:" + key, nowMs);
+          }
         }
       }
       if (STATES.size() <= maxEntries) {
         return;
       }
-      List<Map.Entry<String, SessionState>> snapshot = new ArrayList<>(STATES.entrySet());
+      List<StateEvictCandidate> snapshot = new ArrayList<>(STATES.size());
+      for (var entry : STATES.entrySet()) {
+        SessionState state = entry.getValue();
+        snapshot.add(
+            new StateEvictCandidate(entry.getKey(), state, state.highRisk, state.lastTouchMs));
+      }
       snapshot.sort(
-          Comparator.comparing((Map.Entry<String, SessionState> e) -> e.getValue().highRisk)
-              .thenComparingLong(e -> e.getValue().lastTouchMs));
+          Comparator.comparing(StateEvictCandidate::highRisk)
+              .thenComparingLong(StateEvictCandidate::lastAccessMs));
       for (int i = 0; i < snapshot.size() && STATES.size() > maxEntries; i++) {
-        var victim = snapshot.get(i);
-        STATES.remove(victim.getKey(), victim.getValue());
+        StateEvictCandidate victim = snapshot.get(i);
+        if (STATES.remove(victim.key(), victim.state())) {
+          finalizeRemovedState(victim.state(), "session:" + victim.key(), nowMs);
+        }
       }
     }
   }
@@ -2044,11 +2069,30 @@ public final class FairPlayReportBridge {
   }
 
   public static FairPlayEnforcementEngine.Policy policyFromSnapshot(Map<String, Double> snapshot) {
-    return new FairPlayEnforcementEngine.Policy(
-        snapshot.getOrDefault("observe", 30.0),
-        snapshot.getOrDefault("correct", 60.0),
-        snapshot.getOrDefault("quarantine", 85.0),
-        snapshot.getOrDefault("suspend", 100.0),
-        30000);
+    if (snapshot == null) {
+      log.warn("[fairplay] null policy snapshot, falling back to Policy.standard()");
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    double observe = snapshotThreshold(snapshot, "observe", 30.0);
+    double correct = snapshotThreshold(snapshot, "correct", 60.0);
+    double quarantine = snapshotThreshold(snapshot, "quarantine", 85.0);
+    double suspend = snapshotThreshold(snapshot, "suspend", 100.0);
+    if (!isValidPolicyThresholds(observe, correct, quarantine, suspend)) {
+      log.warn(
+          "[fairplay] invalid policy snapshot thresholds (observe={}, correct={}, quarantine={},"
+              + " suspend={}); falling back to Policy.standard()",
+          observe,
+          correct,
+          quarantine,
+          suspend);
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    return new FairPlayEnforcementEngine.Policy(observe, correct, quarantine, suspend, 30000);
+  }
+
+  private static double snapshotThreshold(
+      Map<String, Double> snapshot, String key, double defaultValue) {
+    Double value = snapshot.get(key);
+    return value != null ? value : defaultValue;
   }
 }
