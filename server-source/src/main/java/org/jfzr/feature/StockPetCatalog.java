@@ -17,7 +17,6 @@ import java.util.regex.Pattern;
 import java.util.function.Predicate;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
@@ -40,6 +39,31 @@ final class StockPetCatalog {
       List<PetShopCrests.Cost> crests) {}
 
   private record ActorProfile(int level, String classId) {}
+
+  /** One view of this connection's actual schema, valid only for the current lookup. */
+  private record CatalogLayout(boolean sellItems, boolean itemInfo, boolean shopInfo,
+      boolean tabMap, boolean maxPossession, boolean actorColumns, boolean crests) {
+    static CatalogLayout read(Connection connection) throws SQLException {
+      String sql = """
+          SELECT max(name='SellItem'), max(name='ItemInfo'), max(name='ShopInfo'),
+                 max(name='inventory_tab_map'),
+                 CASE WHEN max(name='SellItem') AND max(name='ShopInfo') AND max(name='ItemInfo')
+                      THEN EXISTS (SELECT 1 FROM pragma_table_info('ItemInfo') WHERE name='MaxPossessionLimit')
+                      ELSE 0 END,
+                 CASE WHEN max(name='ClassInfo') AND max(name='SellItem') AND max(name='ShopInfo') AND max(name='ItemInfo')
+                      THEN (SELECT count(*) FROM pragma_table_info('game_character') WHERE name IN ('level','class_id')) = 2
+                      ELSE 0 END, max(name='CrestInfo_')
+          FROM main.sqlite_master
+          WHERE type='table' AND name IN ('SellItem','ItemInfo','ShopInfo','inventory_tab_map','ClassInfo','CrestInfo_')
+          """;
+      try (var query = connection.createStatement(); var row = query.executeQuery(sql)) {
+        row.next(); // Aggregation without GROUP BY returns one row, including on an empty schema.
+        return new CatalogLayout(row.getBoolean(1), row.getBoolean(2), row.getBoolean(3),
+            row.getBoolean(4), row.getBoolean(5), row.getBoolean(6), row.getBoolean(7));
+      }
+    }
+  }
+
 
   static StockActionResult adoptInShop(
       P12WaveStateDao stateDao,
@@ -195,11 +219,11 @@ final class StockPetCatalog {
     if (online && allowedShopRowIds == null) {
       throw new BusinessRejectionException("Missing allowed shop filter for online pet");
     }
-    boolean hasSellItemTable = TradeModels.tableExists(connection, "SellItem");
-    if (hasSellItemTable) {
+    CatalogLayout layout = CatalogLayout.read(connection);
+    if (layout.sellItems()) {
       PetOffer fromStock =
           findInStockShop(
-              connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
+              connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online, layout);
       if (fromStock != null) {
         return fromStock;
       }
@@ -207,7 +231,7 @@ final class StockPetCatalog {
         throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
       }
     }
-    if (online && !TradeModels.tableExists(connection, "inventory_tab_map")) {
+    if (online && !layout.tabMap()) {
       throw new BusinessRejectionException("Missing inventory_tab_map for online pet shop");
     }
     if (!online && allowedShopRowIds == null) {
@@ -225,30 +249,24 @@ final class StockPetCatalog {
       int itemHash,
       List<Integer> allowedShopRowIds,
       long tierAttackPower,
-      boolean online)
+      boolean online,
+      CatalogLayout layout)
       throws SQLException {
-    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
+    if (!layout.itemInfo() || !layout.shopInfo()) {
       return null;
     }
-    if (!TradeModels.tableExists(connection, "SellItem")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "ShopInfo")) {
-      return null;
-    }
-    boolean hasTabMap = TradeModels.tableExists(connection, "inventory_tab_map");
+    boolean hasTabMap = layout.tabMap();
     if (online && !hasTabMap) {
       throw new BusinessRejectionException("Missing inventory_tab_map for online pet shop");
     }
-    boolean hasMaxPossession =
-        TradeModels.columnExists(connection, "ItemInfo", "MaxPossessionLimit");
-    ActorProfile actor = readActorProfile(connection, characterId, online);
+    ActorProfile actor = readActorProfile(connection, characterId, online, layout.actorColumns());
     String tabSelect = hasTabMap ? "m.tab_value" : "0";
     String tabJoin =
         hasTabMap
             ? "JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING' "
             : "";
     String maxLimitSelect =
-        hasMaxPossession ? "COALESCE(CAST(i.MaxPossessionLimit AS INTEGER), 0)" : "0";
+        layout.maxPossession() ? "COALESCE(CAST(i.MaxPossessionLimit AS INTEGER), 0)" : "0";
     String shopFilter = buildShopFilterClause(allowedShopRowIds);
     String sql =
         "SELECT i.row_id, i.Id, si.Price_Gold, COALESCE(i.Grade, ''), "
@@ -271,7 +289,7 @@ final class StockPetCatalog {
             + "WHERE l.RowKind = 'LIMIT' AND l.SellItemRef_row_id = si.row_id) "
             + "ORDER BY si.row_id";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      if (allowedShopRowIds != null && !allowedShopRowIds.isEmpty()) {
+      if (allowedShopRowIds != null) {
         for (int index = 0; index < allowedShopRowIds.size(); index++) {
           query.setInt(index + 1, allowedShopRowIds.get(index));
         }
@@ -300,7 +318,7 @@ final class StockPetCatalog {
           int targetTab = rows.getInt(5);
           int maxPossessionLimit = Math.max(0, rows.getInt(6));
           long gold = PetShopCrests.gold(rows.getString(3));
-          var crests = PetShopCrests.read(connection, rows.getLong(10));
+          var crests = layout.crests() ? PetShopCrests.read(connection, rows.getLong(10)) : List.<PetShopCrests.Cost>of();
           if (gold > 0 || !crests.isEmpty()) {
             return new PetOffer(itemId, rowId, gold, grade, targetTab, maxPossessionLimit, crests);
           }
@@ -314,26 +332,12 @@ final class StockPetCatalog {
     if (allowedShopRowIds == null) {
       return "";
     }
-    if (allowedShopRowIds.isEmpty()) {
-      return "AND 1 = 0 ";
-    }
-    StringBuilder clause = new StringBuilder("AND si.Shop_row_id IN (");
-    for (int index = 0; index < allowedShopRowIds.size(); index++) {
-      if (index > 0) {
-        clause.append(", ");
-      }
-      clause.append('?');
-    }
-    clause.append(") ");
-    return clause.toString();
+    return "AND si.Shop_row_id IN (" + String.join(", ", java.util.Collections.nCopies(allowedShopRowIds.size(), "?")) + ") ";
   }
 
   private static ActorProfile readActorProfile(
-      Connection connection, int characterId, boolean online) throws SQLException {
-    boolean hasClassInfo = TradeModels.tableExists(connection, "ClassInfo");
-    boolean hasLevel = TradeModels.columnExists(connection, "game_character", "level");
-    boolean hasClassId = TradeModels.columnExists(connection, "game_character", "class_id");
-    if (!hasClassInfo || !hasLevel || !hasClassId) {
+      Connection connection, int characterId, boolean online, boolean hasActorColumns) throws SQLException {
+    if (!hasActorColumns) {
       if (online) {
         throw new BusinessRejectionException("Missing character level or ClassInfo for pet shop");
       }

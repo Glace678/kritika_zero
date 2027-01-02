@@ -465,20 +465,13 @@ public final class PetAndServantLifecycleService {
           restoreShapeGoldCost, rerollStatGoldCost, zeroCostAllowed, shapes);
     }
 
+    private static final TransformRules STANDARD_TRANSFORMS = new TransformRules(
+        DEFAULT_MIN_STATUS_PERCENTAGE, DEFAULT_MAX_STATUS_PERCENTAGE, DEFAULT_STATUS_PERCENTAGE,
+        DEFAULT_MAX_TALENT_DATA_LENGTH, Optional.empty(), Optional.empty(), Optional.empty(),
+        Optional.empty(), Optional.empty(), 0L, 0L, 0L, 0L, false, Set.of());
+
     public static TransformRules unconfiguredFailClosed() {
-      return new TransformRules(
-          DEFAULT_MIN_STATUS_PERCENTAGE,
-          DEFAULT_MAX_STATUS_PERCENTAGE,
-          DEFAULT_STATUS_PERCENTAGE,
-          DEFAULT_MAX_TALENT_DATA_LENGTH,
-          Optional.empty(),
-          Optional.empty(),
-          Optional.empty(),
-          Optional.empty(),
-          Optional.empty(),
-          0L, 0L, 0L, 0L,
-          false,
-          Set.of());
+      return STANDARD_TRANSFORMS;
     }
 
     public static TransformRules zeroCostAllowedForTest() {
@@ -746,14 +739,16 @@ public final class PetAndServantLifecycleService {
      * defaults to an empty set ({@code IsJackpot = false}) until explicitly configured.
      */
     public static LifecycleRules defaultRules() {
-      List<Long> thresholds = List.of(100L, 250L, 500L, 900L, 1400L, 2000L, 2700L, 3500L, 4500L);
-      Map<Integer, EvolveRule> stages = new LinkedHashMap<>();
-      stages.put(1, new EvolveRule(1, 5, "Pet_Evolve_Stone_T1", 1));
-      stages.put(2, new EvolveRule(2, 10, "Pet_Evolve_Stone_T2", 2));
-      return new LifecycleRules(
-          10, thresholds, 100, 100, 2, stages,
-          DEFAULT_AUTO_FEED_SATIETY_PERCENT, TransformRules.defaultRules(), Set.of());
+      return STANDARD_PROGRESS;
     }
+
+    private static final LifecycleRules STANDARD_PROGRESS = new LifecycleRules(
+        10, List.of(100L, 250L, 500L, 900L, 1400L, 2000L, 2700L, 3500L, 4500L),
+        100, 100, 2,
+        Map.of(1, new EvolveRule(1, 5, "Pet_Evolve_Stone_T1", 1),
+               2, new EvolveRule(2, 10, "Pet_Evolve_Stone_T2", 2)),
+        DEFAULT_AUTO_FEED_SATIETY_PERCENT, TransformRules.defaultRules(), Set.of());
+
   }
 
   @FunctionalInterface

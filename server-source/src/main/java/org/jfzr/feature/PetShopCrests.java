@@ -7,7 +7,6 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.economy.TradeModels;
 
 final class PetShopCrests {
   record Cost(String item, int tab, int count) {}
@@ -58,9 +57,6 @@ final class PetShopCrests {
   }
 
   static List<Cost> read(Connection connection, long goodsRow) throws SQLException {
-    if (!TradeModels.tableExists(connection, "CrestInfo_")) {
-      return List.of();
-    }
     String sql = """
         SELECT Id, Count FROM CrestInfo_
          WHERE _parent_table='SellItem' AND _parent_row_id=?
