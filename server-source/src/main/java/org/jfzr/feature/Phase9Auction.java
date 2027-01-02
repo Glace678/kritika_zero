@@ -471,6 +471,7 @@ public final class Phase9Auction {
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
+    clearEscrowEnchantMarketBinding(conn, resolved.itemUid());
     TradeModels.insertRestoredItem(conn, buyerId, resolved);
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
@@ -501,6 +502,7 @@ public final class Phase9Auction {
         listingId) == 1);
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
+    clearEscrowEnchantMarketBinding(conn, resolved.itemUid());
     try {
       TradeModels.insertRestoredItem(conn, sellerId, resolved);
     } catch (org.jfzr.data.dao.RewardInventory.Full bagFull) {
@@ -582,6 +584,18 @@ public final class Phase9Auction {
         exec(conn, "UPDATE " + table + " SET item_uid=? WHERE item_uid=?", newUid, oldUid);
       }
     }
+  }
+
+  private static void clearEscrowEnchantMarketBinding(Connection conn, long itemUid)
+      throws SQLException {
+    if (itemUid <= 0L || !TradeModels.tableExists(conn, "economy_escrow_enchants")) {
+      return;
+    }
+    exec(
+        conn,
+        "UPDATE economy_escrow_enchants SET market_product_id=0 "
+            + "WHERE item_uid=? AND market_product_id!=0",
+        itemUid);
   }
 
   private static boolean tableHasUid(Connection conn, String table, String sql, long uid)
@@ -693,6 +707,7 @@ public final class Phase9Auction {
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
     EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
+    clearEscrowEnchantMarketBinding(conn, mailSafe.itemUid());
     MailService.deliverEscrowedItem(
         conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
         "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
@@ -739,6 +754,7 @@ public final class Phase9Auction {
           ? preloadedSpec
           : loadListingSpec(conn, listing.listingId());
       EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
+      clearEscrowEnchantMarketBinding(conn, mailSafe.itemUid());
       MailService.deliverEscrowedItem(
           conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
           returnContent, 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
@@ -796,6 +812,7 @@ public final class Phase9Auction {
     long net = Math.subtractExact(listing.currentBid(), fee);
     exec(conn, "UPDATE auction_bids SET status='WON' WHERE listing_id=? AND status='ACTIVE'", listing.listingId());
     EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
+    clearEscrowEnchantMarketBinding(conn, mailSafe.itemUid());
     MailService.deliverEscrowedItem(
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
         "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
