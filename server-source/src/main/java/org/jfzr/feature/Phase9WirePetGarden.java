@@ -73,6 +73,36 @@ final class Phase9WirePetGarden {
     return one == null || one.isBlank() ? List.of() : List.of(one);
   }
 
+  private static String resolveLiveRidingServantId(Connection connection, long owner)
+      throws SQLException {
+    if (!tableExists(connection, "p19_servant_ride_state")) {
+      return null;
+    }
+    String servantId = null;
+    long servantSerial = 0L;
+    try (var statement =
+        connection.prepareStatement(
+            "SELECT servant_id, servant_serial FROM p19_servant_ride_state"
+                + " WHERE character_id=? AND riding=1 LIMIT 1")) {
+      statement.setLong(1, owner);
+      try (var rows = statement.executeQuery()) {
+        if (rows.next()) {
+          servantId = rows.getString(1);
+          servantSerial = rows.getLong(2);
+        }
+      }
+    }
+    if (servantId == null || servantId.isEmpty()) {
+      return null;
+    }
+    if (servantSerial <= 0L
+        || PetAndServantLifecycleService.isPetInventoryAliveInTx(
+            connection, owner, servantSerial)) {
+      return servantId;
+    }
+    return null;
+  }
+
   private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
     StringBuilder sql =
         new StringBuilder(
@@ -93,14 +123,8 @@ final class Phase9WirePetGarden {
               + " WHERE p.character_id=? AND p.pet_id=c.collection_id AND p.summoned=1)");
       params.add(owner);
     }
-    if (tableExists(connection, "p19_servant_ride_state")) {
-      sql.append(
-          " AND NOT EXISTS("
-              + "SELECT 1 FROM p19_servant_ride_state r"
-              + " WHERE r.character_id=? AND r.servant_id=c.collection_id AND r.riding=1)");
-      params.add(owner);
-    }
     sql.append(" ORDER BY c.collection_id");
+    String liveRidingServantId = resolveLiveRidingServantId(connection, owner);
     List<String> pets = new ArrayList<>();
     try (var statement = connection.prepareStatement(sql.toString())) {
       for (int i = 0; i < params.size(); i++) {
@@ -109,7 +133,7 @@ final class Phase9WirePetGarden {
       try (var rows = statement.executeQuery()) {
         while (rows.next()) {
           String petId = rows.getString(1);
-          if (petId != null && !petId.isEmpty()) {
+          if (petId != null && !petId.isEmpty() && !petId.equals(liveRidingServantId)) {
             pets.add(petId);
           }
         }
