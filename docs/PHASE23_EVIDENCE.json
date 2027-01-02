@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP100",
+  "checkpoint": "CP101",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T16:36:20.209179+00:00",
+  "utc": "2027-01-02T17:01:26.532744+00:00",
   "parents": {
-    "kritika_zero": "25e09b69205031b9d2d2c874d847a282bf73ff07",
-    "kritika123": "5ce55aef1659d2cbf7e231d5ebcc4bba6c925137"
+    "kritika_zero": "1a78b406b5936fc678be73b5f45bb22741920244",
+    "kritika123": "63796928fc738bf369a90d6cd0b19657be473fec"
   },
   "previous_index": {
-    "server_commit": "25e09b69205031b9d2d2c874d847a282bf73ff07",
+    "server_commit": "1a78b406b5936fc678be73b5f45bb22741920244",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "93d5e391e1474fd235ea0e0d430684f6a497786e76f15a50c6b7ba5838552124"
+    "sha256": "14add90551557be8ccaa2565a2561b435ab5d551ca59de145ec373d57d57651a"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,12 +19,12 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Original pet offer schema access, independent CPU history sampling compared against frozen native software renderer, and separate five-minute idle/ten-role memory measurements. No change to main, user assets, permissions or original executables.",
+  "scope": "Original arena ranking and tournament state, native software plates operator entry, retained primary and missing historical evidence. No change to main, user assets, permissions or original executables.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP100 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP101 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "25e09b69205031b9d2d2c874d847a282bf73ff07",
+      "source_tree": "1a78b406b5936fc678be73b5f45bb22741920244",
       "groups": {
         "main": {
           "files": 1993,
@@ -42,176 +42,94 @@
         }
       }
     },
-    "change_since_frozen_CP099": {
-      "main": -11,
+    "change_since_frozen_CP100": {
+      "main": 0,
       "test": 0
     },
-    "stock_pet_catalog": {
-      "status": "selected",
+    "PvP_tournament_and_rank_policy": {
+      "status": "not selected",
       "gate_complete": false,
       "decision": {
-        "accepted": true,
-        "files": {
-          "server-source/src/main/java/org/jfzr/feature/StockPetCatalog.java": "855cf9e43ab692ff9b84eab6074e516327dcd4c2f66b2d92fc033a0e635a3baa",
-          "server-source/src/main/java/org/jfzr/feature/PetAndServantLifecycleService.java": "635d338244ccb24ed6bdc62bfe7e678db7a314648cf29f93e90113f52690a533",
-          "server-source/src/main/java/org/jfzr/feature/PetShopCrests.java": "24c1818f7d73543255cdd343a24504cef5c88ef7d85ef87d7be7e1e645d58f46"
-        },
+        "accepted": false,
+        "files": {},
+        "scope": "Public type descriptors, private complete 1997-source jar; correct existing character/membership/paid guild in owned test. Baseline bracket still returns Result=1/room=0; not promoted, M06 not passed. Further check legitimate configured competition/eligibility only.",
         "aggregate": {
-          "milliseconds_for_256": {
-            "A": 292.5557,
-            "B": 270.6835
-          },
-          "paired_wins": 3,
-          "metadata_statements_per_16": [
-            160,
-            16
-          ],
-          "JDBC_total_per_16": [
-            224,
-            80
-          ],
-          "identical_results": {
-            "quote_sha": "ad35a8de1f04ce9cde6f4e951f2a6bca24dc95bb37d80049e194fe21e75ce6bd",
-            "defaults_sha": "9b182a65d63db434311aa771af8724d69ddad3596540cea30cccf955954eab16",
-            "actual_cost_quotes_sha": "0881e7700ed852db8fdcc746d69fe6b9dad38d66b2adb90ecebf361065d8fee6",
-            "offers": 16,
-            "successful_pets": 1,
-            "balanced_entries": 6,
-            "usable_tokens_left": 9
-          },
-          "auth_TCP": false,
-          "M14_zero": false
+          "baseline_positive_exit": 1,
+          "failure_sha": "065ffc9334ab6be627ed96eaf5523f0865451341e2905987bae5174361275484",
+          "stage_at_refusal": "normal authorized setup not yet demonstrated; neither band-aid nor bypass",
+          "passed_rank_vectors": 69638,
+          "stock_jar": "bb62a7323b86e7a9dc6177e5828eb18d00e73610525566e957117d6430d757f3"
         },
-        "reason": "Same exact original offers and payment outcomes; nonzero schema read retained",
-        "live": {
-          "offers": 16,
-          "all_jdbc_statements_per_16": 80,
-          "metadata_statements_per_16": 16,
-          "time_for_256_plain_lookups_ms": 262.774,
-          "quote_sha": "ad35a8de1f04ce9cde6f4e951f2a6bca24dc95bb37d80049e194fe21e75ce6bd",
-          "defaults_sha": "9b182a65d63db434311aa771af8724d69ddad3596540cea30cccf955954eab16",
-          "actual_cost_quotes_sha": "0881e7700ed852db8fdcc746d69fe6b9dad38d66b2adb90ecebf361065d8fee6",
-          "successful_pets": 1,
-          "balanced_entries": 6,
-          "usable_tokens_left": 9
-        },
-        "normal_jar_sha": "bb62a7323b86e7a9dc6177e5828eb18d00e73610525566e957117d6430d757f3",
-        "finished": "2027-01-02T16:35:28.484132+00:00"
+        "utc": "2027-01-02T17:01:19.804942+00:00"
       },
       "matrix.json": {
-        "complete": true,
-        "accepted": true,
-        "reason": "Same exact original offers and payment outcomes; nonzero schema read retained",
-        "scope": "Read the actual SQLite table/column capabilities once per owned pet offer lookup with one statement; no caching across transactions, schema versions or accounts. Preserve both online/standalone complete and partial catalog semantics, original assets/permissions, all 16 actual offers and material payment. Share only fully immutable built-in pet defaults; injectable rules are unchanged.",
-        "aggregate": {
-          "milliseconds_for_256": {
-            "A": 292.5557,
-            "B": 270.6835
-          },
-          "paired_wins": 3,
-          "metadata_statements_per_16": [
-            160,
-            16
-          ],
-          "JDBC_total_per_16": [
-            224,
-            80
-          ],
-          "identical_results": {
-            "quote_sha": "ad35a8de1f04ce9cde6f4e951f2a6bca24dc95bb37d80049e194fe21e75ce6bd",
-            "defaults_sha": "9b182a65d63db434311aa771af8724d69ddad3596540cea30cccf955954eab16",
-            "actual_cost_quotes_sha": "0881e7700ed852db8fdcc746d69fe6b9dad38d66b2adb90ecebf361065d8fee6",
-            "offers": 16,
-            "successful_pets": 1,
-            "balanced_entries": 6,
-            "usable_tokens_left": 9
-          },
-          "auth_TCP": false,
-          "M14_zero": false
-        }
+        "complete": false,
+        "accepted": null,
+        "scope": "Separate tournament entry, bracket transitions and team rating transaction bodies; reuse a single rank-boundary mapping without changing prize schedules, public API or outcomes. No authentication or gameplay changes."
       },
       "build.json": {
-        "normal_build": "BUILD OK: 1993 sources, 5764 classes"
+        "normal_build": "BUILD OK: 1997 sources, 5768 classes"
       },
       "production-plan.json": {
-        "scope": "Read the actual SQLite table/column capabilities once per owned pet offer lookup with one statement; no caching across transactions, schema versions or accounts. Preserve both online/standalone complete and partial catalog semantics, original assets/permissions, all 16 actual offers and material payment. Share only fully immutable built-in pet defaults; injectable rules are unchanged."
+        "scope": "Separate tournament entry, bracket transitions and team rating transaction bodies; reuse a single rank-boundary mapping without changing prize schedules, public API or outcomes. No authentication or gameplay changes."
       }
     },
-    "cpu_optical_reference": {
+    "Windows_owned_optical_entry": {
       "status": "selected",
       "gate_complete": false,
       "decision": {
         "files": {
-          "zenith/optics/temporal_reference.py": "ddb3c7cd5079d93ea66d1fbfd861bb3242253e00c2e9097004f1af26af051ffa"
+          "tools/zenith_optics_temporal.py": "35cc6e4c876afccbe4b6158015ad1dff528d7f4c92ff5de4b3a703ebcff48673"
         },
         "accepted": true,
-        "reason": "All original and independent cases passed unchanged threshold; historic reference fails",
+        "scope": "Fix actual Windows CLI import, CPU affinity and peak RSS; keep full authorized face input mandatory by default. Optional explicit plates-only uses exact existing native software EGL draw, 3 preexisting cases and independent 5e-6 optical error, disocclusion and camera-cut controls. No commercial face bytes or screenshots, no claim of full facial capture.",
         "aggregate": {
-          "fixed_actual_cases": {
-            "0": "a0af382f58a901e43482d599da7103af5c4343e86168e304d14b70857d3fcb7c",
-            "1": "509850e9b999b3da42b7515ae1bc3a42b4b7e0acdd7fbbb75d3e44dbfd94466d",
-            "2": "c890ee1862b5abbe42477603fd8241509e8b21f43b3bbf3b1ebe6678db3edea1"
-          },
-          "distinct_full_native_frames": 21,
-          "additional_actual_control_frames": 3,
-          "milliseconds_by_arm": {
-            "1A": 8269.1028,
-            "1B": 88.2789,
-            "2B": 75.9639,
-            "2A": 8495.3551,
-            "3A": 8270.7994,
-            "3B": 75.0129
-          },
-          "within_native_3e_6_and_float64": {
-            "1A": false,
-            "1B": true,
-            "2B": true,
-            "2A": false,
-            "3A": false,
-            "3B": true
-          }
+          "real_windows_successes": 3,
+          "baseline_import_failures": 3,
+          "full_face_ran": false,
+          "reason_no_full_face": "No supplied authorized complete facial mesh/clip/selection triple; no search for third-party assets."
         },
-        "raw_sha": "77d90800348b40f6d4f6ced0498e66445d7a91e24118bd49082326032fef951e",
-        "verified_live": true,
-        "finished": "2027-01-02T16:36:10.465140+00:00"
+        "normal_live": {
+          "renderer": "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11-10.0.22621.6931)",
+          "rss_peak_bytes": 58257408,
+          "cpu": 0,
+          "errors": [
+            5.960464477539063e-08,
+            5.960464477539063e-08,
+            0.0
+          ],
+          "ghosts": [
+            0.0,
+            0.08568120002746582,
+            0.0
+          ],
+          "history_max": [
+            0.8999999761581421,
+            0.8999999761581421,
+            0.0
+          ],
+          "timer_sample_counts": [
+            30,
+            30,
+            30
+          ],
+          "face": null
+        }
       },
       "matrix.json": {
         "complete": true,
         "accepted": true,
-        "reason": "All original and independent cases passed unchanged threshold; historic reference fails",
-        "scope": "Reference is independent NumPy math, not a display or game. Require authentic 3x7 Win32 Vulkan full-frame SHA identity with equal pre-existing GLES output and tolerance 3e-6 unchanged; retain baseline failures. No shader, gameplay or asset modifications.",
+        "reason": "Existing Windows import failed; new CLI passed native controls without reducing full-mode input requirements.",
+        "scope": "Fix actual Windows CLI import, CPU affinity and peak RSS; keep full authorized face input mandatory by default. Optional explicit plates-only uses exact existing native software EGL draw, 3 preexisting cases and independent 5e-6 optical error, disocclusion and camera-cut controls. No commercial face bytes or screenshots, no claim of full facial capture.",
         "aggregate": {
-          "fixed_actual_cases": {
-            "0": "a0af382f58a901e43482d599da7103af5c4343e86168e304d14b70857d3fcb7c",
-            "1": "509850e9b999b3da42b7515ae1bc3a42b4b7e0acdd7fbbb75d3e44dbfd94466d",
-            "2": "c890ee1862b5abbe42477603fd8241509e8b21f43b3bbf3b1ebe6678db3edea1"
-          },
-          "distinct_full_native_frames": 21,
-          "additional_actual_control_frames": 3,
-          "milliseconds_by_arm": {
-            "1A": 8269.1028,
-            "1B": 88.2789,
-            "2B": 75.9639,
-            "2A": 8495.3551,
-            "3A": 8270.7994,
-            "3B": 75.0129
-          },
-          "within_native_3e_6_and_float64": {
-            "1A": false,
-            "1B": true,
-            "2B": true,
-            "2A": false,
-            "3A": false,
-            "3B": true
-          }
+          "real_windows_successes": 3,
+          "baseline_import_failures": 3,
+          "full_face_ran": false,
+          "reason_no_full_face": "No supplied authorized complete facial mesh/clip/selection triple; no search for third-party assets."
         }
       },
-      "native-frames/output.json": {
-        "scope": "Repeatable recovered 21 actual native positive raster outputs vs prior full Vulkan/GLES hashes; 3 extra real draws including maximum finite HDR; a separate nonfinite current textures case was genuinely rejected by normal host, never counted as shader pixels. No production finite guard weakened.",
-        "frames": 24
-      },
       "production-plan.json": {
-        "scope": "Reference is independent NumPy math, not a display or game. Require authentic 3x7 Win32 Vulkan full-frame SHA identity with equal pre-existing GLES output and tolerance 3e-6 unchanged; retain baseline failures. No shader, gameplay or asset modifications."
+        "scope": "Fix actual Windows CLI import, CPU affinity and peak RSS; keep full authorized face input mandatory by default. Optional explicit plates-only uses exact existing native software EGL draw, 3 preexisting cases and independent 5e-6 optical error, disocclusion and camera-cut controls. No commercial face bytes or screenshots, no claim of full facial capture."
       }
     },
     "M12_new_ordinary_six_arm": {
@@ -338,11 +256,39 @@
           "pair": 3,
           "side": "A",
           "begin": "2027-01-02T16:27:40.451072+00:00",
+          "end": "2027-01-02T16:54:32.555588+00:00",
           "empty_summary": {
             "natural_seconds": 331.0,
             "observed_rounds": 34,
             "last_180s_median_MiB": 125.82421875,
             "last_180s_max_MiB": 206.81640625,
+            "all_steady_le_180_MiB": false
+          },
+          "ten_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 87.1171875,
+            "last_180s_max_MiB": 161.9375,
+            "all_steady_le_180_MiB": true
+          },
+          "gc_diagnostic": {
+            "retained_live_KiB_per_min": 0.6469742027110869,
+            "old_gen_slope_KiB_per_min": null
+          },
+          "stop_exit": 0,
+          "remaining_ports": {},
+          "unique_selected_by_server_log": 10,
+          "persisted_unique_roles": 10
+        },
+        {
+          "pair": 3,
+          "side": "B",
+          "begin": "2027-01-02T16:54:42.918095+00:00",
+          "empty_summary": {
+            "natural_seconds": 331.0,
+            "observed_rounds": 34,
+            "last_180s_median_MiB": 125.70703125,
+            "last_180s_max_MiB": 206.8125,
             "all_steady_le_180_MiB": false
           }
         }
@@ -375,25 +321,25 @@
     },
     "M17_W07": "CP092 full 4653 original files: 4125 reread, 6 plain, 522 failed. Not rerun this batch.",
     "M16": "Previously 32 actual selected same-source accounts; not 50. No bypass.",
-    "limitations": "A single SQLite capability query is not zero SQL or positive authenticated pet TCP. Native software shader cross-check, independent scientific CPU reference and real GPU are different boundaries; natural memory belongs to frozen six-arm controllers, not this new candidate.",
+    "limitations": "Bracket state machine and legitimate owner setup are independent of end-to-end player authentication. Windows plates-only preserves the full face check and does not prove licensed face animation. Natural RSS and missing originals remain separate from new tests.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "25e09b69205031b9d2d2c874d847a282bf73ff07",
+          "sha": "1a78b406b5936fc678be73b5f45bb22741920244",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP099.bundle",
-          "bundle_sha256": "c4da450b1169769bfe9b0151b86867559653562eb0a01a972e88a2896117967c",
-          "remote_readback_at": "2027-01-02T16:13:04.145116+00:00"
+          "bundle": "kritika_zero-CP100.bundle",
+          "bundle_sha256": "89d62ca9cf3448c04b548fceead7799355cef0f82fe71f0397fe25ff0fa6baa0",
+          "remote_readback_at": "2027-01-02T16:36:43.688822+00:00"
         },
         "kritika123": {
-          "sha": "5ce55aef1659d2cbf7e231d5ebcc4bba6c925137",
+          "sha": "63796928fc738bf369a90d6cd0b19657be473fec",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP099.bundle",
-          "bundle_sha256": "7e2958ae38b2b3c3ff03ce5cf542257b64754a95d796e83352207e2a6d1598d8",
-          "remote_readback_at": "2027-01-02T16:13:12.115245+00:00"
+          "bundle": "kritika123-CP100.bundle",
+          "bundle_sha256": "42a685e5df80465ea8da14619da56a7fc11eb9cde0f98fd2951f6fd4e66fbdf6",
+          "remote_readback_at": "2027-01-02T16:36:52.435357+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP100\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP101\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -469,313 +415,225 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP099"
+      "last_fully_verified_parent_checkpoint": "CP100"
     }
   },
   "receipts": {
-    "checkpoints/CP099/kritika123-exact-status.json": {
+    "checkpoints/CP100/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "f643025d8a49a64ed7052298614bf6adc3fb019b1c49b4eed4c7d62fe818dc1d"
+      "sha256": "0494dbe43525c3cc6160354ae20896dded1300d36bcf836ec72d786c741392d8"
     },
-    "checkpoints/CP099/kritika_zero-exact-status.json": {
+    "checkpoints/CP100/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "b6ccf569de92d2e6a4a907bcbe82bca3a817257660c8db3a36532148749041c9"
-    },
-    "cp100-freeze-inputs.json": {
-      "bytes": 16307,
-      "sha256": "0d284738e18045f4ea0db65da902cf236c08079f6ffd73f47608288f140cf280"
-    },
-    "cp100-optics-reference/1A.json": {
-      "bytes": 10828,
-      "sha256": "efb90b22fb9089b46ccb63d873059d8c991b021fe4777044b159f30610cc69f1"
-    },
-    "cp100-optics-reference/1A.log": {
-      "bytes": 834,
-      "sha256": "1e496d0a6e5228d10e7c30a81ca26e0af6b507fd0a7da397d0cead2f536e63bb"
-    },
-    "cp100-optics-reference/1B.json": {
-      "bytes": 10561,
-      "sha256": "04d40c8429eda4b384b41eff40b4703ed9c64d4760d7ecc11ae54fd263e4d231"
-    },
-    "cp100-optics-reference/1B.log": {
-      "bytes": 45,
-      "sha256": "4125355e677bb69677883c9d26da6c91c10b030ee3f8397cae3b0d913fc7b15d"
-    },
-    "cp100-optics-reference/2A.json": {
-      "bytes": 10829,
-      "sha256": "e28ce79bdcd82742bd85b448d044d6efc44c43fa57e581e1f7b2b5f7c90b024e"
-    },
-    "cp100-optics-reference/2A.log": {
-      "bytes": 834,
-      "sha256": "c8e51d60b4dfb9afe709d3eced161dd601fa9efdfc43363b2c666f6acea6ca72"
-    },
-    "cp100-optics-reference/2B.json": {
-      "bytes": 10560,
-      "sha256": "7cf4513c083760b279324844ab7753380e9b0449c0ae7bc5516babdce4b8bd39"
-    },
-    "cp100-optics-reference/2B.log": {
-      "bytes": 45,
-      "sha256": "432e5120f16c6810f1b073b321d280b7e801e2a61a74fcbf5d266cc2a1887bfd"
-    },
-    "cp100-optics-reference/3A.json": {
-      "bytes": 10828,
-      "sha256": "3af0774849e87c53596dc8a2010cf85a2b6bc1980816920422ac4f4263364ef5"
-    },
-    "cp100-optics-reference/3A.log": {
-      "bytes": 834,
-      "sha256": "7df7c42b1f41b87f91a3f2ac49a7821f3ab614063cc03611cec48d067d6beb8d"
-    },
-    "cp100-optics-reference/3B.json": {
-      "bytes": 10560,
-      "sha256": "41e4235167adcb150c68bb40fbc0e09841b77ab5731a7f23c199d33c35411456"
-    },
-    "cp100-optics-reference/3B.log": {
-      "bytes": 45,
-      "sha256": "6a919dd4af22b8fcf42abd321097598ca529eb0f7d50b7d36e67f2c9b80e2596"
-    },
-    "cp100-optics-reference/B-existing-ghosting-suite.log": {
-      "bytes": 111,
-      "sha256": "7cb6f49d85cf0d1787d2e51740d358f98282da2203186636da2c715b6994cf6d"
-    },
-    "cp100-optics-reference/decision.json": {
-      "bytes": 1141,
-      "sha256": "36597e2b52ae5446b8b34c1690ca2d5b4555427c5ebb819027fba6a961990783"
-    },
-    "cp100-optics-reference/driver-r2.log": {
-      "bytes": 953,
-      "sha256": "fd7f2f046ea9f223ce6c045496aec7d1e0fb3c7372a199a3fdccf3920c270c41"
-    },
-    "cp100-optics-reference/driver.log": {
-      "bytes": 265,
-      "sha256": "698d42f31af07fa3623bfbf7b5b93e71e9efbbdbe36a49bc27072f6d7fb5fd40"
-    },
-    "cp100-optics-reference/live-actual-inputs.json": {
-      "bytes": 10563,
-      "sha256": "e6c148f6dec7ef41798fd9301d17ed31880f5582617b48ea29f5fd395928b60b"
-    },
-    "cp100-optics-reference/live-actual-inputs.log": {
-      "bytes": 64,
-      "sha256": "276965fe4a0fcea1282541be3ac3a8204341de6a6baeb0ab41923b43741936e0"
-    },
-    "cp100-optics-reference/live-existing-ghosting-suite.log": {
-      "bytes": 111,
-      "sha256": "9e3868273325fb88d514f7ac66016b113328aa049465cb3dad44a3c52926232e"
-    },
-    "cp100-optics-reference/matrix.json": {
-      "bytes": 3803,
-      "sha256": "6927e0902e4134b33fe450d3fbcecc1116b9e1d3c06ce96df4ea4b0d1b61a563"
-    },
-    "cp100-optics-reference/native-capture.log": {
-      "bytes": 1304,
-      "sha256": "a32ded763e31bf9d2c1db99065509cf8185e9dbef42c8752b899c95695418dd0"
-    },
-    "cp100-optics-reference/native-capture.py": {
-      "bytes": 3115,
-      "sha256": "3be169c3588758ec1bd33158d1b212ca224c96e65123fa98c59f119da45dc725"
-    },
-    "cp100-optics-reference/native-frames/output.json": {
-      "bytes": 8934,
-      "sha256": "9745429f41651269c0174050728aec313557ff62467df86b1c0a857215d8ed3b"
-    },
-    "cp100-optics-reference/production-plan.json": {
-      "bytes": 641,
-      "sha256": "6f15d71298cce23265c5ce83f64c0be1c9858e03380966a435afbe310e7452f7"
-    },
-    "cp100-optics-reference/resume-native.log": {
-      "bytes": 327,
-      "sha256": "8a72666969a441c23a0ad1641f2ada247fcf49cf6a083ab4c326ea2acacdaaf4"
-    },
-    "cp100-optics-reference/resume-native.py": {
-      "bytes": 2443,
-      "sha256": "3005740e75f40cff51727d9e8623d371b78ab44c53854571a184039e0a2df5e5"
-    },
-    "cp100-optics-reference/score.py": {
-      "bytes": 2033,
-      "sha256": "7b82fe0fbcd253bcca644755f53a8399547b3f5e6f98c32c308f7152ea43e3b2"
-    },
-    "cp100-optics-reference/selected.txt": {
-      "bytes": 4888,
-      "sha256": "1de8d3a3fecd51663933ca71c322d863b20f0534d01e39f051e86a83e6eee836"
-    },
-    "cp100-optics-reference/verify-r2.py": {
-      "bytes": 4315,
-      "sha256": "07ed755471f9dd16babc33dbba680bdf746d1f9c0c730bcfd7bd1d8479ae39d5"
-    },
-    "cp100-optics-reference/verify.py": {
-      "bytes": 3915,
-      "sha256": "faa6f05160dbf3f2551648d64f01fe785aad6bf1ffbafb49fe6f154df674b3c5"
-    },
-    "cp100-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "e3e43a220f53c035fa6c666c2fbb27db0ea5c42b158c7b169d40a01042e009ac"
-    },
-    "cp100-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "0e7a5368685865e0e2fb0ca1a55c9920bd4cbaeedae1b63bb4fb4c2781bd5cf7"
-    },
-    "cp100-pet-catalog-layout/1A-catalog.log": {
-      "bytes": 158,
-      "sha256": "608db30f3bd276aa80691ba8a6a83018f171ff82190cdcc1e9d18fb5121f912e"
-    },
-    "cp100-pet-catalog-layout/1A-purchase.log": {
-      "bytes": 1615,
-      "sha256": "93f5d277d64d67e61b5e170b11649f96dac05047f562a9147403dbc5dd924c8c"
-    },
-    "cp100-pet-catalog-layout/1B-catalog.log": {
-      "bytes": 156,
-      "sha256": "0a930588d78433c99a119fbe667d1e6d81fc0839cee34a441ca7c456411f740f"
-    },
-    "cp100-pet-catalog-layout/1B-purchase.log": {
-      "bytes": 1615,
-      "sha256": "993df9fcfb06cf2ab1959beb40324b82f8c5c696b31d6b962ba11a8fda17127f"
-    },
-    "cp100-pet-catalog-layout/2A-catalog.log": {
-      "bytes": 158,
-      "sha256": "5431cd892f1dfcc511460cd7657c37ebf1fdbed4a3d2a1e7c1879ea788ef422f"
-    },
-    "cp100-pet-catalog-layout/2A-purchase.log": {
-      "bytes": 1615,
-      "sha256": "65cd83f293c5b1e464b5594353b2c439d4a5621fdad47899f13996b95676b0e6"
-    },
-    "cp100-pet-catalog-layout/2B-catalog.log": {
-      "bytes": 156,
-      "sha256": "19d019b72c6e0780f5638891234838b9989f6a56a9264db684c0c9c1e46975d8"
-    },
-    "cp100-pet-catalog-layout/2B-purchase.log": {
-      "bytes": 1615,
-      "sha256": "b1729559e31f2776ab38639aeb5f3814590d58ba3d513ed157fdbd31a68c6e17"
-    },
-    "cp100-pet-catalog-layout/3A-catalog.log": {
-      "bytes": 158,
-      "sha256": "86c491cfa134062fc87ac5c250ecaed6042325e5812f602a8bfdec83d54a0577"
-    },
-    "cp100-pet-catalog-layout/3A-purchase.log": {
-      "bytes": 1615,
-      "sha256": "a0755161640ddc663ecfd1ec17983850c06320789c316399f4419e7e33a34117"
-    },
-    "cp100-pet-catalog-layout/3B-catalog.log": {
-      "bytes": 156,
-      "sha256": "88b5b49b367b77f42a8f57586c278e8997b165c5e69011bb6f07d326ab4a8d0a"
-    },
-    "cp100-pet-catalog-layout/3B-purchase.log": {
-      "bytes": 1615,
-      "sha256": "2359b4331d410897b87ac7a4fffcbd3bfcba7d5e76995a43bff38f1f37bea39c"
-    },
-    "cp100-pet-catalog-layout/A-P12PetTransformBridgeRegression.log": {
-      "bytes": 3054,
-      "sha256": "7c22aa303014b9f9f505e91c8a6268d9dff6d75c88b7b4f1c93137c069722fc0"
-    },
-    "cp100-pet-catalog-layout/A-PetAndServantLifecycleRegression.log": {
-      "bytes": 942,
-      "sha256": "454c2bbcab98e4988aeb34f91b17fad17bb099ae5392a6b86a3723479f78def6"
-    },
-    "cp100-pet-catalog-layout/A-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1946,
-      "sha256": "31f4dedc5ee6bad745c31d40ad35294f636843c19b3276382854c8e7d1e1bdb0"
-    },
-    "cp100-pet-catalog-layout/B-P12PetTransformBridgeRegression.log": {
-      "bytes": 3048,
-      "sha256": "4424ab3a68afd08abdd4aba0289b3787c4df78b5c7d1317f1490ec87f4ef5ecc"
-    },
-    "cp100-pet-catalog-layout/B-PetAndServantLifecycleRegression.log": {
-      "bytes": 945,
-      "sha256": "68bb308366302234274f338d7e39a69e21b1b69620815bd5322cb5dd1dbf5bd8"
-    },
-    "cp100-pet-catalog-layout/B-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1949,
-      "sha256": "5fbcb80c972fb4be81d3123512824f7008c84ea9235b93a8fad7e49145e303df"
-    },
-    "cp100-pet-catalog-layout/PetOffers.java": {
-      "bytes": 3764,
-      "sha256": "29a6ee168e4361e44d562730fc1b8041f1dc8690a07d12e441dfde291b296075"
-    },
-    "cp100-pet-catalog-layout/build.json": {
-      "bytes": 1492,
-      "sha256": "593df9c5983241c239f248277f522a2dc6a5d81268db2e01b4a999709ddd8f86"
-    },
-    "cp100-pet-catalog-layout/build.log": {
-      "bytes": 1370,
-      "sha256": "d6e3564dc682bf39b260fff23b5d0723e4f144db85b664dae5ef778afc138c11"
-    },
-    "cp100-pet-catalog-layout/build.py": {
-      "bytes": 2570,
-      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
-    },
-    "cp100-pet-catalog-layout/compile-harness.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp100-pet-catalog-layout/decision.json": {
-      "bytes": 1964,
-      "sha256": "0913e12d9ab2c2a5ee1262491ffc042294680c4bc72dcff2658029f6ee5fda15"
-    },
-    "cp100-pet-catalog-layout/driver-complete-schema.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp100-pet-catalog-layout/driver-serialized.log": {
-      "bytes": 1708,
-      "sha256": "ff69a82c967ea0b41354be3946601eb56fb96ba2751be768102a5b67088fd25d"
-    },
-    "cp100-pet-catalog-layout/driver.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp100-pet-catalog-layout/live-P12PetTransformBridgeRegression.log": {
-      "bytes": 3053,
-      "sha256": "1f866b0edfbb3e88164e46a8cdc7188cb29594a50831f1d774783b0d3ee845a9"
-    },
-    "cp100-pet-catalog-layout/live-PetAndServantLifecycleRegression.log": {
-      "bytes": 942,
-      "sha256": "4b70c6a8267e1fb33b32b3bce1fb786947317efe1dfbe565c4ad056a0ecd0998"
-    },
-    "cp100-pet-catalog-layout/live-StockPetAdoptLifecycleRegression.log": {
-      "bytes": 1937,
-      "sha256": "943a7fe33b3a7fd23ce1af2248413056a0e9c264df978d32b7b0d57eff76a911"
-    },
-    "cp100-pet-catalog-layout/live-catalog.log": {
-      "bytes": 156,
-      "sha256": "a8c8062e1816cf417e2c42631039a09f833d0939ae3e5012d9d9d719517c797e"
-    },
-    "cp100-pet-catalog-layout/live-normal-build.log": {
-      "bytes": 118,
-      "sha256": "cfec54927bf73abd98a1520540f321c944e8724e2ec6548a98937940772ed8d3"
-    },
-    "cp100-pet-catalog-layout/live-purchase.log": {
-      "bytes": 1617,
-      "sha256": "4bf7b1c549f8aa1a365667a84843eb2c06a408164ea1417d31c4b960b3da13d2"
-    },
-    "cp100-pet-catalog-layout/m12-source-input-continuity.json": {
-      "bytes": 1175,
-      "sha256": "1b04d90467b439408010df66d2af5e7b3e4051b37ca2008047ef02c1c32dadaf"
-    },
-    "cp100-pet-catalog-layout/matrix.json": {
-      "bytes": 12052,
-      "sha256": "93d35618e5127a05e5c1baf1f4e802cbe087f50c1122f4fd81656e9dac869ed3"
-    },
-    "cp100-pet-catalog-layout/normal-build.log": {
-      "bytes": 153,
-      "sha256": "b189f89f9c19456539a0fa74fed27ad5e6eacc3ddc55db2002741ae008b9dedb"
-    },
-    "cp100-pet-catalog-layout/prepare.py": {
-      "bytes": 7618,
-      "sha256": "a2a8785d506fa4987b8baddbf5ab505f2adfcdfc5a59956c259d1dd1fcea8791"
-    },
-    "cp100-pet-catalog-layout/production-plan.json": {
-      "bytes": 1440,
-      "sha256": "d4d8a6220dc89e8704b101252ecca292792f9a7674d9528e0c119d0638759f56"
-    },
-    "cp100-pet-catalog-layout/verify.py": {
-      "bytes": 6915,
-      "sha256": "8c60d5c833f4c3a508dd19baffcefbeb229eafd69d6644fd5fc9fac5e711b412"
-    },
-    "cp100-retained-arms.json": {
-      "bytes": 4276,
-      "sha256": "e5d1eab47d6ce1460d7bf39dd6da08aabcbd34b1bd7f351b681b533be173986a"
+      "sha256": "4fde2989318290df75565e4781773abf0b3ec887782e914d88ddd9a638db26da"
     },
     "cp100-second-m12-pair.json": {
       "bytes": 50906,
       "sha256": "1954a643be78ad837d98c40d25e80c06fde861b22783c89ba89d1a4f6c101668"
+    },
+    "cp101-freeze-inputs.json": {
+      "bytes": 12215,
+      "sha256": "7e30ed37a8501d3b4b6ba508ad3bd857f0b5e4699154e15f943845748a3ec444"
+    },
+    "cp101-owned-optics-cli/1A.log": {
+      "bytes": 225,
+      "sha256": "0f8799a98a5ea9f88793d75ef5da71a59b558ae9b4837156d6b8aea704ee7480"
+    },
+    "cp101-owned-optics-cli/1B-receipt.json": {
+      "bytes": 3156,
+      "sha256": "d34506443717249afde463167902d5c017fff2180d63c3e74b30fca05c3786c0"
+    },
+    "cp101-owned-optics-cli/1B.log": {
+      "bytes": 39,
+      "sha256": "6de283a789e98c776167bc9b24871d5aa5b55151c511811d404787011e9fc3a4"
+    },
+    "cp101-owned-optics-cli/2A.log": {
+      "bytes": 225,
+      "sha256": "0f8799a98a5ea9f88793d75ef5da71a59b558ae9b4837156d6b8aea704ee7480"
+    },
+    "cp101-owned-optics-cli/2B-receipt.json": {
+      "bytes": 3157,
+      "sha256": "5b1b3988b6f5ae534a8822d9992dc460df9263960c036523a089147b429d77e4"
+    },
+    "cp101-owned-optics-cli/2B.log": {
+      "bytes": 39,
+      "sha256": "239b6924acb31bb9cf4f694122db67df749654e6e947095fc04265868aa4d24a"
+    },
+    "cp101-owned-optics-cli/3A.log": {
+      "bytes": 225,
+      "sha256": "0f8799a98a5ea9f88793d75ef5da71a59b558ae9b4837156d6b8aea704ee7480"
+    },
+    "cp101-owned-optics-cli/3B-receipt.json": {
+      "bytes": 3158,
+      "sha256": "f1185e1c3ff338389682f639c13a63cb457952d59312ce2f5e7aba5767a9cb2c"
+    },
+    "cp101-owned-optics-cli/3B.log": {
+      "bytes": 39,
+      "sha256": "af31aadd4f64cf500f7650556280e115a1e6a0349ffdbb0302fea35355af5c55"
+    },
+    "cp101-owned-optics-cli/conflict.log": {
+      "bytes": 284,
+      "sha256": "98198ca70c74d6896ba2309cd74bebaad7be8c1f57ec69845217dae37820c416"
+    },
+    "cp101-owned-optics-cli/decision.json": {
+      "bytes": 1335,
+      "sha256": "78f652b48762b49b4229ce1e6a0b4d69eefa067928afcab779208dd7eedb89ac"
+    },
+    "cp101-owned-optics-cli/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp101-owned-optics-cli/live-receipt.json": {
+      "bytes": 3155,
+      "sha256": "a910604ed4729d2d07b5abff0120a3494ebf69d7cffa1289c55c6db9d7abbcd0"
+    },
+    "cp101-owned-optics-cli/live.log": {
+      "bytes": 39,
+      "sha256": "818a80bb78ac020a3f195ab2e9a21a7676f337c2dde3d764951dd8f6bc57e682"
+    },
+    "cp101-owned-optics-cli/matrix.json": {
+      "bytes": 5453,
+      "sha256": "fd9f6cc05577027bb2d65053efd344b14aa372907236a904ae235df1a317454f"
+    },
+    "cp101-owned-optics-cli/missing-full.log": {
+      "bytes": 308,
+      "sha256": "3cfe8c36b372b702188fe78195e951725c592067ef6cafac5e8552865a2d0a91"
+    },
+    "cp101-owned-optics-cli/prepare.py": {
+      "bytes": 4239,
+      "sha256": "625edbe9abb339a4ab2d3b80fc8de178bfbbf20b9bedd77839675292ac8e58c7"
+    },
+    "cp101-owned-optics-cli/production-plan.json": {
+      "bytes": 671,
+      "sha256": "ffcf5c8f44ce9099ce5391d63b702b4f5ed4b552dbfd835003f4fe1f80020fc5"
+    },
+    "cp101-owned-optics-cli/verify.py": {
+      "bytes": 4103,
+      "sha256": "51959e5aa7102f752682058215564a51545b1e54c816d74ee67923e10c85a375"
+    },
+    "cp101-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "09cfd1295046f0ffdbf83f62fbce04e98eb0a31bf176708bb72c1bf0dfffa09e"
+    },
+    "cp101-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "cf58610a0c7e56c26f991e820b16a37fdfcb01c6a0195919be9e64338e1f8b7f"
+    },
+    "cp101-pvp-domains/1A-bracket.log": {
+      "bytes": 10115,
+      "sha256": "bd78fce5019ba8a554d06dc52e15893024a88530beba029833b9f59d439b536f"
+    },
+    "cp101-pvp-domains/1A-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp101-pvp-domains/PvpRangeParities.java": {
+      "bytes": 2115,
+      "sha256": "32337b1fe0a7e8fc026b06792bdd0426555cc12429bc9ff7686b3d01566ca338"
+    },
+    "cp101-pvp-domains/build-stage.log": {
+      "bytes": 695,
+      "sha256": "54560e3f52a3b4a55868575dc5e58650a210cfa2b9b221d76bc8fa03bd387e58"
+    },
+    "cp101-pvp-domains/build.json": {
+      "bytes": 772,
+      "sha256": "5b9eb8032453947b187c36bd743e59a69b57204697e33dac8bf3ba61646fe11d"
+    },
+    "cp101-pvp-domains/build.py": {
+      "bytes": 2570,
+      "sha256": "4efd986d91456e2aee71e1b9091c9b2db32985f3b51090c25d25d8e51721b0b6"
+    },
+    "cp101-pvp-domains/correct-owner-fixture.py": {
+      "bytes": 4952,
+      "sha256": "baf990e091714aee59e2625b3eff163975a532bfa339026ae8358c02e0aecfc1"
+    },
+    "cp101-pvp-domains/corrected-1A-bracket.log": {
+      "bytes": 10499,
+      "sha256": "065ffc9334ab6be627ed96eaf5523f0865451341e2905987bae5174361275484"
+    },
+    "cp101-pvp-domains/corrected-1A-rank.log": {
+      "bytes": 86,
+      "sha256": "0418da41dced6f811dd40da7d2253860c2fc6a308f58453768cea8dd37e47b71"
+    },
+    "cp101-pvp-domains/corrected-driver.log": {
+      "bytes": 314,
+      "sha256": "c7edac4157b970cfaf9869db6191ddd3cf069afa672fa303fd242ee63d6c0aaf"
+    },
+    "cp101-pvp-domains/corrected-javac-actual.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp101-pvp-domains/corrected-javap-A.log": {
+      "bytes": 30937,
+      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+    },
+    "cp101-pvp-domains/corrected-javap-B.log": {
+      "bytes": 30937,
+      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+    },
+    "cp101-pvp-domains/decision.json": {
+      "bytes": 737,
+      "sha256": "a3ce3c0f388dd98670490d05898c376ff8689111edf67068bfea88c26d4336ea"
+    },
+    "cp101-pvp-domains/driver.log": {
+      "bytes": 304,
+      "sha256": "3f4b3c69c7680a07e2ca47ed6e3c1ffbe26d5764d4a7d798fd89038883b16605"
+    },
+    "cp101-pvp-domains/javac-actual.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp101-pvp-domains/javap-A.log": {
+      "bytes": 30937,
+      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+    },
+    "cp101-pvp-domains/javap-B.log": {
+      "bytes": 30937,
+      "sha256": "69793e5a7c14d22c87d4b8ad71db563144dbf3b519598f170a48b656513b5989"
+    },
+    "cp101-pvp-domains/known-missing-only.json": {
+      "bytes": 2936,
+      "sha256": "a39035bbaf4d829ec9cc94cfb36a8b01615a179d8fa889ef17c14fc85fba6372"
+    },
+    "cp101-pvp-domains/matrix-corrected.json": {
+      "bytes": 2096,
+      "sha256": "c901bc7e284feaf95be16af518897e2bf5b46d81c17a3f98ae9a92c9ec501d9c"
+    },
+    "cp101-pvp-domains/matrix.json": {
+      "bytes": 1737,
+      "sha256": "6dfbb4b4499aae81eea57f63202f44debd16c8d2cc4cdc2331b8290d18a5398b"
+    },
+    "cp101-pvp-domains/normal-build.log": {
+      "bytes": 146,
+      "sha256": "9c71bf3ac33de031a6362187aab7e521a0f27bb4fc471720e880b8212e888df4"
+    },
+    "cp101-pvp-domains/plan-corrected.json": {
+      "bytes": 2864,
+      "sha256": "9a44d73448f2d26e95e850fe39db29f6bd03cfe38357ccc2a72368083283d0e8"
+    },
+    "cp101-pvp-domains/planned.json": {
+      "bytes": 1778,
+      "sha256": "be7d1b46e09218e88c17ddc045461b26d438c20b05ca40eacc83e4da4dbd690f"
+    },
+    "cp101-pvp-domains/prepare.py": {
+      "bytes": 7087,
+      "sha256": "8f4c6fb30fc2d60c5321d83f0f0cdb7d53f043405e432cae8d66cc429f26392f"
+    },
+    "cp101-pvp-domains/production-plan.json": {
+      "bytes": 2017,
+      "sha256": "649dc913379d3cf77ff6bbb0228e712dee110034f0f1475d35fe158cb5b3a9fe"
+    },
+    "cp101-pvp-domains/verify-corrected.py": {
+      "bytes": 6262,
+      "sha256": "9e58cd44d335c2edd70c21da6c0d3e222df7524af79dc8a53e118f497397ac44"
+    },
+    "cp101-pvp-domains/verify.py": {
+      "bytes": 5087,
+      "sha256": "a8c6399fda7081a0ab09b412fd4a76f36d8fca05ab1d5c5512f4e691ecc81ba1"
+    },
+    "cp101-retained-arms.json": {
+      "bytes": 5156,
+      "sha256": "f0c737e52ca4fccdee71cc482fba0ce4b1624636a68b4842bef2bc793c6145d0"
     }
   }
 }
