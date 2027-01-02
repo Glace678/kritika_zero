@@ -7,6 +7,7 @@ package org.jfzr.protocol;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
@@ -531,13 +532,14 @@ final class StageMonsterRoster {
     if (clientSession != null) {
       clientSession.questNpc(serial, npcId);
     }
-    double maxHp = resolveNpcMaxHp(npcId, 0.0, 0);
+    NpcCombatStatsResolver.Stats scaledStats = resolveScaledStats(npcId);
+    double maxHp = resolveNpcMaxHp(npcId, 0.0, 0, scaledStats);
     destroyed.remove(serial);
     room.monsterHealth.setMaximum(serial, maxHp);
     room.monsterHealth.setRemaining(serial, maxHp);
     registerAlive(serial, npcId);
     room.sectors.alive.put(serial, Boolean.TRUE);
-    bindOpponentIfAvailable(serial, npcId);
+    bindOpponentIfAvailable(serial, npcId, scaledStats);
     return serial;
   }
 
@@ -574,13 +576,19 @@ final class StageMonsterRoster {
     if (!aliveInRoom) {
       return false;
     }
+    Opponent currentOpponent = opponents.get(serial);
+    if ((currentOpponent != null && targetNpcId.equals(currentOpponent.npcId()))
+        || targetNpcId.equals(transformedForms.get(serial))) {
+      return false;
+    }
     double oldMax = room.monsterHealth.maximum(serial);
     double oldCur = room.monsterHealth.remaining(serial);
     double ratio = 1.0;
     if (oldMax > 0.0 && oldCur > 0.0) {
       ratio = Math.clamp(oldCur / oldMax, 0.0, 1.0);
     }
-    double targetMaxHp = resolveNpcMaxHp(targetNpcId, profileMaxHp, profileLevel);
+    NpcCombatStatsResolver.Stats scaledStats = resolveScaledStats(targetNpcId);
+    double targetMaxHp = resolveNpcMaxHp(targetNpcId, profileMaxHp, profileLevel, scaledStats);
     if (targetMaxHp <= 0.0) {
       targetMaxHp = oldMax > 0.0 ? oldMax : 1000.0;
     }
@@ -588,7 +596,7 @@ final class StageMonsterRoster {
     room.monsterHealth.setMaximum(serial, targetMaxHp);
     room.monsterHealth.setRemaining(serial, nextCur);
     transformedForms.put(serial, targetNpcId);
-    bindOpponentIfAvailable(serial, targetNpcId);
+    bindOpponentIfAvailable(serial, targetNpcId, scaledStats);
     return true;
   }
 
@@ -602,13 +610,75 @@ final class StageMonsterRoster {
     }
   }
 
-  private double resolveNpcMaxHp(String npcId, double profileMaxHp, int profileLevel) {
-    if (room.formulas != null) {
-      var stats = room.formulas.get(npcId);
-      if (stats.isPresent() && stats.get().maxHp() > 0L) {
-        return (double) stats.get().maxHp();
-      }
+  private NpcCombatStatsResolver.Stats resolveScaledStats(String npcId) {
+    if (room.formulas == null) {
+      return null;
     }
+    var found = room.formulas.get(npcId);
+    return found.map(this::applyRoomScaling).orElse(null);
+  }
+
+  private NpcCombatStatsResolver.Stats applyRoomScaling(NpcCombatStatsResolver.Stats baseStats) {
+    NpcCombatStatsResolver.Stats stats = baseStats;
+    var tower = room.towerSession.current;
+    if (tower != null) {
+      var floor = tower.rule();
+      var actor = stats.actor();
+      var vals = new java.util.HashMap<>(actor.stats());
+      vals.computeIfPresent("AttackPower", (key, value) -> value * floor.attack());
+      vals.put("DamageMinusRate", floor.reduction());
+      double hp = stats.maxHp() * floor.hp();
+      if (!Double.isFinite(hp) || hp > Long.MAX_VALUE) {
+        throw new IllegalArgumentException("Tower HP overflow");
+      }
+      stats =
+          new NpcCombatStatsResolver.Stats(
+              Math.max(1L, (long) hp),
+              new DamageFormulaEngine.Actor(tower.level(), false, actor.rank(), vals));
+    }
+    var soloRaid = room.soloRaid;
+    if (soloRaid != null) {
+      var currentActor = stats.actor();
+      var tuned = new java.util.HashMap<>(currentActor.stats());
+      tuned.computeIfPresent("AttackPower", (key, value) -> value * soloRaid.attackScale());
+      stats =
+          new NpcCombatStatsResolver.Stats(
+              Math.max(1L, Math.round(stats.maxHp() * soloRaid.hpScale())),
+              new DamageFormulaEngine.Actor(
+                  currentActor.level(), false, currentActor.rank(), tuned));
+    }
+    return stats;
+  }
+
+  private double applyRoomHpScaling(double baseHp) {
+    double hp = baseHp;
+    var tower = room.towerSession.current;
+    if (tower != null) {
+      double scaled = hp * tower.rule().hp();
+      if (!Double.isFinite(scaled) || scaled > Long.MAX_VALUE) {
+        throw new IllegalArgumentException("Tower HP overflow");
+      }
+      hp = (double) Math.max(1L, (long) scaled);
+    }
+    var soloRaid = room.soloRaid;
+    if (soloRaid != null) {
+      hp = (double) Math.max(1L, Math.round(hp * soloRaid.hpScale()));
+    }
+    return hp;
+  }
+
+  private double resolveNpcMaxHp(
+      String npcId,
+      double profileMaxHp,
+      int profileLevel,
+      NpcCombatStatsResolver.Stats scaledStats) {
+    if (scaledStats != null && scaledStats.maxHp() > 0L) {
+      return (double) scaledStats.maxHp();
+    }
+    return applyRoomHpScaling(resolveFallbackBaseHp(npcId, profileMaxHp, profileLevel));
+  }
+
+  private double resolveFallbackBaseHp(String npcId, double profileMaxHp, int profileLevel) {
     if (Double.isFinite(profileMaxHp) && profileMaxHp > 0.0) {
       return profileMaxHp;
     }
@@ -622,13 +692,10 @@ final class StageMonsterRoster {
     return 1000.0;
   }
 
-  private void bindOpponentIfAvailable(int serial, String npcId) {
-    if (room.formulas == null) {
-      return;
-    }
-    var found = room.formulas.get(npcId);
-    if (found.isPresent()) {
-      opponents.put(serial, new Opponent(npcId, found.get()));
+  private void bindOpponentIfAvailable(
+      int serial, String npcId, NpcCombatStatsResolver.Stats scaledStats) {
+    if (scaledStats != null) {
+      opponents.put(serial, new Opponent(npcId, scaledStats));
     }
   }
 
