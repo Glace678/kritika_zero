@@ -7,6 +7,8 @@ package org.jfzr.game;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -112,7 +114,8 @@ public final class MonsterLootSync {
         || clientSession.characterId() <= 0 || clientSession.dungeonRunId() == null) {
       return;
     }
-    MonsterLootDao loot = new MonsterLootDao(gameContext.database());
+    MonsterLootDao loot =
+        new MonsterLootDao(gameContext.database(), resolveResourceRoot(gameContext));
     for (int serial : deaths) {
       String npc = clientSession.questNpcId(serial);
       if (NpcClassifier.kindOf(npc) != NpcClassifier.Kind.HOSTILE
@@ -125,6 +128,22 @@ public final class MonsterLootSync {
         continue;
       }
       publishLootDeath(gameContext, clientSession, loot, serial, npc, position);
+    }
+  }
+
+  private static Path resolveResourceRoot(GameContext gameContext) {
+    if (gameContext == null || gameContext.config() == null) {
+      return null;
+    }
+    String raw = gameContext.config().effectiveResourceRoot();
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      return Path.of(raw.trim());
+    } catch (InvalidPathException ex) {
+      log.warn("[loot] Invalid configured resource root '{}': {}", raw, ex.getMessage());
+      return null;
     }
   }
 
