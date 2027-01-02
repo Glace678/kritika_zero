@@ -19,6 +19,8 @@ import {
 } from "./l121_forensics_contract.js";
 import { generateMockForensicsFeed } from "./mock_feed.js";
 import { createTopologyEngine } from "./topology.js";
+import { createGraphState } from "./topology_layout.js";
+import { detectBlackGoldPatterns } from "./topology_patterns.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXPORTER_SCRIPT = path.join(__dirname, "l121_sqlite_readonly_exporter.py");
@@ -278,12 +280,131 @@ pconn.close()
   }
 }
 
+function makeDealEdge(edgeId, src, dst, amount = 50000) {
+  return {
+    edgeId,
+    dealId: Number(edgeId.replace(/\D/g, "")) || 1,
+    src: String(src),
+    dst: String(dst),
+    sellerId: String(dst),
+    buyerId: String(src),
+    amount,
+    unitPrice: amount,
+    quantity: 1,
+    channel: "TRADE",
+    itemId: "MAT_1",
+    refId: 1,
+    settledAt: 1767090000000,
+    deviationRatio: 1.0,
+    abnormalPrice: false,
+    taintScore: 0.2,
+  };
+}
+
+function testParallelAndDenseCyclePerf() {
+  const parallelEdges = [];
+  let seq = 1;
+  for (let i = 0; i < 8; i += 1) {
+    for (let j = 0; j < 8; j += 1) {
+      if (i === j) {
+        continue;
+      }
+      for (let k = 0; k < 3; k += 1) {
+        parallelEdges.push(makeDealEdge(`p_${seq}`, 100001 + i, 100001 + j, 20000));
+        seq += 1;
+      }
+    }
+  }
+  const parallelState = createGraphState({ fundTopologyEdges: parallelEdges });
+  const t0 = performance.now();
+  const parallelRes = detectBlackGoldPatterns(parallelState, []);
+  const parallelMs = performance.now() - t0;
+  assert.ok(parallelMs < 20, `168 parallel edges took ${parallelMs.toFixed(2)}ms (>= 20ms)`);
+  assert.equal(parallelRes.cycleNodeIds.length, 8, "all 8 parallel accounts must be cycle nodes");
+  assert.equal(parallelRes.cycleEdgeIds.length, 168, "all 168 parallel edges must be flagged");
+
+  const denseEdges = [];
+  let dSeq = 1;
+  for (let i = 0; i < 25; i += 1) {
+    for (let step = 1; step <= 6; step += 1) {
+      const a = 110001 + i;
+      const b = 110001 + ((i + step) % 25);
+      denseEdges.push(makeDealEdge(`d_${dSeq}`, a, b, 20000));
+      denseEdges.push(makeDealEdge(`d_${dSeq + 1}`, b, a, 20000));
+      dSeq += 2;
+    }
+  }
+  const denseState = createGraphState({ fundTopologyEdges: denseEdges });
+  const t1 = performance.now();
+  const denseRes = detectBlackGoldPatterns(denseState, []);
+  const denseMs = performance.now() - t1;
+  assert.ok(denseMs < 20, `25-node community (300 edges) took ${denseMs.toFixed(2)}ms (>= 20ms)`);
+  assert.equal(denseRes.cycleNodeIds.length, 25, "all 25 community nodes must be cycle nodes");
+  assert.equal(denseRes.cycleEdgeIds.length, 300, "all 300 bidirectional community edges must be flagged");
+  console.log(
+    `[PASS] Cycle BFS perf regression: 168 parallel edges=${parallelMs.toFixed(2)}ms, 25-node/300-edge community=${denseMs.toFixed(2)}ms`
+  );
+}
+
+function testCycleLengthBoundaries() {
+  const twoNodeEdges = [
+    makeDealEdge("c2_1", "300001", "300002", 50000),
+    makeDealEdge("c2_2", "300001", "300002", 60000),
+    makeDealEdge("c2_3", "300002", "300001", 55000),
+  ];
+  const twoNodeState = createGraphState({ fundTopologyEdges: twoNodeEdges });
+  const twoRes = detectBlackGoldPatterns(twoNodeState, []);
+  assertExactSet(twoRes.cycleNodeIds, ["300001", "300002"], "2-node cycleNodeIds");
+  assertExactSet(twoRes.cycleEdgeIds, ["c2_1", "c2_2", "c2_3"], "2-node cycleEdgeIds");
+
+  const min3Res = detectBlackGoldPatterns(twoNodeState, [], { minCycleLen: 3 });
+  assertExactSet(min3Res.cycleNodeIds, [], "minCycleLen=3 should exclude 2-node cycle nodes");
+  assertExactSet(min3Res.cycleEdgeIds, [], "minCycleLen=3 should exclude 2-node cycle edges");
+
+  const sevenNodeEdges = [];
+  for (let i = 0; i < 7; i += 1) {
+    const src = 400001 + i;
+    const dst = 400001 + ((i + 1) % 7);
+    sevenNodeEdges.push(makeDealEdge(`c7_${i + 1}`, src, dst, 50000));
+  }
+  const sevenState = createGraphState({ fundTopologyEdges: sevenNodeEdges });
+  const sevenRes = detectBlackGoldPatterns(sevenState, []);
+  assertExactSet(sevenRes.cycleNodeIds, [], "7-node pure cycle must not flag nodes under maxCycleLen=6");
+  assertExactSet(sevenRes.cycleEdgeIds, [], "7-node pure cycle must not flag edges under maxCycleLen=6");
+  console.log("[PASS] Cycle length boundaries (2-node round-trip recall & 7-node > maxCycleLen exclusion)");
+}
+
+function testStarDistinctSourceDedup() {
+  const repeatedPairEdges = [];
+  for (let i = 1; i <= 15; i += 1) {
+    repeatedPairEdges.push(makeDealEdge(`s_pair_${i}`, "200001", "200002", 100000));
+  }
+  const pairState = createGraphState({ fundTopologyEdges: repeatedPairEdges });
+  const pairRes = detectBlackGoldPatterns(pairState, []);
+  assertExactSet(pairRes.starHubIds, [], "2-account 15-tx pair must not trigger starHubIds");
+  assertExactSet(pairRes.starEdgeIds, [], "2-account 15-tx pair must not trigger starEdgeIds");
+  assert.equal(pairState.inDegree[pairState.idToIndex.get("200002")], 15, "raw inDegree must stay 15");
+
+  const distinctEdges = [];
+  for (let i = 1; i <= 15; i += 1) {
+    distinctEdges.push(makeDealEdge(`s_dist_${i}`, 210000 + i, "210099", 100000));
+  }
+  const distinctState = createGraphState({ fundTopologyEdges: distinctEdges });
+  const distinctRes = detectBlackGoldPatterns(distinctState, []);
+  assertExactSet(distinctRes.starHubIds, ["210099"], "15 distinct sources must hit starHubIds");
+  assert.equal(distinctRes.starEdgeIds.length, 15, "15 distinct source edges must hit starEdgeIds");
+  console.log("[PASS] Star aggregation distinct-source deduplication & raw inDegree preservation");
+}
+
 async function main() {
   const { bundle, groundTruth } = await generateMockForensicsFeed({ nodeCount: 2000, edgeCount: 5000 });
   await testContractAndHashChain(bundle);
   const engine = createTopologyEngine(bundle);
   testPatternsAndFilters(engine, groundTruth);
   testLayoutBenchmarkAndSpatialPick(engine);
+  testParallelAndDenseCyclePerf();
+  testCycleLengthBoundaries();
+  testStarDistinctSourceDedup();
   await testReadonlySqliteExporter();
   console.log("[ALL PASS] Warroom Canvas 2D topology & offline forensics gates succeeded.");
 }

@@ -78,49 +78,182 @@ function findStronglyConnectedComponents(nodeCount, adj) {
   return sccs;
 }
 
-function collectBoundedCycleEdges(sccs, adj, maxCycleLen, edgeMask, nodeMask) {
-  const cycleNodeSet = new Set();
-  const cycleEdgeSet = new Set();
+function buildSccSimpleGraph(comp, adj, localIndex) {
+  const k = comp.length;
+  for (let i = 0; i < k; i += 1) {
+    localIndex[comp[i]] = i;
+  }
 
-  for (const comp of sccs) {
-    const memberSet = new Set(comp);
-    for (const start of comp) {
-      const visited = new Set([start]);
-      const pathEdges = [];
-      const dfs = (u, depth) => {
-        if (depth > maxCycleLen) {
-          return;
-        }
-        for (const step of adj[u]) {
-          if (!memberSet.has(step.to)) {
-            continue;
-          }
-          if (step.to === start && depth >= 3) {
-            for (const idx of pathEdges) {
-              cycleEdgeSet.add(idx);
-              edgeMask[idx] |= EDGE_CYCLE;
-            }
-            cycleEdgeSet.add(step.edgeIdx);
-            edgeMask[step.edgeIdx] |= EDGE_CYCLE;
-            for (const n of visited) {
-              cycleNodeSet.add(n);
-              nodeMask[n] |= EDGE_CYCLE;
-            }
-            continue;
-          }
-          if (step.to > start && !visited.has(step.to) && depth < maxCycleLen) {
-            visited.add(step.to);
-            pathEdges.push(step.edgeIdx);
-            dfs(step.to, depth + 1);
-            pathEdges.pop();
-            visited.delete(step.to);
-          }
-        }
-      };
-      dfs(start, 1);
+  const outAdj = Array.from({ length: k }, () => []);
+  const inAdj = Array.from({ length: k }, () => []);
+
+  for (let uLocal = 0; uLocal < k; uLocal += 1) {
+    const pairMap = new Map();
+    const neighbors = adj[comp[uLocal]];
+    for (let i = 0; i < neighbors.length; i += 1) {
+      const step = neighbors[i];
+      const vLocal = localIndex[step.to];
+      if (vLocal === -1 || vLocal === uLocal) {
+        continue;
+      }
+      let entry = pairMap.get(vLocal);
+      if (entry === undefined) {
+        entry = { from: uLocal, edgeIndices: [step.edgeIdx] };
+        pairMap.set(vLocal, entry);
+        outAdj[uLocal].push(vLocal);
+        inAdj[vLocal].push(entry);
+      } else {
+        entry.edgeIndices.push(step.edgeIdx);
+      }
     }
   }
+
+  for (let i = 0; i < k; i += 1) {
+    localIndex[comp[i]] = -1;
+  }
+  return { outAdj, inAdj };
+}
+
+function runBoundedBfs(outAdj, start, maxDepth, dist, queue, skipTarget) {
+  let head = 0;
+  let tail = 0;
+  dist[start] = 0;
+  queue[tail] = start;
+  tail += 1;
+
+  while (head < tail) {
+    const cur = queue[head];
+    head += 1;
+    const nextDist = dist[cur] + 1;
+    if (nextDist > maxDepth) {
+      continue;
+    }
+    const neighbors = outAdj[cur];
+    for (let i = 0; i < neighbors.length; i += 1) {
+      const nxt = neighbors[i];
+      if (dist[nxt] !== -1 || (cur === start && nxt === skipTarget)) {
+        continue;
+      }
+      dist[nxt] = nextDist;
+      queue[tail] = nxt;
+      tail += 1;
+    }
+  }
+  return tail;
+}
+
+function resetBfsDistances(dist, queue, count) {
+  for (let i = 0; i < count; i += 1) {
+    dist[queue[i]] = -1;
+  }
+}
+
+function markCycleEdgeGroup(uNode, vNode, edgeIndices, edgeMask, nodeMask, cycleNodeSet, cycleEdgeSet) {
+  cycleNodeSet.add(uNode);
+  cycleNodeSet.add(vNode);
+  nodeMask[uNode] |= EDGE_CYCLE;
+  nodeMask[vNode] |= EDGE_CYCLE;
+  for (let i = 0; i < edgeIndices.length; i += 1) {
+    const idx = edgeIndices[i];
+    cycleEdgeSet.add(idx);
+    edgeMask[idx] |= EDGE_CYCLE;
+  }
+}
+
+function collectSccCycleEdges(comp, adj, localIndex, minDepth, maxDepth, edgeMask, nodeMask, cycleNodeSet, cycleEdgeSet) {
+  const k = comp.length;
+  const { outAdj, inAdj } = buildSccSimpleGraph(comp, adj, localIndex);
+  const dist = new Int32Array(k).fill(-1);
+  const queue = new Int32Array(k);
+  const altDist = minDepth > 1 ? new Int32Array(k).fill(-1) : null;
+  const altQueue = minDepth > 1 ? new Int32Array(k) : null;
+
+  for (let v = 0; v < k; v += 1) {
+    const incoming = inAdj[v];
+    if (incoming.length === 0) {
+      continue;
+    }
+    const visitedCount = runBoundedBfs(outAdj, v, maxDepth, dist, queue, -1);
+    for (let j = 0; j < incoming.length; j += 1) {
+      const { from: u, edgeIndices } = incoming[j];
+      let d = dist[u];
+      if (d !== -1 && d < minDepth) {
+        const altCount = runBoundedBfs(outAdj, v, maxDepth, altDist, altQueue, u);
+        d = altDist[u];
+        resetBfsDistances(altDist, altQueue, altCount);
+      }
+      if (d >= minDepth && d <= maxDepth) {
+        markCycleEdgeGroup(comp[u], comp[v], edgeIndices, edgeMask, nodeMask, cycleNodeSet, cycleEdgeSet);
+      }
+    }
+    resetBfsDistances(dist, queue, visitedCount);
+  }
+}
+
+function collectBoundedCycleEdges(sccs, adj, nodeCount, minCycleLen, maxCycleLen, edgeMask, nodeMask) {
+  const cycleNodeSet = new Set();
+  const cycleEdgeSet = new Set();
+  const minLen = Math.max(2, Math.trunc(minCycleLen));
+  const maxLen = Math.trunc(maxCycleLen);
+  if (maxLen < minLen || sccs.length === 0) {
+    return { cycleNodeSet, cycleEdgeSet };
+  }
+
+  const localIndex = new Int32Array(nodeCount).fill(-1);
+  const minDepth = minLen - 1;
+  const maxDepth = maxLen - 1;
+  for (let i = 0; i < sccs.length; i += 1) {
+    collectSccCycleEdges(
+      sccs[i],
+      adj,
+      localIndex,
+      minDepth,
+      maxDepth,
+      edgeMask,
+      nodeMask,
+      cycleNodeSet,
+      cycleEdgeSet
+    );
+  }
   return { cycleNodeSet, cycleEdgeSet };
+}
+
+function detectStarHubs(state, starMinInDegree, starMinAmount) {
+  const inSourceSets = Array.from({ length: state.nodeCount }, () => null);
+  for (let e = 0; e < state.edgeCount; e += 1) {
+    const src = state.edgeSrc[e];
+    const dst = state.edgeDst[e];
+    if (src === dst) {
+      continue;
+    }
+    let sources = inSourceSets[dst];
+    if (sources === null) {
+      sources = new Set();
+      inSourceSets[dst] = sources;
+    }
+    sources.add(src);
+  }
+
+  const starHubIndices = new Set();
+  for (let i = 0; i < state.nodeCount; i += 1) {
+    const distinctCount = inSourceSets[i] === null ? 0 : inSourceSets[i].size;
+    if (distinctCount >= starMinInDegree && state.inAmount[i] >= starMinAmount) {
+      starHubIndices.add(i);
+      state.nodeMask[i] |= EDGE_STAR;
+    }
+  }
+
+  const starEdgeIds = [];
+  for (let e = 0; e < state.edgeCount; e += 1) {
+    const src = state.edgeSrc[e];
+    const dst = state.edgeDst[e];
+    if (src !== dst && starHubIndices.has(dst)) {
+      state.edgeMask[e] |= EDGE_STAR;
+      state.nodeMask[src] |= EDGE_STAR;
+      starEdgeIds.push(state.edges[e].edgeId);
+    }
+  }
+  return { starHubIndices, starEdgeIds };
 }
 
 function indexAbnormalAuditEvents(auditEvents, minRatio) {
@@ -145,36 +278,24 @@ function indexAbnormalAuditEvents(auditEvents, minRatio) {
 export function detectBlackGoldPatterns(state, marketAuditEvents = [], options = {}) {
   const starMinInDegree = options.starMinInDegree ?? 15;
   const starMinAmount = options.starMinAmount ?? 1000000;
+  const minCycleLen = options.minCycleLen ?? 2;
   const maxCycleLen = options.maxCycleLen ?? 6;
   const auctionMinRatio = options.auctionMinRatio ?? 5.0;
 
   state.edgeMask.fill(0);
   state.nodeMask.fill(0);
 
-  // 1. Star aggregation detection
-  const starHubIndices = new Set();
-  for (let i = 0; i < state.nodeCount; i += 1) {
-    if (state.inDegree[i] >= starMinInDegree && state.inAmount[i] >= starMinAmount) {
-      starHubIndices.add(i);
-      state.nodeMask[i] |= EDGE_STAR;
-    }
-  }
-  const starEdgeIds = [];
-  for (let e = 0; e < state.edgeCount; e += 1) {
-    const dst = state.edgeDst[e];
-    if (starHubIndices.has(dst)) {
-      state.edgeMask[e] |= EDGE_STAR;
-      state.nodeMask[state.edgeSrc[e]] |= EDGE_STAR;
-      starEdgeIds.push(state.edges[e].edgeId);
-    }
-  }
+  // 1. Star aggregation detection (distinct source accounts, excluding self-loops)
+  const { starHubIndices, starEdgeIds } = detectStarHubs(state, starMinInDegree, starMinAmount);
 
-  // 2. Laundering cycle detection (Tarjan SCC + bounded cycle length 3..6)
+  // 2. Laundering cycle detection (Tarjan SCC + simple-graph bounded BFS)
   const adj = buildAdjacency(state.nodeCount, state.edgeSrc, state.edgeDst);
   const sccs = findStronglyConnectedComponents(state.nodeCount, adj);
   const { cycleNodeSet, cycleEdgeSet } = collectBoundedCycleEdges(
     sccs,
     adj,
+    state.nodeCount,
+    minCycleLen,
     maxCycleLen,
     state.edgeMask,
     state.nodeMask
