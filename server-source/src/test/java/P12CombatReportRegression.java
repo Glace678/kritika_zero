@@ -1642,6 +1642,7 @@ public final class P12CombatReportRegression {
     verifyCombatFeedbackCritPoseAirborneCombo();
     verifyNpcFacingStabilityAndFeedbackContracts();
     verifyReadOnlyAuditContractAndFloorLifecycleHardening();
+    verifyFloorValidationExpiredUpdateAndProjectileCap();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -2506,8 +2507,12 @@ public final class P12CombatReportRegression {
 
   private static void verifyBuffUplinkOwnershipAndFloorOverflowGuards() {
     Session attacker = new Session("p12-buff-attacker", null, Stage.GAME);
+    attacker.villageEntry(false);
+    attacker.dungeonRunId("p12-buff-run");
     attacker.playerSerial(1001);
     Session victim = new Session("p12-buff-victim", null, Stage.GAME);
+    victim.villageEntry(false);
+    victim.dungeonRunId("p12-buff-run");
     victim.playerSerial(2001);
     Session unbound = new Session("p12-buff-unbound", null, Stage.GAME);
     List<Packet> emitted = new ArrayList<>();
@@ -3806,6 +3811,8 @@ public final class P12CombatReportRegression {
 
   private static void verifyNativeFloorWireDecodingAndValidation() {
     Session session = new Session("p12-floor-wire", null, Stage.GAME);
+    session.villageEntry(false);
+    session.dungeonRunId("p12-floor-wire-run");
     session.playerSerial(4001);
     try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
       long now = System.currentTimeMillis();
@@ -5686,6 +5693,247 @@ public final class P12CombatReportRegression {
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyFloorValidationExpiredUpdateAndProjectileCap() throws Exception {
+    Session session = new Session("p12-floor-proj-gates", null, Stage.GAME);
+    session.playerSerial(9101);
+    session.combatPlayerHp(500.0);
+    P12CombatReports.clearState(session);
+    P12CombatReports.ActorReportState state = P12CombatReports.stateOf(session);
+
+    try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      long nowMs = System.currentTimeMillis();
+
+      // 1. Town / non-active-dungeon OP_ADD_FLOOR rejected
+      session.villageEntry(true);
+      session.dungeonRunId("run-town");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 1, "Floor_Town", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      check(buffs.activeFloors(nowMs).isEmpty() && state.floorOpCount == 0,
+          "town OP_ADD_FLOOR rejected");
+
+      session.villageEntry(false);
+      session.dungeonRunId("   ");
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 2, "Floor_BlankRun", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      check(buffs.activeFloors(nowMs).isEmpty() && state.floorOpCount == 0,
+          "blank dungeonRunId OP_ADD_FLOOR rejected");
+
+      // Enter active dungeon
+      session.dungeonRunId("run-floor-gate-1");
+
+      // 2. Dead state OP_ADD_FLOOR rejected (authoritative HP==0 and state.dead)
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 3, "Floor_DeadHp", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      check(buffs.activeFloors(nowMs).isEmpty() && state.floorOpCount == 0,
+          "authoritatively dead OP_ADD_FLOOR rejected");
+
+      session.combatPlayerHp(500.0);
+      state.dead = true;
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 4, "Floor_StateDead", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      check(buffs.activeFloors(nowMs).isEmpty() && state.floorOpCount == 0,
+          "state.dead OP_ADD_FLOOR rejected");
+      state.dead = false;
+
+      // 3. Blank infoId and 1e20f out-of-bounds OP_ADD_FLOOR rejected
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 5, "", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 6, "   ", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 7, "Floor_OOB", 0, 1e20f, 0f, 0f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      check(buffs.activeFloors(nowMs).isEmpty() && state.floorOpCount == 0,
+          "blank infoId and 1e20f out-of-bounds OP_ADD_FLOOR rejected");
+
+      // Valid in-dungeon alive OP_ADD_FLOOR accepted
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9101, 10, "Floor_Valid", 0, 10f, 0f, 20f, 0f, 0f, 1f, 30f)),
+          buffs,
+          null);
+      check(buffs.activeFloors(nowMs).size() == 1 && state.floorOpCount == 1,
+          "valid active-dungeon OP_ADD_FLOOR accepted");
+
+      // 4. OP_CHANGE_FLOOR rejects town, dead, and 1e20f out-of-bounds coordinates
+      session.villageEntry(true);
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(9101, 10, 50f, 0f, 60f, 0f, 0f, 1f)),
+          buffs,
+          null);
+      session.villageEntry(false);
+
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(9101, 10, 55f, 0f, 65f, 0f, 0f, 1f)),
+          buffs,
+          null);
+      session.combatPlayerHp(500.0);
+
+      state.dead = true;
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(9101, 10, 60f, 0f, 70f, 0f, 0f, 1f)),
+          buffs,
+          null);
+      state.dead = false;
+
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(9101, 10, 1e20f, 0f, 0f, 0f, 0f, 1f)),
+          buffs,
+          null);
+
+      BuffTickScheduler.FloorEffect unchanged = buffs.activeFloors(nowMs).get(0);
+      check(unchanged.posX() == 10f && unchanged.posZ() == 20f && state.floorOpCount == 1,
+          "town/dead/1e20f OP_CHANGE_FLOOR rejected without mutating floor");
+
+      // Valid OP_CHANGE_FLOOR succeeds
+      P12CombatReports.handle(
+          session,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(9101, 10, 25f, 0f, 35f, 1f, 0f, 0f)),
+          buffs,
+          null);
+      BuffTickScheduler.FloorEffect moved = buffs.activeFloors(nowMs).get(0);
+      check(moved.posX() == 25f && moved.posZ() == 35f && state.floorOpCount == 2,
+          "valid OP_CHANGE_FLOOR updates floor coordinates");
+
+      // 5. BuffTickScheduler.updateFloor rejects expired floor, removes it, and does not refresh activity
+      try (BuffTickScheduler simBuffs = new BuffTickScheduler(null, null)) {
+        simBuffs.activeBuffs(9101, 1_000L);
+        check(
+            simBuffs.tryAddFloor(
+                new BuffTickScheduler.FloorEffect(
+                    9101, 20, "Floor_Expiring", 1f, 0f, 2f, 0f, 0f, 1f, 2_000L, true)),
+            "expiring floor added at t=1000 with endTimeMs=2000");
+        simBuffs.activeBuffs(9101, 2_000L);
+        check(
+            !simBuffs.updateFloor(9101, 20, 99f, 0f, 99f, 0f, 0f, 1f),
+            "updateFloor rejects floor with endTimeMs <= effectiveNowMs()");
+        Field floorsField = BuffTickScheduler.class.getDeclaredField("floors");
+        floorsField.setAccessible(true);
+        Map<?, ?> rawFloors = (Map<?, ?>) floorsField.get(simBuffs);
+        check(rawFloors.isEmpty(), "expired floor removed from floors map on updateFloor");
+        Field activityField = BuffTickScheduler.class.getDeclaredField("floorOwnerActivity");
+        activityField.setAccessible(true);
+        Map<?, ?> rawActivity = (Map<?, ?>) activityField.get(simBuffs);
+        check(!rawActivity.containsKey(9101),
+            "expired floor updateFloor does not refresh floorOwnerActivity");
+      }
+
+      // 6. OP_PROJ_BOUND gates town/dead and caps activeProjectiles at 512 across 50 batches
+      session.villageEntry(true);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_PROJ_BOUND, projectileSerialListBody(1, 2, 3)),
+          buffs,
+          null);
+      check(state.activeProjectiles.isEmpty(), "town OP_PROJ_BOUND rejected");
+
+      session.villageEntry(false);
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_PROJ_BOUND, projectileSerialListBody(4, 5, 6)),
+          buffs,
+          null);
+      check(state.activeProjectiles.isEmpty(), "authoritatively dead OP_PROJ_BOUND rejected");
+
+      session.combatPlayerHp(500.0);
+      state.dead = true;
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_PROJ_BOUND, projectileSerialListBody(7, 8, 9)),
+          buffs,
+          null);
+      check(state.activeProjectiles.isEmpty(), "state.dead OP_PROJ_BOUND rejected");
+      state.dead = false;
+
+      // Send 50 batches x 100 distinct serials = 5000 serials -> capped at 512
+      int nextSerial = 10_000;
+      for (int batch = 0; batch < 50; batch++) {
+        int[] serials = new int[100];
+        for (int i = 0; i < serials.length; i++) {
+          serials[i] = nextSerial++;
+        }
+        P12CombatReports.handle(
+            session,
+            new Packet(P12CombatReports.OP_PROJ_BOUND, projectileSerialListBody(serials)),
+            buffs,
+            null);
+      }
+      check(
+          state.activeProjectiles.size() == P12CombatReports.MAX_ACTIVE_PROJECTILES_PER_SESSION
+              && state.activeProjectiles.size() == 512,
+          "50 batches of OP_PROJ_BOUND capped at 512 activeProjectiles");
+
+      // OP_DESTROY_PROJ still removes serials when dead or in town
+      state.dead = true;
+      session.villageEntry(true);
+      P12CombatReports.handle(
+          session,
+          new Packet(P12CombatReports.OP_DESTROY_PROJ, projectileSerialListBody(10_000, 10_001)),
+          buffs,
+          null);
+      check(
+          state.activeProjectiles.size() == 510
+              && !state.activeProjectiles.contains(10_000)
+              && !state.activeProjectiles.contains(10_001),
+          "OP_DESTROY_PROJ removes serials even while dead or in town");
+    } finally {
+      P12CombatReports.clearState(session);
     }
   }
 }
