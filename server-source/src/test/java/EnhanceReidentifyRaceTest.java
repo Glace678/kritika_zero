@@ -33,6 +33,10 @@ public final class EnhanceReidentifyRaceTest {
   private static final long GEAR2_ID = 5102L;
   private static final long CAT_GOOD_ID = 5201L;
   private static final long CAT_ALL_ID = 5202L;
+  private static final long PROTECT_ID = 5203L;
+  private static final String PROTECTOR_ITEM_ID = "Reidentify_Protect_01";
+  private static final RepairAndOptionService.ReidentifyModifiers WITH_PROTECTOR =
+      new RepairAndOptionService.ReidentifyModifiers(PROTECTOR_ITEM_ID, "", Map.of());
 
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("l081-enhance-reidentify-race-");
@@ -49,19 +53,41 @@ public final class EnhanceReidentifyRaceTest {
   private static void verifyBaseline3AStaleRollback(Path dbPath, Path resDir) throws Exception {
     try (Database db = openAndSeed(dbPath)) {
       var svc = new RepairAndOptionService(db, resDir);
-      var staged = svc.reidentifyWithModifiers(OWNER_ID, 0, 0, "Reidentify_AllGood_01", null, 11L);
-      req(staged.instance() == GEAR1_ID, "3A baseline staged gear1");
+      var immediate = svc.reidentifyWithModifiers(OWNER_ID, 0, 1, "Reidentify_AllGood_01", null, 10L);
+      req(immediate.instance() == GEAR2_ID && !immediate.pending(),
+          "3A contract: no-protector reidentify must apply immediately without pending");
+      req(pendingCount(db, OWNER_ID) == 0, "3A contract: no-protector must leave 0 pending rows");
+      req(queryStats(db, GEAR2_ID).equals("AttackPower=10.0;CriticalDamage=88.0;"),
+          "3A contract: no-protector must write rolled options immediately");
+
+      var staged = svc.reidentifyWithModifiers(
+          OWNER_ID, 0, 0, "Reidentify_AllGood_01", WITH_PROTECTOR, 11L);
+      req(staged.instance() == GEAR1_ID && staged.pending(), "3A contract: protector must stage gear1");
+      req(pendingCount(db, OWNER_ID) == 1, "3A contract: protector must create 1 pending row");
       svc.reassignNative(OWNER_ID, GEAR1_ID, CAT_ALL_ID, 22L);
       String statsB = queryStats(db, GEAR1_ID);
-      req(statsB.equals("AttackSpeed=12.0;HitRating=55.0;"), "3A baseline expected B: " + statsB);
-      var confirmed = svc.confirmPendingReidentify(OWNER_ID, null, true);
-      req(confirmed != null && confirmed.confirmed(), "3A baseline confirm unexpectedly null");
-      String statsAfter = queryStats(db, GEAR1_ID);
-      req(
-          statsAfter.equals("AttackPower=10.0;CriticalDamage=88.0;"),
-          "3A baseline must reproduce rollback overwrite from B to A, got: " + statsAfter);
+      req(statsB.equals("AttackSpeed=12.0;HitRating=55.0;"), "3A contract expected B: " + statsB);
+      req(pendingCount(db, OWNER_ID) == 0, "3A contract: reassignNative must clear pending in tx");
+      req(svc.confirmPendingReidentify(OWNER_ID, null, true) == null,
+          "3A contract: confirm after reassignNative must return null");
+
+      var stagedAgain = svc.reidentifyWithModifiers(
+          OWNER_ID, 0, 0, "Reidentify_AllGood_01", WITH_PROTECTOR, 12L);
+      req(stagedAgain.pending() && pendingCount(db, OWNER_ID) == 1,
+          "3A contract: second protected stage must create pending row");
+      mutateGearOptions(db, GEAR1_ID, "AttackSpeed", 99.0);
+      var drifted = svc.confirmPendingReidentify(OWNER_ID, GEAR1_ID, true);
+      req(drifted != null
+              && !drifted.confirmed()
+              && drifted.status() == RepairAndOptionService.PendingConfirmStatus.STALE_CLEARED,
+          "3A contract: baseline drift must return STALE_CLEARED");
+      req(pendingCount(db, OWNER_ID) == 0, "3A contract: drifted pending must be cleared");
+      req(queryStats(db, GEAR1_ID).equals("AttackSpeed=99.0;HitRating=55.0;"),
+          "3A contract: baseline drift must not overwrite current options, got: "
+              + queryStats(db, GEAR1_ID));
     }
-    System.out.println("PASS [1/6]: Baseline 3A reproduced (stale 0xD73C candidate A overwrote 0xCA0C B)");
+    System.out.println(
+        "PASS [1/6]: Contract 3A verified (no-protector immediate, reassign clears pending, drift rejected)");
   }
 
   private static void verifyGuard3ARevisionRejectAndTxClear(Path dbPath, Path resDir) throws Exception {
@@ -71,16 +97,19 @@ public final class EnhanceReidentifyRaceTest {
           TradeModels.runImmediate(
               db,
               conn -> L081_ReidentifyRevisionGuard.computeOptionRevisionDigest(conn, OWNER_ID, GEAR1_ID));
-      svc.reidentifyWithModifiers(OWNER_ID, 0, 0, "Reidentify_AllGood_01", null, 11L);
+      var staged = svc.reidentifyWithModifiers(
+          OWNER_ID, 0, 0, "Reidentify_AllGood_01", WITH_PROTECTOR, 11L);
+      req(staged.pending() && pendingCount(db, OWNER_ID) == 1,
+          "3A guard expected 1 protected pending row");
       TradeModels.runImmediate(
           db,
           conn -> {
             L081_ReidentifyRevisionGuard.recordPendingRevision(conn, OWNER_ID, GEAR1_ID, digestBefore);
             return null;
           });
-      svc.reassignNative(OWNER_ID, GEAR1_ID, CAT_ALL_ID, 22L);
+      mutateGearOptions(db, GEAR1_ID, "AttackPower", 999.0);
       String statsB = queryStats(db, GEAR1_ID);
-      req(statsB.equals("AttackSpeed=12.0;HitRating=55.0;"), "3A guard expected B: " + statsB);
+      req(statsB.equals("AttackPower=999.0;CriticalRating=45.0;"), "3A guard expected drifted stats: " + statsB);
 
       boolean rejected = false;
       try {
@@ -93,8 +122,8 @@ public final class EnhanceReidentifyRaceTest {
       } catch (IllegalArgumentException expected) {
         rejected = true;
       }
-      req(rejected, "3A guard must reject stale pending when gear options changed to B");
-      req(statsB.equals(queryStats(db, GEAR1_ID)), "3A guard must keep B intact (0 rollback)");
+      req(rejected, "3A guard must reject stale pending when gear options drifted");
+      req(statsB.equals(queryStats(db, GEAR1_ID)), "3A guard must keep drifted stats intact (0 rollback)");
 
       int cleared =
           TradeModels.runImmediate(
@@ -109,6 +138,7 @@ public final class EnhanceReidentifyRaceTest {
   private static void verifyBaseline3BConcurrentOverwrite(Path dbPath, Path resDir) throws Exception {
     try (Database db = openAndSeed(dbPath)) {
       setStackCount(db, CAT_GOOD_ID, 2);
+      setStackCount(db, PROTECT_ID, 2);
       var svc = new RepairAndOptionService(db, resDir);
       int threads = 16;
       AtomicInteger successes = new AtomicInteger();
@@ -116,19 +146,37 @@ public final class EnhanceReidentifyRaceTest {
           threads,
           idx -> {
             try {
-              svc.reidentifyWithModifiers(OWNER_ID, 0, 0, "Reidentify_AllGood_01", null, 100L + idx);
+              svc.reidentifyWithModifiers(
+                  OWNER_ID, 0, 0, "Reidentify_AllGood_01", WITH_PROTECTOR, 100L + idx);
               successes.incrementAndGet();
             } catch (Exception ignoredExpected) {
-              // Concurrent callers fail once catalysts are exhausted or busy.
+              // Concurrent callers fail once catalysts/protectors are exhausted or busy.
             }
           });
       long remaining = stackCount(db, CAT_GOOD_ID);
       long pendingRows = pendingCount(db, OWNER_ID);
-      req(successes.get() == 2, "3B baseline expected 2 concurrent wins, got " + successes.get());
-      req(remaining == 0, "3B baseline expected 2 catalysts deducted (0 left), got " + remaining);
-      req(pendingRows == 1, "3B baseline silent overwrite leaves only 1 pending row");
+      req(successes.get() == 2, "3B contract expected 2 same-gear protected wins, got " + successes.get());
+      req(remaining == 0, "3B contract expected 2 catalysts deducted (0 left), got " + remaining);
+      req(pendingRows == 1, "3B contract leaves 1 active pending row for gear1");
+
+      restoreConsumeStack(db, CAT_GOOD_ID, 0, 95201L, 102, "Reidentify_AllGood_01", 1);
+      restoreConsumeStack(db, PROTECT_ID, 2, 95203L, 104, PROTECTOR_ITEM_ID, 1);
+      boolean secondGearRejected = false;
+      try {
+        svc.reidentifyWithModifiers(OWNER_ID, 0, 1, "Reidentify_AllGood_01", WITH_PROTECTOR, 200L);
+      } catch (IllegalArgumentException expected) {
+        secondGearRejected =
+            expected.getMessage() != null
+                && expected.getMessage().contains("Another equipment has a pending reidentify");
+      }
+      req(secondGearRejected,
+          "3B contract: ensureSingleActivePending must reject staging gear2 while gear1 is pending");
+      req(stackCount(db, CAT_GOOD_ID) == 1 && stackCount(db, PROTECT_ID) == 1,
+          "3B contract: rejected second-gear stage must not consume catalyst or protector");
+      req(pendingCount(db, OWNER_ID) == 1, "3B contract: pending count stays 1 after rejection");
     }
-    System.out.println("PASS [3/6]: Baseline 3B reproduced (16 threads -> 2 wins, 2 catalysts lost, silent overwrite)");
+    System.out.println(
+        "PASS [3/6]: Contract 3B verified (protected concurrency + ensureSingleActivePending rejects gear2)");
   }
 
   private static void verifyGuard3BConcurrentSingleWinner(Path dbPath, Path resDir) throws Exception {
@@ -175,27 +223,39 @@ public final class EnhanceReidentifyRaceTest {
     try (Database db = openAndSeed(dbPath)) {
       var optSvc = new RepairAndOptionService(db, resDir);
       var tradeSvc = new TradeTransactionService(db);
-      stageTwoGearsAndEscrowSecond(db, optSvc, tradeSvc);
+      var staged = optSvc.reidentifyWithModifiers(
+          OWNER_ID, 0, 0, "Reidentify_AllGood_01", WITH_PROTECTOR, 31L);
+      req(staged.pending() && pendingCount(db, OWNER_ID) == 1, "3C contract: gear1 staged");
 
-      for (int attempt = 1; attempt <= 2; attempt++) {
-        boolean deadlocked = false;
-        try {
-          optSvc.confirmPendingReidentify(OWNER_ID, null, true);
-        } catch (IllegalArgumentException expected) {
-          deadlocked = expected.getMessage() != null && expected.getMessage().contains("Not owned");
-        }
-        req(deadlocked, "3C baseline must deadlock on attempt " + attempt);
+      boolean blocked = false;
+      try {
+        optSvc.reidentifyWithModifiers(OWNER_ID, 0, 1, "Reidentify_AllGood_01", WITH_PROTECTOR, 32L);
+      } catch (IllegalArgumentException expected) {
+        blocked =
+            expected.getMessage() != null
+                && expected.getMessage().contains("Another equipment has a pending reidentify");
       }
-      req(pendingCount(db, OWNER_ID) == 2, "3C baseline leaves orphan gear2 row forever");
+      req(blocked, "3C contract: second gear must be blocked by ensureSingleActivePending");
+
+      var session = tradeSvc.beginOpenTrade(OWNER_ID, PARTNER_ID, "TradePartner");
+      tradeSvc.putItem(OWNER_ID, session.tradeId(), 0, 0, 1, 0L);
+
+      var healed = optSvc.confirmPendingReidentify(OWNER_ID, null, true);
+      req(healed != null
+              && !healed.confirmed()
+              && healed.status() == RepairAndOptionService.PendingConfirmStatus.STALE_CLEARED,
+          "3C contract: escrowed orphan pending must self-heal as STALE_CLEARED without deadlock");
+      req(pendingCount(db, OWNER_ID) == 0, "3C contract: orphan gear1 row removed after self-heal");
     }
-    System.out.println("PASS [5/6]: Baseline 3C reproduced (escrowed gear2 orphan deadlocks null-arg confirm)");
+    System.out.println(
+        "PASS [5/6]: Contract 3C verified (single-pending enforced, escrowed orphan self-heals STALE_CLEARED)");
   }
 
   private static void verifyGuard3COrphanPurgeAndAdvance(Path dbPath, Path resDir) throws Exception {
     try (Database db = openAndSeed(dbPath)) {
       var optSvc = new RepairAndOptionService(db, resDir);
       var tradeSvc = new TradeTransactionService(db);
-      stageTwoGearsAndEscrowSecond(db, optSvc, tradeSvc);
+      stageGear1WithLegacyOrphanGear2(db, optSvc, tradeSvc);
 
       var selection =
           TradeModels.runImmediate(
@@ -217,12 +277,21 @@ public final class EnhanceReidentifyRaceTest {
     System.out.println("PASS [6/6]: Guard 3C verified (orphan gear2 purged, gear1 confirmed, 0 deadlock)");
   }
 
-  private static void stageTwoGearsAndEscrowSecond(
+  private static void stageGear1WithLegacyOrphanGear2(
       Database db, RepairAndOptionService optSvc, TradeTransactionService tradeSvc) throws Exception {
-    optSvc.reidentifyWithModifiers(OWNER_ID, 0, 0, "Reidentify_AllGood_01", null, 31L);
-    Thread.sleep(5L);
-    optSvc.reidentifyWithModifiers(OWNER_ID, 0, 1, "Reidentify_AllGood_01", null, 32L);
-    req(pendingCount(db, OWNER_ID) == 2, "both gear1 and gear2 staged");
+    optSvc.reidentifyWithModifiers(OWNER_ID, 0, 0, "Reidentify_AllGood_01", WITH_PROTECTOR, 31L);
+    TradeModels.runImmediate(
+        db,
+        conn -> {
+          insertPendingInTx(
+              conn,
+              OWNER_ID,
+              GEAR2_ID,
+              "{\"AttackPower\":10.0,\"CriticalDamage\":88.0}",
+              System.currentTimeMillis() + 1000L);
+          return null;
+        });
+    req(pendingCount(db, OWNER_ID) == 2, "both gear1 and legacy orphan gear2 present");
     var session = tradeSvc.beginOpenTrade(OWNER_ID, PARTNER_ID, "TradePartner");
     tradeSvc.putItem(OWNER_ID, session.tradeId(), 0, 1, 1, 0L);
   }
@@ -293,13 +362,15 @@ public final class EnhanceReidentifyRaceTest {
           "INSERT INTO ItemInfo VALUES"
               + "(101,'Weapon_L081_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','NONE'),"
               + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','NONE'),"
-              + "(103,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','NONE')");
+              + "(103,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','NONE'),"
+              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','NONE')");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice,expire_time) VALUES"
               + "(5101,101,0,95101,101,'Weapon_L081_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify',NULL),"
               + "(5102,101,1,95102,101,'Weapon_L081_01',0,1,1,0,0,'RARE',100.0,'p3:SDB-identify',NULL),"
-              + "(5201,101,0,95201,102,'Reidentify_AllGood_01',1,0,5,0,0,'RARE',0,'',NULL),"
-              + "(5202,101,1,95202,103,'Reidentify_All_01',1,1,5,0,0,'RARE',0,'',NULL)");
+              + "(5201,101,0,95201,102,'Reidentify_AllGood_01',1,0,10,0,0,'RARE',0,'',NULL),"
+              + "(5202,101,1,95202,103,'Reidentify_All_01',1,1,10,0,0,'RARE',0,'',NULL),"
+              + "(5203,101,2,95203,104,'Reidentify_Protect_01',1,2,10,0,0,'RARE',0,'',NULL)");
       st.execute(
           "INSERT INTO equipment_instance_status VALUES"
               + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
@@ -361,6 +432,50 @@ public final class EnhanceReidentifyRaceTest {
       ps.setLong(4, ts);
       ps.executeUpdate();
     }
+  }
+
+  private static void mutateGearOptions(
+      Database db, long instanceId, String statusKey, double newValue) throws Exception {
+    TradeModels.runImmediate(
+        db,
+        conn -> {
+          String sql =
+              "UPDATE equipment_instance_status SET value=? "
+                  + "WHERE instance_id=? AND kind='STATUS' AND status_key=? AND source='p3:SDB-identify'";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setDouble(1, newValue);
+            ps.setLong(2, instanceId);
+            ps.setString(3, statusKey);
+            req(ps.executeUpdate() == 1, "expected 1 mutated option row for " + statusKey);
+          }
+          return null;
+        });
+  }
+
+  private static void restoreConsumeStack(
+      Database db, long id, int slot, long serial, int itemRowId, String itemId, int count)
+      throws Exception {
+    TradeModels.runImmediate(
+        db,
+        conn -> {
+          String sql =
+              "INSERT OR REPLACE INTO character_inventory("
+                  + "id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,"
+                  + "stack_count,equipped,enhance_level,grade,durability,option_choice,expire_time) "
+                  + "VALUES(?,?,?,?,?,?,1,?,?,0,0,'RARE',0,'',NULL)";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, id);
+            ps.setLong(2, OWNER_ID);
+            ps.setInt(3, slot);
+            ps.setLong(4, serial);
+            ps.setInt(5, itemRowId);
+            ps.setString(6, itemId);
+            ps.setInt(7, slot);
+            ps.setInt(8, count);
+            ps.executeUpdate();
+          }
+          return null;
+        });
   }
 
   private static void setStackCount(Database db, long id, int count) throws Exception {
