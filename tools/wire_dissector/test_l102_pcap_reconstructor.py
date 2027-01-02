@@ -468,6 +468,121 @@ class L102PcapReconstructorTests(unittest.TestCase):
                 first_line = json.loads(fp.readline())
                 self.assertTrue(REQUIRED_12_FIELDS.issubset(first_line.keys()))
 
+    # ------------------------------------------------------------------
+    # 7. Regression: Desynced HalfStream Short-Circuit & Un-drained OOO Close
+    # ------------------------------------------------------------------
+
+    def test_desynced_half_stream_drops_payload_and_closes_on_fin(self) -> None:
+        engine = rec.StreamingPcapReconstructor(
+            decode_table=self.decode_table,
+            catalog=self.catalog,
+        )
+        out = io.StringIO()
+        c_ip, s_ip = "10.10.0.1", "10.10.0.2"
+        c_port, s_port = 55100, rec.PORT_GAME
+
+        way = fix.build_who_are_you_frame(gst=2)
+        bad_hdr = b"\x0a\x00\xef\xbe\x00\x00\x11\x22\x33\x44"
+        s_seq = 1000
+
+        # 握手并紧跟未知 stream_hash 触发 S2C 半流失步
+        engine._handle_tcp_segment(rec.TcpSegment(100, c_ip, s_ip, c_port, s_port, 100, rec.TCP_SYN, b""), out)
+        engine._handle_tcp_segment(rec.TcpSegment(101, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_SYN | rec.TCP_ACK, b""), out)
+        s_seq += 1
+        engine._handle_tcp_segment(rec.TcpSegment(105, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_ACK, way + bad_hdr), out)
+        s_seq += len(way) + len(bad_hdr)
+
+        key = engine._canonical_key((s_ip, s_port), (c_ip, c_port))
+        session = engine._sessions[key]
+        hs = session.half_stream_for((s_ip, s_port))
+        self.assertTrue(hs.desynced)
+        self.assertEqual(len(hs.frame_buf), 0)
+        self.assertEqual(len(hs.ooo), 0)
+
+        # 向已失步半流持续灌入 15,000 个 1,400 字节分段（含顺序与乱序）
+        chunk = b"\x5A" * 1400
+        for idx in range(15_000):
+            seg_seq = (s_seq + idx * 1400 + (2800 if idx % 10 == 0 else 0)) & 0xFFFFFFFF
+            engine._handle_tcp_segment(
+                rec.TcpSegment(200 + idx, s_ip, c_ip, s_port, c_port, seg_seq, rec.TCP_ACK, chunk),
+                out,
+            )
+
+        self.assertTrue(hs.desynced)
+        self.assertEqual(len(hs.frame_buf), 0)
+        self.assertEqual(len(hs.ooo), 0)
+        self.assertEqual(hs.ooo_bytes, 0)
+        self.assertEqual(engine.stats.anomalies, 1)
+
+        # 失步半流仍须识别双向 FIN 并及时释放会话
+        engine._handle_tcp_segment(
+            rec.TcpSegment(20_000, s_ip, c_ip, s_port, c_port, s_seq + 15_000 * 1400, rec.TCP_FIN | rec.TCP_ACK, b""),
+            out,
+        )
+        engine._handle_tcp_segment(
+            rec.TcpSegment(20_001, c_ip, s_ip, c_port, s_port, 101, rec.TCP_FIN | rec.TCP_ACK, b""),
+            out,
+        )
+        self.assertNotIn(key, engine._sessions)
+
+    def test_close_session_reports_undrained_ooo_gap_anomaly(self) -> None:
+        c_ip, s_ip = "10.20.0.1", "10.20.0.2"
+        c_port, s_port = 56200, rec.PORT_GATEWAY
+        way = fix.build_who_are_you_frame(gst=1)
+        ooo_46b = b"\xAB" * 46
+
+        def mk_pkt(ts: int, src: str, dst: str, sp: int, dp: int, seq: int, flags: int, data: bytes = b"") -> tuple[int, bytes]:
+            return (ts, fix.wrap_link_layer(fix.build_ipv4_packet(src, dst, fix.build_tcp_segment(sp, dp, seq, 0, flags, data))))
+
+        # 场景 A：丢包 20 字节后残留 46 字节乱序段，随后 RST 关闭
+        s_isn = 5000
+        s_seq = s_isn + 1
+        pkts_rst = [
+            mk_pkt(100, c_ip, s_ip, c_port, s_port, 1000, rec.TCP_SYN),
+            mk_pkt(101, s_ip, c_ip, s_port, c_port, s_isn, rec.TCP_SYN | rec.TCP_ACK),
+            mk_pkt(105, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_ACK, way),
+            mk_pkt(110, s_ip, c_ip, s_port, c_port, s_seq + len(way) + 20, rec.TCP_ACK, ooo_46b),
+            mk_pkt(115, s_ip, c_ip, s_port, c_port, s_seq + len(way) + 20 + len(ooo_46b), rec.TCP_RST),
+        ]
+        buf_rst = io.BytesIO()
+        fix.write_pcap(buf_rst, pkts_rst)
+        records_rst, stats_rst, _ = self._run_on_bytes(buf_rst.getvalue())
+
+        self.assertEqual(stats_rst.anomalies, 1)
+        anoms_rst = [r for r in records_rst if "error_code" in r]
+        self.assertEqual(len(anoms_rst), 1)
+        self.assertEqual(anoms_rst[0]["error_code"], "TRUNCATED_OOO_GAP")
+        self.assertEqual(anoms_rst[0]["stream_offset"], len(way))
+        self.assertEqual(anoms_rst[0]["wire_len"], 46)
+        self.assertEqual(anoms_rst[0]["ooo_gap_bytes"], 20)
+        self.assertEqual(anoms_rst[0]["ooo_buffered_bytes"], 46)
+        self.assertEqual(anoms_rst[0]["ooo_segments"], 1)
+
+        # 场景 B：同一半流同时存在 10 字节半包残留与 46 字节未排空乱序段，EOF 关闭时两者均须上报
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, rec.DEFAULT_SBOX_KEY)
+        partial_10b = fix.build_wire_frame(23712, b"PARTIAL_PAYLOAD_DATA", cipher=s2c_enc)[:10]
+        pkts_both = [
+            mk_pkt(200, c_ip, s_ip, c_port, s_port, 2000, rec.TCP_SYN),
+            mk_pkt(201, s_ip, c_ip, s_port, c_port, s_isn, rec.TCP_SYN | rec.TCP_ACK),
+            mk_pkt(205, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_ACK, way + partial_10b),
+            mk_pkt(210, s_ip, c_ip, s_port, c_port, s_seq + len(way) + len(partial_10b) + 20, rec.TCP_ACK, ooo_46b),
+        ]
+        buf_both = io.BytesIO()
+        fix.write_pcap(buf_both, pkts_both)
+        records_both, stats_both, _ = self._run_on_bytes(buf_both.getvalue())
+
+        self.assertEqual(stats_both.anomalies, 2)
+        anoms_both = [r for r in records_both if "error_code" in r]
+        self.assertEqual(len(anoms_both), 2)
+        self.assertEqual(anoms_both[0]["error_code"], "TRUNCATED_FRAME")
+        self.assertEqual(anoms_both[0]["stream_offset"], len(way))
+        self.assertEqual(anoms_both[0]["wire_len"], 10)
+        self.assertEqual(anoms_both[1]["error_code"], "TRUNCATED_OOO_GAP")
+        self.assertEqual(anoms_both[1]["stream_offset"], len(way) + 10)
+        self.assertEqual(anoms_both[1]["wire_len"], 46)
+        self.assertEqual(anoms_both[1]["ooo_gap_bytes"], 20)
+        self.assertEqual(anoms_both[1]["ooo_buffered_bytes"], 46)
+
 
 if __name__ == "__main__":
     unittest.main()
