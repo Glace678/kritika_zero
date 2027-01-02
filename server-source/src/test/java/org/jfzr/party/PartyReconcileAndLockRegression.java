@@ -553,6 +553,166 @@ public final class PartyReconcileAndLockRegression {
         "Alice received 0x79B2 on expired respondInvite");
   }
 
+  private static void testDelayedMazeCompletionOnSetReadyKickAndLeaveIsLockFree() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicBoolean concurrentReadSucceeded = new AtomicBoolean(false);
+    AtomicBoolean cancelDuringCallback = new AtomicBoolean(false);
+    AtomicLong alicePower = new AtomicLong(10_000L);
+    AtomicLong bobPower = new AtomicLong(10_000L);
+    AtomicInteger aliceMaxStep = new AtomicInteger(2);
+    AtomicInteger bobMaxStep = new AtomicInteger(2);
+
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(30001, "ParallelMaze_Stage"),
+        makeSampleMazeConfig(),
+        null,
+        session -> {
+          try {
+            var snap = CompletableFuture
+                .supplyAsync(() -> holder[0].getMyPartyInfo(session.characterId()))
+                .get(2, TimeUnit.SECONDS);
+            check(snap != null && "ParallelMaze_Stage".equals(snap.stageId()),
+                "concurrent getMyPartyInfo succeeded during delayed maze eligibility lookup");
+            concurrentReadSucceeded.set(true);
+            if (cancelDuringCallback.compareAndSet(true, false)) {
+              var cancelled = CompletableFuture
+                  .supplyAsync(() -> holder[0].cancelEnterWaiting(alice))
+                  .get(2, TimeUnit.SECONDS);
+              check(cancelled.status() == Status.OK, "concurrent cancelEnterWaiting succeeded");
+            }
+          } catch (Exception e) {
+            throw new AssertionError("synchronized(state) lock held during delayed memberEligibility", e);
+          }
+          if (session.characterId() == 1) {
+            return new PartyRuntimeService.MemberMazeEligibility(alicePower.get(), aliceMaxStep.get());
+          }
+          return new PartyRuntimeService.MemberMazeEligibility(bobPower.get(), bobMaxStep.get());
+        },
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis);
+    holder[0] = parties;
+
+    int serial = parties.createParty(alice, "DelayedLockFree", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+
+    // 1) setReady 延迟路径：无锁并发读取 + 战力不足拦截 -> 恢复后放行
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (setReady)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (setReady deny)");
+    rx.clear();
+    concurrentReadSucceeded.set(false);
+    bobPower.set(1_000L);
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob setReady (deny)");
+    check(concurrentReadSucceeded.get(), "delayed setReady ran eligibility lock-free");
+    check(!parties.dungeonSync().hasActiveRun(serial), "low-power delayed setReady blocked");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting cleared on setReady deny");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0x79B2 broadcast on delayed setReady deny");
+
+    bobPower.set(10_000L);
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (setReady allow)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (setReady allow)");
+    rx.clear();
+    concurrentReadSucceeded.set(false);
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob setReady (allow)");
+    check(concurrentReadSucceeded.get(), "delayed setReady allow ran lock-free");
+    check(parties.dungeonSync().hasActiveRun(serial), "eligible delayed setReady launched run");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_COMPLETE_ENTER_WAITING && p.body().length == 4),
+        "COMPLETE_ENTER_WAITING broadcast on delayed setReady");
+    parties.dungeonSync().endRun(serial);
+
+    // 2) kick 延迟路径：无锁并发读取 + 阶层锁拦截 -> 恢复后放行
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (kick deny)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (kick deny)");
+    rx.clear();
+    concurrentReadSucceeded.set(false);
+    aliceMaxStep.set(1);
+    check(parties.kick(alice, "Bob").status() == Status.OK, "kick Bob (deny)");
+    check(concurrentReadSucceeded.get(), "delayed kick ran eligibility lock-free");
+    check(!parties.dungeonSync().hasActiveRun(serial), "step-locked delayed kick blocked");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting cleared on kick deny");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0x79B2 broadcast on delayed kick deny");
+
+    aliceMaxStep.set(2);
+    check(parties.invite(alice, "Bob").status() == Status.OK, "re-invite Bob (kick allow)");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob re-accept (kick allow)");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (kick allow)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (kick allow)");
+    rx.clear();
+    concurrentReadSucceeded.set(false);
+    check(parties.kick(alice, "Bob").status() == Status.OK, "kick Bob (allow)");
+    check(concurrentReadSucceeded.get(), "delayed kick allow ran lock-free");
+    check(parties.dungeonSync().hasActiveRun(serial), "eligible delayed kick launched run");
+    List<Integer> kickOps = rx.getOrDefault(1, List.of()).stream().map(Packet::opcode).toList();
+    check(kickOps.indexOf(PartyModels.OP_S2C_LEAVE) >= 0
+        && kickOps.indexOf(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING)
+            > kickOps.indexOf(PartyModels.OP_S2C_LEAVE),
+        "LEAVE broadcast before COMPLETE_ENTER_WAITING on kick, ops=" + kickOps);
+    parties.dungeonSync().endRun(serial);
+
+    // 3) leave 延迟路径：无锁并发读取 + 战力不足拦截 -> 恢复后放行
+    check(parties.invite(alice, "Bob").status() == Status.OK, "re-invite Bob (leave deny)");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob re-accept (leave deny)");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (leave deny)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (leave deny)");
+    rx.clear();
+    concurrentReadSucceeded.set(false);
+    alicePower.set(1_000L);
+    check(parties.leave(bob).status() == Status.OK, "Bob leave (deny)");
+    check(concurrentReadSucceeded.get(), "delayed leave ran eligibility lock-free");
+    check(!parties.dungeonSync().hasActiveRun(serial), "low-power delayed leave blocked");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting cleared on leave deny");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0x79B2 broadcast on delayed leave deny");
+
+    alicePower.set(10_000L);
+    check(parties.invite(alice, "Bob").status() == Status.OK, "re-invite Bob (leave allow)");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob re-accept (leave allow)");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (leave allow)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (leave allow)");
+    rx.clear();
+    concurrentReadSucceeded.set(false);
+    check(parties.leave(bob).status() == Status.OK, "Bob leave (allow)");
+    check(concurrentReadSucceeded.get(), "delayed leave allow ran lock-free");
+    check(parties.dungeonSync().hasActiveRun(serial), "eligible delayed leave launched run");
+    List<Integer> leaveOps = rx.getOrDefault(1, List.of()).stream().map(Packet::opcode).toList();
+    check(leaveOps.indexOf(PartyModels.OP_S2C_LEAVE) >= 0
+        && leaveOps.indexOf(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING)
+            > leaveOps.indexOf(PartyModels.OP_S2C_LEAVE),
+        "LEAVE broadcast before COMPLETE_ENTER_WAITING on leave, ops=" + leaveOps);
+    parties.dungeonSync().endRun(serial);
+
+    // 4) 锁外预计算窗口内并发取消等待 -> 安全空操作，不重复开本
+    check(parties.invite(alice, "Bob").status() == Status.OK, "re-invite Bob (concurrent cancel)");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob re-accept (concurrent cancel)");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (concurrent cancel)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "waiting (concurrent cancel)");
+    rx.clear();
+    cancelDuringCallback.set(true);
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob setReady during concurrent cancel");
+    check(!parties.dungeonSync().hasActiveRun(serial), "concurrent cancel prevents delayed launch");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "no COMPLETE_ENTER_WAITING after concurrent cancel");
+  }
+
   public static void main(String[] args) {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
@@ -565,6 +725,7 @@ public final class PartyReconcileAndLockRegression {
     testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
     testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
     testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
+    testDelayedMazeCompletionOnSetReadyKickAndLeaveIsLockFree();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 12 cases)");
   }
 }
