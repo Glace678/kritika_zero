@@ -198,6 +198,24 @@ def validate_port_u16(
     return port
 
 
+def validate_timestamp_u32(
+    raw: bytes,
+    *,
+    opcode: int,
+    rule_id: str,
+    offset: int,
+    allow_zero: bool = True,
+) -> int:
+    """Validate 4-byte little-endian unsigned 32-bit millisecond timestamp / tick count."""
+    kind = "timestamp_u32"
+    if len(raw) != 4:
+        _fail(opcode, rule_id, offset, len(raw), kind, f"expected 4 bytes, got {len(raw)}")
+    val = struct.unpack("<I", raw)[0]
+    if val == 0 and not allow_zero:
+        _fail(opcode, rule_id, offset, 4, kind, "zero timestamp forbidden for live 32-bit clock field")
+    return val
+
+
 def _guard_item_serial(spec: dict, raw: bytes, opcode: int, rule_id: str, offset: int) -> int:
     width = 8 if spec.get("type") == "item_serial_i64" else 4
     return validate_item_serial(
@@ -247,6 +265,14 @@ def run_guard(
         return _guard_item_serial(guard_spec, raw, opcode, rule_id, offset)
     if kind == "port_u16":
         return validate_port_u16(raw, opcode=opcode, rule_id=rule_id, offset=offset)
+    if kind == "timestamp_u32":
+        return validate_timestamp_u32(
+            raw,
+            opcode=opcode,
+            rule_id=rule_id,
+            offset=offset,
+            allow_zero=bool(guard_spec.get("allow_zero", True)),
+        )
     if kind == "fixed_scalar":
         return validate_fixed_scalar(raw, opcode=opcode, rule_id=rule_id, offset=offset, width=int(guard_spec["width"]))
     _fail(opcode, rule_id, offset, len(raw), kind or "unknown", f"unsupported guard type: {kind!r}")

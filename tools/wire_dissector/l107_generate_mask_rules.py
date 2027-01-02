@@ -296,6 +296,110 @@ def _catalog_password_random_rules() -> list[dict]:
     ]
 
 
+CORE_TIMESTAMP_S2C_OPCODES: frozenset[int] = frozenset((0xA425, 0x9A08, 0x8D99))
+
+
+def _ts_fixed_rule(
+    rule_id: str, op: int, msg: str, offset: int, *, allow_zero: bool, reason: str
+) -> dict:
+    return {
+        "rule_id": rule_id,
+        "direction": "S2C",
+        "opcode_id": op,
+        "opcode_hex": f"0x{op:04X}",
+        "message_name": msg,
+        "kind": "fixed_offset",
+        "offset": offset,
+        "length": 4,
+        "guard": {"type": "timestamp_u32", "allow_zero": allow_zero},
+        "action": "zero",
+        "reason": reason,
+    }
+
+
+def _ts_positional_rule(
+    rule_id: str, op: int, msg: str, prefix: list[str], *, allow_zero: bool, reason: str
+) -> dict:
+    return {
+        "rule_id": rule_id,
+        "direction": "S2C",
+        "opcode_id": op,
+        "opcode_hex": f"0x{op:04X}",
+        "message_name": msg,
+        "kind": "positional_scalar",
+        "prefix_layout": prefix,
+        "width": 4,
+        "required": True,
+        "guard": {"type": "timestamp_u32", "allow_zero": allow_zero},
+        "action": "zero",
+        "reason": reason,
+    }
+
+
+def _stage_and_catalog_timestamp_rules() -> list[dict]:
+    """Exact 4-byte timestamp_u32 rules for stage/village live clocks and catalog TimeStamp/TickCount."""
+    rules: list[dict] = [
+        _ts_fixed_rule(
+            "core_0x15F7_AllLoadEnd_TimeStamp", 0x15F7, "AllLoadEnd", 0, allow_zero=False,
+            reason="StageLoadRouter.buildAllLoadEndBody writes 32-bit millis clock at offset 0",
+        ),
+        _ts_positional_rule(
+            "core_0x487D_ChangeVillage_TimeStamp", 0x487D, "ChangeVillage",
+            ["u32", "wstring", "wstring"], allow_zero=False,
+            reason="TownTravelSync.reply writes System.currentTimeMillis() u32 after Result+VillageId+SectorId",
+        ),
+        _ts_positional_rule(
+            "core_0xA425_JoinVillage_TimeStamp", 0xA425, "JoinVillage",
+            ["u8", "u8", "wstring", "wstring"], allow_zero=False,
+            reason="StageBusinessFrames.joinVillage writes live 32-bit TimeStamp after flags+VillageId+SectorId",
+        ),
+        _ts_positional_rule(
+            "core_0x9A08_ChangeSector_TimeStamp", 0x9A08, "ChangeSector",
+            ["wstring"], allow_zero=False,
+            reason="StageBusinessFrames.changeSector writes live 32-bit TimeStamp after SectorId",
+        ),
+        _ts_positional_rule(
+            "core_0x8D99_StageLoadParameters_TimeStamp", 0x8D99, "StageLoadParameters",
+            ["u32", "wstring", "u32"], allow_zero=False,
+            reason="StageLifecycleNativeCodec encodes TimeStamp u32 after StageHash+SectorId+Difficulty",
+        ),
+        _ts_fixed_rule(
+            "cat_0x5847_TickCount_TempResponse", 0x5847, "TempResponse", 0, allow_zero=True,
+            reason="p12_s2c_catalog.tsv TempResponse.TickCount (i32) at fixed offset 0",
+        ),
+        _ts_fixed_rule(
+            "cat_0xA8B2_TimeStamp_PositionSyncPacket", 0xA8B2, "PositionSyncPacket", 16, allow_zero=True,
+            reason="p12_s2c_catalog.tsv PositionSyncPacket.TimeStamp (i32) after Serial(4)+Position(vec3f,12)",
+        ),
+        _ts_fixed_rule(
+            "cat_0xAC10_TimeStamp_ListCustomPackage", 0xAC10, "ListCustomPackage", 0, allow_zero=True,
+            reason="p12_s2c_catalog.tsv ListCustomPackage.TimeStamp (i32) at fixed offset 0",
+        ),
+        _ts_fixed_rule(
+            "cat_0x2BF9_TimeStamp_StartPvp", 0x2BF9, "StartPvp", 4, allow_zero=True,
+            reason="p12_s2c_catalog.tsv StartPvp.TimeStamp (i32) after StageHash(4)",
+        ),
+        {
+            "rule_id": "cat_0xC474_TimeStamp_TrialResult",
+            "direction": "S2C",
+            "opcode_id": 0xC474,
+            "opcode_hex": "0xC474",
+            "message_name": "TrialResult",
+            "kind": "struct_field_offset",
+            "struct_tag16": 7364,
+            "struct_type16": 52878,
+            "after_header_layout": ["u32", "u32", "u32", "u32", "u32", "i32", "i32"],
+            "target_kind": "scalar",
+            "width": 4,
+            "required": False,
+            "guard": {"type": "timestamp_u32", "allow_zero": True},
+            "action": "zero",
+            "reason": "p12_s2c_catalog.tsv TrialResult.TimeStamp (i32) after StaticEntryList(empty map)+6 scalars",
+        },
+    ]
+    return rules
+
+
 def _catalog_special_rules() -> list[dict]:
     """Exact field-aware rules for catalog ItemSerial (3 ops) and Random* (7 ops) fields."""
     return (
@@ -360,7 +464,8 @@ def build_rules_document(catalog_path: Path = DEFAULT_CATALOG) -> dict:
         if r.get("kind") == "datetime_tag" and r.get("direction") == "S2C"
     }
     cat_dt_rules, stats = _extract_catalog_datetime_rules(catalog_path, reserved_op_tags)
-    all_rules = core_rules + _catalog_special_rules() + cat_dt_rules
+    ts_rules = _stage_and_catalog_timestamp_rules()
+    all_rules = core_rules + _catalog_special_rules() + ts_rules + cat_dt_rules
     all_rules.sort(key=lambda r: (r["direction"], r["opcode_id"], r["rule_id"]))
     return {
         "schema_version": "l107.mask_rules.v1",
@@ -371,6 +476,7 @@ def build_rules_document(catalog_path: Path = DEFAULT_CATALOG) -> dict:
             "catalog_datetime_fields": stats["catalog_datetime_fields"],
             "catalog_item_serial_opcodes": 3,
             "catalog_random_opcodes": 7,
+            "timestamp_u32_opcodes": len(ts_rules),
         },
         "rules": all_rules,
     }
@@ -380,7 +486,7 @@ def compute_coverage_report(
     rules_doc: dict,
     catalog_path: Path = DEFAULT_CATALOG,
 ) -> dict:
-    """Verify 100% coverage of catalog date_time, ItemSerial, Random*, and core golden opcodes."""
+    """Verify 100% coverage of catalog date_time, ItemSerial, Random*, 32-bit timestamps, and core opcodes."""
     rules_by_op: dict[int, list[dict]] = {}
     for rule in rules_doc["rules"]:
         if rule["direction"] == "S2C":
@@ -389,6 +495,7 @@ def compute_coverage_report(
     dt_ops: set[int] = set()
     item_ops: set[int] = set()
     random_ops: set[int] = set()
+    ts_ops: set[int] = set(CORE_TIMESTAMP_S2C_OPCODES)
     for line in catalog_path.read_text(encoding="utf-8").splitlines()[1:]:
         parts = line.split("\t")
         if len(parts) < 8:
@@ -401,14 +508,23 @@ def compute_coverage_report(
             fname, ftype, type16 = fp[0], fp[1], int(fp[3])
             if ftype == "date_time" or type16 == DATETIME_TYPE_TAG:
                 dt_ops.add(opcode)
+            elif "TimeStamp" in fname or "TickCount" in fname:
+                ts_ops.add(opcode)
             if "ItemSerial" in fname:
                 item_ops.add(opcode)
             if "Random" in fname:
                 random_ops.add(opcode)
 
     core_s2c_ops = {0xFF7A, 0x5BC5, 0xF6BC, 0x57B6, 0x706C, 0x3D6C, 0x945D}
-    required_ops = dt_ops | item_ops | random_ops | core_s2c_ops
-    covered_ops = {op for op in required_ops if op in rules_by_op}
+    required_ops = dt_ops | item_ops | random_ops | ts_ops | core_s2c_ops
+    covered_ops = {
+        op for op in required_ops
+        if op in rules_by_op
+        and (
+            op not in ts_ops
+            or any(r.get("guard", {}).get("type") == "timestamp_u32" for r in rules_by_op[op])
+        )
+    }
     missing = sorted(required_ops - covered_ops)
     pct = 100.0 if not required_ops else (len(covered_ops) * 100.0 / len(required_ops))
     return {
@@ -419,6 +535,7 @@ def compute_coverage_report(
         "datetime_opcodes": len(dt_ops),
         "item_serial_opcodes": len(item_ops),
         "random_opcodes": len(random_ops),
+        "timestamp_opcodes": len(ts_ops),
         "core_s2c_opcodes": len(core_s2c_ops),
     }
 

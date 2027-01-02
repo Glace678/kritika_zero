@@ -2,11 +2,12 @@
   "schema_version": "l107.mask_rules.v1",
   "source_catalog": "server-source/src/main/resources/p12_s2c_catalog.tsv",
   "summary": {
-    "total_rules": 213,
-    "catalog_datetime_opcodes": 145,
-    "catalog_datetime_fields": 205,
+    "total_rules": 224,
+    "catalog_datetime_opcodes": 146,
+    "catalog_datetime_fields": 207,
     "catalog_item_serial_opcodes": 3,
-    "catalog_random_opcodes": 7
+    "catalog_random_opcodes": 7,
+    "timestamp_u32_opcodes": 10
   },
   "rules": [
     {
@@ -146,6 +147,23 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv GetAttachments.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x07F6_dt_LastUpdateDate_25232",
+      "direction": "S2C",
+      "opcode_id": 2038,
+      "opcode_hex": "0x07F6",
+      "message_name": "RequestFriendInfos",
+      "kind": "datetime_tag",
+      "tag16": 25232,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestFriendInfos.LastUpdateDate (date_time, type16=30425)"
     },
     {
       "rule_id": "cat_0x082B_dt_BlockExpiration_38047",
@@ -299,6 +317,22 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv SelectPlayer.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0x15F7_AllLoadEnd_TimeStamp",
+      "direction": "S2C",
+      "opcode_id": 5623,
+      "opcode_hex": "0x15F7",
+      "message_name": "AllLoadEnd",
+      "kind": "fixed_offset",
+      "offset": 0,
+      "length": 4,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "StageLoadRouter.buildAllLoadEndBody writes 32-bit millis clock at offset 0"
     },
     {
       "rule_id": "cat_0x1622_dt_PenaltyExpireTime_58073",
@@ -528,6 +562,22 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv RequestLeave.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x2BF9_TimeStamp_StartPvp",
+      "direction": "S2C",
+      "opcode_id": 11257,
+      "opcode_hex": "0x2BF9",
+      "message_name": "StartPvp",
+      "kind": "fixed_offset",
+      "offset": 4,
+      "length": 4,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv StartPvp.TimeStamp (i32) after StageHash(4)"
     },
     {
       "rule_id": "cat_0x2BF9_dt_BlockExpiration_38047",
@@ -1264,6 +1314,27 @@
       "reason": "p12_s2c_catalog.tsv ChangeVillage.BlockExpiration (date_time, type16=30425)"
     },
     {
+      "rule_id": "core_0x487D_ChangeVillage_TimeStamp",
+      "direction": "S2C",
+      "opcode_id": 18557,
+      "opcode_hex": "0x487D",
+      "message_name": "ChangeVillage",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "u32",
+        "wstring",
+        "wstring"
+      ],
+      "width": 4,
+      "required": true,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "TownTravelSync.reply writes System.currentTimeMillis() u32 after Result+VillageId+SectorId"
+    },
+    {
       "rule_id": "cat_0x4A56_dt_CreatedDateTime_58343",
       "direction": "S2C",
       "opcode_id": 19030,
@@ -1625,6 +1696,22 @@
       },
       "action": "zero",
       "reason": "Second password reset timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "cat_0x5847_TickCount_TempResponse",
+      "direction": "S2C",
+      "opcode_id": 22599,
+      "opcode_hex": "0x5847",
+      "message_name": "TempResponse",
+      "kind": "fixed_offset",
+      "offset": 0,
+      "length": 4,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TempResponse.TickCount (i32) at fixed offset 0"
     },
     {
       "rule_id": "cat_0x5863_dt_BlockExpiration_38047",
@@ -2360,6 +2447,27 @@
       "reason": "p12_s2c_catalog.tsv UpdateTitlePeriodOption.ExpirationTime (date_time, type16=30425)"
     },
     {
+      "rule_id": "core_0x8D99_StageLoadParameters_TimeStamp",
+      "direction": "S2C",
+      "opcode_id": 36249,
+      "opcode_hex": "0x8D99",
+      "message_name": "StageLoadParameters",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "u32",
+        "wstring",
+        "u32"
+      ],
+      "width": 4,
+      "required": true,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "StageLifecycleNativeCodec encodes TimeStamp u32 after StageHash+SectorId+Difficulty"
+    },
+    {
       "rule_id": "cat_0x9174_dt_BlockExpiration_38047",
       "direction": "S2C",
       "opcode_id": 37236,
@@ -2476,6 +2584,25 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv DisplayCurrentTime.ServerTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0x9A08_ChangeSector_TimeStamp",
+      "direction": "S2C",
+      "opcode_id": 39432,
+      "opcode_hex": "0x9A08",
+      "message_name": "ChangeSector",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "wstring"
+      ],
+      "width": 4,
+      "required": true,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "StageBusinessFrames.changeSector writes live 32-bit TimeStamp after SectorId"
     },
     {
       "rule_id": "cat_0x9B5E_dt_BlockExpiration_38047",
@@ -2617,6 +2744,28 @@
       "reason": "p12_s2c_catalog.tsv GetWorldBossResult.UpdateTime (date_time, type16=30425)"
     },
     {
+      "rule_id": "core_0xA425_JoinVillage_TimeStamp",
+      "direction": "S2C",
+      "opcode_id": 42021,
+      "opcode_hex": "0xA425",
+      "message_name": "JoinVillage",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "u8",
+        "u8",
+        "wstring",
+        "wstring"
+      ],
+      "width": 4,
+      "required": true,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "StageBusinessFrames.joinVillage writes live 32-bit TimeStamp after flags+VillageId+SectorId"
+    },
+    {
       "rule_id": "cat_0xA7F6_dt_FirstOrderTime_20492",
       "direction": "S2C",
       "opcode_id": 42998,
@@ -2649,6 +2798,38 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv RegistMentor.ExpiredTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xA8B2_TimeStamp_PositionSyncPacket",
+      "direction": "S2C",
+      "opcode_id": 43186,
+      "opcode_hex": "0xA8B2",
+      "message_name": "PositionSyncPacket",
+      "kind": "fixed_offset",
+      "offset": 16,
+      "length": 4,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PositionSyncPacket.TimeStamp (i32) after Serial(4)+Position(vec3f,12)"
+    },
+    {
+      "rule_id": "cat_0xAC10_TimeStamp_ListCustomPackage",
+      "direction": "S2C",
+      "opcode_id": 44048,
+      "opcode_hex": "0xAC10",
+      "message_name": "ListCustomPackage",
+      "kind": "fixed_offset",
+      "offset": 0,
+      "length": 4,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ListCustomPackage.TimeStamp (i32) at fixed offset 0"
     },
     {
       "rule_id": "cat_0xAE27_dt_BlockExpiration_38047",
@@ -2919,6 +3100,34 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv ResetRankInfo.ResetTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xC474_TimeStamp_TrialResult",
+      "direction": "S2C",
+      "opcode_id": 50292,
+      "opcode_hex": "0xC474",
+      "message_name": "TrialResult",
+      "kind": "struct_field_offset",
+      "struct_tag16": 7364,
+      "struct_type16": 52878,
+      "after_header_layout": [
+        "u32",
+        "u32",
+        "u32",
+        "u32",
+        "u32",
+        "i32",
+        "i32"
+      ],
+      "target_kind": "scalar",
+      "width": 4,
+      "required": false,
+      "guard": {
+        "type": "timestamp_u32",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TrialResult.TimeStamp (i32) after StaticEntryList(empty map)+6 scalars"
     },
     {
       "rule_id": "cat_0xC562_dt_UpdateTime_61304",
