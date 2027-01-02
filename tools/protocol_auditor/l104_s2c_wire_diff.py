@@ -112,6 +112,8 @@ class WireAuditResult:
     actual_body_len: int
     parsed_body_offset: int
     issues: tuple[WireIssue, ...]
+    partial_verified: bool = False
+    notes: tuple[str, ...] = ()
 
 
 def _strip_code_noise(line: str) -> str:
@@ -366,17 +368,30 @@ def _parse_narrow_string_field(
     return end
 
 
-def _parse_container_field(body: bytes, pos: int, field: FieldSpec, issues: list[WireIssue]) -> int | None:
+def _parse_container_field(
+    body: bytes,
+    pos: int,
+    field: FieldSpec,
+    issues: list[WireIssue],
+    notes: list[str],
+) -> tuple[int | None, bool]:
     if pos + 8 > len(body):
         issues.append(WireIssue("field_truncated", field.name, pos, f"Truncated {field.field_type} container header"))
-        return None
+        return None, False
     tag16, type16, count = struct.unpack_from("<HHI", body, pos)
     expected_type = ARRAY_TYPE_TAG if field.field_type == "array" else MAP_TYPE_TAG
-    if tag16 != field.tag16 or type16 != expected_type:
+    header_ok = tag16 == field.tag16 and type16 == expected_type
+    if not header_ok:
         issues.append(WireIssue("container_header_mismatch", field.name, pos, f"Expected ({field.tag16}, {expected_type}), got ({tag16}, {type16})"))
     if count > MAX_U16:
         issues.append(WireIssue("container_count_u16_overflow", field.name, pos, f"Container count={count} exceeds u16 limit {MAX_U16}"))
-    return pos + 8
+    if header_ok and 0 < count <= MAX_U16:
+        if pos + 8 == len(body):
+            issues.append(WireIssue("field_truncated", field.name, pos, f"Non-empty {field.field_type} (count={count}) has no payload bytes"))
+            return None, False
+        notes.append(f"Stopped at non-empty {field.field_type} field '{field.name}' (count={count})")
+        return pos + 8, True
+    return pos + 8, False
 
 
 def _parse_fixed_field(body: bytes, pos: int, field: FieldSpec, issues: list[WireIssue]) -> int | None:
@@ -392,21 +407,33 @@ def _parse_fixed_field(body: bytes, pos: int, field: FieldSpec, issues: list[Wir
     return pos + size
 
 
-def _parse_body_fields(body: bytes, schema: S2cSchema, max_body_bytes: int, issues: list[WireIssue]) -> int:
+def _parse_body_fields(
+    body: bytes,
+    schema: S2cSchema,
+    max_body_bytes: int,
+    issues: list[WireIssue],
+    notes: list[str],
+) -> tuple[int, bool]:
     pos = 0
     for field in schema.fields:
+        if field.field_type in {"array", "map"}:
+            next_pos, stopped = _parse_container_field(body, pos, field, issues, notes)
+            if next_pos is None:
+                return pos, False
+            pos = next_pos
+            if stopped:
+                return pos, True
+            continue
         if field.field_type == "wstring":
             next_pos = _parse_wstring_field(body, pos, field, max_body_bytes, issues)
         elif field.field_type == "string":
             next_pos = _parse_narrow_string_field(body, pos, field, max_body_bytes, issues)
-        elif field.field_type in {"array", "map"}:
-            next_pos = _parse_container_field(body, pos, field, issues)
         else:
             next_pos = _parse_fixed_field(body, pos, field, issues)
         if next_pos is None:
-            return pos
+            return pos, False
         pos = next_pos
-    return pos
+    return pos, False
 
 
 def _check_frame_header(
@@ -446,12 +473,26 @@ def audit_wire_frame(
     header_total_len, stream_hash, opcode = _check_frame_header(frame_bytes, target_opcode, max_body_bytes, issues)
     body = frame_bytes[HEADER_LEN:]
     parsed_offset = len(body)
+    partial_verified = False
+    notes: list[str] = []
     if schema is not None:
-        parsed_offset = _parse_body_fields(body, schema, max_body_bytes, issues)
+        parsed_offset, partial_verified = _parse_body_fields(body, schema, max_body_bytes, issues, notes)
         declared_body_len = header_total_len - HEADER_LEN
-        if parsed_offset != len(body) or (declared_body_len >= 0 and parsed_offset != declared_body_len):
-            issues.append(WireIssue("end_offset_mismatch", "_body", parsed_offset, f"Expanded offset {parsed_offset} vs actual={len(body)}, header={declared_body_len}"))
-    return WireAuditResult(not issues, opcode, stream_hash, header_total_len, len(frame_bytes), len(body), parsed_offset, tuple(issues))
+        if not (partial_verified and not issues):
+            if parsed_offset != len(body) or (declared_body_len >= 0 and parsed_offset != declared_body_len):
+                issues.append(WireIssue("end_offset_mismatch", "_body", parsed_offset, f"Expanded offset {parsed_offset} vs actual={len(body)}, header={declared_body_len}"))
+    return WireAuditResult(
+        not issues,
+        opcode,
+        stream_hash,
+        header_total_len,
+        len(frame_bytes),
+        len(body),
+        parsed_offset,
+        tuple(issues),
+        partial_verified=partial_verified,
+        notes=tuple(notes),
+    )
 
 
 def default_repo_paths() -> tuple[Path, Path]:
