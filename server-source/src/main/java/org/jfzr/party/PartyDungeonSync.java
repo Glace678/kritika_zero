@@ -814,7 +814,9 @@ public final class PartyDungeonSync {
       if (run == null
           || run.completed
           || run.memberOrder.isEmpty()
-          || !run.memberOrder.contains(killerCharId)) {
+          || run.inDungeonCharIds.isEmpty()
+          || !run.memberOrder.contains(killerCharId)
+          || !run.inDungeonCharIds.contains(killerCharId)) {
         return null;
       }
       DropAssignment existing = run.drops.get(dropId);
@@ -836,13 +838,25 @@ public final class PartyDungeonSync {
   }
 
   private int resolveDropOwner(MutableRun run, int killerCharId) {
-    List<Integer> onlineMembers = new ArrayList<>(run.memberOrder.size());
+    List<Integer> inDungeonOnline = new ArrayList<>(run.memberOrder.size());
+    List<Integer> inDungeonMembers = new ArrayList<>(run.memberOrder.size());
     for (int charId : run.memberOrder) {
+      if (!run.inDungeonCharIds.contains(charId)) {
+        continue;
+      }
+      inDungeonMembers.add(charId);
       if (!run.disconnectedMembers.containsKey(charId)) {
-        onlineMembers.add(charId);
+        inDungeonOnline.add(charId);
       }
     }
-    List<Integer> candidates = onlineMembers.isEmpty() ? run.memberOrder : onlineMembers;
+    final List<Integer> candidates;
+    if (!inDungeonOnline.isEmpty()) {
+      candidates = inDungeonOnline;
+    } else if (!inDungeonMembers.isEmpty()) {
+      candidates = inDungeonMembers;
+    } else {
+      candidates = run.memberOrder;
+    }
     return switch (run.lootRule) {
       case FREE_FOR_ALL -> candidates.contains(killerCharId) ? killerCharId : candidates.get(0);
       case LEADER_MASTER ->
