@@ -3,7 +3,6 @@
 # 【线程模型与不变量】只读；缺语法、缺文件、解析损坏均不算通过。
 # 【安全修改指南（供人类与轻量 AI 阅读）】补规则后运行 python tools/test_zenith_gates.py，再人工核对命中处调用链。
 
-from pathlib import Path
 import re
 
 from readability_lint import grammar
