@@ -22,7 +22,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESOURCES_DIR = REPO_ROOT / "server-source" / "src" / "main" / "resources"
@@ -311,7 +311,7 @@ def _strip_link_layer(link_type: int, pkt: bytes) -> tuple[int, bytes] | None:
     return None
 
 
-def _extract_tcp_segment(link_type: int, pkt: bytes) -> tuple[tuple[bytes, int, bytes, int], int, bytes] | None:
+def _extract_tcp_segment(link_type: int, pkt: bytes) -> tuple[tuple[bytes, int, bytes, int], int, int, bytes] | None:
     l3 = _strip_link_layer(link_type, pkt)
     if l3 is None:
         return None
@@ -319,51 +319,105 @@ def _extract_tcp_segment(link_type: int, pkt: bytes) -> tuple[tuple[bytes, int, 
     if eth == 0x0800 and len(data) >= 20:
         ihl = (data[0] & 0x0F) * 4
         total_len = struct.unpack_from("!H", data, 2)[0]
-        if data[9] != 6 or ihl < 20 or total_len < ihl + 20:
+        if data[9] != 6 or ihl < 20 or total_len < ihl + 20 or total_len > len(data):
             return None
         src_ip, dst_ip = data[12:16], data[16:20]
         tcp = data[ihl:total_len]
-    elif eth == 0x86DD and len(data) >= 60 and data[6] == 6:
+    elif eth == 0x86DD and len(data) >= 40 and data[6] == 6:
+        payload_len = struct.unpack_from("!H", data, 4)[0]
+        if payload_len < 20 or 40 + payload_len > len(data):
+            return None
         src_ip, dst_ip = data[8:24], data[24:40]
-        tcp = data[40:]
+        tcp = data[40 : 40 + payload_len]
     else:
         return None
     if len(tcp) < 20:
         return None
     src_port, dst_port, seq_num = struct.unpack_from("!HHI", tcp, 0)
     data_off = ((tcp[12] >> 4) & 0x0F) * 4
-    payload = tcp[data_off:]
-    if not payload:
+    if data_off < 20 or data_off > len(tcp):
         return None
-    return (src_ip, src_port, dst_ip, dst_port), seq_num, payload
+    flags = tcp[13]
+    payload = tcp[data_off:]
+    if not payload and not (flags & 0x02):
+        return None
+    return (src_ip, src_port, dst_ip, dst_port), seq_num, flags, payload
 
 
-def _flush_ordered(pending: dict[int, bytes], cursor: int | None) -> tuple[bytes, int | None]:
+def _seq_diff(a: int, b: int) -> int:
+    diff = (a - b) & 0xFFFFFFFF
+    return diff - 0x100000000 if diff >= 0x80000000 else diff
+
+
+def _min_seq(seqs: Iterable[int]) -> int:
+    it = iter(seqs)
+    best = next(it)
+    for seq in it:
+        if _seq_diff(seq, best) < 0:
+            best = seq
+    return best
+
+
+def _flush_ordered_with_spans(
+    pending: dict[int, tuple[bytes, int]],
+    cursor: int | None,
+) -> tuple[bytes, list[tuple[int, int, int]], int | None]:
     out = bytearray()
+    spans: list[tuple[int, int, int]] = []
     if cursor is None and pending:
-        cursor = min(pending)
+        cursor = _min_seq(pending)
     while cursor is not None:
-        matched = [seq for seq in pending if ((cursor - seq) & 0xFFFFFFFF) < 0x80000000]
+        matched = [seq for seq in pending if _seq_diff(cursor, seq) >= 0]
         if not matched:
             break
         progressed = False
-        for seq in sorted(matched):
-            payload = pending.pop(seq)
+        for seq in sorted(matched, key=lambda s: _seq_diff(s, cursor)):
+            payload, pkt_idx = pending.pop(seq)
             overlap = (cursor - seq) & 0xFFFFFFFF
             if overlap < len(payload):
+                start_off = len(out)
                 out.extend(payload[overlap:])
+                spans.append((start_off, len(out), pkt_idx))
                 cursor = (cursor + len(payload) - overlap) & 0xFFFFFFFF
                 progressed = True
         if not progressed:
             break
-    return bytes(out), cursor
+    return bytes(out), spans, cursor
 
 
-def _drain_wire_frames(buf: bytearray, cipher: SboxCryptor | None, dec_table: bytes | None) -> tuple[list[tuple[int, int, bytes, bool]], SboxCryptor | None]:
+def _flush_ordered(pending: dict[int, bytes], cursor: int | None) -> tuple[bytes, int | None]:
+    wrapped = {seq: (payload, 0) for seq, payload in pending.items()}
+    data, _, new_cursor = _flush_ordered_with_spans(wrapped, cursor)
+    pending.clear()
+    for seq, (payload, _) in wrapped.items():
+        pending[seq] = payload
+    return data, new_cursor
+
+
+def _frame_complete_pkt(spans: list[tuple[int, int, int]], start: int, end: int) -> int:
+    best = 0
+    for s_lo, s_hi, pkt_idx in spans:
+        if s_hi <= start:
+            continue
+        if s_lo >= end:
+            break
+        if pkt_idx > best:
+            best = pkt_idx
+    return best
+
+
+def _drain_wire_frames(
+    buf: bytearray,
+    cipher: SboxCryptor | None,
+    dec_table: bytes | None,
+    is_c2s: bool = False,
+) -> tuple[list[tuple[int, int, bytes, bool]], SboxCryptor | None]:
     result: list[tuple[int, int, bytes, bool]] = []
     while len(buf) >= HEADER_LEN:
         size, shash = struct.unpack_from("<HH", buf, 0)
-        if size < HEADER_LEN or shash not in KNOWN_STREAMS or len(buf) < size:
+        if size < HEADER_LEN or shash not in KNOWN_STREAMS:
+            raise ValueError(f"Malformed wire frame header: size={size}, stream=0x{shash:04X}")
+        if len(buf) < size:
             break
         raw = bytes(buf[:size])
         del buf[:size]
@@ -372,9 +426,9 @@ def _drain_wire_frames(buf: bytearray, cipher: SboxCryptor | None, dec_table: by
         opcode = struct.unpack_from("<H", plain, 4)[0]
         body = plain[HEADER_LEN:]
         result.append((shash, opcode, body, encrypted))
-        if opcode == OP_WHO_ARE_YOU and len(body) == 24 and dec_table is not None and cipher is None:
-            _, enc_key, _, _ = parse_who_are_you(body)
-            cipher = SboxCryptor(dec_table, enc_key)
+        if not is_c2s and opcode == OP_WHO_ARE_YOU and len(body) == 24 and dec_table is not None and cipher is None:
+            _, _, dec_key, _ = parse_who_are_you(body)
+            cipher = SboxCryptor(dec_table, dec_key)
     return result, cipher
 
 
@@ -389,8 +443,8 @@ def _append_pcap_frames(
 ) -> None:
     for shash, opcode, body, encrypted in extracted:
         if not is_c2s and opcode == OP_WHO_ARE_YOU and len(body) == 24:
-            _, _, dec_key, _ = parse_who_are_you(body)
-            c2s_keys[conn_id] = dec_key
+            _, enc_key, _, _ = parse_who_are_you(body)
+            c2s_keys[conn_id] = enc_key
         frames.append(
             SessionFrame(
                 index=len(frames) + 1,
@@ -407,6 +461,71 @@ def _append_pcap_frames(
         )
 
 
+def _collect_pcap_flows(
+    packets: list[tuple[int, bytes]],
+    role_ports: dict[int, str],
+) -> tuple[
+    dict[tuple[bytes, int, bytes, int], tuple[str, bool, tuple[bytes, int, bytes, int]]],
+    dict[tuple[bytes, int, bytes, int], int],
+    dict[tuple[bytes, int, bytes, int], dict[int, tuple[bytes, int]]],
+]:
+    flow_meta: dict[tuple[bytes, int, bytes, int], tuple[str, bool, tuple[bytes, int, bytes, int]]] = {}
+    syn_isn: dict[tuple[bytes, int, bytes, int], int] = {}
+    flow_segs: dict[tuple[bytes, int, bytes, int], dict[int, tuple[bytes, int]]] = {}
+    for pkt_idx, (link_type, pkt) in enumerate(packets):
+        seg = _extract_tcp_segment(link_type, pkt)
+        if seg is None:
+            continue
+        flow, seq_num, flags, payload = seg
+        src_ip, src_port, dst_ip, dst_port = flow
+        if src_port not in role_ports and dst_port not in role_ports:
+            continue
+        is_c2s = dst_port in role_ports
+        role = role_ports[dst_port] if is_c2s else role_ports[src_port]
+        conn_id = (src_ip, src_port, dst_ip, dst_port) if is_c2s else (dst_ip, dst_port, src_ip, src_port)
+        flow_meta.setdefault(flow, (role, is_c2s, conn_id))
+        is_syn = bool(flags & 0x02)
+        if is_syn and flow not in syn_isn:
+            syn_isn[flow] = (seq_num + 1) & 0xFFFFFFFF
+        if not payload:
+            continue
+        data_seq = (seq_num + 1) & 0xFFFFFFFF if is_syn else seq_num
+        segs = flow_segs.setdefault(flow, {})
+        existing = segs.get(data_seq)
+        if existing is None or len(payload) > len(existing[0]):
+            segs[data_seq] = (payload, pkt_idx)
+    return flow_meta, syn_isn, flow_segs
+
+
+def _decode_pcap_flow(
+    flow: tuple[bytes, int, bytes, int],
+    meta: tuple[str, bool, tuple[bytes, int, bytes, int]],
+    segs: dict[int, tuple[bytes, int]],
+    start_cursor: int | None,
+    dec_table: bytes,
+    c2s_keys: dict[tuple[bytes, int, bytes, int], int],
+    opcode_names: dict[int, str],
+) -> list[tuple[tuple[int, int, int], SessionFrame]]:
+    role, is_c2s, conn_id = meta
+    ordered, spans, _ = _flush_ordered_with_spans(dict(segs), start_cursor)
+    if not ordered:
+        return []
+    table = None if role == "worldstatus" else dec_table
+    cipher = SboxCryptor(table, c2s_keys[conn_id]) if (is_c2s and table is not None and conn_id in c2s_keys) else None
+    extracted, _ = _drain_wire_frames(bytearray(ordered), cipher, table, is_c2s=is_c2s)
+    local_frames: list[SessionFrame] = []
+    _append_pcap_frames(local_frames, extracted, role, is_c2s, conn_id, c2s_keys, opcode_names)
+    timed: list[tuple[tuple[int, int, int], SessionFrame]] = []
+    offset = 0
+    dir_rank = 1 if is_c2s else 0
+    for flow_idx, frame in enumerate(local_frames):
+        frame_len = HEADER_LEN + len(frame.body)
+        complete_pkt = _frame_complete_pkt(spans, offset, offset + frame_len)
+        offset += frame_len
+        timed.append(((complete_pkt, dir_rank, flow_idx), frame))
+    return timed
+
+
 def load_pcap_fixture(
     path: Path,
     opcode_names: dict[int, str],
@@ -418,41 +537,35 @@ def load_pcap_fixture(
         raise ValueError(f"PCAP file too short: {path}")
     is_ng = struct.unpack_from("<I", raw, 0)[0] == 0x0A0D0D0A
     packets = _iter_pcapng_packets(raw) if is_ng else _iter_pcap_packets(raw)
-    pending: dict[tuple[bytes, int, bytes, int], dict[int, bytes]] = {}
-    cursors: dict[tuple[bytes, int, bytes, int], int | None] = {}
-    buffers: dict[tuple[bytes, int, bytes, int], bytearray] = {}
-    ciphers: dict[tuple[bytes, int, bytes, int], SboxCryptor | None] = {}
+    flow_meta, syn_isn, flow_segs = _collect_pcap_flows(packets, role_ports)
     c2s_keys: dict[tuple[bytes, int, bytes, int], int] = {}
+    timed_frames: list[tuple[tuple[int, int, int], SessionFrame]] = []
+    for target_is_c2s in (False, True):
+        for flow, meta in flow_meta.items():
+            if meta[1] != target_is_c2s or flow not in flow_segs:
+                continue
+            timed_frames.extend(
+                _decode_pcap_flow(flow, meta, flow_segs[flow], syn_isn.get(flow), dec_table, c2s_keys, opcode_names)
+            )
+    timed_frames.sort(key=lambda item: item[0])
     frames: list[SessionFrame] = []
-    for link_type, pkt in packets:
-        seg = _extract_tcp_segment(link_type, pkt)
-        if seg is None:
-            continue
-        flow, seq_num, payload = seg
-        src_ip, src_port, dst_ip, dst_port = flow
-        if src_port not in role_ports and dst_port not in role_ports:
-            continue
-        is_c2s = dst_port in role_ports
-        role = role_ports[dst_port] if is_c2s else role_ports[src_port]
-        conn_id = (src_ip, src_port, dst_ip, dst_port) if is_c2s else (dst_ip, dst_port, src_ip, src_port)
-        pending.setdefault(flow, {})[seq_num] = payload
-        chunk, cursors[flow] = _flush_ordered(pending[flow], cursors.get(flow))
-        if not chunk:
-            continue
-        buf = buffers.setdefault(flow, bytearray())
-        buf.extend(chunk)
-        table = None if role == "worldstatus" else dec_table
-        cipher = ciphers.get(flow)
-        if is_c2s and cipher is None and table is not None and conn_id in c2s_keys:
-            cipher = SboxCryptor(table, c2s_keys[conn_id])
-        extracted, ciphers[flow] = _drain_wire_frames(buf, cipher, table)
-        _append_pcap_frames(frames, extracted, role, is_c2s, conn_id, c2s_keys, opcode_names)
+    for idx, (_, frame) in enumerate(timed_frames, start=1):
+        frame.index = idx
+        frames.append(frame)
+    if not frames:
+        raise ValueError(f"PCAP fixture yielded 0 frames (check role_ports={role_ports}): {path}")
     return frames
 
 
-def load_fixture(path: Path, opcode_names: dict[int, str], dec_table: bytes) -> list[SessionFrame]:
+def load_fixture(
+    path: Path,
+    opcode_names: dict[int, str],
+    dec_table: bytes,
+    role_ports: dict[int, str] | None = None,
+) -> list[SessionFrame]:
     if path.suffix.lower() in (".pcap", ".pcapng", ".cap"):
-        return load_pcap_fixture(path, opcode_names, dec_table)
+        effective_ports = DEFAULT_ROLE_PORTS if role_ports is None else role_ports
+        return load_pcap_fixture(path, opcode_names, dec_table, role_ports=effective_ports)
     return load_jsonl_fixture(path, opcode_names)
 
 
@@ -591,8 +704,8 @@ class WirePeer:
             gst, enc_key, dec_key, _ = parse_who_are_you(body)
             if gst != expected_gst:
                 raise RuntimeError(f"WhoAreYou GST mismatch: expected={expected_gst} actual={gst}")
-            self.enc = SboxCryptor(enc_table, dec_key)
-            self.dec = SboxCryptor(dec_table, enc_key)
+            self.enc = SboxCryptor(enc_table, enc_key)
+            self.dec = SboxCryptor(dec_table, dec_key)
             self.handshake_frame = (shash, opcode, body)
 
     def _recv_exact(self, size: int) -> bytes:
@@ -763,7 +876,7 @@ class MockLoopbackServer:
             conn.sendall(enc.transform_frame(raw) if enc is not None else raw)
         if step.opcode == OP_WHO_ARE_YOU and enc is None:
             _, enc_key, dec_key, _ = parse_who_are_you(step.body)
-            return SboxCryptor(self.enc_table, enc_key), SboxCryptor(self.dec_table, dec_key)
+            return SboxCryptor(self.enc_table, dec_key), SboxCryptor(self.dec_table, enc_key)
         return enc, dec
 
     def _serve_steps(self, role: str, conn: socket.socket) -> None:
@@ -945,6 +1058,13 @@ def verify_or_update_golden(
     opcode_names: dict[int, str],
     update_golden: bool,
 ) -> tuple[bool, dict]:
+    if not expected_s2c or not actual_s2c:
+        return False, {
+            "status": "FAIL",
+            "reason": "empty_session",
+            "expected_s2c": len(expected_s2c),
+            "actual_s2c": len(actual_s2c),
+        }
     mismatches = compare_s2c_streams(expected_s2c, actual_s2c, opcode_names)
     manifest_path = golden_manifest_path(fixture_path)
     actual_manifest = build_golden_manifest(fixture_path.name, actual_s2c)
@@ -982,6 +1102,19 @@ def _resolve_server_mode(args: argparse.Namespace) -> str:
     return "mock"
 
 
+def _build_pcap_role_ports(args: argparse.Namespace) -> dict[int, str] | None:
+    if not (args.pcap_world_port or args.pcap_gateway_port or args.pcap_game_port):
+        return None
+    ports = dict(DEFAULT_ROLE_PORTS)
+    if args.pcap_world_port:
+        ports[args.pcap_world_port] = "worldstatus"
+    if args.pcap_gateway_port:
+        ports[args.pcap_gateway_port] = "gateway"
+    if args.pcap_game_port:
+        ports[args.pcap_game_port] = "game"
+    return ports
+
+
 def run_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="L107 Dual-Mode Golden Protocol Replay Engine")
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
@@ -994,12 +1127,15 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--world-port", type=int, default=0)
     parser.add_argument("--gateway-port", type=int, default=0)
     parser.add_argument("--game-port", type=int, default=0)
+    parser.add_argument("--pcap-world-port", type=int, default=0)
+    parser.add_argument("--pcap-gateway-port", type=int, default=0)
+    parser.add_argument("--pcap-game-port", type=int, default=0)
     parser.add_argument("--update-golden", action="store_true")
     args = parser.parse_args(argv)
     started = time.perf_counter()
     enc_table, dec_table = load_sboxes()
     opcode_names = load_opcode_names()
-    frames = load_fixture(args.fixture, opcode_names, dec_table)
+    frames = load_fixture(args.fixture, opcode_names, dec_table, role_ports=_build_pcap_role_ports(args))
     expected_s2c = [f for f in frames if f.direction == "S2C"]
     mode = _resolve_server_mode(args)
     if mode == "mock":
