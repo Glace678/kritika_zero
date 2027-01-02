@@ -114,6 +114,14 @@ public final class GameContext implements AutoCloseable {
   }
 
   GameContext(ServerConfig serverConfig, Database inputDatabase, WaveSpawner.View stages) {
+    this(serverConfig, inputDatabase, stages, true);
+  }
+
+  GameContext(
+      ServerConfig serverConfig,
+      Database inputDatabase,
+      WaveSpawner.View stages,
+      boolean closeDatabaseOnFailure) {
     this.config = serverConfig;
     this.database = inputDatabase;
     try {
@@ -154,7 +162,7 @@ public final class GameContext implements AutoCloseable {
       log.info("角色资料使用独立编码器与持久化业务数据");
       CreateReplyBuilder.bind(this);
     } catch (RuntimeException | Error failure) {
-      closeOwnedResources(failure);
+      closeOwnedResources(failure, closeDatabaseOnFailure);
       throw failure;
     }
   }
@@ -443,7 +451,13 @@ public final class GameContext implements AutoCloseable {
   }
 
   private void closeOwnedResources(Throwable primaryFailure) {
-    runCleanupStep(() -> this.features.close(), primaryFailure);
+    closeOwnedResources(primaryFailure, true);
+  }
+
+  private void closeOwnedResources(Throwable primaryFailure, boolean closeDatabase) {
+    if (this.features != null) {
+      runCleanupStep(() -> this.features.close(), primaryFailure);
+    }
     runCleanupStep(() -> players.guides.close(), primaryFailure);
     runCleanupStep(() -> players.closeReturneeTracking(), primaryFailure);
     runCleanupStep(journal::close, primaryFailure);
@@ -453,7 +467,7 @@ public final class GameContext implements AutoCloseable {
     if (zenithPillars != null) {
       runCleanupStep(zenithPillars::detachIfActive, primaryFailure);
     }
-    if (database != null) {
+    if (closeDatabase && database != null) {
       runCleanupStep(database::close, primaryFailure);
     }
   }
