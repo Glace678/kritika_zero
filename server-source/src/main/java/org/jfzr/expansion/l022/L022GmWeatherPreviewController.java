@@ -163,14 +163,23 @@ public final class L022GmWeatherPreviewController {
       int ttlSeconds = parseIntOrInvalid(safeArgs.get("ttlSeconds"));
       return setPreview(principal, weather, celestial, ttlSeconds, reason).toResponseMap();
     }
+    long nowEpochMs = timeSource.millis();
+    L022CommandResult stormBlocked = checkStormBurst(principal, "UNKNOWN_ACTION", nowEpochMs);
+    if (stormBlocked != null) {
+      return stormBlocked.toResponseMap();
+    }
+    L022CommandResult denied = checkAuthorization(principal, "UNKNOWN_ACTION", nowEpochMs);
+    if (denied != null) {
+      return denied.toResponseMap();
+    }
     L022AuditChain.AuditEntry entry =
         auditChain.append(
-            timeSource.millis(),
+            nowEpochMs,
             actorOf(principal),
             roleOf(principal),
             fromPlayerOf(principal),
             "UNKNOWN_ACTION",
-            "REJECTED",
+            "REJECTED_400",
             400,
             "action=" + normalizeReason(action));
     return L022CommandResult.badRequest("unknown_weather_action", entry.sequence()).toResponseMap();
@@ -286,17 +295,21 @@ public final class L022GmWeatherPreviewController {
       return null;
     }
     stormInterceptCount.incrementAndGet();
-    L022AuditChain.AuditEntry entry =
-        auditChain.append(
-            nowEpochMs,
-            principal.normalizedActorId(),
-            principal.normalizedRoleName(),
-            principal.fromPlayerChannel(),
-            action,
-            "INTERCEPTED_STORM_429",
-            429,
-            "burst_limit_exceeded=" + hits);
-    return L022CommandResult.tooManyRequests("preview_storm_intercepted", entry.sequence());
+    long auditSequence = 0L;
+    if (hits == stormBurstLimitPerSecond + 1) {
+      L022AuditChain.AuditEntry entry =
+          auditChain.append(
+              nowEpochMs,
+              actorOf(principal),
+              roleOf(principal),
+              fromPlayerOf(principal),
+              action,
+              "INTERCEPTED_STORM_429",
+              429,
+              "burst_limit_exceeded=" + hits);
+      auditSequence = entry.sequence();
+    }
+    return L022CommandResult.tooManyRequests("preview_storm_intercepted", auditSequence);
   }
 
   private L022CommandResult validatePreviewArgs(

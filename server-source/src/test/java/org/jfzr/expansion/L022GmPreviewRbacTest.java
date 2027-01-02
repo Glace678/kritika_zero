@@ -28,6 +28,8 @@ public final class L022GmPreviewRbacTest {
     testPrivilegedPreviewTtlAndLazyFallback();
     testInvalidTtlBoundsAndBoundedAuditChain();
     testStormBurstInterceptionAndClamping();
+    testUnknownActionRbacAndNullSafety();
+    testUnknownActionFloodPreservesAuditChain();
     System.out.println("PASS L022GmPreviewRbacTest (" + assertions + " assertions)");
   }
 
@@ -262,6 +264,113 @@ public final class L022GmPreviewRbacTest {
             "preview_weather",
             Map.of("weather", "STORM", "celestial", "BLOOD_MOON", "ttlSeconds", "60"));
     check(Boolean.FALSE.equals(actionResp.get("ok")), "same-second burst still guarded in adapter");
+  }
+
+  private static void testUnknownActionRbacAndNullSafety() {
+    var controller = new L022GmWeatherPreviewController(fixedClock(BASE_EPOCH_MS));
+    L022CallerPrincipal[] unauthorized = {
+      new L022CallerPrincipal("player_probe", "SUPER_ADMIN", true),
+      null,
+      new L022CallerPrincipal("viewer_probe", "VIEWER", false)
+    };
+    String[] unknownActions = {"probe_unknown", null, "   "};
+
+    long expectedDenials = 0L;
+    for (int i = 0; i < unauthorized.length; i++) {
+      Map<String, Object> resp =
+          controller.executeControlPlaneAction(unauthorized[i], unknownActions[i], Map.of());
+      expectedDenials++;
+      check(Boolean.FALSE.equals(resp.get("ok")), "unknown action for unprivileged must fail");
+      check(Integer.valueOf(403).equals(resp.get("statusCode")), "unprivileged unknown -> 403");
+      check("FORBIDDEN".equals(resp.get("statusText")), "unprivileged unknown -> FORBIDDEN");
+    }
+    check(
+        controller.unauthorizedAttemptCount() == expectedDenials,
+        "unauthorizedAttemptCount must track unknown action denials");
+
+    var gm = new L022CallerPrincipal("gm_unknown", "GM_OPERATOR", false);
+    Map<String, Object> gmNullAction = controller.executeControlPlaneAction(gm, null, Map.of());
+    check(Boolean.FALSE.equals(gmNullAction.get("ok")), "GM null action must fail");
+    check(Integer.valueOf(400).equals(gmNullAction.get("statusCode")), "GM null action -> 400");
+    check("unknown_weather_action".equals(gmNullAction.get("message")), "expected message");
+
+    List<L022AuditChain.AuditEntry> entries = controller.auditChain().snapshotEntries();
+    L022AuditChain.AuditEntry last = entries.get(entries.size() - 1);
+    check("UNKNOWN_ACTION".equals(last.action()), "GM unknown audit action must be UNKNOWN_ACTION");
+    check("REJECTED_400".equals(last.outcome()), "GM unknown audit outcome must be REJECTED_400");
+    check(last.statusCode() == 400, "GM unknown audit statusCode must be 400");
+    check(controller.auditChain().verifyChain(), "audit chain valid after unknown action checks");
+  }
+
+  private static void testUnknownActionFloodPreservesAuditChain() {
+    var gm = new L022CallerPrincipal("gm_seed", "GM_OPERATOR", false);
+    var player = new L022CallerPrincipal("player_flood", "PLAYER", true);
+    var viewer = new L022CallerPrincipal("viewer_flood", "VIEWER", false);
+    L022CallerPrincipal[] attackers = {player, null, viewer};
+
+    var unauthController = new L022GmWeatherPreviewController(fixedClock(BASE_EPOCH_MS), 4);
+    seedForensicEntries(unauthController, gm, player);
+    String[] floodActions = {null, "  ", "flood_unknown"};
+    for (int i = 0; i < 260; i++) {
+      String action = floodActions[i % floodActions.length];
+      Map<String, Object> resp =
+          unauthController.executeControlPlaneAction(attackers[i % attackers.length], action, null);
+      int expectedStatus = i < 4 ? 403 : 429;
+      check(Boolean.FALSE.equals(resp.get("ok")), "flood #" + i + " must be rejected");
+      check(
+          Integer.valueOf(expectedStatus).equals(resp.get("statusCode")),
+          "unprivileged flood #" + i + " expected " + expectedStatus);
+    }
+    check(unauthController.unauthorizedAttemptCount() == 5L, "1 seed + 4 unauth unknown denials");
+    check(unauthController.stormInterceptCount() == 256L, "256 storm intercepts expected");
+    assertForensicEntriesPreserved(unauthController, 7, 1);
+
+    var gmController = new L022GmWeatherPreviewController(fixedClock(BASE_EPOCH_MS), 4);
+    seedForensicEntries(gmController, gm, player);
+    for (int i = 0; i < 260; i++) {
+      Map<String, Object> resp =
+          gmController.executeControlPlaneAction(gm, "gm_unknown_" + i, Map.of());
+      int expectedStatus = i < 4 ? 400 : 429;
+      check(Boolean.FALSE.equals(resp.get("ok")), "GM unknown flood #" + i + " must fail");
+      check(
+          Integer.valueOf(expectedStatus).equals(resp.get("statusCode")),
+          "GM unknown flood #" + i + " expected " + expectedStatus);
+    }
+    check(gmController.unauthorizedAttemptCount() == 1L, "only seeded denial counted for GM flood");
+    check(gmController.stormInterceptCount() == 256L, "GM unknown flood storm intercepts == 256");
+    assertForensicEntriesPreserved(gmController, 7, 1);
+  }
+
+  private static void seedForensicEntries(
+      L022GmWeatherPreviewController controller,
+      L022CallerPrincipal gm,
+      L022CallerPrincipal player) {
+    L022CommandResult seedSet =
+        controller.setPreview(
+            gm,
+            TownWeatherClockService.Weather.STORM,
+            L022CelestialEvent.BLOOD_MOON,
+            60,
+            "forensic_seed",
+            BASE_EPOCH_MS - 2_000L);
+    check(seedSet.allowed() && seedSet.statusCode() == 200, "forensic SET_PREVIEW seed must pass");
+    L022CommandResult seedDenied =
+        controller.clearPreview(player, "forensic_denied_seed", BASE_EPOCH_MS - 1_000L);
+    check(!seedDenied.allowed() && seedDenied.statusCode() == 403, "forensic DENIED_403 seed");
+  }
+
+  private static void assertForensicEntriesPreserved(
+      L022GmWeatherPreviewController controller, int expectedSize, int expectedStormAudits) {
+    List<L022AuditChain.AuditEntry> entries = controller.auditChain().snapshotEntries();
+    check(entries.size() == expectedSize, "audit chain size must stay bounded at " + expectedSize);
+    long setPreviewCount = entries.stream().filter(e -> "SET_PREVIEW".equals(e.action())).count();
+    long denied403Count = entries.stream().filter(e -> "DENIED_403".equals(e.outcome())).count();
+    long storm429Count =
+        entries.stream().filter(e -> "INTERCEPTED_STORM_429".equals(e.outcome())).count();
+    check(setPreviewCount >= 1L, "historical SET_PREVIEW forensic entry must be preserved");
+    check(denied403Count >= 1L, "historical DENIED_403 forensic entry must be preserved");
+    check(storm429Count == expectedStormAudits, "only one INTERCEPTED_STORM_429 per burst window");
+    check(controller.auditChain().verifyChain(), "audit chain must remain valid after 260 flood");
   }
 
   private static void checkClampedSnapshot(Map<String, Object> snapshot) {
