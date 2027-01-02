@@ -156,7 +156,7 @@ final class StagePracticeHandlers {
           hasInventory
               ? "SELECT 1 FROM p12_dice_reforge_state r "
                   + "JOIN character_inventory inv ON inv.character_id = r.character_id AND inv.id = r.instance_id "
-                  + "WHERE r.character_id = ? AND r.event_option_id = ? LIMIT 1"
+                  + "WHERE r.character_id = ? AND r.event_option_id = ? AND inv.equipped = 1 LIMIT 1"
               : "SELECT 1 FROM p12_dice_reforge_state r "
                   + "WHERE r.character_id = ? AND r.event_option_id = ? LIMIT 1";
       try (PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -244,11 +244,16 @@ final class StagePracticeHandlers {
       return;
     }
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
-    if (body.length == 0 || (clientSession.channel() != null && body.length == NATIVE_TRAILER_BYTES)) {
+    byte[] businessBody = stripPracticeStatusTrailer(body, clientSession);
+    if (businessBody.length == 0) {
+      if (!StagePracticeControl.clearPracticeStatus(room, stateDao.database(), clientSession)) {
+        overrides.put("zenith.suppressUnresolvedReply", true);
+        return;
+      }
       overrides.put("Statuses", ContainerPayload.mapOf(List.of()));
       return;
     }
-    Map<String, Double> validated = parseValidatedPracticeStatuses(body);
+    Map<String, Double> validated = parseValidatedPracticeStatuses(businessBody);
     if (validated == null || validated.isEmpty()
         || !StagePracticeControl.applyPracticeStatus(room, stateDao.database(), clientSession, validated)) {
       overrides.put("zenith.suppressUnresolvedReply", true);
@@ -263,25 +268,41 @@ final class StagePracticeHandlers {
     overrides.put("Statuses", ContainerPayload.mapOf(entries));
   }
 
-  private static Map<String, Double> parseValidatedPracticeStatuses(byte[] body) {
-    if (body.length < 8) {
+  private static byte[] stripPracticeStatusTrailer(byte[] body, Session clientSession) {
+    if (body.length == 0) {
+      return body;
+    }
+    if (clientSession.channel() != null) {
+      if (body.length == NATIVE_TRAILER_BYTES) {
+        return new byte[0];
+      }
+      int trimmedLen = body.length - NATIVE_TRAILER_BYTES;
+      if (trimmedLen >= 8 && (trimmedLen - 8) % 12 == 0) {
+        return Arrays.copyOf(body, trimmedLen);
+      }
+    }
+    return body;
+  }
+
+  private static Map<String, Double> parseValidatedPracticeStatuses(byte[] businessBody) {
+    if (businessBody.length < 8) {
       return null;
     }
-    int fieldTag = readU16(body, 0);
-    int typeTag = readU16(body, 2);
+    int fieldTag = readU16(businessBody, 0);
+    int typeTag = readU16(businessBody, 2);
     if ((fieldTag != STATUSES_FIELD_TAG && fieldTag != StatusBundleCodec.STATUS_BUNDLE_FIELD)
         || typeTag != P12BinaryWireCodec.MAP_TYPE_TAG) {
       return null;
     }
-    int count = P12WireDecoders.readIntAt(body, 4);
-    if (count <= 0 || count > MAX_PRACTICE_STATUS_ENTRIES || 8 + count * 12 > body.length) {
+    int count = P12WireDecoders.readIntAt(businessBody, 4);
+    if (count <= 0 || count > MAX_PRACTICE_STATUS_ENTRIES || 8L + (long) count * 12L != businessBody.length) {
       return null;
     }
     LinkedHashMap<String, Double> validated = new LinkedHashMap<>(count);
     for (int i = 0; i < count; i++) {
       int pos = 8 + i * 12;
-      int statusHash = P12WireDecoders.readIntAt(body, pos);
-      double value = Double.longBitsToDouble(readLongAt(body, pos + 4));
+      int statusHash = P12WireDecoders.readIntAt(businessBody, pos);
+      double value = Double.longBitsToDouble(readLongAt(businessBody, pos + 4));
       StatusRule rule = PRACTICE_STATUS_WHITELIST.get(statusHash);
       if (rule == null || !Double.isFinite(value) || value < rule.min() || value > rule.max()) {
         return null;
