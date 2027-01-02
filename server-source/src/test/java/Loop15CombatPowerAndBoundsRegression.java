@@ -13,12 +13,14 @@ import java.sql.Statement;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.TreeMap;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.StageCombatPowerCalculator;
+import org.jfzr.protocol.TownCombatPowerSync;
 
 public final class Loop15CombatPowerAndBoundsRegression {
   private Loop15CombatPowerAndBoundsRegression() {}
@@ -27,6 +29,9 @@ public final class Loop15CombatPowerAndBoundsRegression {
     Path tempDir = Files.createTempDirectory("loop15-cp-bounds-");
     try {
       testAuthoritativeCombatPowerContract(tempDir);
+      testLongUpperBoundRejection(tempDir);
+      testNonPositiveSettingsFallbackContract(tempDir);
+      testBlankBaseStatusIdFallbackContract(tempDir);
       testStatusItemProjectionPanelAttackPowerGuards(tempDir);
       testInventoryStatusSourceNonFiniteXmlFilter();
       System.out.println("ALL PASS: Loop15CombatPowerAndBoundsRegression");
@@ -76,6 +81,161 @@ public final class Loop15CombatPowerAndBoundsRegression {
           "missing required setting key must reject calculateAuthoritative");
     }
     System.out.println("PASS: StageCombatPowerCalculator authoritative contract");
+  }
+
+  private static void testLongUpperBoundRejection(Path tempDir) throws Exception {
+    Method calcValidated =
+        TownCombatPowerSync.class.getDeclaredMethod(
+            "calculateValidatedPower", Database.class, String.class, int.class, Map.class);
+    calcValidated.setAccessible(true);
+
+    try (Database db = new Database(tempDir.resolve("long-bound.db").toString())) {
+      seedFullCombatPowerTables(db);
+      var calc = new StageCombatPowerCalculator(db);
+
+      float maxSafeFloat = Math.nextDown((float) Long.MAX_VALUE);
+      Map<String, Double> maxSafeStats = directAttackPowerStats((double) maxSafeFloat);
+      OptionalLong maxSafeResult =
+          (OptionalLong) calcValidated.invoke(null, db, "WARRIOR", 70, maxSafeStats);
+      check(
+          maxSafeResult.isPresent() && maxSafeResult.getAsLong() == 9223371487098961920L,
+          "Math.nextDown((float) Long.MAX_VALUE) must return exact OptionalLong[9223371487098961920], got "
+              + maxSafeResult);
+
+      float saturatedBoundaryFloat = (float) Long.MAX_VALUE;
+      Map<String, Double> boundaryStats = directAttackPowerStats((double) saturatedBoundaryFloat);
+      OptionalLong boundaryResult =
+          (OptionalLong) calcValidated.invoke(null, db, "WARRIOR", 70, boundaryStats);
+      check(
+          boundaryResult.isEmpty(),
+          "(float) Long.MAX_VALUE must be rejected with OptionalLong.empty(), got " + boundaryResult);
+
+      Map<String, Double> hugeUnclampedStats =
+          Map.of(
+              "AttackPower", 999_999_999.0,
+              "Strength", 999_999.0,
+              "AttackSpeed", 1000.0,
+              "CriticalRating", 999_999.0,
+              "CriticalBonusRate", 100.0,
+              "CriticalDamageRate", 100.0,
+              "CriticalDamageRatePlusToMonster", 100.0,
+              "DamagePlusRate", 100.0);
+      var hugeBreakdown = calc.calculateBreakdown("WARRIOR", 70, hugeUnclampedStats);
+      check(
+          !hugeBreakdown.clamped()
+              && Float.isFinite(hugeBreakdown.totalCombatPower())
+              && hugeBreakdown.totalCombatPower() > saturatedBoundaryFloat,
+          "huge panel must stay finite and unclamped above Long.MAX_VALUE, got " + hugeBreakdown);
+      OptionalLong hugeResult =
+          (OptionalLong) calcValidated.invoke(null, db, "WARRIOR", 70, hugeUnclampedStats);
+      check(
+          hugeResult.isEmpty(),
+          "clamped=false combat power above Long.MAX_VALUE must return OptionalLong.empty(), got "
+              + hugeResult);
+    }
+    System.out.println("PASS: TownCombatPowerSync Long.MAX_VALUE upper-bound rejection");
+  }
+
+  private static void testNonPositiveSettingsFallbackContract(Path tempDir) throws Exception {
+    Map<String, Double> stats = sampleStats();
+    Object[][] cases = {
+      {"percent", 0.0},
+      {"percent", -10.0},
+      {"primary_step", 0.0},
+      {"primary_step", -5.0}
+    };
+    for (int i = 0; i < cases.length; i++) {
+      String key = (String) cases[i][0];
+      double badValue = (Double) cases[i][1];
+      try (Database db = new Database(tempDir.resolve("bad-setting-" + i + ".db").toString())) {
+        seedFullCombatPowerTables(db);
+        exec(
+            db,
+            "UPDATE stage_combat_power_setting SET value="
+                + badValue
+                + " WHERE key='"
+                + key
+                + "'");
+        var calc = new StageCombatPowerCalculator(db);
+        var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+        check(
+            breakdown.usedFallback(),
+            key + "=" + badValue + " must report usedFallback=true");
+        expectIllegalState(
+            () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
+            "invalid_positive_setting_keys:" + key,
+            key + "=" + badValue + " must reject calculateAuthoritative");
+        float degraded = calc.calculate("WARRIOR", 70, stats);
+        check(
+            Float.isFinite(degraded) && Math.abs(degraded - 31860.0F) < 0.01F,
+            key + "=" + badValue + " non-authoritative calculate must use default 31860.0, got "
+                + degraded);
+      }
+    }
+
+    try (Database mixedDb = new Database(tempDir.resolve("bad-setting-mixed.db").toString())) {
+      seedFullCombatPowerTables(mixedDb);
+      exec(mixedDb, "UPDATE stage_combat_power_setting SET value=0.0 WHERE key='percent'");
+      exec(mixedDb, "UPDATE stage_combat_power_setting SET value=-5.0 WHERE key='primary_step'");
+      exec(mixedDb, "DELETE FROM stage_combat_power_setting WHERE key='attack_factor'");
+      var calc = new StageCombatPowerCalculator(mixedDb);
+      var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+      check(breakdown.usedFallback(), "mixed corrupted settings must report usedFallback=true");
+      expectIllegalState(
+          () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
+          "invalid_positive_setting_keys:percent,primary_step;missing_setting_keys:attack_factor",
+          "mixed invalid positive and missing keys must include both diagnostic tokens");
+      float degraded = calc.calculate("WARRIOR", 70, stats);
+      check(
+          Float.isFinite(degraded) && Math.abs(degraded - 31860.0F) < 0.01F,
+          "mixed corrupted settings non-authoritative calculate must stay finite 31860.0, got "
+              + degraded);
+    }
+    System.out.println("PASS: StageCombatPowerCalculator non-positive setting fallback marking");
+  }
+
+  private static void testBlankBaseStatusIdFallbackContract(Path tempDir) throws Exception {
+    Map<String, Double> stats = sampleStats();
+    String[] sqlUpdates = {
+      "UPDATE ClassInfo SET BaseStatusId=NULL WHERE Id='WARRIOR'",
+      "UPDATE ClassInfo SET BaseStatusId='' WHERE Id='WARRIOR'",
+      "UPDATE ClassInfo SET BaseStatusId='   ' WHERE Id='WARRIOR'"
+    };
+    for (int i = 0; i < sqlUpdates.length; i++) {
+      try (Database db = new Database(tempDir.resolve("blank-base-status-" + i + ".db").toString())) {
+        seedFullCombatPowerTables(db);
+        exec(db, sqlUpdates[i]);
+        var calc = new StageCombatPowerCalculator(db);
+        var breakdown = calc.calculateBreakdown("WARRIOR", 70, stats);
+        check(
+            breakdown.usedFallback(),
+            "blank BaseStatusId case " + i + " must report usedFallback=true");
+        expectIllegalState(
+            () -> calc.calculateAuthoritative("WARRIOR", 70, stats),
+            "blank_base_status_id:WARRIOR",
+            "blank BaseStatusId case " + i + " must reject calculateAuthoritative");
+        float degraded = calc.calculate("WARRIOR", 70, stats);
+        check(
+            Float.isFinite(degraded) && degraded > 0.0F && degraded < 31860.0F,
+            "blank BaseStatusId case "
+                + i
+                + " non-authoritative calculate must degrade cleanly, got "
+                + degraded);
+      }
+    }
+    System.out.println("PASS: StageCombatPowerCalculator blank BaseStatusId fallback marking");
+  }
+
+  private static Map<String, Double> directAttackPowerStats(double attackPower) {
+    return Map.of(
+        "AttackPower", attackPower,
+        "Strength", 0.0,
+        "AttackSpeed", 1.0,
+        "CriticalRating", 2200.0,
+        "CriticalBonusRate", 0.0,
+        "CriticalDamageRate", 1.0,
+        "CriticalDamageRatePlusToMonster", 0.0,
+        "DamagePlusRate", 0.0);
   }
 
   private static void testStatusItemProjectionPanelAttackPowerGuards(Path tempDir)

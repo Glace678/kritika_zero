@@ -31,6 +31,8 @@ public final class StageCombatPowerCalculator {
   private static final double FALLBACK_CRIT_MIN_RATING = 1000.0;
   private static final double FALLBACK_CRIT_MAX_RATING = 3000.0;
 
+  private static final Set<String> POSITIVE_REQUIRED_SETTINGS = Set.of("percent", "primary_step");
+
   private static final Map<String, Double> NATIVE_DEFAULTS =
       Map.of(
           "percent", 100.0,
@@ -185,6 +187,7 @@ public final class StageCombatPowerCalculator {
       return LookupValue.fallback(settings, "missing_table:stage_combat_power_setting");
     }
     Set<String> matchedRequiredKeys = new HashSet<>();
+    Set<String> invalidPositiveKeys = new TreeSet<>();
     try (Statement statement = connection.createStatement();
         ResultSet rows =
             statement.executeQuery("SELECT key,value FROM stage_combat_power_setting")) {
@@ -194,19 +197,36 @@ public final class StageCombatPowerCalculator {
         if (key == null || rows.wasNull() || !Double.isFinite(value)) {
           continue;
         }
+        if (POSITIVE_REQUIRED_SETTINGS.contains(key) && value <= 0.0) {
+          invalidPositiveKeys.add(key);
+          continue;
+        }
         settings.put(key, value);
         if (NATIVE_DEFAULTS.containsKey(key)) {
           matchedRequiredKeys.add(key);
         }
       }
     }
-    if (matchedRequiredKeys.size() < NATIVE_DEFAULTS.size()) {
-      Set<String> missingKeys = new TreeSet<>(NATIVE_DEFAULTS.keySet());
-      missingKeys.removeAll(matchedRequiredKeys);
+    Set<String> missingKeys = new TreeSet<>(NATIVE_DEFAULTS.keySet());
+    missingKeys.removeAll(matchedRequiredKeys);
+    missingKeys.removeAll(invalidPositiveKeys);
+    if (!invalidPositiveKeys.isEmpty() || !missingKeys.isEmpty()) {
       return LookupValue.fallback(
-          settings, "missing_setting_keys:" + String.join(",", missingKeys));
+          settings, buildSettingsFallbackReason(invalidPositiveKeys, missingKeys));
     }
     return LookupValue.exact(settings);
+  }
+
+  private static String buildSettingsFallbackReason(
+      Set<String> invalidPositiveKeys, Set<String> missingKeys) {
+    List<String> parts = new ArrayList<>(2);
+    if (!invalidPositiveKeys.isEmpty()) {
+      parts.add("invalid_positive_setting_keys:" + String.join(",", invalidPositiveKeys));
+    }
+    if (!missingKeys.isEmpty()) {
+      parts.add("missing_setting_keys:" + String.join(",", missingKeys));
+    }
+    return String.join(";", parts);
   }
 
   private static LookupValue<String> loadPrimaryStatusId(Connection connection, String classId)
@@ -226,7 +246,10 @@ public final class StageCombatPowerCalculator {
           return LookupValue.fallback("", "missing_class_info:" + classId);
         }
         String baseStatusId = currentRows.getString(1);
-        return LookupValue.exact(baseStatusId == null ? "" : baseStatusId);
+        if (baseStatusId == null || baseStatusId.isBlank()) {
+          return LookupValue.fallback("", "blank_base_status_id:" + classId);
+        }
+        return LookupValue.exact(baseStatusId);
       }
     }
   }

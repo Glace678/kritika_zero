@@ -27,6 +27,7 @@ import org.slf4j.LoggerFactory;
 
 public final class TownCombatPowerSync {
   private static final Logger log = LoggerFactory.getLogger(TownCombatPowerSync.class);
+  private static final double MAX_EXCLUSIVE_LONG_BOUND = (double) Long.MAX_VALUE;
 
   private TownCombatPowerSync() {}
 
@@ -108,7 +109,7 @@ public final class TownCombatPowerSync {
       Database database, String classCode, int level, Map<String, Double> stats) {
     float amount =
         new StageCombatPowerCalculator(database).calculateAuthoritative(classCode, level, stats);
-    if (!Float.isFinite(amount) || amount < 0.0F) {
+    if (!Float.isFinite(amount) || amount < 0.0F || (double) amount >= MAX_EXCLUSIVE_LONG_BOUND) {
       return OptionalLong.empty();
     }
     return OptionalLong.of((long) amount);
