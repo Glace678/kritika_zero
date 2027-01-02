@@ -238,8 +238,12 @@ final class P12TownQuizSlotService {
       return null;
     }
     String expected = catalog.answers().get(session.quizId());
-    if (expected == null || !expected.equalsIgnoreCase(request.answer())) {
-      throw new BusinessRejectionException("Wrong quiz answer for quizId=" + session.quizId());
+    if (expected == null) {
+      throw new BusinessRejectionException("Missing quiz answer for quizId=" + session.quizId());
+    }
+    if (!expected.equalsIgnoreCase(request.answer())) {
+      failQuizSession(conn, characterId, session.quizId(), now);
+      return null;
     }
     RewardEntry reward = resolveQuizReward(catalog, session);
     if (reward == null) {
@@ -465,6 +469,20 @@ final class P12TownQuizSlotService {
       stmt.setInt(2, characterId);
       stmt.setString(3, quizId);
       stmt.executeUpdate();
+    }
+  }
+
+  private static void failQuizSession(Connection conn, int characterId, String quizId, long now) throws SQLException {
+    String sql =
+        "UPDATE p12_quiz_session SET status = 'FAILED', updated_at = ? "
+            + "WHERE character_id = ? AND status = 'OPEN' AND quiz_id = ?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, now);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, quizId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Concurrent quiz session failure");
+      }
     }
   }
 
