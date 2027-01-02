@@ -349,11 +349,32 @@ public final class MailService {
       int gold, long dia, long quartz, String senderName, String mailKind, EscrowedItemSpec item)
       throws SQLException {
     ensureSchema(connection);
+    Long existing = receipt(connection, owner, sourceKey);
+    return deliverChecked(connection, owner, sourceKey, title, content, gold, dia, quartz,
+        senderName, mailKind, item, existing);
+  }
+
+  /** A retry of the same generated system reward uses its *original* attachment identity. */
+  public static long deliverGeneratedSystemItem(
+      Connection connection, long owner, String sourceKey, String title, String content,
+      String itemId, long rowId, String grade, double durability, int count, int tab) throws SQLException {
+    ensureSchema(connection);
+    Long existing = receipt(connection, owner, sourceKey);
+    long uid = existing == null ? TradeModels.allocateSplitUid(connection)
+        : MailRows.generatedRewardUid(connection, existing);
+    var item = new EscrowedItemSpec(uid, uid, itemId, rowId, grade, durability, count, 0, null, tab, 0);
+    return deliverChecked(connection, owner, sourceKey, title, content, 0, 0L, 0L,
+        null, "SYSTEM", item, existing);
+  }
+
+  private static long deliverChecked(
+      Connection connection, long owner, String sourceKey, String title, String content,
+      int gold, long dia, long quartz, String senderName, String mailKind, EscrowedItemSpec item,
+      Long existing) throws SQLException {
     String safeSender = senderName == null || senderName.isBlank() ? DEFAULT_SENDER : senderName;
     String safeKind = mailKind == null || mailKind.isBlank() ? "SYSTEM" : mailKind;
     String itemId = item == null ? "" : item.itemId();
     int count = item == null ? 0 : item.stackCount();
-    Long existing = receipt(connection, owner, sourceKey);
     if (existing != null) {
       MailRows.requireEscrowDelivery(connection, owner, existing, title, content,
           gold, dia, quartz, safeSender, safeKind, item);

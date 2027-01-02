@@ -134,7 +134,7 @@ public final class InventorySerialAllocator {
   public static boolean isUidOccupied(
       Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
       throws SQLException {
-    if (existsByPair(connection, "character_inventory", INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)
+    if (inventoryOccupied(connection, serialHi, serialLo)
         || existsByPair(connection, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)
         || existsInMerchantSale(connection, serialHi, serialLo, excludeMerchantSaleId)) {
       return true;
@@ -146,12 +146,59 @@ public final class InventorySerialAllocator {
         || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
   }
 
+  private enum InventoryLayout { ABSENT, SINGLE_SERIAL, SPLIT_SERIAL }
+
+  private static InventoryLayout inventoryLayout(Connection connection) throws SQLException {
+    String sql = """
+        SELECT count(*), max(name COLLATE NOCASE = 'item_serial_hi')
+        FROM pragma_table_info('character_inventory')
+        WHERE EXISTS (SELECT 1 FROM sqlite_schema
+                      WHERE type='table' AND name COLLATE NOCASE='character_inventory')
+        """;
+    try (var query = connection.createStatement(); var row = query.executeQuery(sql)) {
+      row.next();
+      if (row.getInt(1) == 0) {
+        return InventoryLayout.ABSENT;
+      }
+      return row.getBoolean(2) ? InventoryLayout.SPLIT_SERIAL : InventoryLayout.SINGLE_SERIAL;
+    }
+  }
+
+  private static boolean inventoryOccupied(Connection connection, long high, long low) throws SQLException {
+    return switch (inventoryLayout(connection)) {
+      case ABSENT -> false;
+      case SINGLE_SERIAL -> {
+        String sql = "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE item_serial=?)";
+        try (var query = connection.prepareStatement(sql)) {
+          query.setLong(1, (high << 32) | (low & MAX_LOW_SERIAL));
+          try (var row = query.executeQuery()) {
+            yield row.next() && row.getInt(1) != 0;
+          }
+        }
+      }
+      case SPLIT_SERIAL -> pairOccupied(connection, INVENTORY_UID_EXISTS_SQL, high, low);
+    };
+  }
+
+  private static long inventoryMaximum(Connection connection) throws SQLException {
+    return switch (inventoryLayout(connection)) {
+      case ABSENT -> 0L;
+      case SINGLE_SERIAL -> queryMax(connection, "SELECT COALESCE(MAX(item_serial),0) FROM character_inventory");
+      case SPLIT_SERIAL -> queryMax(connection, MAX_INVENTORY);
+    };
+  }
+
   private static boolean existsByPair(
       Connection connection, String table, String sql, long serialHi, long serialLo)
       throws SQLException {
     if (!StockIdentity.table(connection, table)) {
       return false;
     }
+    return pairOccupied(connection, sql, serialHi, serialLo);
+  }
+
+  private static boolean pairOccupied(Connection connection, String sql, long serialHi, long serialLo)
+      throws SQLException {
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, serialHi);
       statement.setLong(2, serialLo);
@@ -206,8 +253,7 @@ public final class InventorySerialAllocator {
   }
 
   private static long computeLiveNext(Connection connection) throws SQLException {
-    long maxExisting = 0L;
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "character_inventory", MAX_INVENTORY));
+    long maxExisting = inventoryMaximum(connection);
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "p14_salvage_recovery", MAX_SALVAGE));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "economy_auction_escrow", MAX_AUCTION));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "mail_attachments", MAX_MAIL_ATTACHMENTS));

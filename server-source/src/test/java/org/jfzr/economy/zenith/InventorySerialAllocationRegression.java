@@ -45,7 +45,28 @@ public final class InventorySerialAllocationRegression {
     checks += scenarioDTownShopBusinessRejectionPacket();
     checks += scenarioECrossTableEscrowAndSalvageScan();
     checks += scenarioFSalvageOccupiedAndMerchantSaleFloor();
+    checks += legacySingleWordInventory();
     System.out.printf("PASS InventorySerialAllocationRegression checks=%d%n", checks);
+  }
+
+  private static int legacySingleWordInventory() throws Exception {
+    try (Connection db = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
+        var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY, item_serial INTEGER NOT NULL)");
+      sql.execute("INSERT INTO character_inventory VALUES(1,6002),(2,11999)");
+      require(InventorySerialAllocator.peekNextLowSerial(db) == 12000L, "low-only stock IDs set the floor");
+      require(InventorySerialAllocator.isUidOccupied(db, 0, 6002L), "existing low word is occupied");
+      require(!InventorySerialAllocator.isUidOccupied(db, 1, 6002L), "high word is a distinct ID");
+      try (var tx = new WriteTxn(db)) {
+        require(InventorySerialAllocator.allocateUniqueLowSerial(db) == 12000L, "reserved low ID");
+      }
+      try (var tx = new WriteTxn(db)) {
+        require(InventorySerialAllocator.allocateUniqueLowSerial(db) == 12000L, "uncommitted ID rolled back");
+        tx.commit();
+      }
+      require(InventorySerialAllocator.peekNextLowSerial(db) == 12001L, "committed ID stays reserved");
+      return 6;
+    }
   }
 
   private static int scenarioAWholeStackEscrowCollision() throws Exception {

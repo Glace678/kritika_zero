@@ -20,7 +20,6 @@ import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.util.InventoryTabIndex;
 import org.jfzr.util.SlotKey;
 
@@ -120,13 +119,9 @@ final class HomesteadInventoryBridge {
     int part = 0;
     while (remaining > 0) {
       int chunk = Math.min(remaining, maxStack);
-      long uid = TradeModels.allocateSplitUid(connection);
-      EscrowedItemSpec spec =
-          new EscrowedItemSpec(
-              uid, uid, itemId, meta.rowId(), grade, meta.durability(), chunk, 0, null, meta.tab(), 0);
       String key = part == 0 ? mailSourceKey : mailSourceKey + ":" + part;
-      MailService.deliverEscrowedItem(
-          connection, owner, key, title, content, 0, 0L, 0L, null, "SYSTEM", spec);
+      MailService.deliverGeneratedSystemItem(connection, owner, key, title, content,
+          itemId, meta.rowId(), grade, meta.durability(), chunk, meta.tab());
       remaining -= chunk;
       part++;
     }

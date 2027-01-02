@@ -69,11 +69,6 @@ final class Phase9WirePetGarden {
   }
 
   private static List<String> listAvailablePets(Connection connection, long owner) throws SQLException {
-    String one = pickAvailablePet(connection, owner);
-    return one == null || one.isBlank() ? List.of() : List.of(one);
-  }
-
-  private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
     StringBuilder sql =
         new StringBuilder(
             "SELECT c.collection_id FROM p4_account_collection c"
@@ -109,13 +104,13 @@ final class Phase9WirePetGarden {
       try (var rows = statement.executeQuery()) {
         while (rows.next()) {
           String petId = rows.getString(1);
-          if (petId != null && !petId.isEmpty()) {
+          if (petId != null && !petId.isBlank()) {
             pets.add(petId);
           }
         }
       }
     }
-    return pets.isEmpty() ? null : pets.getFirst();
+    return pets;
   }
 
   private static PetCandidate selectPetForArea(

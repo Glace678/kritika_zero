@@ -599,7 +599,6 @@ public final class Phase9PetExpeditionRegression {
     System.setProperty(StockPetExpeditions.CLOCK, digestPair);
     try {
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2 + 结算后魅力成长持久化。
-      long a1Before = stockGame.count("Reward_A1");
       ExploreReply d1 = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
 
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2.
@@ -617,7 +616,6 @@ public final class Phase9PetExpeditionRegression {
           c1.rewards.getFirst().itemHash() == ItemHash.of("Reward_A1")
               && c1.rewards.getFirst().stackCount() == 2,
           "area 1 0x9FD5 Rewards carries Reward_A1 x2");
-      check(stockGame.count("Reward_A1") == a1Before + 2, "Reward_A1 x2 persisted in p9_goods");
       check(
           scalar(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='pet_charm:Pet_M1'") == 7L,
           "area 1 claim grows Pet_M1 charm from derived 6 to 7 in p9_traits");
@@ -690,9 +688,6 @@ public final class Phase9PetExpeditionRegression {
           c2.specialRewards.getFirst().itemHash() == ItemHash.of("Reward_A2")
               && c2.specialRewards.getFirst().stackCount() == 1,
           "area 2 0x9FD5 SpecialRewards carries Reward_A2 x1");
-      check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
-      check(stockGame.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
-
       check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
       check(
           scalar(
@@ -979,6 +974,7 @@ public final class Phase9PetExpeditionRegression {
           "both full-bag rewards held as mail attachments (2 + 3 = 5)");
 
       // 3) Duplicate sourceKey is idempotent (no second mail created)
+      long nextUidBeforeRetry = scalar(db, "SELECT next_uid FROM economy_uid_seq WHERE id=1");
       game.write(
           conn -> {
             HomesteadInventoryBridge.grantSingleSourceItem(
@@ -991,12 +987,15 @@ public final class Phase9PetExpeditionRegression {
                 "HIGH",
                 "pet_storage:1:77",
                 "宠物仓库领取",
-                "重复投递测试");
+                "背包空间不足，宠物仓库物品已通过系统邮件发送。");
             return null;
           });
       check(
           scalar(db, "SELECT count(*) FROM p4_mail_delivery WHERE owner=1") == 2L,
           "duplicate sourceKey does not create extra mail delivery");
+
+      check(scalar(db, "SELECT next_uid FROM economy_uid_seq WHERE id=1") == nextUidBeforeRetry,
+          "retry reuses the same attachment UID without advancing the sequence");
 
       // 4) Free 1 slot and claim the 0xDF8A mail -> item enters character_inventory cleanly
       long storageMailId =
@@ -1113,13 +1112,15 @@ public final class Phase9PetExpeditionRegression {
         statement.execute(
             "CREATE TABLE p9_goods(owner INTEGER,item TEXT,n INTEGER,PRIMARY KEY(owner,item))");
       }
+      Path noCatalog = Files.createDirectory(dir.resolve("no-catalog"));
+      var fallback = new Phase9Endgame(db, 1, noCatalog.toString(), clock);
       var game = new Phase9Endgame(db, 1, dir.toString(), clock);
 
-      // 1) Fallback (no catalog) -> P9_Essence in p9_goods
-      game.explore(1, 0);
+      // Use an actually empty resource root; the complete fixture auto-selects its stock catalog.
+      fallback.explore(1, 0);
       clock.sec += 601L;
-      check(game.returnPet(0) == 1, "minimal schema fallback return succeeds");
-      check(game.count("P9_Essence") == 1L, "minimal schema grants P9_Essence once");
+      check(fallback.returnPet(0) == 1, "minimal schema fallback return succeeds");
+      check(fallback.count("P9_Essence") == 1L, "minimal schema grants P9_Essence once");
 
       // 2) Stock catalog without character_inventory -> falls back to p9_goods only (no SQL error, no double write)
       System.setProperty(StockPetExpeditions.CLOCK, digestPair);

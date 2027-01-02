@@ -341,6 +341,14 @@ final class MailRows {
     }
   }
 
+  static long generatedRewardUid(Connection connection, long mailId) throws SQLException {
+    var saved = loadAttachments(connection, mailId, false);
+    if (saved.size() != 1 || saved.getFirst().itemUid() != saved.getFirst().originUid()) {
+      throw new SQLException("System reward receipt has no unique generated attachment");
+    }
+    return saved.getFirst().itemUid();
+  }
+
   static List<EscrowedItemSpec> loadHeldAttachments(Connection conn, long mailId)
       throws SQLException {
     return loadAttachments(conn, mailId, true);
