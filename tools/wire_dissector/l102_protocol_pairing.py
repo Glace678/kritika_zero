@@ -168,6 +168,7 @@ class PairingRule:
     system: str
     c2s_name: str
     is_stateful_ack: bool = False
+    note: str = ""
 
 
 def _deterministic_s2c_candidates(msg_name: str) -> list[str]:
@@ -248,26 +249,60 @@ class PairingTable:
     def _load_layer3(catalog: OpcodeCatalog, rules: dict[int, PairingRule], ack_ops: set[int]) -> None:
         for entry in catalog.iter_direction("C2S"):
             existing = rules.get(entry.opcode)
-            if existing is not None and (existing.s2c_opcodes or existing.route_mode == "one_way"):
+            has_rule = existing is not None and bool(existing.s2c_opcodes or existing.route_mode == "one_way")
+            if has_rule and len(entry.aliases) <= 1:
                 continue
-            derived = PairingTable._derive_for_entry(catalog, entry, entry.opcode in ack_ops)
+            base = existing if has_rule else None
+            derived = PairingTable._derive_for_entry(catalog, entry, entry.opcode in ack_ops, existing=base)
             if derived is not None:
                 rules[entry.opcode] = derived
 
     @staticmethod
+    def _derive_alias_s2c(catalog: OpcodeCatalog, system: str, msg_name: str) -> int | None:
+        for candidate in _deterministic_s2c_candidates(msg_name):
+            hits = catalog.lookup_s2c_by_name(system, candidate)
+            if hits:
+                return hits[0].opcode
+        return None
+
+    @staticmethod
     def _derive_for_entry(
-        catalog: OpcodeCatalog, entry: OpcodeEntry, is_stateful_ack: bool,
+        catalog: OpcodeCatalog,
+        entry: OpcodeEntry,
+        is_stateful_ack: bool,
+        existing: PairingRule | None = None,
     ) -> PairingRule | None:
+        skip_key = (existing.system, existing.c2s_name) if existing is not None else None
+        s2c_ops: list[int] = list(existing.s2c_opcodes) if existing is not None else []
+        merged_sources: list[str] = []
+        first_meta: tuple[str, str] | None = None
         for alias in entry.aliases:
             system, msg_name = split_protocol_name(alias)
-            for candidate in _deterministic_s2c_candidates(msg_name):
-                hits = catalog.lookup_s2c_by_name(system, candidate)
-                if hits:
-                    return PairingRule(
-                        entry.opcode, (hits[0].opcode,), 3, "derived", system, msg_name,
-                        is_stateful_ack=is_stateful_ack,
-                    )
-        return None
+            if skip_key is not None and (system, msg_name) == skip_key:
+                continue
+            s2c_op = PairingTable._derive_alias_s2c(catalog, system, msg_name)
+            if s2c_op is None:
+                continue
+            if first_meta is None:
+                first_meta = (system, msg_name)
+            if s2c_op not in s2c_ops:
+                s2c_ops.append(s2c_op)
+                merged_sources.append(f"{system}::{msg_name}->0x{s2c_op:04X}")
+        if not merged_sources:
+            return None
+        merge_tag = f"l3_alias_merge:{','.join(merged_sources)}"
+        if existing is not None:
+            note = f"{existing.note}; {merge_tag}" if existing.note else merge_tag
+            return PairingRule(
+                existing.c2s_opcode, tuple(s2c_ops), existing.layer, existing.route_mode,
+                existing.system, existing.c2s_name, existing.is_stateful_ack, note,
+            )
+        assert first_meta is not None
+        note = merge_tag if len(merged_sources) > 1 else ""
+        return PairingRule(
+            entry.opcode, tuple(s2c_ops), 3, "derived", first_meta[0], first_meta[1],
+            is_stateful_ack=is_stateful_ack, note=note,
+        )
 
     def rule_for_c2s(self, c2s_opcode: int) -> PairingRule | None:
         return self._rules.get(c2s_opcode)

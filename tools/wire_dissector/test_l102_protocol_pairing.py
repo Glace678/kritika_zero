@@ -152,7 +152,50 @@ class TestProtocolPairing(unittest.TestCase):
             for s2c_op in rule.s2c_opcodes:
                 s2c_entry = self.catalog.lookup(s2c_op, "S2C")
                 self.assertIsNotNone(s2c_entry)
-                self.assertIn(rule.system, s2c_entry.systems)
+                self.assertTrue(any(sys_name in entry.systems for sys_name in s2c_entry.systems))
+
+    def test_same_direction_c2s_collision_aliases_aggregated_and_paired(self) -> None:
+        expected_rules = {
+            0x4498: (3, "derived", (0xD47C, 0x004F)),
+            0xD41F: (1, "reply", (0x0AC2, 0x814D)),
+            0xC843: (1, "reply", (0x27C7, 0x6768)),
+            0x06D8: (1, "reply", (0xDB73, 0x77F3)),
+        }
+        for c2s_op, (exp_layer, exp_mode, exp_s2c_ops) in expected_rules.items():
+            rule = self.table.rule_for_c2s(c2s_op)
+            self.assertIsNotNone(rule)
+            self.assertEqual(rule.layer, exp_layer)
+            self.assertEqual(rule.route_mode, exp_mode)
+            for s2c_op in exp_s2c_ops:
+                self.assertIn(s2c_op, rule.s2c_opcodes)
+            self.assertTrue(rule.note.startswith("l3_alias_merge:"))
+
+        pairer = SessionFifoPairer(self.catalog, self.table)
+        e2e_cases = [
+            ("col-1", 0x4498, 0x004F, 1000, 1037),
+            ("col-2", 0x4498, 0xD47C, 1100, 1125),
+            ("col-3", 0xD41F, 0x814D, 1200, 1242),
+            ("col-4", 0xD41F, 0x0AC2, 1300, 1318),
+            ("col-5", 0xC843, 0x6768, 1400, 1451),
+            ("col-6", 0x06D8, 0x77F3, 1500, 1529),
+        ]
+        for sid, c2s_op, s2c_op, t_req, t_rsp in e2e_cases:
+            pairer.process_frame(sid, 1, t_req, c2s_op, "C2S")
+            reply = pairer.process_frame(sid, 2, t_rsp, s2c_op, "S2C")
+            self.assertEqual(reply.paired_c2s_opcode, c2s_op)
+            self.assertEqual(reply.paired_c2s_seq, 1)
+            self.assertEqual(reply.rtt_ms, t_rsp - t_req)
+            self.assertNotEqual(reply.route_mode, "server_push")
+            self.assertEqual(pairer.pending_count(sid), 0)
+
+        # 并发同碰撞码双业务请求：各自 S2C 回复精确消费且不重复消费
+        pairer.process_frame("col-concurrent", 1, 2000, 0x4498, "C2S")
+        pairer.process_frame("col-concurrent", 2, 2010, 0x4498, "C2S")
+        r1 = pairer.process_frame("col-concurrent", 3, 2030, 0x004F, "S2C")
+        r2 = pairer.process_frame("col-concurrent", 4, 2055, 0xD47C, "S2C")
+        self.assertEqual((r1.paired_c2s_seq, r1.paired_c2s_opcode, r1.rtt_ms), (1, 0x4498, 30))
+        self.assertEqual((r2.paired_c2s_seq, r2.paired_c2s_opcode, r2.rtt_ms), (2, 0x4498, 45))
+        self.assertEqual(pairer.pending_count("col-concurrent"), 0)
 
     def test_shared_s2c_fifo_disambiguation_all_three_groups(self) -> None:
         pairer = SessionFifoPairer(self.catalog, self.table)
