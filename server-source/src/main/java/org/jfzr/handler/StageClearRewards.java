@@ -13,8 +13,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.data.dao.CharacterDao;
@@ -23,6 +26,7 @@ import org.jfzr.data.dao.StageLicenseClear;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.economy.zenith.StageGoldJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.expansion.l016.L016SharedRunKeyResolver;
 import org.jfzr.feature.DailyMissionSync;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
@@ -31,9 +35,12 @@ import org.jfzr.feature.P12WaveRouter;
 
 import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.StageLicenseSync;
+import org.jfzr.party.PartyDungeonSync;
+import org.jfzr.party.PartyModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
@@ -448,36 +455,124 @@ final class StageClearRewards {
           stageId,
           failure.getMessage());
     }
+    dispatchPartyMentorMilestoneHook(game, session, character, stageId, runId, stateDao);
+  }
+
+  private static void dispatchPartyMentorMilestoneHook(
+      GameHandler game,
+      Session session,
+      CharacterDao.Character character,
+      String stageId,
+      String runId,
+      P12WaveStateDao stateDao) {
     if (!Boolean.parseBoolean(System.getProperty("jfzr.ranking.mentorHookWrite", "true"))
         || game.partyService == null
+        || stageId == null
+        || stageId.isBlank()
         || runId == null
         || runId.isBlank()) {
       return;
     }
-    Set<Integer> partyMemberIds = game.partyService.memberIdsOf((int) character.id());
-    if (partyMemberIds.size() < 2) {
+    int actorId = (int) character.id();
+    PartyModels.PartySnapshot party = game.partyService.getMyPartyInfo(actorId);
+    if (party == null) {
       return;
     }
-    List<Long> members = new ArrayList<>(partyMemberIds.size());
-    for (Integer id : partyMemberIds) {
-      if (id != null && id > 0) {
-        members.add((long) id);
-      }
-    }
-    if (members.size() < 2) {
+    PartyDungeonSync sync = game.partyService.dungeonSync();
+    if (sync == null) {
       return;
     }
-    String clearKey = "stage-clear:" + stageId + ":" + runId;
+    PartyDungeonSync.RunSnapshot runSnap = sync.snapshot(party.partySerial());
+    if (runSnap == null
+        || runSnap.completed()
+        || runSnap.runId() == null
+        || runSnap.runId().isBlank()
+        || !matchesPartyRunStage(sync, runSnap, stageId)) {
+      return;
+    }
+    Map<Integer, Long> disconnected = sync.disconnectedMembers(party.partySerial());
+    List<Long> eligibleMembers =
+        collectEligiblePartyClearMembers(game, session, actorId, stageId, runSnap, disconnected);
+    if (eligibleMembers.size() < 2) {
+      return;
+    }
+    String sharedRunKey = L016SharedRunKeyResolver.partyRunKey(party.partySerial(), runSnap.runId());
+    String clearKey = "stage-clear:" + sharedRunKey + ":" + stageId;
     try {
-      P12SocialService.onPartyStageCleared(stateDao, members, 10, clearKey);
+      P12SocialService.onPartyStageCleared(stateDao, eligibleMembers, 10, clearKey);
     } catch (RuntimeException failure) {
       log.warn(
           "[Game] Stage-clear mentor milestone hook failed char={} clearKey={}: {}",
           character.id(),
           clearKey,
           failure.getMessage());
-
     }
+  }
+
+  private static boolean matchesPartyRunStage(
+      PartyDungeonSync sync, PartyDungeonSync.RunSnapshot runSnap, String stageId) {
+    String runStageId = runSnap.stageId();
+    if (runStageId == null || runStageId.isBlank()) {
+      return true;
+    }
+    if (stageId.equals(runStageId)) {
+      return true;
+    }
+    PartyDungeonSync.MazeRunSnapshot mazeSnap = sync.getMazeRunSnapshot(runSnap.partySerial());
+    return mazeSnap != null && stageId.equals(mazeSnap.branchStageId());
+  }
+
+  private static List<Long> collectEligiblePartyClearMembers(
+      GameHandler game,
+      Session actorSession,
+      int actorId,
+      String stageId,
+      PartyDungeonSync.RunSnapshot runSnap,
+      Map<Integer, Long> disconnected) {
+    Map<Integer, PartyDungeonSync.MemberVitals> vitals = runSnap.memberVitals();
+    if (actorId <= 0 || vitals == null || vitals.size() < 2) {
+      return List.of();
+    }
+    Map<Integer, Long> disconnectedMap = disconnected == null ? Map.of() : disconnected;
+    Set<Integer> runMemberIds = vitals.keySet();
+    if (!runMemberIds.contains(actorId) || disconnectedMap.containsKey(actorId)) {
+      return List.of();
+    }
+    Map<Integer, Session> liveByCharId = indexActiveGameSessions(game, actorSession, actorId);
+    LinkedHashSet<Long> eligible = new LinkedHashSet<>();
+    for (Integer memberId : runMemberIds) {
+      if (memberId == null || memberId <= 0 || disconnectedMap.containsKey(memberId)) {
+        continue;
+      }
+      if (isEligiblePartyMemberSession(liveByCharId.get(memberId), stageId)) {
+        eligible.add((long) memberId);
+      }
+    }
+    return new ArrayList<>(eligible);
+  }
+
+  private static Map<Integer, Session> indexActiveGameSessions(
+      GameHandler game, Session actorSession, int actorId) {
+    Map<Integer, Session> liveByCharId = new HashMap<>();
+    if (game.ctx.sessions() != null) {
+      for (Session peer : game.ctx.sessions().byStage(Stage.GAME)) {
+        if (peer != null && peer.characterId() > 0 && peer.isLive() && !peer.isRevoked()) {
+          liveByCharId.putIfAbsent(peer.characterId(), peer);
+        }
+      }
+    }
+    if (actorSession != null && actorSession.isLive() && !actorSession.isRevoked()) {
+      liveByCharId.putIfAbsent(actorId, actorSession);
+    }
+    return liveByCharId;
+  }
+
+  private static boolean isEligiblePartyMemberSession(Session peer, String stageId) {
+    if (peer == null || !peer.isLive() || peer.isRevoked() || peer.villageEntry()) {
+      return false;
+    }
+    String peerRunId = peer.dungeonRunId();
+    return stageId.equals(peer.currentStage()) && peerRunId != null && !peerRunId.isBlank();
   }
 
   private static boolean tableExists(Connection conn, String tableName) throws SQLException {

@@ -59,6 +59,7 @@ public final class StageClearRewardsRegression {
     verifyGoldCapBoundary();
     verifyJournalFailureRollback();
     verifyConcurrentClearSubmissions();
+    verifyPartyMentorSharedDedupAndGating();
     System.out.println("PASS: credit, duplicate, XP rollback, missing receipt, failed license retry,"
         + " unified ledger, 32-bit gold cap, journal rollback, concurrency and monotonic clear time; each award once");
   }
@@ -1345,6 +1346,264 @@ public final class StageClearRewardsRegression {
         }
         return dbSec;
       }
+    }
+  }
+
+  private static void verifyPartyMentorSharedDedupAndGating() throws Exception {
+    var root = java.nio.file.Files.createTempDirectory("stage-clear-party-mentor-");
+    var resources = root.resolve("res");
+    var dbPath = root.resolve("fixture.sqlite");
+    java.nio.file.Files.createDirectories(resources);
+    var chMentor = new io.netty.channel.embedded.EmbeddedChannel();
+    var chApp1 = new io.netty.channel.embedded.EmbeddedChannel();
+    var chApp2 = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    org.jfzr.data.Database db = null;
+    try {
+      db = new org.jfzr.data.Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+      seedPartyMentorDb(db);
+      var config = new org.jfzr.config.ServerConfig(
+          "127.0.0.1", 23333, 23332, 23331,
+          dbPath.toString(), resources.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+          "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+          false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+          org.jfzr.balance.SoloBalance.VANILLA);
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, org.jfzr.data.Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var handler = new GameHandler(ctx);
+      String stageId = "PartyMentorStage01";
+
+      var sMentor = createPartyTestSession(ctx, chMentor, "pm-mentor", 101L, "MentorLead", stageId);
+      var sApp1 = createPartyTestSession(ctx, chApp1, "pm-app1", 102L, "ApprenticeOne", stageId);
+      var sApp2 = createPartyTestSession(ctx, chApp2, "pm-app2", 103L, "ApprenticeTwo", stageId);
+
+      // 组成 2 人队伍（师父 101 + 徒弟 102）
+      var created = handler.partyService.createParty(
+          sMentor, "MentorTeam", "Ep01Village01", 201, stageId, 1, 4, "", true);
+      if (created.status() != org.jfzr.party.PartyModels.Status.OK) {
+        throw new AssertionError("创建 2 人测试队伍失败: " + created.status());
+      }
+      var joined1 = handler.partyService.requestJoinParty(sApp1, "MentorLead", "");
+      if (joined1.status() != org.jfzr.party.PartyModels.Status.OK) {
+        throw new AssertionError("徒弟 1 加入队伍失败: " + joined1.status());
+      }
+      var party2 = handler.partyService.getMyPartyInfo(101);
+      if (party2 == null || party2.members().size() != 2) {
+        throw new AssertionError("2 人测试队伍快照异常");
+      }
+
+      // 场景 2：已组队但未启动活跃 PartyDungeonSync 实例时单刷提交 0x3BBF -> 必须不加点（0）
+      submitPartyClear(handler, sMentor, chMentor, "solo-no-sync-101", 9101);
+      assertMentorBindingState(db, 101L, 102L, 0L, 0L);
+
+      // 场景 1a：2 人正常组队开本，各自持有不同个人 dungeonRunId 依次提交 0x3BBF -> 共享 clearKey 仅加 +10 且仅 1 条日志
+      var sync = handler.partyService.dungeonSync();
+      var run1 = sync.beginRun(party2, stageId, "SectorBoss", 1, 0);
+      if (run1 == null || run1.runId() == null || run1.runId().isBlank()) {
+        throw new AssertionError("启动第 1 局组队副本失败");
+      }
+      submitPartyClear(handler, sMentor, chMentor, "solo-run1-mentor", 9102);
+      submitPartyClear(handler, sApp1, chApp1, "solo-run1-app1", 9103);
+      assertMentorBindingState(db, 101L, 102L, 10L, 1L);
+      String expectedKey1 = "stage-clear:"
+          + org.jfzr.expansion.l016.L016SharedRunKeyResolver.partyRunKey(party2.partySerial(), run1.runId())
+          + ":" + stageId;
+      String actualKey1 = queryString(
+          db,
+          "SELECT clear_key FROM p12_mentor_milestone_log WHERE binding_id="
+              + "(SELECT id FROM p12_mentor_binding WHERE mentor_id=101 AND apprentice_id=102)");
+      if (!expectedKey1.equals(actualKey1)) {
+        throw new AssertionError("共享去重键不匹配: expected=" + expectedKey1 + " actual=" + actualKey1);
+      }
+
+      // 场景 4：旧局结束后启动新一局组队副本（新 runId）再次合法通关 -> 正常累计至 +20
+      sync.completeRun(party2.partySerial());
+      var run2 = sync.beginRun(party2, stageId, "SectorBoss", 1, 0);
+      if (run2 == null || run1.runId().equals(run2.runId())) {
+        throw new AssertionError("第 2 局组队副本必须生成全新 runId");
+      }
+      submitPartyClear(handler, sMentor, chMentor, "solo-run2-mentor", 9104);
+      submitPartyClear(handler, sApp1, chApp1, "solo-run2-app1", 9105);
+      assertMentorBindingState(db, 101L, 102L, 20L, 2L);
+
+      // 场景 3：存在活跃 PartyDungeonSync 实例，但队友滞留主城 / 处于异关 / 位于 disconnectedMembers -> 增量均为 0
+      sync.completeRun(party2.partySerial());
+      var run3 = sync.beginRun(party2, stageId, "SectorBoss", 1, 0);
+      if (run3 == null) {
+        throw new AssertionError("启动第 3 局组队副本失败");
+      }
+      // 3a. 队友滞留主城（villageEntry == true）
+      sApp1.villageEntry(true);
+      submitPartyClear(handler, sMentor, chMentor, "solo-run3-village", 9106);
+      assertMentorBindingState(db, 101L, 102L, 20L, 2L);
+
+      // 3b. 队友处于其他关卡
+      sApp1.villageEntry(false);
+      sApp1.currentStage("OtherStage99");
+      submitPartyClear(handler, sMentor, chMentor, "solo-run3-other-stage", 9107);
+      assertMentorBindingState(db, 101L, 102L, 20L, 2L);
+
+      // 3c. 队友处于 disconnectedMembers（真实断线会先从 SessionManager 移除连接再触发 partyService.onDisconnect）
+      sApp1.currentStage(stageId);
+      ctx.sessions().remove(sApp1);
+      handler.partyService.onDisconnect(sApp1);
+      if (!sync.disconnectedMembers(party2.partySerial()).containsKey(102)) {
+        throw new AssertionError("断线队友 102 必须登记在 PartyDungeonSync.disconnectedMembers");
+      }
+      submitPartyClear(handler, sMentor, chMentor, "solo-run3-disconnected", 9108);
+      assertMentorBindingState(db, 101L, 102L, 20L, 2L);
+
+      // 场景 1b：3 人正常组队（师父 101 + 徒弟 102 + 徒弟 103）依次提交 0x3BBF -> 每对师徒各仅增加 +10（非 +30）
+      ctx.sessions().add(sApp1);
+      ctx.sessions().claimAccountOwnership(sApp1);
+      handler.partyService.tryRejoinActiveRun(sApp1);
+      sync.completeRun(party2.partySerial());
+      var joined2 = handler.partyService.requestJoinParty(sApp2, "MentorLead", "");
+      if (joined2.status() != org.jfzr.party.PartyModels.Status.OK) {
+        throw new AssertionError("徒弟 2 加入队伍失败: " + joined2.status());
+      }
+      var party3 = handler.partyService.getMyPartyInfo(101);
+      if (party3 == null || party3.members().size() != 3) {
+        throw new AssertionError("3 人测试队伍快照异常");
+      }
+      sApp1.villageEntry(false);
+      sApp1.currentStage(stageId);
+      sApp2.villageEntry(false);
+      sApp2.currentStage(stageId);
+      var run4 = sync.beginRun(party3, stageId, "SectorBoss", 1, 0);
+      if (run4 == null) {
+        throw new AssertionError("启动 3 人组队副本失败");
+      }
+      submitPartyClear(handler, sMentor, chMentor, "solo-run4-mentor", 9109);
+      submitPartyClear(handler, sApp1, chApp1, "solo-run4-app1", 9110);
+      submitPartyClear(handler, sApp2, chApp2, "solo-run4-app2", 9111);
+      assertMentorBindingState(db, 101L, 102L, 30L, 3L);
+      assertMentorBindingState(db, 101L, 103L, 10L, 1L);
+    } finally {
+      chMentor.finishAndReleaseAll();
+      chApp1.finishAndReleaseAll();
+      chApp2.finishAndReleaseAll();
+      if (db != null) {
+        org.jfzr.feature.P12WaveRouter.shutdownBatchEngine(db);
+      }
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+      try (var walk = java.nio.file.Files.walk(root)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
+  }
+
+  private static void seedPartyMentorDb(org.jfzr.data.Database db) throws Exception {
+    db.applySchema();
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      org.jfzr.feature.P12FriendMentorService.ensureMentorSchema(conn);
+      sql.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      for (String col : java.util.List.of(
+          "revive_stone INTEGER NOT NULL DEFAULT 0",
+          "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+          "revive_daily_date TEXT",
+          "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0",
+          "daily_time TEXT")) {
+        sql.execute("ALTER TABLE game_character ADD COLUMN " + col);
+      }
+      sql.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, ClearExp INTEGER, ClearGold INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER, Id TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_stage_clear(character_id INTEGER, run_id TEXT, stage_id TEXT,"
+          + " difficulty TEXT, next_difficulty TEXT, PRIMARY KEY(character_id, run_id))");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT,"
+          + " oid INTEGER UNIQUE, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+      sql.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1)");
+      sql.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'PartyMentorStage01','STAGE',0,15)");
+      sql.execute("INSERT OR IGNORE INTO Sector VALUES(1,'StageInfo','1',0,'SectorBoss')");
+      sql.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES"
+          + "(101,'MentorLead','x',0,0),(102,'ApprenticeOne','x',0,0),(103,'ApprenticeTwo','x',0,0)");
+      sql.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES"
+          + "(101,101,0,'MentorLead',1,60,0,100),"
+          + "(102,102,0,'ApprenticeOne',1,20,0,100),"
+          + "(103,103,0,'ApprenticeTwo',1,20,0,100)");
+      sql.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village) VALUES"
+          + "(101,1,'Ep01Village01'),(102,1,'Ep01Village01'),(103,1,'Ep01Village01')");
+      sql.execute("INSERT INTO p12_mentor_binding(mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) VALUES"
+          + "(101,102,'ACTIVE',0,0,1000),(101,103,'ACTIVE',0,0,1000)");
+    }
+  }
+
+  private static org.jfzr.session.Session createPartyTestSession(
+      org.jfzr.game.GameContext ctx,
+      io.netty.channel.embedded.EmbeddedChannel channel,
+      String sessionId,
+      long charId,
+      String name,
+      String stageId) {
+    var session = new org.jfzr.session.Session(sessionId, channel, org.jfzr.session.Stage.GAME);
+    session.account(name);
+    session.accountId(charId);
+    var role = ctx.characters().findById(charId);
+    if (role == null) {
+      throw new AssertionError("测试角色缺失: " + charId);
+    }
+    session.selectCharacter(role);
+    session.playerSerial(3000 + (int) charId);
+    session.villageEntry(false);
+    session.currentStage(stageId);
+    session.dungeonDifficulty(1);
+    session.dungeonRunId("init-run-" + charId);
+    session.identityFrameSent(true);
+    session.villageASent(true);
+    ctx.sessions().add(session);
+    ctx.sessions().claimAccountOwnership(session);
+    return session;
+  }
+
+  private static void submitPartyClear(
+      GameHandler handler,
+      org.jfzr.session.Session session,
+      io.netty.channel.embedded.EmbeddedChannel channel,
+      String personalRunId,
+      int bossSerial) throws Exception {
+    prepareClearedBossRun(session, personalRunId, bossSerial);
+    session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 5_000L);
+    StageClearRewards.handle(
+        handler,
+        session,
+        new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, buildClearBody(5.0F, bossSerial)));
+    drainStageClearAck(channel);
+  }
+
+  private static void assertMentorBindingState(
+      org.jfzr.data.Database db,
+      long mentorId,
+      long apprenticeId,
+      long expectedPoints,
+      long expectedLogRows) throws Exception {
+    long points = queryScalar(
+        db,
+        "SELECT milestone_points FROM p12_mentor_binding WHERE mentor_id="
+            + mentorId + " AND apprentice_id=" + apprenticeId);
+    long rows = queryScalar(
+        db,
+        "SELECT COUNT(*) FROM p12_mentor_milestone_log WHERE binding_id="
+            + "(SELECT id FROM p12_mentor_binding WHERE mentor_id="
+            + mentorId + " AND apprentice_id=" + apprenticeId + ")");
+    if (points != expectedPoints || rows != expectedLogRows) {
+      throw new AssertionError(
+          "师徒里程碑状态不符 mentor=" + mentorId + " apprentice=" + apprenticeId
+              + " expected(points=" + expectedPoints + ", rows=" + expectedLogRows + ")"
+              + " actual(points=" + points + ", rows=" + rows + ")");
     }
   }
 
