@@ -315,12 +315,17 @@ public final class SceneTransitionGate {
 
   private void syncFingerprintLocked(SessionState state, Session session) {
     SceneFingerprint current = SceneFingerprint.capture(session);
-    if (!current.equals(state.lastFingerprint)) {
-      state.epoch = nextEpoch();
-      state.lastFingerprint = current;
-      if (!state.transitioning && !current.gateOpen() && state.phase == ScenePhase.LOADING) {
-        state.phase = inferPhase(current);
-      }
+    if (current.equals(state.lastFingerprint)) {
+      return;
+    }
+    state.epoch = nextEpoch();
+    state.lastFingerprint = current;
+    if (state.transitioning) {
+      return;
+    }
+    ScenePhase inferred = inferPhase(current);
+    if (inferred == ScenePhase.LOADING || !isCompatiblePhase(inferred, state.phase)) {
+      state.phase = inferred;
     }
   }
 
@@ -330,13 +335,25 @@ public final class SceneTransitionGate {
 
   private static ScenePhase resolveCommittedPhase(
       ScenePhase explicit, ScenePhase target, SceneFingerprint current) {
-    if (explicit != null) {
-      return explicit;
+    ScenePhase inferred = inferPhase(current);
+    if (inferred == ScenePhase.LOADING) {
+      return ScenePhase.LOADING;
     }
-    if (target != null && target != ScenePhase.LOADING) {
-      return target;
+    ScenePhase requested = explicit != null ? explicit : target;
+    return isCompatiblePhase(inferred, requested) ? requested : inferred;
+  }
+
+  private static boolean isCompatiblePhase(ScenePhase inferred, ScenePhase requested) {
+    if (requested == null) {
+      return false;
     }
-    return inferPhase(current);
+    if (requested == inferred) {
+      return true;
+    }
+    if (inferred == ScenePhase.DUNGEON && requested == ScenePhase.SETTLEMENT) {
+      return true;
+    }
+    return inferred == ScenePhase.VILLAGE && requested == ScenePhase.RETURN_VILLAGE;
   }
 
   private static ScenePhase inferPhase(SceneFingerprint fp) {

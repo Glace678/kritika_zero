@@ -36,6 +36,7 @@ public final class L047SceneEpochTransitionTest {
   private static final int OP_ECONOMY_SHOP_2878 = 0x2878;
   private static final int OP_ECONOMY_SHOP_BE87 = 0xBE87;
   private static final int OP_ECONOMY_ENHANCE = 0xE61E;
+  private static final int OP_COMBAT_65D5 = 0x65D5;
 
   private static int checks;
 
@@ -424,12 +425,144 @@ public final class L047SceneEpochTransitionTest {
     check(leakGate.trackedSessionCount() == withExplicit - 1, "clearSession immediately evicts entry");
   }
 
+  private static void testAbortedTransitionConvergesToFingerprint() {
+    SceneTransitionGate gate = new SceneTransitionGate();
+
+    // Case 2a: DUNGEON session aborts return-to-village transition -> must converge to DUNGEON.
+    Session dungeonSession = new Session("s-abort-dungeon", null, Stage.GAME);
+    dungeonSession.account("tester2a");
+    dungeonSession.characterId(6001);
+    dungeonSession.villageEntry(false);
+    dungeonSession.currentStage("Stage_06_01");
+    dungeonSession.dungeonRunId("run-6001");
+    dungeonSession.playerSerial(6101);
+
+    gate.beginTransition(dungeonSession, ScenePhase.RETURN_VILLAGE);
+    SceneEpochToken abortedToVillage = gate.commitTransition(dungeonSession, ScenePhase.VILLAGE);
+    check(abortedToVillage.phase() == ScenePhase.DUNGEON, "aborted dungeon->village converges to DUNGEON");
+    check(!abortedToVillage.transitioning(), "aborted dungeon commit clears transitioning");
+    TransitionDecision smuggledShop =
+        gate.validateInFlight(
+            dungeonSession,
+            abortedToVillage.epoch(),
+            ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE));
+    check(
+        !smuggledShop.allowed() && smuggledShop.reason() == DenyReason.PHASE_MISMATCH,
+        "dungeon session rejects 0x2878 shop with PHASE_MISMATCH after aborted return");
+
+    gate.beginTransition(dungeonSession, ScenePhase.RETURN_VILLAGE);
+    SceneEpochToken abortedTargetOnly = gate.commitTransition(dungeonSession);
+    check(abortedTargetOnly.phase() == ScenePhase.DUNGEON, "targetPhase RETURN_VILLAGE rejected for DUNGEON");
+
+    // Case 2b: PRE_AUTH session commits VILLAGE -> must converge to LOGIN.
+    Session preAuthSession = new Session("s-abort-preauth", null, Stage.GAME);
+    gate.beginTransition(preAuthSession, ScenePhase.VILLAGE);
+    SceneEpochToken forgedVillage = gate.commitTransition(preAuthSession, ScenePhase.VILLAGE);
+    check(forgedVillage.phase() == ScenePhase.LOGIN, "pre-auth commit VILLAGE converges to LOGIN");
+    TransitionDecision preAuthShop =
+        gate.validateInFlight(
+            preAuthSession,
+            forgedVillage.epoch(),
+            ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, false, ScenePhase.VILLAGE));
+    check(
+        !preAuthShop.allowed() && preAuthShop.reason() == DenyReason.PHASE_MISMATCH,
+        "pre-auth session rejects 0x2878 shop with PHASE_MISMATCH");
+
+    // Case 2c: VILLAGE session aborts enter-dungeon transition -> must converge to VILLAGE.
+    Session townSession = new Session("s-abort-town", null, Stage.GAME);
+    townSession.account("tester2c");
+    townSession.characterId(6002);
+    townSession.villageEntry(true);
+    townSession.currentStage("Village_01");
+    townSession.playerSerial(6102);
+
+    gate.beginTransition(townSession, ScenePhase.DUNGEON);
+    SceneEpochToken abortedToDungeon = gate.commitTransition(townSession, ScenePhase.DUNGEON);
+    check(abortedToDungeon.phase() == ScenePhase.VILLAGE, "aborted village->dungeon converges to VILLAGE");
+    TransitionDecision smuggledCombat =
+        gate.validateInFlight(
+            townSession,
+            abortedToDungeon.epoch(),
+            ScenePolicy.forOpcode(OP_COMBAT_65D5, true, ScenePhase.DUNGEON));
+    check(
+        !smuggledCombat.allowed() && smuggledCombat.reason() == DenyReason.PHASE_MISMATCH,
+        "town session rejects 0x65D5 combat with PHASE_MISMATCH after aborted enter-dungeon");
+  }
+
+  private static void testLoadingGateAndSubphaseCompatibility() {
+    SceneTransitionGate gate = new SceneTransitionGate();
+
+    // 1) Commit while LoadingGate is still open must stay LOADING and reject business packets.
+    Session loadingSession = new Session("s-gate-open-commit", null, Stage.GAME);
+    loadingSession.account("tester-gate");
+    loadingSession.characterId(7001);
+    loadingSession.villageEntry(true);
+    loadingSession.currentStage("Village_01");
+    loadingSession.playerSerial(7101);
+
+    loadingSession.gate().open("still-loading");
+    gate.beginTransition(loadingSession, ScenePhase.VILLAGE);
+    SceneEpochToken stillLoading = gate.commitTransition(loadingSession, ScenePhase.VILLAGE);
+    check(stillLoading.phase() == ScenePhase.LOADING, "commit with open LoadingGate forces LOADING");
+    check(stillLoading.transitioning(), "commit with open LoadingGate keeps transitioning=true");
+    TransitionDecision blocked =
+        gate.validateInFlight(
+            loadingSession,
+            stillLoading.epoch(),
+            ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE));
+    check(
+        !blocked.allowed() && blocked.reason() == DenyReason.TRANSITION_IN_PROGRESS,
+        "open LoadingGate blocks business packet even after commitTransition");
+
+    loadingSession.gate().discard("loading-finished");
+    SceneEpochToken afterClose = gate.snapshotToken(loadingSession);
+    check(afterClose.phase() == ScenePhase.VILLAGE, "closing LoadingGate converges phase to VILLAGE");
+    check(!afterClose.transitioning(), "closing LoadingGate clears transitioning");
+
+    // 2) Valid subphases (DUNGEON->SETTLEMENT, VILLAGE->RETURN_VILLAGE) and implicit drift convergence.
+    Session subphaseSession = new Session("s-subphase", null, Stage.GAME);
+    subphaseSession.account("tester-sub");
+    subphaseSession.characterId(7002);
+    subphaseSession.villageEntry(false);
+    subphaseSession.currentStage("Stage_07_01");
+    subphaseSession.dungeonRunId("run-7002");
+    subphaseSession.playerSerial(7102);
+
+    SceneEpochToken settlement = gate.commitTransition(subphaseSession, ScenePhase.SETTLEMENT);
+    check(settlement.phase() == ScenePhase.SETTLEMENT, "DUNGEON allows SETTLEMENT subphase");
+    SceneEpochToken wrongReturn = gate.commitTransition(subphaseSession, ScenePhase.RETURN_VILLAGE);
+    check(wrongReturn.phase() == ScenePhase.DUNGEON, "DUNGEON rejects RETURN_VILLAGE and converges");
+
+    // Re-enter SETTLEMENT, then implicitly switch fingerprint to VILLAGE without commitTransition.
+    gate.commitTransition(subphaseSession, ScenePhase.SETTLEMENT);
+    subphaseSession.villageEntry(true);
+    subphaseSession.currentStage("Village_01");
+    subphaseSession.dungeonRunId(null);
+    SceneEpochToken driftedToVillage = gate.snapshotToken(subphaseSession);
+    check(
+        driftedToVillage.phase() == ScenePhase.VILLAGE,
+        "implicit fingerprint drift from SETTLEMENT to VILLAGE converges phase");
+
+    SceneEpochToken returnVillage = gate.commitTransition(subphaseSession, ScenePhase.RETURN_VILLAGE);
+    check(returnVillage.phase() == ScenePhase.RETURN_VILLAGE, "VILLAGE allows RETURN_VILLAGE subphase");
+    SceneEpochToken wrongSettlement = gate.commitTransition(subphaseSession, ScenePhase.SETTLEMENT);
+    check(wrongSettlement.phase() == ScenePhase.VILLAGE, "VILLAGE rejects SETTLEMENT and converges");
+
+    // Opening LoadingGate on an idle session must sync phase to LOADING.
+    subphaseSession.gate().open("implicit-load");
+    SceneEpochToken implicitLoading = gate.snapshotToken(subphaseSession);
+    check(implicitLoading.phase() == ScenePhase.LOADING, "implicit LoadingGate open syncs phase to LOADING");
+    subphaseSession.gate().discard("test cleanup");
+  }
+
   public static void main(String[] args) throws Exception {
     testSixStageMonotonicLifecycle();
     testLoadingWindowSmugglingAndVanillaAllowlist();
     testPassiveFingerprintDriftAndCharacterSwitch();
     testFailClosedAndSceneOwnershipIntegration();
     testConcurrentTransitionsAndLeakSafety();
+    testAbortedTransitionConvergesToFingerprint();
+    testLoadingGateAndSubphaseCompatibility();
     System.out.println("L047SceneEpochTransitionTest PASSED checks=" + checks);
   }
 }
