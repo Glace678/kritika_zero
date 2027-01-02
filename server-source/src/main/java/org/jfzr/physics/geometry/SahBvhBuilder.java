@@ -190,12 +190,9 @@ final class SahBvhBuilder {
             return;
         }
         double parentArea = node.bounds.area();
-        if (parentArea == 0) {
-            return;
-        }
         double areaScale = areaScaleFor(node.bounds, parentArea, count);
         double effectiveParentArea = effectiveArea(node.bounds, areaScale);
-        Split split = bestSplit(node, areaScale, effectiveParentArea);
+        Split split = effectiveParentArea > 0 ? bestSplit(node, areaScale, effectiveParentArea) : null;
         SplitChoice choice = resolveSplit(node, count, split, areaScale, effectiveParentArea);
         if (choice == null) {
             return;
@@ -292,7 +289,7 @@ final class SahBvhBuilder {
     }
 
     private static double areaScaleFor(Bounds3 bounds, double parentArea, int count) {
-        if (Double.isFinite(parentArea) && Double.isFinite(count * parentArea)) {
+        if (parentArea > 0 && Double.isFinite(parentArea) && Double.isFinite(count * parentArea)) {
             return 0.0;
         }
         return bounds.maxHalfExtent();
