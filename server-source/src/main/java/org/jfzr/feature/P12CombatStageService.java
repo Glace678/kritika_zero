@@ -217,13 +217,18 @@ public final class P12CombatStageService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_ROLL_DICE) {
-      StageLobbyStateStore.handleRollDice(stateDao, characterId, packet, overrides);
+      StageLobbyStateStore.handleRollDice(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_TEMP_RESPONSE) {
+      Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+      if (decoded == null) {
+        overrides.put("zenith.suppressUnresolvedReply", true);
+        return;
+      }
       int tick =
-          packet.bodyLength() >= 4
-              ? (int) new PacketReader(packet.body()).u32()
+          decoded.bodyLength() >= 4
+              ? (int) new PacketReader(decoded.body()).u32()
               : (int) (System.currentTimeMillis() & 0x7FFFFFFFL);
       overrides.put("TickCount", tick);
       return;
@@ -258,11 +263,12 @@ public final class P12CombatStageService {
       overrides.put("Result", 1);
       return;
     }
-    if (packet.bodyLength() < 1) {
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (decoded == null || decoded.bodyLength() < 1) {
       overrides.put("Result", 1);
       return;
     }
-    boolean enabled = (packet.body()[0] & 0xFF) != 0;
+    boolean enabled = (decoded.body()[0] & 0xFF) != 0;
     String key = opcode == OP_SET_SKILL_INFINITE ? "skill_infinite_mode" : "ignore_cooldown";
     if (opcode == OP_SET_SKILL_INFINITE) {
       stateDao.putPreference(characterId, key, Boolean.toString(enabled));

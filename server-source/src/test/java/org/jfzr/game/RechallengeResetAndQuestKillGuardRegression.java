@@ -15,11 +15,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -68,7 +70,9 @@ public final class RechallengeResetAndQuestKillGuardRegression {
     try {
       seedPendingSectorState(session, false);
       dispatchInEventLoop(handler, session, channel,
-          new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]));
+          new Packet(
+              P12CombatStageService.OP_REQUEST_RECHALLENGE,
+              wrapNativeEnvelope(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0], 1)));
       drainOpcodes(channel);
       assertPendingStateCleared(session);
 
@@ -82,7 +86,9 @@ public final class RechallengeResetAndQuestKillGuardRegression {
           org.jfzr.feature.P12WaveRouter.dispatch(
               context.database(),
               session,
-              new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]),
+              new Packet(
+                  P12CombatStageService.OP_REQUEST_RECHALLENGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0], 2)),
               ignored -> {}));
       channel.runPendingTasks();
       assertPendingStateCleared(session);
@@ -203,6 +209,23 @@ public final class RechallengeResetAndQuestKillGuardRegression {
     check(!session.postEnterSent(), "postEnterSent must be false after 0xBDD4");
     check(session.dungeonRunId() == null, "dungeonRunId must be null after 0xBDD4");
     check(!session.gate().isOpen(), "LoadingGate must be discarded after 0xBDD4");
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void dispatchInEventLoop(
