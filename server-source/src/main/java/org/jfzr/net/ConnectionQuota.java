@@ -28,12 +28,13 @@ public final class ConnectionQuota {
   public static final int ENTRY_STAGE_SHARE_PERCENT = 35;
 
   private static final ConnectionQuota SHARED =
-      new ConnectionQuota(PROP_MAX_GLOBAL, DEFAULT_MAX_GLOBAL, PROP_MAX_PER_IP, DEFAULT_MAX_PER_IP);
+      new ConnectionQuota(PROP_MAX_GLOBAL, DEFAULT_MAX_GLOBAL, PROP_MAX_PER_IP, DEFAULT_MAX_PER_IP, true);
   private static final ConnectionQuota WORLD_STATUS_SHARED =
       new ConnectionQuota(PROP_WORLD_STATUS_MAX_GLOBAL, DEFAULT_WORLD_STATUS_MAX_GLOBAL,
-          PROP_WORLD_STATUS_MAX_PER_IP, DEFAULT_WORLD_STATUS_MAX_PER_IP);
+          PROP_WORLD_STATUS_MAX_PER_IP, DEFAULT_WORLD_STATUS_MAX_PER_IP, false);
 
   private final boolean dynamicLimits;
+  private final boolean enforceEntryStageCap;
   private final int fixedMaxGlobal;
   private final int fixedMaxPerIp;
   private final String maxGlobalProp;
@@ -45,12 +46,12 @@ public final class ConnectionQuota {
   private final AtomicInteger activeEntry = new AtomicInteger();
 
   public ConnectionQuota(int maxGlobal, int maxPerIp) {
-    this(false, sanitizeLimit(maxGlobal, DEFAULT_MAX_GLOBAL), sanitizeLimit(maxPerIp, DEFAULT_MAX_PER_IP), null, 0, null, 0);
+    this(false, sanitizeLimit(maxGlobal, DEFAULT_MAX_GLOBAL), sanitizeLimit(maxPerIp, DEFAULT_MAX_PER_IP), null, 0, null, 0, true);
   }
 
   private ConnectionQuota(
-      String maxGlobalProp, int defaultMaxGlobal, String maxPerIpProp, int defaultMaxPerIp) {
-    this(true, 0, 0, maxGlobalProp, defaultMaxGlobal, maxPerIpProp, defaultMaxPerIp);
+      String maxGlobalProp, int defaultMaxGlobal, String maxPerIpProp, int defaultMaxPerIp, boolean enforceEntryStageCap) {
+    this(true, 0, 0, maxGlobalProp, defaultMaxGlobal, maxPerIpProp, defaultMaxPerIp, enforceEntryStageCap);
   }
 
   private ConnectionQuota(
@@ -60,8 +61,10 @@ public final class ConnectionQuota {
       String maxGlobalProp,
       int defaultMaxGlobal,
       String maxPerIpProp,
-      int defaultMaxPerIp) {
+      int defaultMaxPerIp,
+      boolean enforceEntryStageCap) {
     this.dynamicLimits = dynamicLimits;
+    this.enforceEntryStageCap = enforceEntryStageCap;
     this.fixedMaxGlobal = sanitizeLimit(fixedMaxGlobal, DEFAULT_MAX_GLOBAL);
     this.fixedMaxPerIp = sanitizeLimit(fixedMaxPerIp, DEFAULT_MAX_PER_IP);
     this.maxGlobalProp = maxGlobalProp;
@@ -107,7 +110,7 @@ public final class ConnectionQuota {
     if (currentGlobal >= maxGlobal) {
       return rejected("global_limit", ip, currentGlobal, ipCount, maxGlobal, maxPerIp);
     }
-    if (entryStage && activeEntry.get() >= entryStageCap(maxGlobal)) {
+    if (enforceEntryStageCap && entryStage && activeEntry.get() >= entryStageCap(maxGlobal)) {
       return rejected("stage_limit", ip, currentGlobal, ipCount, maxGlobal, maxPerIp);
     }
     if (ipCount >= maxPerIp) {
@@ -162,7 +165,8 @@ public final class ConnectionQuota {
   }
 
   public int maxEntryStage() {
-    return entryStageCap(currentMaxGlobal());
+    int maxGlobal = currentMaxGlobal();
+    return enforceEntryStageCap ? entryStageCap(maxGlobal) : maxGlobal;
   }
 
   private int currentMaxGlobal() {
