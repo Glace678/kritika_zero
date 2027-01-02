@@ -37,6 +37,8 @@ public final class EnhanceService {
   private static final Set<String> ENHANCEABLE_PARTS = Set.of(
       "MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
       "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "RING", "BRACELET");
+  private static final Set<String> SPECIAL_ENHANCEABLE_PARTS = Set.of(
+      "AETHERARTIFACT", "ARTIFACT", "CATALAPIS", "TALISMAN");
   private static final int[] VANILLA_CHANCE_BPS = {
       10000, 9500, 9000, 8500, 8000, 7000, 6000, 5000, 4000, 3000,
       2000, 1500, 1000, 800, 500, 300, 300, 300, 300, 300
@@ -237,7 +239,7 @@ public final class EnhanceService {
     };
   }
 
-  private static int equipPartCode(String equipPart) {
+  public static int equipPartCode(String equipPart) {
     if (equipPart == null || equipPart.isBlank()) {
       return 0;
     }
@@ -541,32 +543,8 @@ public final class EnhanceService {
     if (!worn && tab != EQUIPMENT_TAB) {
       throw new IllegalArgumentException("Unsupported enhance target tab: " + tab);
     }
-    String target =
-        worn
-            ? " JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id"
-                + " JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC'"
-                + " WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1"
-            : " WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
-    String projection =
-        "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
-            + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
-            + (worn ? "m.slot," : "NULL,")
-            + gradeColumnExpr(connection);
-    String inventoryTabFilter =
-        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
-            ? " AND i.InventoryTab='EQUIPMENT_TAB'"
-            : "";
-    String expireFilter = expireFilter(connection, "v.");
     try (var findCharacterInventory =
-        connection.prepareStatement(
-            projection
-                + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
-                + EconomyTransaction.activeCharacterClause(connection, "ch")
-                + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
-                + target
-                + inventoryTabFilter
-                + " AND v.stack_count=1"
-                + expireFilter)) {
+        connection.prepareStatement(buildReadTargetSql(connection, worn))) {
       findCharacterInventory.setLong(1, id);
       findCharacterInventory.setInt(2, worn ? tab : EQUIPMENT_TAB);
       findCharacterInventory.setInt(3, slot);
@@ -574,30 +552,84 @@ public final class EnhanceService {
         if (!rows.next()) {
           throw new IllegalArgumentException("No eligible equipment");
         }
-
         long item = rows.getLong(1);
         int enhancement = rows.getInt(2);
         int itemLevel = rows.getInt(3);
-        String part = rows.getString(4), flag = rows.getString(5);
+        String part = rows.getString(4);
+        String flag = rows.getString(5);
         long gold = rows.getLong(6);
         String wornSlot = rows.getString(7);
         String grade = rows.getString(8);
+        String equipIdentified = rows.getString(9);
+        String optionChoice = rows.getString(10);
         if (rows.next()) {
           throw new IllegalArgumentException("Ambiguous equipment location");
         }
-
         validateEnhanceablePart(part, flag, enhancement);
+        validateIdentifiedTarget(equipIdentified, optionChoice);
         return new EnhanceTarget(item, enhancement, itemLevel, grade, gold, wornSlot, part);
       }
     }
   }
 
+  private static String buildReadTargetSql(Connection connection, boolean worn)
+      throws SQLException {
+    String target =
+        worn
+            ? " JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id"
+                + " JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC'"
+                + " WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1"
+            : " WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
+    boolean hasIdentified = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_Identified");
+    boolean hasOptionChoice =
+        TradeModels.columnExists(connection, "character_inventory", "option_choice");
+    String projection =
+        "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
+            + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
+            + (worn ? "m.slot," : "NULL,")
+            + gradeColumnExpr(connection)
+            + (hasIdentified ? ",COALESCE(i.EquipInfo_Identified,'')" : ",''")
+            + (hasOptionChoice ? ",COALESCE(v.option_choice,'')" : ",''");
+    String inventoryTabFilter =
+        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
+            ? " AND i.InventoryTab='EQUIPMENT_TAB'"
+            : "";
+    return projection
+        + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
+        + EconomyTransaction.activeCharacterClause(connection, "ch")
+        + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
+        + target
+        + inventoryTabFilter
+        + " AND v.stack_count=1"
+        + expireFilter(connection, "v.");
+  }
+
+  private static boolean isSpecialEnhanceablePart(String normalizedPart) {
+    return SPECIAL_ENHANCEABLE_PARTS.contains(normalizedPart)
+        || (normalizedPart.startsWith("PET_") && normalizedPart.length() > 4);
+  }
+
+  private static void validateIdentifiedTarget(String equipIdentified, String optionChoice) {
+    String identifiedFlag = equipIdentified == null ? "" : equipIdentified.trim();
+    boolean requiresIdentify =
+        "false".equalsIgnoreCase(identifiedFlag) || "0".equals(identifiedFlag);
+    if (requiresIdentify && (optionChoice == null || optionChoice.isBlank())) {
+      throw new IllegalArgumentException("Unidentified equipment cannot be enhanced");
+    }
+  }
+
   public static void validateEnhanceablePart(String part, String flag, int enhancement) {
+    String normPart = part == null ? "" : part.trim().toUpperCase(Locale.ROOT);
     String normalizedFlag = flag == null ? null : flag.trim();
-    if (part == null
-        || !ENHANCEABLE_PARTS.contains(part)
-        || "false".equalsIgnoreCase(normalizedFlag)
-        || "0".equals(normalizedFlag)
+    boolean standardPart = ENHANCEABLE_PARTS.contains(normPart);
+    boolean specialPart = !standardPart && isSpecialEnhanceablePart(normPart);
+    boolean explicitlyEnabled =
+        "1".equals(normalizedFlag) || "true".equalsIgnoreCase(normalizedFlag);
+    boolean explicitlyDisabled =
+        "false".equalsIgnoreCase(normalizedFlag) || "0".equals(normalizedFlag);
+    if ((!standardPart && !specialPart)
+        || explicitlyDisabled
+        || (specialPart && !explicitlyEnabled)
         || enhancement < 0
         || enhancement >= 20) {
       throw new IllegalArgumentException("Unsupported part or at cap");
