@@ -130,9 +130,10 @@ final class SkillResetSync {
   }
 
   private static void resetSpecialAttackState(GameContext ctx, Session clientSession) {
+    Phase8GameplayRouter.clearAwakeningState(clientSession.characterId());
     P12WaveStateDao stateDao =
         new P12WaveStateDao(ctx.database(), P12WaveRouter.batchEngineFor(ctx.database()));
-    SpecialAttackStateService.resetActiveSession(
+    SpecialAttackStateService.resetForSkillReset(
         stateDao, clientSession.characterId(), System.currentTimeMillis());
   }
 
