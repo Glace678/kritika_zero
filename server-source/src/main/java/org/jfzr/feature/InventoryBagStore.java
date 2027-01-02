@@ -56,12 +56,7 @@ final class InventoryBagStore {
   }
 
   private static final String BAG_ROWS =
-      "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice FROM character_inventory";
-
-  private static FeatureDb.InvRow bagRow(ResultSet row) throws java.sql.SQLException {
-    return new FeatureDb.InvRow(row.getLong(1), row.getInt(2), row.getInt(3), row.getLong(4),
-        row.getString(5), row.getInt(6), row.getInt(7) != 0, row.getString(8));
-  }
+      "SELECT " + FeatureDb.InvRow.SELECT_COLUMNS + " FROM character_inventory";
 
   static FeatureDb.InvRow inventoryAt(Connection connection, long character, int tab, int slot)
       throws Exception {
@@ -74,7 +69,7 @@ final class InventoryBagStore {
         if (!rows.next()) {
           return null;
         }
-        var item = bagRow(rows);
+        var item = FeatureDb.InvRow.fromResultSet(rows);
         if (rows.next()) {
           throw new IllegalStateException("Duplicate items in the same inventory tab/slot");
         }
@@ -129,7 +124,7 @@ final class InventoryBagStore {
       try (var rows = query.executeQuery()) {
         var items = new ArrayList<FeatureDb.InvRow>();
         while (rows.next()) {
-          items.add(bagRow(rows));
+          items.add(FeatureDb.InvRow.fromResultSet(rows));
         }
         return items;
       }

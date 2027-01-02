@@ -106,22 +106,15 @@ public final class RewardInventory {
 
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice FROM character_inventory WHERE character_id=? AND item_id=? ORDER BY tab,slot_index,id")) {
+            "SELECT "
+                + FeatureDb.InvRow.SELECT_COLUMNS
+                + " FROM character_inventory WHERE character_id=? AND item_id=? ORDER BY tab,slot_index,id")) {
       findCharacterInventory.setLong(1, rowsId);
       findCharacterInventory.setString(2, rowsKey);
 
       try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
         while (currentRows.next()) {
-          entries.add(
-              new FeatureDb.InvRow(
-                  currentRows.getLong(1),
-                  currentRows.getInt(2),
-                  currentRows.getInt(3),
-                  currentRows.getLong(4),
-                  currentRows.getString(5),
-                  currentRows.getInt(6),
-                  currentRows.getInt(7) != 0,
-                  currentRows.getString(8)));
+          entries.add(FeatureDb.InvRow.fromResultSet(currentRows));
         }
       }
     }
