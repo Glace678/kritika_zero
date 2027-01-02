@@ -10,7 +10,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -25,6 +31,7 @@ import org.slf4j.LoggerFactory;
 
 final class GameStartupData {
   private static final Logger log = LoggerFactory.getLogger(GameContext.class);
+  private static final long FAILURE_SETTLE_TIMEOUT_MS = 2_000L;
   private GameStartupData() {}
 
   static void registerQuestNpcs(Database inputDatabase) {
@@ -56,6 +63,15 @@ final class GameStartupData {
 
   static GameContext openGameData(
       ServerConfig config, Function<Database, QuestRuntimeDao> questLoader) {
+    return openGameData(
+        config, database -> prepareDatabase(database, config), questLoader, FAILURE_SETTLE_TIMEOUT_MS);
+  }
+
+  static GameContext openGameData(
+      ServerConfig config,
+      Consumer<Database> databasePreparer,
+      Function<Database, QuestRuntimeDao> questLoader,
+      long failureSettleTimeoutMs) {
     // Static stage/NPC XML and a migrated SQLite file share no mutable data.
     // Both must finish before publishing the view, creating handlers, or listening.
     var thread = Thread.ofVirtual().name("jfzr-stage-catalog").factory();
@@ -66,23 +82,132 @@ final class GameStartupData {
       CompletableFuture<QuestRuntimeDao> quests = null;
       CompletableFuture<GameContext> context = null;
       try {
-        database.applySchema();
-        org.jfzr.balance.SoloQuality.activate(database);
-        EquipmentMigration.apply(database, config.resourceRoot());
-        GameplayMigration.apply(database, config.resourceRoot());
-        FeatureSchema.apply(database, config.effectiveResourceRoot());
-        MonsterLootSync.purgeExpiredCharactersSafely(database);
+        databasePreparer.accept(database);
+        var firstFailure = new AtomicReference<Throwable>();
         // The quest index reads only committed migrated catalog rows. No session or listener exists yet.
-        quests = CompletableFuture.supplyAsync(() -> questLoader.apply(database), reader);
-        context = stages.thenApply(view -> new GameContext(config, database, view));
-        CompletableFuture.allOf(quests, context).join();
-        var ready = context.join();
-        ready.usePreloadedQuests(quests.join());
-        return ready;
+        quests = CompletableFuture.supplyAsync(() -> questLoader.apply(database), reader)
+            .whenComplete((ignored, error) -> recordFirstFailure(firstFailure, error));
+        context = stages.thenApply(view -> new GameContext(config, database, view, false))
+            .whenComplete((ignored, error) -> recordFirstFailure(firstFailure, error));
+        return awaitStartupResults(quests, context, firstFailure, failureSettleTimeoutMs);
       } catch (RuntimeException | Error failure) {
         rollbackOpenGameData(stages, quests, context, database, failure);
+        reader.shutdownNow();
         throw failure;
       }
+    }
+  }
+
+  private static void prepareDatabase(Database database, ServerConfig config) {
+    database.applySchema();
+    org.jfzr.balance.SoloQuality.activate(database);
+    EquipmentMigration.apply(database, config.resourceRoot());
+    GameplayMigration.apply(database, config.resourceRoot());
+    FeatureSchema.apply(database, config.effectiveResourceRoot());
+    MonsterLootSync.purgeExpiredCharactersSafely(database);
+  }
+
+  private static GameContext awaitStartupResults(
+      CompletableFuture<QuestRuntimeDao> quests,
+      CompletableFuture<GameContext> context,
+      AtomicReference<Throwable> firstFailure,
+      long failureSettleTimeoutMs) {
+    CompletableFuture.anyOf(quests, context).handle((ignored, error) -> null).join();
+    awaitRemainingTask(quests, context, failureSettleTimeoutMs);
+    Throwable contextError = extractFailure(context);
+    Throwable questsError = extractFailure(quests);
+    if (contextError != null || questsError != null) {
+      throw combineFailures(firstFailure.get(), contextError, questsError);
+    }
+    var ready = context.join();
+    ready.usePreloadedQuests(quests.join());
+    return ready;
+  }
+
+  private static void awaitRemainingTask(
+      CompletableFuture<QuestRuntimeDao> quests,
+      CompletableFuture<GameContext> context,
+      long failureSettleTimeoutMs) {
+    boolean anyFailed = quests.isCompletedExceptionally() || context.isCompletedExceptionally();
+    if (!quests.isDone()) {
+      awaitFuture(quests, anyFailed, failureSettleTimeoutMs);
+    }
+    if (!context.isDone()) {
+      boolean failedNow = anyFailed || quests.isCompletedExceptionally();
+      awaitFuture(context, failedNow, failureSettleTimeoutMs);
+    }
+  }
+
+  private static void awaitFuture(
+      CompletableFuture<?> future, boolean bounded, long timeoutMs) {
+    try {
+      if (bounded) {
+        future.get(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
+      } else {
+        future.get();
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException | TimeoutException | RuntimeException settleFailure) {
+      log.debug("[ctx] 等待并发启动任务收敛结束: {}", settleFailure.getMessage());
+    }
+  }
+
+  private static void recordFirstFailure(AtomicReference<Throwable> firstFailure, Throwable error) {
+    if (error != null) {
+      firstFailure.compareAndSet(null, unwrapFailure(error));
+    }
+  }
+
+  private static Throwable extractFailure(CompletableFuture<?> future) {
+    if (!future.isDone() || !future.isCompletedExceptionally()) {
+      return null;
+    }
+    try {
+      future.join();
+      return null;
+    } catch (Throwable failure) {
+      return unwrapFailure(failure);
+    }
+  }
+
+  private static Throwable unwrapFailure(Throwable error) {
+    Throwable current = error;
+    while ((current instanceof CompletionException || current instanceof ExecutionException)
+        && current.getCause() != null) {
+      current = current.getCause();
+    }
+    return current;
+  }
+
+  private static RuntimeException combineFailures(
+      Throwable firstFailure, Throwable contextError, Throwable questsError) {
+    Throwable primary = selectPrimaryFailure(firstFailure, contextError, questsError);
+    attachSecondary(primary, contextError);
+    attachSecondary(primary, questsError);
+    if (primary instanceof Error error) {
+      throw error;
+    }
+    if (primary instanceof RuntimeException runtime) {
+      return runtime;
+    }
+    return new CompletionException(primary);
+  }
+
+  private static Throwable selectPrimaryFailure(
+      Throwable firstFailure, Throwable contextError, Throwable questsError) {
+    if (firstFailure != null) {
+      return firstFailure;
+    }
+    if (contextError != null) {
+      return contextError;
+    }
+    return questsError;
+  }
+
+  private static void attachSecondary(Throwable primary, Throwable secondary) {
+    if (secondary != null && secondary != primary) {
+      primary.addSuppressed(secondary);
     }
   }
 
