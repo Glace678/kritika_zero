@@ -4,9 +4,16 @@
 // 【验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证状态机与双标签频道复用。
 
 import { L121SseMesh, CHANNEL_NAME } from './l121_sse_mesh.js';
+import { normalizeViewRows } from './warroom_contract.js';
 
 export { CHANNEL_NAME };
 export const WORLD_SAMPLE_LIMIT = 200;
+
+export const SECTION_KEYS = Object.freeze([
+  'header', 'live', 'world', 'fairplay', 'bans', 'tuning', 'telemetry',
+]);
+const SECTION_KEY_SET = new Set(SECTION_KEYS);
+const POLL_ROTATION_VIEWS = Object.freeze(['world', 'fairplay', 'bans', 'telemetry', 'tuning']);
 
 export const VIEWER_ALLOWED_VIEWS = Object.freeze([
   'live', 'world', 'tuning', 'patches', 'zenith',
@@ -28,7 +35,22 @@ const DEFAULT_OPTS = Object.freeze({
   sseRecoveryMs: 60000,
   expiringSoonSec: 120,
   countdownMs: 1000,
+  worldRefreshMs: 15000,
+  telemetryRefreshMs: 15000,
+  tuningRefreshMs: 60000,
 });
+
+function createInitialSectionRevisions() {
+  return {
+    header: 0,
+    live: 0,
+    world: 0,
+    fairplay: 0,
+    bans: 0,
+    tuning: 0,
+    telemetry: 0,
+  };
+}
 
 export function buildCapabilityMatrix(role) {
   const isViewer = role === 'VIEWER';
@@ -94,8 +116,13 @@ export class L121LiveAdapter {
     this.recoveryTimer = null;
     this.countdownTimer = null;
     this.reconnectTimer = null;
+    this.worldRefreshTimer = null;
+    this.telemetryRefreshTimer = null;
+    this.tuningRefreshTimer = null;
+    this.periodicQueue = Promise.resolve();
     this.pollDelayMs = this.opts.pollBaseMs;
     this.pollInFlight = false;
+    this.pollViewCursor = 0;
     this.frameCount = 0;
     this.lastSignalRevision = null;
     const baseCaps = buildCapabilityMatrix('VIEWER');
@@ -108,6 +135,8 @@ export class L121LiveAdapter {
       live: null,
       views: {},
       viewStates: { ...baseCaps.viewStates },
+      sectionRevisions: createInitialSectionRevisions(),
+      changedSections: [],
       worldTruncated: false,
       frameCount: 0,
       lastSignalRevision: null,
@@ -129,10 +158,22 @@ export class L121LiveAdapter {
       ...this.state,
       views: { ...this.state.views },
       viewStates: { ...this.state.viewStates },
+      sectionRevisions: { ...this.state.sectionRevisions },
+      changedSections: [...this.state.changedSections],
     };
   }
 
-  _emit() {
+  _emit(sections = ['header']) {
+    const list = [];
+    const seen = new Set();
+    for (const sec of sections) {
+      if (SECTION_KEY_SET.has(sec) && !seen.has(sec)) {
+        seen.add(sec);
+        list.push(sec);
+        this.state.sectionRevisions[sec] += 1;
+      }
+    }
+    this.state.changedSections = list;
     const snap = this.getSnapshot();
     for (const fn of this.listeners) {
       fn(snap);
@@ -208,8 +249,8 @@ export class L121LiveAdapter {
     };
     this.state.capabilities = caps;
     this.state.viewStates = { ...caps.viewStates };
-    this._updateCountdown();
-    this._emit();
+    this._syncCountdownState();
+    this._emit(SECTION_KEYS);
     return true;
   }
 
@@ -234,7 +275,7 @@ export class L121LiveAdapter {
       res = await this.readonlyGet(path);
     } catch (err) {
       this.state.viewStates[viewKey] = { status: 'ERROR', reason: err.message };
-      this._emit();
+      this._emit([viewKey]);
       return null;
     }
     if (res.status === 401) {
@@ -250,7 +291,7 @@ export class L121LiveAdapter {
     }
     if (!res.ok) {
       this.state.viewStates[viewKey] = { status: 'ERROR', reason: 'HTTP ' + res.status };
-      this._emit();
+      this._emit([viewKey]);
       return null;
     }
     const payload = await res.json();
@@ -259,22 +300,28 @@ export class L121LiveAdapter {
   }
 
   _applyViewPayload(viewKey, payload) {
-    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
+    const rows = normalizeViewRows(viewKey, rawRows);
     this.state.views[viewKey] = rows;
     this.state.viewStates[viewKey] = { status: 'READY', reason: null };
     this.state.updatedAt = payload.at ? payload.at * 1000 : this.now();
+    const changed = ['header', viewKey];
     if (viewKey === 'live' && rows[0]) {
       this.state.live = rows[0];
     }
     if (viewKey === 'world' || viewKey === 'live') {
+      const prevTruncated = this.state.worldTruncated;
       this.state.worldTruncated = computeWorldTruncated(this.state.views.world, this.state.live);
+      if (this.state.worldTruncated !== prevTruncated && !changed.includes('world')) {
+        changed.push('world');
+      }
     }
-    this._emit();
+    this._emit(changed);
   }
 
   _markViewForbidden(viewKey, reason) {
     this.state.viewStates[viewKey] = { status: 'FORBIDDEN', reason };
-    this._emit();
+    this._emit([viewKey]);
   }
 
   async refreshAllowedViews() {
@@ -305,10 +352,14 @@ export class L121LiveAdapter {
       },
       onBecomeFollower: () => {
         this.state.meshRole = 'FOLLOWER';
+        this._stopPeriodicRefreshes();
         this._closeEventSource();
         this._setStatus('FOLLOWER_SYNC', '已复用主标签页 SSE 通道');
       },
-      onStepDown: () => this._closeEventSource(),
+      onStepDown: () => {
+        this._stopPeriodicRefreshes();
+        this._closeEventSource();
+      },
       onFrame: (payload, frameCount) => this._applyLiveFrame(payload, frameCount, false),
       onStatus: (status, detail) => {
         if (status === 'SESSION_EXPIRED') {
@@ -327,6 +378,7 @@ export class L121LiveAdapter {
     }
     this._closeEventSource();
     this._stopPolling();
+    this._startPeriodicRefreshes();
     this.frameCount = 0;
     this.state.frameCount = 0;
     const es = new this.EventSourceImpl('/api/events');
@@ -355,31 +407,42 @@ export class L121LiveAdapter {
   }
 
   _applyLiveFrame(payload, frameCount, shouldBroadcast) {
+    const prevTruncated = this.state.worldTruncated;
     this.state.live = payload;
     this.state.frameCount = frameCount;
     this.state.updatedAt = this.now();
     this.state.worldTruncated = computeWorldTruncated(this.state.views.world, payload);
     const isFollower = this.state.meshRole === 'FOLLOWER';
-    const status = isFollower ? 'FOLLOWER_SYNC' : 'LIVE_SSE';
-    const detail = isFollower ? '跟随主标签页实时同步' : '实时 SSE 推送中（第 ' + frameCount + ' 帧）';
-    this._setStatus(status, detail);
+    this.state.status = isFollower ? 'FOLLOWER_SYNC' : 'LIVE_SSE';
+    this.state.statusDetail = isFollower
+      ? '跟随主标签页实时同步'
+      : '实时 SSE 推送中（第 ' + frameCount + ' 帧）';
+    const changed = ['header', 'live'];
+    if (this.state.worldTruncated !== prevTruncated) {
+      changed.push('world');
+    }
+    this._emit(changed);
     if (shouldBroadcast && this.mesh) {
       this.mesh.broadcastFrame(payload, frameCount);
     }
     this._handleSignalRevision(payload);
   }
 
-  _handleSignalRevision(payload) {
-    if (!this.state.capabilities.hasSignalRevision) {
-      return;
+  _checkSignalRevisionChanged(payload) {
+    if (!this.state.capabilities.hasSignalRevision || !payload) {
+      return false;
     }
     if (payload.signalRevision === undefined || payload.signalRevision === null) {
-      return;
+      return false;
     }
     const prev = this.lastSignalRevision;
     this.lastSignalRevision = payload.signalRevision;
     this.state.lastSignalRevision = payload.signalRevision;
-    if (prev !== null && payload.signalRevision !== prev) {
+    return prev !== null && payload.signalRevision !== prev;
+  }
+
+  _handleSignalRevision(payload) {
+    if (this._checkSignalRevisionChanged(payload)) {
       this.fetchView('fairplay');
       this.fetchView('bans');
     }
@@ -458,6 +521,7 @@ export class L121LiveAdapter {
 
   _enterPollingFallback(detail) {
     this._closeEventSource();
+    this._stopPeriodicRefreshes();
     this._clearTimer(this.reconnectTimer);
     this.reconnectTimer = null;
     this.pollDelayMs = this.opts.pollBaseMs;
@@ -478,27 +542,128 @@ export class L121LiveAdapter {
     }, this.pollDelayMs);
   }
 
+  _isViewAllowed(viewKey) {
+    if (!this.state.capabilities.allowedViews.has(viewKey)) {
+      return false;
+    }
+    const viewState = this.state.viewStates[viewKey];
+    return !viewState || viewState.status !== 'FORBIDDEN';
+  }
+
+  _nextAuthorizedPollView() {
+    const candidates = POLL_ROTATION_VIEWS.filter((v) => this._isViewAllowed(v));
+    if (candidates.length === 0) {
+      return null;
+    }
+    const viewKey = candidates[this.pollViewCursor % candidates.length];
+    this.pollViewCursor = (this.pollViewCursor + 1) % candidates.length;
+    return viewKey;
+  }
+
+  async _runPollSecondaryViews(liveResult) {
+    const liveRow = liveResult && Array.isArray(liveResult.rows) ? liveResult.rows[0] : null;
+    if (this._checkSignalRevisionChanged(liveRow)) {
+      const fpRes = await this.fetchView('fairplay');
+      if (!this.running || this.state.status === 'SESSION_EXPIRED') {
+        return { aborted: true, rateLimited: false };
+      }
+      if (fpRes && fpRes.rateLimited) {
+        return { aborted: false, rateLimited: true };
+      }
+      const bansRes = await this.fetchView('bans');
+      if (!this.running || this.state.status === 'SESSION_EXPIRED') {
+        return { aborted: true, rateLimited: false };
+      }
+      return { aborted: false, rateLimited: Boolean(bansRes && bansRes.rateLimited) };
+    }
+    const nextView = this._nextAuthorizedPollView();
+    if (!nextView) {
+      return { aborted: false, rateLimited: false };
+    }
+    const res = await this.fetchView(nextView);
+    if (!this.running || this.state.status === 'SESSION_EXPIRED') {
+      return { aborted: true, rateLimited: false };
+    }
+    return { aborted: false, rateLimited: Boolean(res && res.rateLimited) };
+  }
+
   async _runPollTick() {
     if (!this.running || this.state.status !== 'POLLING_FALLBACK' || this.pollInFlight) {
       return;
     }
     this.pollInFlight = true;
     try {
-      const result = await this.fetchView('live');
+      const liveResult = await this.fetchView('live');
       if (!this.running || this.state.status === 'SESSION_EXPIRED') {
         return;
       }
-      this.pollDelayMs = result && result.rateLimited
+      let rateLimited = Boolean(liveResult && liveResult.rateLimited);
+      if (!rateLimited && this.state.status === 'POLLING_FALLBACK') {
+        const secondary = await this._runPollSecondaryViews(liveResult);
+        if (secondary.aborted) {
+          return;
+        }
+        rateLimited = secondary.rateLimited;
+      }
+      const nextDelay = rateLimited
         ? Math.min(this.opts.pollMaxMs, this.pollDelayMs * 2)
         : this.opts.pollBaseMs;
-      this.state.pollDelayMs = this.pollDelayMs;
-      this._emit();
+      const delayChanged = nextDelay !== this.pollDelayMs;
+      this.pollDelayMs = nextDelay;
+      this.state.pollDelayMs = nextDelay;
+      if (rateLimited || delayChanged) {
+        this._emit(['header']);
+      }
     } finally {
       this.pollInFlight = false;
     }
     if (this.running && this.state.status === 'POLLING_FALLBACK') {
       this._scheduleNextPoll();
     }
+  }
+
+  _startPeriodicRefreshes() {
+    this._stopPeriodicRefreshes();
+    const schedule = (ms, viewKey) => {
+      if (!ms || ms <= 0) {
+        return null;
+      }
+      return this._setInterval(() => this._enqueuePeriodicRefresh(viewKey), ms);
+    };
+    this.worldRefreshTimer = schedule(this.opts.worldRefreshMs, 'world');
+    this.telemetryRefreshTimer = schedule(this.opts.telemetryRefreshMs, 'telemetry');
+    this.tuningRefreshTimer = schedule(this.opts.tuningRefreshMs, 'tuning');
+  }
+
+  _stopPeriodicRefreshes() {
+    this._clearTimer(this.worldRefreshTimer);
+    this._clearTimer(this.telemetryRefreshTimer);
+    this._clearTimer(this.tuningRefreshTimer);
+    this.worldRefreshTimer = null;
+    this.telemetryRefreshTimer = null;
+    this.tuningRefreshTimer = null;
+  }
+
+  _canRunPeriodicRefresh(viewKey) {
+    if (!this.running || !this._isViewAllowed(viewKey)) {
+      return false;
+    }
+    if (this.state.status === 'SESSION_EXPIRED' || this.state.status === 'POLLING_FALLBACK') {
+      return false;
+    }
+    return this.state.meshRole !== 'FOLLOWER';
+  }
+
+  _enqueuePeriodicRefresh(viewKey) {
+    if (!this._canRunPeriodicRefresh(viewKey)) {
+      return;
+    }
+    this.periodicQueue = this.periodicQueue.then(async () => {
+      if (!this._canRunPeriodicRefresh(viewKey)) {
+        return;
+      }
+      await this.fetchView(viewKey);
+    });
   }
 
   _scheduleSseRecovery() {
@@ -523,15 +688,23 @@ export class L121LiveAdapter {
     this.countdownTimer = this._setInterval(() => this._updateCountdown(), this.opts.countdownMs);
   }
 
-  _updateCountdown() {
+  _syncCountdownState() {
     const exp = this.state.session && this.state.session.expires;
     if (!exp) {
-      return;
+      return false;
     }
     const remaining = Math.max(0, Math.floor(exp - this.now() / 1000));
+    const expiringSoon = remaining > 0 && remaining <= this.opts.expiringSoonSec;
+    const changed = remaining !== this.state.remainingSec || expiringSoon !== this.state.expiringSoon;
     this.state.remainingSec = remaining;
-    this.state.expiringSoon = remaining > 0 && remaining <= this.opts.expiringSoonSec;
-    this._emit();
+    this.state.expiringSoon = expiringSoon;
+    return changed;
+  }
+
+  _updateCountdown() {
+    if (this._syncCountdownState()) {
+      this._emit(['header']);
+    }
   }
 
   _handleSessionExpired() {
@@ -557,7 +730,7 @@ export class L121LiveAdapter {
   _setStatus(status, detail) {
     this.state.status = status;
     this.state.statusDetail = detail;
-    this._emit();
+    this._emit(['header']);
   }
 
   _setTimeout(fn, ms) {
@@ -593,5 +766,8 @@ export class L121LiveAdapter {
     this.recoveryTimer = null;
     this.countdownTimer = null;
     this.reconnectTimer = null;
+    this.worldRefreshTimer = null;
+    this.telemetryRefreshTimer = null;
+    this.tuningRefreshTimer = null;
   }
 }

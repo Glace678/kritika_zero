@@ -8,6 +8,15 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createReadonlyProxy } from './l121_readonly_proxy.mjs';
 import { L121LiveAdapter } from './l121_live_adapter.js';
+import { normalizeBanRow, normalizeFairPlayRow } from './warroom_contract.js';
+import { createMockSnapshot, parseOfflineBundle } from './warroom_mock.js';
+import {
+  state as warroomState,
+  renderSnapshot,
+  enterOfflineMode,
+  handleBundleFile,
+  resetRenderedRevisions,
+} from './warroom.js';
 
 function httpRequest(port, method, path, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -530,4 +539,487 @@ test('Dual-instance BroadcastChannel creates only 1 EventSource and syncs frames
 
   tabA.stop();
   tabB.stop();
+});
+
+function createFakeDom() {
+  class FakeClassList {
+    constructor() {
+      this.set = new Set();
+    }
+    add(name) {
+      this.set.add(name);
+    }
+    remove(name) {
+      this.set.delete(name);
+    }
+    toggle(name, force) {
+      if (force === undefined) {
+        if (this.set.has(name)) {
+          this.set.delete(name);
+        } else {
+          this.set.add(name);
+        }
+      } else if (force) {
+        this.set.add(name);
+      } else {
+        this.set.delete(name);
+      }
+    }
+  }
+
+  class FakeElement {
+    constructor(tag, id = '') {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.className = '';
+      this.classList = new FakeClassList();
+      this.textContent = '';
+      this.hidden = false;
+      this.style = {};
+      this.attrs = {};
+      this.children = [];
+      this.replaceChildrenCalls = 0;
+      this.width = 920;
+      this.height = 150;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return this.attrs[k] ?? null;
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes) {
+      this.replaceChildrenCalls += 1;
+      this.children = [...nodes];
+    }
+    getContext() {
+      return {
+        clearRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+      };
+    }
+    collectText(tagFilter = null) {
+      const out = [];
+      const walk = (node) => {
+        if (!tagFilter || node.tagName === tagFilter) {
+          if (node.textContent) {
+            out.push(node.textContent);
+          }
+        }
+        for (const child of node.children) {
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const byId = new Map();
+  const ids = [
+    'conn-status', 'identity-badge', 'mesh-badge', 'countdown-badge', 'updated-at',
+    'expired-banner', 'offline-dropzone', 'offline-error',
+    'kpi-grid', 'trend-canvas', 'world-heatmap', 'world-truncation-badge',
+    'fairplay-panel', 'bans-panel', 'tuning-panel', 'telemetry-panel',
+  ];
+  for (const id of ids) {
+    byId.set(id, new FakeElement(id === 'trend-canvas' ? 'canvas' : 'div', id));
+  }
+  const modeButtons = ['LIVE', 'OFFLINE', 'MOCK'].map((m) => {
+    const btn = new FakeElement('button');
+    btn.setAttribute('data-source-mode', m);
+    return btn;
+  });
+
+  return {
+    byId,
+    document: {
+      createElement: (tag) => new FakeElement(tag),
+      querySelector: (sel) => (sel.startsWith('#') ? byId.get(sel.slice(1)) || null : null),
+      querySelectorAll: (sel) => (sel === '[data-source-mode]' ? modeButtons : []),
+    },
+  };
+}
+
+function withFakeDom(fn) {
+  const prevDoc = globalThis.document;
+  const fake = createFakeDom();
+  globalThis.document = fake.document;
+  warroomState.samples = [];
+  warroomState.latest = null;
+  resetRenderedRevisions();
+  return Promise.resolve()
+    .then(() => fn(fake))
+    .finally(() => {
+      globalThis.document = prevDoc;
+    });
+}
+
+test('DTO normalization handles real FairPlayBanStore, SessionObservations, SQLite fallback, and legacy offline bundles', async () => {
+  const banActive = normalizeBanRow({
+    id: 1,
+    target_type: 'ACCOUNT',
+    target_value: 'studio_bot_01',
+    reason: 'AUTO_SUSPEND:DUPLICATE_OID',
+    active: 1,
+  });
+  assert.equal(banActive.targetDisplay, 'ACCOUNT:studio_bot_01');
+  assert.equal(banActive.activeDisplay, '生效中');
+
+  const banRevoked = normalizeBanRow({
+    target_type: 'IP',
+    target_value: '10.0.0.9',
+    reason: 'manual_unban',
+    active: 0,
+  });
+  assert.equal(banRevoked.targetDisplay, 'IP:10.0.0.9');
+  assert.equal(banRevoked.activeDisplay, '已解除');
+
+  const fpLive = normalizeFairPlayRow({
+    id: 10,
+    owner: '100401',
+    category: 'SPEED',
+    observed: 22.5,
+    allowance: 11.0,
+    score: 91.2,
+    verdict: 'QUARANTINE',
+  });
+  assert.equal(fpLive.detailDisplay, '观测 22.5 / 阈值 11');
+
+  const fpSqlite = normalizeFairPlayRow({
+    id: 11,
+    owner: '100402',
+    category: 'SPEED',
+    score: 88,
+    verdict: 'REVIEW',
+    detail: '[28.4,12.0,true]',
+  });
+  assert.equal(fpSqlite.detailDisplay, '观测 28.4 / 阈值 12（硬阈值）');
+
+  const legacySnap = parseOfflineBundle(JSON.stringify({
+    live: { online: 10, heapMiB: 200 },
+    bans: [{ owner: 'legacy_acct', reason: 'legacy_reason', active: true }],
+    fairplay: [{ owner: 'char_1', category: 'SPEED', score: 70, verdict: 'WATCH', detail: '旧版纯文本告警' }],
+  }), 'legacy.json');
+  assert.equal(legacySnap.views.bans[0].targetDisplay, 'legacy_acct');
+  assert.equal(legacySnap.views.bans[0].activeDisplay, '生效中');
+  assert.equal(legacySnap.views.fairplay[0].detailDisplay, '旧版纯文本告警');
+
+  const mockSnap = createMockSnapshot(0);
+  assert.equal(mockSnap.views.bans[0].target_type, 'ACCOUNT');
+  assert.equal(mockSnap.views.bans[0].targetDisplay, 'ACCOUNT:acct_3019');
+  assert.equal(mockSnap.views.bans[0].activeDisplay, '生效中');
+  assert.equal(mockSnap.views.fairplay[0].detailDisplay, '观测 22.5 / 阈值 11');
+
+  await withFakeDom(async (fake) => {
+    const { StubEventSource } = createStubEventSourceClass();
+    const fetchStub = async (path) => {
+      if (path === '/api/session') {
+        return jsonResponse(200, {
+          user: 'gm',
+          role: 'GM_OPERATOR',
+          expires: Math.floor(Date.now() / 1000) + 1800,
+          mode: 'read-only',
+        });
+      }
+      if (path === '/api/view?view=bans') {
+        return jsonResponse(200, {
+          view: 'bans',
+          at: 1000,
+          rows: [{ target_type: 'ACCOUNT', target_value: 'studio_bot_01', reason: 'AUTO_SUSPEND:DUPLICATE_OID', active: 1 }],
+        });
+      }
+      if (path === '/api/view?view=fairplay') {
+        return jsonResponse(200, {
+          view: 'fairplay',
+          at: 1000,
+          rows: [
+            { id: 1, owner: '100401', category: 'SPEED', observed: 22.5, allowance: 11.0, score: 91.2, verdict: 'QUARANTINE' },
+            { id: 2, owner: '100402', category: 'SPEED', score: 88, verdict: 'REVIEW', detail: '[28.4,12.0,true]' },
+          ],
+        });
+      }
+      return jsonResponse(200, { view: 'ok', at: 1000, rows: [{ online: 15, heapMiB: 256 }] });
+    };
+    const adapter = new L121LiveAdapter({
+      fetch: fetchStub,
+      EventSource: StubEventSource,
+      BroadcastChannel: null,
+    });
+    const unsub = adapter.subscribe((snap) => renderSnapshot(snap));
+    await adapter.start();
+    unsub();
+    adapter.stop();
+
+    const banCells = fake.byId.get('bans-panel').collectText('TD');
+    assert.deepEqual(banCells, ['ACCOUNT:studio_bot_01', 'AUTO_SUSPEND:DUPLICATE_OID', '生效中']);
+    const fpCells = fake.byId.get('fairplay-panel').collectText('TD');
+    assert.ok(fpCells.includes('观测 22.5 / 阈值 11'));
+    assert.ok(fpCells.includes('观测 28.4 / 阈值 12（硬阈值）'));
+    assert.ok(!fpCells.includes('—'));
+  });
+});
+
+test('Countdown ticks only bump header section and do not push duplicate samples or rebuild 6 panels', async () => {
+  await withFakeDom(async (fake) => {
+    const { StubEventSource } = createStubEventSourceClass();
+    let fakeNowMs = 1_700_000_000_000;
+    const expiresSec = Math.floor(fakeNowMs / 1000) + 600;
+    let countdownAdvancing = false;
+
+    const fetchStub = async (path) => {
+      if (path === '/api/session') {
+        return jsonResponse(200, { user: 'gm', role: 'GM_OPERATOR', expires: expiresSec, mode: 'read-only' });
+      }
+      return jsonResponse(200, { view: 'ok', at: 1000, rows: [{ online: 33, heapMiB: 512 }] });
+    };
+
+    const adapter = new L121LiveAdapter({
+      fetch: fetchStub,
+      EventSource: StubEventSource,
+      BroadcastChannel: null,
+      countdownMs: 25,
+      now: () => {
+        if (countdownAdvancing) {
+          fakeNowMs += 1000;
+        }
+        return fakeNowMs;
+      },
+    });
+
+    const headerOnlyEmits = [];
+    const unsub = adapter.subscribe((snap) => {
+      renderSnapshot(snap);
+      if (countdownAdvancing) {
+        headerOnlyEmits.push(snap);
+      }
+    });
+
+    await adapter.start();
+    const initialLiveRev = adapter.getSnapshot().sectionRevisions.live;
+    const initialHeaderRev = adapter.getSnapshot().sectionRevisions.header;
+    const initialSamples = warroomState.samples.length;
+    const panelIds = [
+      'kpi-grid', 'world-heatmap', 'fairplay-panel',
+      'bans-panel', 'tuning-panel', 'telemetry-panel',
+    ];
+    for (const id of panelIds) {
+      fake.byId.get(id).replaceChildrenCalls = 0;
+    }
+
+    countdownAdvancing = true;
+    await new Promise((r) => setTimeout(r, 150));
+    countdownAdvancing = false;
+    unsub();
+    adapter.stop();
+
+    assert.ok(headerOnlyEmits.length >= 3, `Expected >= 3 countdown emits, got ${headerOnlyEmits.length}`);
+    for (const snap of headerOnlyEmits) {
+      assert.deepEqual(snap.changedSections, ['header']);
+      assert.equal(snap.sectionRevisions.live, initialLiveRev);
+    }
+    assert.ok(adapter.getSnapshot().sectionRevisions.header >= initialHeaderRev + 3);
+    assert.equal(warroomState.samples.length, initialSamples);
+    for (const id of panelIds) {
+      assert.equal(fake.byId.get(id).replaceChildrenCalls, 0, `Panel ${id} must not re-render on countdown`);
+    }
+  });
+});
+
+test('429 polling rotates authorized views for GM_OPERATOR with maxInFlight=1, aborts on 429, and keeps VIEWER at 0 forbidden requests', async () => {
+  const { StubEventSource, instances } = createStubEventSourceClass();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const pollPaths = [];
+  let inFallback = false;
+  let liveTick = 0;
+  let triggerSecondary429 = false;
+
+  const fetchStub = async (path) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 2));
+    inFlight -= 1;
+    if (inFallback) {
+      pollPaths.push(path);
+    }
+    if (path === '/api/session') {
+      return jsonResponse(200, {
+        user: 'gm',
+        role: 'GM_OPERATOR',
+        expires: Math.floor(Date.now() / 1000) + 1800,
+        mode: 'read-only',
+      });
+    }
+    if (path === '/api/view?view=live') {
+      liveTick += 1;
+      const rev = liveTick >= 3 ? 2 : 1;
+      return jsonResponse(200, { view: 'live', at: 1000, rows: [{ online: 50 + liveTick, heapMiB: 300, signalRevision: rev }] });
+    }
+    if (triggerSecondary429 && path !== '/api/view?view=live') {
+      return jsonResponse(429, { error: 'busy' });
+    }
+    return jsonResponse(200, { view: 'ok', at: 1000, rows: [] });
+  };
+
+  const adapter = new L121LiveAdapter({
+    fetch: fetchStub,
+    EventSource: StubEventSource,
+    BroadcastChannel: null,
+    pollBaseMs: 15,
+    pollMaxMs: 120,
+    sseRecoveryMs: 10000,
+  });
+
+  await adapter.start();
+  inFallback = true;
+  instances[0].emitError({ status: 429 });
+
+  await new Promise((r) => setTimeout(r, 150));
+  triggerSecondary429 = true;
+  await new Promise((r) => setTimeout(r, 80));
+  const backoffDelay = adapter.getSnapshot().pollDelayMs;
+  adapter.stop();
+
+  assert.equal(maxInFlight, 1);
+  for (const expected of ['live', 'world', 'fairplay', 'bans', 'telemetry', 'tuning']) {
+    assert.ok(
+      pollPaths.some((p) => p.includes('view=' + expected)),
+      `Expected polling fallback to refresh view=${expected}, got ${pollPaths.join(', ')}`,
+    );
+  }
+  assert.ok(backoffDelay > 15, `Expected backoff > 15ms after secondary 429, got ${backoffDelay}`);
+
+  // VIEWER role must never request fairplay/bans/telemetry in polling fallback or periodic refresh
+  const viewerPaths = [];
+  const { StubEventSource: ViewerES, instances: viewerInstances } = createStubEventSourceClass();
+  const viewerAdapter = new L121LiveAdapter({
+    fetch: async (path) => {
+      viewerPaths.push(path);
+      if (path === '/api/session') {
+        return jsonResponse(200, {
+          user: 'viewer',
+          role: 'VIEWER',
+          expires: Math.floor(Date.now() / 1000) + 1800,
+          mode: 'read-only',
+        });
+      }
+      return jsonResponse(200, { view: 'ok', at: 1000, rows: [{ online: 10, heapMiB: 100 }] });
+    },
+    EventSource: ViewerES,
+    BroadcastChannel: null,
+    pollBaseMs: 15,
+    pollMaxMs: 120,
+    sseRecoveryMs: 10000,
+    worldRefreshMs: 20,
+    telemetryRefreshMs: 20,
+    tuningRefreshMs: 20,
+  });
+
+  await viewerAdapter.start();
+  await new Promise((r) => setTimeout(r, 55));
+  viewerInstances[0].emitError({ status: 429 });
+  await new Promise((r) => setTimeout(r, 70));
+  viewerAdapter.stop();
+
+  assert.ok(viewerPaths.some((p) => p.includes('view=world')));
+  assert.ok(viewerPaths.some((p) => p.includes('view=tuning')));
+  assert.ok(!viewerPaths.some((p) => p.includes('fairplay') || p.includes('bans') || p.includes('telemetry')));
+});
+
+test('Long-session periodic refreshes run serially in LIVE_SSE and clear all timers on 401', async () => {
+  const { StubEventSource, instances } = createStubEventSourceClass();
+  const counts = { world: 0, telemetry: 0, tuning: 0 };
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let expired = false;
+
+  const adapter = new L121LiveAdapter({
+    fetch: async (path) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 3));
+      inFlight -= 1;
+      if (expired) {
+        return jsonResponse(401, { error: 'expired' });
+      }
+      if (path === '/api/session') {
+        return jsonResponse(200, {
+          user: 'gm',
+          role: 'GM_OPERATOR',
+          expires: Math.floor(Date.now() / 1000) + 1800,
+          mode: 'read-only',
+        });
+      }
+      for (const k of Object.keys(counts)) {
+        if (path === '/api/view?view=' + k) {
+          counts[k] += 1;
+        }
+      }
+      return jsonResponse(200, { view: 'ok', at: 1000, rows: [{ online: 20, heapMiB: 200 }] });
+    },
+    EventSource: StubEventSource,
+    BroadcastChannel: null,
+    worldRefreshMs: 25,
+    telemetryRefreshMs: 25,
+    tuningRefreshMs: 30,
+  });
+
+  await adapter.start();
+  await new Promise((r) => setTimeout(r, 85));
+
+  assert.ok(counts.world >= 2, `Expected periodic world refresh, got ${counts.world}`);
+  assert.ok(counts.telemetry >= 2, `Expected periodic telemetry refresh, got ${counts.telemetry}`);
+  assert.ok(counts.tuning >= 2, `Expected periodic tuning refresh, got ${counts.tuning}`);
+  assert.equal(maxInFlight, 1);
+
+  expired = true;
+  instances[0].emitError({ status: 401 });
+  assert.equal(adapter.getSnapshot().status, 'SESSION_EXPIRED');
+  assert.equal(adapter.timers.size, 0);
+  adapter.stop();
+});
+
+test('enterOfflineMode clears all 6 business panels and recovers cleanly on valid offline bundle import', async () => {
+  await withFakeDom(async (fake) => {
+    renderSnapshot(createMockSnapshot(0));
+    assert.equal(warroomState.samples.length, 1);
+    assert.equal(fake.byId.get('world-truncation-badge').hidden, false);
+    assert.ok(fake.byId.get('bans-panel').collectText('TD').includes('ACCOUNT:acct_3019'));
+
+    enterOfflineMode();
+    assert.equal(warroomState.samples.length, 0);
+    assert.equal(fake.byId.get('world-truncation-badge').hidden, true);
+    assert.equal(fake.byId.get('fairplay-panel').collectText('TD').length, 0);
+    assert.equal(fake.byId.get('bans-panel').collectText('TD').length, 0);
+    assert.equal(fake.byId.get('tuning-panel').collectText('TD').length, 0);
+    assert.ok(fake.byId.get('world-heatmap').collectText().includes('等待加载本地取证包'));
+    assert.ok(fake.byId.get('telemetry-panel').collectText().includes('等待加载本地取证包'));
+    assert.ok(fake.byId.get('kpi-grid').collectText().every((t) => !t.includes('236')));
+
+    const bundleFile = {
+      name: 'incident_2027.json',
+      async text() {
+        return JSON.stringify({
+          live: { online: 77, heapMiB: 410 },
+          world: [{ id: 1, stage: 'village_wind_valley', frames: 42 }],
+          bans: [{ target_type: 'CHARACTER', target_value: 'hero_77', reason: 'speed_hack', active: 1 }],
+          fairplay: [{ owner: 'hero_77', category: 'SPEED', observed: 31.5, allowance: 12.0, score: 95, verdict: 'BAN' }],
+          tuning: [{ key: 'exp_rate', default: 1.5 }],
+          telemetry: [{ gcPauseMs: 4.2 }],
+        });
+      },
+    };
+    await handleBundleFile(bundleFile);
+    assert.equal(warroomState.samples.length, 1);
+    assert.ok(fake.byId.get('bans-panel').collectText('TD').includes('CHARACTER:hero_77'));
+    assert.ok(fake.byId.get('fairplay-panel').collectText('TD').includes('观测 31.5 / 阈值 12'));
+    assert.ok(fake.byId.get('world-heatmap').collectText().includes('village_wind_valley'));
+  });
 });

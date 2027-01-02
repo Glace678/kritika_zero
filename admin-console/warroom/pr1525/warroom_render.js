@@ -90,7 +90,13 @@ function drawSeries(ctx, samples, key, color, w, h) {
   ctx.stroke();
 }
 
-export function renderWorldHeatmap(container, badgeEl, worldRows, worldTruncated) {
+export function renderWorldHeatmap(
+  container,
+  badgeEl,
+  worldRows,
+  worldTruncated,
+  emptyText = '暂无在线场景分布样本',
+) {
   container.replaceChildren();
   badgeEl.hidden = !worldTruncated;
   if (worldTruncated) {
@@ -98,7 +104,7 @@ export function renderWorldHeatmap(container, badgeEl, worldRows, worldTruncated
   }
   const rows = Array.isArray(worldRows) ? worldRows : [];
   if (rows.length === 0) {
-    container.append(el('div', 'empty-note', '暂无在线场景分布样本'));
+    container.append(el('div', 'empty-note', emptyText));
     return;
   }
   const buckets = new Map();
@@ -163,7 +169,7 @@ export function renderRestrictedOrTable(container, viewState, rows, columns, emp
   container.append(table);
 }
 
-export function renderTelemetry(container, viewState, rows) {
+export function renderTelemetry(container, viewState, rows, emptyText = '暂无运行时遥测快照') {
   container.replaceChildren();
   if (viewState && viewState.status === 'FORBIDDEN') {
     const card = el('div', 'degraded-card');
@@ -176,7 +182,7 @@ export function renderTelemetry(container, viewState, rows) {
   }
   const entry = Array.isArray(rows) && rows[0] ? rows[0] : null;
   if (!entry) {
-    container.append(el('div', 'empty-note', '暂无运行时遥测快照'));
+    container.append(el('div', 'empty-note', emptyText));
     return;
   }
   const grid = el('div', 'telemetry-grid');
