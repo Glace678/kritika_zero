@@ -10,18 +10,23 @@ import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceItemCatalog;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 import org.jfzr.util.InventoryTabIndex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class EnhanceSync {
+  private static final Logger log = LoggerFactory.getLogger(EnhanceSync.class);
   private static final int MAX_RUNE_ENTRIES = 8;
   private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
 
@@ -249,26 +254,64 @@ public final class EnhanceSync {
       EnhanceService.Attempt attempt,
       java.util.List<FeatureDb.InvRow> bag) {
     if (attempt.wornSlot() == null) {
-      var row =
-          bag.stream()
-              .filter(invRow -> invRow.id() == attempt.item() && !invRow.equipped())
-              .findFirst()
-              .orElseThrow();
+      Optional<FeatureDb.InvRow> rowOpt =
+          bag == null
+              ? Optional.empty()
+              : bag.stream()
+                  .filter(invRow -> invRow.id() == attempt.item() && !invRow.equipped())
+                  .findFirst();
+      if (rowOpt.isEmpty()) {
+        log.warn(
+            "跳过强化背包目标同步：未找到目标行 char={} item={} level={}",
+            clientSession.characterId(),
+            attempt.item(),
+            attempt.level());
+        return;
+      }
+      FeatureDb.InvRow row = rowOpt.get();
       ctx.sendPacket(
           clientSession, new Packet(60812, BackpackSender.buildDefinition(row, row.count())));
       return;
     }
-    var snap = ctx.equipment().snapshot(clientSession.characterId());
-    var entry = snap.item(attempt.wornSlot());
+    publishWornTarget(ctx, clientSession, attempt);
+  }
+
+  private static void publishWornTarget(
+      GameContext ctx, Session clientSession, EnhanceService.Attempt attempt) {
+    int owner = clientSession.characterId();
+    EquipmentSnapshot snap;
+    try {
+      snap = ctx.equipment().snapshot(owner);
+    } catch (IllegalStateException ex) {
+      log.warn(
+          "跳过强化穿戴目标同步：读取装备快照失败 char={} slot={} item={} level={} err={}",
+          owner,
+          attempt.wornSlot(),
+          attempt.item(),
+          attempt.level(),
+          ex.getMessage());
+      return;
+    }
+    var entry = snap == null ? null : snap.item(attempt.wornSlot());
     if (entry == null || entry.inventoryId() != attempt.item()) {
-      throw new IllegalStateException("Equipped item changed before publication");
+      log.warn(
+          "跳过强化穿戴目标同步：穿戴槽位已变化 char={} slot={} item={} level={}",
+          owner,
+          attempt.wornSlot(),
+          attempt.item(),
+          attempt.level());
+      return;
     }
-
-    var role = ctx.characters().findById(clientSession.characterId());
+    var role = ctx.characters().findById(owner);
     if (role == null) {
-      throw new IllegalStateException("Unknown equipment owner");
+      log.warn(
+          "跳过强化穿戴目标同步：未找到角色记录 char={} slot={} item={} level={}",
+          owner,
+          attempt.wornSlot(),
+          attempt.item(),
+          attempt.level());
+      return;
     }
-
     clientSession.equipmentSnapshot(snap);
     // The ordinary SetEquipmentSlots publication also recalculates player status and town combat
     // power.
