@@ -442,6 +442,102 @@ public final class PartyLifecycleObserverAndMazeRegression {
     }
   }
 
+  /** 判据 6：平行迷宫延迟 setReady 路径必须实时复检阶层锁与战力，不合格广播 0x79B2，合格放行开本。 */
+  private static void testDelayedMazeSetReadyEnforcesStepLockAndPower() {
+    StageReferences.Maze maze = makeMazeConfig(1, 0);
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<org.jfzr.protocol.Packet>> rx = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(60_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(6_000_000L);
+    AtomicLong bobPower = new AtomicLong(50_000L);
+    AtomicInteger bobMaxStep = new AtomicInteger(2);
+    Map<Integer, String> hashToId = Map.of(30001, "ParallelMaze_Stage");
+
+    PartyRuntimeService parties =
+        new PartyRuntimeService(
+            sm,
+            new RoomInviteLobbyService(),
+            st -> true,
+            (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+            null,
+            hashToId,
+            maze,
+            null,
+            session -> {
+              if (session.characterId() == 202) {
+                return new PartyRuntimeService.MemberMazeEligibility(
+                    bobPower.get(), bobMaxStep.get());
+              }
+              return new PartyRuntimeService.MemberMazeEligibility(50_000L, 2);
+            },
+            PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+            clockNs::get,
+            clockMs::get,
+            null,
+            null,
+            false);
+
+    Session alice = makeSession(sm, 201, "Alice", "TownA");
+    Session bob = makeSession(sm, 202, "Bob", "TownA");
+    int serial =
+        parties
+            .createParty(alice, "DelayedMaze", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+            .party()
+            .partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+
+    // 1) 等待期间队员阶层解锁不足 -> setReady(true) 必须拦截并广播 0x79B2
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (step lock)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "party enters waiting");
+    rx.clear();
+    bobMaxStep.set(1);
+    var readyLocked = parties.setReady(bob, true);
+    check(readyLocked.status() == Status.OK, "setReady returns OK even when waiting cancelled");
+    check(!parties.dungeonSync().hasActiveRun(serial), "step-locked delayed setReady must not launch");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting reset after step-lock denial");
+    check(
+        rx.getOrDefault(201, List.of()).stream()
+            .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0x79B2 broadcast on delayed step-lock denial");
+    check(
+        rx.getOrDefault(201, List.of()).stream()
+            .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "no COMPLETE_ENTER_WAITING on delayed step-lock denial");
+
+    // 2) 等待期间队员卸装导致战力跌破阶层要求 -> setReady(true) 必须拦截并广播 0x79B2
+    bobMaxStep.set(2);
+    bobPower.set(50_000L);
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (low power)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "party enters waiting (low power)");
+    rx.clear();
+    bobPower.set(100L);
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob setReady (low power)");
+    check(!parties.dungeonSync().hasActiveRun(serial), "low-power delayed setReady must not launch");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting reset after low-power denial");
+    check(
+        rx.getOrDefault(201, List.of()).stream()
+            .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0x79B2 broadcast on delayed low-power denial");
+
+    // 3) 恢复战力后延迟 setReady 成功发车并广播 COMPLETE_ENTER_WAITING
+    bobPower.set(50_000L);
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready (eligible)");
+    check(parties.startEnterWaiting(alice, 2).status() == Status.NOT_READY, "party enters waiting (eligible)");
+    rx.clear();
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob setReady (eligible)");
+    check(parties.dungeonSync().hasActiveRun(serial), "eligible delayed setReady launched maze run");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting cleared after launch");
+    List<Integer> aliceOps =
+        rx.getOrDefault(201, List.of()).stream().map(org.jfzr.protocol.Packet::opcode).toList();
+    int readyIdx = aliceOps.indexOf(PartyModels.OP_S2C_CHANGE_ENTER_WAITING_STATE);
+    int completeIdx = aliceOps.indexOf(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING);
+    check(readyIdx >= 0 && completeIdx > readyIdx,
+        "CHANGE_ENTER_WAITING_STATE broadcast before COMPLETE_ENTER_WAITING, ops=" + aliceOps);
+    check(!aliceOps.contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "no 0x79B2 on eligible delayed launch");
+  }
+
   public static void main(String[] args) throws Exception {
     testFastClearWithinFiveMinutesDoesNotLockParty();
     testTouchMemberInDungeonSetsObservedFlag();
@@ -449,6 +545,7 @@ public final class PartyLifecycleObserverAndMazeRegression {
     testTrulyStuckRunAbortedAfterThirtyMinutes();
     testMazeEligibilityAndProgressPersistence();
     testCompositeListenersAndObserverLifecycle();
-    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 6 cases)");
+    testDelayedMazeSetReadyEnforcesStepLockAndPower();
+    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 7 cases)");
   }
 }
