@@ -20,6 +20,8 @@ import org.jfzr.data.Database;
 public final class GuildDao {
   public static final long DEFAULT_SKILL_DURATION_MS = 30L * 24L * 60L * 60L * 1000L;
   public static final long DEFAULT_RENAME_COOLDOWN_MS = 7L * 24L * 60L * 60L * 1000L;
+  public static final int DEFAULT_SEARCH_LIMIT = 100;
+  public static final int MAX_SEARCH_LIMIT = 200;
   public static final int AUTH_MASK_MASTER = 1;
   public static final int AUTH_MASK_MANAGER = 2;
   public static final int AUTH_MASK_NORMAL = 4;
@@ -38,8 +40,14 @@ public final class GuildDao {
   static final String ALIVE_CHARACTER_PREDICATE = "delete_at IS NULL";
   private static final WeakHashMap<Database, Boolean> DELETE_AT_COLUMN_CACHE =
       new WeakHashMap<>();
+  private static final WeakHashMap<Database, Boolean> PENDING_INDEX_CACHE =
+      new WeakHashMap<>();
   private static final ThreadLocal<Database> ACTIVE_DATABASE = new ThreadLocal<>();
   private static final AtomicLong DELETE_AT_PROBE_COUNT = new AtomicLong();
+  private static final String DDL_APPLICATION_CHARACTER_INDEX =
+      "CREATE INDEX IF NOT EXISTS idx_guild_application_character ON guild_application(character_id)";
+  private static final String DDL_INVITATION_CHARACTER_INDEX =
+      "CREATE INDEX IF NOT EXISTS idx_guild_invitation_character ON guild_invitation(character_id)";
   private static final String DDL_SKILL_STATE =
       "CREATE TABLE IF NOT EXISTS guild_skill_state("
           + "guild_id INTEGER NOT NULL, skill_id TEXT NOT NULL, "
@@ -168,13 +176,46 @@ public final class GuildDao {
     }
   }
 
+  private static void ensurePendingIndexes(Database database) throws SQLException {
+    synchronized (PENDING_INDEX_CACHE) {
+      if (Boolean.TRUE.equals(PENDING_INDEX_CACHE.get(database))) {
+        return;
+      }
+    }
+    try (Connection connection = database.open()) {
+      boolean hasApplication = hasTable(connection, "guild_application");
+      boolean hasInvitation = hasTable(connection, "guild_invitation");
+      if (!hasApplication && !hasInvitation) {
+        return;
+      }
+      try (var tx = org.jfzr.feature.WriteTxn.withFiveSecondWait(connection);
+          Statement statement = connection.createStatement()) {
+        if (hasApplication) {
+          statement.execute(DDL_APPLICATION_CHARACTER_INDEX);
+        }
+        if (hasInvitation) {
+          statement.execute(DDL_INVITATION_CHARACTER_INDEX);
+        }
+        tx.commit();
+      }
+      if (hasApplication && hasInvitation) {
+        synchronized (PENDING_INDEX_CACHE) {
+          PENDING_INDEX_CACHE.put(database, Boolean.TRUE);
+        }
+      }
+    }
+  }
+
   <T> T transaction(GuildDao.Work<T> work) {
     Database previous = ACTIVE_DATABASE.get();
     ACTIVE_DATABASE.set(db);
-    try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
-      T value = work.run(connection);
-      tx.commit();
-      return value;
+    try {
+      ensurePendingIndexes(db);
+      try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
+        T value = work.run(connection);
+        tx.commit();
+        return value;
+      }
     } catch (Exception failure) {
       throw new IllegalStateException("Guild transaction failed", failure);
     } finally {
@@ -202,47 +243,88 @@ public final class GuildDao {
     return GuildMembership.reconcile(this, reconcileId);
   }
 
-  public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
-      int localSearchIndex, int searchIndex2) {
+  static String buildSearchSql(Connection connection, int searchIndex, int searchIndex2)
+      throws SQLException {
+    return buildSearchSql(ACTIVE_DATABASE.get(), connection, searchIndex, searchIndex2);
+  }
+
+  private static String buildSearchSql(
+      Database database, Connection connection, int searchIndex, int searchIndex2)
+      throws SQLException {
     String searchColumn = switch (searchIndex) {
       case 1 -> "g.promotion";
       case 2 -> "COALESCE(ch.name,'')";
       default -> "g.guild_id";
     };
-    try (Connection connection = db.open()) {
-      String aliveCh = alivePredicate(db, connection, "ch");
-      String aliveMember = alivePredicate(db, connection, "gc");
-      String countSubquery =
-          "(SELECT count(*) FROM guild_member gm JOIN game_character gc ON gc.id=gm.character_id"
-              + " WHERE gm.guild_id=g.id AND " + aliveMember + ")";
-      String orderBy = switch (searchIndex2) {
-        case 1 -> "g.guild_id DESC";
-        case 2 -> "COALESCE(ch.name,'') ASC";
-        case 3 -> "COALESCE(ch.name,'') DESC";
-        case 4 -> "g.level ASC";
-        case 5 -> "g.level DESC";
-        case 6 -> countSubquery + " ASC";
-        case 7 -> countSubquery + " DESC";
-        default -> "g.guild_id ASC";
-      };
-      String sql =
-          "SELECT g.* FROM game_guild g LEFT JOIN game_character ch"
-              + " ON ch.id=g.master_character_id AND " + aliveCh
-              + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
-              + searchColumn + " LIKE ? ORDER BY " + orderBy;
-      try (PreparedStatement findGameGuild = connection.prepareStatement(sql)) {
-        findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
-        findGameGuild.setInt(2, localSearchIndex);
-        findGameGuild.setInt(3, localSearchIndex);
-        findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
-        var matches = new ArrayList<GuildDao.Guild>();
-        try (ResultSet rows = findGameGuild.executeQuery()) {
-          while (rows.next()) {
-            matches.add(GuildDirectory.read(rows));
-          }
+    String aliveCh = alivePredicate(database, connection, "ch");
+    String memberCountJoin = "";
+    if (searchIndex2 == 6 || searchIndex2 == 7) {
+      String aliveMember = alivePredicate(database, connection, "gc");
+      memberCountJoin =
+          " LEFT JOIN (SELECT gm.guild_id, COUNT(*) AS member_count"
+              + " FROM guild_member gm JOIN game_character gc ON gc.id=gm.character_id"
+              + " WHERE " + aliveMember
+              + " GROUP BY gm.guild_id) mc ON mc.guild_id=g.id";
+    }
+    String orderBy = switch (searchIndex2) {
+      case 1 -> "g.guild_id DESC";
+      case 2 -> "COALESCE(ch.name,'') ASC";
+      case 3 -> "COALESCE(ch.name,'') DESC";
+      case 4 -> "g.level ASC";
+      case 5 -> "g.level DESC";
+      case 6 -> "COALESCE(mc.member_count, 0) ASC, g.guild_id ASC";
+      case 7 -> "COALESCE(mc.member_count, 0) DESC, g.guild_id ASC";
+      default -> "g.guild_id ASC";
+    };
+    return "SELECT g.id, g.guild_id, g.promotion, g.master_character_id,"
+        + " g.level, g.capacity, g.novice, g.hidden"
+        + " FROM game_guild g LEFT JOIN game_character ch"
+        + " ON ch.id=g.master_character_id AND " + aliveCh
+        + memberCountJoin
+        + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
+        + searchColumn + " LIKE ? ORDER BY " + orderBy + " LIMIT ?";
+  }
+
+  private static GuildDao.Guild readSearchGuild(ResultSet rows) throws SQLException {
+    return new GuildDao.Guild(
+        rows.getLong("id"),
+        rows.getString("guild_id"),
+        rows.getString("promotion"),
+        rows.getLong("master_character_id"),
+        rows.getInt("level"),
+        rows.getInt("capacity"),
+        rows.getInt("novice") != 0,
+        rows.getInt("hidden") != 0,
+        "",
+        "",
+        "",
+        0L);
+  }
+
+  public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
+      int localSearchIndex, int searchIndex2) {
+    return search(searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2,
+        DEFAULT_SEARCH_LIMIT);
+  }
+
+  public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
+      int localSearchIndex, int searchIndex2, int limit) {
+    int boundedLimit = Math.max(1, Math.min(limit, MAX_SEARCH_LIMIT));
+    try (Connection connection = db.open();
+        PreparedStatement findGameGuild = connection.prepareStatement(
+            buildSearchSql(db, connection, searchIndex, searchIndex2))) {
+      findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
+      findGameGuild.setInt(2, localSearchIndex);
+      findGameGuild.setInt(3, localSearchIndex);
+      findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
+      findGameGuild.setInt(5, boundedLimit);
+      var matches = new ArrayList<GuildDao.Guild>();
+      try (ResultSet rows = findGameGuild.executeQuery()) {
+        while (rows.next()) {
+          matches.add(readSearchGuild(rows));
         }
-        return matches;
       }
+      return matches;
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
