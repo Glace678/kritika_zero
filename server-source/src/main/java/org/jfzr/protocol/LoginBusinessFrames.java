@@ -13,12 +13,17 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.function.IntSupplier;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -32,6 +37,7 @@ import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.FeatureService;
+import org.jfzr.forensics.L120CanonicalJson;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -42,32 +48,8 @@ public final class LoginBusinessFrames {
   private static final Logger log = LoggerFactory.getLogger(LoginBusinessFrames.class);
   private static final RawLzmaCodec.Properties OPTION_LZMA =
       new RawLzmaCodec.Properties(3, 0, 2, 16384);
-  private static final String SANITIZE_OP_SQL =
-      """
-      SELECT
-        CASE WHEN json_valid(?) = 1 AND json_type(?, '$.OP') = 'array' THEN
-          (SELECT group_concat(COALESCE(json_extract(value, '$.Name'), ''), ',')
-           FROM json_each(?, '$.OP')
-           WHERE type = 'object'
-             AND (LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) = 'secondpassword_notuse'
-                  OR LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) LIKE 'secondpassword\\_%' ESCAPE '\\'))
-        END,
-        CASE WHEN json_valid(?) = 1 AND json_type(?, '$.OP') = 'array' THEN
-          json_set(
-            ?,
-            '$.OP',
-            json(COALESCE((
-              SELECT json_group_array(
-                CASE WHEN type IN ('object', 'array') THEN json(value) ELSE value END
-              )
-              FROM json_each(?, '$.OP')
-              WHERE NOT (type = 'object'
-                AND (LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) = 'secondpassword_notuse'
-                     OR LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) LIKE 'secondpassword\\_%' ESCAPE '\\'))
-            ), '[]'))
-          )
-        ELSE ? END
-      """;
+  private static final String EMPTY_CANONICAL_OPTION_JSON =
+      "{\"IC\":{\"Commands\":[]},\"OP\":[],\"Ver\":1}";
 
   private record SanitizedOptions(String json, String strippedKeys) {}
 
@@ -303,14 +285,14 @@ public final class LoginBusinessFrames {
     }
 
     String decoded = decodeAccountOptionJson(input);
+    SanitizedOptions sanitized = sanitizeSecurityOptions(decoded);
+    if (sanitized.strippedKeys() != null) {
+      log.warn(
+          "[Gateway] Stripped reserved AccountOption keys accountId={} keys={}",
+          account,
+          sanitized.strippedKeys());
+    }
     try (var connection = this.db.open()) {
-      SanitizedOptions sanitized = sanitizeSecurityOptions(connection, decoded);
-      if (sanitized.strippedKeys() != null) {
-        log.warn(
-            "[Gateway] Stripped reserved AccountOption keys accountId={} keys={}",
-            account,
-            sanitized.strippedKeys());
-      }
       AccountOptionDao.update(connection, account, sanitized.json());
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot persist account options", failure);
@@ -350,54 +332,353 @@ public final class LoginBusinessFrames {
     }
   }
 
-  private static SanitizedOptions sanitizeSecurityOptions(Connection connection, String json)
-      throws SQLException {
-    try (var query = connection.prepareStatement(SANITIZE_OP_SQL)) {
-      for (int i = 1; i <= 8; i++) {
-        query.setString(i, json);
-      }
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return new SanitizedOptions(json, null);
-        }
-        String stripped = rows.getString(1);
-        return stripped == null
-            ? new SanitizedOptions(json, null)
-            : new SanitizedOptions(rows.getString(2), stripped);
+  private static SanitizedOptions sanitizeSecurityOptions(String json) {
+    Map<String, Object> root = L120CanonicalJson.parseObject(json);
+    return stripReservedOptions(root);
+  }
+
+  private static SanitizedOptions stripReservedOptions(Map<String, Object> root) {
+    Object opValue = root.get("OP");
+    if (!(opValue instanceof List<?> opList)) {
+      return new SanitizedOptions(L120CanonicalJson.toCanonicalJson(root), null);
+    }
+    List<Object> kept = new ArrayList<>(opList.size());
+    List<String> stripped = new ArrayList<>();
+    for (Object item : opList) {
+      String reservedName = extractReservedOptionName(item);
+      if (reservedName != null) {
+        stripped.add(reservedName);
+      } else {
+        kept.add(item);
       }
     }
+    root.put("OP", kept);
+    String strippedKeys = stripped.isEmpty() ? null : String.join(",", stripped);
+    return new SanitizedOptions(L120CanonicalJson.toCanonicalJson(root), strippedKeys);
+  }
+
+  private static String extractReservedOptionName(Object item) {
+    if (!(item instanceof Map<?, ?> entry)) {
+      return null;
+    }
+    if (entry.get("Name") instanceof String name) {
+      String normalized = normalizeOptionName(name);
+      if (isNormalizedReservedSecurityOptionName(normalized)) {
+        return normalized;
+      }
+    }
+    return null;
+  }
+
+  private static boolean isReservedSecurityOptionName(String name) {
+    return isNormalizedReservedSecurityOptionName(normalizeOptionName(name));
+  }
+
+  private static boolean isNormalizedReservedSecurityOptionName(String normalized) {
+    return normalized.equals("secondpassword_notuse")
+        || normalized.startsWith("secondpassword_");
+  }
+
+  private static String normalizeOptionName(String name) {
+    int start = 0;
+    int end = name.length();
+    while (start < end && isWhitespaceOrControl(name.charAt(start))) {
+      start++;
+    }
+    while (end > start && isWhitespaceOrControl(name.charAt(end - 1))) {
+      end--;
+    }
+    return name.substring(start, end).toLowerCase(Locale.ROOT);
+  }
+
+  private static boolean isWhitespaceOrControl(char ch) {
+    return ch <= 0x20
+        || Character.isWhitespace(ch)
+        || Character.isSpaceChar(ch)
+        || Character.isISOControl(ch);
   }
 
   private String resolveAuthoritativeOptionJson(Connection connection, long account, String json)
       throws SQLException {
-    boolean configured;
+    if (!isSecondPasswordConfigured(connection, account)) {
+      return json;
+    }
+    SanitizedOptions sanitized = sanitizeOrRecoverDownlinkOptions(account, json);
+    if (sanitized.strippedKeys() == null && sanitized.json().equals(json)) {
+      return json;
+    }
+    updateStoredOptionJson(connection, account, sanitized.json());
+    if (sanitized.strippedKeys() != null) {
+      log.warn(
+          "[Gateway] Cleaned stored reserved AccountOption keys on downlink accountId={} keys={}",
+          account,
+          sanitized.strippedKeys());
+    }
+    return sanitized.json();
+  }
+
+  private static boolean isSecondPasswordConfigured(Connection connection, long account)
+      throws SQLException {
     try (var query =
         connection.prepareStatement(
             "SELECT is_configured FROM account_secondary_password_state WHERE account_id=?")) {
       query.setLong(1, account);
       try (var rows = query.executeQuery()) {
-        configured = rows.next() && rows.getInt(1) == 1;
+        return rows.next() && rows.getInt(1) == 1;
       }
     }
-    if (!configured) {
-      return json;
-    }
-    SanitizedOptions sanitized = sanitizeSecurityOptions(connection, json);
-    if (sanitized.strippedKeys() == null) {
-      return json;
-    }
+  }
+
+  private static void updateStoredOptionJson(Connection connection, long account, String json)
+      throws SQLException {
     try (var update =
         connection.prepareStatement(
             "UPDATE account_protocol_option SET json_value=?,updated_at=CURRENT_TIMESTAMP WHERE account_id=?")) {
-      update.setString(1, sanitized.json());
+      update.setString(1, json);
       update.setLong(2, account);
       update.executeUpdate();
     }
-    log.warn(
-        "[Gateway] Cleaned stored reserved AccountOption keys on downlink accountId={} keys={}",
-        account,
-        sanitized.strippedKeys());
-    return sanitized.json();
+  }
+
+  private static SanitizedOptions sanitizeOrRecoverDownlinkOptions(long account, String json) {
+    try {
+      return sanitizeSecurityOptions(json);
+    } catch (L120CanonicalJson.JsonSyntaxException ex) {
+      log.warn(
+          "[Gateway] Recovering malformed or duplicate-key stored AccountOption on downlink accountId={} reason={}",
+          account,
+          ex.getMessage());
+      return recoverHistoricalOptions(json);
+    }
+  }
+
+  private static SanitizedOptions recoverHistoricalOptions(String json) {
+    if (json == null || json.length() > L120CanonicalJson.MAX_INPUT_BYTES) {
+      return new SanitizedOptions(EMPTY_CANONICAL_OPTION_JSON, null);
+    }
+    try {
+      Map<String, Object> root =
+          new LenientOptionJsonParser(json, L120CanonicalJson.MAX_NESTING_DEPTH).parseRootObject();
+      return stripReservedOptions(root);
+    } catch (IllegalArgumentException unrecoverable) {
+      return new SanitizedOptions(EMPTY_CANONICAL_OPTION_JSON, null);
+    }
+  }
+
+  /** Bounded-depth lenient JSON parser used solely to recover historical dirty DB rows on downlink. */
+  private static final class LenientOptionJsonParser {
+    private final String input;
+    private final int length;
+    private final int maxDepth;
+    private int pos;
+
+    LenientOptionJsonParser(String input, int maxDepth) {
+      this.input = input;
+      this.length = input.length();
+      this.maxDepth = maxDepth;
+    }
+
+    Map<String, Object> parseRootObject() {
+      skipWhitespace();
+      if (pos >= length || input.charAt(pos) != '{') {
+        throw new IllegalArgumentException("expected_object_root");
+      }
+      Map<String, Object> root = parseObject(0);
+      skipWhitespace();
+      if (pos != length) {
+        throw new IllegalArgumentException("trailing_characters");
+      }
+      return root;
+    }
+
+    private Object parseValue(int depth) {
+      skipWhitespace();
+      if (pos >= length) {
+        throw new IllegalArgumentException("unexpected_eof");
+      }
+      char ch = input.charAt(pos);
+      return switch (ch) {
+        case '{' -> parseObject(depth);
+        case '[' -> parseArray(depth);
+        case '"' -> parseString();
+        case 't' -> parseLiteral("true", Boolean.TRUE);
+        case 'f' -> parseLiteral("false", Boolean.FALSE);
+        case 'n' -> parseLiteral("null", null);
+        default -> parseNumber();
+      };
+    }
+
+    private Map<String, Object> parseObject(int depth) {
+      ensureDepth(depth);
+      pos++;
+      skipWhitespace();
+      TreeMap<String, Object> map = new TreeMap<>();
+      if (peek('}')) {
+        pos++;
+        return map;
+      }
+      while (true) {
+        parseEntry(map, depth + 1);
+        skipWhitespace();
+        if (peek('}')) {
+          pos++;
+          return map;
+        }
+        expect(',');
+        skipWhitespace();
+      }
+    }
+
+    private void parseEntry(TreeMap<String, Object> map, int nextDepth) {
+      String key = parseString();
+      skipWhitespace();
+      expect(':');
+      Object value = parseValue(nextDepth);
+      if ("Name".equals(key)
+          && map.get(key) instanceof String prev
+          && isReservedSecurityOptionName(prev)) {
+        return;
+      }
+      map.put(key, value);
+    }
+
+    private List<Object> parseArray(int depth) {
+      ensureDepth(depth);
+      pos++;
+      skipWhitespace();
+      List<Object> list = new ArrayList<>();
+      if (peek(']')) {
+        pos++;
+        return list;
+      }
+      while (true) {
+        list.add(parseValue(depth + 1));
+        skipWhitespace();
+        if (peek(']')) {
+          pos++;
+          return list;
+        }
+        expect(',');
+        skipWhitespace();
+      }
+    }
+
+    private String parseString() {
+      expect('"');
+      StringBuilder out = new StringBuilder();
+      while (pos < length) {
+        char ch = input.charAt(pos++);
+        if (ch == '"') {
+          return out.toString();
+        }
+        out.append(ch == '\\' ? parseEscape() : ch);
+      }
+      throw new IllegalArgumentException("unterminated_string");
+    }
+
+    private char parseEscape() {
+      if (pos >= length) {
+        throw new IllegalArgumentException("unterminated_escape");
+      }
+      char esc = input.charAt(pos++);
+      return switch (esc) {
+        case '"' -> '"';
+        case '\\' -> '\\';
+        case '/' -> '/';
+        case 'b' -> '\b';
+        case 'f' -> '\f';
+        case 'n' -> '\n';
+        case 'r' -> '\r';
+        case 't' -> '\t';
+        case 'u' -> parseUnicodeEscape();
+        default -> throw new IllegalArgumentException("invalid_escape");
+      };
+    }
+
+    private char parseUnicodeEscape() {
+      if (pos + 4 > length) {
+        throw new IllegalArgumentException("short_unicode_escape");
+      }
+      int code = 0;
+      for (int i = 0; i < 4; i++) {
+        int digit = Character.digit(input.charAt(pos++), 16);
+        if (digit < 0) {
+          throw new IllegalArgumentException("invalid_hex_digit");
+        }
+        code = (code << 4) | digit;
+      }
+      return (char) code;
+    }
+
+    private Number parseNumber() {
+      int start = pos;
+      if (peek('-')) {
+        pos++;
+      }
+      while (pos < length && isNumberChar(input.charAt(pos))) {
+        pos++;
+      }
+      String token = input.substring(start, pos);
+      if (token.isEmpty()) {
+        throw new IllegalArgumentException("invalid_number");
+      }
+      try {
+        if (token.indexOf('.') >= 0 || token.indexOf('e') >= 0 || token.indexOf('E') >= 0) {
+          return new BigDecimal(token);
+        }
+        return parseIntegerToken(token);
+      } catch (NumberFormatException ex) {
+        throw new IllegalArgumentException("invalid_number", ex);
+      }
+    }
+
+    private static Number parseIntegerToken(String token) {
+      try {
+        return Long.parseLong(token);
+      } catch (NumberFormatException overflow) {
+        return new BigInteger(token);
+      }
+    }
+
+    private static boolean isNumberChar(char ch) {
+      return (ch >= '0' && ch <= '9')
+          || ch == '.'
+          || ch == 'e'
+          || ch == 'E'
+          || ch == '+'
+          || ch == '-';
+    }
+
+    private Object parseLiteral(String expected, Object value) {
+      if (!input.startsWith(expected, pos)) {
+        throw new IllegalArgumentException("invalid_literal");
+      }
+      pos += expected.length();
+      return value;
+    }
+
+    private void ensureDepth(int depth) {
+      if (depth >= maxDepth) {
+        throw new IllegalArgumentException("max_nesting_depth_exceeded");
+      }
+    }
+
+    private void skipWhitespace() {
+      while (pos < length && isWhitespaceOrControl(input.charAt(pos))) {
+        pos++;
+      }
+    }
+
+    private boolean peek(char expected) {
+      return pos < length && input.charAt(pos) == expected;
+    }
+
+    private void expect(char expected) {
+      if (!peek(expected)) {
+        throw new IllegalArgumentException("expected_" + expected);
+      }
+      pos++;
+    }
   }
 
   public void clearInputCommandReset(Session session, Packet packet) {

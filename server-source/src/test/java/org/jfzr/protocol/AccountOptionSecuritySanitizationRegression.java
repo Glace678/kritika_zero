@@ -60,7 +60,8 @@ public final class AccountOptionSecuritySanitizationRegression {
         Statement st = conn.createStatement()) {
       st.execute(
           "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL,"
-              + " password_hash TEXT NOT NULL, banned INTEGER NOT NULL DEFAULT 0)");
+              + " password_hash TEXT NOT NULL, publisher TEXT NOT NULL DEFAULT '',"
+              + " banned INTEGER NOT NULL DEFAULT 0, cash_point INTEGER NOT NULL DEFAULT 0)");
       st.execute(
           "CREATE TABLE account_protocol_option(account_id INTEGER PRIMARY KEY,"
               + " json_value TEXT NOT NULL, input_command_reset INTEGER NOT NULL DEFAULT 0,"
@@ -122,6 +123,36 @@ public final class AccountOptionSecuritySanitizationRegression {
         !emptyStored.toLowerCase(Locale.ROOT).contains("secondpassword_"),
         "Scenario A strips sole SecondPassword_NotUse entry: " + emptyStored);
     check(isOpJsonArray(db, 101L), "Scenario A preserves empty [] array shape for $.OP");
+
+    String whitespaceControlBypassJson =
+        "{\"Ver\":1,\"IC\":{\"Commands\":[]},"
+            + "\"OP\":["
+            + "{\"Name\":\"BgmVolume\",\"Value\":\"77\"},"
+            + "{\"Name\":\"\\tSecondPassword_NotUse\",\"Value\":\"true\"},"
+            + "{\"Name\":\"\\nSecondPassword_NotUse\\r\",\"Value\":\"true\"},"
+            + "{\"Name\":\"\\u000bSecondPassword_Extra\\u00a0\",\"Value\":\"1\"},"
+            + "{\"Name\":\" \\t\\u00a0sEcOnDpAsSwOrD_cUsToM\\r\\n\",\"Value\":\"true\"}"
+            + "]}";
+    frames.updateAccountOption(session, buildUpdatePacket(101L, whitespaceControlBypassJson));
+    String wsStored = readStoredJson(db, 101L);
+    check(wsStored.contains("\"BgmVolume\""), "Scenario A whitespace bypass keeps BgmVolume");
+    check(
+        !wsStored.toLowerCase(Locale.ROOT).contains("secondpassword_"),
+        "Scenario A strips whitespace/control-padded SecondPassword_* keys: " + wsStored);
+    check(
+        wsStored.equals(
+            "{\"IC\":{\"Commands\":[]},\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"77\"}],\"Ver\":1}"),
+        "Scenario A writes canonical JSON after stripping whitespace/control bypass: " + wsStored);
+
+    String unstrippedNonCanonicalJson =
+        "  { \"Ver\" : 1 , \"OP\" : [ { \"Value\" : \"95\" , \"Name\" : \"BgmVolume\" } ] ,"
+            + " \"IC\" : { \"Commands\" : [] } }  ";
+    frames.updateAccountOption(session, buildUpdatePacket(101L, unstrippedNonCanonicalJson));
+    String canonicalStored = readStoredJson(db, 101L);
+    check(
+        canonicalStored.equals(
+            "{\"IC\":{\"Commands\":[]},\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"95\"}],\"Ver\":1}"),
+        "Scenario A writes canonical JSON even when no reserved key is present: " + canonicalStored);
   }
 
   private static void verifyScenarioBHistoricalDirtyDownlink(
@@ -156,6 +187,54 @@ public final class AccountOptionSecuritySanitizationRegression {
     check(
         !decodedRequested.toLowerCase(Locale.ROOT).contains("secondpassword_"),
         "Scenario B requestedAccountOption strips historical SecondPassword_*: " + decodedRequested);
+
+    String dirtyDuplicateName =
+        "{\"Ver\":1,\"IC\":{\"Commands\":[]},"
+            + "\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"65\"},"
+            + "{\"Name\":\"safe\",\"Name\":\"SecondPassword_NotUse\",\"Value\":\"true\"},"
+            + "{\"Name\":\"SecondPassword_Extra\",\"Name\":\"safe2\",\"Value\":\"1\"}]}";
+    writeRawStoredJson(db, 102L, dirtyDuplicateName);
+    Packet recoveredByOpcode = frames.byOpcode(session, 2151);
+    check(recoveredByOpcode.opcode() == 0x0867, "Scenario B duplicate-key byOpcode returns 0x0867");
+    String decodedRecovered = decodeDownlinkJson(recoveredByOpcode);
+    check(
+        decodedRecovered.equals(
+            "{\"IC\":{\"Commands\":[]},\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"65\"}],\"Ver\":1}"),
+        "Scenario B duplicate-key downlink recovers and strips reserved entries: " + decodedRecovered);
+    check(
+        readStoredJson(db, 102L).equals(decodedRecovered),
+        "Scenario B duplicate-key downlink persists cleaned canonical JSON");
+
+    String dirtyTabPrefix =
+        "{\"Ver\":1,\"IC\":{\"Commands\":[]},"
+            + "\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"55\"},"
+            + "{\"Name\":\"\\tSecondPassword_NotUse\",\"Value\":\"true\"}]}";
+    writeRawStoredJson(db, 102L, dirtyTabPrefix);
+    Packet recoveredRequested = frames.requestedAccountOption(session, queryPacket);
+    check(
+        recoveredRequested.opcode() == 0x0867,
+        "Scenario B tab-prefixed requestedAccountOption returns 0x0867");
+    String decodedTabRecovered = decodeDownlinkJson(recoveredRequested);
+    check(
+        decodedTabRecovered.equals(
+            "{\"IC\":{\"Commands\":[]},\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"55\"}],\"Ver\":1}"),
+        "Scenario B tab-prefixed downlink strips reserved key and canonicalizes: "
+            + decodedTabRecovered);
+    check(
+        readStoredJson(db, 102L).equals(decodedTabRecovered),
+        "Scenario B tab-prefixed downlink persists cleaned canonical JSON");
+
+    writeRawStoredJson(db, 102L, "[]");
+    Packet fallbackRecovered = frames.byOpcode(session, 2151);
+    check(fallbackRecovered.opcode() == 0x0867, "Scenario B non-object JSON byOpcode returns 0x0867");
+    String decodedFallback = decodeDownlinkJson(fallbackRecovered);
+    check(
+        decodedFallback.equals("{\"IC\":{\"Commands\":[]},\"OP\":[],\"Ver\":1}"),
+        "Scenario B non-object JSON downlink falls back to empty canonical JSON: "
+            + decodedFallback);
+    check(
+        readStoredJson(db, 102L).equals(decodedFallback),
+        "Scenario B non-object JSON downlink persists canonical fallback");
   }
 
   private static void verifyScenarioCUnconfiguredCompatibility(
@@ -188,6 +267,32 @@ public final class AccountOptionSecuritySanitizationRegression {
     expectIllegalArg(
         () -> frames.updateAccountOption(session, buildUpdatePacket(101L, "{not-valid-json")),
         "malformed JSON rejected with IllegalArgumentException");
+    expectIllegalArg(
+        () ->
+            frames.updateAccountOption(
+                session,
+                buildUpdatePacket(
+                    101L,
+                    "{\"Ver\":1,\"IC\":{\"Commands\":[]},"
+                        + "\"OP\":[{\"Name\":\"safe\",\"Name\":\"SecondPassword_NotUse\",\"Value\":\"true\"}]}")),
+        "duplicate Name key rejected with IllegalArgumentException");
+    expectIllegalArg(
+        () ->
+            frames.updateAccountOption(
+                session,
+                buildUpdatePacket(
+                    101L,
+                    "{\"Ver\":1,\"IC\":{\"Commands\":[]},"
+                        + "\"OP\":[{\"\\u004eame\":\"safe\",\"Name\":\"\\u0009SecondPassword_NotUse\",\"Value\":\"true\"}]}")),
+        "unicode-escaped duplicate Name key rejected with IllegalArgumentException");
+    expectIllegalArg(
+        () ->
+            frames.updateAccountOption(
+                session,
+                buildUpdatePacket(
+                    101L,
+                    "{\"Ver\":1,\"IC\":{\"Commands\":[]},\"OP\":[],\"OP\":[{\"Name\":\"BgmVolume\",\"Value\":\"50\"}]}")),
+        "duplicate root OP key rejected with IllegalArgumentException");
     expectIllegalArg(
         () ->
             frames.updateAccountOption(
