@@ -22,6 +22,7 @@ import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.SessionValuesDao.SecondPasswordOutcome;
+import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -305,15 +306,17 @@ public final class P12EventSessionService {
       return false;
     }
     int characterId = clientSession.characterId();
-    if (P12SessionCaptchaStore.hasPending(characterId)) {
-      return false;
-    }
     P12WaveStateDao stateDao =
         context.database() == null
             ? null
             : new P12WaveStateDao(
                 context.database(), P12WaveRouter.batchEngineFor(context.database()));
-    Packet issuePacket = issueCaptchaChallenge(stateDao, characterId);
+    if (P12SessionCaptchaStore.isBlocked(stateDao, characterId, clientSession)
+        && P12SessionCaptchaStore.hasActiveKey(stateDao, characterId, clientSession)) {
+      return false;
+    }
+    Packet issuePacket =
+        P12SessionCaptchaStore.issueChallenge(stateDao, clientSession, characterId, null);
     if (clientSession.channel() != null && clientSession.channel().isActive()) {
       context.sendPacket(clientSession, issuePacket);
     }
@@ -408,11 +411,15 @@ public final class P12EventSessionService {
         return;
       }
       if ("PreventLeavingSystem".equals(systemName)) {
+        requireCaptchaCleared(stateDao, characterId, clientSession);
         P12PreventLeavingTimeAttackService.handle(
             stateDao, characterId, clientSession, packet, overrides);
         return;
       }
       if ("EventSystem".equals(systemName)) {
+        if (!isReadOnlyEventOpcode(opcode)) {
+          requireCaptchaCleared(stateDao, characterId, clientSession);
+        }
         if (opcode == OP_SCHOOL_ATTENDANCE_V1 || opcode == OP_SCHOOL_ATTENDANCE_V2) {
           P12ConfiguredEventService.defaultInstance()
               .handleSchoolAttendance(stateDao, characterId, clientSession, packet, overrides);
@@ -427,6 +434,21 @@ public final class P12EventSessionService {
       body.done();
     } catch (BusinessRejectionException rejected) {
       SocialBody.reject(packet, overrides);
+    }
+  }
+
+  private static boolean isReadOnlyEventOpcode(int opcode) {
+    return opcode == OP_EVENT_FATIGUE
+        || opcode == OP_BINGO_DATA
+        || opcode == OP_EVENT_PUZZLE_INFO
+        || opcode == OP_EVENT_GACHA_GET;
+  }
+
+  private static void requireCaptchaCleared(
+      P12WaveStateDao stateDao, int characterId, Session clientSession) {
+    if (P12SessionCaptchaStore.isBlocked(stateDao, characterId, clientSession)
+        || FairPlayReportBridge.isHighRisk(clientSession)) {
+      throw new BusinessRejectionException("captcha verification required");
     }
   }
 
