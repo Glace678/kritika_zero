@@ -141,14 +141,16 @@ final class InventoryStorageStore {
 
   static long addStorage(FeatureDb owner, long characterId, long itemRow, String item, String product,
       String storedTab, int stack) {
+    if (stack <= 0) {
+      throw new IllegalArgumentException("Storage stack must be positive: " + stack);
+    }
     String label = StorageTab.writeLabel(storedTab);
-    int quantity = Math.max(1, stack);
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       int slot = nextSlotIndex(connection, characterId, label);
-      long id = insert(connection, characterId, itemRow, item, product, label, slot, quantity);
+      long id = insert(connection, characterId, itemRow, item, product, label, slot, stack);
       tx.commit();
       FeatureDb.log.info("[storage] added char={} tab={} slot={} item={} count={} id={}",
-          characterId, label, slot, item, quantity, id);
+          characterId, label, slot, item, stack, id);
       return id;
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot add item to storage", failure);
