@@ -15,7 +15,9 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -38,10 +40,21 @@ public final class L012UseCardItemHandler {
 
   private static final Set<String> PREFERRED_CARD_PARAM_KEYS =
       Set.of("cardid", "randomcardid", "card", "cardkey");
-  private static final DateTimeFormatter SQLITE_UTC_DATETIME =
-      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-  private static final DateTimeFormatter SQLITE_UTC_DATETIME_FRAC =
-      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+  private static final DateTimeFormatter FLEXIBLE_LOCAL_DATE_TIME =
+      new DateTimeFormatterBuilder()
+          .append(DateTimeFormatter.ISO_LOCAL_DATE)
+          .appendLiteral('T')
+          .appendValue(ChronoField.HOUR_OF_DAY, 2)
+          .appendLiteral(':')
+          .appendValue(ChronoField.MINUTE_OF_HOUR, 2)
+          .optionalStart()
+          .appendLiteral(':')
+          .appendValue(ChronoField.SECOND_OF_MINUTE, 2)
+          .optionalStart()
+          .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+          .optionalEnd()
+          .optionalEnd()
+          .toFormatter(Locale.ROOT);
 
   private final L012CardSyncAndCacheHook syncHook;
   private final Clock clock;
@@ -97,6 +110,7 @@ public final class L012UseCardItemHandler {
     String resolvedCardId;
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
+      verifyCharacterOwnership(connection, accountId, characterId);
       chosen = loadUniqueInventorySlot(connection, characterId, slotIndex, tab, count);
       validateNotExpired(chosen.expireTime(), nowUtc);
       resolvedCardId = resolveTargetCardId(connection, chosen.itemId());
@@ -119,6 +133,24 @@ public final class L012UseCardItemHandler {
     }
     if (count < 1 || count > MAX_MINT_COUNT) {
       throw new IllegalArgumentException("Invalid card item use count: " + count);
+    }
+  }
+
+  private static void verifyCharacterOwnership(
+      Connection connection, long accountId, long characterId) throws SQLException {
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException("Character not found for 0x4FBB: " + characterId);
+        }
+        long ownerAccountId = rs.getLong(1);
+        if (ownerAccountId != accountId) {
+          throw new IllegalArgumentException(
+              "Character " + characterId + " does not belong to account " + accountId);
+        }
+      }
     }
   }
 
@@ -174,15 +206,28 @@ public final class L012UseCardItemHandler {
   }
 
   static Instant parseExpireInstantUtc(String raw) {
-    Instant parsed = tryParseInstant(raw);
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    String normalized = normalizeExpireText(raw);
+    Instant parsed = tryParseInstant(normalized);
     if (parsed != null) {
       return parsed;
     }
-    parsed = tryParseLocalDateTimeUtc(raw);
+    parsed = tryParseLocalDateTimeUtc(normalized);
     if (parsed != null) {
       return parsed;
     }
-    return tryParseLocalDateUtc(raw);
+    return tryParseLocalDateUtc(normalized);
+  }
+
+  private static String normalizeExpireText(String raw) {
+    String trimmed = raw.trim();
+    int spaceIdx = trimmed.indexOf(' ');
+    if (spaceIdx > 0) {
+      return trimmed.substring(0, spaceIdx) + 'T' + trimmed.substring(spaceIdx + 1);
+    }
+    return trimmed;
   }
 
   private static Instant tryParseInstant(String raw) {
@@ -200,18 +245,10 @@ public final class L012UseCardItemHandler {
 
   private static Instant tryParseLocalDateTimeUtc(String raw) {
     try {
-      return LocalDateTime.parse(raw).toInstant(ZoneOffset.UTC);
+      return LocalDateTime.parse(raw, FLEXIBLE_LOCAL_DATE_TIME).toInstant(ZoneOffset.UTC);
     } catch (DateTimeParseException ignored) {
-      // Try SQLite space-separated timestamp formats.
+      return null;
     }
-    for (DateTimeFormatter fmt : List.of(SQLITE_UTC_DATETIME, SQLITE_UTC_DATETIME_FRAC)) {
-      try {
-        return LocalDateTime.parse(raw, fmt).toInstant(ZoneOffset.UTC);
-      } catch (DateTimeParseException ignored) {
-        // Try next formatter.
-      }
-    }
-    return null;
   }
 
   private static Instant tryParseLocalDateUtc(String raw) {

@@ -77,6 +77,7 @@ public final class L012SyncAndUseCardItemTest {
         testNullSafeOfflineHookBehavior();
         testPassiveCacheInvalidationAfterStarUpgradeAndDecision(db, resRoot.toString());
         testUseCardItemExpirationGuardAndItemInfoMapping(db, resRoot.toString());
+        testCharacterOwnershipAndExtendedExpireFormats(db);
       }
       System.out.println("PASS L012SyncAndUseCardItemTest assertions=" + assertions);
     } finally {
@@ -313,6 +314,118 @@ public final class L012SyncAndUseCardItemTest {
         () -> handler.useCardItem(db, 1L, 101L, 18, 1, null, null),
         "0x4FBB 非法 expire_time 格式必须按 fail-closed 拒单");
     check(syncCalls.get() == 3, "所有拒单路径均未误触发状态同步");
+  }
+
+  private static void testCharacterOwnershipAndExtendedExpireFormats(Database db) throws Exception {
+    Instant fixedNow = Instant.parse("2026-06-15T12:00:00Z");
+    Clock fixedClock = Clock.fixed(fixedNow, ZoneOffset.UTC);
+    AtomicInteger syncCalls = new AtomicInteger();
+    L012CardSyncAndCacheHook hook =
+        L012CardSyncAndCacheHook.of(
+            CollectionPassiveService::invalidateAccount,
+            (ctx, session) -> syncCalls.incrementAndGet());
+    L012UseCardItemHandler handler = new L012UseCardItemHandler(hook, fixedClock);
+
+    execSql(db, "INSERT INTO account VALUES (2,'bob')");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(id,character_id,item_id,stack_count,slot_index,tab,"
+            + "equipped,expire_time) VALUES"
+            + " (301,101,'Item_Pack_Alpha',2,30,1,0,'2028-05-01 12:30'),"
+            + " (302,101,'Item_Pack_Alpha',2,31,1,0,'2028-05-01 12:30:00.123456'),"
+            + " (303,101,'Item_Pack_Alpha',1,32,1,0,'2028-05-01 12:30:00.1'),"
+            + " (304,101,'Item_Pack_Alpha',1,33,1,0,'2028-05-01'),"
+            + " (305,101,'Item_Pack_Alpha',1,34,1,0,'2026-06-15 20:00:01+08:00'),"
+            + " (306,101,'Item_Pack_Alpha',2,35,1,0,'2026-06-15 11:59'),"
+            + " (307,101,'Item_Pack_Alpha',2,36,1,0,'2026-06-15 12:00:00.000000'),"
+            + " (308,101,'Item_Pack_Alpha',2,37,1,0,'2026-06-15 20:00:00+08:00'),"
+            + " (309,101,'Item_Pack_Alpha',2,38,1,0,'2028-05-01 12:30:00 extra')");
+
+    long alphaBefore =
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'");
+
+    // 1. 跨账号越权（accountId != game_character.account_id）原子拒单且零变更
+    rejectsIllegalArgument(
+        () -> handler.useCardItem(db, 2L, 101L, 30, 1, null, null),
+        "0x4FBB 跨账号使用他人角色背包道具必须拒单");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=301") == 2,
+        "跨账号拒单后受害者背包数量不变");
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_card WHERE account_id=2") == 0,
+        "跨账号拒单后攻击者账号不得获得任何卡牌");
+    check(
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'")
+            == alphaBefore,
+        "跨账号拒单后原账号卡牌数量不变");
+    check(syncCalls.get() == 0, "跨账号拒单后不触发状态同步");
+
+    // 2. 角色不存在原子拒单且零变更
+    rejectsIllegalArgument(
+        () -> handler.useCardItem(db, 1L, 999L, 30, 1, null, null),
+        "0x4FBB 角色不存在时必须拒单");
+    check(
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'")
+            == alphaBefore,
+        "角色不存在拒单后不发卡");
+    check(syncCalls.get() == 0, "角色不存在拒单后不触发状态同步");
+
+    // 3. 兼容主干 FeaturePackets.parseExpire 格式的合法未过期道具正常核销
+    var resMinute = handler.useCardItem(db, 1L, 101L, 30, 1, null, null);
+    check(
+        "Card_Alpha".equals(resMinute.resolvedCardId()) && syncCalls.get() == 1,
+        "0x4FBB YYYY-MM-DD HH:MM 未过期道具正常核销");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=301") == 1,
+        "YYYY-MM-DD HH:MM 核销后背包正确扣减");
+
+    var resMicros = handler.useCardItem(db, 1L, 101L, 31, 1, null, null);
+    check(
+        "Card_Alpha".equals(resMicros.resolvedCardId()) && syncCalls.get() == 2,
+        "0x4FBB 6位小数秒未过期道具正常核销");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=302") == 1,
+        "6位小数秒核销后背包正确扣减");
+
+    var resOneFrac = handler.useCardItem(db, 1L, 101L, 32, 1, null, null);
+    check(
+        "Card_Alpha".equals(resOneFrac.resolvedCardId()) && syncCalls.get() == 3,
+        "0x4FBB 1位小数秒未过期道具正常核销");
+
+    var resDateOnly = handler.useCardItem(db, 1L, 101L, 33, 1, null, null);
+    check(
+        "Card_Alpha".equals(resDateOnly.resolvedCardId()) && syncCalls.get() == 4,
+        "0x4FBB 纯日期 YYYY-MM-DD 未过期道具正常核销");
+
+    var resOffset = handler.useCardItem(db, 1L, 101L, 34, 1, null, null);
+    check(
+        "Card_Alpha".equals(resOffset.resolvedCardId()) && syncCalls.get() == 5,
+        "0x4FBB 带时区偏移空格分隔未过期道具正常核销");
+    check(
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'")
+            == alphaBefore + 5,
+        "5 笔合法扩展格式核销后 Card_Alpha 数量增加 5");
+
+    // 4. 扩展格式的已过期/临界过期及脏格式字符串仍 fail-closed 拒单
+    rejectsIllegalArgument(
+        () -> handler.useCardItem(db, 1L, 101L, 35, 1, null, null),
+        "0x4FBB YYYY-MM-DD HH:MM 已过期道具必须拒单");
+    rejectsIllegalArgument(
+        () -> handler.useCardItem(db, 1L, 101L, 36, 1, null, null),
+        "0x4FBB 6位小数秒临界过期道具必须拒单");
+    rejectsIllegalArgument(
+        () -> handler.useCardItem(db, 1L, 101L, 37, 1, null, null),
+        "0x4FBB 带时区偏移临界过期道具必须拒单");
+    rejectsIllegalArgument(
+        () -> handler.useCardItem(db, 1L, 101L, 38, 1, null, null),
+        "0x4FBB 含尾随脏字符的 expire_time 必须 fail-closed 拒单");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=306") == 2
+            && scalar(db, "SELECT stack_count FROM character_inventory WHERE id=307") == 2
+            && scalar(db, "SELECT stack_count FROM character_inventory WHERE id=308") == 2
+            && scalar(db, "SELECT stack_count FROM character_inventory WHERE id=309") == 2,
+        "扩展格式拒单后所有背包堆叠均零变更");
+    check(syncCalls.get() == 5, "扩展格式拒单路径均未触发状态同步");
   }
 
   private static Path prepareResources(Path root) throws Exception {
