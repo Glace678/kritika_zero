@@ -151,7 +151,7 @@ final class L116RiskOperators {
   private static TreeMap<String, List<Integer>> groupAuctionEdges(L116FlowGraph g) {
     TreeMap<String, List<Integer>> byItem = new TreeMap<>();
     for (int e = 0; e < g.edgeCount; e++) {
-      if (!g.itemId[e].isEmpty()) {
+      if (g.reasonOpcode[e] == L116ForensicsModels.REASON_AUCTION && !g.itemId[e].isEmpty()) {
         byItem.computeIfAbsent(g.itemId[e], k -> new ArrayList<>()).add(e);
       }
     }
@@ -168,7 +168,7 @@ final class L116RiskOperators {
     int count = edgeIds.size();
     double[] prices = new double[count];
     for (int i = 0; i < count; i++) {
-      prices[i] = g.amount[edgeIds.get(i)];
+      prices[i] = g.unitPrice[edgeIds.get(i)];
     }
     double median = medianOf(prices);
     double[] devs = new double[count];
@@ -196,9 +196,9 @@ final class L116RiskOperators {
       double effectiveMad,
       ForensicsConfig config,
       boolean[] priorFlagged) {
-    long price = g.amount[e];
-    double ratio = median > 0.0 ? (double) price / median : (double) price;
-    double madScore = (price - median) / effectiveMad;
+    double unitPrice = g.unitPrice[e];
+    double ratio = median > 0.0 ? unitPrice / median : unitPrice;
+    double madScore = (unitPrice - median) / effectiveMad;
     if (madScore < config.auctionMadMultiplier() || ratio < config.auctionMinPriceRatio()) {
       return null;
     }
@@ -216,7 +216,7 @@ final class L116RiskOperators {
         + 0.25 * Math.min(1.0, madScore / 20.0));
     return new AuctionOutlierHit(
         g.txId[e], g.timestampMs[e], g.accounts[buyer], g.accounts[seller],
-        itemId, g.itemUid[e], price, median, mad, ratio, madScore, true, risk);
+        itemId, g.itemUid[e], g.amount[e], median, mad, ratio, madScore, true, risk);
   }
 
   private static boolean isCoGraphLinked(

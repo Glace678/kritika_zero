@@ -25,7 +25,8 @@ public final class L116ForensicsModels {
       long itemUid,
       String itemId,
       long amount,
-      int reasonOpcode) {
+      int reasonOpcode,
+      int quantity) {
     public TransferEvent {
       if (timestampMs < 0) {
         throw new IllegalArgumentException("timestampMs must be non-negative");
@@ -45,11 +46,28 @@ public final class L116ForensicsModels {
       if (amount <= 0) {
         throw new IllegalArgumentException("amount must be positive: " + amount);
       }
+      if (quantity < 1) {
+        throw new IllegalArgumentException("quantity must be >= 1: " + quantity);
+      }
       itemId = itemId == null ? "" : itemId;
     }
 
+    public TransferEvent(
+        long txId,
+        long timestampMs,
+        String sourceAccount,
+        String sinkAccount,
+        String assetType,
+        long itemUid,
+        String itemId,
+        long amount,
+        int reasonOpcode) {
+      this(txId, timestampMs, sourceAccount, sinkAccount, assetType,
+          itemUid, itemId, amount, reasonOpcode, 1);
+    }
+
     public boolean isAuctionTransfer() {
-      return !itemId.isEmpty();
+      return reasonOpcode == REASON_AUCTION && !itemId.isEmpty();
     }
   }
 
