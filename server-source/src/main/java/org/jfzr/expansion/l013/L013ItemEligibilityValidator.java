@@ -68,7 +68,7 @@ public final class L013ItemEligibilityValidator {
     verifyBasicItemFields(row, entry, requiredEnhanceLevel);
     verifyNotEquippedInTables(connection, characterId, row.rowId());
     verifyUniqueItemUid(connection, characterId, row.rowId(), row.itemUid());
-    verifyNotEscrowLocked(connection, characterId, row.itemUid(), tab, slotIndex);
+    verifyNotEscrowLocked(connection, row.itemUid());
     verifyNotExpired(connection, row.expireTime());
     return new ValidatedSlotItem(
         row.rowId(),
@@ -214,17 +214,14 @@ public final class L013ItemEligibilityValidator {
     }
   }
 
-  private static void verifyNotEscrowLocked(
-      Connection connection, long characterId, long itemUid, int tab, int slotIndex)
+  private static void verifyNotEscrowLocked(Connection connection, long itemUid)
       throws SQLException {
-    checkTradeEscrow(connection, characterId, itemUid, tab, slotIndex);
-    checkAuctionEscrow(connection, characterId, itemUid, tab, slotIndex);
-    checkMailEscrow(connection, characterId, itemUid, tab, slotIndex);
+    checkTradeEscrow(connection, itemUid);
+    checkAuctionEscrow(connection, itemUid);
+    checkMailEscrow(connection, itemUid);
   }
 
-  private static void checkTradeEscrow(
-      Connection connection, long characterId, long itemUid, int tab, int slotIndex)
-      throws SQLException {
+  private static void checkTradeEscrow(Connection connection, long itemUid) throws SQLException {
     if (!TradeModels.tableExists(connection, "trade_escrow_items")) {
       return;
     }
@@ -232,52 +229,35 @@ public final class L013ItemEligibilityValidator {
         exists(
             connection,
             "SELECT 1 FROM trade_escrow_items WHERE state='HELD'"
-                + " AND (item_uid=? OR origin_uid=? OR (owner_id=? AND tab=? AND origin_slot=?))"
-                + " LIMIT 1",
+                + " AND (item_uid=? OR origin_uid=?) LIMIT 1",
             itemUid,
-            itemUid,
-            characterId,
-            tab,
-            slotIndex);
+            itemUid);
     if (locked) {
       throw new ValidationException("trade_locked", "Item is locked in active trade escrow");
     }
   }
 
-  private static void checkAuctionEscrow(
-      Connection connection, long characterId, long itemUid, int tab, int slotIndex)
-      throws SQLException {
+  private static void checkAuctionEscrow(Connection connection, long itemUid) throws SQLException {
     if (TradeModels.tableExists(connection, "auction_listings")
         && exists(
             connection,
             "SELECT 1 FROM auction_listings WHERE status='ACTIVE'"
-                + " AND (item_uid=? OR origin_uid=? OR (seller_id=? AND tab=? AND origin_slot=?))"
-                + " LIMIT 1",
+                + " AND (item_uid=? OR origin_uid=?) LIMIT 1",
             itemUid,
-            itemUid,
-            characterId,
-            tab,
-            slotIndex)) {
+            itemUid)) {
       throw new ValidationException("auction_locked", "Item is locked in active auction listing");
     }
     if (TradeModels.tableExists(connection, "economy_auction_escrow")
         && exists(
             connection,
-            "SELECT 1 FROM economy_auction_escrow"
-                + " WHERE item_uid=? OR origin_uid=? OR (seller=? AND tab=? AND origin_slot=?)"
-                + " LIMIT 1",
+            "SELECT 1 FROM economy_auction_escrow WHERE item_uid=? OR origin_uid=? LIMIT 1",
             itemUid,
-            itemUid,
-            characterId,
-            tab,
-            slotIndex)) {
+            itemUid)) {
       throw new ValidationException("auction_locked", "Item is locked in economy_auction_escrow");
     }
   }
 
-  private static void checkMailEscrow(
-      Connection connection, long characterId, long itemUid, int tab, int slotIndex)
-      throws SQLException {
+  private static void checkMailEscrow(Connection connection, long itemUid) throws SQLException {
     if (!TradeModels.tableExists(connection, "mail_attachments")) {
       return;
     }
@@ -290,21 +270,6 @@ public final class L013ItemEligibilityValidator {
             itemUid);
     if (byUid) {
       throw new ValidationException("mail_locked", "Item is locked in mail attachment escrow");
-    }
-    if (!TradeModels.tableExists(connection, "track2_mail")) {
-      return;
-    }
-    boolean byOriginSlot =
-        exists(
-            connection,
-            "SELECT 1 FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id"
-                + " WHERE a.state='HELD' AND m.owner=? AND m.claimed=0 AND m.deleted=0"
-                + " AND a.tab=? AND a.origin_slot=? LIMIT 1",
-            characterId,
-            tab,
-            slotIndex);
-    if (byOriginSlot) {
-      throw new ValidationException("mail_locked", "Slot item is locked in unclaimed mail escrow");
     }
   }
 
