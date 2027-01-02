@@ -11,6 +11,7 @@ import struct
 import unittest
 
 from tools.wire_dissector.l107_container_codec import (
+    ContainerFrameError,
     HASH_COMPRESSED,
     HASH_NETSTREAM,
     OP_HEARTBEAT,
@@ -133,14 +134,62 @@ class TestContainerCodec(unittest.TestCase):
         self.assertEqual(res.business_frames[0].path, "frame#3 -> inner#0 -> inner#0")
         self.assertEqual(res.business_frames[0].body, b"nested-player-create")
 
-        # Raw scan format matching FrameCodec.unwrapContainer (prefix + 0xE0 0x55 + opcode + body)
-        raw_body = b"\xAA\xBB\xCC\xDD" + struct.pack("<HH", HASH_NETSTREAM, 0x04CE) + b"raw-scan-ok"
-        raw_container = build_wire_frame(HASH_COMPRESSED, 0x0001, raw_body)
-        scan_res = unwrap_frame(raw_container, frame_index=5, registry=self.registry)
-        self.assertEqual(len(scan_res.business_frames), 1)
-        self.assertEqual(scan_res.business_frames[0].path, "frame#5 -> inner#0")
-        self.assertEqual(scan_res.business_frames[0].opcode_id, 0x04CE)
-        self.assertEqual(scan_res.business_frames[0].body, b"raw-scan-ok")
+        # 4-byte corrupted prefix before 0xE0 0x55 must be rejected (no raw scan fallback)
+        prefix_4b_body = b"\xAA\xBB\xCC\xDD" + struct.pack("<HH", HASH_NETSTREAM, 0x04CE) + b"raw-scan-ok"
+        prefix_4b_container = build_wire_frame(HASH_COMPRESSED, 0x0001, prefix_4b_body)
+        with self.assertRaises(ContainerFrameError):
+            unwrap_frame(prefix_4b_container, frame_index=5, registry=self.registry)
+
+        # 6-byte corrupted prefix smuggling 0x55E0/0x07D5 must be rejected
+        prefix_6b_body = (
+            b"\xDE\xAD\xBE\xEF\x99\x99"
+            + struct.pack("<HH", HASH_NETSTREAM, 0x07D5)
+            + b"smuggled-payload"
+        )
+        prefix_6b_container = build_wire_frame(HASH_COMPRESSED, 0x0001, prefix_6b_body)
+        with self.assertRaises(ContainerFrameError):
+            unwrap_frame(prefix_6b_container, frame_index=6, registry=self.registry)
+
+        # Inner total_length mismatch: trailing garbage bytes after valid subframe
+        trailing_container = build_wire_frame(HASH_COMPRESSED, 0x0000, leaf + b"\x01\x02")
+        with self.assertRaises(ContainerFrameError):
+            unwrap_frame(trailing_container, frame_index=7, registry=self.registry)
+
+        # Inner total_length mismatch: truncated subframe exceeding container body
+        truncated_inner = struct.pack("<HHH", 32, HASH_NETSTREAM, 0x04CE) + b"short"
+        truncated_container = build_wire_frame(HASH_COMPRESSED, 0x0000, truncated_inner)
+        with self.assertRaises(ContainerFrameError):
+            unwrap_frame(truncated_container, frame_index=8, registry=self.registry)
+
+        # Empty and short (< 6B) non-heartbeat 0x73DE container bodies must be rejected
+        empty_container = build_wire_frame(HASH_COMPRESSED, 0x0000, b"")
+        with self.assertRaises(ContainerFrameError):
+            unwrap_frame(empty_container, frame_index=9, registry=self.registry)
+
+        short_container = build_wire_frame(HASH_COMPRESSED, 0x0000, b"\x01\x02\x03")
+        with self.assertRaises(ContainerFrameError):
+            unwrap_frame(short_container, frame_index=10, registry=self.registry)
+
+    def test_corrupted_prefix_73de_fails_explicitly_in_compare_sessions(self) -> None:
+        valid_inner = build_wire_frame(HASH_NETSTREAM, 0x07D5, b"smuggled-payload")
+        exp_container = build_wire_frame(HASH_COMPRESSED, 0x0000, valid_inner)
+        corrupted_body = (
+            b"\xDE\xAD\xBE\xEF\x99\x99"
+            + struct.pack("<HH", HASH_NETSTREAM, 0x07D5)
+            + b"smuggled-payload"
+        )
+        act_container = build_wire_frame(HASH_COMPRESSED, 0x0000, corrupted_body)
+        report = compare_sessions(
+            [FrameInput("S2C", exp_container, port=23331)],
+            [FrameInput("S2C", act_container, port=23331)],
+            self.registry,
+        )
+        self.assertFalse(report.passed)
+        self.assertEqual(report.error_count, 1)
+        self.assertEqual(len(report.diffs), 1)
+        self.assertEqual(report.diffs[0].status, "error")
+        self.assertEqual(report.diffs[0].error_type, "ContainerFrameError")
+        self.assertIn("frame#0", report.diffs[0].error_message)
 
     def test_1bit_tamper_in_embedded_subframe_pinpoints_exact_path_and_offset(self) -> None:
         hb = build_wire_frame(HASH_COMPRESSED, OP_HEARTBEAT, b"\x00\x00")

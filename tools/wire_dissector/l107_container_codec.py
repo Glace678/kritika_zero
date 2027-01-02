@@ -93,33 +93,40 @@ def is_heartbeat_header(header: WireHeader) -> bool:
     return header.stream_hash == HASH_COMPRESSED and header.opcode_id == OP_HEARTBEAT
 
 
-def _try_split_structured_subframes(body: bytes) -> list[bytes] | None:
+def _split_structured_subframes(body: bytes, path: str) -> list[bytes]:
     if len(body) < HEADER_LEN:
-        return None
+        raise ContainerFrameError(
+            f"Invalid 0x73DE container at {path} (body={len(body)}B): "
+            "body shorter than 6-byte subframe header"
+        )
     subframes: list[bytes] = []
     cursor = 0
     while cursor < len(body):
-        if len(body) - cursor < HEADER_LEN:
-            return None
+        remaining = len(body) - cursor
+        if remaining < HEADER_LEN:
+            raise ContainerFrameError(
+                f"Invalid 0x73DE container at {path} (body={len(body)}B): "
+                f"trailing {remaining}B at offset {cursor} shorter than 6-byte subframe header"
+            )
         sub_len, sub_hash, _ = struct.unpack_from("<HHH", body, cursor)
-        if sub_len < HEADER_LEN or sub_hash not in KNOWN_STREAM_HASHES:
-            return None
+        if sub_len < HEADER_LEN:
+            raise ContainerFrameError(
+                f"Invalid 0x73DE container at {path} (body={len(body)}B): "
+                f"inner total_length < 6 ({sub_len}B) at offset {cursor}"
+            )
+        if sub_hash not in KNOWN_STREAM_HASHES:
+            raise ContainerFrameError(
+                f"Invalid 0x73DE container at {path} (body={len(body)}B): "
+                f"invalid inner stream hash 0x{sub_hash:04X} at offset {cursor}"
+            )
         if cursor + sub_len > len(body):
-            return None
+            raise ContainerFrameError(
+                f"Invalid 0x73DE container at {path} (body={len(body)}B): "
+                f"subframe boundary exceeds container body (offset={cursor}, inner_len={sub_len}B)"
+            )
         subframes.append(body[cursor : cursor + sub_len])
         cursor += sub_len
-    return subframes if subframes else None
-
-
-def _scan_embedded_netstream(frame_bytes: bytes) -> tuple[int, bytes] | None:
-    if len(frame_bytes) < 12:
-        return None
-    limit = len(frame_bytes) - 4
-    for offset in range(HEADER_LEN, limit + 1):
-        if frame_bytes[offset] == 0xE0 and frame_bytes[offset + 1] == 0x55:
-            inner_opcode = struct.unpack_from("<H", frame_bytes, offset + 2)[0]
-            return inner_opcode, frame_bytes[offset + 4 :]
-    return None
+    return subframes
 
 
 def _format_path(frame_index: int, inner_indices: tuple[int, ...]) -> str:
@@ -163,7 +170,7 @@ def _unwrap_recursive(
         return
     _unwrap_73de_body(
         frame_bytes,
-        header,
+        path,
         frame_index,
         inner_indices,
         registry,
@@ -174,51 +181,9 @@ def _unwrap_recursive(
     )
 
 
-def _unwrap_raw_scan_fallback(
-    frame_bytes: bytes,
-    header: WireHeader,
-    frame_index: int,
-    inner_indices: tuple[int, ...],
-    registry: OpcodeRegistry | None,
-    business_out: list[NormalizedFrame],
-) -> None:
-    embedded = _scan_embedded_netstream(frame_bytes)
-    if embedded is not None:
-        inner_opcode, inner_body = embedded
-        if registry is None or registry.contains_opcode(inner_opcode):
-            inner_idx = inner_indices + (0,)
-            business_out.append(
-                NormalizedFrame(
-                    path=_format_path(frame_index, inner_idx),
-                    frame_index=frame_index,
-                    inner_indices=inner_idx,
-                    stream_hash=HASH_NETSTREAM,
-                    opcode_id=inner_opcode,
-                    body=inner_body,
-                    from_container=True,
-                )
-            )
-            return
-        warn = f"container_scan_unknown_inner_opcode=0x{inner_opcode:04X}; fallback_to_outer"
-    else:
-        warn = "container_without_0x55E0_subframe; kept_outer"
-    business_out.append(
-        NormalizedFrame(
-            path=_format_path(frame_index, inner_indices),
-            frame_index=frame_index,
-            inner_indices=inner_indices,
-            stream_hash=header.stream_hash,
-            opcode_id=header.opcode_id,
-            body=frame_bytes[HEADER_LEN:],
-            from_container=bool(inner_indices),
-            warning=warn,
-        )
-    )
-
-
 def _unwrap_73de_body(
     frame_bytes: bytes,
-    header: WireHeader,
+    path: str,
     frame_index: int,
     inner_indices: tuple[int, ...],
     registry: OpcodeRegistry | None,
@@ -227,12 +192,7 @@ def _unwrap_73de_body(
     business_out: list[NormalizedFrame],
     heartbeats_out: list[StrippedHeartbeat],
 ) -> None:
-    subframes = _try_split_structured_subframes(frame_bytes[HEADER_LEN:])
-    if subframes is None:
-        _unwrap_raw_scan_fallback(
-            frame_bytes, header, frame_index, inner_indices, registry, business_out
-        )
-        return
+    subframes = _split_structured_subframes(frame_bytes[HEADER_LEN:], path)
     for idx, sub in enumerate(subframes):
         _unwrap_recursive(
             sub,
