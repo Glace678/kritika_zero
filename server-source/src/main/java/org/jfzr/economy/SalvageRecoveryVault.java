@@ -46,18 +46,55 @@ public final class SalvageRecoveryVault {
     SalvageVaultSnapshot.ensureCapacity(connection, owner, count);
   }
 
-  static void store(Connection connection, long owner, long instance, int fee, Map<String, Integer> output)
+  static int prepareForSalvage(Connection connection, long owner, int requestedCount) throws SQLException {
+    SalvageVaultSnapshot.makeTables(connection);
+    SalvageVaultSnapshot.verifySchema(connection);
+    return SalvageVaultSnapshot.prepareSalvageCapacity(connection, owner, requestedCount);
+  }
+
+  static boolean isRecoverable(
+      Connection connection, long owner, long instance, Map<String, Integer> plannedOutput)
+      throws SQLException {
+    if (!SalvageVaultSnapshot.isRecoverable(connection, owner, instance)) {
+      return false;
+    }
+    if (!isCertifiedMaterial(connection, "Event_Bind_EnhanceStone")) {
+      return false;
+    }
+    for (var item : plannedOutput.entrySet()) {
+      if (item.getValue() == null || item.getValue() <= 0 || !isCertifiedMaterial(connection, item.getKey())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  record Staged(SalvageVaultSnapshot.StagedSnapshot snapshot, Map<String, Integer> output) {}
+
+  static Staged stage(
+      Connection connection, long owner, long instance, int fee, Map<String, Integer> output)
       throws SQLException {
     if (output.isEmpty()) {
       throw new IllegalArgumentException("No proven original salvage output");
     }
-    long ticket = SalvageVaultSnapshot.capture(connection, owner, instance, fee);
     for (var item : output.entrySet()) {
       verifyMaterial(connection, item.getKey());
+    }
+    return new Staged(SalvageVaultSnapshot.stage(connection, owner, instance, fee), Map.copyOf(output));
+  }
+
+  static void commitStaged(Connection connection, Staged staged) throws SQLException {
+    long ticket = SalvageVaultSnapshot.persist(connection, staged.snapshot());
+    for (var item : staged.output().entrySet()) {
       SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
           INSERT INTO p14_salvage_recovery_return(ticket,item_id,qty) VALUES(?,?,?)
           """, ticket, item.getKey(), item.getValue()));
     }
+  }
+
+  static void store(Connection connection, long owner, long instance, int fee, Map<String, Integer> output)
+      throws SQLException {
+    commitStaged(connection, stage(connection, owner, instance, fee, output));
   }
 
   public List<Offer> offers(long authorizedOwner) throws SQLException {
@@ -128,6 +165,7 @@ public final class SalvageRecoveryVault {
     ledger.grant(owner, LEDGER_ACCOUNT, asset, ticket.uid(), 1, 1);
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
         "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", id, owner));
+    StockIdentity.assertStack(connection, owner, ticket.uid(), ticket.item().itemId(), 1);
     return new Recovered(ticket.item(), gold, changed);
   }
 
@@ -204,11 +242,15 @@ public final class SalvageRecoveryVault {
   }
 
   private static void verifyMaterial(Connection connection, String key) throws SQLException {
-    if (SalvageVaultSnapshot.count(connection, """
-        SELECT count(*) FROM ItemInfo WHERE Id=? AND InventoryTab IN ('MATERIAL_TAB','CONSUME_TAB')
-        AND CAST(MaxStackCount AS INTEGER)>1 AND COALESCE(EquipInfo_EquipPart,'')=''
-        """, key) != 1) {
+    if (!isCertifiedMaterial(connection, key)) {
       throw new IllegalArgumentException("Uncertified salvage compensation material");
     }
+  }
+
+  private static boolean isCertifiedMaterial(Connection connection, String key) throws SQLException {
+    return SalvageVaultSnapshot.count(connection, """
+        SELECT count(*) FROM ItemInfo WHERE Id=? AND InventoryTab IN ('MATERIAL_TAB','CONSUME_TAB')
+        AND CAST(MaxStackCount AS INTEGER)>1 AND COALESCE(EquipInfo_EquipPart,'')=''
+        """, key) == 1;
   }
 }

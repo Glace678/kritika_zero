@@ -75,10 +75,8 @@ public final class DisassembleService {
     Map<String, Integer> rewards = new LinkedHashMap<>();
     int fee = 0;
     boolean vault = !pet && SalvageRecoveryVault.enabled(db);
-    if (vault) {
-      SalvageRecoveryVault.prepare(connection, owner, slots.size());
-    }
     Map<Long, Map<String, Integer>> itemOutputs = new LinkedHashMap<>();
+    List<Input> recoverableInputs = new ArrayList<>();
     for (Slot slot : slots) {
       if (slot.tab() < 0 || slot.index() < 0) {
         throw new IllegalArgumentException("Invalid bag slot");
@@ -90,8 +88,11 @@ public final class DisassembleService {
       if (vault) {
         var planned = new LinkedHashMap<String, Integer>();
         accumulateOutputs(connection, input, planned);
-        itemOutputs.put(input.id(), planned);
         planned.forEach((key, qty) -> rewards.merge(key, qty, Math::addExact));
+        if (SalvageRecoveryVault.isRecoverable(connection, owner, input.id(), planned)) {
+          itemOutputs.put(input.id(), planned);
+          recoverableInputs.add(input);
+        }
       } else {
         accumulateOutputs(connection, input, rewards);
       }
@@ -111,8 +112,15 @@ public final class DisassembleService {
       }
       journal.beforeRewards(rewards);
     }
-    if (vault) {
-      retainRecoverableEquipment(connection, owner, inputs, itemOutputs);
+    List<SalvageRecoveryVault.Staged> stagedRecovery = List.of();
+    if (vault && !recoverableInputs.isEmpty()) {
+      int availableSlots =
+          SalvageRecoveryVault.prepareForSalvage(connection, owner, recoverableInputs.size());
+      if (availableSlots > 0) {
+        int start = Math.max(0, recoverableInputs.size() - availableSlots);
+        stagedRecovery = stageRecoverableEquipment(
+            connection, owner, recoverableInputs.subList(start, recoverableInputs.size()), itemOutputs);
+      }
     }
     long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
     // 保持先发材料后删装备的既有事务顺序；低位序列唯一性现由持久化单调序列器 item_serial_seq 保证。
@@ -123,6 +131,9 @@ public final class DisassembleService {
     consumeEquipment(connection, owner, inputs);
     if (journal != null) {
       journal.settle(fee, wallet, rewards, grants);
+    }
+    for (var staged : stagedRecovery) {
+      SalvageRecoveryVault.commitStaged(connection, staged);
     }
     return new Result(wallet, fee, slots, List.copyOf(grants));
   }
@@ -149,15 +160,17 @@ public final class DisassembleService {
     }
   }
 
-  private static void retainRecoverableEquipment(
+  private static List<SalvageRecoveryVault.Staged> stageRecoverableEquipment(
       Connection connection, long owner, List<Input> inputs, Map<Long, Map<String, Integer>> itemOutputs)
       throws SQLException {
+    var staged = new ArrayList<SalvageRecoveryVault.Staged>(inputs.size());
     for (var input : inputs) {
       Map<String, Integer> output = itemOutputs.get(input.id());
       // 启用保险箱要求单机模式；逐物冻结额外材料的实际归还数量。
       output.merge("Event_Bind_EnhanceStone", 1, Math::addExact);
-      SalvageRecoveryVault.store(connection, owner, input.id(), input.fee(), output);
+      staged.add(SalvageRecoveryVault.stage(connection, owner, input.id(), input.fee(), output));
     }
+    return staged;
   }
 
   private static void consumeEquipment(Connection connection, long owner, List<Input> inputs) throws SQLException {
