@@ -5,14 +5,22 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.WeakHashMap;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.game.GameContext;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.protocol.*;
@@ -30,6 +38,8 @@ public final class Phase9GameplayRouter {
   private static final boolean[] TOWN_ONLY_OPCODES = buildTownOnlyTable();
   private static final Set<Integer> STATUS_SYNC_OPCODES =
       Set.of(0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A);
+  private static final Set<Integer> MARKET_WRITE_OPCODES = Set.of(0x3356, 0x7373, 0x9E6C);
+  private static final int OPCODE_MAIL_ARRIVED = 49492;
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
@@ -37,6 +47,17 @@ public final class Phase9GameplayRouter {
 
   private record SessionOfflineState(
       long owner, Phase9Offline.SessionActiveSummary summary, boolean settledOrSkipped) {}
+
+  private record SlotPos(int tab, int slot) implements Comparable<SlotPos> {
+    @Override
+    public int compareTo(SlotPos other) {
+      int cmp = Integer.compare(tab, other.tab);
+      return cmp != 0 ? cmp : Integer.compare(slot, other.slot);
+    }
+  }
+
+  private record MarketAssetSnapshot(
+      long gold, Map<SlotPos, FeatureDb.InvRow> slots, long latestUnreadMailId) {}
 
   private record DispatchOutcome(List<Packet> replies, boolean succeeded) {
     Packet reply() {
@@ -138,6 +159,10 @@ public final class Phase9GameplayRouter {
     try {
       var game = newEndgame(ctx, clientSession, lane, clock);
       settleSessionIfNeeded(ctx, clientSession, game);
+      MarketAssetSnapshot beforeMarketAssets =
+          isMarketWriteOpcode(inputPacket.opcode())
+              ? captureMarketAssetSnapshot(ctx, game.who)
+              : null;
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
@@ -153,6 +178,9 @@ public final class Phase9GameplayRouter {
         ctx.sendPacket(clientSession, out);
       }
       if (clientSession.characterId() == game.who) {
+        if (beforeMarketAssets != null && outcome.succeeded()) {
+          pushMarketAssetSyncIfNeeded(ctx, clientSession, game.who, beforeMarketAssets);
+        }
         if (inputPacket.opcode() == 0x5B01 && outcome.succeeded()) {
           sendCrestSlot(ctx, clientSession, inputPacket, game.who);
         }
@@ -261,6 +289,128 @@ public final class Phase9GameplayRouter {
           "P9 session offline settlement sync failed for owner={}: {}",
           owner,
           syncFailure.getMessage());
+    }
+  }
+
+  private static boolean isMarketWriteOpcode(int opcode) {
+    return MARKET_WRITE_OPCODES.contains(opcode);
+  }
+
+  private static MarketAssetSnapshot captureMarketAssetSnapshot(GameContext ctx, long owner) {
+    if (ctx == null || owner <= 0L) {
+      return null;
+    }
+    try (Connection conn = ctx.database().open()) {
+      long gold = readCharacterGold(conn, owner);
+      Map<SlotPos, FeatureDb.InvRow> slots = readUnequippedSlots(conn, owner);
+      long latestUnreadMailId = readLatestUnreadMailId(conn, owner);
+      return new MarketAssetSnapshot(gold, slots, latestUnreadMailId);
+    } catch (SQLException | RuntimeException failure) {
+      LOG.warn("P9 market asset snapshot failed for owner={}: {}", owner, failure.getMessage());
+      return null;
+    }
+  }
+
+  private static long readCharacterGold(Connection conn, long owner) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static Map<SlotPos, FeatureDb.InvRow> readUnequippedSlots(Connection conn, long owner)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "character_inventory")) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice "
+            + "FROM character_inventory WHERE character_id=? AND equipped=0 AND slot_index>=0 "
+            + "ORDER BY tab,slot_index";
+    Map<SlotPos, FeatureDb.InvRow> slots = new TreeMap<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          FeatureDb.InvRow row =
+              new FeatureDb.InvRow(
+                  rs.getLong(1),
+                  rs.getInt(2),
+                  rs.getInt(3),
+                  rs.getLong(4),
+                  rs.getString(5),
+                  rs.getInt(6),
+                  rs.getInt(7) != 0,
+                  rs.getString(8));
+          slots.put(new SlotPos(row.tab(), row.slot()), row);
+        }
+      }
+    }
+    return slots;
+  }
+
+  private static long readLatestUnreadMailId(Connection conn, long owner) throws SQLException {
+    if (!TradeModels.tableExists(conn, "track2_mail")) {
+      return 0L;
+    }
+    String unreadCond =
+        TradeModels.columnExists(conn, "track2_mail", "is_read") ? "is_read=0" : "claimed=0";
+    String sql =
+        "SELECT COALESCE(MAX(id),0) FROM track2_mail WHERE owner=? AND deleted=0 AND " + unreadCond;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void pushMarketAssetSyncIfNeeded(
+      GameContext ctx, Session clientSession, long owner, MarketAssetSnapshot before) {
+    if (ctx == null
+        || clientSession == null
+        || before == null
+        || clientSession.characterId() != owner
+        || !WearSync.selected(ctx, clientSession)) {
+      return;
+    }
+    MarketAssetSnapshot after = captureMarketAssetSnapshot(ctx, owner);
+    if (after == null) {
+      return;
+    }
+    try {
+      if (after.gold() != before.gold()) {
+        GoldSender.send(ctx, clientSession, after.gold());
+      }
+      pushChangedInventorySlots(ctx, clientSession, before.slots(), after.slots());
+      if (after.latestUnreadMailId() > before.latestUnreadMailId()) {
+        ctx.sendPacket(clientSession, new Packet(OPCODE_MAIL_ARRIVED, new byte[0]));
+      }
+    } catch (RuntimeException syncFailure) {
+      LOG.warn("P9 market post-commit sync failed for owner={}: {}", owner, syncFailure.getMessage());
+    }
+  }
+
+  private static void pushChangedInventorySlots(
+      GameContext ctx,
+      Session clientSession,
+      Map<SlotPos, FeatureDb.InvRow> before,
+      Map<SlotPos, FeatureDb.InvRow> after) {
+    TreeSet<SlotPos> positions = new TreeSet<>(before.keySet());
+    positions.addAll(after.keySet());
+    for (SlotPos pos : positions) {
+      FeatureDb.InvRow prev = before.get(pos);
+      FeatureDb.InvRow next = after.get(pos);
+      if (Objects.equals(prev, next)) {
+        continue;
+      }
+      byte[] payload =
+          next == null
+              ? BackpackSender.buildEmpty(pos.tab(), pos.slot())
+              : BackpackSender.buildDefinition(next, next.count());
+      ctx.sendInventoryDefinition(clientSession, payload);
     }
   }
 
