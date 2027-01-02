@@ -27,6 +27,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import javax.crypto.SecretKeyFactory;
@@ -52,6 +53,10 @@ public final class GatewayHandler
     implements StageHandler.RawObserver, StageHandler.DisconnectObserver, AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(GatewayHandler.class);
   public static final String ALLOW_TEST_AUTO_CREATE_PROP = "jfzr.auth.allowTestAutoCreate";
+  public static final String MAX_IN_FLIGHT_PER_ACCOUNT_PROP = "jfzr.auth.maxInFlightPerAccount";
+  public static final String MAX_IN_FLIGHT_PER_IP_PROP = "jfzr.auth.maxInFlightPerIp";
+  public static final int DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT = 2;
+  public static final int DEFAULT_MAX_IN_FLIGHT_PER_IP = 8;
   private static final int PBKDF2_ITERATIONS = 210_000;
   private static final int PBKDF2_BITS = 256;
   private static final int SALT_BYTES = 16;
@@ -69,33 +74,80 @@ public final class GatewayHandler
   private final ExecutorService authExecutor;
   private final boolean ownsAuthExecutor;
   private final LoginRateLimiter loginRateLimiter;
+  private final int maxInFlightPerAccount;
+  private final int maxInFlightPerIp;
   private final Set<Session> authInFlight = ConcurrentHashMap.newKeySet();
+  private final ConcurrentHashMap<String, Integer> inFlightByAccount = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Integer> inFlightByIp = new ConcurrentHashMap<>();
 
   public GatewayHandler(GameContext inputCtx) {
-    this(inputCtx, createDefaultAuthExecutor(), true, new LoginRateLimiter());
+    this(
+        inputCtx,
+        createDefaultAuthExecutor(),
+        true,
+        new LoginRateLimiter(),
+        resolveQuotaProperty(MAX_IN_FLIGHT_PER_ACCOUNT_PROP, DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT),
+        resolveQuotaProperty(MAX_IN_FLIGHT_PER_IP_PROP, DEFAULT_MAX_IN_FLIGHT_PER_IP));
   }
 
   public GatewayHandler(
       GameContext inputCtx, ExecutorService authExecutor, LoginRateLimiter loginRateLimiter) {
     this(
         inputCtx,
+        authExecutor,
+        loginRateLimiter,
+        resolveQuotaProperty(MAX_IN_FLIGHT_PER_ACCOUNT_PROP, DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT),
+        resolveQuotaProperty(MAX_IN_FLIGHT_PER_IP_PROP, DEFAULT_MAX_IN_FLIGHT_PER_IP));
+  }
+
+  public GatewayHandler(
+      GameContext inputCtx,
+      ExecutorService authExecutor,
+      LoginRateLimiter loginRateLimiter,
+      int maxInFlightPerAccount,
+      int maxInFlightPerIp) {
+    this(
+        inputCtx,
         Objects.requireNonNull(authExecutor, "authExecutor"),
         false,
-        Objects.requireNonNull(loginRateLimiter, "loginRateLimiter"));
+        Objects.requireNonNull(loginRateLimiter, "loginRateLimiter"),
+        maxInFlightPerAccount,
+        maxInFlightPerIp);
   }
 
   private GatewayHandler(
       GameContext inputCtx,
       ExecutorService authExecutor,
       boolean ownsAuthExecutor,
-      LoginRateLimiter loginRateLimiter) {
+      LoginRateLimiter loginRateLimiter,
+      int maxInFlightPerAccount,
+      int maxInFlightPerIp) {
+    if (maxInFlightPerAccount <= 0 || maxInFlightPerIp <= 0) {
+      throw new IllegalArgumentException(
+          "maxInFlightPerAccount and maxInFlightPerIp must be positive");
+    }
     this.ctx = inputCtx;
     this.loginFrames = inputCtx.loginFrames();
     this.requests = new GatewayBusinessRequests(inputCtx, loginFrames);
     this.authExecutor = authExecutor;
     this.ownsAuthExecutor = ownsAuthExecutor;
     this.loginRateLimiter = loginRateLimiter;
+    this.maxInFlightPerAccount = maxInFlightPerAccount;
+    this.maxInFlightPerIp = maxInFlightPerIp;
     org.jfzr.fairplay.FairPlayBanStore.bindSessions(inputCtx.database(), inputCtx.sessions());
+  }
+
+  private static int resolveQuotaProperty(String propName, int defaultValue) {
+    String raw = System.getProperty(propName);
+    if (raw == null || raw.isBlank()) {
+      return defaultValue;
+    }
+    try {
+      int parsed = Integer.parseInt(raw.trim());
+      return parsed > 0 ? parsed : defaultValue;
+    } catch (NumberFormatException ignored) {
+      return defaultValue;
+    }
   }
 
   private static ThreadPoolExecutor createDefaultAuthExecutor() {
@@ -264,6 +316,81 @@ public final class GatewayHandler
     submitAsyncLogOn(clientSession, account, canonicalAccount, loginKey, remoteIp);
   }
 
+  private final class InFlightPermit {
+    private final String canonicalAccount;
+    private final String normalizedIp;
+    private final AtomicBoolean released = new AtomicBoolean(false);
+
+    private InFlightPermit(String canonicalAccount, String normalizedIp) {
+      this.canonicalAccount = canonicalAccount;
+      this.normalizedIp = normalizedIp;
+    }
+
+    private void release() {
+      if (this.released.compareAndSet(false, true)) {
+        decrementQuota(inFlightByAccount, this.canonicalAccount);
+        decrementQuota(inFlightByIp, this.normalizedIp);
+      }
+    }
+  }
+
+  private InFlightPermit tryAcquireInFlightPermit(String canonicalAccount, String remoteIp) {
+    if (!tryIncrementQuota(this.inFlightByAccount, canonicalAccount, this.maxInFlightPerAccount)) {
+      return null;
+    }
+    String normalizedIp = LoginRateLimiter.normalizeIp(remoteIp);
+    if (!normalizedIp.isEmpty()
+        && !tryIncrementQuota(this.inFlightByIp, normalizedIp, this.maxInFlightPerIp)) {
+      decrementQuota(this.inFlightByAccount, canonicalAccount);
+      return null;
+    }
+    return new InFlightPermit(canonicalAccount, normalizedIp);
+  }
+
+  private static boolean tryIncrementQuota(
+      ConcurrentHashMap<String, Integer> map, String key, int maxInFlight) {
+    if (key == null || key.isEmpty()) {
+      return false;
+    }
+    AtomicBoolean acquired = new AtomicBoolean(false);
+    map.compute(
+        key,
+        (ignored, current) -> {
+          int count = current == null ? 0 : current;
+          if (count >= maxInFlight) {
+            return current;
+          }
+          acquired.set(true);
+          return count + 1;
+        });
+    return acquired.get();
+  }
+
+  private static void decrementQuota(ConcurrentHashMap<String, Integer> map, String key) {
+    if (key == null || key.isEmpty()) {
+      return;
+    }
+    map.computeIfPresent(key, (ignored, current) -> current <= 1 ? null : current - 1);
+  }
+
+  int inFlightAccountCount(String account) {
+    String canonical = LoginRateLimiter.normalizeAccount(account);
+    return canonical.isEmpty() ? 0 : this.inFlightByAccount.getOrDefault(canonical, 0);
+  }
+
+  int inFlightIpCount(String remoteIp) {
+    String normalized = LoginRateLimiter.normalizeIp(remoteIp);
+    return normalized.isEmpty() ? 0 : this.inFlightByIp.getOrDefault(normalized, 0);
+  }
+
+  int trackedInFlightAccountKeys() {
+    return this.inFlightByAccount.size();
+  }
+
+  int trackedInFlightIpKeys() {
+    return this.inFlightByIp.size();
+  }
+
   private void submitAsyncLogOn(
       Session clientSession,
       String account,
@@ -274,12 +401,25 @@ public final class GatewayHandler
       rejectLogOn(clientSession, account, "duplicate logon while authentication in progress");
       return;
     }
+    InFlightPermit permit = tryAcquireInFlightPermit(canonicalAccount, remoteIp);
+    if (permit == null) {
+      this.authInFlight.remove(clientSession);
+      rejectLogOn(clientSession, account, "too many concurrent logins");
+      return;
+    }
     try {
       this.authExecutor.execute(
-          () -> executeAsyncLogOn(clientSession, account, canonicalAccount, loginKey, remoteIp));
+          () ->
+              executeAsyncLogOn(
+                  clientSession, account, canonicalAccount, loginKey, remoteIp, permit));
     } catch (RejectedExecutionException rejected) {
+      permit.release();
       this.authInFlight.remove(clientSession);
       rejectLogOn(clientSession, account, "authentication queue full");
+    } catch (Throwable failure) {
+      permit.release();
+      this.authInFlight.remove(clientSession);
+      throw failure;
     }
   }
 
@@ -288,12 +428,19 @@ public final class GatewayHandler
       String account,
       String canonicalAccount,
       String loginKey,
-      String remoteIp) {
-    if (!isSessionActiveForLogOn(clientSession)) {
-      this.authInFlight.remove(clientSession);
-      return;
-    }
+      String remoteIp,
+      InFlightPermit permit) {
     try {
+      if (!isSessionActiveForLogOn(clientSession)) {
+        this.authInFlight.remove(clientSession);
+        return;
+      }
+      String lockoutReason = this.loginRateLimiter.checkLockout(canonicalAccount, remoteIp);
+      if (lockoutReason != null) {
+        finishOnEventLoop(
+            clientSession, () -> rejectLogOn(clientSession, account, lockoutReason));
+        return;
+      }
       long accountId = resolveAuthenticatedAccountId(account, loginKey);
       if (accountId <= 0L) {
         this.loginRateLimiter.recordFailure(canonicalAccount, remoteIp);
@@ -302,11 +449,13 @@ public final class GatewayHandler
             () -> rejectLogOn(clientSession, account, "invalid credentials or unknown account"));
         return;
       }
-      String resolvedCanonical = resolveCanonicalLogin(this.ctx.database(), accountId, canonicalAccount);
+      String resolvedCanonical =
+          resolveCanonicalLogin(this.ctx.database(), accountId, canonicalAccount);
       Map<String, Object> postAuthBan = findPostAuthBan(resolvedCanonical, accountId, remoteIp);
       if (postAuthBan != null) {
         finishOnEventLoop(
-            clientSession, () -> rejectBannedLogOn(clientSession, resolvedCanonical, remoteIp, postAuthBan));
+            clientSession,
+            () -> rejectBannedLogOn(clientSession, resolvedCanonical, remoteIp, postAuthBan));
         return;
       }
       finishOnEventLoop(
@@ -320,6 +469,8 @@ public final class GatewayHandler
             clientSession.revoke();
             closeChannelQuietly(clientSession);
           });
+    } finally {
+      permit.release();
     }
   }
 
