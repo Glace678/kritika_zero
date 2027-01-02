@@ -342,7 +342,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean allowDispatch(int dispatchedInPump, long nowNanos) {
-    boolean unauth = this.isUnauthenticatedStage();
+    boolean unauth = this.isPreAuthStage();
     int perReadLimit = this.effectivePerReadLimit(unauth);
     if (dispatchedInPump >= perReadLimit) {
       if (unauth) {
@@ -372,13 +372,6 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       return false;
     }
     return true;
-  }
-
-  private boolean isUnauthenticatedStage() {
-    if (this.stage == Stage.WORLD_STATUS || this.stage == Stage.GATEWAY) {
-      return true;
-    }
-    return this.session == null || this.session.account().isEmpty();
   }
 
   private int effectivePerReadLimit(boolean unauth) {
