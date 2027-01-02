@@ -82,7 +82,8 @@ final class Phase9Replies {
                       connection,
                       "SELECT coalesce(sum(v),0) FROM p9_traits" + " WHERE owner=? AND k='points'",
                       phase9Endgame.who));
-      packetWriter.u32(points).u32(0).u32(0);
+      int clampedPoints = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, points));
+      packetWriter.u32(clampedPoints).u32(0).u32(0);
     }
   }
 

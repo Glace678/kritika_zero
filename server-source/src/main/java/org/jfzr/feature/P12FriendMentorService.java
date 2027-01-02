@@ -1116,8 +1116,11 @@ public final class P12FriendMentorService {
           int updated =
               exec(
                   conn,
-                  "UPDATE p12_mentor_binding SET milestone_points=milestone_points+?,updated_at=? "
+                  "UPDATE p12_mentor_binding SET milestone_points="
+                      + "CASE WHEN milestone_points>=2147483647-? THEN 2147483647 "
+                      + "ELSE MAX(0, milestone_points)+? END,updated_at=? "
                       + "WHERE id=? AND status='ACTIVE'",
+                  pointsDelta,
                   pointsDelta,
                   nowEpochSecond(),
                   bindingId);
@@ -1197,6 +1200,9 @@ public final class P12FriendMentorService {
 
   private static int advancePartyMilestones(
       Connection conn, List<Long> members, int pointsDelta, String clearKey) throws SQLException {
+    if (pointsDelta <= 0) {
+      return 0;
+    }
     ensureMentorSchema(conn);
     MentorGraduation.ensureClaimSchema(conn);
     List<MentorBinding> bindings = queryActivePartyBindings(conn, members);
@@ -1221,8 +1227,11 @@ public final class P12FriendMentorService {
       int updated =
           exec(
               conn,
-              "UPDATE p12_mentor_binding SET milestone_points=milestone_points+?,updated_at=? "
+              "UPDATE p12_mentor_binding SET milestone_points="
+                  + "CASE WHEN milestone_points>=2147483647-? THEN 2147483647 "
+                  + "ELSE MAX(0, milestone_points)+? END,updated_at=? "
                   + "WHERE id=? AND status='ACTIVE'",
+              pointsDelta,
               pointsDelta,
               now,
               binding.bindingId());
@@ -1256,13 +1265,14 @@ public final class P12FriendMentorService {
       }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
+          int milestonePoints = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, rs.getLong(5)));
           out.add(
               new MentorBinding(
                   rs.getLong(1),
                   rs.getLong(2),
                   rs.getLong(3),
                   rs.getString(4),
-                  rs.getInt(5),
+                  milestonePoints,
                   rs.getInt(6) == 1,
                   rs.getLong(7)));
         }

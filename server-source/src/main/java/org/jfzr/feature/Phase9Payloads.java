@@ -42,6 +42,10 @@ final class Phase9Payloads {
 
   private record Card(String key, int count, int level) {}
 
+  private static int clampNonNegativeInt(long value) {
+    return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, value));
+  }
+
   static void cards(Phase9Endgame phase9Endgame, PacketWriter packetWriter, boolean success)
       throws SQLException {
     var records = new ArrayList<Card>();
@@ -54,7 +58,11 @@ final class Phase9Payloads {
         findAccountLoginCard.setLong(1, phase9Endgame.who);
         try (var rs = findAccountLoginCard.executeQuery()) {
           while (rs.next()) {
-            records.add(new Card(rs.getString(1), rs.getInt(2), rs.getInt(3)));
+            records.add(
+                new Card(
+                    rs.getString(1),
+                    clampNonNegativeInt(rs.getLong(2)),
+                    clampNonNegativeInt(rs.getLong(3))));
           }
         }
       }

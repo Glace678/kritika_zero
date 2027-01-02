@@ -160,20 +160,25 @@ final class Phase9Expansion {
   }
 
   void add(Connection connection, String addKey, int delta) throws SQLException {
+    require(delta != Integer.MIN_VALUE);
     if (delta < 0) {
+      long cost = -(long) delta;
       require(
           exec(
                   connection,
-                  "UPDATE p9_traits SET v=v+? WHERE owner=? AND k=? AND v>=?",
-                  delta,
+                  "UPDATE p9_traits SET v=MAX(0, MIN(2147483647, v-?))"
+                      + " WHERE owner=? AND k=? AND v>=?",
+                  cost,
                   owner,
                   addKey,
-                  -delta)
+                  cost)
               == 1);
     } else {
       exec(
           connection,
-          "INSERT INTO p9_traits VALUES(?,?,?) ON CONFLICT(owner,k) DO UPDATE SET v=v+excluded.v",
+          "INSERT INTO p9_traits VALUES(?,?,?) ON CONFLICT(owner,k) DO UPDATE SET"
+              + " v=CASE WHEN v>=2147483647-excluded.v THEN 2147483647"
+              + " ELSE MAX(0, v)+excluded.v END",
           owner,
           addKey,
           delta);
