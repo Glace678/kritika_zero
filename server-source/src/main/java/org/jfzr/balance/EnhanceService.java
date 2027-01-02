@@ -17,6 +17,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.TransactionRollback;
 import org.jfzr.economy.EconomyTransaction;
+import org.jfzr.economy.EscrowGuard;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
@@ -424,21 +425,33 @@ public final class EnhanceService {
     }
   }
 
+  private static final Set<String> TRADE_ESCROW_SOURCES =
+      Set.of("trade_sessions", "trade_escrow_items", "trade_escrow_currency");
+
   public static void assertNoActiveTradeEscrow(Connection connection, long characterId)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_trade_escrow")) {
-      return;
+    List<String> activeSources = EscrowGuard.listActiveNonMailEscrowSources(connection, characterId);
+    for (String source : activeSources) {
+      if (TRADE_ESCROW_SOURCES.contains(source)
+          || ("p12_trade_escrow".equals(source)
+              && hasBlockingP12TradeEscrow(connection, characterId))) {
+        throw new IllegalArgumentException("Active trade escrow blocks enhancement");
+      }
     }
+  }
+
+  private static boolean hasBlockingP12TradeEscrow(Connection connection, long characterId)
+      throws SQLException {
     String sql =
         "SELECT 1 FROM p12_trade_escrow"
-            + " WHERE state IN ('OPEN','LOCKED') AND (initiator_id=? OR partner_id=?) LIMIT 1";
+            + " WHERE (initiator_id=? OR partner_id=?)"
+            + " AND state NOT IN ('COMMITTED','ROLLED_BACK','CONSERVATION_ERROR','CANCELLED','ABORTED')"
+            + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          throw new IllegalArgumentException("Active trade escrow blocks enhancement");
-        }
+        return rs.next();
       }
     }
   }
