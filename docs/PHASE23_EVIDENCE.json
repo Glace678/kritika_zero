@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP088",
+  "checkpoint": "CP089",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-02T13:00:26.427801+00:00",
+  "utc": "2027-01-02T13:17:22.047680+00:00",
   "parents": {
-    "kritika_zero": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
-    "kritika123": "3709f66702a7dcb6459a5e3950cdf7c31e06950b"
+    "kritika_zero": "b2ae82da6d8f451f72b3f4471e930a3cf0f1d2c0",
+    "kritika123": "d49398ca272951de6c6aef198883d458e687d40f"
   },
   "previous_index": {
-    "server_commit": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
+    "server_commit": "b2ae82da6d8f451f72b3f4471e930a3cf0f1d2c0",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "5763e85f214fc8d9fa59b5cf42be27222711f3baa53358701bbc6dc7c12b772a"
+    "sha256": "007e02835b0ba238dff3279fb03ca10ce683819b0a8962df8113b76ef4dbb765"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,19 +19,19 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Shared existing normal game assertions, a repaired real quest-spawn/summon fixture, an inactive original quest-table decoder, and rejected 13-migration and subtitle candidates with measured boundaries.",
+  "scope": "Complete stage/quest license import, genuine ItemList registration and low-memory codex publication; controller-terminated ordinary single-source admission and separately resumed full-server benchmark.",
   "current": {
     "M04_M05_SLOC": {
-      "scope": "CP088 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
+      "scope": "CP089 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
       "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
-      "source_tree": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
+      "source_tree": "b2ae82da6d8f451f72b3f4471e930a3cf0f1d2c0",
       "groups": {
         "main": {
           "files": 1979,
-          "sloc": 477450,
-          "physical_lines": 539652,
+          "sloc": 477473,
+          "physical_lines": 539678,
           "over_450_sloc": 131,
-          "ordered_count_list_sha256": "901d285b3a252c7596a91e76be9fd1517cfe2e7a44935b9f66975a8635eb26d0"
+          "ordered_count_list_sha256": "3c8876fb0301749d9bafc9d24182d27c6cde5fe1ee9e74dff22672f39de3a57c"
         },
         "test": {
           "files": 1427,
@@ -42,475 +42,328 @@
         }
       }
     },
-    "change_since_frozen_CP087": {
-      "main": 0,
-      "test": -361
+    "change_since_frozen_CP088": {
+      "main": 23,
+      "test": 0
     },
-    "M05_owned_business_assertions_and_startup_candidate": {
-      "complete": true,
-      "source_files": {
-        "server-source/src/test/java/ClassSkillSlotsRegression.java": "4b6e1632f3ce95f77fe9375b6d5b135ca615922b5e28d7982b97ba89dae251ee",
-        "server-source/src/test/java/Loop15CombatPowerAndBoundsRegression.java": "7c0639dc7ab28c48b66b38d2da2d12781a1b7be80f3d94d0ed0574041f66e0c9",
-        "server-source/src/test/java/NpcSpawnTraitsRegression.java": "7536d6573d35b72ea88cd17a938e575c3b86fc19f6a92763a86a0b1c19315bcf",
-        "server-source/src/test/java/NpcVitalSyncBoundsRegression.java": "327ac7848eecb74111e0f75ba623ba0dcb61fd0166e2e4b358d8c3488e2c2923",
-        "server-source/src/test/java/org/jfzr/combat/SkillBlessingsResetClearRegression.java": "6d58c99c106becbebeeb418ec5a8d2cdd3265499d238263197312abb64825287",
-        "server-source/src/test/java/org/jfzr/combat/SkillCooldownPersistenceRegression.java": "51812f0805fb98c9539ae6ddcb5632e847325f9789834f0abb2e3a25bba69873",
-        "server-source/src/test/java/org/jfzr/combat/ZenithSkillCatalogRegression.java": "bd569dd4fdf7588d203b9226aa8166f4f20ab81d53db5921c41abb53b7801374",
-        "server-source/src/test/java/org/jfzr/data/dao/GuildInvitationStorageRegression.java": "a51e0e0ec2b719b4336926cfb74edbf87e6974390e6b41f58b0bee6fb0c306f4",
-        "server-source/src/test/java/org/jfzr/data/dao/GuildMigrationStorageCases.java": "8f56dc4f5524bc1ff16b835e8849621aa7455994def76f3c13a4d455e561fc78",
-        "server-source/src/test/java/org/jfzr/data/dao/MonsterDropConditionRegression.java": "220783ebe1a17ab589c3b24cf515dcb037b1f3e76a2d88c5ccba52c53bea43b3",
-        "server-source/src/test/java/org/jfzr/data/dao/MonsterNamedNpcAndSdbGoldRegression.java": "ed94c8b0f18b1545196d675678917ccef3516163e07b84e8dd8d17a0fc064f20",
-        "server-source/src/test/java/org/jfzr/data/dao/NpcVitalIndexRegression.java": "0cce4cd6352047092d35b64c2c919639b347916b21be004e759755a9d887c23e",
-        "server-source/src/test/java/org/jfzr/data/dao/Phase18GuildEquipmentParity.java": "a2c5d888aca791ac5f1e5de4c83c0ba8caf5cd1b83f792e34f597314274a322a",
-        "server-source/src/test/java/org/jfzr/data/dao/Phase18RewardTransfersParity.java": "f6fcb11c13c48ff4a9027cb45710a3e872c1dcff9ef92031c9164554af2e48ad",
-        "server-source/src/test/java/org/jfzr/data/dao/PromotionQuickSlotAndSkillSyncRegression.java": "635ee6eb0b2ecc2a10075057fb4ddfae4c5c4364ec89263716d857259664310d",
-        "server-source/src/test/java/org/jfzr/data/dao/PromotionRewardDeliveryRegression.java": "807086c6936411135dba65a8ebfba25d674fd68c8d535b8a0d398f1891a7eeb7",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestAbandonAcceptItemRegression.java": "64011a1eb2e60906d8e1fc739a8bb9ffda5bbb29e48ba7911c54012463705a94",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestBatchCompleteClassCheckRegression.java": "45520949032e869df6c7008a8bc0c130128566b317952cc3d5633b79e30c7fd7",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestBlankApprovedStagesRegression.java": "de57b6d4d76b185dcde0a2f67a6e36fbc1f41eeb1bf2709a492672ca44e24533",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestClearAllSectorAndRepeatLimitRegression.java": "83360c999126cbe910199afd9fdde661bd1ae6f75c521b9c71371a4ffaf6e71e",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestCycleSnapshotAndRollbackRegression.java": "03dacb0d4b00bb53e497063d5cae6c9c89df6df87310d289c2d88b9eddb11581",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestFailClosedConditionsRegression.java": "87fa6279c195d616601b7bf20db326455b61ce89f14ef66060f3364cd9668583",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestSceneryBatchRegression.java": "b493c5599c2e9e76760698e1a574abc5c9bb7fff5171a87166a6ce59b6bb8924",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestSelectableRewardRegression.java": "6f04e765a3c09278697a45ea7753c1bbc12f775467570073157bca7928826c55",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestSubObjectivesRegression.java": "82b8c713b219d9b5cf42116bbd3f223b0b386133db70656499323f39e9d79fc0",
-        "server-source/src/test/java/org/jfzr/data/dao/QuestWeeklyBusinessWeekRegression.java": "6b89c739d1a6a8592625f72aa5b974ebcfbdcc2ba09091f9174ab85b998da159",
-        "server-source/src/test/java/org/jfzr/data/dao/StageLicenseRefreshRegression.java": "d4ffd8864fe266ed37aba1f02caac24be8abb0decc290abf287df290d48015ad",
-        "server-source/src/test/java/org/jfzr/data/dao/StageStartingPositionsRegression.java": "fbc9eaefaa981d67dfdceb79177870fe8f0877695e88da854e132d113f6fcc5d",
-        "server-source/src/test/java/org/jfzr/data/InitialNpcRosterGateRegression.java": "89a4c16d133be57c42795b28bbe465dc02d19d44cbee36beaa1c75b909bf7b92",
-        "server-source/src/test/java/org/jfzr/data/NormalPracticeStageTrial.java": "8ab13359fe3ca20e99708497ee2db45c069dbfeb1d6c3d52e517d3aa15c32ad7",
-        "server-source/src/test/java/org/jfzr/data/OrdinaryRoomRestartOwnerRegression.java": "31fb9a2f0828c498c2c89e6c90c2c132af10c9ef4aca82cb57e03bb12bf22967",
-        "server-source/src/test/java/org/jfzr/data/QuestAlternativeRegression.java": "70792d80bbf479b17aebd9d01bb484aba6a89924ecc6f98c551af00657419531",
-        "server-source/src/test/java/org/jfzr/data/QuestCinematicLocalJfrSmoke.java": "2b517ae25277bceaa9dcc4c6021c1c294fbd5b501fe20866f1e5864a04318a94",
-        "server-source/src/test/java/org/jfzr/data/QuestLegacyAliasRepairRegression.java": "3fa67741f826dc3761118cf717a49452a8c3dbc4679c1fec4fd1d42ebbedcf30",
-        "server-source/src/test/java/org/jfzr/data/QuestRepairPublicationTrial.java": "2e3e8cf4375904b539c9f51af0582f7725119cd764973041f6cf5b758060625f",
-        "server-source/src/test/java/org/jfzr/data/QuestSignatureReceiptRegression.java": "859434f0036a0733c06d5046b3ff5d723d2b064c8789d931f8c0dc337caf827d",
-        "server-source/src/test/java/org/jfzr/data/SkillActionsMarkerRegression.java": "e9b489547450a9315feed96a0c03edecbf202a252fff0999f54d155dbd16998c",
-        "server-source/src/test/java/org/jfzr/economy/BankExtendedAttributesRegression.java": "639ed5fd3d56f35e0bd80875fcfcf2f48ab48184a49ca343d01e148cce71c902",
-        "server-source/src/test/java/org/jfzr/economy/BankSerialAllocatorRegression.java": "09b1c405a8dff176f5467e8110b1e05443aa4d4b64e844bfe6689033f9169b2e",
-        "server-source/src/test/java/org/jfzr/economy/BuyBackPityAndDyeRegression.java": "72f1ecc67bddf485a0ca6a30faa00583b389a38fc585f4178997d18a075c1575",
-        "server-source/src/test/java/org/jfzr/economy/MerchantRecoveryTrial.java": "4b5aa2e68a0269c1ff4a8013e05df7eefd904c884cab4e9cdf556543a2af1151",
-        "server-source/src/test/java/org/jfzr/economy/zenith/InventorySerialAllocationRegression.java": "36285e11a08da9258fd83a35f67740f80289484458893cd6ba40b7d05b8f0044",
-        "server-source/src/test/java/org/jfzr/expansion/L020GuildIsolationPushTest.java": "1f55847f50c6094cdf93f26c6386fa15db0879f4fc7cf838fcdeacabc502454e",
-        "server-source/src/test/java/org/jfzr/feature/GuildCatalogCommitRegression.java": "008dc47a927b1cfe9800e4f5bcf44174c9f99890ef22f3e9dc4bc60a911bc632",
-        "server-source/src/test/java/org/jfzr/feature/InventoryBagStoreSqlErrorRegression.java": "49d694a0a826868d0bb09197c703dcd040fca185eb1fcb2d9b72beda3375dc24",
-        "server-source/src/test/java/org/jfzr/feature/InventoryCreditRegression.java": "a69ff3a671c162ab88261600b4ec50db014831bd763aebbd68f3c9626342ebfb",
-        "server-source/src/test/java/org/jfzr/feature/LevelRewardMinLevelRegression.java": "b0c4a9a6a3b4e3c61733ef987cb8cd97746b7d37120e65034b5951f4022fd9e8",
-        "server-source/src/test/java/org/jfzr/feature/SkillGrowthGrantRegression.java": "040a43b5b96f6f598dd708e32a03efb325898d408e8d5223460ce9db283433d6",
-        "server-source/src/test/java/org/jfzr/feature/SkillRefundLedgerRegression.java": "35258b1cb839d1d5c27f5455b8d4fedf324e7e5e7358852a4f7042ae712d4771",
-        "server-source/src/test/java/org/jfzr/feature/SkillVillageGateRegression.java": "c75f5afa252dc24e96a568efc082dafbebe8575620df7253c7d42322f2fb3007",
-        "server-source/src/test/java/org/jfzr/feature/WardrobeCommitRegression.java": "f9205db39f6afa8370fadb7ef0c36d60d12ee79190c1b3d70784fc31644d26ca",
-        "server-source/src/test/java/org/jfzr/game/GuildCompetitionAndRankRegression.java": "7c048be3de6e7224a7b272aa915e8de190286b6e4bceccbf0a7aa3653cbc5b74",
-        "server-source/src/test/java/org/jfzr/game/ReturneeSqlThreadWitness.java": "d2c831eeb32f90e4d7d505b37f2af2708dcc8fbdfb1a492d19bd8beada2ca9aa",
-        "server-source/src/test/java/org/jfzr/game/StageFixedRosterIndexRegression.java": "39b7efa17b8d155788940bc7d480a579451baa0215a030b2bb38c284b949613f",
-        "server-source/src/test/java/org/jfzr/handler/BankDepositPityRegression.java": "80b5086bd9a7a004a9635448121af2bd8f758d6d54d41fc09df37f7e5e5d6624",
-        "server-source/src/test/java/org/jfzr/handler/BankPagePresentationRegression.java": "27285904a10b7b15368f374460297354c8d48b3fecc1200ba79c8b6249c83e9b",
-        "server-source/src/test/java/org/jfzr/handler/GuildExpeditionQueryRegression.java": "50074d8278072c43cd54c296c64aeef40edd3210d7ff1dbb6cc2c0d5fce806bb",
-        "server-source/src/test/java/org/jfzr/handler/QuestSectorCinematicWiringRegression.java": "2e0b7bc51d05a9cd4c673b6e8e2ca2a89a5b545f04ae3482eee5641f19a0065f",
-        "server-source/src/test/java/org/jfzr/handler/RaidListReadOnlyRegression.java": "ffc07fa583a24a8cee88b374b47e61e95814da1963cc0349250d658ccddf000b",
-        "server-source/src/test/java/org/jfzr/loadlab/L098_ArenaPacketPoolChurnStressTest_PR1276.java": "f66d3c9dc39c2d48817519744ef18b47dec7aac601bf63290e704aeeb0070821",
-        "server-source/src/test/java/org/jfzr/net/ZenithStageObserverCheck.java": "8a892f08e56b6a450d1fe34a19343a8e52265e8e8617aedb0ecf64bd918d1650",
-        "server-source/src/test/java/org/jfzr/protocol/DailyAchievementSnapshotRegression.java": "219ba7f01e3a5b2408654c93ccc1a879f5771b9262f03b259dd1a98278c88879",
-        "server-source/src/test/java/org/jfzr/protocol/OrdinaryBusinessPresentationRegression.java": "c6adc6c74b167e97b0b1df306a685816cdf9fd7fea27d921e2d5b7f0a3c87bff",
-        "server-source/src/test/java/org/jfzr/protocol/OrdinaryDataCodecRegression.java": "feb8cfc51ba500c080e55d0005b0dbeae4fcabd5dc145c9e5c1598ca8b2097ce",
-        "server-source/src/test/java/org/jfzr/protocol/OrdinaryNpcQuestPresentationRegression.java": "2e9df835b947608de5f8469e9456fdd81fd7af9750f190f58e1efc6c576f7423",
-        "server-source/src/test/java/org/jfzr/protocol/OrdinaryNpcVitalPresentationRegression.java": "e04ec48067aaf8fb7d6d8a1db91322826b96ff35bbabb3304a05e8db87d7fdbd",
-        "server-source/src/test/java/org/jfzr/protocol/OrdinaryResourcePresentationRegression.java": "816f9c17a5642da4f4bc4c9374a80e904994d7d5319699f5d03b1df9aa9a4cc0",
-        "server-source/src/test/java/org/jfzr/protocol/OrdinaryVillageRoleSlotRegression.java": "7bc0af33f9eee243ccf5141de05fc0bcc5d425c249142f0cb9c6f5d2bf965a74",
-        "server-source/src/test/java/org/jfzr/protocol/ReturneePanelRegression.java": "e5a8d440b23bb6b9ade252bfc0a6b1703b9569170f77d30dc91ea1d0eb77c3a9",
-        "server-source/src/test/java/org/jfzr/protocol/StageSettlementMultiBossRegression.java": "f3a9dfea785f27da11d35221b2c202b00e5e852ee76001b1bdbaf95caba90f37",
-        "server-source/src/test/java/org/jfzr/world/quest/Phase18QuestDaoParity.java": "3c4329f3b210147872f29db795f50f888bdf7a2c05a3a959063c8605aab36a35",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestCinematicDispatcherRegression.java": "a2072c82a2ce2ec80b03e9749a956bc3420032f303c31fe6c68d969e39ef95be",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestCompletionRegression.java": "a3c30faf2834f3f01e781959749460c7f495613d34bf6770f0f66c72010b33fe",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestEmptyRewardRegression.java": "d706ce6c28a37c8d689206bd96b506fa0f546c8b228f7e7473d62aa9b1e92fd1",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestGoalReadRegression.java": "3235ee1f5acaf730d6c848f59388c3eec057fe83061b24bbbd146215eac0df6a",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestInitialRegistrationRegression.java": "d52978c4e35fc1963f2e8339b564e927bb5421c0efa6ba1254208038840cf997",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestLevelCapRegression.java": "e1559cd185b05dfa4e719b8dd680a58fec41e11c6979c1b50deb76e4567d3678",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestNpcScopeRegression.java": "06420418aa6fc77b5dc2f081d3ede93961303137c6083141a3a361d0e86945d6",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestPredicateRegression.java": "1e33529e125e7e69beee6e5b3b854db88f5c52202aa7f23a4eada1ed77fca344",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestRawXmlImportRegression.java": "2ed600be251a17d0841ea742b2858d12a3fbfa5036665a44bf711db02e034eac",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestTopologyStoreRegression.java": "584655e261a6a3b3711c71febb650cab9ac74c9c5028677c53917b8ecfe58012",
-        "server-source/src/test/java/org/jfzr/world/quest/QuestXmlSemanticRegression.java": "50f26c12e647c1489edfd825463214189b8ad3ea9312f2acc570783146d99d46",
-        "server-source/src/test/java/org/jfzr/world/stage/Phase19StageFlowProof.java": "4a80bc088bc9174d24284680bf5453757cef3a773c78df4b5aa41ba46c2c13b1",
-        "server-source/src/test/java/org/jfzr/world/stage/StageMonsterHealthOwnerRegression.java": "b2e63f31422527d927d5e6f01d7f650d174b3956b41ba0b19e4e60b5518575e5",
-        "server-source/src/test/java/org/jfzr/world/stage/StageRoomRetirementRegression.java": "c20cacfb1122f4f836aadcbe9e0be7075069edcf04aaac045afdbb96b7c7c70d",
-        "server-source/src/test/java/org/jfzr/world/stage/StageSpawnFieldsRegression.java": "3d192da73f8084fd9c822bedd2eff9c91441950ef49188ebaa9957099e5dd721",
-        "server-source/src/test/java/org/jfzr/world/stage/StageWaveOwnerLaneRegression.java": "0f7008a83b400e53a0d12926e4a1cb61ca91966d14895eeb42c6589b90d2a912",
-        "server-source/src/test/java/org/jfzr/world/stage/StageXmlEncodingRegression.java": "81684dcedc5e6ac3b40540c0cb8fcfd18654832d1f47b63cca6143433dde95f8",
-        "server-source/src/test/java/org/jfzr/zenith/L047RequestGroupCompatTest.java": "03cd25d756493b3669b5e0d0e48c9ff3f13f3e95f067b4a18d2b0b7d672ff214",
-        "server-source/src/test/java/org/jfzr/zenith/L049P18ArenaPoolSafetyTest.java": "93222e5e0c0d4080b9caa779404f1d5488389c4b345a04c5c39154fb72c121ff",
-        "server-source/src/test/java/Phase9HomesteadInventoryRegression.java": "c554c7e40408fd919e068bfff61ad2dcde5e69dd3e20e887c6b7b8c4b216022e",
-        "server-source/src/test/java/ReturneePolicyRegression.java": "19232ae474d08944e8b132c8e5b16974217c8452dccbf6185466c9bd13c55f9f",
-        "server-source/src/test/java/StageRoomOwnerLaneRegression.java": "69768c00779cd8eb05b19a7b43dc180ce55e79f244edb0111599e10b11355d17",
-        "server-source/src/test/java/org/jfzr/testing/GameAssertions.java": "ac1fc7719b710521589d84cc02b8e34cdd53d9fae59019b054cedbfa9ae00a5f"
-      },
-      "base": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
-      "jar": "dc6f1678187eaa709a795a438a2e2b46449f765f1a37a46bc7936a453d60e47d",
-      "before_jar": "dc6f1678187eaa709a795a438a2e2b46449f765f1a37a46bc7936a453d60e47d",
-      "build_log": "b42714577b468fec6fd1324b09013508c2ca6545709fdad0862ffb050a7c43b5",
-      "prod_equivalent_class_entries_diff": [],
-      "public_signatures": {
-        "org.jfzr.data.LoginProtocolMigration": "509b95813315a05f7be59275bd20adf98f3f416d2311fd4c539073a3f0c99673",
-        "org.jfzr.data.InputCommandMigration": "80aa825878c4cc111fc7a70ade83e4397b2b82bb10a294486b108d2146c89d58",
-        "org.jfzr.data.SessionValuesMigration": "54b6e851711b3f2654a2693ab1c5e2a1318ef8200c6c19609b12052f7ed04340",
-        "org.jfzr.data.DungeonReturnMigration": "458ebeba1f1f2f6f8784595c982e058a0e4ba6b02e2aeba6d12bb42db14df538",
-        "org.jfzr.data.LoginConfigurationMigration": "da32994652a29ba255980a263035ceb15eb2cb3b5c22c116713e066b7073465f",
-        "org.jfzr.data.RoleProtocolMigration": "f30ec85496908125e2abe3d022088b0a9125362628c60a1538a666ac8911c0bd",
-        "org.jfzr.data.GameplayMigration": "729010d110e4576cfd75dbf87183ca78cca4b961742cfa2729f44ca61ab152f1"
-      },
-      "production_rollup_adopted": false,
-      "migrations": {
-        "medians": {
-          "A": {
-            "first_ms": 646.7672,
-            "next_7_ms": 529.0844,
-            "total_ms": 1339.0499
-          },
-          "B": {
-            "first_ms": 851.692,
-            "next_7_ms": 319.847,
-            "total_ms": 1164.3038
-          }
-        },
-        "wins": 2,
-        "gain": 0.13050006575557793,
-        "trace": {
-          "A": [
-            3,
-            13,
-            0
-          ],
-          "B": [
-            1,
-            13,
-            0
-          ]
-        },
-        "failure": {
-          "A": [
-            2,
-            8,
-            1
-          ],
-          "B": [
-            1,
-            8,
-            1
-          ]
-        },
-        "tables": 54,
-        "rows": 28856,
-        "matrix": "8b6063ac04d55be26580595d9dc50a8b9f904a3c38e6c724d3453aa710f72203",
-        "actual_next": "eccbb3d663c9bbc39e47a5ce35a74429b005808eefe28c48b60f39d2ee2ea32e",
-        "actual_rollback": "c6f637db57d7391fa72beb0e272486e2f5c4dd58b46336b017fcfa318a1fc89b"
-      },
-      "test_owners": 93,
-      "test_classfiles": 145,
-      "test_methods": 1976,
-      "test_assertion_sites": 2691,
-      "code_equivalence": "b0410e21ede60375e662119b91fb28bba5a7ffdc83368060e2d9fe68c6d55529",
-      "normal_three_observations_each": [
-        {
-          "class": "Loop15CombatPowerAndBoundsRegression",
-          "rc": 0,
-          "sha": "fd7183a233e2f8741861f651b8818c2c0b0c0426230abf55488a76aa6351a87e"
-        },
-        {
-          "class": "org.jfzr.combat.SkillCooldownPersistenceRegression",
-          "rc": 0,
-          "sha": "82cb6497dff88e613b5e2002010b1b7cbeff6318d20bb74617dc84f225cc3cf1"
-        },
-        {
-          "class": "org.jfzr.data.dao.MonsterDropConditionRegression",
-          "rc": 0,
-          "sha": "684fb8065e5eb3021bc0d92c8e0409f0f8b195e54cdadc249e8ae53adac1318e"
-        },
-        {
-          "class": "org.jfzr.data.dao.MonsterNamedNpcAndSdbGoldRegression",
-          "rc": 0,
-          "sha": "3a3f59375492f35852d54c72f3714f22421286b8e9c9052ec705bbab17f15dbd"
-        },
-        {
-          "class": "org.jfzr.data.dao.PromotionQuickSlotAndSkillSyncRegression",
-          "rc": 0,
-          "sha": "23049d028a41b1081029ef8afdd31e473c6dac524a2605ab7e0e9bf5889fd503"
-        },
-        {
-          "class": "org.jfzr.data.dao.PromotionRewardDeliveryRegression",
-          "rc": 0,
-          "sha": "2b7ee83e9e40e710a1d07b75a42660d3b168dffc4453fcf937845452658cc61a"
-        },
-        {
-          "class": "org.jfzr.data.dao.QuestAbandonAcceptItemRegression",
-          "rc": 0,
-          "sha": "3b60497edd3ed161cad15ff158d52bcf11e19802c59b08273042202804456cc3"
-        },
-        {
-          "class": "org.jfzr.data.dao.QuestBatchCompleteClassCheckRegression",
-          "rc": 0,
-          "sha": "9d5355a95156cb926a346308518506f09142f916c1f1cafa6fc63dfab7c7cc6d"
-        },
-        {
-          "class": "org.jfzr.data.dao.QuestBlankApprovedStagesRegression",
-          "rc": 0,
-          "sha": "ee21d73e6bc32854da0381ceb6068ce78267467c603e85051e469af27254769b"
-        },
-        {
-          "class": "org.jfzr.data.dao.QuestSelectableRewardRegression",
-          "rc": 0,
-          "sha": "cddfe458f16e2592d078a575f40118d275226697c3b702aad8a05af4c125d9b5"
-        },
-        {
-          "class": "org.jfzr.economy.zenith.InventorySerialAllocationRegression",
-          "rc": 0,
-          "sha": "0d844c8acb22be0ad92dcbf1adc9580fd906a99c5acfec56735dad0dc64354e8"
-        },
-        {
-          "class": "org.jfzr.feature.LevelRewardMinLevelRegression",
-          "rc": 0,
-          "sha": "65dbbd8c29e308be2e099866243cfb64aa3781971b4032b0129aa4ad164753a1"
-        },
-        {
-          "class": "org.jfzr.game.GuildCompetitionAndRankRegression",
-          "rc": 0,
-          "sha": "1aec2581d35e3172acd5c1cb2cf78b202cb0b9d2f912d8f3af659a68efcc19ad"
-        },
-        {
-          "class": "org.jfzr.protocol.StageSettlementMultiBossRegression",
-          "rc": 0,
-          "sha": "ad6b1a65e781f2f27b8ed0258c6fd8881fa3ea637b0a7830f33b3a68a0df66c7"
-        }
-      ],
-      "excluded_live_failures": [
-        "org/jfzr/economy/BankBindAndStatusRegression.java",
-        "org/jfzr/economy/BankTakeItemBoundsRegression.java",
-        "org/jfzr/game/DungeonEntryResourceLimitsRegression.java",
-        "org/jfzr/game/StageQuestSpawnAndSummonRegression.java",
-        "org/jfzr/handler/StageEnterPrevalidationRegression.java"
-      ],
-      "requires_distinct_runtime_fixtures_count": 79,
-      "ended": "2027-01-02T12:59:10.213473+00:00",
-      "scope": "Logical assertion bodies and every other instruction/field/exception handler/constant independently compared after relocating identical assertions. Debug positions are excluded, not executable branches. Runtime not claimed for fixture-dependent tests. Candidate production changes never bundled as improvements when paired thresholds fail."
-    },
-    "ordinary_quest_spawns_and_summons_regression": {
-      "complete": true,
-      "files": {
-        "server-source/src/test/java/org/jfzr/game/StageQuestSpawnAndSummonRegression.java": "a823cd45658fe6a7aea68c83423101eaff78fa2534bdd0cd48e2cd1aace4cc2e"
-      },
-      "qualified": "281acca205cd7eac7e6a004b0256a4d52ee4d4699430ec831539b1215f8c357a",
-      "original": "44a1bd3684328704d43b4e4d212d8591f73ab279b773ccb4876c3172a8668c99",
-      "normal_cloned_game_db_old_fail_new_pass": [
-        {
-          "side": "A",
-          "rc": 1,
-          "proved": "original SQL missing table",
-          "log_sha": "ad628fa67378ffb50363860abc36abe126035defda6c19b23b2523fe2754252c"
-        },
-        {
-          "side": "B",
-          "rc": 0,
-          "proved": "normal real Java quest spawn/summon roundtrip passed",
-          "log_sha": "8381d613900e1fcf89f8966f1a57bb2b8424fa9e1056f9115e74ebae37a987c7"
-        },
-        {
-          "side": "B",
-          "rc": 0,
-          "proved": "normal real Java quest spawn/summon roundtrip passed",
-          "log_sha": "1e59d43fa555c5d92c9c5906e1cec0a4c2f22ef54d48d21b07fea9630765bab2"
-        },
-        {
-          "side": "A",
-          "rc": 1,
-          "proved": "original SQL missing table",
-          "log_sha": "f5637c7363de7bde67cb499ead81f3512e85d9ad5d118787cf22a165ba20ed69"
-        },
-        {
-          "side": "A",
-          "rc": 1,
-          "proved": "original SQL missing table",
-          "log_sha": "2539d6d1aaf8a7d3a14057484a75ce558e2df608f8b6121e181c4d40e9ed0863"
-        },
-        {
-          "side": "B",
-          "rc": 0,
-          "proved": "normal real Java quest spawn/summon roundtrip passed",
-          "log_sha": "9ed45c0be429c304452865e4db08c6ac8dbf351a2089d1c1a7cba6ef1187b71e"
-        }
-      ],
-      "root_cause": "Existing test previously ran the real Npc(ActionListId,Id) index before defining Npc, and lacked its real nullable column. Preserve seed rows and every combat, attribution and persistence assertion; only install the real source schema in the required order.",
-      "original_index_sha": "61df4f3389fc653851eb2758f2c5c816e1b589c18cf52ed91e32eb0f421ea862",
-      "real_column": [
-        [
-          "ActionListId",
-          "TEXT",
-          0,
-          null
-        ]
-      ],
+    "M02_M10_M11_605_stage_quest_import": {
       "actual": {
-        "side": "B",
-        "rc": 0,
-        "proved": "normal real Java quest spawn/summon roundtrip passed",
-        "log_sha": "60ecd053e0e5532966515530e1f45e48185b078b768052ed385501e2a3dff691"
+        "complete": true,
+        "selected": true,
+        "begin": "2027-01-02T13:06:55.786504+00:00",
+        "files": {
+          "server-source/src/main/java/org/jfzr/data/StageLicenseDocument.java": "0c185dc19561bea6d97226ce87b1b9a59ceb6670ea2ff6409302ab367893d734"
+        },
+        "immutable_parent": "b2ae82da6d8f451f72b3f4471e930a3cf0f1d2c0",
+        "thresholds": "Original bounded path resolution, URI policy, full XML parse including unselected nodes and DTD/depth checks, transaction policy, exact second digest of actually consumed XML, first direct license field/duplicate and admin overrides all unchanged. Single allocation-elision candidate for non-license rewards. Three cold/warm pairs with 605 genuine original XML plus cold/warm trace and rollback/retry. Eval first run gain >=5%, wins >=2/3, peak RSS+Private <=3%, warm <=+5%, no corrective/default formula or gameplay changes. Component only.",
+        "cold_ms": {
+          "A": 1495.3803,
+          "B": 1252.875
+        },
+        "warm_ms": {
+          "A": 283.4882,
+          "B": 292.8281
+        },
+        "real_jar": "b8311d4f755d5d9eb884c7eef48fc3ae46c734cfcc983e0a38a64c5eab684521",
+        "actual_ordered_domain_tables": {
+          "stage_difficulty_rule": [
+            1162,
+            "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+          ],
+          "quest_stage_license_reward": [
+            210,
+            "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+          ],
+          "stage_default_license": [
+            67,
+            "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+          ],
+          "gameplay_import_state": [
+            605,
+            "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+          ]
+        },
+        "end": "2027-01-02T13:07:47.443860+00:00"
       },
-      "resource_scope": "The regression uses its own seeded SQLite/test actors; the final normal working-tree entry reads the existing resource-minimal as declared. This is not original 3D or full-resource startup.",
-      "end": "2027-01-02T12:59:14.910046+00:00"
+      "three_AB_cold": {
+        "ms": {
+          "A": 1495.3803,
+          "B": 1252.875
+        },
+        "main_thread_bytes": {
+          "A": 43310672,
+          "B": 35620496
+        },
+        "sampled_peak_working_set_bytes": {
+          "A": 130891776,
+          "B": 117796864
+        },
+        "sampled_peak_private_bytes": {
+          "A": 178925568,
+          "B": 165810176
+        }
+      },
+      "three_AB_warm": {
+        "ms": {
+          "A": 283.4882,
+          "B": 292.8281
+        },
+        "main_thread_bytes": {
+          "A": 5624568,
+          "B": 5625144
+        },
+        "sampled_peak_working_set_bytes": {
+          "A": 92954624,
+          "B": 92504064
+        },
+        "sampled_peak_private_bytes": {
+          "A": 140996608,
+          "B": 141725696
+        }
+      },
+      "cold_wins": 3,
+      "warm_wins": 1,
+      "original_XML": {
+        "paths": 605,
+        "true_XML_bytes": 77584899,
+        "ordered_file_and_raw_sha": "19a60571de3f5c37814a7a0cba74e19de96abe1aa2bef413a62ee4e164dd9921",
+        "tables": {
+          "StageInfo": 591,
+          "Quest": 3247
+        },
+        "admin_row_kept": [
+          "Action01_St01",
+          "HERO",
+          "-1",
+          "local-admin-domain-control"
+        ],
+        "isolated_seed_sha": "ce2c3d266263e84abd99ca10a8aad09fc5a650a6f094e97da6b9be3d9d1e630d",
+        "actual_static_db_sha": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757"
+      },
+      "behavior": {
+        "full_domain_tables": {
+          "stage_difficulty_rule": [
+            1162,
+            "56807d14cb55c441e7d87b053b770396665f836887c75740f3e94e5756810a67"
+          ],
+          "quest_stage_license_reward": [
+            210,
+            "958c94a2549fe58626c01faa7a8ce77f3f09120fa09601b2a00b52d6658cec5c"
+          ],
+          "stage_default_license": [
+            67,
+            "2b9e2ec5707cc436f6be4f25408ac93acfea75a2f3ea645e8a9dc7262e4c17bf"
+          ],
+          "gameplay_import_state": [
+            605,
+            "9b81a8ca1617598fab00abc8fb1242907fabab34c10ae639f916a814a076ec37"
+          ]
+        },
+        "independent_document_shapes_AB": 10,
+        "first_direct_reward_only": true,
+        "full_depth_unchanged": true,
+        "originals_cold_warm_traced_and_rollback_A_B": true,
+        "all_other_class_resources": 5797
+      },
+      "not_whole_startup": true
     },
-    "M17_Stage7_quest_XML_readback": {
+    "M17_M22_Stage7_registered_items": {
       "complete": true,
-      "adopted": true,
       "files": {
-        "tools/p18_quest_xml_proof.py": "0f46a0c19160696f688c5425b2223bad13c0f3b4cc6394eef2ed2441f17d7559"
+        "tools/common/p18_quest_item_truth.py": "11ef8f50b34a16841be39239ebf0ccacba33aaff602284ea8d5eab8109ff8f05",
+        "tools/common/p18_quest_item_audit.py": "946ce0ca8677b4e80c52841fcb18d6357ca5f412194ec0906303f77d4cb32c4e"
       },
       "medians": {
         "A": {
-          "inactive_ms": 314.74130001151934,
-          "check_ms": 723.1614000047557,
-          "peak": 84385792,
-          "private": 75218944
+          "full_ms": 19467.99999999348,
+          "rss": 85905408,
+          "private": 77410304,
+          "publish_ms": 40.7178499881411,
+          "publication_peak_traced_bytes": 4931189,
+          "graph_160_ms": 316.3725000049453
         },
         "B": {
-          "inactive_ms": 169.04199999407865,
-          "check_ms": 614.1535999777261,
-          "peak": 83345408,
-          "private": 74792960
-        }
-      },
-      "wins": 3,
-      "matrix_sha": "e7fcc4d823869622e26a6f17d6c94eb7fb05dc47392acbcd7cdac737ffa4633b",
-      "source_bytes": 12386064,
-      "inactive_files": 13,
-      "parity": {
-        "full_row_parity": {
-          "quest": 2067,
-          "requirement": 1295,
-          "item_need": 4640
+          "full_ms": 19578.000000008615,
+          "rss": 85745664,
+          "private": 77312000,
+          "publish_ms": 53.369000001112,
+          "publication_peak_traced_bytes": 77267,
+          "graph_160_ms": 47.640100005082786
         },
-        "rows_in_listed_quest_tables": 2079,
-        "missing_parent_count": 3,
-        "missing_found_in_inactive_quest_tables": 0
-      },
-      "normal_proof_sha": "f158dd73c169bd324c119ffa9f7c541b16b0dd2c322dc399fd9420ec903d0e55",
-      "normal_codex_sha": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61",
-      "normal_graph_recovery": {
-        "new_index_exact_sha256": "c43bf586ceeace4e2f837aacefeef5df49dcac7264cdaa31879e3b56a9ed5c1d",
-        "damaged_untouched": true,
-        "diff": {
-          "source_file": {
-            "missing_or_changed": 0,
-            "extra_or_changed": 0
-          },
-          "quest": {
-            "missing_or_changed": 1,
-            "extra_or_changed": 1
-          },
-          "requirement": {
-            "missing_or_changed": 1,
-            "extra_or_changed": 0
-          },
-          "item_need": {
-            "missing_or_changed": 0,
-            "extra_or_changed": 0
-          }
+        "C": {
+          "full_ms": 19405.999999988126,
+          "rss": 85721088,
+          "private": 77123584,
+          "publish_ms": 39.01844999927562,
+          "publication_peak_traced_bytes": 111365,
+          "graph_160_ms": 47.538099985104054
         }
       },
-      "published": "2027-01-02T12:51:15.105654+00:00",
-      "scope": "Only first group/direct first ID of inactive, fully parsed real files. Listed originals retain all their own facts. No change to unknown parents or game rules; original failed-source records kept."
+      "outcomes": {
+        "B": {
+          "graph_160_wins": 3,
+          "publish_peak_wins": 3,
+          "full_time_wins": 2
+        },
+        "C": {
+          "graph_160_wins": 3,
+          "publish_peak_wins": 3,
+          "full_time_wins": 3
+        }
+      },
+      "selected_export": "B",
+      "graph_adopted": true,
+      "actual_original_input_registrations": 76,
+      "actual_mislabeled_controls": {
+        "valid": [
+          "accepted",
+          1
+        ],
+        "text": [
+          "rejected",
+          "ItemList entry is not an item resource"
+        ],
+        "not-registration": [
+          "rejected",
+          "ItemList entry is not an item resource"
+        ]
+      },
+      "actual_rows_per_graph": 3,
+      "original_rows_per_graph": 2070,
+      "actual_parent_rows": [
+        [
+          "Ep02Stage01_003_MONK_Uh",
+          "OR",
+          "Ep02Stage01_001_SIDECHARACTER5_Uh",
+          true
+        ],
+        [
+          "Rg08Village01_001",
+          "AND",
+          "Rg05_Raid05_001",
+          false
+        ],
+        [
+          "TitleC_1_9_Quest",
+          "AND",
+          "RgEx_St03_001",
+          false
+        ]
+      ],
+      "real_report_bytes": 857240,
+      "real_report_sha": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61",
+      "actual_cli_s": 24.328000000008615,
+      "actual_atomic_publication": {
+        "sha": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61",
+        "no_clobber": true,
+        "failed_value_no_partial_file": true,
+        "encoding_shapes": [
+          "236a8fc8cfb3007bba05795ec48968649727859ac2aa270c750a51fbd1ac9127",
+          "3eb8385a44c14f2cf10148757ea2754fda60e690db17f082216bea0a05f010bc"
+        ]
+      },
+      "matrix": "019bd356ed93e4dd0ae3de58f2ba21035783f4bd599ec20398fd04e01268f57b",
+      "files_tested": 183,
+      "required_distinct": 4562,
+      "ordinary_data_scope": "Registered XML and canonical indexed quest evidence only, labels/nonresource rows cannot create an item registration; no game actions, no reward changes, no W07 flip. Old 4410 count refers to different historical scope.",
+      "ended": "2027-01-02T13:12:02.040766+00:00"
     },
-    "M16_normal_genuine_login": {
-      "step": "real normal localhost enrollment and admission",
-      "started": "2027-01-02T11:52:06.583069+00:00",
-      "last_confirmed": "2027-01-02T12:58:42.759253+00:00",
-      "complete": false,
-      "requested": 50,
-      "registered": 30,
-      "created_and_selected": 30,
-      "connected_simultaneously": 30,
-      "minimum_interval_s": 130,
-      "candidate_ref": "1da2437c31a4c34ec32943f9b09cf53e16eec8d5",
-      "candidate_jar": "b59d70f8b1e45ac592f0e46a9653fff3053764c5cc916e43c3d79b12f6592bbc",
-      "seed_sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
-      "observed_rounds": 0,
-      "scope": "Normal own launcher and isolated loopback game world, one account and selected role at a time, clocks remain live; not mixed 50 users, pet trades or GC acceptance. Do not disclose fixture account values."
+    "M16_normal_single_source_terminal": {
+      "complete": true,
+      "end_state": "Terminal failure before 50; not a passed M16 workload",
+      "normal_admission": {
+        "started": "2027-01-02T11:52:06.583069+00:00",
+        "end": "2027-01-02T13:05:17.039673+00:00",
+        "step": "incomplete, no claim",
+        "registered": 33,
+        "created_and_selected": 32,
+        "connected_simultaneously": 32,
+        "requested": 50,
+        "minimum_interval_s": 130,
+        "candidate_ref": "1da2437c31a4c34ec32943f9b09cf53e16eec8d5",
+        "candidate_jar": "b59d70f8b1e45ac592f0e46a9653fff3053764c5cc916e43c3d79b12f6592bbc",
+        "seed_sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
+        "error_type": "EOFError",
+        "error": "connection closed",
+        "last_confirmed": "2027-01-02T13:03:05.288700+00:00"
+      },
+      "raw_own_admission_sha": "676c6b69c8855555f79854e105a6ad11cd5e0b7178554683a9d8723a619ab51d",
+      "mix_rounds": 0,
+      "official_listener_reason": "TcpService per_ip_limit",
+      "protection_preserved": true,
+      "owned_log_path_relative_to_validation_root": "cp085-fifty-ordinary-sessions/world/log-b98e1cf0/server.log",
+      "raw_listener_sha_only": "22078642967793877d988d5986b8b1649e3ad578e5a36f4f2696c94e2af44a71",
+      "matching_limit_events_in_server_log": 1,
+      "persisted_rows": {
+        "empty_frozen_seed": {
+          "account": 0,
+          "game_character": 0
+        },
+        "after_our_controller_cleanup": {
+          "account": 33,
+          "game_character": 32
+        }
+      },
+      "separate_full_quick_check_completed_here": false,
+      "gauge": {
+        "start": "2027-01-02T13:01:25.978710+00:00",
+        "end": "2027-01-02T13:05:21.745689+00:00",
+        "end_reason": "jstat stream closed",
+        "count": 47,
+        "duration_s": 230.20000000000027,
+        "first_roles": 31,
+        "last_roles": 32,
+        "paired_run": false,
+        "deltas": {
+          "OU": 0.0,
+          "FGC": 0.0,
+          "FGCT": 0.0,
+          "YGC": 1.0,
+          "YGCT": 0.014000000000000012,
+          "CGC": 0.0,
+          "CGCT": 0.0,
+          "GCT": 0.014000000000000012
+        },
+        "os_working_set_bytes_minmax": [
+          145862656,
+          213708800
+        ],
+        "old_KiB_minmax": [
+          80259.0,
+          80259.0
+        ],
+        "raw_sha": "b24522da1e2b14b787f544f4015500aa79ecd825ff545b2e79f4780de7db66f0"
+      },
+      "scope": "33 ordinary registrations, 32 simultaneously selected and 32 persisted roles. Single normal source capped by listener before next client got its first frame. No identity, authentication, cap, routing or rate changes. No fifty-user movement/combat/chat/trade/shop mix, no P99 GC inference. Raw local server and console logs are not copied; derive only the sanitized count/code/SHA. An optional whole-database quick_check MCP call timed out; does not invalidate above actual isolated record counts or replace a full integrity result.",
+      "end": "2027-01-02T13:16:43.171297+00:00"
     },
-    "M19_native_caption": {
-      "source_deployed": false,
-      "unchanged_registered_layouts": {
-        "A": {
-          "original_registered": "pass",
-          "public_sorted_shuffled_descending_shapes": 384,
-          "public_geometry_bytes": 6057976,
-          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
-          "formal_exe_sha": "ebcd417fee15aaaac4e7426ea54ca0589017d8b1a4d098731426990b48d20f36"
-        },
-        "B": {
-          "original_registered": "pass",
-          "public_sorted_shuffled_descending_shapes": 384,
-          "public_geometry_bytes": 6057976,
-          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
-          "formal_exe_sha": "d0710598ea61d4413e760106b69bb36a0dfa8e818e6b79245e9e367e509c8cb9"
-        }
-      },
-      "boundaries": {
-        "A": {
-          "bytes": 1822464,
-          "sha256": "a41febc5b060ac6b20b3c876a3703512a9f1e3d9be203ec6a3cf5296f8312591"
-        },
-        "B": {
-          "bytes": 1822464,
-          "sha256": "a41febc5b060ac6b20b3c876a3703512a9f1e3d9be203ec6a3cf5296f8312591"
-        }
-      },
-      "seats": {
-        "A": {
-          "occupied_output_sha256": "e3b37910df6442ba074323b36bd6662a1c8e64e3e8bebee926526f853f790674",
-          "bytes": 384024,
-          "per_viewport_grid_bytes": 1560,
-          "exe": "b3debff91207a36c2f37284df50e24735e42e2cdaef9550fc1f686bdb31a1c92"
-        },
-        "B": {
-          "occupied_output_sha256": "e3b37910df6442ba074323b36bd6662a1c8e64e3e8bebee926526f853f790674",
-          "bytes": 384024,
-          "per_viewport_grid_bytes": 544,
-          "exe": "eb52a87aedbd92229ba44bba3938c926ed709cd64f5144e1bea08f3cf3e2e9b0"
-        }
-      },
-      "p95_ns": {
-        "A": 5500.0,
-        "B": 6100.0
-      },
-      "over_15us_spikes_by_24": {
-        "A": 33,
-        "B": 54
-      },
-      "group_wins": 0,
-      "raw_sha256": "a3953c1dda3fd3d3e6bfe31a9167fe17bee8b7ec5aee0a7a4ca6e3007891ea46"
+    "CP086_087_normal_startup_resumed": {
+      "status_at_freeze": "measuring",
+      "trials_at_freeze": 2,
+      "completed_pairs_at_freeze": 0,
+      "A": "162a2a88b6eb6b79d6d84258e51c41e373b09e96",
+      "B": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
+      "scope": "CP086 / CP087 actual normal default three-port controllers only. Independent of CP089 work and terminal 32-session fixture. Raw unfinished run excluded from CP089 evidence hash; later completion will be separately recorded. Potential concurrent optional SQLite integrity scan during part of pair 1 timed out; do not attribute timing variation to source or assume exclusive machine."
     },
-    "currently_unresolved_of_five_normally_launched_suites": [
-      "org/jfzr/economy/BankBindAndStatusRegression.java",
-      "org/jfzr/economy/BankTakeItemBoundsRegression.java",
-      "org/jfzr/game/DungeonEntryResourceLimitsRegression.java",
-      "org/jfzr/handler/StageEnterPrevalidationRegression.java"
-    ],
-    "gate_boundaries": "Owned game test helpers only: fourteen original, candidate and final selected-JAR runtime observations; 79 other suites are bytecode-equivalence-only, not runtime passes. Four prior independently failing suites remain red; the original quest-spawn/summon fixture is repaired and separately measured. Normal JAR has no changed production class entries. Broader 13-step startup candidate kept its 13 commit boundaries but first install regressed, rejected. Fifty normal game sessions are separate from mixed game/GC acceptance. The client improves genuine original inactive quest-table decoding, not full W07 coverage. The same registered G19 geometry does not cancel poorer tails. M01–M24 and stage 7 are not all accepted; W07 remains last full 4125/6/522 and no third-party game program was used.",
+    "gate_boundaries": "The stage-license importer alone improved its first import with three same-machine pairs; unchanged-input import moved slightly slower. No whole-server median or M10/M11 pass is attributed to this candidate. The real codex still reports 4562 distinct required IDs in 4640 reference rows and 183 original files, not another historical dataset count. Streaming output uses less publication heap but individually takes longer; complete command timings and RSS are separate. The ordinary single-source listener enforced per_ip_limit on 33rd registration/next game connection; 32 selected, zero fifty-user workloads, no P99 GC or funds/UID-conservation claim. No security controls, gameplay balance or official EXE changed. Latest full W07 still 4125/6/522. No final Phase 23 closure.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "ec09e5ad500096e72ed0dc5eee10d75bbe1799e9",
+          "sha": "b2ae82da6d8f451f72b3f4471e930a3cf0f1d2c0",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP087.bundle",
-          "bundle_sha256": "db7f8c280810aaf3e9f98e3dc998fb69535afe1e72e159ee137d5a5042b5af86",
-          "remote_readback_at": "2027-01-02T12:41:18.924292+00:00"
+          "bundle": "kritika_zero-CP088.bundle",
+          "bundle_sha256": "7734dcabe00027ff55c55ad7957865becbde21340a042ab71f28ab1a49b02117",
+          "remote_readback_at": "2027-01-02T13:00:49.899454+00:00"
         },
         "kritika123": {
-          "sha": "3709f66702a7dcb6459a5e3950cdf7c31e06950b",
+          "sha": "d49398ca272951de6c6aef198883d458e687d40f",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP087.bundle",
-          "bundle_sha256": "74cb18e80a90f909a8936c880442b7bf64b6bf5df6cfca9d7b3975890474425a",
-          "remote_readback_at": "2027-01-02T12:41:17.472893+00:00"
+          "bundle": "kritika123-CP088.bundle",
+          "bundle_sha256": "281b6f6f99fe81dc8052276cf109af5f1e27c3aedc572a3849c40b4eaa987296",
+          "remote_readback_at": "2027-01-02T13:00:44.614776+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP088\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP089\\recovery.json",
       "documented_recovery_gap": {
         "historical_CP032_CP033": {
           "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
@@ -586,453 +439,409 @@
         "dedicated_validation_deliveries_exists": false,
         "limitation": "Only existing equal name, byte length and SHA. No newly moved/copied raw receipts; code bundles cannot guarantee external raw files."
       },
-      "last_fully_verified_parent_checkpoint": "CP087"
+      "last_fully_verified_parent_checkpoint": "CP088"
     }
   },
   "receipts": {
-    "checkpoints/CP087/kritika123-exact-status.json": {
+    "checkpoints/CP088/kritika123-exact-status.json": {
       "bytes": 1473,
-      "sha256": "f45ba7d0dde4fceb3163a19c21326123e6a836404814cd5a89261dfec18635b6"
+      "sha256": "7bef6bdb378b18155fedde6ef15fdf89bcc786612ac8575da2e2b2a81952b558"
     },
-    "checkpoints/CP087/kritika_zero-exact-status.json": {
+    "checkpoints/CP088/kritika_zero-exact-status.json": {
       "bytes": 1362,
-      "sha256": "4d51bd6bb8126dc798540c35933b4e0f669d53367b7876b4389142475228e097"
+      "sha256": "1da877894f10dd82442ee02dca8cc9ccd75c453a2e61233579f8e8536984115d"
     },
-    "cp087-normal-startup/run.py": {
-      "bytes": 8308,
-      "sha256": "53104deb8b00f304ccf2f0dfe211110cac27ff1dda87ce6c072acc6176eeba16"
+    "cp088-normal-session-counters/metrics.json": {
+      "bytes": 19754,
+      "sha256": "b24522da1e2b14b787f544f4015500aa79ecd825ff545b2e79f4780de7db66f0"
     },
-    "cp088-caption-storage/plan.json": {
-      "bytes": 4025,
-      "sha256": "4846b62229e8d98dcd1e4ce4014fc85e86ee3ed276c4c7ed11fd4c1f2bc48740"
+    "cp088-normal-session-counters/observe.py": {
+      "bytes": 3547,
+      "sha256": "b8e46f4ae144d24a2440d27de940c95c4b3e48a489ba117e321e350f4034c5d5"
     },
-    "cp088-caption-storage/prepare.py": {
-      "bytes": 5533,
-      "sha256": "5a2e5c3541b138a980be73bdc7725bf74bc1c9ad5ba1c7924a4606949ec9f48d"
+    "cp089-freeze-inputs.json": {
+      "bytes": 795,
+      "sha256": "cad80e2997dd2b7a29f947c5ad32b5dee0dc900ea01a2ea9b264f6c7d5b3fa40"
     },
-    "cp088-caption-storage/result.json": {
-      "bytes": 28033,
-      "sha256": "a3953c1dda3fd3d3e6bfe31a9167fe17bee8b7ec5aee0a7a4ca6e3007891ea46"
+    "cp089-item-registry/decision.json": {
+      "bytes": 2991,
+      "sha256": "5ffe325c0d0b4933ff72042dba3a4c6df06c9078bcb54ecad8c307f3c3de94ee"
     },
-    "cp088-caption-storage/seats.json": {
-      "bytes": 510,
-      "sha256": "83f4c47b072b261e7b2d0f3d3f0b7787b00f06b9db189d8412a76937d07a459f"
+    "cp089-item-registry/entry-0-live.json": {
+      "bytes": 1365,
+      "sha256": "30197cddc4083887f5e606abe58e9a812cfe3d5305c0a11308d0b30fa8686bf5"
     },
-    "cp088-caption-storage/verify.py": {
-      "bytes": 5545,
-      "sha256": "436435284da805439ac82d79f3922551c8df5620eab270a567171bd67d042c60"
+    "cp089-item-registry/entry-1-A.json": {
+      "bytes": 1290,
+      "sha256": "e811be3f45788128383e4559c55fc891099ae36b0fb57a9eb4343c0372096363"
     },
-    "cp088-client-quest-roundtrip/actual-1-A.log": {
-      "bytes": 2381,
-      "sha256": "f5fb4e44741e8453904d4ce3a4f3a8937ec9c485b1d38ffda7e786b386350d1a"
+    "cp089-item-registry/entry-1-B.json": {
+      "bytes": 1367,
+      "sha256": "cbcacfbc1f68190faeb12b79d128cced4961dc7a07b94f7ea07f0068a5483097"
     },
-    "cp088-client-quest-roundtrip/actual-1-B.log": {
-      "bytes": 2381,
-      "sha256": "e1f40102b8c95e1244b9394bc20b656b44f6c0c8fb9576c404a9a8e06169ffea"
+    "cp089-item-registry/entry-1-C.json": {
+      "bytes": 1365,
+      "sha256": "d2e3a633dd3661dbedbc7cc25cdabe6306b538a8d3b7232647e5703919c479c1"
     },
-    "cp088-client-quest-roundtrip/actual-2-A.log": {
-      "bytes": 2380,
-      "sha256": "dddb50da7ddac3b8789547307dabfbf75f73d1519f812f0842071a1d673b1bc7"
+    "cp089-item-registry/entry-2-A.json": {
+      "bytes": 1292,
+      "sha256": "96c8be297db8619f61ec93232c729f2886980dbf205cd78adac869a6b43e0ef0"
     },
-    "cp088-client-quest-roundtrip/actual-2-B.log": {
-      "bytes": 2380,
-      "sha256": "4831fdeaf17a562da47506766e43ad112c0cd5f76b230805ab4872e3bdaf3d8f"
+    "cp089-item-registry/entry-2-B.json": {
+      "bytes": 1364,
+      "sha256": "9ac7824feab8d217d63d2bc8cfb891e726a6354bc95b52af5cd3734a984103c8"
     },
-    "cp088-client-quest-roundtrip/actual-3-A.log": {
-      "bytes": 2381,
-      "sha256": "29a50fe21e8d531d4e9ff0b311282cced84cc574ab5f3aab7886cec2d666cd64"
+    "cp089-item-registry/entry-2-C.json": {
+      "bytes": 1365,
+      "sha256": "bbc7b7e8927dcb72a313269112ea2f7ee1a92877c42fd4ec290031ecf9bffc72"
     },
-    "cp088-client-quest-roundtrip/actual-3-B.log": {
-      "bytes": 2381,
-      "sha256": "d5240e7990943f6abeb76ac18f0c400bdcb817b6d41d0dc1a00f2cee5ccedbcb"
+    "cp089-item-registry/entry-3-A.json": {
+      "bytes": 1290,
+      "sha256": "82bd48948ba9efa7eaf2c8e755145004204defdda4972229a2c97411eedee0f5"
     },
-    "cp088-client-quest-roundtrip/bench.py": {
-      "bytes": 2828,
-      "sha256": "107ba7d14804ed7c5f9ac7a258b0d1441b366964bf0cb59c8ba7961fa140efbc"
+    "cp089-item-registry/entry-3-B.json": {
+      "bytes": 1361,
+      "sha256": "179a9de095efe6f990647fd5a396d583cbee58a12ecd2738159d7c47da98b1fb"
     },
-    "cp088-client-quest-roundtrip/decision.json": {
-      "bytes": 1921,
-      "sha256": "5d82e9d124683f8755f900fd65cae6ba607e058539986304e0417f69bf446a65"
+    "cp089-item-registry/entry-3-C.json": {
+      "bytes": 1367,
+      "sha256": "0d5d42574d0f0e83aa4e09efca3e716bd52620989b0caa001597533a5ce3c485"
     },
-    "cp088-client-quest-roundtrip/matrix.json": {
-      "bytes": 29363,
-      "sha256": "e7fcc4d823869622e26a6f17d6c94eb7fb05dc47392acbcd7cdac737ffa4633b"
+    "cp089-item-registry/full-1-A.json": {
+      "bytes": 818,
+      "sha256": "f1ae375041bb17763472afa436497072534b5e135cca0fed839eb48514681726"
     },
-    "cp088-client-quest-roundtrip/normal-codex-items.json": {
-      "bytes": 857240,
-      "sha256": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61"
-    },
-    "cp088-client-quest-roundtrip/normal-codex-items.log": {
+    "cp089-item-registry/full-1-A.log": {
       "bytes": 1104,
       "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-client-quest-roundtrip/normal-quest-proof.log": {
-      "bytes": 1155,
-      "sha256": "396af3778c8f3023f48ff33f33556160efcc67d9216b1858bba5399cf5bc5228"
+    "cp089-item-registry/full-1-B.json": {
+      "bytes": 817,
+      "sha256": "a99f10a7719b6a7a972f6977995cbe6b7e1b531ddcc7093431ac7edceed3a9d6"
     },
-    "cp088-client-quest-roundtrip/prepare.py": {
-      "bytes": 6010,
-      "sha256": "71798c71caeaac01b8b67cfeb4b2bbca51d5228a994e3932afb56dfc85113d28"
+    "cp089-item-registry/full-1-B.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-client-quest-roundtrip/proof-record.json": {
-      "bytes": 1453,
-      "sha256": "f158dd73c169bd324c119ffa9f7c541b16b0dd2c322dc399fd9420ec903d0e55"
+    "cp089-item-registry/full-1-C.json": {
+      "bytes": 817,
+      "sha256": "8d15a0ebc945e72aff7b0bea0d93cc8d2ea6dda3d34662ccbb9d57bd9eb96633"
     },
-    "cp088-freeze-inputs.json": {
-      "bytes": 1143,
-      "sha256": "570bbaa9beb596f486de5b9da11924076bc402d70617d888c0e13c88b2897cb3"
+    "cp089-item-registry/full-1-C.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "c30f3f044886d01df34bad55046f3b1ee17f42719c3516be38f7a3d2f36530c8"
+    "cp089-item-registry/full-2-A.json": {
+      "bytes": 818,
+      "sha256": "c9819068920882b5e2b2352c053efc31376c99594a5d6592d02e3f9664aeab07"
     },
-    "cp088-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "441e7ebff74722b5d167ce32702fd33c910d11b81a8b7ea90c707adc72c848fb"
+    "cp089-item-registry/full-2-A.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-player-suites/CompareMethods.java": {
-      "bytes": 2918,
-      "sha256": "dfb9ea2c4bf28d4b810947024eb53270703eba3a8ed9acc5a552f10f20e0db15"
+    "cp089-item-registry/full-2-B.json": {
+      "bytes": 818,
+      "sha256": "6fad79d6cc8138fafa0ac483e0851d74f874e6d2161cf2db0152cabc7c41400a"
     },
-    "cp088-player-suites/OwnedTestInventory.java": {
-      "bytes": 2342,
-      "sha256": "3190064d5edeeeff663287a5da8baa6bb4d0a1b891b07ec9f2db128b42f2ebca"
+    "cp089-item-registry/full-2-B.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-player-suites/ShareChecks.java": {
-      "bytes": 5137,
-      "sha256": "1592df80ec0543cd90203afc388fa2e608bfb26c649216c875e52b0448776f48"
+    "cp089-item-registry/full-2-C.json": {
+      "bytes": 807,
+      "sha256": "6d8e92686dd447c234b672d8a129e100cb3e12aa595efcdd6bd79ab390acff9a"
     },
-    "cp088-player-suites/all-class-instructions.log": {
-      "bytes": 12523,
-      "sha256": "54d34ad141c718ba6875e5edb76ec4fa9c681f852c68e64ffe25e80b73d9f0b2"
+    "cp089-item-registry/full-2-C.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-player-suites/compile-real-tests-A.log": {
-      "bytes": 635,
-      "sha256": "d0dbee5a97c56a004d4f5cd40a9bf1c981007845c476f404b2430726d45d9d08"
+    "cp089-item-registry/full-3-A.json": {
+      "bytes": 817,
+      "sha256": "a88603324a283ead92ba402ee8dd045e219475209926e4cc3c58ce7ede78eb4e"
     },
-    "cp088-player-suites/compile-real-tests-B.log": {
-      "bytes": 649,
-      "sha256": "66960703b62c6c8ea659331e9a090011692a289da0e3f1954739d290661d7472"
+    "cp089-item-registry/full-3-A.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-player-suites/matrix.json": {
-      "bytes": 66196,
-      "sha256": "597586133d27e6c7d58c5d14fedd779794f697af524d3aff9383dd6969c9fd1b"
+    "cp089-item-registry/full-3-B.json": {
+      "bytes": 817,
+      "sha256": "693387acd98b8a8e7c77dc5a109dd3a77cef8946e5f21c24695f4d1ed59b0525"
     },
-    "cp088-player-suites/prepare.py": {
-      "bytes": 6689,
-      "sha256": "b24944c355fc2a650c9a49d48e38b006d9ef0b40b06987fbd035f04e0a04382f"
+    "cp089-item-registry/full-3-B.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-player-suites/run-GuildCompetitionAndRankRegression-A.log": {
-      "bytes": 4992,
-      "sha256": "c6d53aa4f9e56af30e559a13f5cc8d690ec42262b6c272f456af5c21d04b9f84"
+    "cp089-item-registry/full-3-C.json": {
+      "bytes": 818,
+      "sha256": "c9819068920882b5e2b2352c053efc31376c99594a5d6592d02e3f9664aeab07"
     },
-    "cp088-player-suites/run-GuildCompetitionAndRankRegression-B.log": {
-      "bytes": 4992,
-      "sha256": "fa948930b11028e6d419dd3dfa5c362a03276a957d4b712952b172eed2f30f54"
+    "cp089-item-registry/full-3-C.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
     },
-    "cp088-player-suites/run-InventorySerialAllocationRegression-A.log": {
-      "bytes": 3985,
-      "sha256": "cb47a7572e136d346146d6c501e08d862fc7f2cdb6bef4a03264428d23fa0ed8"
+    "cp089-item-registry/matrix.json": {
+      "bytes": 29405,
+      "sha256": "019bd356ed93e4dd0ae3de58f2ba21035783f4bd599ec20398fd04e01268f57b"
     },
-    "cp088-player-suites/run-InventorySerialAllocationRegression-B.log": {
-      "bytes": 3986,
-      "sha256": "d4c010ece80faf92dd87959faeba8366687e1631f87a180144d2646503a7ea43"
+    "cp089-item-registry/matrix.py": {
+      "bytes": 5574,
+      "sha256": "a733abb92810a53005996876bc39ae51542cf191b1e750bcac013120ce2311fd"
     },
-    "cp088-player-suites/run-LevelRewardMinLevelRegression-A.log": {
+    "cp089-item-registry/normal-full-codex-items.json": {
+      "bytes": 857240,
+      "sha256": "f73dbc1e9d2f8ea8d590ff54434c790a132298fa5d717f2988ad68e0860fde61"
+    },
+    "cp089-item-registry/normal-full.log": {
+      "bytes": 1104,
+      "sha256": "11686dd4e51046374e72466cee935e1a4fb4d51d19aa5c94831de7629cc76bca"
+    },
+    "cp089-item-registry/plan.json": {
+      "bytes": 1993,
+      "sha256": "c2024699f36c4ca7addd47bac8282efc11f76249dbc5dde98259910716813476"
+    },
+    "cp089-item-registry/prepare.py": {
+      "bytes": 4680,
+      "sha256": "532ded405f36b7e326bed26fa209b3f16b564222c7700f6e16310c6a6c89dea5"
+    },
+    "cp089-item-registry/worker.py": {
+      "bytes": 5852,
+      "sha256": "cea3479cd4072c2f794a9b770d28fcd00912f87266938081a35a302447df215e"
+    },
+    "cp089-license-rewards/StageInputs.java": {
+      "bytes": 3216,
+      "sha256": "e38a3d00bc94b4db609e3eed1b8c552603d5dac02abdb10f4b9f9da1d46d5465"
+    },
+    "cp089-license-rewards/actual-1-actual-cold.log": {
       "bytes": 319,
-      "sha256": "51621a1527e6e686644b31cb458856c993b3d1ced55856e397f9f158d372ad60"
+      "sha256": "72b03319b47d5cc15129f0e8e7c0acb91ec8e77db50730cfebe8f3210056459f"
     },
-    "cp088-player-suites/run-LevelRewardMinLevelRegression-B.log": {
-      "bytes": 320,
-      "sha256": "a94355a3d0702359d0aa7d34ec4c3be1d92c1b20d7d024e478dcd9144f83c7b9"
+    "cp089-license-rewards/actual-1-actual-warm.log": {
+      "bytes": 315,
+      "sha256": "8f1278cb01ec102502cde9fc723d5bf22210611a8e3cb5a82bfcb1aa6d61a92c"
     },
-    "cp088-player-suites/run-Loop15CombatPowerAndBoundsRegression-A.log": {
-      "bytes": 3380,
-      "sha256": "b4295da96cb420552aa3eb347d88c22e873fe14c97e9def8a8bb1d5045ce167b"
+    "cp089-license-rewards/actual-build.log": {
+      "bytes": 115,
+      "sha256": "0b941689f06d3a913e17aa4ae351144ccd9beb82a5d7cb59d3fdb11352d0d236"
     },
-    "cp088-player-suites/run-Loop15CombatPowerAndBoundsRegression-B.log": {
-      "bytes": 3377,
-      "sha256": "f14e791dee2466084832616429a4e59d7b749e398aef8c1cdee5301f86b40c40"
+    "cp089-license-rewards/actual-restored-actual.log": {
+      "bytes": 326,
+      "sha256": "c8707cd29cc1496748fb1c9c9098aff5584294a3bc9d20958c36a30a39f66d47"
     },
-    "cp088-player-suites/run-MonsterDropConditionRegression-A.log": {
-      "bytes": 1255,
-      "sha256": "e95e08d0c9bb9b80a304dc0fae7558931fea631af0db36e0f7c3d38b0ab5ff2a"
+    "cp089-license-rewards/actual-result.json": {
+      "bytes": 7140,
+      "sha256": "e1c3e296bdba8167180e33ebb220f3890035423b812e510a5248c5dbac839c50"
     },
-    "cp088-player-suites/run-MonsterDropConditionRegression-B.log": {
-      "bytes": 1255,
-      "sha256": "3cb0b108056d2a1985aa602a43b3e9a8dfd4a4fcea84bf613cc5ff11ff491122"
+    "cp089-license-rewards/actual-rollback-actual.log": {
+      "bytes": 174,
+      "sha256": "f012ec9794a3ec9cab96cb794b44066ad434f7a2d562f27013844991ba140304"
     },
-    "cp088-player-suites/run-MonsterNamedNpcAndSdbGoldRegression-A.log": {
-      "bytes": 1444,
-      "sha256": "f2a36c04055317415ee23f06ec0f5f7584a47a6d743f3c2ee2cb1fe1c5b09328"
+    "cp089-license-rewards/actual-trace-actual-cold.log": {
+      "bytes": 617,
+      "sha256": "d36c3daef26f0d46bf07d391cbfd925293f86b801b00cc9fe3d99b15cbbd9cb6"
     },
-    "cp088-player-suites/run-MonsterNamedNpcAndSdbGoldRegression-B.log": {
-      "bytes": 1444,
-      "sha256": "4f2d09ab00b3ec60f567c08ab69d4935dde686542b93b1e0b6ef644e694b18a8"
+    "cp089-license-rewards/actual-trace-actual-warm.log": {
+      "bytes": 354,
+      "sha256": "fd2e1e1a3438cc9db2cfc823eb61e16b8cf59c6afd8f052c0e8abfbaf1569e98"
     },
-    "cp088-player-suites/run-PromotionQuickSlotAndSkillSyncRegression-A.log": {
-      "bytes": 457,
-      "sha256": "0bf645365739874d8e2cda7c1f70dfb146a1d852b7c479cfe591693284ef780e"
+    "cp089-license-rewards/adopt.py": {
+      "bytes": 2112,
+      "sha256": "801fd510ce9d79874446434a0be7aa2adabf1f28fdd3f34b369f14ccf719d90b"
     },
-    "cp088-player-suites/run-PromotionQuickSlotAndSkillSyncRegression-B.log": {
-      "bytes": 456,
-      "sha256": "bfcd8f2be44b32e50e1b831cf7272b3ce231c26be20044ad3f1b0789c9bcac91"
+    "cp089-license-rewards/beyond-depth32-A.log": {
+      "bytes": 3934,
+      "sha256": "34473f219ee620e37df66da8c0b359f5adb01c81fa28165f545d32815bc25d82"
     },
-    "cp088-player-suites/run-PromotionRewardDeliveryRegression-A.log": {
-      "bytes": 1101,
-      "sha256": "0d853d72e4e72cf0302fb4672b60a1e2d94ed067183ebfed4efd45086821d4f2"
+    "cp089-license-rewards/beyond-depth32-B.log": {
+      "bytes": 1198,
+      "sha256": "98d1c53bad761b2a6836e658ccde2db75161b09cac26f786373e5302ac9749fd"
     },
-    "cp088-player-suites/run-PromotionRewardDeliveryRegression-B.log": {
-      "bytes": 1101,
-      "sha256": "f9daeb4b86181a73296ab84159c0d1f64b8d9128b2ff6f52f1119246c9f40e11"
+    "cp089-license-rewards/build-process.log": {
+      "bytes": 584,
+      "sha256": "14e9d20d898197f3cfe6f97ab1c10de1896ce01176bcae3a7f76d01d4344486c"
     },
-    "cp088-player-suites/run-QuestAbandonAcceptItemRegression-A.log": {
-      "bytes": 323,
-      "sha256": "52f5e159bc3ad8d6cac1f10a9e190c7ca429e569b9c229ab217d5ef5ef53818d"
+    "cp089-license-rewards/build.json": {
+      "bytes": 646,
+      "sha256": "98b892af49df853646c8278f5d321db2595d4f7bdefc47d0cd4b124da2b7d525"
     },
-    "cp088-player-suites/run-QuestAbandonAcceptItemRegression-B.log": {
-      "bytes": 324,
-      "sha256": "46ea167f67f252b10b06020439cd820b723f26f903725ec4a66cd30af8798f2a"
+    "cp089-license-rewards/build.py": {
+      "bytes": 2411,
+      "sha256": "f381735a3d2716ff26a499b2d4ca66c8031a4401f3563ba3ebfe9749d3fcd8fb"
     },
-    "cp088-player-suites/run-QuestBatchCompleteClassCheckRegression-A.log": {
-      "bytes": 334,
-      "sha256": "b12b40e5a10fd83d9296b38d965caac51eabe17d4dbb714637b36f185bbec3ee"
+    "cp089-license-rewards/decision.json": {
+      "bytes": 1688,
+      "sha256": "80d457e4646b1ed31c13f700e8578f6dfe60b6f8991a6ab2aafa894a3068c11c"
     },
-    "cp088-player-suites/run-QuestBatchCompleteClassCheckRegression-B.log": {
-      "bytes": 333,
-      "sha256": "125f355df4edf1bd40fc131e115d4a1252220df00358f3d8b99e361081596310"
+    "cp089-license-rewards/documented-depth32-A.log": {
+      "bytes": 321,
+      "sha256": "0dddbb2d3ecb023bc8ac2abecba9a7fea09995f4ac139d0f9dbfbe2c2980118b"
     },
-    "cp088-player-suites/run-QuestBlankApprovedStagesRegression-A.log": {
-      "bytes": 325,
-      "sha256": "ef55f0dfd95b9a3f1fd99a880a056cd04aa2cca3728694a43a87eb7724c8b683"
+    "cp089-license-rewards/documented-depth32-B.log": {
+      "bytes": 321,
+      "sha256": "a50ead02d36121da25bd7bb42b4d72b0c6e900a71fedcca5bf651c057efaad62"
     },
-    "cp088-player-suites/run-QuestBlankApprovedStagesRegression-B.log": {
-      "bytes": 325,
-      "sha256": "5c04194115a0938c89bfcd7b8c618bbc01216a1c4d0ce7b37acffaeb8c919bec"
+    "cp089-license-rewards/driver.log": {
+      "bytes": 30,
+      "sha256": "0b700337fa74d4005e16f863f4d0c5be2a11fc6e503a898414ac1d740c32de24"
     },
-    "cp088-player-suites/run-QuestSelectableRewardRegression-A.log": {
-      "bytes": 319,
-      "sha256": "97ae6bca63f053d15ac795d339483a833ba6340540a8356f4c01786bce0d6dda"
+    "cp089-license-rewards/exercise.py": {
+      "bytes": 8712,
+      "sha256": "149ced7c918a13facc6e5ae4a62b0b577bb29e24726a3b16afa1869df1bca151"
     },
-    "cp088-player-suites/run-QuestSelectableRewardRegression-B.log": {
-      "bytes": 320,
-      "sha256": "6c36827258e73e47a39670f63bbb9bbd3e2899f8092be7c8e69c864db365c77c"
+    "cp089-license-rewards/normal-build.log": {
+      "bytes": 150,
+      "sha256": "f3120c67094ef0da56330fbd86aadc5fc2c5114b156383b123c73082f79ff8d0"
     },
-    "cp088-player-suites/run-SkillCooldownPersistenceRegression-A.log": {
-      "bytes": 1398,
-      "sha256": "aba9c9d188c877690cc4110f0dcfe94f3ea078fee8dabb5daf39f2662a0e1786"
+    "cp089-license-rewards/private-1-A-cold.log": {
+      "bytes": 315,
+      "sha256": "4a58da413e874ded63e567b3d3864ccede3473ab5bb37ef71403f773b01d18e5"
     },
-    "cp088-player-suites/run-SkillCooldownPersistenceRegression-B.log": {
-      "bytes": 1398,
-      "sha256": "41e8341bc19e6bdb38868c522d2a832755b74c48e2541e546a71eabf6c14b957"
+    "cp089-license-rewards/private-1-A-warm.log": {
+      "bytes": 311,
+      "sha256": "35a668596b196a25f726f49cb9cf6a5b1b7016f9b95a5c38ffe8533f25b295f2"
     },
-    "cp088-player-suites/run-StageSettlementMultiBossRegression-A.log": {
-      "bytes": 2821,
-      "sha256": "c8b96585e39750103bbf860fd29f406dad09f6f0cd961ba8f641ad16cc051c38"
+    "cp089-license-rewards/private-1-B-cold.log": {
+      "bytes": 315,
+      "sha256": "019bf04da33fa5e914a6fd0f4ff1a4e93557c75829e70cbd1098db6a908add5e"
     },
-    "cp088-player-suites/run-StageSettlementMultiBossRegression-B.log": {
-      "bytes": 2821,
-      "sha256": "49ec3aca6f93a2337ccd8ca922c24c1fee55ac148aef788c63b936fd58daa390"
+    "cp089-license-rewards/private-1-B-warm.log": {
+      "bytes": 311,
+      "sha256": "fd178b5195452643d2d037b05791a254f99ccee689b39dbb890a46b8816d1d14"
     },
-    "cp088-player-suites/transform.log": {
-      "bytes": 10979,
-      "sha256": "b0fb3287efb740359e769902619cb8de6937ca1450c91971d6dae142b6a6e4d6"
+    "cp089-license-rewards/private-2-A-cold.log": {
+      "bytes": 315,
+      "sha256": "1ce611e366fde3263547a474fc909c0ce2f5fd04389cb97d39b521cefc1d5cee"
     },
-    "cp088-quest-spawn-fixture/decision.json": {
-      "bytes": 2535,
-      "sha256": "11717639e786c05f2253466246d1812c7e9f8c60f9e09eca1c207785786a8147"
+    "cp089-license-rewards/private-2-A-warm.log": {
+      "bytes": 311,
+      "sha256": "612e1fc1914e19c175807280f3a1daae83ffda10a9a28d24ceb8c86d54021daa"
     },
-    "cp088-quest-spawn-fixture/normal-1-A.log": {
-      "bytes": 1623,
-      "sha256": "ad628fa67378ffb50363860abc36abe126035defda6c19b23b2523fe2754252c"
+    "cp089-license-rewards/private-2-B-cold.log": {
+      "bytes": 315,
+      "sha256": "8c6dfb4accb3ec67b276cc45fce38e47f9d705679c60fe38aa4e9c5cea7ded55"
     },
-    "cp088-quest-spawn-fixture/normal-1-B.log": {
-      "bytes": 2606,
-      "sha256": "8381d613900e1fcf89f8966f1a57bb2b8424fa9e1056f9115e74ebae37a987c7"
+    "cp089-license-rewards/private-2-B-warm.log": {
+      "bytes": 311,
+      "sha256": "0aafe03ccb7ccc86915129264bbaa91189b9368b34de0de5022e35004f45085f"
     },
-    "cp088-quest-spawn-fixture/normal-2-A.log": {
-      "bytes": 1623,
-      "sha256": "f5637c7363de7bde67cb499ead81f3512e85d9ad5d118787cf22a165ba20ed69"
+    "cp089-license-rewards/private-3-A-cold.log": {
+      "bytes": 315,
+      "sha256": "974177c64b994c570404f262f24c73ae11f6de2cae3990e74bdcffa74ea3b779"
     },
-    "cp088-quest-spawn-fixture/normal-2-B.log": {
-      "bytes": 2604,
-      "sha256": "1e59d43fa555c5d92c9c5906e1cec0a4c2f22ef54d48d21b07fea9630765bab2"
+    "cp089-license-rewards/private-3-A-warm.log": {
+      "bytes": 311,
+      "sha256": "eb8aa03ad4d658f8d3d2caa40a161c2c6bd2fb0b697e6a4b43d0cb3174c07ba8"
     },
-    "cp088-quest-spawn-fixture/normal-3-A.log": {
-      "bytes": 1622,
-      "sha256": "2539d6d1aaf8a7d3a14057484a75ce558e2df608f8b6121e181c4d40e9ed0863"
+    "cp089-license-rewards/private-3-B-cold.log": {
+      "bytes": 315,
+      "sha256": "95b279a34818c41d7fbf0bcbd260260b263711be30f608aaacbee8d6408fe717"
     },
-    "cp088-quest-spawn-fixture/normal-3-B.log": {
-      "bytes": 2606,
-      "sha256": "9ed45c0be429c304452865e4db08c6ac8dbf351a2089d1c1a7cba6ef1187b71e"
+    "cp089-license-rewards/private-3-B-warm.log": {
+      "bytes": 311,
+      "sha256": "67c739d2aa1aaad978daed1b81f3465d8ddd7c48048d3d61133dca4e44ef025b"
     },
-    "cp088-quest-spawn-fixture/normal-working-tree-resource-root.log": {
-      "bytes": 2654,
-      "sha256": "60ecd053e0e5532966515530e1f45e48185b078b768052ed385501e2a3dff691"
-    },
-    "cp088-quest-spawn-fixture/old-migration-with-fixture-order-fixed.log": {
-      "bytes": 1615,
-      "sha256": "a7ca3c43abd61ca141f9ea5bed51ab893360eaeb2588d7fad99998f70af13777"
-    },
-    "cp088-quest-spawn-fixture/probe.py": {
-      "bytes": 1183,
-      "sha256": "0e0ba4cdfb1f8e38af84955ea7f1ee6e0d2c36bd170a91cf6ac2362b7151965b"
-    },
-    "cp088-quest-spawn-fixture/qualification.json": {
-      "bytes": 1861,
-      "sha256": "281acca205cd7eac7e6a004b0256a4d52ee4d4699430ec831539b1215f8c357a"
-    },
-    "cp088-quest-spawn-fixture/result.json": {
-      "bytes": 191,
-      "sha256": "a5897c6d9d33f277a15736f1816da53c183dbd6c5c9787d2c337831447e7dca5"
-    },
-    "cp088-quest-spawn-fixture/select.py": {
-      "bytes": 4503,
-      "sha256": "d2ca638beeb2e59d01c08a577d388887120b0681115840bc1d3bd60624b11563"
-    },
-    "cp088-whole-player-setup/actual-GuildCompetitionAndRankRegression.log": {
-      "bytes": 5004,
-      "sha256": "1aec2581d35e3172acd5c1cb2cf78b202cb0b9d2f912d8f3af659a68efcc19ad"
-    },
-    "cp088-whole-player-setup/actual-InventorySerialAllocationRegression.log": {
-      "bytes": 4015,
-      "sha256": "0d844c8acb22be0ad92dcbf1adc9580fd906a99c5acfec56735dad0dc64354e8"
-    },
-    "cp088-whole-player-setup/actual-LevelRewardMinLevelRegression.log": {
+    "cp089-license-rewards/private-restored-A.log": {
       "bytes": 322,
-      "sha256": "65dbbd8c29e308be2e099866243cfb64aa3781971b4032b0129aa4ad164753a1"
+      "sha256": "e8e37cbc79c7cc596978d927cf46b7a853f37968b596bc12589fae5173c05e45"
     },
-    "cp088-whole-player-setup/actual-Loop15CombatPowerAndBoundsRegression.log": {
-      "bytes": 3389,
-      "sha256": "fd7183a233e2f8741861f651b8818c2c0b0c0426230abf55488a76aa6351a87e"
-    },
-    "cp088-whole-player-setup/actual-MonsterDropConditionRegression.log": {
-      "bytes": 1267,
-      "sha256": "684fb8065e5eb3021bc0d92c8e0409f0f8b195e54cdadc249e8ae53adac1318e"
-    },
-    "cp088-whole-player-setup/actual-MonsterNamedNpcAndSdbGoldRegression.log": {
-      "bytes": 1460,
-      "sha256": "3a3f59375492f35852d54c72f3714f22421286b8e9c9052ec705bbab17f15dbd"
-    },
-    "cp088-whole-player-setup/actual-PromotionQuickSlotAndSkillSyncRegression.log": {
-      "bytes": 458,
-      "sha256": "23049d028a41b1081029ef8afdd31e473c6dac524a2605ab7e0e9bf5889fd503"
-    },
-    "cp088-whole-player-setup/actual-PromotionRewardDeliveryRegression.log": {
-      "bytes": 1103,
-      "sha256": "2b7ee83e9e40e710a1d07b75a42660d3b168dffc4453fcf937845452658cc61a"
-    },
-    "cp088-whole-player-setup/actual-QuestAbandonAcceptItemRegression.log": {
-      "bytes": 327,
-      "sha256": "3b60497edd3ed161cad15ff158d52bcf11e19802c59b08273042202804456cc3"
-    },
-    "cp088-whole-player-setup/actual-QuestBatchCompleteClassCheckRegression.log": {
-      "bytes": 336,
-      "sha256": "9d5355a95156cb926a346308518506f09142f916c1f1cafa6fc63dfab7c7cc6d"
-    },
-    "cp088-whole-player-setup/actual-QuestBlankApprovedStagesRegression.log": {
-      "bytes": 328,
-      "sha256": "ee21d73e6bc32854da0381ceb6068ce78267467c603e85051e469af27254769b"
-    },
-    "cp088-whole-player-setup/actual-QuestSelectableRewardRegression.log": {
+    "cp089-license-rewards/private-restored-B.log": {
       "bytes": 322,
-      "sha256": "cddfe458f16e2592d078a575f40118d275226697c3b702aad8a05af4c125d9b5"
+      "sha256": "07e59304f9e232b1a0d8d5a17ca8e0f3051eb4052e9de276f64290a54511ceb0"
     },
-    "cp088-whole-player-setup/actual-SkillCooldownPersistenceRegression.log": {
-      "bytes": 1401,
-      "sha256": "82cb6497dff88e613b5e2002010b1b7cbeff6318d20bb74617dc84f225cc3cf1"
+    "cp089-license-rewards/private-result.json": {
+      "bytes": 21738,
+      "sha256": "0a2c8cec15d39a68e55709f8b855eb9e90867f4a64a733df8535fc26c116c0a0"
     },
-    "cp088-whole-player-setup/actual-StageSettlementMultiBossRegression.log": {
-      "bytes": 2821,
-      "sha256": "ad6b1a65e781f2f27b8ed0258c6fd8881fa3ea637b0a7830f33b3a68a0df66c7"
-    },
-    "cp088-whole-player-setup/actual-cases.json": {
-      "bytes": 2418,
-      "sha256": "572df031d765ad35d0a249d1946ab360cc899358d447f6231aee473d46b0f6eb"
-    },
-    "cp088-whole-player-setup/actual-normalized-bytecode.log": {
-      "bytes": 11874,
-      "sha256": "b0410e21ede60375e662119b91fb28bba5a7ffdc83368060e2d9fe68c6d55529"
-    },
-    "cp088-whole-player-setup/bench.py": {
-      "bytes": 7060,
-      "sha256": "0b37a59563f87ac785f71331b6c00ae7d615eaa6f65fd8280e9e6f5b1135f660"
-    },
-    "cp088-whole-player-setup/canonical-game-regressions-javac.log": {
-      "bytes": 635,
-      "sha256": "986ca9edc4336e2636500d8d027f30d26241ee8f08f8747bd1afde1fb38920a7"
-    },
-    "cp088-whole-player-setup/canonical-jdk21.log": {
-      "bytes": 118,
-      "sha256": "b42714577b468fec6fd1324b09013508c2ca6545709fdad0862ffb050a7c43b5"
-    },
-    "cp088-whole-player-setup/decision.json": {
-      "bytes": 20422,
-      "sha256": "bc221319671a685b06b23a4caf1eb1c0517bf84af4277295207bad8ba06dd70c"
-    },
-    "cp088-whole-player-setup/failure-A.log": {
-      "bytes": 257,
-      "sha256": "dbdc152f589baeb9a09b1d7b21f568bbbee995f568c0ba3a0f12f263d3aa42e3"
-    },
-    "cp088-whole-player-setup/failure-B.log": {
-      "bytes": 257,
-      "sha256": "9db3a3de7aacadb637322d1d6fdba4cbd55f5d7dcf0ecb1e255745a06c59adf7"
-    },
-    "cp088-whole-player-setup/final-real-13-stop-at-9.log": {
-      "bytes": 257,
-      "sha256": "c6f637db57d7391fa72beb0e272486e2f5c4dd58b46336b017fcfa318a1fc89b"
-    },
-    "cp088-whole-player-setup/final-real-13.log": {
-      "bytes": 171,
-      "sha256": "eccbb3d663c9bbc39e47a5ce35a74429b005808eefe28c48b60f39d2ee2ea32e"
-    },
-    "cp088-whole-player-setup/plan.json": {
-      "bytes": 1870,
-      "sha256": "293ab668bc9e43a72be6f75451d259395df4bc0eda6ea6e3b0d4c6f64ca45ada"
-    },
-    "cp088-whole-player-setup/prepare.py": {
-      "bytes": 8272,
-      "sha256": "2bdb335933e5388c147225cbcc7b125c15810b3597943f68a42ec4457ab25ea0"
-    },
-    "cp088-whole-player-setup/publish.py": {
-      "bytes": 6980,
-      "sha256": "03668d67c8629c52d1e69ee7f2883931d59f06916a309415ed7f52a15ebe5b2c"
-    },
-    "cp088-whole-player-setup/result.json": {
-      "bytes": 69717,
-      "sha256": "8b6063ac04d55be26580595d9dc50a8b9f904a3c38e6c724d3453aa710f72203"
-    },
-    "cp088-whole-player-setup/timed-1-A.log": {
-      "bytes": 176,
-      "sha256": "6888f7b0348eb6ac4ec89d9d6724728b6592a89413dfe39d95dcb2970ddf472b"
-    },
-    "cp088-whole-player-setup/timed-1-B.log": {
-      "bytes": 175,
-      "sha256": "c2a45520e35d6daa9ab3ceb49fac7b9b818a1b430692c4da9d652d9e410753f4"
-    },
-    "cp088-whole-player-setup/timed-2-A.log": {
-      "bytes": 175,
-      "sha256": "fecd55fca77136b533b8f0dc7fd2b2a7ed2d30f668e0cdabeb8ca195694cd5e2"
-    },
-    "cp088-whole-player-setup/timed-2-B.log": {
-      "bytes": 175,
-      "sha256": "4c8044dc09918bb3cd8aebb9bf377b8b668fe3f61188221f2eac87cce42308f1"
-    },
-    "cp088-whole-player-setup/timed-3-A.log": {
-      "bytes": 175,
-      "sha256": "fd6be252b27bdc9f7c95cec56e9503718cfbc6152f3f4ea1fc07cb8d0cf312f4"
-    },
-    "cp088-whole-player-setup/timed-3-B.log": {
-      "bytes": 175,
-      "sha256": "7c4276d04fb7a03045be0078c7fc640daa6b149bf9b372cfb69407436c589c9f"
-    },
-    "cp088-whole-player-setup/trace-A.log": {
+    "cp089-license-rewards/private-rollback-A.log": {
       "bytes": 170,
-      "sha256": "54847f6eedc613aef1fc37ebba2234918c3787332239a803d348986079f58f48"
+      "sha256": "9b8a759089617101a8904fd9c0c2697d6332745d574319d7c87d72b7b95efbd2"
     },
-    "cp088-whole-player-setup/trace-B.log": {
-      "bytes": 171,
-      "sha256": "7a67dbaf245ad44b550606de2e07b300b14c9be8454c626d12aa97866e77af8c"
+    "cp089-license-rewards/private-rollback-B.log": {
+      "bytes": 170,
+      "sha256": "5e2b35b49f2fe36be181aab63949729758a0a8549e0e73d837ee8d0750d1202d"
+    },
+    "cp089-license-rewards/private-trace-A-cold.log": {
+      "bytes": 613,
+      "sha256": "9d9cf2dc025433c75e7320e8e82caddac700b39812bc8bd2582ac59b0bce5923"
+    },
+    "cp089-license-rewards/private-trace-A-warm.log": {
+      "bytes": 350,
+      "sha256": "2afee002d6869ae9954deb57dc19205d1668891ee7ee9ce19fd1f0557e3d5cec"
+    },
+    "cp089-license-rewards/private-trace-B-cold.log": {
+      "bytes": 613,
+      "sha256": "f141ea08ddcacdd5b6ac890ff0a9e611eb7dccfe4e14c3e725f8424a132d0785"
+    },
+    "cp089-license-rewards/private-trace-B-warm.log": {
+      "bytes": 350,
+      "sha256": "bf9ee7f1a7ab39ae5b6734e9bda748eb38b1411585bc7dcbb42e9a64b6877579"
+    },
+    "cp089-license-rewards/production-plan.json": {
+      "bytes": 1050,
+      "sha256": "94d91060a01f959895e62c021f6115a89bb9709abb506e708c4a2b1f1f8e740e"
+    },
+    "cp089-license-rewards/publish-driver.log": {
+      "bytes": 160,
+      "sha256": "3ac2311e5e6985634237dc210af1fc473c72feb6ff9414ce87150c015d11e578"
+    },
+    "cp089-license-rewards/qualified.py": {
+      "bytes": 385,
+      "sha256": "6fac23d726ceb3b0442d4549b7320a77f4c2de2df9511612a92d14358747d4bf"
+    },
+    "cp089-license-rewards/reward-shapes.json": {
+      "bytes": 4670,
+      "sha256": "008fc4f5b6ba2d16c152828ef20d5f4d22d2913e8b1a591ae5e40f04734858c1"
+    },
+    "cp089-license-rewards/reward-shapes.py": {
+      "bytes": 4266,
+      "sha256": "ba8cc7335cebad878c3b79174ae6244dc86714a9d146bbe63efbc769bb0a461b"
+    },
+    "cp089-license-rewards/source-witness.json": {
+      "bytes": 135150,
+      "sha256": "3e3ff6507b4d89d52708010a51604d5312f318c9875366d9ef1824cc32c3fba1"
+    },
+    "cp089-license-rewards/utf16be-A.log": {
+      "bytes": 310,
+      "sha256": "fc10323ff11c426c5ad8cb4f7e40fe496b94756e6e067fc991994e5adfc86d02"
+    },
+    "cp089-license-rewards/utf16be-B.log": {
+      "bytes": 311,
+      "sha256": "84cca761c915cc105c82f547d77f70076d003f073146ac041112984ce8002831"
+    },
+    "cp089-license-rewards/utf16le-A.log": {
+      "bytes": 310,
+      "sha256": "c29171e2bbed50fb000138c65f13fac07f6ad3441c84f489d1cfca51baec39e6"
+    },
+    "cp089-license-rewards/utf16le-B.log": {
+      "bytes": 310,
+      "sha256": "9034a59ee7b0a0f4b643b3a4214f6b23416f46f85a78a458ea51ee4e17e389cc"
+    },
+    "cp089-license-rewards/utf8-A.log": {
+      "bytes": 307,
+      "sha256": "1637c3ecf220ceaa6bdf7e2ff573f6b75937278e35d1cf4e779c7530903c1b72"
+    },
+    "cp089-license-rewards/utf8-B.log": {
+      "bytes": 307,
+      "sha256": "0e9e6deb9adcc08dc092306b223fdb8826c11470f43e993372f5bcef2a516092"
+    },
+    "cp089-normal-startup-after-session-end/resume.json": {
+      "bytes": 838,
+      "sha256": "395441216b0808b2b12d222dc18cf87a0adc42aef4c55f72b687a912f460b095"
+    },
+    "cp089-normal-startup-after-session-end/run.py": {
+      "bytes": 8383,
+      "sha256": "2a372eaa7080608c97eb0fda990fb87e5423961be8994017e4922b8500863a3b"
+    },
+    "cp089-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "bfdfaf1d2b1b984f994155e7d0f43478a2a3201489de322681868219d0d879a2"
+    },
+    "cp089-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "ccdfe33957396206cde49d216e2c67ecb137d6efe1b473f7ee38b41d98ef8b73"
+    },
+    "cp089-session-limit/decision.json": {
+      "bytes": 2826,
+      "sha256": "022e7494ab5e59d7d68ae91fb9c8a6b9ce85a56876416116cee366555ec4ad4f"
     }
   }
 }

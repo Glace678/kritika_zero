@@ -214,8 +214,7 @@ final class StageLicenseDocument {
         depth--;
       } else if (useDefaults
           && (localName.equals("AcceptReward") || localName.equals("CompleteReward"))) {
-        Element rewardElement = readElement(reader, 0);
-        Element licenses = rewardElement.child("LicensesToGive");
+        Element licenses = rewardLicenses(reader);
         if (licenses != null) {
           addQuestLicenseEntries(localName, licenses, questRewards);
         }
@@ -229,6 +228,33 @@ final class StageLicenseDocument {
     }
     writeLicenseRecord(
         source, useDefaults, records, defaults, recordId, stageRules, questRewards);
+  }
+
+  // Other reward fields are not license rules, but still obey the same XML depth limit.
+  // Only the first direct LicensesToGive field owns this quest's license pairs.
+  private static Element rewardLicenses(XMLStreamReader reader) throws Exception {
+    Element licenses = null;
+    int depth = 0;
+    while (reader.hasNext()) {
+      int event = reader.next();
+      forbidDtd(event);
+      if (event == XMLStreamReader.START_ELEMENT) {
+        depth++;
+        if (depth > 32) {
+          throw new XMLStreamException("Static license subtree is too deep");
+        }
+        if (depth == 1 && licenses == null && reader.getLocalName().equals("LicensesToGive")) {
+          licenses = readElement(reader, depth);
+          depth--;
+        }
+      } else if (event == XMLStreamReader.END_ELEMENT) {
+        if (depth == 0) {
+          return licenses;
+        }
+        depth--;
+      }
+    }
+    throw new XMLStreamException("Incomplete static license subtree");
   }
 
   private static Element readElement(XMLStreamReader reader, int depth)
