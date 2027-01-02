@@ -33,6 +33,7 @@ import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
+import org.jfzr.redteam.guards.L069_GachaBoardResetGuard;
 
 final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
@@ -2895,6 +2896,9 @@ final class P12EntitlementTransactions {
     }
   }
 
+  private record GachaBoardResetSnapshot(
+      int boardSize, int resetCount, int preservedMaxResetCount) {}
+
   private static boolean resetGachaBoardInTx(
       Connection connection,
       int characterId,
@@ -2906,6 +2910,19 @@ final class P12EntitlementTransactions {
     if (!TradeModels.tableExists(connection, "account")
         || !TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Economy tables unavailable");
+    }
+    long effectiveNow = P12EventConfigStore.monotonicNowMillis(now);
+    if (!P12EventConfigStore.isEventActiveInTx(
+        connection, P12GachaBoardService.eventConfigKey(eventId), effectiveNow)) {
+      throw new BusinessRejectionException("Gacha board event inactive or expired: " + eventId);
+    }
+    GachaBoardResetSnapshot snapshot =
+        loadAndValidateGachaBoardResetInTx(connection, characterId, eventId);
+    long expectedOid =
+        P12EntitlementCatalogGuard.expectedGachaResetOidForCount(snapshot.resetCount());
+    if (oidProduct != expectedOid) {
+      throw new BusinessRejectionException(
+          "Gacha reset tier mismatch: expected " + expectedOid + ", got " + oidProduct);
     }
     CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupDirectPurchaseGachaResetOffer(connection, oidProduct);
@@ -2938,12 +2955,19 @@ final class P12EntitlementTransactions {
         offer.base().price(),
         cashAfter);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
-    refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    refreshGachaBoardRowInTx(
+        connection,
+        characterId,
+        eventId,
+        snapshot.boardSize(),
+        snapshot.resetCount(),
+        snapshot.preservedMaxResetCount(),
+        effectiveNow);
     return true;
   }
 
-  private static void refreshGachaBoardRowInTx(
-      Connection connection, int characterId, String eventId, long now) throws SQLException {
+  private static GachaBoardResetSnapshot loadAndValidateGachaBoardResetInTx(
+      Connection connection, int characterId, String eventId) throws SQLException {
     int boardSize = P12GachaBoardService.DEFAULT_BOARD_SIZE;
     int resetCount = 0;
     int maxReset = P12GachaBoardService.DEFAULT_MAX_RESET_COUNT;
@@ -2957,14 +2981,28 @@ final class P12EntitlementTransactions {
         if (rows.next()) {
           boardSize = Math.max(1, rows.getInt(1));
           resetCount = rows.getInt(2);
-          maxReset = Math.max(rows.getInt(3), resetCount + 1);
+          maxReset = rows.getInt(3);
         }
       }
     }
+    int preservedMaxReset =
+        L069_GachaBoardResetGuard.computePreservedMaxResetCount(maxReset, resetCount);
+    return new GachaBoardResetSnapshot(boardSize, resetCount, preservedMaxReset);
+  }
+
+  private static void refreshGachaBoardRowInTx(
+      Connection connection,
+      int characterId,
+      String eventId,
+      int boardSize,
+      int resetCount,
+      int preservedMaxReset,
+      long effectiveNow)
+      throws SQLException {
     int nextReset = resetCount + 1;
     P12GachaBoardService.BoardState fresh =
         P12GachaBoardCodec.buildShuffledBoard(
-            characterId, eventId, boardSize, nextReset, Math.max(maxReset, nextReset));
+            characterId, eventId, boardSize, nextReset, preservedMaxReset);
     String upsertSql =
         "INSERT INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
             + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
@@ -2981,7 +3019,7 @@ final class P12EntitlementTransactions {
       stmt.setInt(5, fresh.resetCount());
       stmt.setInt(6, fresh.maxResetCount());
       stmt.setString(7, P12GachaBoardCodec.encodeCellsJson(fresh.cells()));
-      stmt.setLong(8, now);
+      stmt.setLong(8, effectiveNow);
       stmt.executeUpdate();
     }
   }
