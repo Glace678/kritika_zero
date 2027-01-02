@@ -700,7 +700,10 @@ public final class P12CombatReports {
       return;
     }
     int count = reader.remaining() >= 2 ? reader.u16() : 1;
-    state.buffDetachCount += buffs.detachById(targetSerial, buffId, Math.max(1, count), nowMs);
+    int detached = buffs.detachClientOwnedById(targetSerial, buffId, Math.max(1, count), nowMs);
+    if (detached > 0) {
+      state.buffDetachCount += detached;
+    }
   }
 
   private static void applyDetachBySerial(
@@ -714,7 +717,7 @@ public final class P12CombatReports {
       warnOwnershipMismatch(OP_DETACH, session.playerSerial(), targetSerial);
       return;
     }
-    if (buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
+    if (buffs.detachClientOwnedBySerial(targetSerial, buffSerial, nowMs)) {
       state.buffDetachCount++;
     }
   }
@@ -731,7 +734,10 @@ public final class P12CombatReports {
     }
     String category = CombatReportValues.readWstrStrict(reader);
     if (category != null) {
-      state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
+      int detached = buffs.detachClientOwnedByCategory(targetSerial, category, nowMs);
+      if (detached > 0) {
+        state.buffDetachCount += detached;
+      }
     }
   }
 

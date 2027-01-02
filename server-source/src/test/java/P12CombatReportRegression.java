@@ -1642,6 +1642,7 @@ public final class P12CombatReportRegression {
     verifyCombatFeedbackCritPoseAirborneCombo();
     verifyNpcFacingStabilityAndFeedbackContracts();
     verifyReadOnlyAuditContractAndFloorLifecycleHardening();
+    verifyClientBuffSelfDetachGuardAndSchedulerCaps();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -5686,6 +5687,213 @@ public final class P12CombatReportRegression {
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyClientBuffSelfDetachGuardAndSchedulerCaps() {
+    Session player = new Session("p12-buff-self-detach-guard", null, Stage.GAME);
+    player.playerSerial(9201);
+    int bossSerial = 9901;
+    List<Packet> emitted = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, emitted::add, null)) {
+      long nowMs = System.currentTimeMillis();
+      var globalAura =
+          new BuffTickScheduler.BuffSpec(
+              "SYS_GLOBAL_AURA", "SHARED_CAT", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of(), true, true);
+      var bossDot =
+          new BuffTickScheduler.BuffSpec(
+              "BOSS_BURN_DOT", "BOSS_DEBUFF", 1, 3, 60_000L, 1000L, 50.0, 0.0, Map.of(), true, false);
+      var selfDot =
+          new BuffTickScheduler.BuffSpec(
+              "SELF_BLEED_DOT", "DOT_CAT", 1, 1, 60_000L, 1000L, 15.0, 0.0, Map.of(), true, false);
+      var enemyDebuff =
+          new BuffTickScheduler.BuffSpec(
+              "BOSS_SLOW", "SHARED_CAT", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("MoveSpeed", -30.0), true, false);
+      var selfBuffId =
+          new BuffTickScheduler.BuffSpec(
+              "SELF_ATK_UP", "SELF_CAT", 1, 2, 60_000L, 0L, 0.0, 0.0, Map.of("AttackPower", 10.0), true, false);
+      var selfBuffSerial =
+          new BuffTickScheduler.BuffSpec(
+              "SELF_SHIELD", "SELF_DEF", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Defense", 20.0), true, false);
+      var selfBuffMixedCat =
+          new BuffTickScheduler.BuffSpec(
+              "SELF_SHARED_BUFF", "SHARED_CAT", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+
+      int globalSerial = buffs.applyBuff(9201, 9201, globalAura, nowMs).buffSerial();
+      int bossDotSerial = buffs.applyBuff(9201, bossSerial, bossDot, nowMs).buffSerial();
+      int selfDotSerial = buffs.applyBuff(9201, 9201, selfDot, nowMs).buffSerial();
+      int enemyDebuffSerial = buffs.applyBuff(9201, bossSerial, enemyDebuff, nowMs).buffSerial();
+      buffs.applyBuff(9201, 9201, selfBuffId, nowMs);
+      int selfShieldSerial = buffs.applyBuff(9201, 9201, selfBuffSerial, nowMs).buffSerial();
+      buffs.applyBuff(9201, 9201, selfBuffMixedCat, nowMs);
+
+      emitted.clear();
+      P12CombatReports.ActorReportState state = P12CombatReports.stateOf(player);
+      state.buffDetachCount = 0;
+
+      // 1. Client OP_DETACH (by serial) rejects all 4 protected buffs without emitting 0x7E42
+      for (int protectedSerial : new int[] {globalSerial, bossDotSerial, selfDotSerial, enemyDebuffSerial}) {
+        P12CombatReports.handle(
+            player,
+            new Packet(
+                P12CombatReports.OP_DETACH,
+                new PacketWriter().u32(9201).u32(protectedSerial).toByteArray()),
+            buffs,
+            null);
+      }
+      check(state.buffDetachCount == 0, "OP_DETACH rejects protected buffs without incrementing count");
+      check(emitted.isEmpty(), "OP_DETACH on protected buffs emits zero 0x7E42 packets");
+      check(buffs.activeBuffs(9201, nowMs).size() == 7, "all 7 buffs remain after protected OP_DETACH");
+
+      // 2. Client OP_DETACH_BY_ID rejects all 4 protected buffs without emitting 0x7E42
+      for (String protectedId : new String[] {"SYS_GLOBAL_AURA", "BOSS_BURN_DOT", "SELF_BLEED_DOT", "BOSS_SLOW"}) {
+        byte[] body =
+            new PacketWriter().u32(9201).bytes(RoleListBuilder.wstr(protectedId)).u16(5).toByteArray();
+        P12CombatReports.handle(player, new Packet(P12CombatReports.OP_DETACH_BY_ID, body), buffs, null);
+      }
+      check(state.buffDetachCount == 0, "OP_DETACH_BY_ID rejects protected buffs without incrementing count");
+      check(emitted.isEmpty(), "OP_DETACH_BY_ID on protected buffs emits zero 0x7E42 packets");
+      check(buffs.activeBuffs(9201, nowMs).size() == 7, "all 7 buffs remain after protected OP_DETACH_BY_ID");
+
+      // 3. Client OP_DETACH_BY_CAT rejects protected-only categories and emits zero 0x7E42
+      for (String protectedCat : new String[] {"BOSS_DEBUFF", "DOT_CAT"}) {
+        byte[] body = new PacketWriter().u32(9201).bytes(RoleListBuilder.wstr(protectedCat)).toByteArray();
+        P12CombatReports.handle(player, new Packet(P12CombatReports.OP_DETACH_BY_CAT, body), buffs, null);
+      }
+      check(state.buffDetachCount == 0, "OP_DETACH_BY_CAT rejects protected-only categories");
+      check(emitted.isEmpty(), "OP_DETACH_BY_CAT on protected-only categories emits zero 0x7E42 packets");
+
+      // 4. Client OP_DETACH_BY_CAT on mixed category removes ONLY self-cast normal buff, preserving global & enemy
+      byte[] mixedCatBody = new PacketWriter().u32(9201).bytes(RoleListBuilder.wstr("SHARED_CAT")).toByteArray();
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_DETACH_BY_CAT, mixedCatBody), buffs, null);
+      check(state.buffDetachCount == 1, "OP_DETACH_BY_CAT on mixed category removes only 1 self buff");
+      check(emitted.size() == 1, "OP_DETACH_BY_CAT on mixed category emits exactly 1 0x7E42 packet");
+      List<String> remainingAfterMixed =
+          buffs.activeBuffs(9201, nowMs).stream().map(BuffTickScheduler.BuffSnapshot::buffId).toList();
+      check(
+          !remainingAfterMixed.contains("SELF_SHARED_BUFF")
+              && remainingAfterMixed.contains("SYS_GLOBAL_AURA")
+              && remainingAfterMixed.contains("BOSS_SLOW"),
+          "mixed category detach removes self buff while preserving global aura and enemy debuff");
+
+      // 5. Client OP_DETACH_BY_ID and OP_DETACH still cancel self-cast normal buffs
+      byte[] selfIdBody =
+          new PacketWriter().u32(9201).bytes(RoleListBuilder.wstr("SELF_ATK_UP")).u16(1).toByteArray();
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_DETACH_BY_ID, selfIdBody), buffs, null);
+      check(state.buffDetachCount == 2, "OP_DETACH_BY_ID cancels self-cast normal buff");
+      P12CombatReports.handle(
+          player,
+          new Packet(
+              P12CombatReports.OP_DETACH,
+              new PacketWriter().u32(9201).u32(selfShieldSerial).toByteArray()),
+          buffs,
+          null);
+      check(state.buffDetachCount == 3, "OP_DETACH cancels self-cast normal buff");
+      check(buffs.activeBuffs(9201, nowMs).size() == 4, "only 4 protected buffs remain after client cancels");
+
+      // 6. Server-internal detach methods still dispel protected buffs
+      check(buffs.detachBySerial(9201, globalSerial, nowMs), "server detachBySerial removes global aura");
+      check(buffs.detachById(9201, "BOSS_BURN_DOT", 1, nowMs) == 1, "server detachById removes Boss DoT");
+      check(buffs.detachByCategory(9201, "DOT_CAT", nowMs) == 1, "server detachByCategory removes self DoT");
+      check(buffs.detachByCategory(9201, "SHARED_CAT", nowMs) == 1, "server detachByCategory removes enemy debuff");
+      check(buffs.activeBuffs(9201, nowMs).isEmpty(), "server dispels cleared all protected buffs");
+    } finally {
+      P12CombatReports.clearState(player);
+    }
+
+    // 7. Per-actor buff cap (64), stack-refresh duration contract, global cap (8192), and actorHps cap (8192)
+    List<Packet> capEmitted = new ArrayList<>();
+    try (BuffTickScheduler capped = new BuffTickScheduler(50L, capEmitted::add, null)) {
+      long t0 = 1_000L;
+      // Stack refresh duration contract: never extend beyond existing.spec.durationMs(), take min(existing, incoming)
+      var base5s =
+          new BuffTickScheduler.BuffSpec(
+              "STACK_CONTRACT", "BUFF", 1, 5, 5_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      var longer60s =
+          new BuffTickScheduler.BuffSpec(
+              "STACK_CONTRACT", "BUFF", 1, 5, 60_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      var shorter2s =
+          new BuffTickScheduler.BuffSpec(
+              "STACK_CONTRACT", "BUFF", 1, 5, 2_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      var permanentSpec =
+          new BuffTickScheduler.BuffSpec(
+              "STACK_CONTRACT", "BUFF", 1, 5, 0L, 0L, 0.0, 0.0, Map.of(), true, false);
+
+      BuffTickScheduler.BuffSnapshot first = capped.applyBuff(9301, 9301, base5s, t0);
+      check(first != null && first.endTimeMs() == 6_000L, "initial buff endTimeMs = t0 + 5000");
+
+      BuffTickScheduler.BuffSnapshot refreshedLonger = capped.applyBuff(9301, 9301, longer60s, 2_000L);
+      check(
+          refreshedLonger != null && refreshedLonger.stacks() == 2 && refreshedLonger.endTimeMs() == 7_000L,
+          "stack refresh with longer incoming duration clamps to existing.spec.durationMs()");
+
+      BuffTickScheduler.BuffSnapshot refreshedShorter = capped.applyBuff(9301, 9301, shorter2s, 3_000L);
+      check(
+          refreshedShorter != null && refreshedShorter.stacks() == 3 && refreshedShorter.endTimeMs() == 5_000L,
+          "stack refresh with shorter incoming duration uses min(existing, incoming)");
+
+      BuffTickScheduler.BuffSnapshot refreshedZero = capped.applyBuff(9301, 9301, permanentSpec, 3_500L);
+      check(
+          refreshedZero != null && refreshedZero.stacks() == 4 && refreshedZero.endTimeMs() == 8_500L,
+          "stack refresh with zero duration does not convert finite buff to permanent");
+
+      // Per-actor buff cap (MAX_BUFFS_PER_ACTOR = 64)
+      for (int i = 1; i < BuffTickScheduler.MAX_BUFFS_PER_ACTOR; i++) {
+        var spec =
+            new BuffTickScheduler.BuffSpec(
+                "CAP_BUFF_" + i, "CAP", 1, 2, 10_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+        check(capped.applyBuff(9301, 9301, spec, t0) != null, "actor buff within cap accepted: " + i);
+      }
+      int emittedAtCap = capEmitted.size();
+      var overflowSpec =
+          new BuffTickScheduler.BuffSpec(
+              "CAP_BUFF_OVERFLOW", "CAP", 1, 1, 10_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      check(
+          capped.applyBuff(9301, 9301, overflowSpec, t0) == null,
+          "65th distinct buff for single actor rejected");
+      check(capEmitted.size() == emittedAtCap, "rejected overflow buff emits zero 0x7E42 packets");
+      check(
+          capped.activeBuffs(9301, t0).size() == BuffTickScheduler.MAX_BUFFS_PER_ACTOR,
+          "actor active buffs stay capped at MAX_BUFFS_PER_ACTOR");
+
+      // Advancing past expiry of STACK_CONTRACT (endTimeMs=8500) prunes expired slot and allows new buff
+      check(
+          capped.applyBuff(9301, 9301, overflowSpec, 9_000L) != null,
+          "expired buff pruned lazily to admit new buff");
+    }
+
+    // Global buff cap (MAX_GLOBAL_BUFFS = 8192) and tracked actor HP cap (MAX_TRACKED_ACTORS = 8192)
+    try (BuffTickScheduler globalCap = new BuffTickScheduler(50L, null, null)) {
+      long t0 = 1_000L;
+      int actorsNeeded = BuffTickScheduler.MAX_GLOBAL_BUFFS / BuffTickScheduler.MAX_BUFFS_PER_ACTOR;
+      for (int a = 0; a < actorsNeeded; a++) {
+        int actorSerial = 10_000 + a;
+        for (int b = 0; b < BuffTickScheduler.MAX_BUFFS_PER_ACTOR; b++) {
+          long dur = (a == 0 && b == 0) ? 2_000L : 60_000L;
+          var spec =
+              new BuffTickScheduler.BuffSpec(
+                  "G_" + b, "G", 1, 1, dur, 0L, 0.0, 0.0, Map.of(), true, false);
+          check(
+              globalCap.applyBuff(actorSerial, actorSerial, spec, t0) != null,
+              "global buff within 8192 cap accepted");
+        }
+      }
+      var globalOverflow =
+          new BuffTickScheduler.BuffSpec("G_OVERFLOW", "G", 1, 1, 10_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      check(
+          globalCap.applyBuff(99_999, 99_999, globalOverflow, t0) == null,
+          "8193rd global buff rejected");
+      check(
+          globalCap.applyBuff(99_999, 99_999, globalOverflow, 4_000L) != null,
+          "global buff cap admits new buff after lazy prune of expired buff");
+
+      for (int i = 0; i < BuffTickScheduler.MAX_TRACKED_ACTORS; i++) {
+        globalCap.setActorHp(20_000 + i, 100.0, 100.0);
+      }
+      globalCap.setActorHp(20_000, 75.0, 100.0);
+      check(globalCap.actorHp(20_000) == 75.0, "existing tracked actor HP update succeeds at cap");
+      globalCap.setActorHp(99_998, 100.0, 100.0);
+      check(globalCap.actorHp(99_998) == -1.0, "8193rd tracked actor HP rejected at MAX_TRACKED_ACTORS");
     }
   }
 }
