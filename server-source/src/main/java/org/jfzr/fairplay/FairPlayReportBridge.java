@@ -101,6 +101,10 @@ public final class FairPlayReportBridge {
   private static final Object CHAR_ECONOMY_LOCK = new Object();
   private static final Map<Database, ConcurrentHashMap<Long, CharacterEconomyState>>
       CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
+  static final int CHAR_ECONOMY_MAX_ENTRIES = 16_384;
+  static final long CHAR_ECONOMY_IDLE_TTL_MS = STATE_IDLE_TTL_MS;
+  private static final long CHAR_ECONOMY_CLEANUP_INTERVAL_MS = 60L * 1000L;
+  private static final AtomicLong LAST_CHAR_ECONOMY_CLEANUP_MS = new AtomicLong();
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
@@ -162,8 +166,17 @@ public final class FairPlayReportBridge {
   private static final class CharacterEconomyState {
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     long lastServerMs;
+    volatile long lastAccessMs;
+    volatile boolean highRisk;
     volatile Signal lastSignal = Signal.OK;
+
+    CharacterEconomyState(long nowMs) {
+      this.lastAccessMs = nowMs;
+    }
   }
+
+  private record CharEconomyEvictCandidate(
+      long characterId, CharacterEconomyState state, boolean highRisk, long lastAccessMs) {}
 
   private static final class SessionState {
     MovementConsistencyValidator movement;
@@ -189,10 +202,12 @@ public final class FairPlayReportBridge {
     volatile long lastAccessMs;
     volatile long lastTouchMs;
     volatile WeakReference<Session> sessionRef;
+    volatile String telemetryAccountKey;
     MovementConsistencyValidator.Transition mobilityTransition =
         MovementConsistencyValidator.Transition.NONE;
     MovementConsistencyValidator.Authority mobilityAuthority;
     long mobilityExpiresAtMs;
+    int mobilityBlinkBudget;
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
     double continuousSlopeGainY;
@@ -217,6 +232,7 @@ public final class FairPlayReportBridge {
         if (ref == null || ref.get() != session) {
           this.sessionRef = new WeakReference<>(session);
         }
+        this.telemetryAccountKey = telemetryAccountKey(session);
       }
     }
 
@@ -237,7 +253,7 @@ public final class FairPlayReportBridge {
       SequentialMonitor monitor, boolean review, double minP, int maxStat, boolean highRisk) {}
 
   private record StateEvictCandidate(
-      String key, SessionState state, boolean highRisk, long lastAccessMs) {}
+      String key, SessionState state, boolean highRisk, long lastTouchMs) {}
 
   private FairPlayReportBridge() {}
 
@@ -289,10 +305,13 @@ public final class FairPlayReportBridge {
     SessionState state = stateOf(session);
     synchronized (state) {
       long nowMs = nextServerMs(state);
-      state.mobilityTransition =
+      MovementConsistencyValidator.Transition effectiveTransition =
           transition == null ? MovementConsistencyValidator.Transition.NONE : transition;
+      state.mobilityTransition = effectiveTransition;
       state.mobilityAuthority = authority == null ? DEFAULT_AUTHORITY : authority;
       state.mobilityExpiresAtMs = nowMs + boundedMs;
+      state.mobilityBlinkBudget =
+          effectiveTransition == MovementConsistencyValidator.Transition.BLINK ? 1 : 0;
     }
   }
 
@@ -313,10 +332,23 @@ public final class FairPlayReportBridge {
     state.mobilityTransition = MovementConsistencyValidator.Transition.NONE;
     state.mobilityAuthority = null;
     state.mobilityExpiresAtMs = 0L;
+    state.mobilityBlinkBudget = 0;
   }
 
   public static void clear(Session session) {
-    SessionState removed = STATES.remove(sessionKey(session));
+    String key = sessionKey(session);
+    SessionState removed = STATES.remove(key);
+    if (removed == null) {
+      return;
+    }
+    if (session != null) {
+      removed.telemetryAccountKey = telemetryAccountKey(session);
+    }
+    archiveEvictedTelemetry(key, removed, System.currentTimeMillis());
+  }
+
+  private static void archiveEvictedTelemetry(
+      String fallbackSessionKey, SessionState removed, long nowMs) {
     if (removed == null) {
       return;
     }
@@ -335,12 +367,15 @@ public final class FairPlayReportBridge {
     if (observations <= 0) {
       return;
     }
-    long nowMs = System.currentTimeMillis();
     if (reviewed) {
       archiveReviewedMonitor(stream.monitor().snapshot(), nowMs);
     }
     if (observations < SequentialMonitor.HORIZON) {
-      retainAccountTelemetry(telemetryAccountKey(session), stream, nowMs);
+      String accountKey = removed.telemetryAccountKey;
+      if (accountKey == null || accountKey.isBlank()) {
+        accountKey = "session:" + (fallbackSessionKey == null ? "anonymous" : fallbackSessionKey);
+      }
+      retainAccountTelemetry(accountKey, stream, nowMs);
     }
   }
 
@@ -566,7 +601,7 @@ public final class FairPlayReportBridge {
         Vec prevAccepted = validator.lastAccepted();
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
         MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
-        MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
+        MovementConsistencyValidator.Transition transition = consumeTransition(state, nowMs);
         signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
         if (signal.allowedEvent()
             && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
@@ -582,6 +617,7 @@ public final class FairPlayReportBridge {
           }
           if (transition == MovementConsistencyValidator.Transition.BLINK) {
             state.lastGroundedY = vec.y();
+            state.continuousSlopeGainY = 0.0;
           } else {
             updateGroundedY(state, prevAccepted, vec, ground);
           }
@@ -851,13 +887,17 @@ public final class FairPlayReportBridge {
       return auditCurrencyDelta(db, online, source, before, delta, after);
     }
     try {
-      CharacterEconomyState charState = characterEconomyState(db, characterId);
+      long now = Math.max(0L, System.currentTimeMillis());
+      CharacterEconomyState charState = characterEconomyState(db, characterId, now);
       Signal signal;
       synchronized (charState) {
-        long now = Math.max(0L, System.currentTimeMillis());
         charState.lastServerMs = Math.max(charState.lastServerMs, now);
+        charState.lastAccessMs = now;
         signal = charState.economy.currency(charState.lastServerMs, source, before, delta, after);
         charState.lastSignal = signal;
+        if (!signal.allowedEvent()) {
+          charState.highRisk = true;
+        }
       }
       if (!signal.allowedEvent()) {
         recordReadOnlyRiskSignal(db, null, null, characterId, "", signal);
@@ -869,12 +909,102 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static CharacterEconomyState characterEconomyState(Database db, long characterId) {
+  private static CharacterEconomyState characterEconomyState(
+      Database db, long characterId, long nowMs) {
     ConcurrentHashMap<Long, CharacterEconomyState> byChar;
     synchronized (CHAR_ECONOMY_LOCK) {
       byChar = CHARACTER_ECONOMY_STATES.computeIfAbsent(db, unused -> new ConcurrentHashMap<>());
     }
-    return byChar.computeIfAbsent(characterId, unused -> new CharacterEconomyState());
+    CharacterEconomyState existing = byChar.get(characterId);
+    if (existing != null) {
+      existing.lastAccessMs = nowMs;
+      if (byChar.size() > CHAR_ECONOMY_MAX_ENTRIES) {
+        evictStaleCharacterEconomyStates(
+            db, nowMs, CHAR_ECONOMY_IDLE_TTL_MS, CHAR_ECONOMY_MAX_ENTRIES);
+      }
+      return existing;
+    }
+    maybeCleanupCharacterEconomyStates(db, byChar, nowMs);
+    CharacterEconomyState created =
+        byChar.computeIfAbsent(characterId, unused -> new CharacterEconomyState(nowMs));
+    created.lastAccessMs = nowMs;
+    if (byChar.size() > CHAR_ECONOMY_MAX_ENTRIES) {
+      evictStaleCharacterEconomyStates(
+          db, nowMs, CHAR_ECONOMY_IDLE_TTL_MS, CHAR_ECONOMY_MAX_ENTRIES);
+    }
+    return created;
+  }
+
+  private static void maybeCleanupCharacterEconomyStates(
+      Database db, ConcurrentHashMap<Long, CharacterEconomyState> byChar, long nowMs) {
+    int size = byChar.size();
+    long lastCleanup = LAST_CHAR_ECONOMY_CLEANUP_MS.get();
+    boolean overCap = size >= CHAR_ECONOMY_MAX_ENTRIES;
+    boolean intervalElapsed = nowMs - lastCleanup >= CHAR_ECONOMY_CLEANUP_INTERVAL_MS && size > 0;
+    if (!overCap && !intervalElapsed) {
+      return;
+    }
+    if (overCap || LAST_CHAR_ECONOMY_CLEANUP_MS.compareAndSet(lastCleanup, nowMs)) {
+      LAST_CHAR_ECONOMY_CLEANUP_MS.set(nowMs);
+      evictStaleCharacterEconomyStates(
+          db, nowMs, CHAR_ECONOMY_IDLE_TTL_MS, CHAR_ECONOMY_MAX_ENTRIES);
+    }
+  }
+
+  static void evictStaleCharacterEconomyStates(
+      Database db, long nowMs, long idleTtlMs, int maxEntries) {
+    ConcurrentHashMap<Long, CharacterEconomyState> byChar;
+    synchronized (CHAR_ECONOMY_LOCK) {
+      byChar = CHARACTER_ECONOMY_STATES.get(db);
+    }
+    if (byChar == null || byChar.isEmpty()) {
+      return;
+    }
+    synchronized (byChar) {
+      for (var entry : byChar.entrySet()) {
+        CharacterEconomyState state = entry.getValue();
+        if (nowMs - state.lastAccessMs > idleTtlMs) {
+          byChar.remove(entry.getKey(), state);
+        }
+      }
+      if (byChar.size() <= maxEntries) {
+        return;
+      }
+      List<CharEconomyEvictCandidate> snapshot = new ArrayList<>(byChar.size());
+      for (var entry : byChar.entrySet()) {
+        CharacterEconomyState state = entry.getValue();
+        snapshot.add(
+            new CharEconomyEvictCandidate(
+                entry.getKey(), state, state.highRisk, state.lastAccessMs));
+      }
+      snapshot.sort(
+          Comparator.comparing(CharEconomyEvictCandidate::highRisk)
+              .thenComparingLong(CharEconomyEvictCandidate::lastAccessMs));
+      for (int i = 0; i < snapshot.size() && byChar.size() > maxEntries; i++) {
+        CharEconomyEvictCandidate victim = snapshot.get(i);
+        byChar.remove(victim.characterId(), victim.state());
+      }
+    }
+  }
+
+  static int characterEconomyStateCount(Database db) {
+    synchronized (CHAR_ECONOMY_LOCK) {
+      ConcurrentHashMap<Long, CharacterEconomyState> byChar = CHARACTER_ECONOMY_STATES.get(db);
+      return byChar == null ? 0 : byChar.size();
+    }
+  }
+
+  static void touchCharacterEconomyStateForTest(Database db, long characterId, long accessMs) {
+    ConcurrentHashMap<Long, CharacterEconomyState> byChar;
+    synchronized (CHAR_ECONOMY_LOCK) {
+      byChar = CHARACTER_ECONOMY_STATES.get(db);
+    }
+    if (byChar != null) {
+      CharacterEconomyState state = byChar.get(characterId);
+      if (state != null) {
+        state.lastAccessMs = accessMs;
+      }
+    }
   }
 
   /**
@@ -1693,7 +1823,7 @@ public final class FairPlayReportBridge {
     return state.mobilityAuthority == null ? DEFAULT_AUTHORITY : state.mobilityAuthority;
   }
 
-  private static MovementConsistencyValidator.Transition resolveTransition(
+  private static MovementConsistencyValidator.Transition consumeTransition(
       SessionState state, long nowMs) {
     if (state.mobilityExpiresAtMs <= 0L) {
       return MovementConsistencyValidator.Transition.NONE;
@@ -1702,9 +1832,24 @@ public final class FairPlayReportBridge {
       clearMobilityState(state);
       return MovementConsistencyValidator.Transition.NONE;
     }
-    return state.mobilityTransition == null
-        ? MovementConsistencyValidator.Transition.NONE
-        : state.mobilityTransition;
+    MovementConsistencyValidator.Transition transition =
+        state.mobilityTransition == null
+            ? MovementConsistencyValidator.Transition.NONE
+            : state.mobilityTransition;
+    if (transition == MovementConsistencyValidator.Transition.BLINK) {
+      if (state.mobilityBlinkBudget <= 0) {
+        state.mobilityTransition = MovementConsistencyValidator.Transition.NONE;
+        return MovementConsistencyValidator.Transition.NONE;
+      }
+      state.mobilityBlinkBudget--;
+      state.mobilityTransition = MovementConsistencyValidator.Transition.NONE;
+      if (state.mobilityAuthority == null || state.mobilityAuthority == DEFAULT_AUTHORITY) {
+        state.mobilityAuthority = null;
+        state.mobilityExpiresAtMs = 0L;
+      }
+      return MovementConsistencyValidator.Transition.BLINK;
+    }
+    return transition;
   }
 
   private static void recordExtremeMotion(
@@ -2006,24 +2151,36 @@ public final class FairPlayReportBridge {
   }
 
   static void evictStaleStates(long nowMs, long idleTtlMs, int maxEntries) {
+    List<Map.Entry<String, SessionState>> evicted = new ArrayList<>();
     synchronized (STATE_EVICT_LOCK) {
       for (var entry : STATES.entrySet()) {
         SessionState state = entry.getValue();
         if (nowMs - state.lastTouchMs > idleTtlMs || state.isClosedOrCollected()) {
-          STATES.remove(entry.getKey(), state);
+          if (STATES.remove(entry.getKey(), state)) {
+            evicted.add(Map.entry(entry.getKey(), state));
+          }
         }
       }
-      if (STATES.size() <= maxEntries) {
-        return;
+      if (STATES.size() > maxEntries) {
+        List<StateEvictCandidate> snapshot = new ArrayList<>(STATES.size());
+        for (var entry : STATES.entrySet()) {
+          SessionState state = entry.getValue();
+          snapshot.add(
+              new StateEvictCandidate(entry.getKey(), state, state.highRisk, state.lastTouchMs));
+        }
+        snapshot.sort(
+            Comparator.comparing(StateEvictCandidate::highRisk)
+                .thenComparingLong(StateEvictCandidate::lastTouchMs));
+        for (int i = 0; i < snapshot.size() && STATES.size() > maxEntries; i++) {
+          StateEvictCandidate victim = snapshot.get(i);
+          if (STATES.remove(victim.key(), victim.state())) {
+            evicted.add(Map.entry(victim.key(), victim.state()));
+          }
+        }
       }
-      List<Map.Entry<String, SessionState>> snapshot = new ArrayList<>(STATES.entrySet());
-      snapshot.sort(
-          Comparator.comparing((Map.Entry<String, SessionState> e) -> e.getValue().highRisk)
-              .thenComparingLong(e -> e.getValue().lastTouchMs));
-      for (int i = 0; i < snapshot.size() && STATES.size() > maxEntries; i++) {
-        var victim = snapshot.get(i);
-        STATES.remove(victim.getKey(), victim.getValue());
-      }
+    }
+    for (var removed : evicted) {
+      archiveEvictedTelemetry(removed.getKey(), removed.getValue(), nowMs);
     }
   }
 
@@ -2043,12 +2200,33 @@ public final class FairPlayReportBridge {
     return session == null ? "anonymous" : session.id();
   }
 
+  private static double snapshotThreshold(
+      Map<String, Double> snapshot, String key, double defaultValue) {
+    if (snapshot == null) {
+      return defaultValue;
+    }
+    Double value = snapshot.get(key);
+    return value == null ? defaultValue : value;
+  }
+
   public static FairPlayEnforcementEngine.Policy policyFromSnapshot(Map<String, Double> snapshot) {
-    return new FairPlayEnforcementEngine.Policy(
-        snapshot.getOrDefault("observe", 30.0),
-        snapshot.getOrDefault("correct", 60.0),
-        snapshot.getOrDefault("quarantine", 85.0),
-        snapshot.getOrDefault("suspend", 100.0),
-        30000);
+    if (snapshot == null) {
+      log.warn("[fairplay] null policy snapshot; falling back to Policy.standard()");
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    double observe = snapshotThreshold(snapshot, "observe", 30.0);
+    double correct = snapshotThreshold(snapshot, "correct", 60.0);
+    double quarantine = snapshotThreshold(snapshot, "quarantine", 85.0);
+    double suspend = snapshotThreshold(snapshot, "suspend", 100.0);
+    if (!isValidPolicyThresholds(observe, correct, quarantine, suspend)) {
+      log.warn(
+          "[fairplay] invalid policy snapshot thresholds (observe={}, correct={}, quarantine={}, suspend={}); falling back to Policy.standard()",
+          observe,
+          correct,
+          quarantine,
+          suspend);
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    return new FairPlayEnforcementEngine.Policy(observe, correct, quarantine, suspend, 30000);
   }
 }
