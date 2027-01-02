@@ -20,6 +20,8 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.util.InventoryTabIndex;
 
@@ -36,6 +38,8 @@ public final class EnchantService {
       Set.of("MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
           "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "BRACELET", "DICE", "BELTACC",
           "AETHERARTIFACT", "CATALAPIS", "TALISMAN");
+  private static final Set<String> TRADE_ESCROW_SOURCES =
+      Set.of("p12_trade_escrow", "trade_sessions", "trade_escrow_items", "trade_escrow_currency");
   private static final String SCHEMA_SQL =
       "CREATE TABLE IF NOT EXISTS character_item_enchants ("
           + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -179,8 +183,9 @@ public final class EnchantService {
     validateSlotApplyArgs(
         characterId, targetTab, targetSlot, worn, scrollTab, scrollSlot, enchantSlot, rng);
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
       EconomyTransaction.requireActiveCharacter(conn, characterId);
+      ensureNotInActiveTrade(conn, characterId);
+      ensureSchema(conn);
       TargetRef target = resolveTargetRef(conn, characterId, targetTab, targetSlot, worn);
       long scrollId = resolveBagInventoryId(conn, characterId, scrollTab, scrollSlot, "Enchant scroll");
       if (target.inventoryId() == scrollId) {
@@ -279,8 +284,11 @@ public final class EnchantService {
       throw new IllegalArgumentException("Invalid enchant removal parameters");
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
+      EconomyTransaction.requireActiveCharacter(conn, characterId);
+      ensureNotInActiveTrade(conn, characterId);
       ensureSchema(conn);
       EnchantWireQueries.readOwnedItem(conn, characterId, targetInventoryId);
+      ensureItemCustodyOwned(conn, characterId, targetInventoryId, "target");
       boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
       tx.commit();
       return removed;
@@ -328,6 +336,8 @@ public final class EnchantService {
       throw new IllegalArgumentException("Invalid enchant slot index: " + slotIndex);
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
+      EconomyTransaction.requireActiveCharacter(conn, characterId);
+      ensureNotInActiveTrade(conn, characterId);
       ensureSchema(conn);
       ApplyResult result = commitEnchant(
           conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng, resourceRoot);
@@ -348,6 +358,9 @@ public final class EnchantService {
             scroll.statusKey(), scroll.statusVal(), resourceRoot);
     validateCompatibility(conn, characterId, target, scroll, spec, slotIndex);
     ensureNotMarketEscrowed(conn, target.id());
+    ensureNotMarketEscrowed(conn, scroll.id());
+    ensureItemCustodyOwned(conn, characterId, target.id(), "target");
+    ensureItemCustodyOwned(conn, characterId, scroll.id(), "scroll");
     ensureNoCrossSlotDuplicate(conn, target.id(), slotIndex, spec);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
@@ -474,6 +487,30 @@ public final class EnchantService {
     }
   }
 
+  private static void ensureNotInActiveTrade(Connection conn, long characterId)
+      throws SQLException {
+    for (String source : EscrowGuard.listActiveNonMailEscrowSources(conn, characterId)) {
+      if (TRADE_ESCROW_SOURCES.contains(source)) {
+        throw new IllegalArgumentException(
+            "Character is in active trade escrow (" + source + "): " + characterId);
+      }
+    }
+  }
+
+  private static void ensureItemCustodyOwned(
+      Connection conn, long characterId, long inventoryId, String roleLabel) throws SQLException {
+    if (!StockIdentity.hasIdentityColumns(conn)) {
+      return;
+    }
+    try {
+      StockIdentity.owned(conn, characterId, inventoryId);
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      throw new IllegalArgumentException(
+          "Enchant " + roleLabel + " is in external custody or non-unique: " + inventoryId,
+          rejected);
+    }
+  }
+
   private static void ensureNotMarketEscrowed(Connection conn, long inventoryId)
       throws SQLException {
     String sql =
@@ -482,7 +519,8 @@ public final class EnchantService {
       ps.setLong(1, inventoryId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          throw new IllegalStateException("Item is market-escrowed and read-only: " + inventoryId);
+          throw new IllegalArgumentException(
+              "Item is market-escrowed and read-only: " + inventoryId);
         }
       }
     }
