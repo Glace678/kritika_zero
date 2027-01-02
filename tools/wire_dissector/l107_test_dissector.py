@@ -11,6 +11,7 @@ import struct
 import unittest
 
 from tools.wire_dissector.l107_container_codec import (
+    HASH_ADDITIONAL,
     HASH_COMPRESSED,
     HASH_NETSTREAM,
     OP_HEARTBEAT,
@@ -286,6 +287,96 @@ class TestRawLzmaCodec(unittest.TestCase):
         self.assertEqual(report.diffs[0].error_type, "LzmaBombError")
         self.assertIn("exceeds limit", report.diffs[0].error_message)
 
+    def test_0867_metadata_tamper_detected_with_identical_or_changed_plaintext(self) -> None:
+        json_a = '{"bgmVolume":80,"uiScale":100}'
+        json_b = '{"bgmVolume":80,"uiScale":101}'
+        base_body = encode_account_option_0867(10001, json_a, reset_flag=False, option_index=0)
+        cases = [
+            (
+                "account_id",
+                encode_account_option_0867(99999, json_a, reset_flag=False, option_index=0),
+                ("account_id", 10001, 99999),
+            ),
+            (
+                "reset",
+                encode_account_option_0867(10001, json_a, reset_flag=True, option_index=0),
+                ("reset", False, True),
+            ),
+            (
+                "option_index",
+                encode_account_option_0867(10001, json_a, reset_flag=False, option_index=7),
+                ("option_index", 0, 7),
+            ),
+        ]
+        exp_frame = build_wire_frame(HASH_NETSTREAM, OPCODE_ACCOUNT_OPTION, base_body)
+        for key, tampered_body, expected_tuple in cases:
+            act_frame = build_wire_frame(HASH_NETSTREAM, OPCODE_ACCOUNT_OPTION, tampered_body)
+            report = compare_sessions(
+                [FrameInput("S2C", exp_frame, port=23332)],
+                [FrameInput("S2C", act_frame, port=23332)],
+                self.registry,
+            )
+            self.assertFalse(report.passed, msg=f"0x0867 {key} tamper must fail")
+            self.assertEqual(report.mismatch_count, 1)
+            self.assertEqual(report.error_count, 0)
+            diff = report.diffs[0]
+            self.assertEqual(diff.status, "metadata_mismatch")
+            self.assertEqual(diff.metadata_diff, (expected_tuple,))
+            self.assertIsNone(diff.byte_diff)
+            text_out = render_text(report)
+            self.assertIn(
+                f"metadata.{key}: expected={expected_tuple[1]} actual={expected_tuple[2]}",
+                text_out,
+            )
+            parsed = json.loads(render_json(report))
+            self.assertEqual(
+                parsed["diffs"][0]["metadata_diff"],
+                [{"key": key, "expected": expected_tuple[1], "actual": expected_tuple[2]}],
+            )
+
+        # 同时篡改 account_id 与明文时，仍保留精确的 lzma_plain 字节偏移定位
+        both_body = encode_account_option_0867(99999, json_b, reset_flag=False, option_index=0)
+        both_report = compare_sessions(
+            [FrameInput("S2C", exp_frame, port=23332)],
+            [FrameInput("S2C", build_wire_frame(HASH_NETSTREAM, OPCODE_ACCOUNT_OPTION, both_body), port=23332)],
+            self.registry,
+        )
+        self.assertFalse(both_report.passed)
+        self.assertEqual(both_report.diffs[0].status, "metadata_mismatch")
+        self.assertIsNotNone(both_report.diffs[0].byte_diff)
+
+    def test_8f12_period_elapsed_days_tamper_and_missing_key(self) -> None:
+        plain = bytes((i * 5 + 3) & 0xFF for i in range(128))
+        exp_body = encode_event_config(OPCODE_PERIOD_EVENT_INFOS, plain, period_elapsed_days=1)
+        act_body = encode_event_config(OPCODE_PERIOD_EVENT_INFOS, plain, period_elapsed_days=999)
+        exp_frame = build_wire_frame(HASH_NETSTREAM, OPCODE_PERIOD_EVENT_INFOS, exp_body)
+        act_frame = build_wire_frame(HASH_NETSTREAM, OPCODE_PERIOD_EVENT_INFOS, act_body)
+
+        report = compare_sessions(
+            [FrameInput("S2C", exp_frame)],
+            [FrameInput("S2C", act_frame)],
+            self.registry,
+        )
+        self.assertFalse(report.passed)
+        self.assertEqual(report.mismatch_count, 1)
+        self.assertEqual(report.diffs[0].status, "metadata_mismatch")
+        self.assertEqual(report.diffs[0].metadata_diff, (("period_elapsed_days", 1, 999),))
+        self.assertIn("metadata.period_elapsed_days: expected=1 actual=999", render_text(report))
+
+        # 一侧含 period_elapsed_days、另一侧缺失该键时显式标为 <missing> 且不抛 KeyError
+        missing_body = encode_event_config(OPCODE_PERIOD_EVENT_INFOS, plain, period_elapsed_days=None)
+        missing_report = compare_sessions(
+            [FrameInput("S2C", exp_frame)],
+            [FrameInput("S2C", build_wire_frame(HASH_NETSTREAM, OPCODE_PERIOD_EVENT_INFOS, missing_body))],
+            self.registry,
+        )
+        self.assertFalse(missing_report.passed)
+        self.assertEqual(missing_report.diffs[0].status, "metadata_mismatch")
+        self.assertEqual(
+            missing_report.diffs[0].metadata_diff,
+            (("period_elapsed_days", 1, "<missing>"),),
+        )
+
 
 class TestDiffReporterRendering(unittest.TestCase):
     @classmethod
@@ -334,6 +425,131 @@ class TestDiffReporterRendering(unittest.TestCase):
         self.assertEqual(parsed["diffs"][0]["view"], "lzma_plain")
         self.assertEqual(parsed["diffs"][0]["byte_diff"]["offset_hex"], "0x00A4")
         self.assertEqual(opcode_hash16("Buffer"), 0xB0C1)
+
+    def test_stream_hash_tamper_reported_and_rendered(self) -> None:
+        payload = b"STREAM_HASH_GUARD_PAYLOAD_012345"
+        exp_frame = build_wire_frame(HASH_NETSTREAM, 0x021F, payload)
+        act_frame = build_wire_frame(HASH_ADDITIONAL, 0x021F, payload)
+        report = compare_sessions(
+            [FrameInput("S2C", exp_frame, port=23331)],
+            [FrameInput("S2C", act_frame, port=23331)],
+            self.registry,
+        )
+        self.assertFalse(report.passed)
+        self.assertEqual(report.matched_count, 0)
+        self.assertEqual(report.mismatch_count, 1)
+        self.assertEqual(report.error_count, 0)
+        diff = report.diffs[0]
+        self.assertEqual(diff.status, "stream_hash_mismatch")
+        self.assertEqual(diff.expected_stream_hash, HASH_NETSTREAM)
+        self.assertEqual(diff.actual_stream_hash, HASH_ADDITIONAL)
+        self.assertIsNone(diff.byte_diff)
+
+        text_out = render_text(report)
+        ansi_out = render_ansi(report)
+        parsed = json.loads(render_json(report))
+        self.assertIn("stream_hash expected=0x55E0 actual=0xFCAA", text_out)
+        self.assertIn("stream_hash expected=0x55E0 actual=0xFCAA", ansi_out)
+        self.assertEqual(parsed["diffs"][0]["expected_stream_hash"], "0x55E0")
+        self.assertEqual(parsed["diffs"][0]["actual_stream_hash"], "0xFCAA")
+
+    def test_extra_and_missing_actual_bad_frames_counted_and_rendered(self) -> None:
+        ok_frame = build_wire_frame(HASH_NETSTREAM, 0x021F, b"ok-frame")
+        truncated_5b = b"\x10\x00\xe0\x55\x1f"
+
+        extra_report = compare_sessions(
+            [FrameInput("S2C", ok_frame)],
+            [FrameInput("S2C", ok_frame), FrameInput("S2C", truncated_5b)],
+            self.registry,
+        )
+        self.assertFalse(extra_report.passed)
+        self.assertEqual(extra_report.matched_count, 1)
+        self.assertEqual(extra_report.mismatch_count, 0)
+        self.assertEqual(extra_report.error_count, 1)
+        self.assertEqual(extra_report.diffs[0].status, "extra_actual")
+        self.assertEqual(extra_report.diffs[0].error_type, "ContainerFrameError")
+        extra_text = render_text(extra_report)
+        extra_ansi = render_ansi(extra_report)
+        extra_json = json.loads(render_json(extra_report))
+        self.assertIn("errors=1", extra_text)
+        self.assertIn("ERROR [ContainerFrameError]:", extra_text)
+        self.assertIn("ERROR [ContainerFrameError]:", extra_ansi)
+        self.assertEqual(extra_json["error_count"], 1)
+        self.assertEqual(extra_json["diffs"][0]["error_type"], "ContainerFrameError")
+
+        missing_report = compare_sessions(
+            [FrameInput("S2C", ok_frame), FrameInput("S2C", truncated_5b)],
+            [FrameInput("S2C", ok_frame)],
+            self.registry,
+        )
+        self.assertFalse(missing_report.passed)
+        self.assertEqual(missing_report.matched_count, 1)
+        self.assertEqual(missing_report.mismatch_count, 0)
+        self.assertEqual(missing_report.error_count, 1)
+        self.assertEqual(missing_report.diffs[0].status, "missing_actual")
+        self.assertIn("ERROR [ContainerFrameError]:", render_text(missing_report))
+
+        # extra_actual 位置注入 LZMA 炸弹帧时同样计入 error_count 并显式渲染
+        bomb_plain = b"\x00" * (2 * 1024 * 1024)
+        bomb_comp = compress_raw_lzma(bomb_plain, DEFAULT_ACCOUNT_OPTION_PROPS)
+        token = f"{base64.b64encode(bomb_comp).decode('ascii')}|{len(bomb_comp)}|{len(bomb_plain)}"
+        token_b = token.encode("utf-8")
+        bomb_body = (
+            struct.pack("<QH", 999, len(token_b) + 1) + token_b + b"\x00" + struct.pack("<BI", 0, 0)
+        )
+        bomb_frame = build_wire_frame(HASH_NETSTREAM, OPCODE_ACCOUNT_OPTION, bomb_body)
+        bomb_extra = compare_sessions(
+            [FrameInput("S2C", ok_frame)],
+            [FrameInput("S2C", ok_frame), FrameInput("S2C", bomb_frame)],
+            self.registry,
+        )
+        self.assertFalse(bomb_extra.passed)
+        self.assertEqual(bomb_extra.error_count, 1)
+        self.assertEqual(bomb_extra.mismatch_count, 0)
+        self.assertEqual(bomb_extra.diffs[0].status, "extra_actual")
+        self.assertEqual(bomb_extra.diffs[0].error_type, "LzmaBombError")
+        self.assertIn("ERROR [LzmaBombError]:", render_text(bomb_extra))
+
+    def test_expected_only_and_both_failed_error_diff_attribution(self) -> None:
+        bomb_plain = b"\x00" * (2 * 1024 * 1024)
+        bomb_comp = compress_raw_lzma(bomb_plain, DEFAULT_ACCOUNT_OPTION_PROPS)
+        token = f"{base64.b64encode(bomb_comp).decode('ascii')}|{len(bomb_comp)}|{len(bomb_plain)}"
+        token_b = token.encode("utf-8")
+        bomb_body = (
+            struct.pack("<QH", 999, len(token_b) + 1) + token_b + b"\x00" + struct.pack("<BI", 0, 0)
+        )
+        exp_container = build_wire_frame(
+            HASH_COMPRESSED,
+            0x0000,
+            build_wire_frame(HASH_NETSTREAM, OPCODE_ACCOUNT_OPTION, bomb_body),
+        )
+        act_ok = build_wire_frame(HASH_NETSTREAM, 0x021F, b"healthy-act-frame")
+
+        report = compare_sessions(
+            [FrameInput("S2C", exp_container, port=23332)],
+            [FrameInput("C2S", act_ok, port=23331)],
+            self.registry,
+        )
+        self.assertFalse(report.passed)
+        self.assertEqual(report.error_count, 1)
+        diff = report.diffs[0]
+        self.assertEqual(diff.status, "error")
+        self.assertEqual(diff.path, "frame#0 -> inner#0")
+        self.assertEqual(diff.direction, "S2C")
+        self.assertEqual(diff.opcode_id, OPCODE_ACCOUNT_OPTION)
+        self.assertIn("SessionSystem::AccountOption", diff.opcode_label)
+        self.assertEqual(diff.error_type, "LzmaBombError")
+
+        # 双边均失败时保留 act 主错误并附注 exp 错误
+        both_failed = compare_sessions(
+            [FrameInput("S2C", exp_container, port=23332)],
+            [FrameInput("S2C", b"\x10\x00\xe0\x55\x1f", port=23331)],
+            self.registry,
+        )
+        self.assertFalse(both_failed.passed)
+        self.assertEqual(both_failed.error_count, 1)
+        self.assertEqual(both_failed.diffs[0].error_type, "ContainerFrameError")
+        self.assertIn("LzmaBombError", both_failed.diffs[0].error_message)
 
 
 if __name__ == "__main__":

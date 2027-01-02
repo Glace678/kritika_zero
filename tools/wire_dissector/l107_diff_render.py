@@ -49,17 +49,33 @@ def _format_hex_ascii(
     return " ".join(hex_parts), "".join(ascii_parts)
 
 
+def _render_field_diffs(item: FrameDiff, use_ansi: bool) -> list[str]:
+    lines: list[str] = []
+    if item.expected_stream_hash is not None and item.actual_stream_hash is not None:
+        sh_line = (
+            f"  stream_hash expected=0x{item.expected_stream_hash:04X} "
+            f"actual=0x{item.actual_stream_hash:04X}"
+        )
+        lines.append(f"{ANSI_YELLOW}{sh_line}{ANSI_RESET}" if use_ansi else sh_line)
+    for key, exp_val, act_val in item.metadata_diff:
+        meta_line = f"  metadata.{key}: expected={exp_val} actual={act_val}"
+        lines.append(f"{ANSI_YELLOW}{meta_line}{ANSI_RESET}" if use_ansi else meta_line)
+    return lines
+
+
 def _render_single_diff(item: FrameDiff, use_ansi: bool) -> list[str]:
     lines: list[str] = []
     header = f"--- {item.path} | view={item.view} | {item.opcode_label} | status={item.status}"
     lines.append(f"{ANSI_CYAN}{header}{ANSI_RESET}" if use_ansi else header)
-    if item.status == "error":
+    if item.status == "error" or item.error_type:
         err = f"  ERROR [{item.error_type}]: {item.error_message}"
         lines.append(f"{ANSI_BOLD_RED}{err}{ANSI_RESET}" if use_ansi else err)
-        return lines
+        if item.status == "error":
+            return lines
     lines.append(
         f"  SHA-256 expected={item.expected_sha256[:16]}.. actual={item.actual_sha256[:16]}.."
     )
+    lines.extend(_render_field_diffs(item, use_ansi))
     detail = item.byte_diff
     if detail is None:
         return lines
@@ -126,6 +142,15 @@ def _diff_to_dict(item: FrameDiff) -> dict[str, object]:
         out["error_message"] = item.error_message
     if item.warning:
         out["warning"] = item.warning
+    if item.expected_stream_hash is not None:
+        out["expected_stream_hash"] = f"0x{item.expected_stream_hash:04X}"
+    if item.actual_stream_hash is not None:
+        out["actual_stream_hash"] = f"0x{item.actual_stream_hash:04X}"
+    if item.metadata_diff:
+        out["metadata_diff"] = [
+            {"key": key, "expected": exp_val, "actual": act_val}
+            for key, exp_val, act_val in item.metadata_diff
+        ]
     if item.byte_diff is not None:
         detail = item.byte_diff
         out["byte_diff"] = {
