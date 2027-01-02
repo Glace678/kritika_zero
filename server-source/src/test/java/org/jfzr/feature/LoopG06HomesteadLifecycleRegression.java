@@ -277,13 +277,13 @@ public final class LoopG06HomesteadLifecycleRegression {
         "harvest reward uses SlotKey.of");
 
     // 5. Uproot cleanup + PlantViewSession dismissal
-    game.sow("Plant_Rare_Orchid", 2);
+    game.sow("Plant_Rare_Orchid", 0);
     PlantPresentation.summon(game, "Plant_Rare_Orchid");
-    check(game.plantView.displayedSlot() == 2, "plant displayed before uproot");
-    game.uproot(2);
+    check(game.plantView.displayedSlot() == 0, "plant displayed before uproot");
+    game.uproot(0);
     check(game.plantView.displayedSlot() == -1, "plant view dismissed on uproot");
     check(game.activeGardenSlots().isEmpty(), "uproot clears slot");
-    rejects(() -> game.uproot(2), "double uproot rejected");
+    rejects(() -> game.uproot(0), "double uproot rejected");
   }
 
   private static void testFishingLifecycle(Path dir, Database db) throws Exception {
@@ -426,7 +426,7 @@ public final class LoopG06HomesteadLifecycleRegression {
     }
 
     // 1. Harvest rollback on full inventory
-    game.sow("Plant_Low_Herb", 3);
+    game.sow("Plant_Low_Herb", 0);
     clock.sec += 125;
     long goldBeforeHarvest = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long essenceBeforeHarvest = game.count("P9_Essence");
@@ -434,7 +434,7 @@ public final class LoopG06HomesteadLifecycleRegression {
     long traitsBeforeHarvest =
         scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'");
 
-    rejects(() -> game.harvest(3), "harvest rejected when MATERIAL_TAB is full");
+    rejects(() -> game.harvest(0), "harvest rejected when MATERIAL_TAB is full");
     check(game.activeGardenSlots().size() == 1, "garden slot preserved on full-bag rollback");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeHarvest, "gold rolled back on full bag");
     check(game.count("P9_Essence") == essenceBeforeHarvest, "essence rolled back on full bag");
@@ -450,7 +450,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       st.executeUpdate(
           "DELETE FROM character_inventory WHERE character_id=1 AND tab=" + matTab + " AND slot_index=5");
     }
-    game.harvest(3);
+    game.harvest(0);
     check(game.activeGardenSlots().isEmpty(), "harvest succeeds after freeing slot");
     check(
         scalar(
@@ -904,11 +904,24 @@ public final class LoopG06HomesteadLifecycleRegression {
 
     // 2. Slot unlock persistence, strict locked-slot rejection, and clarified sow semantics
     check(
-        Phase9HomesteadActivities.unlockedSlots(game) == Phase9HomesteadActivities.MAX_GARDEN_SLOTS,
-        "uninitialized character defaults to legacy MAX_GARDEN_SLOTS");
+        Phase9HomesteadActivities.unlockedSlots(game) == 1,
+        "uninitialized character defaults fail-closed to FreeSlotMaxCount=1");
+    insertInv(db, 1, matTab, 0, "Plant_Seed_Plant_Low_Herb", 2);
+    long goldBeforeUninitLocked = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    rejects(() -> game.sow("Plant_Low_Herb", 1), "uninitialized sow rejects locked slot 1");
+    rejects(
+        () -> Phase9HomesteadActivities.sowWithSeed(game, "Plant_Low_Herb", 1, "Plant_Seed_Plant_Low_Herb"),
+        "uninitialized sowWithSeed rejects locked slot 1");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeUninitLocked,
+        "uninitialized locked sow preserves gold");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+            == 2,
+        "uninitialized locked sowWithSeed preserves seed");
+
     check(Phase9HomesteadActivities.initGardenSlots(game) == 1, "initGardenSlots starts at FreeSlotMaxCount=1");
     check(Phase9HomesteadActivities.unlockedSlots(game) == 1, "unlockedSlots reads persisted 1");
-    insertInv(db, 1, matTab, 0, "Plant_Seed_Plant_Low_Herb", 2);
     long goldBeforeLocked = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     rejects(() -> game.sow("Plant_Low_Herb", 1), "sow rejects locked slot 1");
     rejects(
@@ -1141,6 +1154,65 @@ public final class LoopG06HomesteadLifecycleRegression {
       Phase9Endgame game = new Phase9Endgame(routerDb, 1, routerDir.toString(), clock, null, view);
       int matTab = InventoryTabIndex.of("MATERIAL_TAB");
       int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+
+      // 0. Uninitialized new character (without initGardenSlots) via 0x848B must fail-closed at FreeSlotMaxCount=1
+      try (Connection conn = routerDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(3,'fresh_gardener','')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+                + "VALUES(3,3,0,'FreshGardener',1,70,5000)");
+      }
+      PlantViewSession freshView = new PlantViewSession(3);
+      Phase9Endgame freshGame =
+          new Phase9Endgame(routerDb, 3, routerDir.toString(), clock, null, freshView);
+      check(
+          Phase9HomesteadActivities.unlockedSlots(freshGame) == 1,
+          "uninitialized router character defaults to FreeSlotMaxCount=1");
+      check(
+          scalar(
+                  routerDb,
+                  "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p9_garden_slots'")
+              == 0,
+          "unlockedSlots read-only query does not create p9_garden_slots");
+      insertInv(routerDb, 3, matTab, 0, "Plant_Seed_Plant_Low_Herb", 1);
+      insertInv(routerDb, 3, matTab, 1, "Plant_Seed_Plant_Rare_Orchid", 1);
+      Packet freshFirst =
+          Phase9GameplayRouter.dispatch(
+              freshGame, wireEnvelope(0x848B, "Plant_Low_Herb"), null, 3, 1L);
+      PacketReader freshFirstReader = new PacketReader(freshFirst.body());
+      long freshFirstResult = freshFirstReader.u32();
+      int freshFirstNpc = (int) freshFirstReader.u32();
+      check(
+          freshFirst.opcode() == 0x9EDB && freshFirstResult == 0 && freshFirstNpc > 0,
+          "uninitialized 0x848B first sow succeeds in slot 0");
+      check(
+          freshGame.activeGardenSlots().size() == 1
+              && freshGame.activeGardenSlots().getFirst().slot() == 0,
+          "uninitialized 0x848B occupies slot 0");
+      long freshGoldAfterFirst = scalar(routerDb, "SELECT gold FROM game_character WHERE id=3");
+      Packet freshSecond =
+          Phase9GameplayRouter.dispatch(
+              freshGame, wireEnvelope(0x848B, "Plant_Rare_Orchid"), null, 3, 2L);
+      PacketReader freshSecondReader = new PacketReader(freshSecond.body());
+      check(
+          freshSecond.opcode() == 0x9EDB
+              && freshSecondReader.u32() == 1
+              && freshSecondReader.u32() == 0,
+          "uninitialized 0x848B second species rejected with Result=1 NpcSerial=0");
+      check(
+          scalar(routerDb, "SELECT gold FROM game_character WHERE id=3") == freshGoldAfterFirst,
+          "uninitialized 0x848B locked rejection preserves gold");
+      check(
+          scalar(
+                  routerDb,
+                  "SELECT stack_count FROM character_inventory WHERE character_id=3 AND item_id='Plant_Seed_Plant_Rare_Orchid'")
+              == 1,
+          "uninitialized 0x848B locked rejection preserves orchid seed");
+      check(
+          scalar(routerDb, "SELECT count(*) FROM p9_garden WHERE owner=3") == 1,
+          "uninitialized 0x848B leaves only 1 row in p9_garden");
+
       check(Phase9HomesteadActivities.initGardenSlots(game) == 1, "router starts with 1 free slot");
 
       // 1. Missing seed on 0x848B must atomically reject without changing gold/garden
