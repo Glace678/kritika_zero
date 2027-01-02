@@ -477,7 +477,7 @@ public final class TimeTravelBlackboxService {
     ownerOrders.computeIfAbsent(ownerId, ignored -> new ArrayDeque<>()).addLast(sessionId);
   }
 
-  private static String pollEvictable(
+  private String pollEvictable(
       Deque<String> queue, String protectedSessionId, String errMsg) {
     int remaining = queue.size();
     while (remaining-- > 0) {
@@ -485,7 +485,10 @@ public final class TimeTravelBlackboxService {
       if (candidate == null) {
         break;
       }
-      if (!candidate.equals(protectedSessionId)) {
+      RingLog entry = logs.get(candidate);
+      boolean protectedBySealOrMode =
+          entry != null && (entry.sealed || entry.mode == SessionMode.READ_ONLY_ARCHIVE);
+      if (!candidate.equals(protectedSessionId) && !protectedBySealOrMode) {
         return candidate;
       }
       queue.addLast(candidate);

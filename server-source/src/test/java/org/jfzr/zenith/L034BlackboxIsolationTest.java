@@ -14,6 +14,9 @@ public final class L034BlackboxIsolationTest {
     testAnonymousLegacyIsolation();
     testPerOwnerQuotaAndAntiEviction();
     testReadOnlyArchiveAndSealStateMachine();
+    testSameOwnerSealedArchiveSurvivesPracticeEviction();
+    testCrossOwnerGlobalEvictionPreservesSealedArchive();
+    testAllSealedOwnerQuotaRejectsNewSession();
     System.out.println("PASS L034BlackboxIsolationTest");
   }
 
@@ -141,6 +144,115 @@ public final class L034BlackboxIsolationTest {
     expectIse(() -> bb.record("ownerA", "prac-1", frame(3L, 950, 3000)), "Sealed practice rejects record");
     List<TickFrame> sealedFrames = bb.openReadOnlyReplay("ownerA", "prac-1").frames();
     check(sealedFrames.size() == 2 && sealedFrames.get(1).playerHp() == 950, "Sealed practice data preserved");
+  }
+
+  private static void testSameOwnerSealedArchiveSurvivesPracticeEviction() {
+    var bb = new TimeTravelBlackboxService(16, 16, 3);
+    bb.openSession("ownerA", "official-match-1", SessionMode.READ_ONLY_ARCHIVE);
+    bb.record("ownerA", "official-match-1", frame(1L, 1000, 5000));
+    bb.record("ownerA", "official-match-1", frame(2L, 880, 4600));
+    bb.sealReadOnly("ownerA", "official-match-1");
+
+    // Create more than maxSessionsPerOwner (3) practice sessions under the same owner.
+    for (int i = 1; i <= 4; i++) {
+      String sid = "practice-" + i;
+      bb.openSession("ownerA", sid, SessionMode.PRACTICE_MUTABLE);
+      bb.record("ownerA", sid, frame(1L, 500 + i, 2000));
+    }
+
+    check(bb.ownerSessionCount("ownerA") == 3, "OwnerA stays within per-owner quota");
+    ReadOnlyReplay replay = bb.openReadOnlyReplay("ownerA", "official-match-1");
+    check(replay.size() == 2 && replay.frameAt(1).playerHp() == 880, "Sealed archive survives same-owner practice churn");
+    expectIse(
+        () -> bb.openSession("ownerA", "official-match-1", SessionMode.PRACTICE_MUTABLE),
+        "Sealed archive cannot be reopened as mutable after practice churn");
+    expectIse(
+        () -> bb.rewind("ownerA", "official-match-1", 1L),
+        "Sealed archive cannot be rewound after practice churn");
+    expectIse(() -> bb.exportGhostTape("ownerA", "practice-1"), "Oldest mutable practice-1 evicted FIFO");
+    expectIse(() -> bb.exportGhostTape("ownerA", "practice-2"), "Second oldest mutable practice-2 evicted FIFO");
+    check(bb.frameCount("ownerA", "practice-3") == 1, "Newer mutable practice-3 retained");
+    check(bb.frameCount("ownerA", "practice-4") == 1, "Newest mutable practice-4 retained");
+
+    // Unsealed READ_ONLY_ARCHIVE and sealed PRACTICE_MUTABLE are also immune to eviction.
+    var bbModes = new TimeTravelBlackboxService(16, 16, 3);
+    bbModes.openSession("ownerA", "ro-unsealed", SessionMode.READ_ONLY_ARCHIVE);
+    bbModes.record("ownerA", "ro-unsealed", frame(1L, 700, 3000));
+    bbModes.openSession("ownerA", "prac-sealed", SessionMode.PRACTICE_MUTABLE);
+    bbModes.record("ownerA", "prac-sealed", frame(1L, 600, 2500));
+    bbModes.sealReadOnly("ownerA", "prac-sealed");
+    for (int i = 1; i <= 3; i++) {
+      bbModes.record("ownerA", "temp-" + i, frame(1L, 100 + i, 500));
+    }
+    check(bbModes.frameCount("ownerA", "ro-unsealed") == 1, "Unsealed READ_ONLY_ARCHIVE survives eviction");
+    check(bbModes.frameCount("ownerA", "prac-sealed") == 1, "Sealed PRACTICE_MUTABLE survives eviction");
+    expectIse(() -> bbModes.exportGhostTape("ownerA", "temp-1"), "Oldest mutable temp-1 evicted");
+    expectIse(() -> bbModes.exportGhostTape("ownerA", "temp-2"), "Mutable temp-2 evicted");
+    check(bbModes.frameCount("ownerA", "temp-3") == 1, "Newest mutable temp-3 retained");
+  }
+
+  private static void testCrossOwnerGlobalEvictionPreservesSealedArchive() {
+    var bb = new TimeTravelBlackboxService(16, 4, 2);
+    bb.openSession("victim", "victim-sealed", SessionMode.READ_ONLY_ARCHIVE);
+    bb.record("victim", "victim-sealed", frame(1L, 999, 4444));
+    bb.sealReadOnly("victim", "victim-sealed");
+
+    bb.record("ownerB", "b-1", frame(1L, 100, 100));
+    bb.record("ownerB", "b-2", frame(1L, 200, 200));
+    bb.record("ownerC", "c-1", frame(1L, 300, 300));
+    // Global capacity (4) is now full: victim-sealed, b-1, b-2, c-1.
+    // Additional sessions from other owners must evict mutable sessions FIFO and never victim-sealed.
+    bb.record("ownerC", "c-2", frame(1L, 400, 400));
+    bb.record("ownerD", "d-1", frame(1L, 500, 500));
+
+    check(bb.sessionCount() == 4, "Global session count capped at maxSessions=4");
+    ReadOnlyReplay victimReplay = bb.openReadOnlyReplay("victim", "victim-sealed");
+    check(victimReplay.size() == 1 && victimReplay.frameAt(0).playerHp() == 999,
+        "Victim sealed archive survives cross-owner global capacity pressure");
+    expectIse(
+        () -> bb.openSession("victim", "victim-sealed", SessionMode.PRACTICE_MUTABLE),
+        "Victim sealed archive still cannot be reopened as mutable");
+    expectIse(() -> bb.exportGhostTape("ownerB", "b-1"), "Oldest mutable b-1 evicted globally FIFO");
+    expectIse(() -> bb.exportGhostTape("ownerB", "b-2"), "Second oldest mutable b-2 evicted globally FIFO");
+    check(bb.frameCount("ownerC", "c-1") == 1, "Mutable c-1 retained");
+    check(bb.frameCount("ownerC", "c-2") == 1, "Mutable c-2 retained");
+    check(bb.frameCount("ownerD", "d-1") == 1, "Mutable d-1 retained");
+
+    // When all global slots are sealed, cross-owner creation must fail with ISE without eviction.
+    var allSealedGlobal = new TimeTravelBlackboxService(16, 2, 2);
+    allSealedGlobal.openSession("victim1", "vs-1", SessionMode.READ_ONLY_ARCHIVE);
+    allSealedGlobal.sealReadOnly("victim1", "vs-1");
+    allSealedGlobal.openSession("victim2", "vs-2", SessionMode.READ_ONLY_ARCHIVE);
+    allSealedGlobal.sealReadOnly("victim2", "vs-2");
+    expectIse(
+        () -> allSealedGlobal.openSession("attacker", "att-1", SessionMode.PRACTICE_MUTABLE),
+        "Global capacity full of sealed sessions rejects new cross-owner session");
+    check(allSealedGlobal.sessionCount() == 2, "No sealed session evicted on global rejection");
+    check(allSealedGlobal.frameCount("victim1", "vs-1") == 0, "vs-1 remains registered");
+    check(allSealedGlobal.frameCount("victim2", "vs-2") == 0, "vs-2 remains registered");
+  }
+
+  private static void testAllSealedOwnerQuotaRejectsNewSession() {
+    var bb = new TimeTravelBlackboxService(16, 16, 2);
+    bb.openSession("ownerA", "sealed-1", SessionMode.READ_ONLY_ARCHIVE);
+    bb.record("ownerA", "sealed-1", frame(1L, 1000, 5000));
+    bb.sealReadOnly("ownerA", "sealed-1");
+
+    bb.openSession("ownerA", "sealed-2", SessionMode.PRACTICE_MUTABLE);
+    bb.record("ownerA", "sealed-2", frame(1L, 900, 4500));
+    bb.sealReadOnly("ownerA", "sealed-2");
+
+    expectIse(
+        () -> bb.openSession("ownerA", "new-practice", SessionMode.PRACTICE_MUTABLE),
+        "Owner with all quota slots sealed rejects openSession with ISE");
+    expectIse(
+        () -> bb.record("ownerA", "new-record", frame(1L, 500, 2000)),
+        "Owner with all quota slots sealed rejects implicit record creation with ISE");
+
+    check(bb.ownerSessionCount("ownerA") == 2, "OwnerA sealed session count unchanged after rejection");
+    check(bb.sessionCount() == 2, "Global session count unchanged after rejection");
+    check(bb.openReadOnlyReplay("ownerA", "sealed-1").frameAt(0).playerHp() == 1000, "sealed-1 intact");
+    check(bb.openReadOnlyReplay("ownerA", "sealed-2").frameAt(0).playerHp() == 900, "sealed-2 intact");
   }
 
   private static TickFrame frame(long tick, int playerHp, int bossHp) {
