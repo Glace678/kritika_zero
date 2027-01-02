@@ -104,18 +104,30 @@ export function classifyTheater(category) {
   return 'other';
 }
 
+function parseFiniteThreshold(raw) {
+  if (raw === null || raw === undefined || raw === '') {
+    return null;
+  }
+  const val = Number(raw);
+  return Number.isFinite(val) ? val : null;
+}
+
 function resolvePolicyScale(policySnapshot, tuningRows) {
   const scale = { ...DEFAULT_POLICY };
   if (Array.isArray(tuningRows)) {
+    let observeApplied = false;
     for (const row of tuningRows) {
       if (!row || typeof row.key !== 'string') {
         continue;
       }
-      const val = Number(row.default);
-      if (!Number.isFinite(val)) {
+      const val = parseFiniteThreshold(row.default);
+      if (val === null) {
         continue;
       }
-      if (row.key.endsWith('watch')) {
+      if (row.key.endsWith('observe')) {
+        scale.watch = val;
+        observeApplied = true;
+      } else if (row.key.endsWith('watch') && !observeApplied) {
         scale.watch = val;
       } else if (row.key.endsWith('correct')) {
         scale.correct = val;
@@ -127,9 +139,14 @@ function resolvePolicyScale(policySnapshot, tuningRows) {
     }
   }
   if (policySnapshot && typeof policySnapshot === 'object') {
+    const explicitWatch = parseFiniteThreshold(policySnapshot.watch);
+    const snapshotObserve = parseFiniteThreshold(policySnapshot.observe);
+    if ((explicitWatch === null || explicitWatch <= 0) && snapshotObserve !== null && snapshotObserve > 0) {
+      scale.watch = snapshotObserve;
+    }
     for (const key of ['watch', 'correct', 'quarantine', 'suspend', 'halfLifeMs']) {
-      const val = Number(policySnapshot[key]);
-      if (Number.isFinite(val) && val > 0) {
+      const val = parseFiniteThreshold(policySnapshot[key]);
+      if (val !== null && val > 0) {
         scale[key] = val;
       }
     }
