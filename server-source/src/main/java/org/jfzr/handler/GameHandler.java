@@ -121,6 +121,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
+  volatile java.util.function.Consumer<String> routeProtocolAuditHook;
 
   public GameHandler(GameContext inputCtx) {
     this(inputCtx, null);
@@ -191,6 +192,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         return;
       }
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
@@ -942,8 +944,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       recordSceneBlocked(session, packet, target, scenePolicy);
       return true;
     }
-    checkRouteProtocolMessage(session, packet, target.name());
     try {
+      checkRouteProtocolMessage(session, packet, target.name());
       if (target.preparation() != Preparation.IMMEDIATE
           && session.characterId() > 0
           && !loadingOpen) {
@@ -1085,6 +1087,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private void checkRouteProtocolMessage(Session session, Packet packet, String routeName) {
+    java.util.function.Consumer<String> auditHook = this.routeProtocolAuditHook;
+    if (auditHook != null) {
+      auditHook.accept(routeName);
+    }
     org.jfzr.fairplay.EconomyAndProtocolValidator.Scene required =
         switch (routeName) {
           case "economy.order", "character.bank" ->

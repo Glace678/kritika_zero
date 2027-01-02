@@ -80,6 +80,9 @@ public final class RouteExceptionIsolationRegression {
       verifyLoadingGateDefaultDeny(ctx, handler, actor);
       verifyLoadingGateRollbackOnRouteFailure(ctx, handler, actor);
       verifyConsecutiveExceptionCircuitBreaker(ctx, handler, actor);
+      verifyDuplicateSwitchChannelRevokesAndCloses(ctx, handler, actor);
+      verifyProtocolAuditExceptionIsolated(ctx, handler, actor);
+      verifyDiagnosticsDumpNullPayloadSafe(handler);
       verifyPhase9InternalExceptionPropagatesToGameHandler(ctx, handler, actor);
       verifyLoadingGateTimeoutAndOverflowDisconnect(ctx, handler, actor);
 
@@ -724,6 +727,93 @@ public final class RouteExceptionIsolationRegression {
           "onDisconnect must clear consecutive failure counter");
     } finally {
       disconnectChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyDuplicateSwitchChannelRevokesAndCloses(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createSession(ctx, channel, actor, "route-iso-dup-switch");
+    try {
+      handler.onPacket(session, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, new byte[0]));
+      require(session.isRevoked(), "已认证会话重复发送 0xB685 必须立即吊销会话");
+      require(!channel.isOpen(), "已认证会话重复发送 0xB685 必须关闭通道");
+      require(drain(channel).isEmpty(), "重复发送 0xB685 不得下发任何出站帧");
+    } finally {
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyProtocolAuditExceptionIsolated(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createSession(ctx, channel, actor, "route-iso-protocol-audit");
+    Logger logger = (Logger) LoggerFactory.getLogger(GameHandler.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    logger.addAppender(appender);
+    AtomicInteger actionCalls = new AtomicInteger();
+    try {
+      handler.routeProtocolAuditHook =
+          routeName -> {
+            throw new IllegalStateException("simulated protocol audit failure route=" + routeName);
+          };
+      var auditedTarget =
+          new Target<GameHandler>(
+              "economy.order", Preparation.POSITION, (h, s, p) -> actionCalls.incrementAndGet());
+      boolean succeeded =
+          handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), auditedTarget, true);
+      require(!succeeded, "checkRouteProtocolMessage 抛异常时 dispatchTarget 必须返回 false");
+      require(actionCalls.get() == 0, "协议审计异常后不得继续执行业务路由");
+      require(
+          handler.consecutiveRouteFailures(session) == 1,
+          "协议审计异常必须走 handleRouteFailure 并累加 consecutiveRouteFailures");
+      require(channel.isOpen() && !session.isRevoked(), "单次协议审计异常不应直接关闭通道");
+      boolean sawIsolationLog =
+          appender.list.stream()
+              .anyMatch(
+                  event ->
+                      event.getFormattedMessage().contains("[Game] route=economy.order")
+                          && event.getThrowableProxy() != null
+                          && IllegalStateException.class
+                              .getName()
+                              .equals(event.getThrowableProxy().getClassName()));
+      require(sawIsolationLog, "协议审计异常必须进入 GameHandler 隔离错误日志");
+    } finally {
+      handler.routeProtocolAuditHook = null;
+      logger.detachAppender(appender);
+      appender.stop();
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyDiagnosticsDumpNullPayloadSafe(GameHandler handler) throws Exception {
+    String prevDiag = System.getProperty("jfzr.diagnostics.frames");
+    Path dumpDir = Path.of("docs", "uplink_dump");
+    Path dumpFile = dumpDir.resolve("uplink.jsonl");
+    boolean dirExisted = Files.exists(dumpDir);
+    boolean fileExisted = Files.exists(dumpFile);
+    byte[] previousBytes = fileExisted ? Files.readAllBytes(dumpFile) : null;
+    try {
+      System.setProperty("jfzr.diagnostics.frames", "true");
+      SessionPreparation.dumpUplink(handler, OP_REPAIR, null);
+      require(Files.exists(dumpFile), "开启诊断开关后 dumpUplink(..., null) 应安全写入转储文件");
+      String content = Files.readString(dumpFile, java.nio.charset.StandardCharsets.UTF_8);
+      require(
+          content.contains("\"op\":\"0xD1E1\",\"len\":0,\"hex\":\"\""),
+          "空载荷诊断转储应归一化为 len=0 且 hex 为空串");
+    } finally {
+      restoreProperty("jfzr.diagnostics.frames", prevDiag);
+      if (fileExisted) {
+        Files.write(dumpFile, previousBytes);
+      } else {
+        Files.deleteIfExists(dumpFile);
+        if (!dirExisted) {
+          Files.deleteIfExists(dumpDir);
+        }
+      }
     }
   }
 
