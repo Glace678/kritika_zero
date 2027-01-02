@@ -71,6 +71,7 @@ public final class DisassembleService {
 
   private Result disassembleLocked(Connection connection, long owner, List<Slot> slots, boolean pet)
       throws Exception {
+    EconomyTransaction.assertNoActiveTradeEscrow(connection, owner, "disassembly");
     List<Input> inputs = new ArrayList<>();
     Map<String, Integer> rewards = new LinkedHashMap<>();
     int fee = 0;

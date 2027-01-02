@@ -265,6 +265,7 @@ public final class CraftingService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          EconomyTransaction.assertNoActiveTradeEscrow(connection, owner, "crafting");
           Recipe recipe;
           int level;
           try (var findGameCharacter =

@@ -45,6 +45,7 @@ public final class ProgressionReaderRegression {
     }
     verifyImprintingGuardrails(folder);
     verifyImprintingExpiryGuards(folder);
+    verifyImprintingTradeEscrowGuards(folder);
     if (args[1].equals("equip")) {
       verifyImprintingSlotAndStockGuards(folder);
       verifyEquippedInstanceBindingAndGuards(folder);
@@ -760,6 +761,106 @@ public final class ProgressionReaderRegression {
     }
   }
 
+
+  private static void verifyImprintingTradeEscrowGuards(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-trade-escrow.db").toString());
+        var conn = db.open();
+        var sql = conn.createStatement()) {
+      ProgressionSchema.ensureSchema(conn);
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, delete_at INTEGER)");
+      sql.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+          + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+          + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+          + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+          + "tab INTEGER NOT NULL DEFAULT 0)");
+      sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY, BigImprintingTag TEXT)");
+      sql.execute("CREATE TABLE p12_trade_escrow("
+          + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, partner_id INTEGER NOT NULL,"
+          + "gold_a INTEGER NOT NULL DEFAULT 0, gold_b INTEGER NOT NULL DEFAULT 0,"
+          + "dia_a INTEGER NOT NULL DEFAULT 0, dia_b INTEGER NOT NULL DEFAULT 0,"
+          + "items_a TEXT NOT NULL DEFAULT '', items_b TEXT NOT NULL DEFAULT '',"
+          + "state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      sql.execute("INSERT INTO ImprintingInfo VALUES('OwnedImp',''),('BigImp','BIG')");
+      sql.execute("INSERT INTO game_character VALUES(11,NULL),(22,NULL),(33,NULL)");
+      sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,200),(22,200),(33,200)");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,tab) VALUES"
+          + "(1,11," + SlotKey.of(0) + ",0,1,0,'OwnedImp',0,'LOW',100,4,0,0,3),"
+          + "(2,11,0,-1,2,0,'OwnedImp',0,'LOW',100,1,1,0,3),"
+          + "(6,11," + SlotKey.of(1) + ",1,6,0,'BigImp',0,'LOW',100,1,0,0,3),"
+          + "(3,22," + SlotKey.of(0) + ",0,3,0,'OwnedImp',0,'LOW',100,4,0,0,3),"
+          + "(4,22,0,-1,4,0,'OwnedImp',0,'LOW',100,1,1,0,3),"
+          + "(7,22," + SlotKey.of(1) + ",1,7,0,'BigImp',0,'LOW',100,1,0,0,3),"
+          + "(5,33," + SlotKey.of(0) + ",0,5,0,'OwnedImp',0,'LOW',100,2,0,0,3)");
+      sql.execute("INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade,instance_id)"
+          + " VALUES(11,0,'OwnedImp',0,2),(22,0,'OwnedImp',0,4)");
+
+      // 1. OPEN initiator (char 11) blocked on all four imprinting write operations.
+      sql.execute("INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,state,updated_at)"
+          + " VALUES('imp-trade-1',11,22,'OPEN',1000)");
+      assertImprintingBlockedByEscrow(db, conn, 11L, "OPEN initiator");
+
+      // 2. LOCKED partner (char 22) blocked on all four imprinting write operations; char 33 unaffected.
+      sql.execute("UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='imp-trade-1'");
+      assertImprintingBlockedByEscrow(db, conn, 22L, "LOCKED partner");
+      require(ImprintingStore.disassembleImprinting(db, 33L, "OwnedImp", 0, 1) == 201,
+          "unrelated character must disassemble imprinting during another active trade");
+
+      // 3. ROLLED_BACK allows all four operations for char 11.
+      sql.execute("UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='imp-trade-1'");
+      require(ImprintingStore.equipImprinting(db, 11L, 1, "BigImp", 0) == 1,
+          "ROLLED_BACK must allow equipImprinting");
+      ImprintingStore.unequipImprinting(db, 11L, 0);
+      require(ImprintingStore.composeImprinting(db, 11L, "OwnedImp", 1, 1) == 180,
+          "ROLLED_BACK must allow composeImprinting");
+      require(ImprintingStore.disassembleImprinting(db, 11L, "OwnedImp", 0, 1) == 181,
+          "ROLLED_BACK must allow disassembleImprinting");
+
+      // 4. Legacy DB without p12_trade_escrow table allows all four operations for char 22.
+      sql.execute("DROP TABLE p12_trade_escrow");
+      require(ImprintingStore.equipImprinting(db, 22L, 1, "BigImp", 0) == 1,
+          "missing p12_trade_escrow must allow equipImprinting");
+      ImprintingStore.unequipImprinting(db, 22L, 0);
+      require(ImprintingStore.composeImprinting(db, 22L, "OwnedImp", 1, 1) == 180,
+          "missing p12_trade_escrow must allow composeImprinting");
+      require(ImprintingStore.disassembleImprinting(db, 22L, "OwnedImp", 0, 1) == 181,
+          "missing p12_trade_escrow must allow disassembleImprinting");
+    }
+    System.out.println("PASS imprinting trade escrow guard across equip/unequip/compose/disassemble and legacy DB");
+  }
+
+  private static void assertImprintingBlockedByEscrow(
+      Database db, Connection conn, long charId, String label) throws Exception {
+    long coinsBefore = number(conn, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=" + charId);
+    long slotsBefore = number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=" + charId);
+    long invBefore = number(conn, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=" + charId);
+    expectIllegalArgMessage(() -> ImprintingStore.equipImprinting(db, charId, 1, "BigImp", 0),
+        "Active trade escrow blocks imprinting", label + " equipImprinting");
+    expectIllegalArgMessage(() -> ImprintingStore.unequipImprinting(db, charId, 0),
+        "Active trade escrow blocks imprinting", label + " unequipImprinting");
+    expectIllegalArgMessage(() -> ImprintingStore.composeImprinting(db, charId, "OwnedImp", 1, 1),
+        "Active trade escrow blocks imprinting", label + " composeImprinting");
+    expectIllegalArgMessage(() -> ImprintingStore.disassembleImprinting(db, charId, "OwnedImp", 0, 1),
+        "Active trade escrow blocks imprinting", label + " disassembleImprinting");
+    require(number(conn, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=" + charId) == coinsBefore
+        && number(conn, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=" + charId) == slotsBefore
+        && number(conn, "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=" + charId) == invBefore,
+        label + " rejected imprinting ops must not mutate slot, wallet, or inventory");
+  }
+
+  private static void expectIllegalArgMessage(
+      ThrowingAction action, String expectedSubstring, String message) throws Exception {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      require(expected.getMessage() != null && expected.getMessage().contains(expectedSubstring),
+          message + " (actual: " + expected.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("Expected IllegalArgumentException: " + message);
+  }
 
   private static void expectIllegalArgument(ThrowingAction action, String message) throws Exception {
     try {
