@@ -71,61 +71,63 @@ public final class SkillActions {
     if (SkillResetSync.handle(this.ctx, clientSession, packet)) {
       return true;
     }
-
     if (packet.opcode() == 65242) {
       this.quickSlot(clientSession, packet);
       return true;
-    } else if (packet.opcode() != 63728 && packet.opcode() != 62357) {
+    }
+    if (packet.opcode() != 63728 && packet.opcode() != 62357) {
       return false;
-    } else {
-      int number = 0;
-      ArrayList entries = new ArrayList();
+    }
+    learnSkills(clientSession, packet);
+    return true;
+  }
 
-      try {
-        SkillActionCodec.Request request = SkillActionCodec.read(packet.opcode(), packet.body());
-        number = request.tab();
-        request.targets().forEach(target -> entries.add(target.hash()));
-        requireLearnAllowed(clientSession);
-        CharacterDao.Character currentCharacter =
-            this.ctx.characters().findById((long) clientSession.characterId());
-        if (currentCharacter == null) {
-          throw new IllegalArgumentException("No selected character");
-        }
+  private void learnSkills(Session clientSession, Packet packet) {
+    int number = 0;
+    List<Integer> entries = new ArrayList<>();
 
-        SkillLearningDao.Change change =
-            new SkillLearningDao(this.ctx.database()).learn(currentCharacter.id(), request);
-        publishLearnedSkills(clientSession, currentCharacter, change, number);
-        this.ctx.sendRaw(
-            clientSession,
-            new Packet(
-                9317,
-                ProgressionSync.playerInfo(
-                    currentCharacter.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
-        this.ctx.sendPacket(
-            clientSession, new Packet(16799, SkillActionCodec.result(0, entries, number)));
-        clientSession.actorStatusPublishedRevision(null);
-        ActorEquipmentStatusSync.publish(this.ctx, clientSession);
-        log.info(
-            "[skill-learn] char={} levels={} SP {} -> {}",
-            new Object[] {currentCharacter.id(), change.levels(), change.oldSp(), change.newSp()});
-      } catch (RuntimeException runtimeException) {
-        int currentNumber =
-            runtimeException instanceof SkillLearningDao.Rejected currentRejected
-                ? currentRejected.result
-                : 4;
-        log.warn(
-            "[skill-learn] char={} rejected: {}",
-            clientSession.characterId(),
-            runtimeException.getMessage());
-        this.ctx.sendPacket(
-            clientSession,
-            new Packet(
-                16799,
-                SkillActionCodec.result(
-                    currentNumber, entries, Math.max(0, Math.min(65535, number)))));
+    try {
+      SkillActionCodec.Request request = SkillActionCodec.read(packet.opcode(), packet.body());
+      number = request.tab();
+      request.targets().forEach(target -> entries.add(target.hash()));
+      requireLearnAllowed(clientSession);
+      CharacterDao.Character currentCharacter =
+          this.ctx.characters().findById((long) clientSession.characterId());
+      if (currentCharacter == null) {
+        throw new IllegalArgumentException("No selected character");
       }
 
-      return true;
+      SkillLearningDao.Change change =
+          new SkillLearningDao(this.ctx.database()).learn(currentCharacter.id(), request);
+      publishLearnedSkills(clientSession, currentCharacter, change, number);
+      this.ctx.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  currentCharacter.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
+      this.ctx.sendPacket(
+          clientSession, new Packet(16799, SkillActionCodec.result(0, entries, number)));
+      clientSession.actorStatusPublishedRevision(null);
+      ActorEquipmentStatusSync.publish(this.ctx, clientSession);
+      log.info(
+          "[skill-learn] char={} levels={} SP {} -> {}",
+          new Object[] {currentCharacter.id(), change.levels(), change.oldSp(), change.newSp()});
+    } catch (RuntimeException runtimeException) {
+      int currentNumber =
+          runtimeException instanceof SkillLearningDao.Rejected currentRejected
+              ? currentRejected.result
+              : 4;
+      log.warn(
+          "[skill-learn] char={} rejected: {}",
+          clientSession.characterId(),
+          runtimeException.getMessage());
+      this.ctx.sendPacket(
+          clientSession,
+          new Packet(
+              16799,
+              SkillActionCodec.result(
+                  currentNumber, entries, Math.max(0, Math.min(65535, number)))));
     }
   }
 
