@@ -40,6 +40,8 @@ public final class L046QuotaAndRateLimitTest {
     verifyStageIsolationProtectsGame();
     verifyRateLimiterNegativeBytesAndSubWindowAndRollback();
     verifyConnectionHandlerStickyPacketAndUnauthBytes();
+    verifyGatewayAuthAwarePerReadDispatch();
+    verifyGatewayAuthDeferredPumpOverConfiguredLimit();
     System.out.println("L046_QUOTA_AND_RATE_LIMIT_TEST=PASS");
   }
 
@@ -329,6 +331,106 @@ public final class L046QuotaAndRateLimitTest {
       wsChannel.finishAndReleaseAll();
     }
     System.out.println("check6_connection_handler_sticky_and_unauth_bps=ok");
+  }
+
+  private static void verifyGatewayAuthAwarePerReadDispatch() {
+    SessionManager sessions = new SessionManager();
+    FrameCodec codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    OpcodeRegistry opcodes = OpcodeRegistry.load();
+    AtomicLong clock = new AtomicLong(TimeUnit.SECONDS.toNanos(60));
+
+    // 1) 未认证 GATEWAY 单次写入 9 帧合包：派发 8 帧后立即硬断连。
+    AtomicInteger unauthDispatches = new AtomicInteger();
+    ConnectionHandler unauthHandler =
+        new ConnectionHandler(
+            sessions, codec, opcodes, Stage.GATEWAY, countingHandler(Stage.GATEWAY, "", unauthDispatches), clock::get);
+    EmbeddedChannel unauthChannel = new EmbeddedChannel(unauthHandler);
+    try {
+      ByteBuf nineFrames = coalescedFrames(9, 8);
+      unauthChannel.writeInbound(nineFrames);
+      unauthChannel.runPendingTasks();
+      require(nineFrames.refCnt() == 0, "unauth GATEWAY 9-frame ByteBuf leaked");
+      require(unauthDispatches.get() == 8, "expected 8 unauth GATEWAY dispatches, got " + unauthDispatches.get());
+      require(!unauthChannel.isActive(), "unauth GATEWAY 9-frame burst did not disconnect");
+      require(unauthHandler.bufferedBytes() == 0 && sessions.size() == 0, "unauth GATEWAY 9-frame leaked state");
+    } finally {
+      unauthChannel.finishAndReleaseAll();
+    }
+
+    // 2) 已认证 GATEWAY 单次写入 12 帧合包：默认按每读 8 帧让出并延后派发，全部 12 帧完成且不断连。
+    AtomicInteger authDispatches = new AtomicInteger();
+    ConnectionHandler authHandler =
+        new ConnectionHandler(
+            sessions,
+            codec,
+            opcodes,
+            Stage.GATEWAY,
+            countingHandler(Stage.GATEWAY, "gw_player", authDispatches),
+            clock::get);
+    EmbeddedChannel authChannel = new EmbeddedChannel(authHandler);
+    try {
+      ByteBuf twelveFrames = coalescedFrames(12, 8);
+      authChannel.writeInbound(twelveFrames);
+      require(twelveFrames.refCnt() == 0, "auth GATEWAY 12-frame ByteBuf leaked");
+      require(authDispatches.get() == 8, "expected 8 synchronous auth GATEWAY dispatches, got " + authDispatches.get());
+      require(authChannel.isActive() && authHandler.bufferedBytes() > 0, "auth GATEWAY closed instead of yielding");
+
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(1));
+      authChannel.advanceTimeBy(1, TimeUnit.MILLISECONDS);
+      authChannel.runScheduledPendingTasks();
+      authChannel.runPendingTasks();
+      require(authDispatches.get() == 12, "expected 12 total auth GATEWAY dispatches, got " + authDispatches.get());
+      require(authChannel.isActive(), "auth GATEWAY disconnected after 12-frame coalesced packet");
+      require(authHandler.bufferedBytes() == 0 && sessions.size() == 1, "auth GATEWAY residual state mismatch");
+    } finally {
+      authChannel.finishAndReleaseAll();
+    }
+    System.out.println("check7_gateway_auth_aware_per_read_dispatch=ok");
+  }
+
+  private static void verifyGatewayAuthDeferredPumpOverConfiguredLimit() {
+    String prevPerRead = System.getProperty(InboundRateLimiter.PROP_MAX_FRAMES_PER_READ);
+    String prevBurst = System.getProperty(InboundRateLimiter.PROP_MAX_BURST_GATEWAY);
+    try {
+      // 3) 已认证 GATEWAY 在 maxFramesPerRead=16 时写入 20 帧合包：首周期派发 16 帧并调度延迟任务，推进后剩余 4 帧完成派发且不断连。
+      System.setProperty(InboundRateLimiter.PROP_MAX_FRAMES_PER_READ, "16");
+      System.setProperty(InboundRateLimiter.PROP_MAX_BURST_GATEWAY, "24");
+      SessionManager sessions = new SessionManager();
+      FrameCodec codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+      OpcodeRegistry opcodes = OpcodeRegistry.load();
+      AtomicLong clock = new AtomicLong(TimeUnit.SECONDS.toNanos(70));
+      AtomicInteger dispatches = new AtomicInteger();
+      ConnectionHandler handler =
+          new ConnectionHandler(
+              sessions,
+              codec,
+              opcodes,
+              Stage.GATEWAY,
+              countingHandler(Stage.GATEWAY, "gw_player_16", dispatches),
+              clock::get);
+      EmbeddedChannel channel = new EmbeddedChannel(handler);
+      try {
+        ByteBuf twentyFrames = coalescedFrames(20, 8);
+        channel.writeInbound(twentyFrames);
+        require(twentyFrames.refCnt() == 0, "auth GATEWAY 20-frame ByteBuf leaked");
+        require(dispatches.get() == 16, "expected 16 synchronous dispatches, got " + dispatches.get());
+        require(channel.isActive() && handler.bufferedBytes() > 0, "auth GATEWAY should yield at 16 frames");
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(1));
+        channel.advanceTimeBy(1, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+        channel.runPendingTasks();
+        require(dispatches.get() == 20, "expected 20 total dispatches after deferred pump, got " + dispatches.get());
+        require(channel.isActive(), "auth GATEWAY disconnected after deferred pump");
+        require(handler.bufferedBytes() == 0 && sessions.size() == 1, "auth GATEWAY 20-frame residual state mismatch");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    } finally {
+      restoreProp(InboundRateLimiter.PROP_MAX_FRAMES_PER_READ, prevPerRead);
+      restoreProp(InboundRateLimiter.PROP_MAX_BURST_GATEWAY, prevBurst);
+    }
+    System.out.println("check8_gateway_auth_deferred_pump_over_limit=ok");
   }
 
   private static StageHandler countingHandler(Stage stage, String account, AtomicInteger counter) {
