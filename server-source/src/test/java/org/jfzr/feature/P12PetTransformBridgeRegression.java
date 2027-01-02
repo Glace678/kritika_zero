@@ -224,7 +224,7 @@ public final class P12PetTransformBridgeRegression {
     PetInstance pet1 = lifecycle.getPet(CHAR_A, PET_1).orElseThrow();
     require(pet1.evolveStage() == 1, "persisted evolveStage=1");
     require("Shape_Wolf_Stage1".equals(pet1.shapeId()), "persisted evolved shape");
-    require("Shape_Wolf_Orig".equals(pet1.originalShapeId()), "original shape preserved");
+    require("Shape_Wolf_Stage1".equals(pet1.originalShapeId()), "evolved base shape synced");
   }
 
   private static void verifyTalentTransferFlowAndRollbacks(
@@ -330,7 +330,7 @@ public final class P12PetTransformBridgeRegression {
             P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1));
     require(((Number) foreignRestore.get("Result")).intValue() == 1, "foreign restore rejected");
 
-    // Restore shape back to Shape_Wolf_Orig (verify projection sync key in overrides)
+    // Restore shape back to Shape_Wolf_Stage1 (verify projection sync key in overrides)
     long goldBeforeRestore = readGold(db, CHAR_A);
     Map<String, Object> restoreOverrides = new LinkedHashMap<>();
     P12InventoryTransformService.handle(
@@ -350,8 +350,8 @@ public final class P12PetTransformBridgeRegression {
     require(readGold(db, CHAR_A) == goldBeforeRestore - 200L, "200 gold deducted on restore");
     require(countItem(db, CHAR_A, RESTORE_STONE) == 1, "1 restore stone deducted");
     require(
-        "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
-        "shape restored to original");
+        "Shape_Wolf_Stage1".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+        "shape restored to evolved base shape");
 
     // Duplicate restore rejected (already original)
     long goldAfterRestore = readGold(db, CHAR_A);
@@ -405,7 +405,7 @@ public final class P12PetTransformBridgeRegression {
     // Verify read-only projection
     PetProjection activeProj = P12PetTransformBridge.loadActivePetProjection(dao, CHAR_A).orElseThrow();
     require(activeProj.petSerial() == PET_1, "active projection petSerial");
-    require("Shape_Wolf_Orig".equals(activeProj.effectiveShapeId()), "active projection shape");
+    require("Shape_Wolf_Stage1".equals(activeProj.effectiveShapeId()), "active projection shape");
     require(activeProj.statusPercentage() == 137, "active projection pct=137");
     require(Math.abs(activeProj.statMultiplier() - 1.37) < 1e-6, "active projection multiplier=1.37");
     PetProjection pet2Proj = P12PetTransformBridge.loadPetProjection(dao, CHAR_A, PET_2).orElseThrow();
@@ -533,7 +533,7 @@ public final class P12PetTransformBridgeRegression {
     }
     require(readGold(db, CHAR_A) == goldBefore, "gold untouched after malformed shape rejections");
     require(
-        "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+        "Shape_Wolf_Stage1".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
         "pet shape untouched after malformed shape rejections");
 
     // Direct transaction layer guard in PetAndServantLifecycleService.changePetShapeInTx
@@ -607,7 +607,7 @@ public final class P12PetTransformBridgeRegression {
       require(((Number) rRestore.get("Result")).intValue() == 1, "fail-closed rejects unconfigured 0x0EC0");
       require(((Number) rPct.get("Result")).intValue() == 1, "fail-closed rejects unconfigured 0xB1D5");
       require(
-          "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+          "Shape_Wolf_Stage1".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
           "pet shape unchanged under fail-closed default");
 
       // Direct service call with defaultRules also fails closed
@@ -677,8 +677,8 @@ public final class P12PetTransformBridgeRegression {
       PetInstance pet1 = svc.getPet(CHAR_A, PET_1).orElseThrow();
       PetInstance pet2 = svc.getPet(CHAR_A, PET_2).orElseThrow();
       require(pet1.evolveStage() == 1, "reopen pet1 evolveStage=1");
-      require("Shape_Wolf_Orig".equals(pet1.shapeId()), "reopen pet1 shape restored");
-      require("Shape_Wolf_Orig".equals(pet1.originalShapeId()), "reopen pet1 originalShapeId");
+      require("Shape_Wolf_Stage1".equals(pet1.shapeId()), "reopen pet1 shape restored");
+      require("Shape_Wolf_Stage1".equals(pet1.originalShapeId()), "reopen pet1 originalShapeId");
       require("".equals(pet1.talentId()), "reopen pet1 talent cleared");
       require(pet1.statusPercentage() == 137, "reopen pet1 statusPercentage=137");
       require("Talent_Crit_Boost".equals(pet2.talentId()), "reopen pet2 talent persisted");
@@ -799,7 +799,7 @@ public final class P12PetTransformBridgeRegression {
                 db, alive, ops[3], wrapNativeEnvelope(ops[3], rawBodies[3], 24));
         require(((Number) restoreOk.get("Result")).intValue() == 0, "online restoreShape Result=0");
         require(
-            "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+            "Shape_Wolf_Online".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
             "online restoreShape persisted");
 
         Map<String, Object> pctOk =
